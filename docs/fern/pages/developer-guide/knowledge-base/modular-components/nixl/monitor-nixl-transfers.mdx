@@ -17,7 +17,7 @@ Read them on the worker that posts the transfer: the decode worker for vLLM and 
 
 ## Turn On NIXL Telemetry
 
-NIXL telemetry is off by default. On operator-managed pods, the operator sets `NIXL_TELEMETRY_ENABLE=n`, `NIXL_TELEMETRY_EXPORTER=prometheus`, and `NIXL_TELEMETRY_PROMETHEUS_PORT=19090` on every worker, so enabling it takes one variable plus a PodMonitor setting. Follow [Enable NIXL Telemetry](../../../../kubernetes/operations/observability.mdx#enable-nixl-telemetry) for the Kubernetes steps.
+For workloads created by operator 1.9.0 or later, the engine decides whether to collect transfer statistics. Where the engine and runtime share a container, earlier or unknown operator origins retain `NIXL_TELEMETRY_ENABLE=n`, the Prometheus exporter and port `19090`. Follow [Enable NIXL Telemetry](../../../../kubernetes/operations/observability.mdx#enable-nixl-telemetry) for a Kubernetes manifest that works with either a shared container or a native sidecar.
 
 Outside Kubernetes, set all three variables on each worker:
 
@@ -27,15 +27,9 @@ export NIXL_TELEMETRY_EXPORTER=prometheus
 export NIXL_TELEMETRY_PROMETHEUS_PORT=19090
 ```
 
-Set the port explicitly. Without it, NIXL's exporter binds `9090`, which collides with the operator's `DYN_SYSTEM_PORT` preset, and SGLang workers, and vLLM workers with `--embedding-worker-processes` above 1, refuse to start when the NIXL port overlaps their other listeners. Other workers start, and the two exporters conflict on the port.
+Set the port explicitly because the exporter fallback `9090` conflicts with Dynamo's system port. For SGLang, reserve one port per node-local rank starting at the configured port. For vLLM, the Dynamo telemetry plugin can select `prometheus_mp` so ranks share one port on NIXL 1.5.0 or later.
 
-Each NIXL agent binds its own exporter, so ranks that share a container need separate ports:
-
-- **SGLang** gives node-local rank *i* the port `base + i`. The operator declares the range as container ports `nixl`, `nixl-1`, and so on, up to eight ranks per pod.
-- **vLLM** reserves one port per worker. When several ranks share a worker, the first one to bind serves the endpoint and NIXL lets the others run without an exporter. Use vLLM's own `vllm:nixl_*` metrics, which vLLM collects from every rank.
-- **Two workers in one network namespace**, such as two local processes, need bases at least eight ports apart.
-
-If you set `VLLM_PLUGINS` on a vLLM worker, include `dynamo_nixl_telemetry`. vLLM reads NIXL's per-transfer statistics after every transfer, and the plugin keeps them available when `NIXL_TELEMETRY_ENABLE=n`, the operator preset. Without it, vLLM model actors that run on Ray keep the false value, and KV transfers fail with `NIXL_ERR_NO_TELEMETRY`. See [`NIXL_TELEMETRY_ENABLE`](../../../../reference/observability/environment-variables.mdx#system-and-metrics).
+If you set `VLLM_PLUGINS` on a vLLM worker, include `dynamo_nixl_telemetry`. The plugin keeps transfer statistics available when `NIXL_TELEMETRY_ENABLE=n`, the default for earlier or unknown operator origins where the engine and runtime share a container. Without the plugin, Ray actors can inherit `n` and report `NIXL_ERR_NO_TELEMETRY` after a successful transfer. See [`NIXL_TELEMETRY_ENABLE`](../../../../reference/observability/environment-variables.mdx#system-and-metrics).
 
 ## Read the NIXL Metrics
 

@@ -413,7 +413,7 @@ deploy the reviewed snapshot, enable `autoApply`:
 
 ```bash
 kubectl patch dgdr my-model -n <namespace> --type=merge \
-  -p '{"spec":{"runtimeVersionOverride":"1.7.1"}}'
+  -p '{"spec":{"runtimeVersionOverride":"1.8.0"}}'
 kubectl patch dgdr my-model -n <namespace> --type=merge \
   -p '{"spec":{"autoApply":true}}'
 ```

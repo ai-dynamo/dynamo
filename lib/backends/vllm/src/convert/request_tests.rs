@@ -191,10 +191,7 @@ fn encode_requests_accept_image_and_video_media_only() {
     )];
     let audio_only = epd_request(vec![("audio_url", audio.clone())]);
     let mut image_audio = epd_image_request();
-    image_audio
-        .multi_modal_data
-        .as_mut()
-        .expect("image media")
+    Arc::make_mut(image_audio.multi_modal_data.as_mut().expect("image media"))
         .insert("audio_url".to_string(), audio);
     let preprocessed_audio = request_with_preprocessed_features(json!({
         "mm_hashes": {"audio": ["producer-audio-hash"]},
@@ -230,6 +227,7 @@ fn absent_and_explicit_zero_controls_preserve_native_sentinels() {
             request.sampling_options.temperature = Some(0.0);
             request.sampling_options.top_p = Some(1.0);
             request.sampling_options.seed = Some(0);
+            request.sampling_options.watermarking = Some(false);
             request.sampling_options.presence_penalty = Some(0.0);
             request.sampling_options.frequency_penalty = Some(0.0);
             request.sampling_options.repetition_penalty = Some(0.0);
@@ -247,6 +245,7 @@ fn absent_and_explicit_zero_controls_preserve_native_sentinels() {
         )
         .unwrap();
         assert_eq!(wire.request_id, "zero-controls");
+        assert_eq!(wire.watermarking, explicit.then_some(false));
         assert_eq!(
             wire.prompt,
             Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
@@ -1327,12 +1326,12 @@ fn preprocessed_features_reject_routing_metadata_without_payload() {
 #[test]
 fn preprocessed_features_cannot_mix_with_raw_media() {
     let mut request = request_with_preprocessed_features(image_features(VALID_MM_KWARGS_BASE64));
-    request.multi_modal_data = Some(std::collections::HashMap::from([(
+    request.multi_modal_data = Some(Arc::new(std::collections::HashMap::from([(
         "image_url".to_string(),
         vec![MultimodalData::RawUrl(
             "data:image/png;base64,iVBORw0KGgo=".to_string(),
         )],
-    )]));
+    )])));
     let error = build_generate_request(
         request,
         "request-1".to_string(),

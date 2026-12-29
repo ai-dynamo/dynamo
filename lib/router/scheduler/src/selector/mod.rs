@@ -136,7 +136,7 @@ pub enum WorkerSelectionInput<'a, C: WorkerConfigLike> {
         /// declared [`WorkerInputs::RESIDENT_BLOCKS`]; `None` otherwise.
         resident_blocks: Option<&'a ResidentBlockCounts>,
         /// Live lookup for this selection; never retained in prepared rows.
-        decode_progress: Option<&'a dynamo_worker_selection::host::DecodeProgressSource<'a>>,
+        decode_progress: Option<&'a dyn dynamo_worker_selection::host::DecodeProgressSource>,
         /// Whether the selection only previews a worker, as a selection without admission
         /// does, so a stateful policy leaves its state alone.
         preview: bool,
@@ -194,7 +194,7 @@ impl<'a, C: WorkerConfigLike> WorkerSelectionInput<'a, C> {
     /// Lend the owning scheduler's on-demand progress lookup to this selection.
     pub fn with_decode_progress(
         mut self,
-        source: Option<&'a dynamo_worker_selection::host::DecodeProgressSource<'a>>,
+        source: Option<&'a dyn dynamo_worker_selection::host::DecodeProgressSource>,
     ) -> Self {
         let Self::Configured {
             decode_progress, ..
@@ -205,7 +205,7 @@ impl<'a, C: WorkerConfigLike> WorkerSelectionInput<'a, C> {
 
     pub fn decode_progress(
         &self,
-    ) -> Option<&'a dynamo_worker_selection::host::DecodeProgressSource<'a>> {
+    ) -> Option<&'a dyn dynamo_worker_selection::host::DecodeProgressSource> {
         let Self::Configured {
             decode_progress, ..
         } = self;
@@ -304,7 +304,7 @@ pub(super) struct SelectionRowSource<'a, C: WorkerConfigLike> {
     pub(super) block_size: u32,
     /// The partition's live resident block counts, when the host lent them for this selection.
     resident_blocks: Option<&'a ResidentBlockCounts>,
-    decode_progress: Option<&'a dynamo_worker_selection::host::DecodeProgressSource<'a>>,
+    decode_progress: Option<&'a dyn dynamo_worker_selection::host::DecodeProgressSource>,
     /// The cache-owner block counts, pinned from `resident_blocks` on the first read: a
     /// selection that reads none pins nothing.
     cache_owner_counts: OnceCell<Option<CacheOwnerBlockCounts>>,

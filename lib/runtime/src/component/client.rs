@@ -939,9 +939,13 @@ impl Client {
                     _ = routing_instances.instance_avail_tx.closed() => break,
                     result = rx.changed() => {
                         if let Err(err) = result {
-                            tracing::error!(
-                                "monitor_instance_source: The Sender is dropped: {err}, endpoint={endpoint_id}",
-                            );
+                            // The primary token ends the discovery watch that feeds this
+                            // source, so a source that closes after it cancels is shutdown.
+                            if !endpoint.drt().primary_token().is_cancelled() {
+                                tracing::error!(
+                                    "monitor_instance_source: The Sender is dropped: {err}, endpoint={endpoint_id}",
+                                );
+                            }
                             cancel_token.cancel();
                         }
                     }
@@ -2002,6 +2006,90 @@ mod tests {
         })
         .await
         .expect("monitor_instance_source task must exit when its cancel_token cancels");
+
+        rt.shutdown();
+    }
+
+    struct ErrorCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorCounter {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let metadata = event.metadata();
+            if *metadata.level() == tracing::Level::ERROR
+                && metadata.target() == module_path!().trim_end_matches("::tests")
+            {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_closed_by_runtime_shutdown_is_not_logged_as_an_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::prelude::*;
+
+        let rt = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(rt.clone(), DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace("test_monitor_source_closed".to_string())
+            .unwrap()
+            .component("backend".to_string())
+            .unwrap()
+            .endpoint("generate".to_string());
+
+        let errors = Arc::new(AtomicUsize::new(0));
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(ErrorCounter(errors.clone())),
+        );
+
+        // Closes the source of a monitor bound to its own token, as a WorkerSet's is, and
+        // waits for the monitor to exit.
+        let close_monitored_source = || async {
+            let (source_tx, source_rx) = tokio::sync::watch::channel(vec![]);
+            let source = EndpointDiscoverySource::new(
+                source_rx.clone(),
+                CancellationToken::new().drop_guard(),
+            );
+            let (routing, available) = RoutingInstancesState::new(vec![]);
+            let client = Client {
+                endpoint: endpoint.clone(),
+                endpoint_discovery_source: Arc::new(source),
+                instance_source: Arc::new(source_rx),
+                routing_instances: Arc::new(routing),
+                device_types: Arc::default(),
+                instance_avail_owner: Arc::new(available),
+                reconcile_interval: Duration::ZERO,
+            };
+            client.monitor_instance_source_with_cancellation(CancellationToken::new(), false);
+            drop(source_tx);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while Arc::strong_count(&client.routing_instances) > 1 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the monitor exits when its source closes");
+        };
+
+        // Negative control, first: while the runtime runs, a closed source is a fault.
+        close_monitored_source().await;
+        assert_eq!(errors.load(Ordering::Relaxed), 1);
+
+        // The primary token ends every discovery watch, which closes the sources they feed.
+        drt.primary_token().cancel();
+        close_monitored_source().await;
+        assert_eq!(
+            errors.load(Ordering::Relaxed),
+            1,
+            "a source closed by runtime shutdown must not be logged as an error"
+        );
 
         rt.shutdown();
     }

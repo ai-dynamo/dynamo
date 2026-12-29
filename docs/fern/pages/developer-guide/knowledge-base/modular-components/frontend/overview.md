@@ -81,7 +81,7 @@ spec:
       spec:
         containers:
         - name: main
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.1
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
           command:
           - python3
           - -m

@@ -96,6 +96,7 @@ fn options(endpoint: &str) -> SglangEngineOptions {
         connect_attempt_timeout: std::time::Duration::from_secs(1),
         retry_interval: std::time::Duration::from_secs(1),
         startup_deadline: std::time::Duration::from_secs(5),
+        ..GrpcTransportConfig::default()
     };
     options
 }
@@ -454,10 +455,10 @@ async fn encode_then_generate() {
     assert_eq!(advertised["requires_encoder_result"], true);
 
     let mut media = request(3);
-    media.multi_modal_data = Some(std::collections::HashMap::from([(
+    media.multi_modal_data = Some(Arc::new(std::collections::HashMap::from([(
         "image_url".to_string(),
         vec![MultimodalData::RawUrl("data:image/png;base64,AAAA".into())],
-    )]));
+    )])));
     let context = dynamo_backend_common::testing::mock_context();
 
     // The language worker cannot encode media itself.

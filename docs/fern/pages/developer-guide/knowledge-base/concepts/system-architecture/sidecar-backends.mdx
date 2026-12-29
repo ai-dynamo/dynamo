@@ -215,6 +215,8 @@ podTemplate:
 
 The operator's rules for this layout are in [Dynamo Sidecar Mode](../../../../reference/kubernetes-api/dynamo-component-deployment.mdx#dynamo-sidecar-mode).
 
+Engine metrics stay in `main`. The platform chart's `dynamo-worker` `PodMonitor` scrapes them from any worker pod that declares a container port named `engine-http`; see [Scrape Engine Metrics in Sidecar Mode](../../../../kubernetes/operations/observability.mdx#scrape-engine-metrics-in-sidecar-mode) and [Engine Metrics](../../../../kubernetes/model-deployment/migrate-to-sidecar-backends.md#engine-metrics).
+
 ### Shared Files Between Engine and Sidecar
 
 The sidecar loads the tokenizer and chat template itself. Where it finds them

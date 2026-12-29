@@ -227,6 +227,7 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         assert sampling["repetition_penalty"] == 1.0
         assert sampling["seed"] is None
         assert sampling["logit_bias"] is None
+        assert "watermarking" not in sampling
 
     @pytest.mark.core
     @pytest.mark.parametrize(
@@ -498,6 +499,7 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
             "frequency_penalty": 0.2,
             "repetition_penalty": 1.1,
             "seed": 42,
+            "watermarking": False,
             "n": 1,
         }
         result = _build_dynamo_preproc(request, [1], "test", None)
@@ -510,6 +512,7 @@ class TestBuildDynamoPreproc:  # FRONTEND.7 — worker subprocess preproc constr
         assert sampling["frequency_penalty"] == 0.2
         assert sampling["repetition_penalty"] == 1.1
         assert sampling["seed"] == 42
+        assert sampling["watermarking"] is False
 
     def test_guided_decoding_passthrough(self):
         result = _build_dynamo_preproc(
@@ -933,6 +936,27 @@ class TestConvertTools:  # FRONTEND.3 — OpenAI tool schema → SGLang Tool/Fun
 # ---------------------------------------------------------------------------
 
 
+class _ByteTokenizer:
+    """Decode each token as one byte to exercise split UTF-8 sequences."""
+
+    def decode(self, token_ids, *, skip_special_tokens=False):
+        del skip_special_tokens
+        return bytes(token_ids).decode("utf-8", errors="replace")
+
+
+def _assembled_tool_calls(delta):
+    fragments = {}
+    deltas = delta if isinstance(delta, list) else [delta]
+    for call in (call for item in deltas for call in item.get("tool_calls") or []):
+        target = fragments.setdefault(call["index"], {"name": [], "arguments": []})
+        target["name"].append(call["function"].get("name") or "")
+        target["arguments"].append(call["function"].get("arguments") or "")
+    return {
+        index: {field: "".join(parts) for field, parts in call.items()}
+        for index, call in fragments.items()
+    }
+
+
 class TestCreateParsers:  # FRONTEND.2 — tool/reasoning parser dispatch
     """Test parser creation logic."""
 
@@ -1068,6 +1092,251 @@ class TestCreateParsers:  # FRONTEND.2 — tool/reasoning parser dispatch
 
         assert tcp.tool_call_parser == "minimax-m3"
         assert rp.model_type == "minimax-m3"
+
+    @pytest.mark.parametrize(
+        (
+            "request_payload",
+            "tool_call_parser_name",
+            "force_reasoning",
+            "guided_decoding",
+            "expected_active",
+        ),
+        [
+            (
+                {
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                        }
+                    ],
+                    "tool_choice": "auto",
+                },
+                "muse",
+                False,
+                None,
+                True,
+            ),
+            (
+                {
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                        }
+                    ],
+                    "tool_choice": "auto",
+                },
+                "qwen",
+                False,
+                None,
+                False,
+            ),
+            (
+                {
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                        }
+                    ],
+                    "tool_choice": "required",
+                },
+                "kimi_k3",
+                True,
+                {"structural_tag": {"type": "structural_tag"}},
+                False,
+            ),
+            (
+                {
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                        }
+                    ],
+                    "tool_choice": "required",
+                },
+                "muse",
+                True,
+                {"json": {"type": "array", "items": {"type": "object"}}},
+                False,
+            ),
+            (
+                {
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "get_weather",
+                                "parameters": {"type": "object", "properties": {}},
+                            },
+                        }
+                    ],
+                    "tool_choice": "none",
+                },
+                "muse",
+                False,
+                None,
+                False,
+            ),
+            ({}, "muse", False, None, False),
+        ],
+    )
+    def test_tool_call_parser_active_forwarded_to_reasoning_parser(
+        self,
+        monkeypatch,
+        request_payload,
+        tool_call_parser_name,
+        force_reasoning,
+        guided_decoding,
+        expected_active,
+    ):
+        class _RecordingReasoningParser:
+            def __init__(
+                self,
+                *,
+                model_type,
+                stream_reasoning,
+                force_reasoning,
+                tool_call_parser_active=False,
+            ):
+                self.model_type = model_type
+                self.stream_reasoning = stream_reasoning
+                self.force_reasoning = force_reasoning
+                self.tool_call_parser_active = tool_call_parser_active
+
+        monkeypatch.setattr(
+            sglang_prepost_module,
+            "ReasoningParser",
+            _RecordingReasoningParser,
+        )
+
+        _, rp = create_parsers(
+            request_payload,
+            tool_call_parser_name=tool_call_parser_name,
+            reasoning_parser_name="muse",
+            force_reasoning=force_reasoning,
+            guided_decoding=guided_decoding,
+        )
+        assert rp is not None
+        assert rp.tool_call_parser_active is expected_active
+
+    @pytest.mark.parametrize("chunk_size", [None, 7])
+    def test_muse_reasoning_and_tool_call_handoff(self, chunk_size):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            }
+        ]
+        raw = (
+            " to=self<|message|>Need weather<|eom|>"
+            "<|start|>assistant to=user<|message|>Checking Paris<|eom|>"
+            "<|start|>assistant to=get_weather<|message|>"
+            "<atem:function_calls>\n"
+            '<atem:invoke name="get_weather">\n'
+            '<atem:parameter name="city">Paris</atem:parameter>\n'
+            "</atem:invoke>\n"
+            "</atem:function_calls><|eom|>"
+        )
+        tcp, rp = create_parsers(
+            {"tools": tools, "tool_choice": "auto"},
+            tool_call_parser_name="muse",
+            reasoning_parser_name="muse",
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=_ByteTokenizer(),
+            tool_call_parser=tcp,
+            reasoning_parser=rp,
+        )
+        token_ids = list(raw.encode("utf-8"))
+        step = len(token_ids) if chunk_size is None else chunk_size
+
+        deltas: list[dict] = []
+        finish_reason = None
+
+        for start in range(0, len(token_ids), step):
+            batch = token_ids[start : start + step]
+            is_last = start + step >= len(token_ids)
+            choice = post.process_output(
+                {"token_ids": batch, "finish_reason": "stop" if is_last else None}
+            )
+            if not choice:
+                continue
+            deltas.append(choice.get("delta", {}))
+            if choice.get("finish_reason") is not None:
+                finish_reason = choice["finish_reason"]
+
+        content = "".join(delta.get("content") or "" for delta in deltas)
+        reasoning = "".join(delta.get("reasoning_content") or "" for delta in deltas)
+        tool_calls = _assembled_tool_calls(deltas)
+        assert finish_reason == "tool_calls"
+        assert reasoning == "Need weather"
+        assert content == "Checking Paris"
+        assert "<atem:function_calls>" not in content
+        assert "<|start|>" not in content
+        assert len(tool_calls) == 1
+        assert tool_calls[0]["name"] == "get_weather"
+        assert json.loads(tool_calls[0]["arguments"]) == {"city": "Paris"}
+
+    @pytest.mark.parametrize(
+        ("tool_choice", "tool_call_parser_name"),
+        [("auto", "muse"), ("auto", "qwen"), ("none", "muse")],
+    )
+    def test_muse_plain_answer_has_no_channel_framing(
+        self, tool_choice, tool_call_parser_name
+    ):
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            }
+        ]
+        raw = (
+            " to=self<|message|>Just answer<|eom|>"
+            "<|start|>assistant to=user<|message|>Hello from Paris<|eom|>"
+        )
+        tcp, rp = create_parsers(
+            {"tools": tools, "tool_choice": tool_choice},
+            tool_call_parser_name=tool_call_parser_name,
+            reasoning_parser_name="muse",
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=_ByteTokenizer(),
+            tool_call_parser=tcp,
+            reasoning_parser=rp,
+        )
+        choice = post.process_output(
+            {"token_ids": list(raw.encode("utf-8")), "finish_reason": "stop"}
+        )
+        assert choice is not None
+        assert choice["finish_reason"] == "stop"
+        assert choice["delta"].get("tool_calls") is None
+        assert choice["delta"]["reasoning_content"] == "Just answer"
+        assert choice["delta"]["content"] == "Hello from Paris"
 
 
 def test_normalize_sglang_parser_name_accepts_minimax_m3_aliases():
@@ -5889,12 +6158,7 @@ def test_generator_preserves_decode_options(requested, use_pool, monkeypatch):
 class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
     """Test safe-boundary incremental detokenization."""
 
-    class ByteTokenizer:
-        """Decode each token as one byte to exercise split UTF-8 sequences."""
-
-        def decode(self, token_ids, *, skip_special_tokens):
-            del skip_special_tokens
-            return bytes(token_ids).decode("utf-8", errors="replace")
+    ByteTokenizer = _ByteTokenizer
 
     @pytest.mark.parametrize("batch_size", [512, 7])
     @pytest.mark.parametrize("name", ["lookup", "other_tool"])
@@ -7985,15 +8249,7 @@ def test_tekken_only_tokenizer_renders_responses_native_tools(tekken_only_tokeni
 
 
 class TestGlmNativeOutput:
-    @staticmethod
-    def _assembled(delta):
-        calls = {}
-        deltas = delta if isinstance(delta, list) else [delta]
-        for call in (call for delta in deltas for call in delta.get("tool_calls", [])):
-            target = calls.setdefault(call["index"], {"name": "", "arguments": ""})
-            target["name"] += call["function"].get("name") or ""
-            target["arguments"] += call["function"].get("arguments") or ""
-        return calls
+    _assembled = staticmethod(_assembled_tool_calls)
 
     _MALFORMED_CALL = '<tool_call>bad<arg_key>value</arg_key><arg_value>{"bad":"unfinished</arg_value></tool_call>'
 

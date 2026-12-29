@@ -277,7 +277,10 @@ fn encode_requests(
         ));
     }
     let num_parts = counts.iter().filter(|count| **count > 0).count();
-    let mut media = request.multi_modal_data.unwrap_or_default();
+    let mut media = request
+        .multi_modal_data
+        .map(Arc::unwrap_or_clone)
+        .unwrap_or_default();
     let mut parts = Vec::with_capacity(num_parts);
     let mut requests = Vec::with_capacity(num_parts);
     for modality in Modality::ALL {
@@ -772,7 +775,7 @@ mod tests {
             .stop_conditions(StopConditions::default())
             .build()
             .unwrap();
-        request.multi_modal_data = Some(
+        request.multi_modal_data = Some(Arc::new(
             media
                 .iter()
                 .map(|(key, sources)| {
@@ -783,7 +786,7 @@ mod tests {
                     (key.to_string(), items)
                 })
                 .collect(),
-        );
+        ));
         request
     }
 

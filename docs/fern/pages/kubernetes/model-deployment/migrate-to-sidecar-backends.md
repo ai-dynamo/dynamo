@@ -76,15 +76,17 @@ To find the `vllm-proto` version a vLLM release serves, see the [vLLM release no
 
 ## Engine Metrics
 
-An in-process worker re-exports the engine's metrics on the Dynamo system port, `9090`, so the platform chart's `dynamo-worker` PodMonitor collects them with no extra setup. A sidecar does not, by design: the engine is a stock upstream server, so you scrape it the way you would without Dynamo. Port `9090` on `runtime` serves only Dynamo's own metrics, so the Dynamo Grafana dashboards keep working. Dashboards and alerts you built on engine metric names, such as `vllm:*` or `sglang:*`, go blank until you add the scrape below.
+An in-process worker re-exports the engine's metrics on the Dynamo system port, `9090`, so the platform chart's `dynamo-worker` PodMonitor collects them with no extra setup. A sidecar does not re-export engine metrics: `runtime` serves only Dynamo's own metrics on port `9090`, so the Dynamo Grafana dashboards keep working, while engine-native metrics (`vllm:*`, `sglang:*`) are scraped directly from `main`.
 
-| Engine | Metrics endpoint in gRPC mode |
-|---|---|
-| vLLM | `/metrics` on the engine's HTTP port (`--port`, default `8000`) |
-| SGLang | `/metrics` on the engine's HTTP port (`--port`), with `--enable-metrics` |
-| TensorRT-LLM | None: `--grpc` mode serves no metrics endpoint |
+The platform chart's `dynamo-worker` PodMonitor includes an `engine-http` endpoint by default (`dynamo-operator.dynamo.metrics.podMonitors.engineMetrics=true`), so you do not need a separate `PodMonitor`. Expose a container port named `engine-http` on `main` and make sure the engine's HTTP server binds `0.0.0.0` with `/metrics` enabled:
 
-Prometheus must reach that port from outside the pod. The example SGLang manifests bind `--host 127.0.0.1`, so change it to `0.0.0.0`; this also exposes the engine's HTTP API on the pod IP. For SGLang, add to `main`:
+| Engine | Metrics endpoint in gRPC mode | Required setup on `main` |
+|---|---|---|
+| vLLM | `/metrics` on the engine's HTTP port (`--port`, default `8000`) | Already binds `0.0.0.0`; declare container port `engine-http` on `8000` |
+| SGLang | `/metrics` on the engine's HTTP port (`--port`, e.g. `30000`) | Pass `--host 0.0.0.0` and `--enable-metrics`, and declare container port `engine-http` on `30000` |
+| TensorRT-LLM | None: `--grpc` mode does not yet serve an HTTP `/metrics` endpoint ([TensorRT-LLM#21032](https://github.com/NVIDIA/TensorRT-LLM/issues/21032)) | Omit `engine-http` until an HTTP metrics endpoint is available |
+
+For SGLang, add to `main` (already configured in the single-node manifests under [`lib/sidecar/sglang/deploy/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/sglang/deploy)):
 
 ```yaml
 args:
@@ -94,29 +96,18 @@ args:
 - "30000"
 - --enable-metrics
 ports:
-- name: engine-metrics
+- name: engine-http
   containerPort: 30000
 ```
 
-Then add a PodMonitor for that port:
+For vLLM, the single-node manifests under [`lib/sidecar/vllm/deploy/`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/vllm/deploy) already bind `0.0.0.0` and declare `engine-http` on port `8000`. Binding `0.0.0.0` exposes the engine's full HTTP server on the pod IP, not only `/metrics`; restrict access with a `NetworkPolicy` per [Secure Deployment Guidelines](../../developer-guide/security/secure-deployment-guidelines.md).
 
-```yaml
-apiVersion: monitoring.coreos.com/v1
-kind: PodMonitor
-metadata:
-  name: dynamo-engine
-spec:
-  podMetricsEndpoints:
-  - port: engine-metrics
-    path: /metrics
-  selector:
-    matchExpressions:
-    - key: nvidia.com/dynamo-component-type
-      operator: In
-      values: [worker, decode, prefill]
-```
+In multinode deployments, declare `engine-http` only on pods that serve `/metrics` so Prometheus does not create failing targets:
 
-For vLLM, the example manifests already bind `0.0.0.0`; declare port `8000` and use the same PodMonitor. See [PodMonitors created by the Dynamo chart](../installation/observability.md#podmonitors-created-by-the-dynamo-chart) for what the chart scrapes.
+- **vLLM:** declare `engine-http` on every pod in single-node and hybrid multi-node DP (each rank labels its series with `engine`), and on the leader only in multi-node TP (followers run `--headless` with no HTTP server).
+- **SGLang:** declare `engine-http` on the leader, and on a follower only after checking that it answers `/metrics`.
+
+See [Scrape Engine Metrics in Sidecar Mode](../operations/observability.mdx#scrape-engine-metrics-in-sidecar-mode) for relabeled dimensions, verification queries, and chart options, and [PodMonitors created by the Dynamo chart](../installation/observability.md#podmonitors-created-by-the-dynamo-chart) for the full list of chart endpoints.
 
 ## Model Files
 

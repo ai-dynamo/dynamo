@@ -23,7 +23,7 @@ use dynamo_runtime::{
 use dynamo_scheduler::host::PrefillLoadEstimator;
 
 use crate::WorkerSet;
-use crate::types::experimental::actions::{ActionFrame, ActionResponse};
+use crate::types::experimental::frames::{Frame, FrameResponse};
 use crate::types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent};
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
@@ -1234,13 +1234,12 @@ impl ModelWatcher {
 
             if card.model_type.supports_actions() {
                 // `Text` is overloaded for Actions too; frames pass through opaque.
-                let action_router =
-                    PushRouter::<ActionFrame, ActionResponse>::from_client_with_options(
-                        client.clone(),
-                        router_config.router_mode,
-                        dynamo_router_host::plugins::push_router_options(),
-                    )
-                    .await?;
+                let action_router = PushRouter::<Frame, FrameResponse>::from_client_with_options(
+                    client.clone(),
+                    router_config.router_mode,
+                    dynamo_router_host::plugins::push_router_options(),
+                )
+                .await?;
                 worker_set.action_engine = Some(Arc::new(action_router));
             }
 

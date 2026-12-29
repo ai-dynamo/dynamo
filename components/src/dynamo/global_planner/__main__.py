@@ -155,18 +155,15 @@ async def main(runtime: DistributedRuntime, config: GlobalPlannerConfig):
         status_endpoint = runtime.endpoint(
             f"{namespace}.GlobalPlanner.allocation_status"
         )
-        operations.extend(
-            [
-                status_endpoint.serve_endpoint(managed_handler.allocation_status),
-                controller.run(),
-            ]
+        operations.append(
+            status_endpoint.serve_endpoint(managed_handler.allocation_status)
         )
-    # Cancel the remaining operations when any one fails, so a stopped
-    # controller never leaves endpoints accepting demand it cannot serve.
-    tasks = [asyncio.ensure_future(operation) for operation in operations]
-    # controller.run() is the last operation; the rest serve endpoints.
-    controller_task = tasks[-1] if controller is not None else None
-    serve_tasks = [task for task in tasks if task is not controller_task]
+    serve_tasks = [asyncio.ensure_future(operation) for operation in operations]
+    tasks = list(serve_tasks)
+    controller_task = None
+    if controller is not None:
+        controller_task = asyncio.ensure_future(controller.run())
+        tasks.append(controller_task)
 
     # Nothing else in the process handles SIGTERM, and as container PID 1 a
     # signal without a handler is dropped, so the pod would run until SIGKILL.
@@ -194,14 +191,17 @@ async def main(runtime: DistributedRuntime, config: GlobalPlannerConfig):
                 "Cannot install a GlobalPlanner %s handler: %s", sig.name, exc
             )
 
-    operations_done = asyncio.gather(*tasks)
+    endpoints_done = asyncio.gather(*serve_tasks)
     stop_requested = asyncio.ensure_future(stop.wait())
-    waiters: set[asyncio.Future[Any]] = {operations_done, stop_requested}
+    waiters: set[asyncio.Future[Any]] = {endpoints_done, stop_requested}
+    if controller_task is not None:
+        waiters.add(controller_task)
     try:
-        await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-        # The signal cancels the controller, which also ends operations_done.
+        done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
         if not stop.is_set():
-            await operations_done
+            for finished in (controller_task, endpoints_done):
+                if finished in done and not finished.cancelled():
+                    finished.result()
             return
         # Let the controller stop before the endpoints; an in-flight
         # Kubernetes call is bounded by its HTTP timeout.
@@ -223,14 +223,12 @@ async def main(runtime: DistributedRuntime, config: GlobalPlannerConfig):
         logger.info("GlobalPlanner stopped")
     finally:
         stop_requested.cancel()
-        operations_done.cancel()
+        endpoints_done.cancel()
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        # After a signal, cancelling the controller ends the gather with
-        # CancelledError; mark it retrieved so asyncio does not log it.
-        if operations_done.done() and not operations_done.cancelled():
-            operations_done.exception()
+        await asyncio.gather(
+            stop_requested, endpoints_done, *tasks, return_exceptions=True
+        )
         for sig in installed:
             loop.remove_signal_handler(sig)
 

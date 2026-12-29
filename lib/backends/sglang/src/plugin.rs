@@ -152,6 +152,7 @@ mod tests {
             connect_attempt_timeout: Duration::from_secs(7),
             retry_interval: Duration::from_secs(2),
             startup_deadline: Duration::from_secs(11),
+            ..GrpcTransportConfig::default()
         };
         options.bootstrap_host = Some("prefill.example".to_string());
         options.native_http_max_event_bytes = NonZeroUsize::new(4096).unwrap();

@@ -295,6 +295,19 @@ admission and fails reconciliation with a message that contains
 **Existing deployments:** An LPX workload that the old operator created does not continue across
 this upgrade. Step 2 removes it before the upgrade, and step 5 creates it again.
 
+##### Configure NIXL telemetry on the engine container
+
+For workloads created by operator 1.9.0 or later, the operator leaves NIXL telemetry
+to the engine and skips SGLang exporter validation and rank port declarations.
+To export Prometheus metrics, set `NIXL_TELEMETRY_ENABLE=y`,
+`NIXL_TELEMETRY_EXPORTER=prometheus` and `NIXL_TELEMETRY_PROMETHEUS_PORT=19090`
+on the engine container. Declare port `nixl` at 19090 and each additional SGLang
+rank port (`nixl-1` at 19091 and so on) for the `dynamo-worker` PodMonitor.
+The NIXL fallback port 9090 conflicts with the Dynamo system port.
+
+Earlier or unknown operator origins retain the existing defaults and port declarations.
+An operator upgrade alone leaves their pod templates unchanged.
+
 #### Dependency compatibility
 
 ##### Snapshot 0.3.2
