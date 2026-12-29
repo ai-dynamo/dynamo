@@ -221,6 +221,17 @@ impl ImageRoutingProcessor {
         Ok(())
     }
 
+    /// Whether the worker's KV events give the image hash to a block that holds
+    /// only fixed tokens of the image's expansion, such as Nemotron's </img>.
+    pub(crate) fn tags_fixed_token_blocks(&self) -> bool {
+        match &self.planner {
+            Planner::NemotronVl(_) => true,
+            // Not checked against engine KV events yet. Gemma 4, Pixtral and
+            // Llama 4 family expansions also hold fixed tokens.
+            Planner::Family(_) | Planner::KimiK3(_) => false,
+        }
+    }
+
     pub(crate) fn supports_generate_image_routing(&self) -> bool {
         match &self.planner {
             Planner::Family(_) => true,

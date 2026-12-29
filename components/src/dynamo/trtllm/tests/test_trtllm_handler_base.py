@@ -119,6 +119,7 @@ class TestOverrideSamplingParams:
             "sampling_options": {
                 "temperature": None,
                 "top_p": None,
+                "watermarking": None,
             }
         }
 
@@ -175,6 +176,12 @@ class TestOverrideSamplingParams:
 
         with pytest.raises(InvalidArgument, match="logit_bias"):
             HandlerBase._override_sampling_params(sampling_params, request)
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_unsupported_watermarking_is_rejected(self, enabled):
+        request = {"sampling_options": {"watermarking": enabled}}
+        with pytest.raises(InvalidArgument, match="watermarking"):
+            HandlerBase._override_sampling_params(MockSamplingParams(), request)
 
     def test_unknown_attributes_raise_error(self):
         """Test that unknown attributes raise a TypeError.
@@ -2149,7 +2156,10 @@ class TestGenerateLocally:
             async for _ in handler.generate_locally(request, self._make_context()):
                 pass
 
-        assert str(exc_info.value) == str(error)
+        public_message = str(exc_info.value)
+        assert public_message == "Invalid structured-output constraint"
+        for private in ("/project/", ".cc:", "Stack trace"):
+            assert private not in public_message
         assert exc_info.value.__cause__ is error
         handler._initiate_shutdown.assert_not_awaited()
 

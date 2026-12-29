@@ -120,7 +120,14 @@ impl WorkerInfo {
         self.capacity.total_kv_blocks()
     }
 
-    /// Both advertised values, as a fullness check takes them.
+    /// Maximum concurrent sequences the worker advertises for this rank, when
+    /// reported: capacity, not free slots.
+    #[inline]
+    pub fn max_num_seqs(&self) -> Option<u64> {
+        self.capacity.max_num_seqs()
+    }
+
+    /// Advertised capacity values, as a fullness check takes them.
     #[inline]
     pub fn capacity(&self) -> WorkerCapacity {
         self.capacity

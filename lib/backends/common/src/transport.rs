@@ -19,6 +19,7 @@ mod status;
 
 #[cfg(feature = "tonic-v14")]
 pub mod v14 {
+    use prost_v14 as prost;
     use tonic_v14 as tonic;
 
     pub use super::status::status_to_dynamo_v14 as status_to_dynamo;
@@ -46,12 +47,23 @@ pub use json::{json_to_struct, struct_to_json};
 pub use json::{json_to_struct_v14, struct_to_json_v14};
 pub use pool::{
     DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcChannelPool, format_error_chain, lazy_channel,
-    startup_deadline,
+    response_status, startup_deadline,
 };
 pub use prompt_codec::{PromptField, encode_prompt_request, generate_stream};
 pub use status::{
     cancelled, is_broken_stream, protocol_error, status_to_dynamo, stream_status_to_dynamo,
 };
+
+// A tonic encode failure can reset the stream and look like a disconnected
+// worker. Reject oversized requests before opening the RPC.
+fn check_encoded_size(size: usize, limit: usize) -> Result<(), String> {
+    if size > limit {
+        return Err(format!(
+            "request of {size} bytes exceeds the {limit}-byte limit"
+        ));
+    }
+    Ok(())
+}
 
 const DEFAULT_GRPC_CONNECT_ATTEMPT_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_GRPC_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(32).unwrap();
@@ -64,6 +76,8 @@ const DEFAULT_GRPC_STARTUP_DEADLINE_SECS: u64 = 1800;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GrpcTransportConfig {
+    /// Serialized engine message limit in either direction, including Triton HTTP bodies.
+    pub max_message_size_bytes: NonZeroUsize,
     pub connections: NonZeroUsize,
     #[serde(
         rename = "connect_attempt_timeout_secs",
@@ -109,6 +123,8 @@ impl GrpcTransportConfig {
 impl Default for GrpcTransportConfig {
     fn default() -> Self {
         Self {
+            max_message_size_bytes: dynamo_runtime::config::env_config::max_request_size()
+                .unwrap_or(NonZeroUsize::new(DEFAULT_MAX_GRPC_MESSAGE_SIZE).unwrap()),
             connections: DEFAULT_GRPC_CONNECTIONS,
             connect_attempt_timeout: Duration::from_secs(DEFAULT_GRPC_CONNECT_ATTEMPT_TIMEOUT_SECS),
             retry_interval: Duration::from_secs(DEFAULT_GRPC_RETRY_INTERVAL_SECS),

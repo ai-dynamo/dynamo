@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::generate_format::{ClientCodec, Encoded, SglangFormat};
+use crate::generate_format::{ClientCodec, Encoded, RESPONSE_KEY, SglangFormat};
 use axum::http::{HeaderMap, StatusCode};
 use dynamo_generate_format::*;
 use serde_json::{Value, json};
@@ -22,6 +22,69 @@ impl ClientCodec for Wrapped {
     }
     fn error_body(&self, message: &str) -> Value {
         json!({"failure": message})
+    }
+}
+
+#[test]
+fn native_exchange_sanitizes_compiler_aborts_in_streams_and_unary_responses() {
+    let diagnostic = format!(
+        "{}[04:33:48] /source tree/compiler.cc:12: invalid schema\nStack trace: private",
+        "x".repeat(8192)
+    );
+    for stream in [false, true] {
+        for (status, message, public) in [
+            (
+                400,
+                diagnostic.as_str(),
+                "Invalid structured-output constraint",
+            ),
+            (
+                400,
+                "Token ID 999999 is out of vocabulary",
+                "Token ID 999999 is out of vocabulary",
+            ),
+            (500, diagnostic.as_str(), diagnostic.as_str()),
+        ] {
+            let body = json!({
+                "input_ids": [1], "sampling_params": {"max_new_tokens": 2}, "stream": stream,
+            })
+            .to_string();
+            let opened = SglangFormat::native()
+                .open(ClientRequest {
+                    body: body.as_bytes(),
+                    headers: &HeaderMap::from_iter([(
+                        axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static("application/json"),
+                    )]),
+                    default_request_id: "public",
+                })
+                .unwrap();
+            let mut bound = (opened.bind)(&crate::generate_format::testkit::worker()).unwrap();
+            let response = json!({"output_ids": [], "text": "", "meta_info": {
+                "finish_reason": {"type": "abort", "status_code": status,
+                    "err_type": "BadRequestError", "message": message},
+                "custom_metadata": {"score": 7},
+            }});
+            let mut expected = response.clone();
+            expected["meta_info"]["finish_reason"]["message"] = json!(public);
+            let output = dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput {
+                engine_data: Some(Box::new(json!({RESPONSE_KEY: response}))),
+                ..Default::default()
+            };
+            let mut emitted = Vec::new();
+            bound
+                .exchange
+                .chunk(output, false, &mut |value| emitted.push(value.clone()))
+                .unwrap();
+            let finished = bound.exchange.finish().unwrap();
+            if stream {
+                assert_eq!(emitted, [expected]);
+                assert!(finished.is_none());
+            } else {
+                assert!(emitted.is_empty());
+                assert_eq!(finished, Some(expected));
+            }
+        }
     }
 }
 

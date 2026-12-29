@@ -178,6 +178,11 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         apt \
         apt-utils \
         ca-certificates \
+        dbus \
+        dbus-bin \
+        dbus-daemon \
+        dbus-session-bus-common \
+        dbus-system-bus-common \
         dirmngr \
         gnupg \
         gnupg-utils \
@@ -190,10 +195,16 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         keyboxd \
         libapt-pkg6.0t64 \
         libbrotli1 \
+        libc-bin \
+        libc-dev-bin \
+        libc6 \
+        libc6-dev \
+        libdbus-1-3 \
         libglib2.0-0t64 \
         libgnutls30t64 \
         libperl5.38t64 \
         libssl3t64 \
+        locales \
         openssh-client \
         openssh-server \
         openssh-sftp-server \
@@ -315,7 +326,6 @@ RUN --mount=type=cache,id=uv-root-{{ context.dynamo.uv_version }},target=/root/.
     # Dynamo's own wheels — --no-deps preserves upstream's solve.
     uv pip install --no-deps /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl && \
     uv pip install --no-deps /opt/dynamo/wheelhouse/ai_dynamo*any.whl && \
-    uv pip install --no-deps /opt/dynamo/wheelhouse/aisim-*.whl && \
     \
     # Third-party deps Dynamo wheels declare but upstream lacks. The
     # requirements.trtllm.txt file itself carries a `--no-binary imageio-ffmpeg`
@@ -534,6 +544,12 @@ RUN --mount=type=bind,from=workspace_files,source=/workspace_src,target=/tmp/wor
     echo 'cat /opt/dynamo/.launch_screen' >> /etc/bash.bashrc
 
 WORKDIR /workspace
+
+{% if target not in ("dev", "local-dev") %}
+{% set aisim_python = "python3" %}
+{% set aisim_installer = "python3 -m pip install --no-cache-dir" %}
+{% include "templates/aisim_install.Dockerfile" %}
+{% endif %}
 
 USER dynamo
 

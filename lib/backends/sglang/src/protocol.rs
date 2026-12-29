@@ -223,7 +223,7 @@ pub(crate) fn build_generate_request(
 /// each list keeps the request order.
 fn media_data(request: &PreprocessedRequest) -> Result<[Option<pb::MediaInput>; 3], DynamoError> {
     let (mut image_data, mut video_data, mut audio_data) = (Vec::new(), Vec::new(), Vec::new());
-    for (key, items) in request.multi_modal_data.iter().flatten() {
+    for (key, items) in request.multi_modal_data.as_deref().into_iter().flatten() {
         let data = match key.as_str() {
             IMAGE_URL_KEY => &mut image_data,
             VIDEO_URL_KEY => &mut video_data,
@@ -642,6 +642,11 @@ pub(crate) fn validate_request(request: &PreprocessedRequest) -> Result<(), Dyna
     if request.sampling_options.n.unwrap_or(1) != 1 {
         return Err(client::invalid_request(
             "n must be 1 for the SGLang sidecar",
+        ));
+    }
+    if request.sampling_options.watermarking.is_some() {
+        return Err(client::invalid_request(
+            "watermarking is not supported by the SGLang sidecar",
         ));
     }
     if request.sampling_options.best_of.unwrap_or(1) != 1 {

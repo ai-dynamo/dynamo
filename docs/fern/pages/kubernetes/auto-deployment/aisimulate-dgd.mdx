@@ -99,7 +99,7 @@ dgd:
   generator: aic
   format: manifest
   output_file: deployment.yaml
-  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
   num_gpus_per_node: 8
 ```
 
@@ -164,7 +164,7 @@ aisimulate recommend \
 
 Review the selected worker replicas, GPU requests, model arguments, runtime image, and namespace
 in `generated/deployment.yaml`. Add cluster-specific configuration such as model-cache volumes,
-credentials, or scheduling constraints where required; see [Deploy with DGD](../model-deployment/deploy-with-dgd.md).
+scheduling constraints, or [Hugging Face credentials](../../developer-guide/security/secure-deployment-guidelines.md#hugging-face-credentials) where required. See [Deploy with DGD](../model-deployment/deploy-with-dgd.md).
 
 Create the example namespace if it does not exist, then ask the API server to validate the manifest:
 
@@ -197,7 +197,7 @@ dgd:
   namespace: inference
   format: kustomize
   output_dir: deployment
-  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
   num_gpus_per_node: 8
 ```
 
@@ -227,7 +227,7 @@ dgd:
   namespace: inference
   format: manifest
   output_file: candidate-{index}.yaml
-  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
   num_gpus_per_node: 8
 ```
 

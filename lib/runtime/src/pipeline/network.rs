@@ -8,7 +8,6 @@
 //! - TCP with length-prefixed protocol for high-performance scenarios
 //! - NATS for legacy/messaging-based deployments
 
-pub mod codec;
 pub mod egress;
 pub mod ingress;
 pub mod manager;
@@ -17,14 +16,16 @@ pub mod tcp;
 mod tombstones;
 pub mod velo_response;
 
-use crate::error::{DynamoError, ErrorType};
+use crate::error::DynamoError;
 use crate::traits::DistributedRuntimeProvider;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
 use async_trait::async_trait;
 use bytes::Bytes;
-use codec::{TwoPartCodec, TwoPartMessage, TwoPartMessageType};
+#[cfg(test)]
+use codec::TwoPartMessage;
+use codec::{TwoPartCodec, TwoPartMessageType};
 use derive_builder::Builder;
 use futures::StreamExt;
 // io::Cursor, TryStreamExt
@@ -40,374 +41,19 @@ use crate::protocols::maybe_error::MaybeError;
 use crate::telemetry::LifecycleOperationRole;
 use ingress::push_handler::WorkHandlerMetrics;
 
-/// Shared default maximum TCP message size across request-plane components.
-pub(crate) const DEFAULT_TCP_MAX_MESSAGE_SIZE: usize = 32 * 1024 * 1024;
-
-/// Prefix a request-plane server writes on the request connection to reject a request it cannot
-/// serve. The client matches on it to classify the reply as a rejection rather than the success
-/// ACK; anything it does not recognise is read as the ACK and it waits for a response stream.
-/// Both ends must use this constant.
-pub(crate) const ACK_UNAVAILABLE_PREFIX: &str = "Server unavailable:";
-
-static REQUEST_PLANE_PAYLOAD_CODEC: OnceLock<RequestPlanePayloadCodec> = OnceLock::new();
-static RESPONSE_PLANE_MODE: OnceLock<ResponsePlaneMode> = OnceLock::new();
-
-/// Process-wide response transport. Frontends and workers must use the same mode.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ResponsePlaneMode {
-    #[default]
-    Tcp,
-    Quic,
-    Velo,
-}
-
-impl ResponsePlaneMode {
-    pub fn configured() -> Result<Self> {
-        if let Some(mode) = RESPONSE_PLANE_MODE.get() {
-            return Ok(*mode);
-        }
-        use crate::config::environment_names::response_plane::DYN_RESPONSE_PLANE;
-        let value = std::env::var(DYN_RESPONSE_PLANE).ok();
-        let tls_settings = velo_response::tcp_tls_settings();
-        let mode = Self::from_config_value(value.as_deref())?.tcp_if_tls_set(&tls_settings);
-        Ok(*RESPONSE_PLANE_MODE.get_or_init(|| {
-            if Self::default_change_applies(value.as_deref(), &tls_settings) {
-                tracing::warn!(
-                    "The default response plane changes from tcp to velo in Dynamo v2.0.0. \
-                     {DYN_RESPONSE_PLANE} is unset, so this process uses tcp. To keep tcp, \
-                     set {DYN_RESPONSE_PLANE}=tcp (or --response-plane tcp) on frontends and \
-                     workers; to switch now, set it to velo on both."
-                );
-            }
-            mode
-        }))
-    }
-
-    /// Whether this process uses the tcp default that becomes velo in v2.0.0.
-    /// Under TLS the new default falls back to tcp, so nothing changes there.
-    fn default_change_applies(value: Option<&str>, tls_settings: &[&str]) -> bool {
-        value.is_none() && tls_settings.is_empty()
-    }
-
-    fn from_config_value(value: Option<&str>) -> Result<Self> {
-        match value {
-            None => Ok(Self::default()),
-            Some("tcp") => Ok(Self::Tcp),
-            Some("quic") => Ok(Self::Quic),
-            Some("velo") => Ok(Self::Velo),
-            Some(other) => anyhow::bail!(
-                "invalid {} value '{other}'; expected 'tcp', 'quic', or 'velo'",
-                crate::config::environment_names::response_plane::DYN_RESPONSE_PLANE
-            ),
-        }
-    }
-
-    /// Velo has no TLS, so a Velo selection gives way to tcp while any
-    /// `DYN_TCP_TLS_*` setting is present.
-    pub(crate) fn tcp_under_tls(self) -> Self {
-        self.tcp_if_tls_set(&velo_response::tcp_tls_settings())
-    }
-
-    fn tcp_if_tls_set(self, tls_settings: &[&str]) -> Self {
-        if self != Self::Velo || tls_settings.is_empty() {
-            return self;
-        }
-        // A process can build many runtimes, so warn once.
-        static WARNED: std::sync::Once = std::sync::Once::new();
-        WARNED.call_once(|| {
-            tracing::warn!(
-                "{} is set and the Velo response plane has no TLS; using the tcp response plane",
-                tls_settings.join(", ")
-            );
-        });
-        Self::Tcp
-    }
-
-    pub fn from_transport_name(transport: &str) -> Result<Self> {
-        match transport {
-            "tcp_server" => Ok(Self::Tcp),
-            quic_response::TRANSPORT_NAME => Ok(Self::Quic),
-            velo_response::TRANSPORT_NAME => Ok(Self::Velo),
-            other => anyhow::bail!("unsupported response transport '{other}'"),
-        }
-    }
-
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Tcp => "tcp",
-            Self::Quic => "quic",
-            Self::Velo => "velo",
-        }
-    }
-}
-
-crate::env_config! {
-    /// Read the configured TCP max message size once and share it across client,
-    /// server, and zero-copy decoder code paths.
-    pub(crate) fn get_tcp_max_message_size() -> usize =
-        crate::config::environment_names::request_plane::DYN_TCP_MAX_MESSAGE_SIZE,
-        default = DEFAULT_TCP_MAX_MESSAGE_SIZE;
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RequestPlanePayloadCodec {
-    /// The serde default deliberately remains JSON for wire compatibility with
-    /// control messages produced before the payload codec field existed.
-    #[default]
-    Json,
-    Msgpack,
-}
-
-impl RequestPlanePayloadCodec {
-    pub fn configured() -> Self {
-        *REQUEST_PLANE_PAYLOAD_CODEC.get_or_init(Self::from_env)
-    }
-
-    fn from_env() -> Self {
-        let value =
-            std::env::var(crate::config::environment_names::request_plane::DYN_REQUEST_PLANE_CODEC)
-                .ok();
-        Self::from_config_value(value.as_deref())
-    }
-
-    fn from_config_value(value: Option<&str>) -> Self {
-        match value {
-            None | Some("") | Some("msgpack") => Self::Msgpack,
-            Some("json") => Self::Json,
-            Some(other) => {
-                tracing::warn!(
-                    env_var =
-                        crate::config::environment_names::request_plane::DYN_REQUEST_PLANE_CODEC,
-                    value = other,
-                    "invalid request plane payload codec, defaulting to msgpack"
-                );
-                Self::Msgpack
-            }
-        }
-    }
-
-    pub fn name(&self) -> &'static str {
-        match self {
-            Self::Json => "json",
-            Self::Msgpack => "msgpack",
-        }
-    }
-
-    pub fn encode<T: Serialize>(&self, value: &T) -> Result<Vec<u8>> {
-        match self {
-            Self::Json => Ok(serde_json::to_vec(value)?),
-            Self::Msgpack => Ok(rmp_serde::to_vec_named(value)?),
-        }
-    }
-
-    /// Encode into a caller-owned writer, so a hot path can reuse one buffer
-    /// across frames instead of allocating per frame.
-    ///
-    /// Emits the same bytes as [`Self::encode`], which
-    /// `encode_into_matches_encode_byte_for_byte` pins for both codecs.
-    pub fn encode_into<T, W>(&self, value: &T, writer: &mut W) -> Result<()>
-    where
-        T: Serialize + ?Sized,
-        W: std::io::Write,
-    {
-        match self {
-            Self::Json => Ok(serde_json::to_writer(writer, value)?),
-            Self::Msgpack => Ok(rmp_serde::encode::write_named(writer, value)?),
-        }
-    }
-
-    pub fn decode<T: DeserializeOwned>(&self, bytes: &[u8]) -> Result<T> {
-        match self {
-            Self::Json => Ok(serde_json::from_slice(bytes)?),
-            Self::Msgpack => Ok(rmp_serde::from_slice(bytes)?),
-        }
-    }
-}
-
-/// Starting capacity for a buffer that one response frame is encoded into.
-///
-/// Matches `serde_json::to_vec`'s own default so msgpack — which otherwise
-/// starts at zero — stops regrowing its buffer on every streamed frame.
-pub const RESPONSE_ENCODE_CAPACITY_HINT: usize = 128;
+pub use dynamo_planes::response::ResponsePlaneMode;
+pub(crate) use dynamo_planes::{
+    ACK_REQUEST_TOO_LARGE_PREFIX, ACK_UNAVAILABLE_PREFIX, RequestControlMessage, RequestType,
+    ResponseType,
+};
+pub use dynamo_planes::{
+    ConnectionInfo, ControlMessage, DEFAULT_SEND_BUFFER_COUNT, RESPONSE_ENCODE_CAPACITY_HINT,
+    RequestPlanePayloadCodec, ResponseStreamPrologue, StreamPrologueError, StreamSender,
+    StreamType, WorkQueueConsumer, codec,
+};
 
 pub trait Codable: PipelineIO + Serialize + for<'de> Deserialize<'de> {}
 impl<T: PipelineIO + Serialize + for<'de> Deserialize<'de>> Codable for T {}
-
-/// `WorkQueueConsumer` is a generic interface for a work queue that can be used to send and receive
-#[async_trait]
-pub trait WorkQueueConsumer {
-    async fn dequeue(&self) -> Result<Bytes, String>;
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamType {
-    Request,
-    Response,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum RequestType {
-    SingleIn,
-    ManyIn,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ResponseType {
-    SingleOut,
-    ManyOut,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct RequestControlMessage {
-    pub(crate) id: String,
-    pub(crate) request_type: RequestType,
-    pub(crate) response_type: ResponseType,
-    #[serde(default)]
-    pub(crate) payload_codec: RequestPlanePayloadCodec,
-    pub(crate) connection_info: ConnectionInfo,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub(crate) metadata: std::collections::BTreeMap<String, String>,
-    /// Wall-clock send timestamp (nanos since UNIX epoch) for transport latency breakdown.
-    /// Uses `SystemTime` so accuracy depends on NTP sync between frontend and backend hosts.
-    /// Reliable for single-machine profiling; treat cross-host values as approximate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) frontend_send_ts_ns: Option<u64>,
-    /// For bidirectional dispatch (`request_type == ManyIn`): connection info the
-    /// worker dials back to in order to receive subsequent request frames. `None`
-    /// for the unary path, which is the wire-compatible default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) request_stream_connection_info: Option<ConnectionInfo>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ControlMessage {
-    Stop,
-    Kill,
-    Sentinel,
-}
-
-/// This is the first message in a `ResponseStream`. This is not a message that gets process
-/// by the general pipeline, but is a control message that is awaited before the
-/// [`AsyncEngine::generate`] method is allowed to return.
-///
-/// If an error is present, the [`AsyncEngine::generate`] method will return the error instead
-/// of returning the `ResponseStream`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ResponseStreamPrologue {
-    error: Option<String>,
-
-    /// The same failure as `error`, but keeping the worker's
-    /// [`crate::error::ErrorType`] instead of only its display text, so the
-    /// frontend can classify a
-    /// pre-stream failure (for example, a backend refusing a request it can
-    /// never serve) rather than guessing from a message.
-    ///
-    /// `Option` plus `#[serde(default)]` is a compatibility requirement, not a
-    /// convenience: worker and frontend are deployed independently, so during a
-    /// rolling upgrade an old worker sends a prologue without this field and a
-    /// new worker sends one an old frontend does not know. A required field
-    /// would break the handshake in both directions; an absent field or unrecognized legacy
-    /// `error_type` decodes to `None` and the frontend falls back to the untyped behavior.
-    /// A payload with the semantic `class` field uses `DynamoError`'s fail-closed policy.
-    #[serde(
-        default,
-        deserialize_with = "deserialize_typed_error",
-        skip_serializing_if = "Option::is_none"
-    )]
-    typed_error: Option<DynamoError>,
-}
-
-fn deserialize_typed_error<'de, D>(deserializer: D) -> Result<Option<DynamoError>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let typed_error = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(typed_error.and_then(|typed_error| {
-        // The legacy enum decoder rejected future variants. ErrorClass is tolerant, so
-        // compare the raw value with its canonical round trip to preserve that fallback.
-        if typed_error.get("class").is_none()
-            && let Some(wire_error_type) = typed_error.get("error_type")
-        {
-            let round_trip = serde_json::from_value::<ErrorType>(wire_error_type.clone())
-                .ok()
-                .and_then(|error_type| serde_json::to_value(error_type).ok());
-            if round_trip.as_ref() != Some(wire_error_type) {
-                return None;
-            }
-        }
-        serde_json::from_value(typed_error).ok()
-    }))
-}
-
-/// A pre-stream failure as it reaches the requesting side of the transport.
-///
-/// `message` is the display text the prologue has always carried.
-/// `typed_error` is the worker's own [`DynamoError`] when the worker was new
-/// enough to send one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StreamPrologueError {
-    pub message: String,
-    pub typed_error: Option<DynamoError>,
-}
-
-impl StreamPrologueError {
-    /// A failure detected by the transport itself, with no worker error behind it.
-    pub fn from_message(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            typed_error: None,
-        }
-    }
-
-    /// A worker failure, keeping the display text the prologue has always
-    /// carried alongside the worker's typed error.
-    pub fn new(message: impl Into<String>, typed_error: DynamoError) -> Self {
-        Self {
-            message: message.into(),
-            typed_error: Some(typed_error),
-        }
-    }
-}
-
-impl std::fmt::Display for StreamPrologueError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-/// Derefs to the message so code written against the previous `String` error
-/// keeps working: `err.contains(..)`, `err.len()`, `&err[..]` all still resolve.
-/// Only an explicit `String` type annotation or signature needs updating.
-impl std::ops::Deref for StreamPrologueError {
-    type Target = str;
-
-    fn deref(&self) -> &Self::Target {
-        &self.message
-    }
-}
-
-impl AsRef<str> for StreamPrologueError {
-    fn as_ref(&self) -> &str {
-        &self.message
-    }
-}
-
-impl From<String> for StreamPrologueError {
-    fn from(message: String) -> Self {
-        Self::from_message(message)
-    }
-}
-
-impl From<&str> for StreamPrologueError {
-    fn from(message: &str) -> Self {
-        Self::from_message(message)
-    }
-}
 
 /// Resolves once the worker's response stream is established, or with a
 /// [`StreamPrologueError`] carrying both the failure's display text and, when
@@ -662,89 +308,6 @@ mod registered_stream_tests {
     }
 }
 
-// #[derive(Debug, Clone, Serialize, Deserialize)]
-// struct Handshake {
-//     request_id: String,
-//     worker_id: Option<String>,
-//     error: Option<String>,
-// }
-
-// impl Handshake {
-//     pub fn validate(&self) -> Result<(), String> {
-//         if let Some(e) = &self.error {
-//             return Err(e.clone());
-//         }
-//         Ok(())
-//     }
-// }
-
-// this probably needs to be come a ResponseStreamSender
-// since the prologue in this scenario sender telling the receiver
-// that all is good and it's ready to send
-//
-// in the RequestStreamSender, the prologue would be coming from the
-// receiver, so the sender would have to await the prologue which if
-// was not an error, would indicate the RequestStreamReceiver is read
-// to receive data.
-pub struct StreamSender {
-    tx: tokio::sync::mpsc::Sender<TwoPartMessage>,
-    prologue: Option<ResponseStreamPrologue>,
-}
-
-impl StreamSender {
-    pub async fn send(&self, data: Bytes) -> Result<()> {
-        Ok(self.tx.send(TwoPartMessage::from_data(data)).await?)
-    }
-
-    pub async fn send_control(&self, control: ControlMessage) -> Result<()> {
-        let bytes = serde_json::to_vec(&control)?;
-        Ok(self
-            .tx
-            .send(TwoPartMessage::from_header(bytes.into()))
-            .await?)
-    }
-
-    /// Send the prologue, reporting an untyped failure.
-    ///
-    /// A caller holding the worker's typed error uses
-    /// [`Self::send_prologue_typed`] instead, which keeps that type on the wire.
-    pub async fn send_prologue(&mut self, error: Option<String>) -> Result<(), String> {
-        self.send_prologue_typed(error.map(StreamPrologueError::from_message))
-            .await
-    }
-
-    pub async fn send_prologue_typed(
-        &mut self,
-        error: Option<StreamPrologueError>,
-    ) -> Result<(), String> {
-        // leaving the original logic in place for now
-        if let Some(_prologue) = self.prologue.take() {
-            let (error, typed_error) = match error {
-                Some(StreamPrologueError {
-                    message,
-                    typed_error,
-                }) => (Some(message), typed_error),
-                None => (None, None),
-            };
-            let prologue = ResponseStreamPrologue { error, typed_error };
-            let header_bytes: Bytes = match serde_json::to_vec(&prologue) {
-                Ok(b) => b.into(),
-                Err(err) => {
-                    tracing::error!(%err, "send_prologue: ResponseStreamPrologue did not serialize to a JSON array");
-                    return Err("Invalid prologue".to_string());
-                }
-            };
-            self.tx
-                .send(TwoPartMessage::from_header(header_bytes))
-                .await
-                .map_err(|e| e.to_string())?;
-        } else {
-            panic!("Prologue already sent; or not set; logic error");
-        }
-        Ok(())
-    }
-}
-
 pub struct StreamReceiver {
     rx: ByteReceiver,
 }
@@ -781,26 +344,6 @@ impl futures::Stream for ByteReceiver {
         }
     }
 }
-
-/// Connection Info is encoded as JSON and then again serialized has part of the Transport
-/// Layer. The double serialization is not performance critical as it is only done once per
-/// connection. The primary reason storing the ConnecitonInfo has a JSON string is for type
-/// erasure. The Transport Layer will check the [`ConnectionInfo::transport`] type and then
-/// route it to the appropriate instance of the Transport, which will then deserialize the
-/// [`ConnectionInfo::info`] field to its internal connection info object.
-///
-/// Optionally, this object could become strongly typed for which all possible combinations
-/// of transport and connection info would need to be enumerated.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConnectionInfo {
-    pub transport: String,
-    pub info: String,
-}
-
-/// Default number of frames buffered between the data-plane socket task and the
-/// engine consumer/producer for a single stream. Preserves the historically
-/// hard-coded mpsc channel capacity used by the TCP transport.
-pub const DEFAULT_SEND_BUFFER_COUNT: usize = 64;
 
 /// When registering a new TransportStream on the server, the caller specifies if the
 /// stream is a sender, receiver or both.

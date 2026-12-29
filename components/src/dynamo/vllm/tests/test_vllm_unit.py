@@ -3,7 +3,9 @@
 
 """Unit tests for vLLM backend components."""
 
+import ast
 import importlib
+import inspect
 import json
 import logging
 import os
@@ -17,6 +19,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import torch
+from vllm.config import KVTransferConfig, VllmConfig
 from vllm.v1.engine.exceptions import EngineGenerateError
 
 import dynamo.llm as dynamo_llm
@@ -35,9 +38,14 @@ from dynamo.vllm.args import (
     parse_args,
     update_engine_config_with_dynamo,
 )
+from dynamo.vllm.benchmark_additional_config import (
+    BenchmarkAdditionalConfig,
+    get_benchmark_config,
+)
 from dynamo.vllm.constants import DisaggregationMode
 from dynamo.vllm.handlers import _translate_vllm_client_errors
 from dynamo.vllm.headless import build_headless_namespace
+from dynamo.vllm.state_agent import StateAgentSettings, state_agent_settings
 from dynamo.vllm.tests.conftest import make_cli_args_fixture
 
 # Get path relative to this test file
@@ -76,6 +84,12 @@ def _load_vllm_main() -> ModuleType:
     in this module.
     """
     return importlib.import_module("dynamo.vllm.main")
+
+
+def _load_vllm_run_headless():
+    """Load vLLM's ``run_headless()``; its module imports uvloop at module
+    scope, like ``dynamo.vllm.main``."""
+    return importlib.import_module("vllm.entrypoints.cli.serve").run_headless
 
 
 @pytest.mark.parametrize(
@@ -606,8 +620,8 @@ def test_reject_dynamo_connector_accepts_other_connectors():
 
 
 def test_headless_namespace_has_required_fields(mock_vllm_cli):
-    """Test that build_headless_namespace produces a Namespace with fields
-    required by vLLM's run_headless(), including the api_server_count fallback."""
+    """Test that build_headless_namespace produces a Namespace with every
+    field the installed vLLM's run_headless() reads as ``args.<field>``."""
     mock_vllm_cli(
         "--model",
         "Qwen/Qwen3-0.6B",
@@ -618,12 +632,22 @@ def test_headless_namespace_has_required_fields(mock_vllm_cli):
 
     ns = build_headless_namespace(config)
 
-    # Required by run_headless()
-    assert hasattr(ns, "api_server_count")
+    # Read the field list from vLLM's source so a vLLM upgrade that adds a
+    # `vllm serve` command-line-only read fails here, not at multi-node launch.
+    tree = ast.parse(inspect.getsource(_load_vllm_run_headless()))
+    read = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "args"
+    }
+    assert "api_server_count" in read, f"AST scan of run_headless() found {read}"
+    missing = sorted(field for field in read if not hasattr(ns, field))
+    assert not missing, f"Namespace lacks fields run_headless() reads: {missing}"
+
     assert ns.api_server_count == 0
-    # Core engine fields must survive the round-trip
-    assert hasattr(ns, "model")
-    assert hasattr(ns, "tensor_parallel_size")
+    assert ns.headless_client_handshake_address is None
 
 
 def test_rl_logprobs_force_converts_raw_mode():
@@ -1245,6 +1269,123 @@ def test_should_register_model_fetch_weights_for_default_load_format():
     assert should_register_model_ignore_weights(config) is False
 
 
+class _FakeModelConfig:
+    architecture = "Qwen3ForCausalLM"
+    runner_type = "generate"
+    logprobs_mode = "raw_logprobs"
+    is_encoder_decoder = False
+    is_diffusion = False
+    is_moe = False
+    model_impl = "auto"
+    model_class_overrides = None
+    convert_type = "none"
+    max_model_len = 2048
+
+    def get_diff_sampling_param(self):
+        return {"temperature": 0.7}
+
+
+class _FakeEngineArgs:
+    enable_log_requests = False
+    enable_lora = False
+    disable_log_stats = True
+    load_format = "modelexpress"
+
+    def __init__(self, vllm_config, order):
+        self.kv_transfer_config = vllm_config.kv_transfer_config
+        self._vllm_config = vllm_config
+        self._order = order
+
+    def create_model_config(self):
+        raise AssertionError("setup_vllm_engine must not create ModelConfig twice")
+
+    def create_engine_config(self, usage_context):
+        self._order.append("create_engine_config")
+        return self._vllm_config
+
+
+class _FakeMetrics:
+    def __init__(self, **_kwargs):
+        pass
+
+    def set_model_load_time(self, _load_time):
+        pass
+
+
+def _engine_setup(monkeypatch, tmp_path, *, kv_transfer_config=None, dp_size=1):
+    """Fake the resolved config and the engine factory around setup_vllm_engine.
+
+    The factory records "engine_factory" in ``order`` and the vLLM config it
+    receives in ``engine_vllm_configs``.
+    """
+    vllm_main = _load_vllm_main()
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
+    monkeypatch.setenv("VLLM_NO_USAGE_STATS", "1")
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    # Isolate NIXL env so allow_nixl_telemetry_capture() cannot leak into later tests.
+    for var in (
+        "NIXL_TELEMETRY_ENABLE",
+        "NIXL_TELEMETRY_EXPORTER",
+        "NIXL_TELEMETRY_DIR",
+        "NIXL_TELEMETRY_PROMETHEUS_PORT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    order = []
+    engine_vllm_configs = []
+    vllm_config = SimpleNamespace(
+        additional_config={},
+        cache_config=SimpleNamespace(block_size=None),
+        model_config=_FakeModelConfig(),
+        structured_outputs_config=SimpleNamespace(backend="xgrammar"),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=1, scheduler_cls=None, async_scheduling=False
+        ),
+        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
+        lora_config=None,
+        speculative_config=None,
+        kv_transfer_config=kv_transfer_config,
+        ec_transfer_config=None,
+    )
+
+    def from_vllm_config(vllm_config, **_kwargs):
+        order.append("engine_factory")
+        engine_vllm_configs.append(vllm_config)
+        return SimpleNamespace(vllm_config=vllm_config)
+
+    monkeypatch.setattr(vllm_main, "setup_multiprocess_prometheus", lambda: None)
+    monkeypatch.setattr(vllm_main, "LLMBackendMetrics", _FakeMetrics)
+    monkeypatch.setattr(
+        vllm_main, "AsyncLLM", SimpleNamespace(from_vllm_config=from_vllm_config)
+    )
+    monkeypatch.setattr(
+        vllm_main,
+        "get_engine_cache_info",
+        lambda _engine: {"block_size": 16},
+    )
+    config = SimpleNamespace(
+        component="backend",
+        namespace="dynamo",
+        engine_args=_FakeEngineArgs(vllm_config, order),
+        embedding_worker=False,
+        embedding_worker_processes=1,
+        systemone_serial=False,
+        dyn_tool_call_parser=None,
+        dyn_reasoning_parser=None,
+        gms_shadow_mode=False,
+        multimodal_embedding_cache_capacity_gb=0,
+        route_to_encoder=False,
+        served_model_name="Qwen/Qwen3-0.6B",
+    )
+    return SimpleNamespace(
+        main=vllm_main,
+        vllm_config=vllm_config,
+        config=config,
+        order=order,
+        engine_vllm_configs=engine_vllm_configs,
+    )
+
+
 @pytest.mark.parametrize(
     "shared_embedding, qualification, benchmark_enabled, dp_size, is_moe, rejects_benchmark",
     [
@@ -1276,76 +1417,18 @@ def test_setup_vllm_engine_validates_resolved_config_before_factory(
     is_moe,
     rejects_benchmark,
 ):
-    from dynamo.vllm import main as vllm_main
-
-    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
-    monkeypatch.setenv("VLLM_NO_USAGE_STATS", "1")
-    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-    order = []
-
-    # Isolate NIXL env so allow_nixl_telemetry_capture() cannot leak into later tests.
-    for var in (
-        "NIXL_TELEMETRY_ENABLE",
-        "NIXL_TELEMETRY_EXPORTER",
-        "NIXL_TELEMETRY_DIR",
-        "NIXL_TELEMETRY_PROMETHEUS_PORT",
-    ):
-        monkeypatch.delenv(var, raising=False)
-
-    class FakeModelConfig:
-        architecture = "Qwen3ForCausalLM"
-        runner_type = "generate"
-        logprobs_mode = "raw_logprobs"
-        is_encoder_decoder = False
-        is_diffusion = False
-        model_impl = "auto"
-        model_class_overrides = None
-        convert_type = "none"
-        max_model_len = 2048
-
-        def get_diff_sampling_param(self):
-            return {"temperature": 0.7}
-
-    vllm_config = SimpleNamespace(
-        additional_config={},
-        cache_config=SimpleNamespace(block_size=None),
-        model_config=FakeModelConfig(),
-        structured_outputs_config=SimpleNamespace(backend="xgrammar"),
-        scheduler_config=SimpleNamespace(
-            max_num_seqs=1, scheduler_cls=None, async_scheduling=False
-        ),
-        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
-        lora_config=None,
-        speculative_config=None,
-        kv_transfer_config=None,
-        ec_transfer_config=None,
+    setup = _engine_setup(monkeypatch, tmp_path, dp_size=dp_size)
+    vllm_main, vllm_config, config, order = (
+        setup.main,
+        setup.vllm_config,
+        setup.config,
+        setup.order,
     )
     vllm_config.model_config.is_moe = is_moe
 
-    class FakeEngineArgs:
-        enable_log_requests = False
-        enable_lora = False
-        disable_log_stats = True
-        load_format = "modelexpress"
-
-        def create_model_config(self):
-            raise AssertionError("setup_vllm_engine must not create ModelConfig twice")
-
-        def create_engine_config(self, usage_context):
-            order.append("create_engine_config")
-            return vllm_config
-
-    engine_client = SimpleNamespace(vllm_config=vllm_config)
-
-    class FakeAsyncLLM:
-        @staticmethod
-        def from_vllm_config(**_kwargs):
-            order.append("engine_factory")
-            return engine_client
-
     def create_shared_engine(**_kwargs):
         order.append("shared_engine_factory")
-        return engine_client, vllm_config, None
+        return SimpleNamespace(vllm_config=vllm_config), vllm_config, None
 
     runtime_condition = decisions._unqualified_runtime_condition
 
@@ -1361,39 +1444,13 @@ def test_setup_vllm_engine_validates_resolved_config_before_factory(
     elif qualification == "scheduler":
         vllm_config.scheduler_config.scheduler_cls = "custom.Scheduler"
 
-    class FakeMetrics:
-        def __init__(self, **_kwargs):
-            pass
-
-        def set_model_load_time(self, _load_time):
-            pass
-
-    monkeypatch.setattr(vllm_main, "setup_multiprocess_prometheus", lambda: None)
-    monkeypatch.setattr(vllm_main, "LLMBackendMetrics", FakeMetrics)
-    monkeypatch.setattr(vllm_main, "AsyncLLM", FakeAsyncLLM)
     monkeypatch.setattr(
         vllm_main, "create_shared_embedding_engine_client", create_shared_engine
     )
-    monkeypatch.setattr(
-        vllm_main,
-        "get_engine_cache_info",
-        lambda _engine: {"block_size": 16},
-    )
 
-    config = SimpleNamespace(
-        component="backend",
-        namespace="dynamo",
-        engine_args=FakeEngineArgs(),
-        embedding_worker=shared_embedding,
-        embedding_worker_processes=2 if shared_embedding else 1,
-        systemone_serial=qualification != "disabled",
-        dyn_tool_call_parser=None,
-        dyn_reasoning_parser=None,
-        gms_shadow_mode=False,
-        multimodal_embedding_cache_capacity_gb=0,
-        route_to_encoder=False,
-        served_model_name="Qwen/Qwen3-0.6B",
-    )
+    config.embedding_worker = shared_embedding
+    config.embedding_worker_processes = 2 if shared_embedding else 1
+    config.systemone_serial = qualification != "disabled"
     if benchmark_enabled:
         config._benchmark_additional_config = {"mode": "agg"}
 
@@ -1418,7 +1475,9 @@ def test_setup_vllm_engine_validates_resolved_config_before_factory(
     else:
         _, _, default_sampling_params, _, _ = vllm_main.setup_vllm_engine(config)
 
-        assert ("benchmark" in vllm_config.additional_config) is benchmark_enabled
+        assert (
+            get_benchmark_config(vllm_config.additional_config) is not None
+        ) is benchmark_enabled
         assert default_sampling_params == {"temperature": 0.7}
         factory_name = "shared_engine_factory" if shared_embedding else "engine_factory"
         assert order == (
@@ -1426,6 +1485,48 @@ def test_setup_vllm_engine_validates_resolved_config_before_factory(
             if qualification == "disabled"
             else ["create_engine_config", "qualify", factory_name]
         )
+
+
+@pytest.mark.parametrize("additional_config", [{}, {"groups": [1, 2]}])
+def test_enabling_benchmark_preserves_vllm_compile_factors(additional_config):
+    config = VllmConfig(additional_config=additional_config)
+    disabled_factors = config.compile_factors()
+
+    config.additional_config = BenchmarkAdditionalConfig(
+        additional_config, {"mode": "prefill"}
+    )
+
+    assert config.compile_factors() == disabled_factors
+
+
+def test_setup_vllm_engine_gives_vllm_no_state_agent_section(monkeypatch, tmp_path):
+    """vLLM's OffloadingConnector rejects top-level extra-config keys that it
+    does not declare, so the engine must not get dynamo_state_agent. Dynamo's
+    own engine args keep the section for the state agent."""
+    owner = f"{'01' * 16}:{'02' * 16}/{'03' * 8}/{'a' * 32}"
+    transfer = KVTransferConfig(
+        kv_connector="OffloadingConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "cpu_bytes_to_use": 1 << 30,
+            "dynamo_state_agent": {
+                "raw_advertise_host": "worker-a.example",
+                "cache_owner_ids": {"0": owner},
+            },
+        },
+    )
+    setup = _engine_setup(monkeypatch, tmp_path, kv_transfer_config=transfer)
+
+    setup.main.setup_vllm_engine(setup.config)
+
+    [engine_vllm_config] = setup.engine_vllm_configs
+    given = engine_vllm_config.kv_transfer_config
+    assert given.kv_connector_extra_config == {"cpu_bytes_to_use": 1 << 30}
+    assert given.kv_connector == "OffloadingConnector"
+    assert given.engine_id == transfer.engine_id
+    assert state_agent_settings(setup.config) == StateAgentSettings(
+        "worker-a.example", {0: owner}
+    )
 
 
 # --disaggregation-mode tests
@@ -3218,6 +3319,13 @@ class TestRealtimeWorkerFlag:
             parse_args()
 
 
+def test_build_sampling_params_openai_preserves_watermark_opt_out():
+    params = vllm_handlers.build_sampling_params_openai(
+        {"watermarking": False}, default_sampling_params={"watermarking": True}
+    )
+    assert params.watermarking is False
+
+
 def test_build_sampling_params_openai_maps_max_thinking_tokens():
     from dynamo.vllm.handlers import build_sampling_params_openai
 
@@ -3455,6 +3563,58 @@ def test_maybe_freeze_gc_after_init_runs_once(monkeypatch, enabled):
     assert freeze.call_count == (1 if enabled else 0)
 
 
+def _stub_register_vllm_model_deps(monkeypatch, vllm_main, dp_size=1):
+    # Keep the real runtime config and LoRA capacity calculation; stub unrelated
+    # capability publishers so tests check the card passed to registration.
+    for name in (
+        "publish_json_multimodal_capability",
+        "publish_vllm_structural_tag_reasoning_policy",
+        "publish_vllm_structural_tag_backend",
+        "publish_vllm_llguidance_lark_grammar",
+        "publish_vllm_qwen_video_processor_contract",
+        "publish_vllm_nemotron_video_processor_contract",
+        "publish_vllm_decision_capability",
+        "apply_data_parallel_runtime_config",
+        "publish_kv_hint_capabilities",
+        "publish_vllm_token_budget",
+        "publish_vllm_max_logprobs",
+        "apply_topology_config",
+        "_register_model_source_path",
+        "build_router_config",
+        "should_register_model_ignore_weights",
+    ):
+        monkeypatch.setattr(vllm_main, name, Mock())
+    monkeypatch.setattr(vllm_main, "get_dp_range_for_worker", lambda _: (0, dp_size))
+    monkeypatch.setattr(vllm_main, "state_agent_settings", lambda _: None)
+    monkeypatch.setattr(
+        vllm_main, "publish_engine_generate_capability", lambda *_: False
+    )
+    monkeypatch.setattr(vllm_main, "get_spec_decode_runtime_data", lambda *_: None)
+    monkeypatch.setattr(
+        vllm_main, "create_frontend_media_config", lambda _: (None, None)
+    )
+
+
+def _register_vllm_model_config(enable_lora=False):
+    return Mock(
+        freeze_gc_after_init=True,
+        dyn_default_thinking_mode=None,
+        dyn_tool_call_parser=None,
+        dyn_reasoning_parser=None,
+        enable_local_indexer=False,
+        use_kv_events=False,
+        kv_state_endpoint=None,
+        exclude_tools_when_tool_choice_none=False,
+        structural_tag=None,
+        engine_args=SimpleNamespace(
+            enable_lora=enable_lora,
+            max_loras=3,
+            stream_interval=None,
+            kv_transfer_config=None,
+        ),
+    )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enable_lora", [True, False])
 @pytest.mark.parametrize(
@@ -3492,36 +3652,8 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
             assert kwargs["max_gpu_lora_count"] is None
 
     monkeypatch.setattr(vllm_main, "register_model", fake_register_model)
-    # Keep the real runtime config and LoRA capacity calculation; stub unrelated
-    # capability publishers so this checks the card passed to registration.
-    for name in (
-        "publish_json_multimodal_capability",
-        "publish_vllm_structural_tag_reasoning_policy",
-        "publish_vllm_structural_tag_backend",
-        "publish_vllm_llguidance_lark_grammar",
-        "publish_vllm_qwen_video_processor_contract",
-        "publish_vllm_nemotron_video_processor_contract",
-        "publish_vllm_decision_capability",
-        "apply_data_parallel_runtime_config",
-        "publish_kv_hint_capabilities",
-        "publish_vllm_token_budget",
-        "publish_vllm_max_logprobs",
-        "apply_topology_config",
-        "_register_model_source_path",
-        "build_router_config",
-        "should_register_model_ignore_weights",
-    ):
-        monkeypatch.setattr(vllm_main, name, Mock())
-    monkeypatch.setattr(vllm_main, "get_dp_range_for_worker", lambda _: (0, 1))
-    monkeypatch.setattr(vllm_main, "state_agent_settings", lambda _: None)
-    monkeypatch.setattr(
-        vllm_main, "publish_engine_generate_capability", lambda *_: False
-    )
+    _stub_register_vllm_model_deps(monkeypatch, vllm_main)
     monkeypatch.setattr(vllm_main, "per_rank_kv_blocks", lambda blocks, _: blocks)
-    monkeypatch.setattr(vllm_main, "get_spec_decode_runtime_data", lambda *_: None)
-    monkeypatch.setattr(
-        vllm_main, "create_frontend_media_config", lambda _: (None, None)
-    )
     monkeypatch.setattr(
         vllm_main,
         "get_engine_cache_info",
@@ -3534,23 +3666,7 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
         },
     )
 
-    config = Mock(
-        freeze_gc_after_init=True,
-        dyn_default_thinking_mode=None,
-        dyn_tool_call_parser=None,
-        dyn_reasoning_parser=None,
-        enable_local_indexer=False,
-        use_kv_events=False,
-        kv_state_endpoint=None,
-        exclude_tools_when_tool_choice_none=False,
-        structural_tag=None,
-        engine_args=SimpleNamespace(
-            enable_lora=enable_lora,
-            max_loras=3,
-            stream_interval=None,
-            kv_transfer_config=None,
-        ),
-    )
+    config = _register_vllm_model_config(enable_lora)
     vllm_config = Mock(lora_config=None, model_config=Mock(max_model_len=2048))
     vllm_config.num_hash_lookahead_tokens = 0
 
@@ -3565,6 +3681,59 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
     )
 
     assert order == ["freeze_gc_heap", "register_model"]
+
+
+async def _register_with_num_gpu_blocks(monkeypatch, num_gpu_blocks, dp_size=1):
+    vllm_main = _load_vllm_main()
+    register_model = AsyncMock()
+    monkeypatch.setattr(vllm_main, "register_model", register_model)
+    monkeypatch.setattr(vllm_main, "freeze_gc_heap", Mock())
+    monkeypatch.setattr(vllm_main, "_gc_frozen_after_init", False)
+    _stub_register_vllm_model_deps(monkeypatch, vllm_main, dp_size)
+    # get_engine_cache_info runs for real against this config.
+    vllm_config = Mock(
+        lora_config=None,
+        model_config=Mock(max_model_len=2048),
+        additional_config=None,
+        cache_config=SimpleNamespace(num_gpu_blocks=num_gpu_blocks, block_size=16),
+        scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=512),
+    )
+    vllm_config.num_hash_lookahead_tokens = 0
+
+    await vllm_main.register_vllm_model(
+        dynamo_llm.ModelInput.Tokens,
+        dynamo_llm.ModelType.Chat,
+        Mock(),
+        _register_vllm_model_config(),
+        SimpleNamespace(vllm_config=vllm_config),
+        vllm_config,
+        worker_type=dynamo_llm.WorkerType.Aggregated,
+    )
+    return register_model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "num_gpu_blocks,dp_size,expected",
+    [(4096, 1, 4096), (4096, 2, 2048), (0, 1, 0)],
+)
+async def test_register_vllm_model_publishes_engine_kv_blocks(
+    monkeypatch, num_gpu_blocks, dp_size, expected
+):
+    register_model = await _register_with_num_gpu_blocks(
+        monkeypatch, num_gpu_blocks, dp_size
+    )
+
+    runtime_config = register_model.await_args.kwargs["runtime_config"]
+    assert runtime_config.total_kv_blocks == expected
+
+
+@pytest.mark.asyncio
+async def test_register_vllm_model_rejects_missing_num_gpu_blocks(monkeypatch):
+    with pytest.raises(RuntimeError, match="num_gpu_blocks"):
+        await _register_with_num_gpu_blocks(monkeypatch, None)
+
+    _load_vllm_main().register_model.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

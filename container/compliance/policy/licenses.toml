@@ -1407,6 +1407,12 @@ reason = "Mere aggregation; system component"
 
 [[exceptions]]
 type = "dpkg"
+name = "libc6-i386"
+allow = ["LGPL-2.1-only"]
+reason = "Mere aggregation; system component"
+
+[[exceptions]]
+type = "dpkg"
 name = "libseccomp2"
 allow = ["LGPL-2.1-only"]
 reason = "Mere aggregation; system component"

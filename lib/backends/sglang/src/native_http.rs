@@ -689,6 +689,7 @@ mod tests {
     use crate::discovery::{EngineInfo, engine_info, parse_discovery};
     use crate::proto as pb;
     use crate::protocol::Target;
+    use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 
     const MAX_EVENT_BYTES: usize = crate::engine::DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES.get();
 
@@ -1671,7 +1672,10 @@ mod tests {
         let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
             .unwrap()
             .connect_lazy();
-        (AbortRpc::new(client_from_channel(channel)), aborted)
+        (
+            AbortRpc::new(client_from_channel(channel, DEFAULT_MAX_GRPC_MESSAGE_SIZE)),
+            aborted,
+        )
     }
 
     #[tokio::test]

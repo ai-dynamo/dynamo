@@ -17,6 +17,11 @@ pub struct CommonExt {
     #[builder(default, setter(strip_option))]
     pub ignore_eos: Option<bool>,
 
+    /// Request the engine's configured watermark or opt out. Omit to use its default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[builder(default, setter(strip_option))]
+    pub watermarking: Option<bool>,
+
     /// The minimum number of tokens to generate.
     /// This is a common parameter needed across different request types.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -199,6 +204,7 @@ mod tests {
         // Test that min_tokens with 0 is valid
         let common_ext = CommonExt {
             ignore_eos: None,
+            watermarking: None,
             min_tokens: Some(0), // Should be valid (min = 0)
             top_k: None,
             min_p: None,
