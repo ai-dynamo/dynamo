@@ -210,6 +210,26 @@ pub(super) fn request(
             "logit_bias is not supported by the OpenEngine plugin",
         ));
     }
+    if let Some(extra_sampling) = source
+        .extra_args
+        .as_ref()
+        .and_then(|extra| extra.get("sampling_options"))
+    {
+        if extra_sampling.get("allowed_token_ids").is_some() {
+            return Err(invalid_argument(
+                "allowed_token_ids is not supported by the OpenEngine plugin",
+            ));
+        }
+        if extra_sampling
+            .get("bad_words_token_ids")
+            .and_then(|value| value.as_array())
+            .is_some_and(|ids| !ids.is_empty())
+        {
+            return Err(invalid_argument(
+                "bad_words_token_ids is not supported by the OpenEngine plugin",
+            ));
+        }
+    }
     if source.token_ids.is_empty()
         || source.prompt_embeds.is_some()
         || source.multi_modal_data.is_some()

@@ -3589,6 +3589,7 @@ dependencies = [
  "openengine",
  "prost 0.14.6",
  "serde",
+ "serde_json",
  "tokio",
  "tokio-stream",
  "tokio-util",

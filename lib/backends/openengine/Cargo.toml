@@ -24,5 +24,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 dynamo-backend-common = { workspace = true, features = ["testing"] }
+serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true, features = ["net"] }

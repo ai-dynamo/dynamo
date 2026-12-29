@@ -533,6 +533,44 @@ async fn unsupported_sampling_controls_are_rejected() {
 }
 
 #[tokio::test]
+async fn unsupported_token_restrictions_are_rejected() {
+    use serde_json::json;
+
+    let endpoint = serve(Mock::default()).await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    let state = engine.connected().unwrap();
+    for (field, value, reject) in [
+        ("allowed_token_ids", json!([7]), true),
+        ("allowed_token_ids", json!([]), true),
+        ("bad_words_token_ids", json!([[7, 8]]), true),
+        ("bad_words_token_ids", json!([]), false),
+    ] {
+        let request = PreprocessedRequest::builder()
+            .model("mock".to_string())
+            .token_ids(vec![1, 2, 3])
+            .stop_conditions(StopConditions::default())
+            .sampling_options(SamplingOptions::default())
+            .output_options(OutputOptions::default())
+            .extra_args(json!({"sampling_options": {(field): value}}))
+            .build()
+            .unwrap();
+        let result = convert::request(&request, "token-restrictions", state);
+        if reject {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.error_type(),
+                ErrorType::Backend(BackendError::InvalidArgument)
+            );
+            assert!(error.to_string().contains(field));
+        } else {
+            assert!(result.is_ok());
+        }
+    }
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn minimum_tokens_must_fit_effective_budget() {
     let endpoint = serve(Mock::default()).await;
     let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
