@@ -3,15 +3,13 @@
 
 """Exercise Custom planning, request contracts, reports, and score publication."""
 
-import importlib
 import json
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from benchmarks.tool_calling import custom_runner
-from benchmarks.tool_calling.e2e_verifier import cli
+from benchmarks.tool_calling.e2e_verifier import cli, custom_suite
 
 pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 
@@ -54,10 +52,7 @@ def test_default_custom_contract_can_publish_a_complete_score(
     disabled: dict[str, bool],
     record_count: int,
 ) -> None:
-    custom_root = Path(__file__).resolve().parents[2] / "custom"
-    monkeypatch.syspath_prepend(str(custom_root))
-    report = importlib.import_module("tool_calling_static_report")
-    original_run_case = report.probe.run_case
+    original_run_case = custom_suite.run_case
 
     def run_without_http(case, mode, **kwargs):
         # Keep the real pre-dispatch gates: selecting an opt-in deployment case
@@ -78,11 +73,15 @@ def test_default_custom_contract_can_publish_a_complete_score(
         }
 
     def run_in_process(argv, *, timeout, log_path, env=None):
-        returncode = custom_runner.main(list(argv[2:]))
+        assert list(argv[1:3]) == [
+            "-m",
+            "benchmarks.tool_calling.e2e_verifier.custom_suite",
+        ]
+        returncode = custom_suite.main(list(argv[3:]))
         log_path.write_text("")
         return subprocess.CompletedProcess(argv, returncode, "")
 
-    monkeypatch.setattr(report.probe, "run_case", run_without_http)
+    monkeypatch.setattr(custom_suite, "run_case", run_without_http)
     monkeypatch.setattr(cli, "_run_command", run_in_process)
     output_dir = tmp_path / "results"
 

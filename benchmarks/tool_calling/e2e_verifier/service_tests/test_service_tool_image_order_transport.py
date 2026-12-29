@@ -18,19 +18,15 @@ import base64
 import dataclasses
 import json
 import struct
-import sys
 import threading
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2] / "custom"
-sys.path.insert(0, str(ROOT))
-
-import tool_calling_probe as probe  # noqa: E402 -- Custom also supports direct script entrypoints.
-from regression_cases import (  # noqa: E402 -- Custom also supports direct script entrypoints.
+from benchmarks.tool_calling.e2e_verifier import custom_suite
+from benchmarks.tool_calling.model_tests import cases as model_cases
+from benchmarks.tool_calling.model_tests.regression_cases import (
     capability_regression_case_ids,
 )
 
@@ -217,8 +213,8 @@ def vision_endpoint(_vision_server):
 
 
 def _run(case_id: str, mode: str, url: str) -> dict:
-    case = next(c for c in probe.build_cases("generic") if c.case_id == case_id)
-    return probe.run_case(
+    case = next(c for c in model_cases.build_cases("generic") if c.case_id == case_id)
+    return custom_suite.run_case(
         dataclasses.replace(case, available_capabilities=("vision",)),
         mode,
         iteration=1,
@@ -244,7 +240,7 @@ def test_vision_cases_pass_when_images_keep_their_owners(
 
     assert record["pass"], record["errors"]
     payload = state["requests"][-1]
-    case = next(c for c in probe.build_cases("generic") if c.case_id == case_id)
+    case = next(c for c in model_cases.build_cases("generic") if c.case_id == case_id)
     assert case.expected_json is not None
     sent = sum(
         part["type"] == "image_url"
@@ -290,7 +286,7 @@ def test_text_results_out_of_order_pass_when_every_result_arrives(
     vision_endpoint, mode
 ):
     url, state = vision_endpoint
-    case = next(c for c in probe.build_cases("generic") if c.case_id == _TEXT_ID)
+    case = next(c for c in model_cases.build_cases("generic") if c.case_id == _TEXT_ID)
     record = _run(_TEXT_ID, mode, url)
 
     assert not case.required_capabilities

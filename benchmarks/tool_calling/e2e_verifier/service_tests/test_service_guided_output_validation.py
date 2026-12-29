@@ -8,17 +8,12 @@ from __future__ import annotations
 import dataclasses
 import io
 import json
-import sys
-from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2] / "custom"
-sys.path.insert(0, str(ROOT))
-
-import tool_calling_probe as probe  # noqa: E402
-
-from benchmarks.tool_calling.custom_runner import apply_request_contract  # noqa: E402
+from benchmarks.tool_calling.e2e_verifier import custom_suite, validation
+from benchmarks.tool_calling.e2e_verifier.custom_suite import apply_request_contract
+from benchmarks.tool_calling.model_tests import cases as model_cases
 
 pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 
@@ -32,7 +27,7 @@ CASE_IDS = (
 
 
 def configured_case(case_id):
-    target = next(c for c in probe.build_cases("glm5") if c.case_id == case_id)
+    target = next(c for c in model_cases.build_cases("glm5") if c.case_id == case_id)
     return apply_request_contract(
         (target,),
         {
@@ -100,8 +95,8 @@ def run_replay(monkeypatch, target, content, reasoning, counts, mode):
         requests.append(payload)
         return io.BytesIO(response_wire(content, reasoning, counts, mode))
 
-    monkeypatch.setattr(probe, "post_json", post)
-    record = probe.run_case(
+    monkeypatch.setattr(custom_suite, "post_json", post)
+    record = custom_suite.run_case(
         target,
         mode,
         iteration=1,
@@ -163,36 +158,36 @@ def test_visible_final_answer_accepts_supported_reasoning_shapes(
 @pytest.mark.parametrize("reasoning_tokens", (None, True, -1, 0.5, 14))
 def test_reasoning_usage_requires_valid_bounded_integers(reasoning_tokens):
     target = configured_case("regression_guided_json_answer_in_content")
-    result = probe.ChatResult(
+    result = validation.ChatResult(
         content=answer_for(target),
         finish_reason="stop",
         usage=usage(13, reasoning_tokens),
     )
-    errors, _ = probe.validate_result(target, result)
+    errors, _ = validation.validate_result(target, result)
     assert "usage_inconsistent" in {entry["kind"] for entry in errors}
-    assert probe.classify_failure(target, result, errors) == "dynamo_api"
+    assert validation.classify_failure(target, result, errors) == "dynamo_api"
 
 
 def test_malformed_usage_is_reported_instead_of_crashing():
     target = configured_case("regression_guided_json_answer_in_content")
-    result = probe.ChatResult(
+    result = validation.ChatResult(
         content=answer_for(target), finish_reason="stop", usage=["invalid"]
     )
-    errors, _ = probe.validate_result(target, result)
+    errors, _ = validation.validate_result(target, result)
     assert "usage_missing" in {entry["kind"] for entry in errors}
-    assert probe.classify_failure(target, result, errors) == "dynamo_api"
+    assert validation.classify_failure(target, result, errors) == "dynamo_api"
 
 
 def test_truncated_thought_is_not_mislabeled_as_completed_routing_failure():
     target = configured_case("regression_guided_json_answer_in_content")
-    result = probe.ChatResult(
+    result = validation.ChatResult(
         reasoning_content="I should prepare an object",
         finish_reason="length",
         usage=usage(13, 13),
     )
-    errors, _ = probe.validate_result(target, result)
+    errors, _ = validation.validate_result(target, result)
     assert "reasoning_only_response" not in {entry["kind"] for entry in errors}
-    assert probe.classify_failure(target, result, errors) == "model_quality"
+    assert validation.classify_failure(target, result, errors) == "model_quality"
 
 
 @pytest.mark.parametrize(
@@ -224,8 +219,8 @@ def test_unverified_parser_configuration_is_inconclusive_without_dispatch(
     def no_dispatch(*args, **kwargs):
         pytest.fail("the configured three-parser path was not verified")
 
-    monkeypatch.setattr(probe, "post_json", no_dispatch)
-    record = probe.run_case(
+    monkeypatch.setattr(custom_suite, "post_json", no_dispatch)
+    record = custom_suite.run_case(
         target,
         "nonstream",
         iteration=1,

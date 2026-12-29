@@ -17,12 +17,23 @@ tables manually for each release.
 
 | Part | Location |
 |---|---|
-| Model evaluations | `custom/tool_calling_probe.py` and `custom/regression_cases.py` define live model scenarios; `e2e_verifier/profiles.json` selects the Custom and BFCL cases. Every model family has an entry in `custom/configs/model_profiles.json`. |
-| Verifier | `e2e_verifier/` runs the suites and writes their results; `utils/run_verification.py` runs both suites and packages reports. |
+| Model evaluations | `model_tests/cases.py` and `model_tests/regression_cases.py` define live model scenarios; `e2e_verifier/profiles.json` selects the Custom and BFCL cases. Every model family has an entry in `model_tests/families.json`. |
+| Verifier | `e2e_verifier/` runs the suites and writes their results; `e2e_verifier/run_verification.py` runs both suites and packages reports. |
 | Results table | [Dynamo verification scores](../../docs/fern/pages/reference/general/tool-calling-verification.md) |
 | Documentation | This guide covers setup, result interpretation, coverage, and adding tests. |
 
-The pytest files under [`tests/`](tests/) check the verifier implementation using
+```text
+model_tests/                         Model scenarios and family settings
+e2e_verifier/
+  profiles.json                      Suite selections, budgets, and evaluator images
+  custom_suite.py                    Request execution and model-test loops
+  validation.py                      Response checks and failure attribution
+  report.py                          JSON, JSONL, and HTML reports
+  service_tests/test_service_*.py     Tests of the verifier implementation
+```
+
+The pytest files under [`e2e_verifier/service_tests/`](e2e_verifier/service_tests/)
+use `test_service_*.py` filenames and check the verifier implementation using
 fixtures and local HTTP servers. They cover selection, request construction,
 validation, scoring, and reports. Run the verifier commands below to evaluate a
 real model endpoint.
@@ -63,7 +74,7 @@ The verifier is maintained in [PR #13363](https://github.com/ai-dynamo/dynamo/pu
 Replace the placeholders with your running deployment's values:
 
 ```bash
-python3 benchmarks/tool_calling/utils/run_verification.py \
+python3 -m benchmarks.tool_calling.e2e_verifier.run_verification \
   --base-url 'http://<host>:<port>/v1' \
   --model '<exact-served-model-id>' \
   --runtime dynamo-vllm
@@ -80,7 +91,7 @@ For Gemma E4B, the model used in our live H100 check, use the command below.
 Replace the endpoint with your running Gemma deployment's URL.
 
 ```bash
-python3 benchmarks/tool_calling/utils/run_verification.py \
+python3 -m benchmarks.tool_calling.e2e_verifier.run_verification \
   --base-url http://127.0.0.1:18373/v1 \
   --model google/gemma-4-E4B-it \
   --runtime dynamo-vllm
@@ -107,7 +118,7 @@ Custom selects its case profile from `--model`. Use `--dry-run` to inspect the
 resolved profile, especially for a new family or custom served alias.
 
 Every recognized family has an explicit entry in
-[`custom/configs/model_profiles.json`](custom/configs/model_profiles.json).
+[`model_tests/families.json`](model_tests/families.json).
 All families use the same 72 qualification scenarios, with additive regressions
 where applicable. The family configuration sets reasoning controls and
 expectations, forbidden parser markers, and any temperature override. Muse and
@@ -198,7 +209,7 @@ reasoning separation, parser-marker leakage, truncation, history, and
 multi-turn tool execution. Targeted allowed-tools regressions also exercise
 the Responses API, including its native unary and SSE completion/error states.
 
-The shared regression definitions in `custom/regression_cases.py` add eleven
+The shared regression definitions in `model_tests/regression_cases.py` add eleven
 generic cases, five distinct family cases, and eight vision cases selected by
 capability. The eleven generic regressions are included in the shared 72-case
 qualification baseline for every family.
@@ -281,7 +292,7 @@ fixed qualification selections. Its reasoning may quote the exact requested
 literal only after the expected tool call and arguments arrive. Unrelated
 markup and marker text leaked into `content` still fail validation.
 
-Five additional cases in `custom/regression_cases.py` cover
+Five additional cases in `model_tests/regression_cases.py` cover
 [dynamo #18527](https://github.com/ai-dynamo/dynamo/issues/18527)
 and the proposed fix in [#18718](https://github.com/ai-dynamo/dynamo/pull/18718).
 They exercise top-level `guided_json`, `guided_choice`, `guided_regex`,
@@ -314,10 +325,9 @@ confirming the production fix requires targeted runs after redeployment.
 For example, run the guided JSON case against a matching GLM deployment:
 
 ```bash
-python3 benchmarks/tool_calling/custom_runner.py \
-  --custom-root benchmarks/tool_calling/custom \
+python3 -m benchmarks.tool_calling.e2e_verifier.custom_suite \
   --request-contract-json '{"capabilities":["guided_reasoning_three_parsers"],"parser_configuration":{"chat_processor":"dynamo","dynamo_reasoning_parser":"glm45","dynamo_tool_call_parser":"glm47","native_reasoning_parser":"glm45"}}' \
-  -- --base-url 'http://<host>:<port>/v1' --model '<exact-served-model-id>' \
+  --base-url 'http://<host>:<port>/v1' --model '<exact-served-model-id>' \
   --case-profile glm5 --allow-other-base-url --no-auth \
   --cases regression_guided_json_answer_in_content \
   --site-dir /tmp/guided-output-report --output-root /tmp/guided-output-runs
@@ -473,24 +483,26 @@ files in the shared artifacts and disclose the uncommitted experiment.
 
 ## Extend coverage
 
-1. Add a reusable model-evaluation case and assertion in
-   `custom/tool_calling_probe.py`, or a targeted regression in
-   `custom/regression_cases.py`.
+1. Add a reusable model-evaluation case in
+   `model_tests/cases.py`, or a targeted regression in
+   `model_tests/regression_cases.py`. Add shared assertions to
+   `e2e_verifier/validation.py` when the existing checks are insufficient.
 2. Add universal cases to `generic_cases`, additive profile cases to
    `model_specific_cases`, and capability cases to `capability_cases` in
    `e2e_verifier/profiles.json`. All families share the generic selection.
 3. For a new family, add an explicit entry to
-   `custom/configs/model_profiles.json`, even when its settings match another
+   `model_tests/families.json`, even when its settings match another
    family. Set its supported request controls, reasoning expectations, marker
    checks, and temperature. Register served-name aliases in
-   `custom/model_profiles.py`.
+   `model_tests/families.py`.
 4. Add a `customer_` prefix when preserving a customer regression.
 5. Register any new error kind in `ERROR_KIND_SUBCATEGORIES` and in the
    owning `*_ERROR_KINDS` set, so it classifies instead of landing in
    `unclassified.unknown_kind`.
-6. Update the verifier implementation tests under `tests/` and verify the exact
-   selection and record counts. These pytest tests use fixtures; the model
-   scenarios above execute through the verifier against a running endpoint.
+6. Update the verifier implementation tests under `e2e_verifier/service_tests/`
+   and verify the exact selection and record counts. These pytest tests use
+   fixtures; the model scenarios above execute through the verifier against a
+   running endpoint.
 
 For contributors editing the verifier, install pytest in the client environment
 and run the focused CPU tests.
@@ -498,7 +510,7 @@ and run the focused CPU tests.
 ```bash
 python3 -m pip install pytest
 python3 -m pytest -q --confcutdir=benchmarks/tool_calling \
-  benchmarks/tool_calling/tests
+  benchmarks/tool_calling/e2e_verifier/service_tests
 ```
 
 ## Harness integration

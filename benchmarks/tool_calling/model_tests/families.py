@@ -12,7 +12,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-MODEL_PROFILE_PATH = Path(__file__).resolve().parent / "configs" / "model_profiles.json"
+MODEL_PROFILE_PATH = Path(__file__).resolve().parent / "families.json"
 _PROFILE_NAME = re.compile(r"^[a-z0-9][a-z0-9_]*$")
 
 
@@ -101,7 +101,7 @@ def load_model_profiles(path: Path = MODEL_PROFILE_PATH) -> dict[str, ModelProfi
 
 _MODEL_PROFILES = load_model_profiles()
 CASE_PROFILES = tuple(_MODEL_PROFILES)
-# Keep the public probe constant available for existing dashboard callers.
+# Family names shared by catalog construction and diagnostics.
 INLINE_CASE_PROFILES = CASE_PROFILES
 
 

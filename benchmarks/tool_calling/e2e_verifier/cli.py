@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from ..custom.model_profiles import model_case_profile, model_profile
+from ..model_tests.families import model_case_profile, model_profile
 from . import CONTRACT_VERSION
 from .bfcl_capture import FAILURES_FILE, TRACE_FILE
 
@@ -198,7 +198,7 @@ def _check_contract_controls(request_contract_json: str, profile: str) -> None:
     """Reject thinking controls that the model profile does not already set.
 
     Qualification takes its thinking controls from
-    ``custom/configs/model_profiles.json``, so standalone and nightly runs send
+    ``model_tests/families.json``, so standalone and nightly runs send
     the same requests. A contract may repeat those values but not add or change
     them.
     """
@@ -230,7 +230,7 @@ def _check_contract_controls(request_contract_json: str, profile: str) -> None:
             raise ValueError(
                 f"request contract {name} controls {differing} differ from "
                 f"model profile {profile}; qualification takes thinking controls "
-                "from custom/configs/model_profiles.json"
+                "from model_tests/families.json"
             )
 
 
@@ -492,17 +492,13 @@ def _custom_command(
     config: Mapping[str, Any],
     selection: Mapping[str, Any],
 ) -> list[str]:
-    adapter = ROOT.parent / "custom_runner.py"
-    custom_root = ROOT.parent / "custom"
     output_dir = Path(args.output_dir)
     command = [
         sys.executable,
-        str(adapter),
-        "--custom-root",
-        str(custom_root),
+        "-m",
+        "benchmarks.tool_calling.e2e_verifier.custom_suite",
         "--request-contract-json",
         args.request_contract_json,
-        "--",
         "--site-dir",
         str(output_dir / "site"),
         "--output-root",

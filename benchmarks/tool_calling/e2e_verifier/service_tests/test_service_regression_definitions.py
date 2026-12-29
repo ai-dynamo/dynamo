@@ -8,7 +8,6 @@ import copy
 import dataclasses
 import json
 import struct
-import sys
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,13 +15,11 @@ from types import SimpleNamespace
 import pytest
 from jsonschema import Draft202012Validator
 
-from benchmarks.tool_calling.custom_runner import apply_request_contract
-
-ROOT = Path(__file__).resolve().parents[2] / "custom"
-sys.path.insert(0, str(ROOT))
-
-import tool_calling_probe as probe  # noqa: E402 -- Custom also supports direct script entrypoints.
-from regression_cases import (  # noqa: E402 -- Custom also supports direct script entrypoints.
+from benchmarks.tool_calling.e2e_verifier import custom_suite, validation
+from benchmarks.tool_calling.e2e_verifier.custom_suite import apply_request_contract
+from benchmarks.tool_calling.model_tests import cases as model_cases
+from benchmarks.tool_calling.model_tests.case import Case
+from benchmarks.tool_calling.model_tests.regression_cases import (
     build_guided_output_cases,
     build_regression_cases,
     capability_regression_case_ids,
@@ -30,6 +27,8 @@ from regression_cases import (  # noqa: E402 -- Custom also supports direct scri
     guided_output_case_ids,
     profile_regression_case_ids,
 )
+
+ROOT = Path(__file__).resolve().parents[2]
 
 pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 
@@ -103,7 +102,7 @@ def test_capability_groups_match_the_qualification_manifest_and_case_gates():
     """Vision cases run only where declared; the manifest cannot drift."""
 
     profiles = json.loads(
-        (ROOT.parent / "e2e_verifier" / "profiles.json").read_text(encoding="utf-8")
+        (ROOT / "e2e_verifier" / "profiles.json").read_text(encoding="utf-8")
     )
     manifest = profiles["profiles"]["qualification"]["custom"]["capability_cases"]
     groups = capability_regression_case_ids()
@@ -224,8 +223,7 @@ def test_raw_string_fixtures_distinguish_decoded_values_from_atom_and_wire_lengt
 
 def test_marker_roundtrip_needs_explicit_support_and_never_silently_passes(monkeypatch):
     cases = {
-        case.case_id: case
-        for case in build_regression_cases(probe.Case, "muse_glimmer")
+        case.case_id: case for case in build_regression_cases(Case, "muse_glimmer")
     }
     target = cases["regression_muse_marker_string_stays_one_argument"]
     assert target.required_capabilities == ("muse_delimiter_string_roundtrip",)
@@ -241,8 +239,8 @@ def test_marker_roundtrip_needs_explicit_support_and_never_silently_passes(monke
     def unexpected_dispatch(*args, **kwargs):
         pytest.fail("an unqualified delimiter-string contract must not dispatch")
 
-    monkeypatch.setattr(probe, "post_json", unexpected_dispatch)
-    record = probe.run_case(
+    monkeypatch.setattr(custom_suite, "post_json", unexpected_dispatch)
+    record = custom_suite.run_case(
         target,
         "nonstream",
         iteration=1,
@@ -271,7 +269,7 @@ def test_quoted_argument_fixture_preserves_plain_and_freeform_values(
 ):
     original = next(
         case
-        for case in build_regression_cases(probe.Case, "muse_glimmer")
+        for case in build_regression_cases(Case, "muse_glimmer")
         if case.case_id == "regression_muse_quoted_string_decoded_constraints"
     )
     tools = copy.deepcopy(original.tools)
@@ -283,7 +281,7 @@ def test_quoted_argument_fixture_preserves_plain_and_freeform_values(
     literal = original.expected_tool_calls[0]["arguments"]["value"]
 
     def result(value):
-        return probe.ChatResult(
+        return validation.ChatResult(
             finish_reason="tool_calls",
             tool_calls=[
                 {
@@ -297,9 +295,9 @@ def test_quoted_argument_fixture_preserves_plain_and_freeform_values(
             ],
         )
 
-    errors, _ = probe.validate_result(target, result(literal))
+    errors, _ = validation.validate_result(target, result(literal))
     assert errors == []
-    errors, _ = probe.validate_result(target, result(json.loads(literal)))
+    errors, _ = validation.validate_result(target, result(json.loads(literal)))
     assert "enforced_schema_violation" in {finding["kind"] for finding in errors}
 
 
@@ -337,7 +335,7 @@ def test_text_results_out_of_order_run_for_every_model():
     """The ordering path also runs for text-only models; none can skip this case."""
 
     profiles = json.loads(
-        (ROOT.parent / "e2e_verifier" / "profiles.json").read_text(encoding="utf-8")
+        (ROOT / "e2e_verifier" / "profiles.json").read_text(encoding="utf-8")
     )
     case_id = "followup_parallel_results_out_of_order"
     assert case_id in profiles["profiles"]["qualification"]["custom"]["generic_cases"]
@@ -486,7 +484,7 @@ def test_unrelated_model_profiles_do_not_gain_customer_specific_cases(profile):
 def test_resolved_cases_preserve_customer_defaults_through_the_runner(profile, stream):
     selected = {
         case.case_id: case
-        for case in probe.build_cases(profile)
+        for case in model_cases.build_cases(profile)
         if case.case_id in guided_output_case_ids(profile)
     }
     assert set(selected) == set(guided_output_case_ids(profile))
@@ -515,7 +513,7 @@ def test_resolved_cases_preserve_customer_defaults_through_the_runner(profile, s
         },
     )
     for case in contracted:
-        payload = probe.build_payload(
+        payload = custom_suite.build_payload(
             case,
             model="customer-model",
             stream=stream,

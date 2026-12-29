@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from benchmarks.tool_calling.utils import run_verification as report
+from benchmarks.tool_calling.e2e_verifier import run_verification as report
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 

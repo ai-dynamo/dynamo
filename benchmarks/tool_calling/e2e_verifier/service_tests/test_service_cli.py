@@ -642,7 +642,7 @@ def test_custom_dry_run_uses_realistic_qualification_matrix(tmp_path: Path) -> N
     result = json.loads((output_dir / "suite-result.json").read_text())
     command = result["artifacts"]["command"]
     assert result["execution_status"] == "planned"
-    assert command[1].endswith("benchmarks/tool_calling/custom_runner.py")
+    assert command[1:3] == ["-m", "benchmarks.tool_calling.e2e_verifier.custom_suite"]
     assert "--case-profile" in command
     case_ids = command[command.index("--cases") + 1].split(",")
     assert len(case_ids) == 72

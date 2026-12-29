@@ -7,20 +7,17 @@ from __future__ import annotations
 
 import copy
 import json
-import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2] / "custom"
-sys.path.insert(0, str(ROOT))
+from benchmarks.tool_calling.e2e_verifier import custom_suite, validation
+from benchmarks.tool_calling.model_tests import cases as model_cases
+from benchmarks.tool_calling.model_tests import families as family_config
+from benchmarks.tool_calling.model_tests.case import Case
 
-import model_profiles  # noqa: E402
-import tool_calling_probe as probe  # noqa: E402
-import tool_calling_static_report as static_report  # noqa: E402
+ROOT = Path(__file__).resolve().parents[2]
 
-from benchmarks.tool_calling import custom_runner  # noqa: E402
 
 MODEL_NAMES = {
     "generic": "unknown/model",
@@ -44,21 +41,23 @@ SWITCHABLE_CONTROL_PROFILES = ("generic", "qwen3_coder_xml")
 MARKER_HISTORY_PROFILES = ("muse_glimmer", "qwen3_coder_xml")
 
 
-def shared_cases(profile: str) -> tuple[probe.Case, ...]:
-    path = ROOT.parent / "e2e_verifier" / "profiles.json"
+def shared_cases(profile: str) -> tuple[Case, ...]:
+    path = ROOT / "e2e_verifier" / "profiles.json"
     config = json.loads(path.read_text(encoding="utf-8"))
     case_ids = config["profiles"]["qualification"]["custom"]["generic_cases"]
-    return probe.select_cases(probe.build_cases(profile), ",".join(case_ids))
+    return custom_suite.select_cases(
+        model_cases.build_cases(profile), ",".join(case_ids)
+    )
 
 
 def test_every_family_has_explicit_settings_aliases_and_cli_profile() -> None:
-    settings = model_profiles.load_model_profiles()
+    settings = family_config.load_model_profiles()
 
-    assert set(settings) == set(MODEL_NAMES) == set(model_profiles.CASE_PROFILES)
-    assert probe.INLINE_CASE_PROFILES == model_profiles.CASE_PROFILES
+    assert set(settings) == set(MODEL_NAMES) == set(family_config.CASE_PROFILES)
+    assert family_config.INLINE_CASE_PROFILES == family_config.CASE_PROFILES
     for profile, model in MODEL_NAMES.items():
-        assert probe.model_case_profile(model) == profile
-        args = static_report.build_parser().parse_args(
+        assert family_config.model_case_profile(model) == profile
+        args = custom_suite.build_parser().parse_args(
             ["--model", model, "--case-profile", profile]
         )
         assert args.case_profile == profile
@@ -66,14 +65,14 @@ def test_every_family_has_explicit_settings_aliases_and_cli_profile() -> None:
 
 
 def test_model_settings_are_independent_between_requests() -> None:
-    original = model_profiles.model_profile("generic")
-    modified = model_profiles.model_profile("generic")
+    original = family_config.model_profile("generic")
+    modified = family_config.model_profile("generic")
     modified.enabled_request["chat_template_kwargs"]["thinking"] = False
 
-    assert model_profiles.model_profile("generic") == original
-    assert model_profiles.model_profile("muse_glimmer").temperature == 1.0
+    assert family_config.model_profile("generic") == original
+    assert family_config.model_profile("muse_glimmer").temperature == 1.0
     assert all(
-        model_profiles.model_profile(profile).temperature is None
+        family_config.model_profile(profile).temperature is None
         for profile in MODEL_NAMES
         if profile != "muse_glimmer"
     )
@@ -94,14 +93,14 @@ def test_known_dashboard_models_resolve_to_explicit_families() -> None:
 
     assert len(models) == 15
     for model, profile in models.items():
-        assert probe.model_case_profile(model) == profile != "generic"
-    assert probe.model_case_profile("Qwen/Qwen3-5-0.8B") == "qwen3_5"
+        assert family_config.model_case_profile(model) == profile != "generic"
+    assert family_config.model_case_profile("Qwen/Qwen3-5-0.8B") == "qwen3_5"
 
 
 def test_default_request_controls_are_independent_between_cases() -> None:
     cases = [
         case
-        for case in probe.build_cases("generic")
+        for case in model_cases.build_cases("generic")
         if (case.request_overrides or {})
         .get("chat_template_kwargs", {})
         .get("thinking")
@@ -112,7 +111,7 @@ def test_default_request_controls_are_independent_between_cases() -> None:
     assert cases[1].request_overrides["chat_template_kwargs"]["thinking"] is True
     rebuilt = next(
         case
-        for case in probe.build_cases("generic")
+        for case in model_cases.build_cases("generic")
         if case.case_id == cases[0].case_id
     )
     assert rebuilt.request_overrides["chat_template_kwargs"]["thinking"] is True
@@ -125,79 +124,41 @@ def test_default_request_controls_are_independent_between_cases() -> None:
 def test_invalid_model_settings_fail_before_running_cases(
     tmp_path: Path, invalid: str
 ) -> None:
-    config = json.loads(model_profiles.MODEL_PROFILE_PATH.read_text(encoding="utf-8"))
+    config = json.loads(family_config.MODEL_PROFILE_PATH.read_text(encoding="utf-8"))
     if invalid == "unsupported_version":
         config["schema_version"] = 2
     elif invalid == "missing_family_settings":
         del config["profiles"]["generic"]["enabled_request"]
     else:
         config["profiles"]["generic"]["temperature"] = 2.1
-    path = tmp_path / "model_profiles.json"
+    path = tmp_path / "family_config.json"
     path.write_text(json.dumps(config), encoding="utf-8")
 
     with pytest.raises(ValueError):
-        model_profiles.load_model_profiles(path)
+        family_config.load_model_profiles(path)
 
 
-def test_runner_accepts_older_external_probes_without_model_settings(
-    tmp_path: Path, monkeypatch
-) -> None:
-    custom_root = tmp_path / "older_custom"
-    custom_root.mkdir()
-    (custom_root / "tool_calling_static_report.py").touch()
-    case = probe.Case(case_id="legacy", description="external probe", messages=())
-
-    def original_builder(_profile):
-        return (case,)
-
-    legacy_probe = SimpleNamespace(
-        build_cases=original_builder,
-        validate_result=lambda _case, _result: ([], []),
+def test_contract_case_building_keeps_the_family_builder_independent() -> None:
+    original = model_cases.build_cases("generic")
+    built = custom_suite.build_contract_cases(
+        "generic", {"enabled": {"enable_thinking": True}}
     )
-    observed = []
-
-    def capture_cases() -> int:
-        observed.extend(legacy_probe.build_cases("legacy_family"))
-        return 0
-
-    report = SimpleNamespace(probe=legacy_probe, main=capture_cases)
-    monkeypatch.setattr(
-        custom_runner,
-        "importlib",
-        SimpleNamespace(import_module=lambda _name: report),
-    )
-
-    assert (
-        custom_runner.main(
-            [
-                "--custom-root",
-                str(custom_root),
-                "--request-contract-json",
-                '{"enabled":{"enable_thinking":true}}',
-            ]
-        )
-        == 0
-    )
-    assert observed[0].request_overrides["chat_template_kwargs"] == {
-        "enable_thinking": True
+    assert [case.case_id for case in built] == [case.case_id for case in original]
+    enabled = next(case for case in built if case.case_id == "auto_single_weather")
+    assert enabled.request_overrides["chat_template_kwargs"] == {
+        "thinking": True,
+        "enable_thinking": True,
     }
-    assert legacy_probe.build_cases is original_builder
+    assert model_cases.build_cases("generic") == original
+    original_enabled = next(
+        case for case in original if case.case_id == "auto_single_weather"
+    )
+    assert original_enabled.request_overrides["chat_template_kwargs"] == {
+        "thinking": True
+    }
 
 
-def test_runner_respects_family_controls_and_keeps_other_contract_fields(
-    monkeypatch,
-) -> None:
-    observed: dict[str, tuple[probe.Case, ...]] = {}
-
-    def capture_cases() -> int:
-        for profile in (
-            *TEMPLATE_DEFAULT_PROFILES,
-            "gpt_oss",
-            *SWITCHABLE_CONTROL_PROFILES,
-        ):
-            observed[profile] = static_report.probe.build_cases(profile)
-        return 0
-
+def test_runner_respects_family_controls_and_keeps_other_contract_fields() -> None:
     contract = {
         "enabled": {"enable_thinking": True, "preserve_thinking": True},
         "disabled": {"enable_thinking": False, "preserve_thinking": False},
@@ -206,24 +167,14 @@ def test_runner_respects_family_controls_and_keeps_other_contract_fields(
         "parser_configuration": {"chat_processor": "dynamo"},
         "schema_mode": "strict",
     }
-    monkeypatch.setattr(static_report, "main", capture_cases)
-    monkeypatch.setattr(
-        custom_runner,
-        "importlib",
-        SimpleNamespace(import_module=lambda _name: static_report),
-    )
-
-    assert (
-        custom_runner.main(
-            [
-                "--custom-root",
-                str(ROOT),
-                "--request-contract-json",
-                json.dumps(contract),
-            ]
+    observed = {
+        profile: custom_suite.build_contract_cases(profile, contract)
+        for profile in (
+            *TEMPLATE_DEFAULT_PROFILES,
+            "gpt_oss",
+            *SWITCHABLE_CONTROL_PROFILES,
         )
-        == 0
-    )
+    }
 
     for cases in observed.values():
         for case in cases:
@@ -261,7 +212,7 @@ def test_always_on_models_keep_shared_request_fields_without_thinking_controls(
     profile: str, stream: bool
 ) -> None:
     for case in shared_cases(profile):
-        payload = probe.build_payload(
+        payload = custom_suite.build_payload(
             case,
             model=MODEL_NAMES[profile],
             stream=stream,
@@ -284,7 +235,7 @@ def test_qwen_xml_shared_cases_use_switchable_reasoning_controls(stream: bool) -
         ("required_max_completion_tokens_alias_truncates", False),
     ):
         case = cases[case_id]
-        payload = probe.build_payload(
+        payload = custom_suite.build_payload(
             case,
             model=MODEL_NAMES["qwen3_coder_xml"],
             stream=stream,
@@ -313,12 +264,12 @@ def test_qwen_xml_tool_truncation_rejects_reasoning_only_output(case_id: str) ->
     case = next(
         case for case in shared_cases("qwen3_coder_xml") if case.case_id == case_id
     )
-    result = probe.ChatResult(
+    result = validation.ChatResult(
         reasoning_content="The budget expired before a tool call.",
         finish_reason="length",
     )
 
-    errors, _ = probe.validate_result(case, result)
+    errors, _ = validation.validate_result(case, result)
 
     assert "unexpected_reasoning_content" in {error["kind"] for error in errors}
 
@@ -331,14 +282,14 @@ def test_model_reserved_markers_are_rejected_in_both_output_channels(
     case = next(
         case for case in shared_cases(profile) if case.case_id == "plain_no_tools"
     )
-    markers = model_profiles.model_profile(profile).forbidden_output_fragments
+    markers = family_config.model_profile(profile).forbidden_output_fragments
     assert markers
     assert set(markers) <= set(case.forbidden_output_fragments)
 
     for marker in markers:
         values = {"content": "A visible answer.", field: marker}
-        result = probe.ChatResult(finish_reason="stop", **values)
-        errors, _ = probe.validate_result(case, result)
+        result = validation.ChatResult(finish_reason="stop", **values)
+        errors, _ = validation.validate_result(case, result)
         kinds = {error["kind"] for error in errors}
         expected = (
             "reserved_marker_leaked_to_content"
@@ -350,12 +301,12 @@ def test_model_reserved_markers_are_rejected_in_both_output_channels(
 
 def test_muse_marker_settings_cover_recipient_framing_and_atem() -> None:
     forbidden = set(
-        model_profiles.model_profile("muse_glimmer").forbidden_output_fragments
+        family_config.model_profile("muse_glimmer").forbidden_output_fragments
     )
     assert {"<|message|>", "<|start|>", "<|eom|>", "<|eot|>", "to=self"} <= forbidden
     assert {"<atem:invoke", "</atem:invoke>", "<atem:parameter"} <= forbidden
     for name in ("meta-models/Muse-Glimmer-30B", "Muse-Spark", "muse_glimmer", "muse"):
-        assert probe.model_case_profile(name) == "muse_glimmer"
+        assert family_config.model_case_profile(name) == "muse_glimmer"
 
 
 @pytest.mark.parametrize("profile", MARKER_HISTORY_PROFILES)
@@ -377,12 +328,12 @@ def test_shared_agent_case_forwards_reasoning_and_tool_result_history(
     }
     results = iter(
         (
-            probe.ChatResult(
+            validation.ChatResult(
                 finish_reason="tool_calls",
                 reasoning_content="Use the weather tool for London.",
                 tool_calls=[call],
             ),
-            probe.ChatResult(
+            validation.ChatResult(
                 finish_reason="stop",
                 content="London is 15 degrees celsius and cloudy.",
                 reasoning_content="The tool result supplies the answer.",
@@ -395,8 +346,8 @@ def test_shared_agent_case_forwards_reasoning_and_tool_result_history(
         requests.append(copy.deepcopy(messages))
         return next(results), {"messages": messages}
 
-    monkeypatch.setattr(probe, "request_chat", request_chat)
-    record = probe.run_agent_case(
+    monkeypatch.setattr(custom_suite, "request_chat", request_chat)
+    record = custom_suite.run_agent_case(
         case,
         "nonstream",
         iteration=1,

@@ -3,13 +3,11 @@
 
 import dataclasses
 import json
-import sys
-from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "custom"))
-import tool_calling_probe as probe  # noqa: E402
+from benchmarks.tool_calling.e2e_verifier import validation
+from benchmarks.tool_calling.model_tests import cases as model_cases
 
 pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 
@@ -18,7 +16,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 def literal_case():
     return next(
         case
-        for case in probe.build_cases("muse_glimmer")
+        for case in model_cases.build_cases("muse_glimmer")
         if case.case_id == "regression_muse_marker_string_stays_one_argument"
     )
 
@@ -27,7 +25,7 @@ def literal_case():
 def literal_result(literal_case):
     expected = literal_case.expected_tool_calls[0]
     value = expected["arguments"]["value"]
-    return probe.ChatResult(
+    return validation.ChatResult(
         reasoning_content=f"I will copy the requested literal exactly: {value}",
         tool_calls=[
             {
@@ -46,7 +44,7 @@ def literal_result(literal_case):
 def test_correct_tool_call_can_quote_requested_literal_in_reasoning(
     literal_case, literal_result
 ):
-    errors, _ = probe.validate_result(literal_case, literal_result)
+    errors, _ = validation.validate_result(literal_case, literal_result)
 
     assert errors == []
     assert "<atem:invoke" in literal_case.forbidden_output_fragments
@@ -60,7 +58,7 @@ def test_unrelated_marker_leaks_still_fail(literal_case, literal_result, channel
         getattr(literal_result, channel) + ' <atem:invoke name="unexpected">',
     )
 
-    errors, _ = probe.validate_result(literal_case, literal_result)
+    errors, _ = validation.validate_result(literal_case, literal_result)
 
     suffix = "content" if channel == "content" else "reasoning"
     assert f"reserved_marker_leaked_to_{suffix}" in {error["kind"] for error in errors}
@@ -71,7 +69,7 @@ def test_requested_literal_in_content_remains_a_marker_leak(
 ):
     literal_result.content = literal_case.expected_tool_calls[0]["arguments"]["value"]
 
-    errors, _ = probe.validate_result(literal_case, literal_result)
+    errors, _ = validation.validate_result(literal_case, literal_result)
 
     assert "reserved_marker_leaked_to_content" in {error["kind"] for error in errors}
 
@@ -100,7 +98,7 @@ def test_reasoning_literal_requires_exact_expected_calls(
             }
         )
 
-    errors, _ = probe.validate_result(literal_case, literal_result)
+    errors, _ = validation.validate_result(literal_case, literal_result)
 
     assert "reserved_marker_leaked_to_reasoning" in {error["kind"] for error in errors}
 
@@ -114,7 +112,7 @@ def test_argument_normalization_does_not_relax_marker_literal_matching(
         {"value": value.upper()}
     )
 
-    errors, _ = probe.validate_result(literal_case, literal_result)
+    errors, _ = validation.validate_result(literal_case, literal_result)
 
     assert "unexpected_tool_calls" not in {error["kind"] for error in errors}
     assert "reserved_marker_leaked_to_reasoning" in {error["kind"] for error in errors}

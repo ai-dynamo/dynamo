@@ -1,26 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""CPU replay of the public contracts exercised by Custom regression cases."""
+"""CPU replay of the public contracts exercised by Custom regression model_cases."""
 
 from __future__ import annotations
 
 import io
 import json
-import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2] / "custom"
-sys.path.insert(0, str(ROOT))
-
-import tool_calling_probe as probe  # noqa: E402
-
-from benchmarks.tool_calling.custom_runner import apply_request_contract  # noqa: E402
-from benchmarks.tool_calling.e2e_verifier.cli import _custom_verdict  # noqa: E402
+from benchmarks.tool_calling.e2e_verifier import custom_suite, validation
+from benchmarks.tool_calling.e2e_verifier.cli import _custom_verdict
+from benchmarks.tool_calling.e2e_verifier.custom_suite import apply_request_contract
+from benchmarks.tool_calling.model_tests import cases as model_cases
+from benchmarks.tool_calling.model_tests.case import Case
 
 pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 
@@ -67,7 +63,7 @@ def call(name="lookup", arguments=None, *, call_id="call_1", namespace=None):
 
 
 def case(**overrides):
-    return probe.Case(
+    return Case(
         **{
             "case_id": "cpu_contract",
             "description": "CPU contract replay",
@@ -94,13 +90,13 @@ def test_decoded_constraints_follow_effective_schema_policy(
     strict, schema_mode, expected
 ):
     target = case(tools=(tool(strict=strict),), schema_mode=schema_mode)
-    result = probe.ChatResult(
+    result = validation.ChatResult(
         finish_reason="tool_calls",
         tool_calls=[call(arguments={"city": "a", "extra": "b"})],
     )
-    errors, _ = probe.validate_result(target, result)
+    errors, _ = validation.validate_result(target, result)
     assert len(errors) >= 3
-    assert probe.classify_failure(target, result, errors) == expected
+    assert validation.classify_failure(target, result, errors) == expected
     assert _custom_verdict("complete", {expected: 1}) == (
         "fail" if expected == "dynamo_api" else "pass"
     )
@@ -110,16 +106,16 @@ def test_schema_relaxation_does_not_relax_the_other_constraints():
     original = tool()["function"]["parameters"]
     effective = {**original, "properties": {"city": {"type": "string", "minLength": 3}}}
     target = case(tools=(tool(strict=False),), enforced_schemas={"lookup": effective})
-    result = probe.ChatResult(
+    result = validation.ChatResult(
         finish_reason="tool_calls",
         tool_calls=[call(arguments={"city": "paris"})],
     )
-    errors, _ = probe.validate_result(target, result)
-    assert probe.classify_failure(target, result, errors) == "model_quality"
+    errors, _ = validation.validate_result(target, result)
+    assert validation.classify_failure(target, result, errors) == "model_quality"
     result.tool_calls = [call(arguments={"city": "a"})]
-    errors, _ = probe.validate_result(target, result)
+    errors, _ = validation.validate_result(target, result)
     assert "enforced_schema_violation" in {e["kind"] for e in errors}
-    assert probe.classify_failure(target, result, errors) == "dynamo_api"
+    assert validation.classify_failure(target, result, errors) == "dynamo_api"
 
 
 def test_global_strict_overrides_a_case_relaxation():
@@ -128,12 +124,12 @@ def test_global_strict_overrides_a_case_relaxation():
         schema_mode="strict",
         enforced_schemas={"lookup": True},
     )
-    result = probe.ChatResult(
+    result = validation.ChatResult(
         finish_reason="tool_calls",
         tool_calls=[call(arguments={"city": "a"})],
     )
-    errors, _ = probe.validate_result(target, result)
-    assert probe.classify_failure(target, result, errors) == "dynamo_api"
+    errors, _ = validation.validate_result(target, result)
+    assert validation.classify_failure(target, result, errors) == "dynamo_api"
 
 
 @pytest.mark.parametrize(
@@ -146,10 +142,10 @@ def test_global_strict_overrides_a_case_relaxation():
 )
 def test_boolean_and_unverifiable_schemas_never_silently_pass(schema):
     target = case(tools=(tool(schema=schema),))
-    result = probe.ChatResult(finish_reason="tool_calls", tool_calls=[call()])
-    errors, _ = probe.validate_result(target, result)
+    result = validation.ChatResult(finish_reason="tool_calls", tool_calls=[call()])
+    errors, _ = validation.validate_result(target, result)
     expected = "dynamo_api" if schema is False else "unclassified"
-    assert probe.classify_failure(target, result, errors) == expected
+    assert validation.classify_failure(target, result, errors) == expected
     assert _custom_verdict("complete", {expected: 1}) != "pass"
 
 
@@ -166,27 +162,27 @@ def test_actual_payload_controls_allowlist_and_single_call_policy():
         },
         "parallel_tool_calls": False,
     }
-    result = probe.ChatResult(
+    result = validation.ChatResult(
         finish_reason="tool_calls",
         tool_calls=[call("delete"), call(call_id="call_2")],
         request_payload=payload,
     )
-    errors, _ = probe.validate_result(target, result)
+    errors, _ = validation.validate_result(target, result)
     assert sum(e["kind"] == "tool_policy_violation" for e in errors) == 2
-    assert probe.classify_failure(target, result, errors) == "dynamo_api"
+    assert validation.classify_failure(target, result, errors) == "dynamo_api"
     result.tool_calls, result.finish_reason, result.content = [], "stop", "READY"
-    assert probe.validate_result(target, result)[0] == []
+    assert validation.validate_result(target, result)[0] == []
 
 
 def test_permitted_parallelism_retains_semantic_count_classification():
     target = case(parallel_tool_calls=True, exact_tool_calls=1)
-    result = probe.ChatResult(
+    result = validation.ChatResult(
         finish_reason="tool_calls",
         tool_calls=[call(), call(call_id="call_2")],
     )
-    errors, _ = probe.validate_result(target, result)
+    errors, _ = validation.validate_result(target, result)
     assert [e["kind"] for e in errors] == ["wrong_tool_call_count"]
-    assert probe.classify_failure(target, result, errors) == "model_quality"
+    assert validation.classify_failure(target, result, errors) == "model_quality"
 
 
 def test_namespaced_functions_use_their_own_schemas_and_policy():
@@ -200,34 +196,34 @@ def test_namespaced_functions_use_their_own_schemas_and_policy():
         ),
         tool_choice={"type": "function", "name": "lookup", "namespace": "crm"},
     )
-    result = probe.ChatResult(
+    result = validation.ChatResult(
         finish_reason="tool_calls",
         tool_calls=[call(namespace="crm")],
     )
-    assert probe.validate_result(target, result)[0] == []
+    assert validation.validate_result(target, result)[0] == []
     result.tool_calls = [call(namespace="inventory", arguments={"order_id": 42})]
-    errors, _ = probe.validate_result(target, result)
+    errors, _ = validation.validate_result(target, result)
     assert [e["kind"] for e in errors] == ["tool_policy_violation"]
 
 
 def test_failure_classification_uses_actual_followup_policy():
     target = case(tool_choice="required", expected_finish_reasons=("tool_calls",))
-    result = probe.ChatResult(
+    result = validation.ChatResult(
         finish_reason="stop",
         content="READY",
         request_payload={"tool_choice": "auto"},
     )
-    errors, _ = probe.validate_result(target, result)
-    assert probe.classify_failure(target, result, errors) == "model_quality"
+    errors, _ = validation.validate_result(target, result)
+    assert validation.classify_failure(target, result, errors) == "model_quality"
 
 
 def test_capability_gaps_are_inconclusive_without_dispatch(monkeypatch):
     def no_dispatch(*args, **kwargs):
         pytest.fail("an unsupported vision case must not dispatch")
 
-    monkeypatch.setattr(probe, "post_json", no_dispatch)
+    monkeypatch.setattr(custom_suite, "post_json", no_dispatch)
     target = case(required_capabilities=("vision",))
-    record = probe.run_case(
+    record = custom_suite.run_case(
         target,
         "nonstream",
         iteration=1,
@@ -389,10 +385,10 @@ def test_http_transport_runs_targeted_cases_and_preserves_wire_evidence(
     url, requests = endpoint
     target = next(
         c
-        for c in probe.build_cases("generic")
+        for c in model_cases.build_cases("generic")
         if c.case_id == f"regression_allowed_tools_required_catalog_{api}"
     )
-    record = probe.run_case(
+    record = custom_suite.run_case(
         target,
         mode,
         iteration=1,
@@ -436,9 +432,11 @@ def test_chat_error_or_missing_terminal_cannot_pass_after_a_valid_finish(
 ):
     chunk = {"choices": [{"delta": {"content": "READY"}, "finish_reason": "stop"}]}
     body = f"data: {json.dumps(chunk)}\n\n" + tail
-    monkeypatch.setattr(probe, "post_json", lambda *a, **k: io.BytesIO(body.encode()))
-    result = probe.request_stream(
+    monkeypatch.setattr(
+        custom_suite, "post_json", lambda *a, **k: io.BytesIO(body.encode())
+    )
+    result = custom_suite.request_stream(
         "unused", {}, api_key=None, timeout=1, extra_headers={}
     )
-    errors, _ = probe.validate_result(case(), result)
+    errors, _ = validation.validate_result(case(), result)
     assert expected in {e["kind"] for e in errors}

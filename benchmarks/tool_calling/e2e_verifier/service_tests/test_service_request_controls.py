@@ -8,11 +8,11 @@ import re
 
 import pytest
 
-from benchmarks.tool_calling.custom.model_profiles import (
+from benchmarks.tool_calling.e2e_verifier.cli import _check_contract_controls, main
+from benchmarks.tool_calling.model_tests.families import (
     model_case_profile,
     model_profile,
 )
-from benchmarks.tool_calling.e2e_verifier.cli import _check_contract_controls, main
 
 pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 
