@@ -101,6 +101,12 @@ async:
       repository: ghcr.io/llm-d/llm-d-async
       tag: v0.10.0
     imagePullPolicy: IfNotPresent
+    # Async holds request bodies while they are in flight. With Nemotron Parse page
+    # images (about 1 MB per request), Async v1.0.0 exceeded the subchart's 512Mi
+    # default at concurrency 64. Raise this with asyncConcurrency or request size.
+    resources:
+      limits:
+        memory: 2Gi
     # Starting concurrency; tune for the target model and worker topology.
     concurrency: 64
     drainTimeout: 2m

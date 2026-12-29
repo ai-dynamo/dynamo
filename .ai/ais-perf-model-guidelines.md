@@ -28,8 +28,10 @@ APIs, or construct a private native engine to bypass this interface.
   with their `--aic-*` spellings and `DYN_AIS_*` variables, `--ais-perf-config`,
   the mocker's
   `--ais-perf-model` without a value, the Planner's `roles` and
-  `dataset_profiles` keys, and `ais_perf_config=` of the replay API. Do not add
-  them back, and do not add code that translates them. A removed flag is an
+  `dataset_profiles` keys, and `ais_perf_config=` of `run_trace_replay` and
+  `run_synthetic_trace_replay`. Do not add them back, and do not add code that
+  translates them. `run_traffic_replay` takes the router's resolved
+  `AisPerfConfig` under that name; it is not an input. A removed flag is an
   ordinary argument error; `dynamo.frontend` logs it as an unknown argument
   and exits. The one exception is the `--ais-nextn` entry of the
   router argument group: without it argparse reads the flag as an abbreviation

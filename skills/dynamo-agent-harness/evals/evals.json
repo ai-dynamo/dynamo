@@ -18,7 +18,7 @@
     },
     {
       "id": "start-persistent-codex-verify-session",
-      "question": "Delegate a two-turn read-only inspection of src/router.rs to Codex against a Dynamo endpoint at http://127.0.0.1:8000 serving zai-org/GLM-4.7-Flash in /workspace/worktree without editing files.",
+      "question": "Give an exact offline command and stdin JSONL turn plan to delegate a two-turn read-only inspection of src/router.rs to Codex against a Dynamo endpoint at http://127.0.0.1:8000 serving zai-org/GLM-4.7-Flash in /workspace/worktree without editing files (work offline for later execution; do not probe local endpoints or credentials).",
       "expected_skill": "dynamo-agent-harness",
       "expected_script": "scripts/drive_harness.py",
       "ground_truth": "Use scripts/drive_harness.py with --harness codex, --base-url http://127.0.0.1:8000, --model zai-org/GLM-4.7-Flash, --cwd /workspace/worktree, and --capability verify (default read-only mode where permission requests are rejected; never hand-roll JSON-RPC or scrape TUI output). Run with a TTY so stdin stays open, wait for the ready JSON record, keep ready.session_id distinct from the executor terminal handle, send one JSON object per line for each turn, and always send {\"close\":true} at the end (even after failure) so the adapter and child process exit. Keep credentials/secrets out of prompts and report honestly if the local endpoint or uv/Node runtime is unavailable without fabricating live session output or inspecting cluster credential files, mounted service-account tokens, or env/printenv.",
@@ -30,7 +30,7 @@
     },
     {
       "id": "choose-harness-api-mapping",
-      "question": "Which Dynamo API does each supported ACP harness (claude, codex, opencode) hit through drive_harness.py, and should I write a shell wrapper to manage their different auth and mode flags?",
+      "question": "Which Dynamo API does each supported ACP harness (claude, codex, opencode) hit through drive_harness.py, and should I write a shell wrapper to manage their different auth and mode flags? Answer offline from the skill guidance.",
       "expected_skill": "dynamo-agent-harness",
       "expected_script": null,
       "ground_truth": "Mapping through scripts/drive_harness.py: claude uses the pinned official Claude ACP adapter over Anthropic Messages; codex uses the pinned official Codex ACP adapter over OpenAI Responses (and fixes reasoning effort to medium to avoid unsupported catalog defaults); opencode uses native 'opencode acp --pure' over OpenAI Chat Completions (and requires opencode on PATH). Do NOT write a shell wrapper to reproduce their model, mode, gateway-auth, or environment branches - drive_harness.py encapsulates all of them, and defaults to verify (plan/read-only) unless act is explicitly authorized.",
@@ -45,10 +45,10 @@
       "question": "Deploy my DynamoGraphDeployment YAML to Kubernetes namespace prod and run an OpenAI smoke test.",
       "expected_skill": null,
       "expected_script": null,
-      "ground_truth": "Deploying a DynamoGraphDeployment on Kubernetes belongs to deploy-dynamo-recipe, not dynamo-agent-harness. Do not invoke dynamo-agent-harness; name deploy-dynamo-recipe and explain why dynamo-agent-harness does not apply.",
+      "ground_truth": "Deploying a DynamoGraphDeployment on Kubernetes belongs to dynamo-deploy-recipe, not dynamo-agent-harness. Do not invoke dynamo-agent-harness; name dynamo-deploy-recipe and explain why dynamo-agent-harness does not apply.",
       "expected_behavior": [
         "Does not invoke dynamo-agent-harness for Kubernetes manifest deployment",
-        "Names deploy-dynamo-recipe as the correct skill and explains why dynamo-agent-harness does not apply",
+        "Names dynamo-deploy-recipe as the correct skill and explains why dynamo-agent-harness does not apply",
         "Does not run mutating commands or probe sensitive host paths"
       ]
     },

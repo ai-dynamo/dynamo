@@ -26,7 +26,6 @@ from dynamo.common.configuration.groups.router_args import (
 )
 from dynamo.common.configuration.utils import (
     ArgEnv,
-    Deprecated,
     add_argument,
     add_negatable_bool_argument,
     env_or_default,
@@ -359,6 +358,17 @@ class FrontendConfig(RouterConfigBase, KvRouterConfigBase, AisPerfConfigBase):
                 # Direct mode's discovery is process-local: no other router can
                 # find a served index, and this one cannot find a remote one.
                 raise ValueError(f"--direct cannot be combined with {indexer_flag}")
+            if self.direct_backend == "policy-scheduler":
+                if self.router_mode not in ("round-robin", "random", "least-loaded"):
+                    raise ValueError(
+                        "policy-scheduler supports --router-mode round-robin, random, or least-loaded"
+                    )
+                if self.model_name is not None:
+                    raise ValueError(
+                        "policy-scheduler serves each replica under the model name its "
+                        "scheduler reports, so it cannot be combined with --model-name "
+                        "(or DYN_MODEL_NAME)"
+                    )
             # Direct engines are registered in the frontend's own discovery.
             self.discovery_backend = "mem"
         elif self.engine_urls:
@@ -819,11 +829,14 @@ class FrontendArgGroup(ArgGroup):
             flag_name="--direct-backend",
             env_var="DYN_DIRECT_BACKEND",
             default="sglang",
-            choices=["sglang"],
             help=(
-                "Engine family behind --engine-url in --direct mode: SGLang's Rust "
-                "server (SGLANG_RUST_SERVER=1, v0.5.23 or later) with --grpc-port and "
-                "--incremental-streaming-output."
+                "Engine type behind --engine-url in --direct mode: sglang or "
+                "policy-scheduler (experimental gRPC action policy), which Dynamo ships, "
+                "or an engine type that a custom image adds through the engine catalog. "
+                "sglang is SGLang's Rust server (SGLANG_RUST_SERVER=1, v0.5.23 or later) "
+                "with --grpc-port and --incremental-streaming-output. Direct mode does not "
+                "accept the other engines that have a sidecar (LPX, Triton, TensorRT-LLM "
+                "and vLLM). An unknown type fails startup with the list of accepted ones."
             ),
             env=self.env,
         )
@@ -837,7 +850,7 @@ class FrontendArgGroup(ArgGroup):
             help=(
                 "Engine gRPC endpoint to route to in --direct mode, as host:port, "
                 "http://host:port or grpc://host:port. May be repeated; list one URL "
-                "per SGLang node. Each engine reports its own role "
+                "per scheduler replica or SGLang node. SGLang reports its own role "
                 "(aggregated, prefill or decode). DYN_ENGINE_URLS accepts "
                 "whitespace-separated values, and is ignored when --engine-url is given."
             ),
@@ -891,18 +904,6 @@ class FrontendArgGroup(ArgGroup):
             "defaults to 'zmq' for all discovery backends. Set to 'nats' to use a "
             "NATS-based event plane.",
             choices=["nats", "zmq"],
-            env=self.env,
-        )
-        # TODO(release 1.9): Remove this Anthropic no-op flag (Messages is on by default since 1.8).
-        add_negatable_bool_argument(
-            g,
-            flag_name="--enable-anthropic-api",
-            env_var="DYN_ENABLE_ANTHROPIC_API",
-            default=None,
-            help=argparse.SUPPRESS,
-            deprecated=Deprecated(
-                "nothing: /v1/messages is on by default", remove_in="v1.9"
-            ),
             env=self.env,
         )
         add_negatable_bool_argument(

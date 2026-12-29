@@ -16,6 +16,7 @@ point and the replay router picks it up mid-run.
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import multiprocessing
@@ -922,6 +923,25 @@ def native_calls(monkeypatch) -> list[dict]:
 
     monkeypatch.setattr(api, "_run_mocker_trace_replay", record)
     return calls
+
+
+@pytest.fixture
+def planner_adapter_calls(monkeypatch) -> list[dict]:
+    """The keyword arguments of each planner adapter call; no planner is built."""
+    calls: list[dict] = []
+
+    def adapter(**kwargs):
+        calls.append(kwargs)
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr(api, "_planner_replay_adapter", lambda: adapter)
+    return calls
+
+
+@pytest.mark.unit
+def test_run_traffic_replay_rejects_a_trace_without_a_path(planner_adapter_calls):
+    with pytest.raises(Exception, match="requires at least one path"):
+        api.run_traffic_replay({"source_type": "trace"}, planner_config={"mode": "agg"})
 
 
 @pytest.mark.unit

@@ -9,7 +9,7 @@ intent: >-
 skills:
   - synthesize-user-workload
   - author-baseline-dgd
-  - find-serving-recipe
+  - dynamo-find-serving-recipe
   - report-skillpack-issue
 "Required Readings: Docs":
   - agent-docs/references/definitions.md
@@ -34,7 +34,7 @@ invariant at every rung:
 
 1. The user provides a DGD (`origin: user`).
 2. No user DGD, but the catalog has an exact or close recipe for the model, hardware, and backend (perform the
-   scan with the `find-serving-recipe` skill, which defines the catalog as an ordered set of sources with
+   scan with the `dynamo-find-serving-recipe` skill, which defines the catalog as an ordered set of sources with
    provenance gates and writes an immutable dossier snapshot under `<EXP_ROOT>/analysis/recipe-dossier/`, which
    this rung's evidence record cites by snapshot path and SHA256). Only a candidate the dossier grades
    `deployable` may be proposed at this rung; a `hypothesis` or `ceiling-only` candidate is not a baseline. Its

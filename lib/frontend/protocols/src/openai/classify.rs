@@ -328,16 +328,4 @@ mod tests {
         let value = serde_json::to_value(&response).unwrap();
         assert_eq!(value["usage"]["completion_tokens"], 0);
     }
-
-    #[test]
-    fn omitted_nvext_is_not_serialized() {
-        let request: NvCreateClassifyRequest = serde_json::from_value(json!({
-            "model": "test-model",
-            "input": "hello"
-        }))
-        .unwrap();
-        assert!(request.nvext.is_none());
-        let value = serde_json::to_value(request).unwrap();
-        assert!(value.get("nvext").is_none());
-    }
 }

@@ -47,7 +47,7 @@ jobs:
             --include '^file://${{ runner.temp }}/lychee-main-checkout/'
             --exclude-path ".*ATTRIBUTIONS.*"
             --exclude-path "./lib/frontend/llm/tests/data/.*"
-            --exclude-path "(^|/)skills/troubleshoot-dynamo/evals/files/frontend-crashloop-bundle[.]txt$"
+            --exclude-path "(^|/)skills/(troubleshoot-dynamo|dynamo-troubleshoot)/evals/files/frontend-crashloop-bundle[.]txt$"
             --exclude-path "./container/compliance/spdx_licenses/.*"
             --exclude-path "(^|/)lychee/"
             --accept "200..=299, 403, 429"

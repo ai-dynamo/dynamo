@@ -170,6 +170,9 @@ impl BusyRanksExt for BusyThresholds {
 pub struct FullRankCounts {
     limits: BusyThresholds,
     full_ranks: FxHashMap<WorkerId, u32>,
+    /// The ranks counted in `full_ranks`, so a check can name one rank. A `Vec`, not a set: the
+    /// projection pass adds every full rank, but only a soft target that names a rank reads it.
+    full_rank_ids: Vec<WorkerWithDpRank>,
 }
 
 impl FullRankCounts {
@@ -177,11 +180,13 @@ impl FullRankCounts {
     pub fn reset(&mut self, limits: BusyThresholds) {
         self.limits = limits;
         self.full_ranks.clear();
+        self.full_rank_ids.clear();
     }
 
     /// Forget what the current pass recorded; it starts over from the first rank.
     pub fn clear(&mut self) {
         self.full_ranks.clear();
+        self.full_rank_ids.clear();
     }
 
     /// Judge one rank's projected load against the limits and count it when it has no room.
@@ -194,6 +199,7 @@ impl FullRankCounts {
     ) {
         if !self.limits.has_room(projection, capacity) {
             *self.full_ranks.entry(worker.worker_id).or_insert(0) += 1;
+            self.full_rank_ids.push(worker);
         }
     }
 
@@ -210,13 +216,16 @@ impl FullRankCounts {
         let is_full = !self.limits.has_room(after, capacity);
         if is_full && !was_full {
             *self.full_ranks.entry(worker.worker_id).or_insert(0) += 1;
-        } else if was_full
-            && !is_full
-            && let Entry::Occupied(mut full) = self.full_ranks.entry(worker.worker_id)
-        {
-            *full.get_mut() -= 1;
-            if *full.get() == 0 {
-                full.remove();
+            self.full_rank_ids.push(worker);
+        } else if was_full && !is_full {
+            if let Some(index) = self.full_rank_ids.iter().position(|&full| full == worker) {
+                self.full_rank_ids.swap_remove(index);
+            }
+            if let Entry::Occupied(mut full) = self.full_ranks.entry(worker.worker_id) {
+                *full.get_mut() -= 1;
+                if *full.get() == 0 {
+                    full.remove();
+                }
             }
         }
     }
@@ -231,6 +240,12 @@ impl FullRankCounts {
         self.full_ranks
             .get(&worker_id)
             .is_some_and(|&full| full >= dp_size)
+    }
+
+    /// Whether `worker`'s rank was counted full in this pass.
+    #[inline]
+    pub fn rank_counted_full(&self, worker: WorkerWithDpRank) -> bool {
+        self.full_rank_ids.contains(&worker)
     }
 }
 

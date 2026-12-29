@@ -32,7 +32,7 @@ to admit, delay, or reject before they consume engine capacity.
 The graph illustrates the goodput goal: useful work should remain near sustainable capacity as
 demand grows.
 
-![Conceptual goodput curves: admission control sustains a plateau as offered load grows, while overload erodes goodput without it.](../../../../../assets/img/admission-control-goodput-goal.png)
+![Conceptual plot of goodput against offered request rate, not benchmark data. The dotted line is offered demand. Below SLO-feasible capacity, goodput tracks demand. With admission control (green), goodput holds a plateau at maximum goodput as demand keeps growing. Without it (dark), overload erodes goodput toward zero.](../../../../../assets/img/concepts-admission-goodput-goal.svg)
 
 This graph illustrates the goal; it is not benchmark data or a guarantee for every workload. The
 backend gate provides local capacity protection; priority and fairness policies across request classes
@@ -40,9 +40,20 @@ are planned at the router.
 
 ## Backend
 
-Backend admission control supports both Dynamo Python and Dynamo Sidecar backends. Each worker has
-its own gate, including separate prefill and decode workers in a disaggregated deployment. All
-endpoints of a worker share its gate.
+Backend admission control covers Dynamo Python workers that register a model, including unified
+backend `LLMEngine` workers, and the vLLM, SGLang, TensorRT-LLM, and LPX sidecars. The TensorRT-LLM
+and SGLang image and video diffusion workers register a model with `register_model`, so they are
+covered too. Each of these workers has its own gate, including separate prefill and decode workers
+in a disaggregated deployment. The model-serving endpoints of a worker share its gate. Other
+endpoints, such as control and indexer RPCs and generic Python endpoints, do not go through it.
+
+> [!NOTE]
+> **Workers built on a unified backend
+> [`RawEngine`](../../../advanced-customizations/writing-custom-backends/writing-unified-backends.md)
+> have no admission gate.** This includes Python workers whose engine subclasses the unified backend
+> `DiffusionEngine`, such as `SampleDiffusionEngine`, and the Triton sidecar. These workers do not
+> read the [settings below](#configuration), send requests straight to the engine, and do not expose
+> the `dynamo_backend_admission_*` metrics.
 
 ### Request Flow
 
@@ -59,20 +70,12 @@ Otherwise, it waits in the queue without using engine capacity. As capacity beco
 oldest queued request that fits. When the queue is full, the gate rejects new requests before they
 reach the engine.
 
-```mermaid
-flowchart LR
-    A["Request arrives at backend"] --> G{"Both engine limits have room<br/>and its queue is empty?"}
-    G -->|"Yes"| E["Backend engine"]
-    G -->|"No; queue has space"| Q["Bounded FIFO queue"]
-    G -->|"No; queue is full"| R["Reject before engine admission"]
-    Q -->|"Oldest eligible request,<br/>once both limits have room"| E
-    E -->|"First token or completion"| C["Waiting capacity available"]
-    E -->|"Request finishes"| F["Request capacity available"]
-```
+![A request arrives at a backend worker's admission gate. If both engine limits have room and its queue is empty, it goes to the backend engine. If not and the queue has space, it waits in the bounded FIFO queue, one per DP rank, and the oldest queued request that fits enters the engine once both limits have room. If the queue is full, the gate rejects the request before it reaches the engine, and the client gets HTTP 529. The engine releases waiting capacity at the first generated token or completion, and request capacity when the response stream ends; released capacity lets queued requests in.](../../../../../assets/img/concepts-admission-gate.svg)
 
-Waiting ends at the first generated token or completion, whichever comes first, for every worker.
-A request can complete without generating a token. Once waiting ends, the request still counts toward
-the engine request limit until its response stream ends. Interim metadata does not end the wait.
+Waiting ends at the first generated token or completion, whichever comes first, for every worker
+role. A request can complete without generating a token. Once waiting ends, the request still counts
+toward the engine request limit until its response stream ends. Interim metadata does not end the
+wait.
 
 Cancelled queued requests are removed and free their queue space. Requests that finish, fail, or are
 cancelled at the engine free their remaining capacity. The gate does not preempt engine work or
@@ -101,8 +104,9 @@ apply to the whole worker.
 > **Backend admission control is disabled by default.** To enable it, apply the
 > [recommended starting limits](#best-practices), then tune them to your traffic shape and SLOs.
 
-Set these on the backend worker. All values apply **per DP rank**; the worker's total capacity is the
-combined capacity of its ranks. Restart the worker to change a setting.
+Set these on a gated backend worker (see [Backend](#backend)). All values apply **per DP rank**;
+the worker's total capacity is the combined capacity of its ranks. Restart the worker to change a
+setting.
 
 | Setting | Environment variable | Also configured by | Default |
 |---|---|---|---|
@@ -115,7 +119,8 @@ disables queueing, so requests that cannot enter immediately are rejected.
 
 Setting either engine limit enables admission control. An engine limit left unset stays unlimited, but
 the gate still reports its occupancy. With both engine limits unset, the gate is disabled: requests pass
-straight to the engine, and existing engine and transport behavior governs them.
+straight to the engine, and existing engine and transport behavior governs them. On a `RawEngine`
+worker, these settings have no effect, and the worker does not check the queue limit at startup.
 
 An explicit `--engine-request-limit` takes precedence over environment variables. Each canonical
 variable takes precedence over its alias. Invalid environment values log a warning and fall back to
@@ -190,8 +195,8 @@ requests across ranks, so it cannot provide a per-rank sizing estimate.
 
 ### Metrics
 
-Each worker exposes the following metrics. In the **Labels** column, `dp_rank` is the rank ID, such as
-`"4"`, or `"unspecified"` for unranked requests.
+Each gated worker exposes the following metrics; `RawEngine` workers do not. In the **Labels**
+column, `dp_rank` is the rank ID, such as `"4"`, or `"unspecified"` for unranked requests.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
@@ -212,5 +217,9 @@ Watch admission and rejection rates alongside client-visible goodput when tuning
 
 ## Router
 
-Router policies for SLO-aware admission, priority, and fair sharing across request classes are planned
-for future work.
+The KV router has its own admission queue in front of worker selection. It groups requests into
+policy classes, shares dispatch capacity across classes with
+[Deficit Round Robin](../../modular-components/router/deficit-round-robin.md), and orders requests
+within a class by deadline by default. A request classifier can assign each request's class,
+deadline, cost, or backend priority, hold it, or reject it; see
+[Write an Admission Control Plugin](../../modular-components/router/custom-admission-control.md).

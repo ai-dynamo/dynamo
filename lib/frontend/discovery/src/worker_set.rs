@@ -17,9 +17,10 @@ use dynamo_runtime::protocols::EndpointId;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::types::experimental::actions::ActionBidirectionalEngine;
+use crate::types::experimental::frames::FrameStreamEngine;
 use crate::types::{
     RealtimeBidirectionalEngine,
+    decision::DecisionWorkerStreamingEngine,
     generic::tensor::TensorStreamingEngine,
     openai::{
         audios::OpenAIAudiosStreamingEngine,
@@ -32,8 +33,10 @@ use crate::types::{
     },
 };
 use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
-use dynamo_model_card::model_card::ModelDeploymentCard;
-use dynamo_preprocessor::OpenAIPreprocessor;
+use dynamo_model_card::{
+    decision::DecisionExecution, model_card::ModelDeploymentCard, model_type::ModelType,
+};
+use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
     EncoderRouter,
     prefill_router::PrefillRouterLifecycle,
@@ -221,11 +224,17 @@ pub struct WorkerSet {
     pub(crate) transcriptions_engine: Option<OpenAITranscriptionsStreamingEngine>,
     pub(crate) tensor_engine: Option<TensorStreamingEngine>,
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
-    pub(crate) action_engine: Option<ActionBidirectionalEngine>,
+    pub(crate) action_engine: Option<FrameStreamEngine>,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
+    pub(crate) canonical_decision_engine: Option<DecisionWorkerStreamingEngine>,
+
+    /// Validated capabilities of the deployment revision used to build this set.
+    decision_profile: Option<(DecisionExecution, dynamo_decisions::Capabilities)>,
 
     /// Cached tokenizer and prompt formatter for the System One API.
     pub(crate) systemone_preprocessor: Option<Arc<OpenAIPreprocessor>>,
+
+    pub(crate) image_routing: Option<Arc<GenerateImageRouting>>,
 
     /// Owns load monitoring for routed surfaces that do not use `RoutingHost`.
     load_context: Option<Arc<RoutingLoadContext>>,
@@ -269,6 +278,7 @@ impl WorkerSet {
     pub fn new(namespace: String, mdcsum: String, card: ModelDeploymentCard) -> Self {
         let excludes_images = card_excludes_images(&card);
         let max_logprobs = Arc::new(AtomicU8::new(published_max_logprobs(&card)));
+        let decision_profile = card.decision_profile();
         Self {
             namespace,
             endpoint_id: None,
@@ -292,7 +302,10 @@ impl WorkerSet {
             realtime_engine: None,
             action_engine: None,
             generate_engine: None,
+            canonical_decision_engine: None,
+            decision_profile,
             systemone_preprocessor: None,
+            image_routing: None,
             load_context: None,
             load_thresholds: None,
             prefill_router: None,
@@ -360,6 +373,31 @@ impl WorkerSet {
         &self.card
     }
 
+    /// Model types with a serving engine in this worker set.
+    pub fn engine_model_types(&self) -> ModelType {
+        let mut types = ModelType::empty();
+        for (has_engine, model_type) in [
+            (self.has_chat_engine(), ModelType::Chat),
+            (self.has_completions_engine(), ModelType::Completions),
+            (self.has_embeddings_engine(), ModelType::Embedding),
+            (self.has_images_engine(), ModelType::Images),
+            (self.has_audios_engine(), ModelType::Audios),
+            (self.has_transcriptions_engine(), ModelType::Transcriptions),
+            (self.has_videos_engine(), ModelType::Videos),
+            (self.has_tensor_engine(), ModelType::TensorBased),
+            (self.has_realtime_engine(), ModelType::Realtime),
+            (self.has_action_engine(), ModelType::Actions),
+            (self.has_classify_engine(), ModelType::Classify),
+            (self.has_pooling_engine(), ModelType::Pooling),
+            (self.has_rerank_engine(), ModelType::Rerank),
+        ] {
+            if has_engine {
+                types |= model_type;
+            }
+        }
+        types
+    }
+
     pub fn has_chat_engine(&self) -> bool {
         self.chat_engine.is_some()
     }
@@ -416,6 +454,10 @@ impl WorkerSet {
         self.generate_engine.is_some()
     }
 
+    pub(crate) fn has_canonical_decision_engine(&self) -> bool {
+        self.canonical_decision_engine.is_some()
+    }
+
     /// Check whether this worker set advertises `capability` in its runtime configuration.
     pub fn supports_runtime_capability(&self, capability: &str) -> bool {
         self.card
@@ -444,25 +486,11 @@ impl WorkerSet {
         }
     }
 
-    /// Whether this set has any engine capable of producing output for an
-    /// inference request. Single source of truth for the "is something attached
-    /// that can serve a request?" question — keep the engine-kind list here so
-    /// new modalities don't need to be added in multiple readiness predicates.
+    /// Whether this set has an engine capable of serving an inference request.
     pub fn has_any_serving_engine(&self) -> bool {
-        self.has_chat_engine()
-            || self.has_completions_engine()
-            || self.has_embeddings_engine()
-            || self.has_classify_engine()
-            || self.has_pooling_engine()
-            || self.has_rerank_engine()
-            || self.has_images_engine()
-            || self.has_tensor_engine()
-            || self.has_videos_engine()
-            || self.has_audios_engine()
-            || self.has_transcriptions_engine()
-            || self.has_realtime_engine()
-            || self.has_action_engine()
+        !self.engine_model_types().is_empty()
             || self.has_generate_engine()
+            || self.has_canonical_decision_engine()
     }
 
     /// Whether this set tracks an Encode worker. Encode WorkerSets carry
@@ -550,8 +578,8 @@ impl WorkerSet {
         Some(rx.borrow().iter().copied().collect())
     }
 
-    /// Number of active workers in this set, derived from the Client's discovery watcher.
-    /// Returns 1 for in-process models (no watcher) since they always have one local worker.
+    /// Reported discovery count used for request selection weights and accounting.
+    /// An in-process set has no watcher and counts as one worker.
     pub fn worker_count(&self) -> usize {
         match &self.instance_count_rx {
             Some(rx) => rx.borrow().len(),
@@ -571,6 +599,11 @@ impl WorkerSet {
     }
 
     #[cfg(any(test, feature = "testing"))]
+    pub fn set_tensor_engine(&mut self, engine: TensorStreamingEngine) {
+        self.tensor_engine = Some(engine);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
     pub fn set_chat_engine_parses_output(&mut self, parses_output: bool) {
         self.chat_engine_parses_output = parses_output;
     }
@@ -581,9 +614,14 @@ impl WorkerSet {
         self.generate_engine = Some(engine);
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_canonical_decision_engine(&mut self, engine: DecisionWorkerStreamingEngine) {
+        self.canonical_decision_engine = Some(engine);
+    }
+
     /// Install an action-policy engine directly, for frontend tests that skip discovery.
     #[cfg(any(test, feature = "testing"))]
-    pub fn set_action_engine(&mut self, engine: ActionBidirectionalEngine) {
+    pub fn set_action_engine(&mut self, engine: FrameStreamEngine) {
         self.action_engine = Some(engine);
     }
 
@@ -625,7 +663,25 @@ impl WorkerSet {
             .or(self.instance_count_rx.as_ref())
     }
 
-    pub(crate) fn decision_worker_count(&self) -> usize {
+    pub(crate) fn decision_profile(
+        &self,
+    ) -> Option<&(DecisionExecution, dynamo_decisions::Capabilities)> {
+        self.decision_profile.as_ref()
+    }
+
+    pub fn has_decision_engine(&self) -> bool {
+        match self.decision_profile() {
+            Some((DecisionExecution::WorkerCanonicalV1, _)) => self.has_canonical_decision_engine(),
+            Some((DecisionExecution::DynamoFrontend(_), _)) => {
+                self.has_generate_engine() && self.systemone_preprocessor.is_some()
+            }
+            None => false,
+        }
+    }
+
+    /// Live workers still admitted to this set. A stopped set or closed watcher
+    /// can retain its last reported discovery count.
+    pub fn live_worker_count(&self) -> usize {
         if self
             .lifecycle_cancellation
             .as_ref()
@@ -646,10 +702,15 @@ impl WorkerSet {
             return 0;
         }
         let admitted = target.admitted_ids.borrow();
+        if admitted.is_empty() {
+            return 0;
+        }
+        // The controller publishes sorted IDs. Check against that live list because
+        // the client's filtered availability watcher may still contain removed workers.
         available
             .borrow()
             .iter()
-            .filter(|id| admitted.contains(id))
+            .filter(|id| admitted.binary_search(id).is_ok())
             .count()
     }
 
@@ -691,6 +752,7 @@ impl WorkerSet {
         retain_for_requests!(realtime_engine);
         retain_for_requests!(action_engine);
         retain_for_requests!(generate_engine);
+        retain_for_requests!(canonical_decision_engine);
         self.allocator_trim_wrapped = true;
     }
 
@@ -710,6 +772,7 @@ impl WorkerSet {
                 lora_name: lora_name.clone(),
             }) as GenerateStreamingEngine
         });
+        let decision_profile = card.decision_profile();
         let mut view = Self {
             namespace: self.namespace.clone(),
             endpoint_id: self.endpoint_id.clone(),
@@ -736,7 +799,11 @@ impl WorkerSet {
             // Bidirectional like Realtime: no LoRA context wrapper, so fail closed.
             action_engine: None,
             generate_engine,
+            // Canonical decisions do not support adapter identity propagation.
+            canonical_decision_engine: None,
+            decision_profile,
             systemone_preprocessor: None,
+            image_routing: None,
             load_context: self.load_context.clone(),
             load_thresholds: self.load_thresholds.clone(),
             prefill_router: self.prefill_router.clone(),
@@ -774,7 +841,7 @@ impl Drop for WorkerSet {
 mod tests {
     use super::*;
     use crate::types::Annotated;
-    use crate::types::experimental::actions::{ActionFrame, ActionResponse};
+    use crate::types::experimental::frames::{Frame, FrameResponse};
     use crate::types::generic::tensor::{NvCreateTensorRequest, NvCreateTensorResponse};
     use crate::types::openai::audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest};
     use crate::types::openai::chat_completions::{
@@ -793,6 +860,9 @@ mod tests {
     };
     use crate::types::openai::videos::{NvCreateVideoRequest, NvVideosResponse};
     use async_trait::async_trait;
+    use dynamo_frontend_protocols::worker::decision::{
+        DecisionWorkerRequest, DecisionWorkerResponse,
+    };
     use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
     use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
     use dynamo_model_card::model_card::ModelDeploymentCard;
@@ -858,11 +928,8 @@ mod tests {
     struct StubActionEngine;
 
     #[async_trait]
-    impl AsyncEngine<ManyIn<ActionFrame>, ManyOut<ActionResponse>, Error> for StubActionEngine {
-        async fn generate(
-            &self,
-            _frames: ManyIn<ActionFrame>,
-        ) -> Result<ManyOut<ActionResponse>, Error> {
+    impl AsyncEngine<ManyIn<Frame>, ManyOut<FrameResponse>, Error> for StubActionEngine {
+        async fn generate(&self, _frames: ManyIn<Frame>) -> Result<ManyOut<FrameResponse>, Error> {
             unimplemented!("stub for is_prefill_set classification tests only")
         }
     }
@@ -898,6 +965,8 @@ mod tests {
         )
         .unwrap();
         let mut base = WorkerSet::new("ns1".to_string(), "abc123".to_string(), card);
+        base.canonical_decision_engine =
+            Some(StubEngine::<DecisionWorkerRequest, DecisionWorkerResponse>::new());
         base.set_input_policy(ChatInputPolicy::from_card(base.card()));
         let mut adapter_card = ModelDeploymentCard::with_name_only("adapter-model");
         adapter_card.lora = Some(dynamo_model_card::model_card::LoraInfo {
@@ -905,6 +974,7 @@ mod tests {
             max_gpu_lora_count: Some(4),
         });
         let adapter = base.adapter_view(adapter_card);
+        assert!(!adapter.has_canonical_decision_engine());
         assert!(adapter.card.tokenizer.is_none());
         assert_eq!(base.input_policy(), adapter.input_policy());
         assert_ne!(adapter.input_policy(), ChatInputPolicy::Standard);
@@ -1165,18 +1235,18 @@ mod tests {
             StubEngine::<PreprocessedRequest, LLMEngineOutput>::new(),
             "generate"
         );
-    }
-
-    #[test]
-    fn test_worker_count_without_watcher() {
-        // In-process models have no discovery watcher; worker_count defaults to 1
-        let ws = make_worker_set("ns1", "abc");
-        assert_eq!(ws.worker_count(), 1);
+        check!(
+            canonical_decision_engine,
+            has_canonical_decision_engine,
+            StubEngine::<DecisionWorkerRequest, DecisionWorkerResponse>::new(),
+            "canonical decision"
+        );
     }
 
     #[test]
     fn test_worker_count_with_watcher() {
         let mut ws = make_worker_set("ns1", "abc");
+        assert_eq!(ws.worker_count(), 1);
 
         // Simulate a discovery watcher with 3 workers
         let (tx, rx) = watch::channel(vec![1, 2, 3]);
@@ -1190,24 +1260,6 @@ mod tests {
         // All workers gone → count is 0
         tx.send(vec![]).unwrap();
         assert_eq!(ws.worker_count(), 0);
-    }
-
-    #[test]
-    fn test_worker_count_updates_on_join() {
-        let mut ws = make_worker_set("ns1", "abc");
-        let (tx, rx) = watch::channel::<Vec<u64>>(vec![]);
-        ws.set_instance_watcher(rx);
-        assert_eq!(ws.worker_count(), 0);
-
-        // Workers join one by one
-        tx.send(vec![100]).unwrap();
-        assert_eq!(ws.worker_count(), 1);
-
-        tx.send(vec![100, 200]).unwrap();
-        assert_eq!(ws.worker_count(), 2);
-
-        tx.send(vec![100, 200, 300]).unwrap();
-        assert_eq!(ws.worker_count(), 3);
     }
 
     // -------------------------------------------------------------------

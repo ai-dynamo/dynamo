@@ -15,7 +15,7 @@ pub fn attach<T: Data>(metrics: &Arc<RequestMetrics>, context: &mut Context<T>) 
     context.insert_arc(REQUEST_METRICS_KEY, metrics.clone());
 }
 
-pub fn from_context<T: Data>(context: &Context<T>) -> Option<Arc<RequestMetrics>> {
+pub(crate) fn from_context<T: Data>(context: &Context<T>) -> Option<Arc<RequestMetrics>> {
     // The key is private to this module, so a value of another type cannot be stored under it.
     context.get_optional(REQUEST_METRICS_KEY).ok().flatten()
 }
