@@ -193,6 +193,69 @@ def test_compute_kv_bytes_reads_local_config_json_without_transformers(
     assert kv_cache.compute_kv_bytes_per_token(str(tmp_path)) == 256
 
 
+_GEMMA_LIKE_TEXT_CONFIG = {
+    # hidden_size // num_attention_heads is 224, but the heads are 256 wide.
+    "num_hidden_layers": 42,
+    "num_key_value_heads": 8,
+    "num_attention_heads": 16,
+    "hidden_size": 3584,
+    "head_dim": 256,
+    "torch_dtype": "bfloat16",
+}
+
+
+def test_compute_kv_bytes_uses_explicit_head_dim_from_config_json(
+    monkeypatch, tmp_path
+):
+    (tmp_path / "config.json").write_text(json.dumps(_GEMMA_LIKE_TEXT_CONFIG))
+    monkeypatch.setitem(sys.modules, "transformers", None)
+
+    assert kv_cache.compute_kv_bytes_per_token(str(tmp_path)) == 42 * 2 * 8 * 256 * 2
+
+
+def test_compute_kv_bytes_uses_explicit_head_dim_in_multimodal_text_config(
+    monkeypatch, tmp_path
+):
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "gemma3",
+                "vision_config": {"hidden_size": 1152, "head_dim": 72},
+                "text_config": _GEMMA_LIKE_TEXT_CONFIG,
+            }
+        )
+    )
+    monkeypatch.setitem(sys.modules, "transformers", None)
+
+    assert kv_cache.compute_kv_bytes_per_token(str(tmp_path)) == 42 * 2 * 8 * 256 * 2
+
+
+def test_compute_kv_bytes_uses_explicit_head_dim_from_transformers_config(
+    monkeypatch,
+):
+    def from_pretrained(model_path, **kwargs):
+        return SimpleNamespace(**_GEMMA_LIKE_TEXT_CONFIG)
+
+    monkeypatch.setitem(
+        sys.modules, "transformers", _fake_transformers(from_pretrained)
+    )
+
+    assert kv_cache.compute_kv_bytes_per_token("org/model") == 42 * 2 * 8 * 256 * 2
+
+
+@pytest.mark.parametrize("head_dim", [None, 0, -8, "256", True, 256.0])
+def test_compute_kv_bytes_derives_head_dim_when_config_value_is_unusable(
+    monkeypatch, tmp_path, head_dim
+):
+    (tmp_path / "config.json").write_text(
+        json.dumps(_KV_TEXT_CONFIG | {"head_dim": head_dim})
+    )
+    monkeypatch.setitem(sys.modules, "transformers", None)
+
+    # Falls back to hidden_size // num_attention_heads = 64 // 8 = 8.
+    assert kv_cache.compute_kv_bytes_per_token(str(tmp_path)) == 256
+
+
 def test_compute_kv_bytes_unwraps_multimodal_text_config_json(tmp_path):
     (tmp_path / "config.json").write_text(
         json.dumps(
