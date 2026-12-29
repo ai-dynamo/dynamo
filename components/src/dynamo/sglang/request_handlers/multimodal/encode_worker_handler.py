@@ -734,14 +734,30 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
             ]
             # Without this preflight these deployments -- the ones MOST likely
             # to lack a decoder entirely -- still get the deep
-            # "No module named 'decord'" with the payload repr embedded. No
-            # bytes were fetched here, so the codec cannot be named. Only str
-            # items count: pre-decoded frontend variants need no decoder.
-            if (
-                any(isinstance(media_input, str) for media_input in media_inputs)
-                and not _software_video_decoder_imports()
-            ):
-                raise video_decoder_missing("sglang", "decord2", "decord", None)
+            # "No module named 'decord'" with the payload repr embedded. Only
+            # str items count: pre-decoded frontend variants need no decoder.
+            # The first one fails the request, so read only that one to tell
+            # non-video input from a missing decoder.
+            video_url = next(
+                (item for item in validated if isinstance(item, str)), None
+            )
+            if video_url is not None and not _software_video_decoder_imports():
+                if urlparse(video_url).scheme in ("http", "https"):
+                    content = await fetch_bytes(
+                        video_url,
+                        30.0,
+                        policy=self._url_policy,
+                        max_bytes=max_media_bytes(),
+                    )
+                else:
+                    content = await read_local_media_bytes(video_url, self._url_policy)
+                codec = probe_video_codec(content)
+                missing = video_decoder_missing("sglang", "decord2", "decord", codec)
+                if is_non_video(content, codec):
+                    raise unsupported_video_input(
+                        describe_media_source(video_url), missing
+                    )
+                raise missing
             fetched_inputs: list[Any] = []
             for media_input in validated:
                 if isinstance(media_input, str) and urlparse(media_input).scheme in (
