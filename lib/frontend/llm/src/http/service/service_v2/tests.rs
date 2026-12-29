@@ -1343,18 +1343,25 @@ async fn test_admin_routes_only_on_admin_listener() {
         .enable_admin_api(true)
         .build()
         .unwrap();
-    assert!(enabled.admin.unwrap().addr.ip().is_loopback());
+    assert!(enabled.admin.as_ref().unwrap().addr.ip().is_loopback());
 
-    let admin_port = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let (port, _, handle) =
-        spawn_service(|builder| builder.enable_admin_api(true).admin_port(admin_port)).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    let _shutdown = cancel.clone().drop_guard();
+    let handle = tokio::spawn(async move {
+        enabled
+            .run_inner(cancel, Some(listener), Some(admin_listener))
+            .await
+    });
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
     for (method, path) in [
         (reqwest::Method::GET, "/busy_threshold"),
         (reqwest::Method::POST, "/busy_threshold"),
@@ -1364,7 +1371,7 @@ async fn test_admin_routes_only_on_admin_listener() {
         (reqwest::Method::PATCH, "/router_policy"),
     ] {
         let response = client
-            .request(method, format!("http://localhost:{port}{path}"))
+            .request(method, format!("http://{addr}{path}"))
             .json(&serde_json::json!({"model": "missing"}))
             .send()
             .await
@@ -1373,7 +1380,7 @@ async fn test_admin_routes_only_on_admin_listener() {
     }
 
     let admin = client
-        .get(format!("http://127.0.0.1:{admin_port}/busy_threshold"))
+        .get(format!("http://{admin_addr}/busy_threshold"))
         .send()
         .await
         .expect("admin request failed");
@@ -1384,11 +1391,12 @@ async fn test_admin_routes_only_on_admin_listener() {
 #[tokio::test]
 async fn test_admin_port_bind_failure_aborts_startup() {
     let taken = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let taken_port = taken.local_addr().unwrap().port();
+    let taken_addr = taken.local_addr().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let service = HttpService::builder()
         .enable_admin_api(true)
-        .admin_port(taken_port)
+        .admin_host(taken_addr.ip().to_string())
+        .admin_port(taken_addr.port())
         .build()
         .unwrap();
     let result = tokio::time::timeout(
@@ -1397,7 +1405,8 @@ async fn test_admin_port_bind_failure_aborts_startup() {
     )
     .await
     .expect("startup did not abort");
-    assert!(result.is_err());
+    let error = result.expect_err("occupied admin port must abort startup");
+    assert!(error.to_string().contains("Failed to bind admin listener"));
 }
 
 /// Starts an `HttpService` on an ephemeral local port.
