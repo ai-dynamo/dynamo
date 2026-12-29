@@ -720,21 +720,7 @@ impl Runner {
             }
             Decision::Wake(due) => {
                 episode.alarm_if_stalled(now, stall_grace, &unreachable);
-                let ranks = self.wake(&due);
-                episode.incident.record_wakes(&ranks, now);
-                if ranks.is_empty() {
-                    episode.note(format!("wakes to ranks {due:?} still in flight"), now);
-                } else if self.settings.dry_run {
-                    info!(phase = "wake", ranks = ?ranks, elapsed = %episode.elapsed(now), "dry run: would wake idle survivors");
-                } else {
-                    info!(
-                        phase = "wake",
-                        ranks = ?ranks,
-                        elapsed = %episode.elapsed(now),
-                        "waking idle survivors so they notice the fault"
-                    );
-                    self.emit(Event::Woke(ranks));
-                }
+                self.wake(&due, &mut episode, now);
                 ControlFlow::Continue(Phase::Deciding(episode))
             }
             Decision::Cleared => {
@@ -774,8 +760,7 @@ impl Runner {
         }
     }
 
-    /// Returns the ranks woken, or that would be woken in a dry run.
-    fn wake(&mut self, due: &[u32]) -> Vec<u32> {
+    fn wake(&mut self, due: &[u32], episode: &mut Episode, now: Instant) {
         let mut ranks = Vec::new();
         for &rank in due {
             let Some(member) = self.members.get(&rank) else {
@@ -803,7 +788,21 @@ impl Runner {
             );
             self.wake_handles.insert(rank, handle);
         }
-        ranks
+
+        episode.incident.record_wakes(&ranks, now);
+        if ranks.is_empty() {
+            episode.note(format!("wakes to ranks {due:?} still in flight"), now);
+        } else if self.settings.dry_run {
+            info!(phase = "wake", ranks = ?ranks, elapsed = %episode.elapsed(now), "dry run: would wake idle survivors");
+        } else {
+            info!(
+                phase = "wake",
+                ranks = ?ranks,
+                elapsed = %episode.elapsed(now),
+                "waking idle survivors so they notice the fault"
+            );
+            self.emit(Event::Woke(ranks));
+        }
     }
 
     async fn start_round(
