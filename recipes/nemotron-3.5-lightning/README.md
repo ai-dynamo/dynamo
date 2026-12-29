@@ -40,7 +40,8 @@ for the complete per-platform inventory and runtime configuration.
 1. Dynamo Platform and the `DynamoGraphDeployment` CRD installed on the target
    Kubernetes cluster.
 2. A namespace with access to the required GPU nodes.
-3. The H100, H200, B200, GB200 and GB300 download Jobs require `hf-token-secret`.
+3. The H100, H200, B200 and GB200 download Jobs require `hf-token-secret`.
+   It is optional for GB300.
 4. An image-pull secret when required by the cluster. Replace
    `your-image-pull-secret` in a manifest with the local secret name.
 
