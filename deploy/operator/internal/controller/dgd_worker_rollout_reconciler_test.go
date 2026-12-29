@@ -521,10 +521,9 @@ func TestShouldTriggerRollingUpdate_DeploymentLocalChanges(t *testing.T) {
 			pod := &dgd.GetComponentByName(role).PodTemplate.Spec
 			pod.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}
 			pod.Containers[0].Resources.Limits = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("16Gi")}
-			pod.Containers[0].ReadinessProbe = &corev1.Probe{
-				ProbeHandler:  corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"true"}}},
-				PeriodSeconds: 5,
-			}
+			probe := &corev1.Probe{PeriodSeconds: 5}
+			probe.Exec = &corev1.ExecAction{Command: []string{"true"}}
+			pod.Containers[0].ReadinessProbe = probe
 			pod.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: "example.com/ready"}}
 			trigger, err := r.shouldTriggerRollingUpdate(dgd)
 			require.NoError(t, err)
