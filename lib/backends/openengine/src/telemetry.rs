@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dynamo_backend_common::snapshot_publisher::{component_snapshot, snapshot_timestamp_is_fresh};
@@ -18,6 +19,25 @@ use tokio::time::{Instant, MissedTickBehavior, interval};
 use super::*;
 
 const STALENESS_LIMIT: Duration = Duration::from_secs(30);
+
+pub(super) struct LastContact {
+    start: Instant,
+    elapsed_ns: AtomicU64,
+}
+
+impl LastContact {
+    pub(super) fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            elapsed_ns: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn record(&self) {
+        self.elapsed_ns
+            .fetch_max(self.start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
 
 pub fn is_grpc_kv_source(source: &pb::KvEventSource) -> bool {
     source.transport == "grpc" && source.encoding == "protobuf" && source.schema_version == Some(1)
@@ -89,17 +109,31 @@ pub(super) async fn watch_health(
     }
 }
 
-async fn load(pool: &Client) -> Result<Option<pb::LoadInfo>, DynamoError> {
-    optional_rpc("GetLoad", pool.load(true)).await
+async fn load(
+    pool: &Client,
+    last_contact: &LastContact,
+) -> Result<Option<pb::LoadInfo>, DynamoError> {
+    let load = optional_rpc("GetLoad", pool.load(true)).await?;
+    if load.is_some() {
+        last_contact.record();
+    }
+    Ok(load)
 }
 
 pub(super) async fn watch_server_info(
     pool: Client,
     shutdown: CancellationToken,
     lost: CancellationToken,
+    last_contact: Arc<LastContact>,
 ) {
-    watch_liveness(shutdown, lost, || async {
-        rpc("GetServerInfo", pool.server_info()).await.map(|_| ())
+    watch_liveness(shutdown, lost, &last_contact, || async {
+        match rpc("GetServerInfo", pool.server_info()).await {
+            Ok(_) => Ok(()),
+            Err(error) => match optional_rpc("GetLoad", pool.load(false)).await {
+                Ok(Some(_)) => Ok(()),
+                _ => Err(error),
+            },
+        }
     })
     .await;
 }
@@ -107,19 +141,27 @@ pub(super) async fn watch_server_info(
 async fn watch_liveness<F>(
     shutdown: CancellationToken,
     lost: CancellationToken,
+    last_contact: &LastContact,
     mut probe: impl FnMut() -> F,
 ) where
     F: Future<Output = Result<(), DynamoError>>,
 {
-    let mut stale_at = Instant::now() + STALENESS_LIMIT;
     let mut warned = false;
     loop {
+        let last_ns = last_contact.elapsed_ns.load(Ordering::Relaxed);
+        let stale_at = last_contact.start + Duration::from_nanos(last_ns) + STALENESS_LIMIT;
         let result = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
             _ = tokio::time::sleep_until(stale_at) => {
-                lost.cancel();
-                return;
+                // A concurrent RPC can extend the deadline before withdrawal.
+                if last_contact.elapsed_ns.compare_exchange(
+                    last_ns, u64::MAX, Ordering::Relaxed, Ordering::Relaxed,
+                ).is_ok() {
+                    lost.cancel();
+                    return;
+                }
+                continue;
             }
             result = async {
                 sleep(Duration::from_secs(1)).await;
@@ -128,7 +170,7 @@ async fn watch_liveness<F>(
         };
         match result {
             Ok(()) => {
-                stale_at = Instant::now() + STALENESS_LIMIT;
+                last_contact.record();
                 warned = false;
             }
             Err(error) if !warned => {
@@ -148,14 +190,20 @@ mod tests {
     async fn successful_probe_resets_the_liveness_recovery_window() {
         let lost = CancellationToken::new();
         let start = Instant::now();
+        let last_contact = LastContact::new();
         let recovered_at = STALENESS_LIMIT - Duration::from_secs(5);
-        let watch = watch_liveness(CancellationToken::new(), lost.clone(), || {
-            std::future::ready(if start.elapsed() == recovered_at {
-                Ok(())
-            } else {
-                Err(connection_timeout("probe failed"))
-            })
-        });
+        let watch = watch_liveness(
+            CancellationToken::new(),
+            lost.clone(),
+            &last_contact,
+            || {
+                std::future::ready(if start.elapsed() == recovered_at {
+                    Ok(())
+                } else {
+                    Err(connection_timeout("probe failed"))
+                })
+            },
+        );
         let observe = async {
             sleep(recovered_at + STALENESS_LIMIT - Duration::from_secs(1)).await;
             assert!(!lost.is_cancelled());
@@ -196,8 +244,12 @@ fn snapshots(load: pb::LoadInfo) -> Result<BTreeMap<u32, ComponentSnapshot>, Dyn
     Ok(result)
 }
 
-pub(super) async fn load_ranks(pool: &Client, rank_count: u32) -> Result<Vec<u32>, DynamoError> {
-    let Some(sample) = load(pool).await? else {
+pub(super) async fn load_ranks(
+    pool: &Client,
+    rank_count: u32,
+    last_contact: &LastContact,
+) -> Result<Vec<u32>, DynamoError> {
+    let Some(sample) = load(pool, last_contact).await? else {
         return Ok(Vec::new());
     };
     if sample.ranks.is_empty()
@@ -228,7 +280,8 @@ pub(super) fn metrics(
     }
     let pool = state.pool.clone();
     let shutdown = engine.shutdown.clone();
-    let lost = engine.lost.clone();
+    let lost = state.readiness.is_some().then(|| engine.lost.clone());
+    let last_contact = state.last_contact.clone();
     let tasks = Arc::clone(&engine.tasks);
     Ok(MetricsBindings {
         dp_ranks: ranks.clone(),
@@ -236,7 +289,7 @@ pub(super) fn metrics(
             spawn(
                 &tasks,
                 &shutdown,
-                poll_generic_load(pool, publisher, ranks, shutdown.clone(), lost),
+                poll_generic_load(pool, publisher, ranks, shutdown.clone(), lost, last_contact),
             )
         })),
     })
@@ -260,6 +313,19 @@ pub async fn poll_load<F, S>(
     publisher: Arc<SnapshotPublisher>,
     shutdown: CancellationToken,
     lost: CancellationToken,
+    sample: impl FnMut() -> F,
+) where
+    F: Future<Output = Result<S, DynamoError>>,
+    S: IntoIterator<Item = ComponentSnapshot>,
+{
+    poll_load_inner(policy, publisher, shutdown, Some(lost), sample).await;
+}
+
+async fn poll_load_inner<F, S>(
+    policy: LoadPollPolicy,
+    publisher: Arc<SnapshotPublisher>,
+    shutdown: CancellationToken,
+    lost: Option<CancellationToken>,
     mut sample: impl FnMut() -> F,
 ) where
     F: Future<Output = Result<S, DynamoError>>,
@@ -273,7 +339,10 @@ pub async fn poll_load<F, S>(
         let result = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
-            _ = tokio::time::sleep_until(stale_at) => {
+            Some(lost) = async {
+                tokio::time::sleep_until(stale_at).await;
+                lost.as_ref()
+            }, if lost.is_some() => {
                 lost.cancel();
                 return;
             }
@@ -312,9 +381,10 @@ async fn poll_generic_load(
     publisher: Arc<SnapshotPublisher>,
     ranks: Vec<u32>,
     shutdown: CancellationToken,
-    lost: CancellationToken,
+    lost: Option<CancellationToken>,
+    last_contact: Arc<LastContact>,
 ) {
-    poll_load(
+    poll_load_inner(
         LoadPollPolicy {
             interval: Duration::from_millis(100),
             staleness_limit: STALENESS_LIMIT,
@@ -324,7 +394,7 @@ async fn poll_generic_load(
         shutdown,
         lost,
         || async {
-            let sample = load(&pool)
+            let sample = load(&pool, &last_contact)
                 .await?
                 .ok_or_else(|| protocol_error(PEER, "GetLoad answered UNIMPLEMENTED"))?;
             let snapshots = snapshots(sample)?;

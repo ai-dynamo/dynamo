@@ -48,6 +48,7 @@ pub struct OpenEngine {
 
 struct Connected {
     pool: Client,
+    last_contact: Arc<telemetry::LastContact>,
     config: EngineConfig,
     kv_ranks: Vec<u32>,
     load_ranks: Vec<u32>,
@@ -61,6 +62,7 @@ struct ResponseState {
     request_id: String,
     prompt_tokens: u32,
     completion_tokens: u32,
+    last_contact: Option<Arc<telemetry::LastContact>>,
 }
 
 impl ResponseHandler for ResponseState {
@@ -73,6 +75,9 @@ impl ResponseHandler for ResponseState {
                 PEER,
                 "Generate response has the wrong request ID",
             ));
+        }
+        if let Some(last_contact) = &self.last_contact {
+            last_contact.record();
         }
         let chunk = convert::response(response, self.prompt_tokens)?;
         if let Some(chunk) = &chunk {
@@ -118,6 +123,7 @@ impl OpenEngine {
     ) -> Result<Connected, DynamoError> {
         let pool = Client::connect(PEER, &self.endpoint, self.transport).await?;
         let server = rpc("GetServerInfo", pool.server_info()).await?;
+        let last_contact = Arc::new(telemetry::LastContact::new());
         if server.minimum_client_revision > CLIENT_REVISION {
             return Err(protocol_error(
                 PEER,
@@ -153,7 +159,10 @@ impl OpenEngine {
         };
         let model = loop {
             match timeout(CONTROL_TIMEOUT, pool.model_info(model_name.clone())).await {
-                Ok(Ok(model)) => break model,
+                Ok(Ok(model)) => {
+                    last_contact.record();
+                    break model;
+                }
                 Ok(Err(status)) if status.code() == Code::Unavailable => {
                     sleep(self.transport.retry_interval).await;
                 }
@@ -210,7 +219,7 @@ impl OpenEngine {
                     telemetry::kv_ranks(&pool, 1, kv_block_size).await
                 }
             },
-            telemetry::load_ranks(&pool, 1),
+            telemetry::load_ranks(&pool, 1, &last_contact),
             telemetry::health(&pool),
         )?;
         let readiness = if let Some(ready) = health {
@@ -229,12 +238,14 @@ impl OpenEngine {
                     pool.clone(),
                     self.shutdown.clone(),
                     self.lost.clone(),
+                    last_contact.clone(),
                 ),
             )?;
             None
         };
         Ok(Connected {
             pool,
+            last_contact,
             config,
             kv_ranks,
             load_ranks,
@@ -314,6 +325,10 @@ impl LLMEngine for OpenEngine {
             request_id: wire.request_id.clone(),
             prompt_tokens: request.token_ids.len() as u32,
             completion_tokens: 0,
+            last_contact: state
+                .readiness
+                .is_none()
+                .then(|| state.last_contact.clone()),
         };
         let pool = state.pool.clone();
         let shutdown = self.shutdown.clone();

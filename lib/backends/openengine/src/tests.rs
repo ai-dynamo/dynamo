@@ -24,6 +24,8 @@ struct Mock {
     health_unimplemented: bool,
     server_info_unavailable: Arc<AtomicBool>,
     server_info_failed: Arc<Notify>,
+    load_unavailable: Arc<AtomicBool>,
+    generate_unavailable: Arc<AtomicBool>,
     model_unavailable_once: Arc<AtomicBool>,
     extra_model: bool,
     generate_error: Option<Status>,
@@ -43,6 +45,9 @@ impl pb::inference_server::Inference for Mock {
         &self,
         request: Request<pb::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
+        if self.generate_unavailable.load(Ordering::Relaxed) {
+            return Err(Status::unavailable("mock generation is unavailable"));
+        }
         if let Some(status) = &self.generate_error {
             return Err(status.clone());
         }
@@ -127,13 +132,16 @@ impl pb::control_server::Control for Mock {
         &self,
         request: Request<pb::GetLoadRequest>,
     ) -> Result<Response<pb::LoadInfo>, Status> {
+        if self.load_unavailable.load(Ordering::Relaxed) {
+            return Err(Status::unavailable("mock load is unavailable"));
+        }
         if self.empty_load {
             return Ok(Response::new(pb::LoadInfo::default()));
         }
         if !self.telemetry {
             return Err(Status::unimplemented("GetLoad"));
         }
-        assert!(request.into_inner().include_per_rank);
+        let include_per_rank = request.into_inner().include_per_rank;
         Ok(Response::new(pb::LoadInfo {
             timestamp_unix_nanos: Some(
                 SystemTime::now()
@@ -141,12 +149,15 @@ impl pb::control_server::Control for Mock {
                     .unwrap()
                     .as_nanos() as u64,
             ),
-            ranks: vec![pb::RankLoadInfo {
-                data_parallel_rank: Some(0),
-                used_kv_blocks: Some(1),
-                total_kv_blocks: Some(8),
-                ..Default::default()
-            }],
+            ranks: include_per_rank
+                .then_some(pb::RankLoadInfo {
+                    data_parallel_rank: Some(0),
+                    used_kv_blocks: Some(1),
+                    total_kv_blocks: Some(8),
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect(),
             ..Default::default()
         }))
     }
@@ -746,6 +757,95 @@ async fn server_info_is_probed_with_load_ranks_but_no_publishers() {
     timeout(Duration::from_secs(5), mock.server_info_failed.notified())
         .await
         .expect("GetServerInfo probe runs without snapshot publishing");
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn successful_load_and_generation_prevent_false_liveness_withdrawal() {
+    use dynamo_backend_common::SnapshotPublisher;
+    use dynamo_backend_common::metrics::{ComponentGauges, EngineMetrics, TestHierarchy};
+
+    async fn elapse(seconds: u64) {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::time::resume();
+    }
+
+    async fn generate(engine: &OpenEngine) {
+        let request = PreprocessedRequest::builder()
+            .model("mock".to_string())
+            .token_ids(vec![1, 2, 3])
+            .stop_conditions(StopConditions::default())
+            .sampling_options(SamplingOptions::default())
+            .output_options(OutputOptions::default())
+            .build()
+            .unwrap();
+        let mut stream = engine
+            .generate(request, GenerateContext::new(mock_context(), None))
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(5), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .token_ids,
+            [11]
+        );
+    }
+
+    let mock = Mock {
+        health_unimplemented: true,
+        telemetry: true,
+        ..Default::default()
+    };
+    let endpoint = serve(mock.clone()).await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    let failed_probe = || async {
+        timeout(Duration::from_secs(5), mock.server_info_failed.notified())
+            .await
+            .expect("GetServerInfo outage is observed");
+    };
+    mock.server_info_unavailable.store(true, Ordering::Relaxed);
+    elapse(20).await;
+    failed_probe().await;
+    failed_probe().await;
+    elapse(11).await;
+    failed_probe().await;
+    assert!(
+        !engine.lost.is_cancelled(),
+        "GetLoad alone keeps the worker alive"
+    );
+    generate(&engine).await;
+
+    let bindings = telemetry::metrics(&engine, engine.connected().unwrap()).unwrap();
+    let metrics = EngineMetrics::from_hierarchy(TestHierarchy::new());
+    let gauges = ComponentGauges::new(&metrics, &bindings.dp_ranks).unwrap();
+    bindings.on_publisher_ready.unwrap()(Arc::new(SnapshotPublisher::new(
+        Arc::new(gauges),
+        Default::default(),
+    )))
+    .unwrap();
+    mock.load_unavailable.store(true, Ordering::Relaxed);
+    for _ in 0..2 {
+        elapse(20).await;
+        generate(&engine).await;
+        assert!(
+            !engine.lost.is_cancelled(),
+            "Generate alone keeps the worker alive"
+        );
+    }
+
+    mock.generate_unavailable.store(true, Ordering::Relaxed);
+    elapse(28).await;
+    failed_probe().await;
+    assert!(!engine.lost.is_cancelled());
+    elapse(3).await;
+    timeout(Duration::from_secs(5), engine.engine_lost())
+        .await
+        .expect("everything unavailable for the recovery window marks the worker lost");
     engine.cleanup().await.unwrap();
 }
 
