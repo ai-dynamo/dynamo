@@ -216,7 +216,7 @@ mod tests {
     }
 }
 
-fn snapshots(load: pb::LoadInfo) -> Result<BTreeMap<u32, ComponentSnapshot>, DynamoError> {
+fn snapshots(load: pb::LoadInfo) -> Result<BTreeMap<u32, Option<ComponentSnapshot>>, DynamoError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -229,16 +229,17 @@ fn snapshots(load: pb::LoadInfo) -> Result<BTreeMap<u32, ComponentSnapshot>, Dyn
     }
     let mut result = BTreeMap::new();
     for rank in load.ranks {
-        let (Some(dp_rank), Some(used), Some(total)) = (
-            rank.data_parallel_rank,
-            rank.used_kv_blocks,
-            rank.total_kv_blocks,
-        ) else {
+        let (Some(dp_rank), Some(total)) = (rank.data_parallel_rank, rank.total_kv_blocks) else {
             return Err(protocol_error(PEER, "GetLoad omitted rank counters"));
         };
-        let snapshot = component_snapshot(dp_rank, used, total)
-            .filter(|_| !result.contains_key(&dp_rank))
-            .ok_or_else(|| protocol_error(PEER, "GetLoad returned invalid rank counters"))?;
+        let invalid = || protocol_error(PEER, "GetLoad returned invalid rank counters");
+        if total == 0 || result.contains_key(&dp_rank) {
+            return Err(invalid());
+        }
+        let snapshot = rank
+            .used_kv_blocks
+            .map(|used| component_snapshot(dp_rank, used, total).ok_or_else(invalid))
+            .transpose()?;
         result.insert(dp_rank, snapshot);
     }
     Ok(result)
@@ -260,14 +261,17 @@ pub(super) async fn load_ranks(
     {
         return Ok(Vec::new());
     }
-    let ranks: Vec<_> = snapshots(sample)?.into_keys().collect();
-    if ranks.iter().copied().ne(0..rank_count) {
+    let snapshots = snapshots(sample)?;
+    if snapshots.keys().copied().ne(0..rank_count) {
         return Err(protocol_error(
             PEER,
             "GetLoad ranks do not match the advertised parallelism",
         ));
     }
-    Ok(ranks)
+    if snapshots.values().any(Option::is_none) {
+        return Ok(Vec::new());
+    }
+    Ok(snapshots.into_keys().collect())
 }
 
 pub(super) fn metrics(
@@ -404,7 +408,10 @@ async fn poll_generic_load(
                     "GetLoad ranks do not match the advertised parallelism",
                 ));
             }
-            Ok(snapshots.into_values())
+            snapshots
+                .into_values()
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| protocol_error(PEER, "GetLoad omitted rank counters"))
         },
     )
     .await;

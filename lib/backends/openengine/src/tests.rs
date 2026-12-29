@@ -35,6 +35,7 @@ struct Mock {
     abort: Arc<Mutex<Option<pb::AbortRequest>>>,
     telemetry: bool,
     empty_load: bool,
+    missing_used_kv_blocks: bool,
 }
 
 #[async_trait::async_trait]
@@ -152,7 +153,7 @@ impl pb::control_server::Control for Mock {
             ranks: include_per_rank
                 .then_some(pb::RankLoadInfo {
                     data_parallel_rank: Some(0),
-                    used_kv_blocks: Some(1),
+                    used_kv_blocks: (!self.missing_used_kv_blocks).then_some(1),
                     total_kv_blocks: Some(8),
                     ..Default::default()
                 })
@@ -739,6 +740,21 @@ async fn server_info_is_probed_when_get_load_returns_no_ranks() {
     timeout(Duration::from_secs(5), mock.server_info_failed.notified())
         .await
         .expect("GetServerInfo probe runs without load ranks");
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn discovery_accepts_load_with_unknown_kv_usage() {
+    let endpoint = serve(Mock {
+        telemetry: true,
+        missing_used_kv_blocks: true,
+        ..Default::default()
+    })
+    .await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    let config = engine.start(0).await.unwrap();
+    assert_eq!(config.llm.unwrap().total_kv_blocks, Some(8));
+    assert!(engine.connected().unwrap().load_ranks.is_empty());
     engine.cleanup().await.unwrap();
 }
 
