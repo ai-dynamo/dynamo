@@ -64,6 +64,7 @@ from .prompt_token_ids import (
     truncate_prompt_token_ids,
 )
 from .responses_history import responses_history_template, responses_tools_request
+from .responses_truncation import shorter_histories
 from .structural_tag_policy import (
     ToolChoiceKind,
     effective_tool_strict,
@@ -1166,23 +1167,37 @@ async def preprocess_chat_request(
         messages = positional_history
     if result_indices:
         # Correct indices against the full history before shortening the prompt.
-        truncation = chat_params.chat_template_kwargs.get("truncation")
+        template_truncation = chat_params.chat_template_kwargs.get("truncation")
         chat_params.chat_template_kwargs["truncation"] = False
 
     # Render first: whether generation starts inside a reasoning block depends
     # on the rendered prompt (e.g. a template that ends the generation prompt
     # with an open think tag), and the tool-call grammar must match it.
-    _, engine_prompt = await renderer.render_messages_async(messages, chat_params)
-
-    if "prompt_token_ids" in engine_prompt:
-        tokens = list(engine_prompt["prompt_token_ids"])
-    else:
-        async_tokenizer = _get_async_tokenizer(tokenizer)
-        encoded = await async_tokenizer(
-            engine_prompt["prompt"],
-            add_special_tokens=request_for_sampling.add_special_tokens,
-        )
-        tokens = list(encoded.input_ids)
+    truncation = (
+        request.get("_dynamo_responses_truncation")
+        if isinstance(request, dict)
+        else None
+    )
+    retries = None
+    while True:
+        _, engine_prompt = await renderer.render_messages_async(messages, chat_params)
+        if "prompt_token_ids" in engine_prompt:
+            tokens = list(engine_prompt["prompt_token_ids"])
+        else:
+            async_tokenizer = _get_async_tokenizer(tokenizer)
+            encoded = await async_tokenizer(
+                engine_prompt["prompt"],
+                add_special_tokens=request_for_sampling.add_special_tokens,
+            )
+            tokens = list(encoded.input_ids)
+        if truncation is None or len(tokens) <= truncation["input_limit"]:
+            break
+        if retries is None:
+            retries = shorter_histories(truncation, messages)
+        shorter = next(retries, None)
+        if shorter is None:
+            break
+        messages = shorter
 
     if result_indices:
         try:
@@ -1197,7 +1212,7 @@ async def preprocess_chat_request(
         tokens = truncate_prompt_token_ids(
             tokenizer,
             tokens,
-            {**chat_params.chat_template_kwargs, "truncation": truncation},
+            {**chat_params.chat_template_kwargs, "truncation": template_truncation},
         )
 
     tool_guided_decoding = build_tool_call_guided_decoding(
