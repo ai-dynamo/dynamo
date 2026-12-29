@@ -680,19 +680,24 @@ impl IndexState {
     }
 
     // Bound parent walks so corrupted cycles cannot hang while holding the lock.
-    fn path_to_root(&self, tail: NodeId) -> Vec<NodeId> {
-        let limit = self.nodes.len();
-        let mut path = Vec::new();
+    fn ancestors(&self, tail: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         let mut current = Some(tail);
-        while let Some(node) = current {
-            if path.len() >= limit {
+        let mut remaining = self.nodes.len();
+        std::iter::from_fn(move || {
+            let node = current?;
+            if remaining == 0 {
                 debug_assert!(false, "parent cycle in session prefix index forest");
                 tracing::error!("session prefix index parent walk exceeded the arena; truncating");
-                break;
+                return None;
             }
-            path.push(node);
+            remaining -= 1;
             current = self.nodes[node].parent;
-        }
+            Some(node)
+        })
+    }
+
+    fn path_to_root(&self, tail: NodeId) -> Vec<NodeId> {
+        let mut path: Vec<_> = self.ancestors(tail).collect();
         path.reverse();
         path
     }
@@ -856,29 +861,43 @@ impl IndexState {
             return 0;
         }
 
-        // Examine each frontier path; recede past the removed block and its descendants.
-        let affected: Vec<(SessionId, NodeId, Option<NodeId>)> = self
-            .worker_frontier_to_sessions
-            .get(&key)
-            .map(|frontiers| {
-                frontiers
+        let Some(frontiers) = self.worker_frontier_to_sessions.get(&key) else {
+            return 0;
+        };
+        let mut affected = Vec::new();
+        let mut collect = |frontier, sessions: &HashSet<SessionId>, removed: NodeId| {
+            let replacement = self.nodes[removed].parent;
+            affected.extend(
+                sessions
                     .iter()
-                    .filter_map(|(&frontier, sessions)| {
-                        let path = self.path_to_root(frontier);
-                        let shallowest_removed =
-                            path.into_iter().find(|node| removed_nodes.contains(node))?;
-                        let replacement = self.nodes[shallowest_removed].parent;
-                        Some(
-                            sessions
-                                .iter()
-                                .cloned()
-                                .map(move |session_id| (session_id, frontier, replacement)),
-                        )
-                    })
-                    .flatten()
-                    .collect()
-            })
-            .unwrap_or_default();
+                    .cloned()
+                    .map(|session_id| (session_id, frontier, replacement)),
+            );
+        };
+
+        // Only a frontier on a removed leaf can be affected by a leaf-only batch.
+        if removed_nodes
+            .iter()
+            .all(|&node| self.nodes[node].child_count == 0)
+        {
+            for &node in &removed_nodes {
+                if let Some(sessions) = frontiers.get(&node) {
+                    collect(node, sessions, node);
+                }
+            }
+        } else {
+            // Walk toward the root without allocating a path. The last match is the
+            // shallowest removal, so its parent is the deepest surviving prefix.
+            for (&frontier, sessions) in frontiers {
+                let removed = self
+                    .ancestors(frontier)
+                    .filter(|n| removed_nodes.contains(n))
+                    .last();
+                if let Some(removed) = removed {
+                    collect(frontier, sessions, removed);
+                }
+            }
+        }
 
         for (session_id, old_frontier, replacement) in &affected {
             self.remove_frontier_binding(session_id, key, *old_frontier);
@@ -982,22 +1001,8 @@ impl IndexState {
         tail: NodeId,
         stored_nodes: &FxHashSet<NodeId>,
     ) -> Option<NodeId> {
-        let limit = self.nodes.len();
-        let mut current = Some(tail);
-        let mut steps = 0usize;
-        while let Some(node) = current {
-            if stored_nodes.contains(&node) {
-                return Some(node);
-            }
-            steps += 1;
-            if steps > limit {
-                debug_assert!(false, "parent cycle in session prefix index forest");
-                tracing::error!("session prefix index parent walk exceeded the arena; truncating");
-                return None;
-            }
-            current = self.nodes[node].parent;
-        }
-        None
+        self.ancestors(tail)
+            .find(|node| stored_nodes.contains(node))
     }
 
     // From the deepest stored node on a session's source path, find the deepest stored
@@ -1444,6 +1449,51 @@ mod tests {
             indexer.update_session_from_removed_blocks(worker(1), &[chain[1], chain[2]]),
             0,
             "replaying the same removal must not recede the frontier again"
+        );
+    }
+
+    #[test]
+    fn leaf_removal_only_recedes_matching_frontiers_in_the_target_tier() {
+        let indexer = SessionPrefixIndexer::new();
+        let mooncake = SessionResidencyOwner::SharedCache(SharedCacheBackend::Mooncake);
+        let chain = hashes(vec![1, 2]);
+        for session in ["s1", "s2"] {
+            for tier in [StorageTier::HostPinned, StorageTier::Disk] {
+                indexer
+                    .update_session_from_stored_blocks_in_tier(
+                        session, mooncake, tier, None, &chain,
+                    )
+                    .unwrap();
+            }
+        }
+        let other = hashes(vec![1, 3]);
+        indexer
+            .update_session_from_stored_blocks_in_tier(
+                "s3",
+                mooncake,
+                StorageTier::HostPinned,
+                None,
+                &other,
+            )
+            .unwrap();
+
+        assert_eq!(
+            indexer.update_session_from_removed_blocks_in_tier(
+                mooncake,
+                StorageTier::HostPinned,
+                &[chain[1], chain[1]],
+            ),
+            2
+        );
+        for session in ["s1", "s2"] {
+            let residency = residency_of(&indexer, session);
+            assert_eq!(residency.len(), 2);
+            assert!(residency.contains(&(mooncake, StorageTier::HostPinned, chain[0])));
+            assert!(residency.contains(&(mooncake, StorageTier::Disk, chain[1])));
+        }
+        assert_eq!(
+            residency_of(&indexer, "s3"),
+            vec![(mooncake, StorageTier::HostPinned, other[1])]
         );
     }
 
