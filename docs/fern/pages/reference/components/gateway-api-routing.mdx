@@ -52,8 +52,10 @@ request and response chunks unchanged. It skips rendering, KV overlap scoring, d
 prefill and path rewriting. A request missing all three path headers still returns HTTP 404.
 
 Set `DYN_EPP_SESSION_AFFINITY_TTL_SECS` to keep requests with the same `x-dynamo-session-id` on
-one worker for the configured idle period. In Dynamo mode these passthrough bindings are local
-to the EPP replica.
+one worker for the configured idle period. In Dynamo mode, this setting requires
+`DYN_EPP_PASSTHROUGH=true` and applies only to passthrough requests, and the bindings are local to
+the EPP replica. In standalone mode, it applies to chat completions and passthrough requests, and
+the bindings replicate to peer EPPs.
 
 ## DGD EPP Fields
 
