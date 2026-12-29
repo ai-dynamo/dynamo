@@ -23,11 +23,12 @@ mean ITL. What it gives approximately:
   is the share of token gaps within the objective, so a long answer counts
   for more than a short one;
 * a request that completed without an output token has no latencies and
-  met no objective. The frontend observes a TTFT at every first token, so
-  the completions that produced one are counted against those
-  observations: a completion is one of them while a first token observed up
-  to its scrape is not yet matched to an earlier completion. A stream that
-  failed after its first token leaves that token to a later completion;
+  met no objective. The frontend observes a TTFT at every first token, and
+  the output length of a request that produced a token when that request
+  ends. The completions of a scrape that produced a token are therefore at
+  most the requests that ended in it with output, and at most the first
+  tokens observed up to it that no earlier request with output has taken:
+  the first token of a stream that is still open waits for that stream;
 * the requests that met both objectives are the completions that produced
   a first token times both shares;
 * the latency pairs are synthesized: each objective gets the measured mean
@@ -44,7 +45,8 @@ mean ITL. What it gives approximately:
 * a request of one output token cannot be told apart from the others;
 * a stream that fails or is cancelled after its first tokens is ended and
   not completed, but its TTFT and token gaps are in the histograms the
-  shares are read from.
+  shares are read from. It also ended with output: a completion without a
+  token of the same scrape can be counted in its place.
 
 Samples carry the time of the scrape they describe, which is one scrape lag
 older than the planner's clock. The series keep their own clock; its fixed
@@ -171,14 +173,19 @@ class FrontendFeedback:
         self._baseline_sent = False
         # Cumulative counters of the samples, and what a whole count leaves over.
         self._terminal = self._completed = self._good = 0
-        self._carry = {"completed": 0.0, "failed": 0.0, "good": 0.0}
+        self._carry = {
+            "completed": 0.0,
+            "failed": 0.0,
+            "with_output": 0.0,
+            "good": 0.0,
+        }
         # The latest shares and means, kept for a scrape that observed none.
         self._ttft_share = self._itl_share = 1.0
         self._typical_ttft_ms: Optional[float] = None
         self._typical_itl_ms: Optional[float] = None
         self._mean_ttft_ms: Optional[float] = None
         self._mean_itl_ms: Optional[float] = None
-        # First tokens observed and not yet matched to a completion.
+        # First tokens observed of requests that have not ended yet.
         self._first_tokens = 0.0
         # (planner time, cumulative GPU-seconds) at every fleet observation.
         self._gpu_seconds: deque[tuple[float, float]] = deque()
@@ -372,10 +379,15 @@ class FrontendFeedback:
         completed = self._whole("completed", scrape.completed)
         failed = self._whole("failed", max(0.0, scrape.ended - scrape.completed))
         # The shares and the latency pairs are those of the completions that
-        # produced a first token; the others count as completed alone.
+        # produced a first token; the others count as completed alone. A
+        # request that produced one ended with output in this scrape, and
+        # its first token was observed up to it.
         self._first_tokens += observed
-        with_token = min(completed, math.floor(self._first_tokens + 1e-9))
-        self._first_tokens -= with_token
+        with_output = self._whole("with_output", scrape.with_output)
+        with_token = min(completed, with_output, math.floor(self._first_tokens + 1e-9))
+        # A request that ended with output takes its first token with it,
+        # whether it completed or not.
+        self._first_tokens = max(0.0, self._first_tokens - with_output)
         good = self._whole(
             "good", with_token * self._ttft_share * self._itl_share, limit=with_token
         )

@@ -307,8 +307,11 @@ Requirements and limits:
   objective is read from the histogram bucket that holds it, so its resolution is the bucket
   width of the frontend (`DYN_METRICS_TTFT_*`, `DYN_METRICS_ITL_*`); the ITL share counts token
   gaps, not requests. A request that completes without an output token counts as completed and
-  meets no objective: the shares apply to the completions that produced a first token, which
-  are counted against the TTFT observations. Prometheus must scrape the frontend every 5 seconds
+  meets no objective: the shares apply to the completions that produced a first token. In each
+  scrape these are at most the requests that ended with output (the count of
+  `output_sequence_tokens`), and at most the first tokens observed until then, so the first
+  token of a stream that is still open counts for no other request. Prometheus must scrape the
+  frontend every 5 seconds
   (`burst_scaling.signals.scrape_interval_seconds`), and a scrape is read one scrape later
   (`lag_scrapes: 1`). While the newest sample is older than 10 seconds when the series are
   read, the policy holds the fleet; `burst_scaling.signals.max_staleness_seconds` does not
@@ -346,6 +349,9 @@ Requirements and limits:
   pipeline's deadline passes is not applied, and the ticks that follow hold the fleet until that
   search has ended. The controller does not record that decision, so the next search plans from
   the fleet in service.
+- The MPC records a decision once the pipeline has the fleet it applies. A fleet that a later
+  stage or a budget changed is recorded as it was applied, and a decision that a constraint
+  dropped, or whose tick was skipped, is not recorded.
 - The sections are fixed at startup. A runtime change of the GPU budget, the minimum endpoints,
   or the SLA targets builds the policy again: it applies from the next decision, and a policy
   on frontend feedback first waits for the scrapes that begin after the change. A minimum above

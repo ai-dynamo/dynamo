@@ -39,6 +39,8 @@ def scrape(series, end_s, *, ttfts_s=(), itl_s=0.02, completed=None, failed=0):
         series.add_mean("ttft", end_s, 1, ttft)
     done = (len(ttfts_s) if completed is None else completed) - failed
     series.add_ended(end_s, done + failed, done)
+    # Each of them produced tokens: the frontend observes its output length.
+    series.add_mean("osl", end_s, done + failed, (done + failed) * 100.0)
     if done:
         series.observe("itl", end_s, itl_s, done * 99)
         series.add_mean("itl", end_s, done * 99, itl_s * done * 99)
@@ -121,6 +123,46 @@ def test_a_first_token_counts_for_a_completion_of_a_later_scrape():
     counters = emitted[20][-1]["completion_feedback"]
     assert (counters["completed_requests"], counters["good_requests"]) == (10, 10)
     assert counters["latency_population"] == 10
+
+
+@pytest.mark.parametrize("ending", ["completed", "cancelled"])
+def test_the_first_token_of_an_open_stream_waits_for_that_stream(ending):
+    series, translator = signals(), feedback()
+    # 40 long streams get their first token and stay open. In the next scrape
+    # 40 other requests complete without an output token.
+    for _ in range(40):
+        series.observe("ttft", 5, 0.2)
+        series.add_mean("ttft", 5, 1, 0.2)
+    series.add_ended(10, 40, 40)
+    # The long streams end two scrapes later.
+    scrape(series, 20, completed=40, failed=40 if ending == "cancelled" else 0)
+
+    emitted = run(series, translator, 25)
+
+    counters = emitted[15][-1]["completion_feedback"]
+    assert (counters["completed_requests"], counters["good_requests"]) == (40, 0)
+    assert counters["latency_population"] == 0
+    counters = emitted[25][-1]["completion_feedback"]
+    assert counters["terminal_requests"] == 80
+    if ending == "completed":
+        assert (counters["completed_requests"], counters["good_requests"]) == (80, 40)
+        assert counters["latency_population"] == 40
+    else:
+        assert (counters["completed_requests"], counters["good_requests"]) == (40, 0)
+
+
+def test_a_cancelled_stream_leaves_no_first_token_to_a_later_completion():
+    series, translator = signals(), feedback()
+    # Ten streams fail after their first token; ten requests then complete
+    # without an output token.
+    scrape(series, 5, ttfts_s=[0.2] * 10, failed=10)
+    series.add_ended(10, 10, 10)
+
+    emitted = run(series, translator, 15)
+
+    counters = emitted[15][-1]["completion_feedback"]
+    assert (counters["terminal_requests"], counters["completed_requests"]) == (20, 10)
+    assert counters["good_requests"] == 0
 
 
 def test_the_policies_reader_takes_the_samples():

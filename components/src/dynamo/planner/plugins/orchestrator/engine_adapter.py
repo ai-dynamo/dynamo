@@ -1085,6 +1085,10 @@ class OrchestratorEngineAdapter:
         batch_drain_limits, batch_audit_event = self._project_batch_drain_limits(
             outcome, batch_plan, scale_to, worker_counts
         )
+        if policy is not None:
+            # The stages after PROPOSE and the final budgets may have changed
+            # or dropped the fleet the policy proposed.
+            policy.settle(scale_to)
 
         # 5. Populate diagnostics from the shared scaling state. Consumed by
         #    the diagnostics recorder for HTML reports + Prometheus gauges.

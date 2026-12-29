@@ -46,6 +46,7 @@ from dynamo.planner.core.types import (
     EngineCapabilities,
     FpmObservations,
     PlannerEffects,
+    ScalingDecision,
     ScheduledTick,
     TickInput,
     WorkerCapabilities,
@@ -205,6 +206,9 @@ class _PolicyEnginePropose:
         # has not reported again keeps the same object, which is how the
         # policies tell a frame they have counted from a new one.
         self._frames: dict[tuple[str, str], tuple[bytes, ForwardPassMetrics]] = {}
+        # The call that books this tick's decision in the policy, kept until
+        # the pipeline has the fleet it applies (``settle``).
+        self._book: Optional[Callable[..., None]] = None
 
     def update_capabilities(self, capabilities: WorkerCapabilities) -> None:
         """Take late-discovered capabilities; a built policy keeps its own."""
@@ -287,6 +291,19 @@ class _PolicyEnginePropose:
     def observe_worker_counts(self, counts: Optional[WorkerCounts]) -> None:
         """Take the inventory of the tick that is about to run."""
         self._inventory = counts
+
+    def settle(self, applied: Optional[ScalingDecision]) -> None:
+        """Take the fleet the pipeline applies for this tick; None when it
+        applies none.
+
+        PROPOSE is the first stage: RECONCILE, CONSTRAIN and the final
+        budgets can change the fleet a policy proposed, and a tick that is
+        skipped or times out applies none. What a policy records of its own
+        decision (``MPCAutoscaler.decide``) is entered here, for the fleet
+        that was applied."""
+        book, self._book = self._book, None
+        if book is not None and applied is not None:
+            book(applied)
 
     def _worker_counts(self, workers: Any) -> WorkerCounts:
         """The fleet a policy decides on, from the plugin context and the
@@ -437,6 +454,9 @@ class _PolicyEnginePropose:
 
     async def Propose(self, req: ProposeStageRequest) -> ProposeStageResponse:
         now_s = self._clock.now()
+        # A decision of an earlier tick that the pipeline did not settle is
+        # not booked with this one.
+        self._book = None
         try:
             self._refuse_while_deciding()
             await self._rebuild_for_new_limits()
@@ -508,7 +528,9 @@ class BuiltinMpcPropose(_PolicyEnginePropose):
         self._solver = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="mpc-scaling"
         )
-        self._search: Optional[Future[tuple[PlannerEffects, Callable[[], None]]]] = None
+        self._search: Optional[
+            Future[tuple[PlannerEffects, Callable[..., None]]]
+        ] = None
 
     def _searching(self) -> bool:
         return self._search is not None and not self._search.done()
@@ -523,12 +545,12 @@ class BuiltinMpcPropose(_PolicyEnginePropose):
     async def _decide(self, tick: ScheduledTick, tick_input: TickInput) -> Any:
         policy = self._policy()
         self._search = self._solver.submit(asyncio.run, policy.decide(tick, tick_input))
-        effects, book = await asyncio.wrap_future(self._search)
         # Only a search that ended within the call's deadline gets here, and
-        # only its decision is booked: one the pipeline gave up on would
-        # otherwise leave the controller planning around workers that were
-        # never ordered.
-        book()
+        # only its decision is booked, once the pipeline has the fleet it
+        # applies: one the pipeline gave up on, or dropped in a later stage,
+        # would otherwise leave the controller planning around workers that
+        # were never ordered.
+        effects, self._book = await asyncio.wrap_future(self._search)
         return effects
 
     def _deliver(self, sample: Mapping[str, Any]) -> None:

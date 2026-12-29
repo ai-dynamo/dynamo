@@ -60,8 +60,12 @@ from dynamo.planner.plugins.orchestrator.engine_adapter import OrchestratorEngin
 from dynamo.planner.plugins.transport.errors import PluginTimeoutError
 from dynamo.planner.plugins.transport.in_process import InProcessTransport
 from dynamo.planner.plugins.types import (
+    ComponentTarget,
+    ConstrainStageResponse,
     FpmData,
     ObservationData,
+    OverrideResult,
+    OverrideType,
     PipelineContext,
     ProposeStageRequest,
     TrafficMetrics,
@@ -752,7 +756,7 @@ def slow_search(stub_perf_model):
         searching.set()
         finish.wait(timeout=10)
         effects = PlannerEffects(scale_to=ScalingDecision(num_decode=3))
-        return effects, lambda: booked.append(tick.at_s)
+        return effects, booked.append
 
     plugin._policy().decide = search
     request = ProposeStageRequest(context=PipelineContext())
@@ -801,15 +805,36 @@ async def test_an_mpc_decision_that_comes_too_late_is_not_applied(slow_search):
 
     slow_search.finish.set()
     await asyncio.wait_for(asyncio.wrap_future(plugin._search), timeout=5)
-    # Its decision was dropped, and the controller did not book it; the tick
-    # after it decides again.
+    # Its decision was dropped, and the controller did not book it, also not
+    # with the fleet of a later tick; the tick after it decides again.
+    plugin.settle(ScalingDecision(num_decode=1))
     assert slow_search.booked == []
     slow_search.searching.clear()
     response = await plugin.Propose(request)
     await plugin.shutdown()
     assert slow_search.searching.is_set()
     assert [target.replicas for target in response.override.targets] == [3]
-    assert len(slow_search.booked) == 1
+
+
+@pytest.mark.timeout(30)
+async def test_an_mpc_decision_is_booked_with_the_fleet_the_pipeline_applies(
+    slow_search,
+):
+    plugin, request = slow_search.plugin, slow_search.request
+    slow_search.finish.set()
+
+    await plugin.Propose(request)
+    # Nothing is booked before the stages after PROPOSE have run, and nothing
+    # for a tick that applies no fleet: skipped, timed out, or held.
+    assert slow_search.booked == []
+    plugin.settle(None)
+    await plugin.Propose(request)
+    plugin.settle(ScalingDecision(num_decode=2))
+    # One decision is booked once.
+    plugin.settle(ScalingDecision(num_decode=3))
+    await plugin.shutdown()
+
+    assert slow_search.booked == [ScalingDecision(num_decode=2)]
 
 
 def mpc_request(requests, *, disagg=False):
@@ -873,7 +898,7 @@ async def test_the_tick_after_a_late_mpc_decision_plans_as_if_it_was_not_made(
 
         async def never_booked(tick, tick_input):
             effects, _ = await decide(tick, tick_input)
-            return effects, lambda: None
+            return effects, lambda applied: None
 
         if timed_out:
             controller.decide = outlives_its_call
@@ -912,6 +937,133 @@ async def test_the_tick_after_a_late_mpc_decision_plans_as_if_it_was_not_made(
     assert await proposal_at_45s(timed_out=True) == await proposal_at_45s(
         timed_out=False
     )
+
+
+def ceiling(role, replicas):
+    """A CONSTRAIN plugin that allows at most ``replicas`` workers of ``role``
+    in the first tick it is called in, and any number afterwards."""
+
+    class Ceiling:
+        calls = 0
+
+        async def Constrain(self, req):
+            self.calls += 1
+            if self.calls > 1:
+                return ConstrainStageResponse()
+            target = ComponentTarget(
+                sub_component_type=role, replicas=replicas, type=OverrideType.AT_MOST
+            )
+            return ConstrainStageResponse(override=OverrideResult(targets=[target]))
+
+    return Ceiling()
+
+
+async def mpc_tick_at_30s(engine, *, disagg=False):
+    """Run the tick at 30 s of a fleet of one worker per pool that saw 240
+    requests in 15 s; returns the feedback callback and the tick's effects."""
+    feed, _ = engine.completion_feedback_request()
+    for at in range(0, 35, 5):
+        feed(
+            sample(
+                at,
+                p=int(disagg),
+                completed=8 * at,
+                good=8 * at,
+                pairs=[(60.0, 12.0)] * 10,
+            )
+        )
+    return feed, await engine.tick(
+        engine.initial_tick(30.0), fleet_tick(30.0, 240.0, disagg=disagg)
+    )
+
+
+def fleet_tick(at, requests, *, disagg=False):
+    return TickInput(
+        now_s=at,
+        traffic=TrafficObservation(duration_s=15.0, num_req=requests, isl=512, osl=128),
+        worker_counts=WorkerCounts(
+            ready_num_decode=1,
+            expected_num_decode=1,
+            ready_num_prefill=1 if disagg else None,
+            expected_num_prefill=1 if disagg else None,
+        ),
+    )
+
+
+SLOW_START_MPC = {**MPC, "cold_start_seconds": 30.0, "adjustment_interval_seconds": 15}
+
+
+async def test_the_tick_after_a_constrained_mpc_decision_plans_from_the_fleet_in_service(
+    stub_perf_model,
+):
+    planner = config(
+        mode="disagg", ais_perf_model=PERF_MODEL, mpc_scaling=SLOW_START_MPC
+    )
+
+    async def fleet_at_45s(*, books):
+        """The fleet chosen at 45 s. The tick at 30 s chose to add prefill
+        workers, and a constraint of that tick alone allowed none. ``books``:
+        whether the controller is left to book that tick, or books nothing."""
+        engine = OrchestratorEngineAdapter(
+            planner, capabilities(disagg=True), clock=VirtualClock()
+        )
+        engine._orchestrator.register_internal(
+            "ceiling", "constrain", 0, ceiling("prefill", 1)
+        )
+        controller = engine._builtins["mpc_propose"]._policy()
+        decide, proposed = controller.decide, []
+
+        async def recorded(tick, tick_input):
+            effects, book = await decide(tick, tick_input)
+            proposed.append(effects.scale_to.num_prefill)
+            return effects, book if books else lambda applied: None
+
+        controller.decide = recorded
+        feed, held = await mpc_tick_at_30s(engine, disagg=True)
+        controller.decide = decide
+        assert proposed[0] > 1 and held.scale_to is None
+        # The fleet serves on, slower than the controller modelled it.
+        for at in (35, 40, 45):
+            measured = sample(
+                at, p=1, completed=8 * at, good=240, pairs=[(150.0, 12.0)] * 10
+            )
+            measured["traffic"]["avg_ttft_ms"] = 150.0
+            feed(measured)
+        effects = await engine.tick(
+            held.next_tick, fleet_tick(45.0, 117.0, disagg=True)
+        )
+        await engine.shutdown()
+        return effects.scale_to
+
+    # A booked decision would hold the controller's latency level through the
+    # cold start of prefill workers that were never ordered.
+    assert await fleet_at_45s(books=True) == await fleet_at_45s(books=False)
+
+
+async def test_an_mpc_decision_a_constraint_lowered_is_booked_as_it_was_applied(
+    stub_perf_model,
+):
+    planner = config(ais_perf_model=PERF_MODEL, mpc_scaling=SLOW_START_MPC)
+    engine = OrchestratorEngineAdapter(planner, capabilities(), clock=VirtualClock())
+    engine._orchestrator.register_internal(
+        "ceiling", "constrain", 0, ceiling("decode", 2)
+    )
+    controller = engine._builtins["mpc_propose"]._policy()
+    decide, proposed = controller.decide, []
+
+    async def recorded(tick, tick_input):
+        effects, book = await decide(tick, tick_input)
+        proposed.append(effects.scale_to.num_decode)
+        return effects, book
+
+    controller.decide = recorded
+    _, effects = await mpc_tick_at_30s(engine)
+    await engine.shutdown()
+
+    assert proposed[0] > 2 and effects.scale_to == ScalingDecision(num_decode=2)
+    # The controller plans with the one worker that was ordered, which is
+    # ready after the cold start.
+    assert controller._book_d.orders == [[60.0, 1]]
 
 
 def test_a_rank_that_has_not_reported_again_keeps_its_frame(stub_perf_model):
@@ -1279,6 +1431,7 @@ def frontend_series(until_s, *, ttft_s=0.05, itl_s=0.01, completed=10):
         series.observe("ttft", end_s, ttft_s, 10)
         series.add_mean("ttft", end_s, 10, 10 * ttft_s)
         series.add_ended(end_s, completed, completed)
+        series.add_mean("osl", end_s, 10, 10 * 100.0)
         series.add_itl(end_s, end_s, itl_s, 10 * 99)
     return series
 

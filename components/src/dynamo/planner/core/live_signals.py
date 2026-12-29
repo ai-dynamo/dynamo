@@ -149,6 +149,9 @@ class ScrapeBin:
     ``ended`` requests ended in the interval, and ``completed`` of them
     succeeded: the frontend's request counter by status. A stream that failed
     or was cancelled after its first tokens is ended, not completed.
+    ``with_output`` of the requests that ended had produced an output token,
+    whether they succeeded or not: the count of the output-length histogram,
+    which the frontend observes when such a request ends.
     ``ttft_buckets`` holds the count of every finite bucket of the TTFT
     histogram (``ttft_edges_s``), then of +Inf. ``itl_buckets`` holds the
     token gaps the same way: the frontend observes the ITL once per token."""
@@ -158,6 +161,7 @@ class ScrapeBin:
     started: float
     ended: float
     completed: float
+    with_output: float
     ttft_edges_s: tuple[float, ...]
     ttft_buckets: tuple[float, ...]
     ttft_sum_s: float
@@ -446,12 +450,14 @@ class LiveSignals:
         _, ttft_sum = self._means["ttft"].total(index, index + 1)
         itl_count, itl_sum = self._means["itl"].total(index, index + 1)
         ended, completed = self._ended.total(index, index + 1)
+        with_output, _ = self._means["osl"].total(index, index + 1)
         return ScrapeBin(
             start_s=index * self.scrape_interval_s,
             end_s=(index + 1) * self.scrape_interval_s,
             started=self._started.value(index),
             ended=ended,
             completed=completed,
+            with_output=with_output,
             ttft_edges_s=self._edges["ttft"],
             ttft_buckets=tuple(ttft),
             ttft_sum_s=ttft_sum,

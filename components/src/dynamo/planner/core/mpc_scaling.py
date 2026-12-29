@@ -1452,7 +1452,7 @@ class MPCAutoscaler:
 
     async def decide(
         self, scheduled_tick: ScheduledTick, tick_input: TickInput
-    ) -> tuple[PlannerEffects, Callable[[], None]]:
+    ) -> tuple[PlannerEffects, Callable[..., None]]:
         """The fleet for this tick, and the call that books it.
 
         The tick's observations are taken in here. What follows from the
@@ -1460,6 +1460,8 @@ class MPCAutoscaler:
         the workers it adds, the hold on calibration while the fleet changes,
         the scale-down credit it spends. A decision that is not applied is
         not booked, and the ticks after it plan as if it had not been made.
+        One that was applied with other targets is booked with those: the
+        call takes them as a ``ScalingDecision``.
         """
         if self._mode == "disagg":
             return self._decide_disagg(scheduled_tick, tick_input)
@@ -1603,27 +1605,35 @@ class MPCAutoscaler:
 
     def _booking(
         self, t_s: float, pools: list[tuple[_PoolBook, int, int]]
-    ) -> Callable[[], None]:
+    ) -> Callable[..., None]:
         """The call that books a decision. ``pools`` holds the order book,
-        the fleet and the target of each pool, the decode pool last."""
-        changed = [book for book, fleet, target in pools if target != fleet]
-        hold_until = None
-        if changed:
-            # Added workers join the fleet in service after the cold start.
-            adds = any(target > fleet for _, fleet, target in pools)
-            joins = self._cold_start_s if adds else 0.0
-            hold_until = t_s + joins + self._residence_s()
+        the fleet and the target of each pool, the decode pool last. The
+        call takes the decision that was applied where it is not this one;
+        a pool that one leaves out keeps its fleet."""
 
-        def book_decision() -> None:
+        def book_decision(applied: ScalingDecision | None = None) -> None:
+            booked = []
+            for book, fleet, target in pools:
+                if applied is not None:
+                    target = (
+                        applied.num_prefill
+                        if book is self._book_p
+                        else applied.num_decode
+                    )
+                booked.append((book, fleet, fleet if target is None else target))
+            changed = [book for book, fleet, target in booked if target != fleet]
+            if changed:
+                # Added workers join the fleet in service after the cold start.
+                adds = any(target > fleet for _, fleet, target in booked)
+                joins = self._cold_start_s if adds else 0.0
+                self._hold_until = t_s + joins + self._residence_s()
             for book in changed:
                 book.downsize_ticks = 0
                 book.down_credit = 0.0
-            if hold_until is not None:
-                self._hold_until = hold_until
-            for book, _, target in pools:
+            for book, _, target in booked:
                 book.book(t_s, target)
-            if pools:
-                self._current_replicas = pools[-1][2]
+            if booked:
+                self._current_replicas = booked[-1][2]
 
         return book_decision
 
@@ -2141,7 +2151,7 @@ class MPCAutoscaler:
 
     def _decide_disagg(
         self, scheduled_tick: ScheduledTick, tick_input: TickInput
-    ) -> tuple[PlannerEffects, Callable[[], None]]:
+    ) -> tuple[PlannerEffects, Callable[..., None]]:
         t_s = scheduled_tick.at_s
         wc = tick_input.worker_counts
         fpm = tick_input.fpm_observations
