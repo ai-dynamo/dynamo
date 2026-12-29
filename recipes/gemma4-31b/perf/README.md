@@ -182,6 +182,10 @@ step 5 after the last run. Account for all 3,541 requests before comparing runs.
 Dynamo 1.8.0 with vLLM 0.35.0 ran eight TP1 workers across three ARM64
 nodes (3 + 3 + 2). Each worker used a batch limit of 32 and 12,288 tokens
 per batch, with three MTP draft tokens and unforced acceptance.
+The frontend uses `--router-mode kv`. Workers reuse prefixes locally and
+leave KV event publication off for the reference runs. The frontend can
+log `kv_event_publisher_disabled` because it receives no worker cache updates.
+
 The runs used node-local copies of the pinned snapshots
 and a headless Service for the frontend. The portable deployment uses a
 shared PVC and the same headless routing for AIPerf. Other jobs used
@@ -204,6 +208,27 @@ and returned HTTP 400. No valid response was empty. Three responses ended
 at the context limit with fewer tokens than requested.
 
 The first completed replay at 280 also had one timeout. An earlier attempt ended before AIPerf wrote its summary. Its request records showed 5,059.37 ms median TTFT. The table excludes that attempt and a client startup failure before measurement.
+
+### vLLM Worker KV Events
+
+To reproduce this variant, add the following entries to the vLLM
+worker's `args` list before deployment.
+
+```yaml
+- --kv-events-config
+- '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557","enable_kv_cache_events":true}'
+```
+
+The frontend registered all eight worker event sources. Its
+`dynamo_component_kv_cache_events_applied` counter increased for
+`event_type="stored"` and `status="ok"` during the replay.
+
+| Concurrency | TTFT p50 (ms) | Gen tok/s/user p50 | Output tok/s/GPU | Valid | Errors | Both targets |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 280 | 6,066.47 | 61.30 | 1,349.60 | 3,411 | 130 | No |
+
+This run met the generation target and missed the TTFT target. It had the
+same 130 context rejections. The reference profile keeps worker events off.
 
 ## Tunable Environment Variables
 
