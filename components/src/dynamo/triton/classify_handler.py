@@ -35,21 +35,16 @@ class ClassifyWorkerHandler(PoolingWorkerHandlerBase):
     cli_input_flag = "--classify-input-name"
     cli_output_flag = "--classify-output-name"
     endpoint = "/v1/classify"
-    # NvCreateClassifyRequest carries controls the vLLM adapter honors during
-    # encode. The Triton path cannot: tokenization, classify-head activation,
-    # HF processor kwargs, prefix caching, and scheduling priority are handled
-    # by the model plan or Triton internals, not the Python InferRequest.
-    # Reject the Optional-typed fields explicitly (priority is handled by the
-    # base ``reject_unsupported_controls`` because it is not Optional in the
-    # wire schema). This keeps the wire contract honest: clients relying on
-    # them get a 400 instead of a silently different classification result.
-    unsupported_controls = (
+    # NvCreateClassifyRequest fields the model can receive as control
+    # inputs; the model decides what each one means.
+    control_fields = (
         "use_activation",
         "add_special_tokens",
         "truncate_prompt_tokens",
         "truncation_side",
         "mm_processor_kwargs",
         "cache_salt",
+        "priority",
     )
 
     def __init__(

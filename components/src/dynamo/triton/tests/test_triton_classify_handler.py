@@ -32,21 +32,40 @@ pytestmark = [
 # Fixtures / helpers
 # ---------------------------------------------------------------------------
 
+_DT = TritonModelConfigPb.DataType
+_STRING = _DT.TYPE_STRING
+
+# One optional dims=[1] control input per classify control field, covering
+# BOOL, integer and STRING types.
+_CONTROL_INPUTS = [
+    ("use_activation", _DT.TYPE_BOOL, [1]),
+    ("add_special_tokens", _DT.TYPE_BOOL, [1]),
+    ("truncate_prompt_tokens", _DT.TYPE_INT64, [1]),
+    ("truncation_side", _STRING, [1]),
+    ("mm_processor_kwargs", _STRING, [1]),
+    ("cache_salt", _STRING, [1]),
+    ("priority", _DT.TYPE_INT32, [1]),
+]
+_CONTROL_NAMES = tuple(name for name, _, _ in _CONTROL_INPUTS)
+
 
 def _make_config_proto(
-    inputs: list[tuple[str, int]],
+    inputs: list[tuple],
     outputs: list[tuple[str, int]],
     name: str = "mock-classifier",
     max_batch_size: int = 8,
     optional_inputs: tuple[str, ...] = (),
 ) -> TritonModelConfigPb.ModelConfig:
-    """Build a minimal ModelConfig with the given input/output (name, dtype) pairs."""
+    """Build a minimal ModelConfig with the given input/output (name, dtype) pairs.
+
+    An input may add a third element, its dims (default ``[-1]``).
+    """
     config = TritonModelConfigPb.ModelConfig(name=name, max_batch_size=max_batch_size)
-    for input_name, dtype in inputs:
+    for input_name, dtype, *dims in inputs:
         config.input.add(
             name=input_name,
             data_type=dtype,
-            dims=[-1],
+            dims=dims[0] if dims else [-1],
             optional=input_name in optional_inputs,
         )
     for output_name, dtype in outputs:
@@ -141,7 +160,7 @@ class _FakeContext:
 
 def _make_handler(
     *,
-    inputs: list[tuple[str, int]] | None = None,
+    inputs: list[tuple] | None = None,
     outputs: list[tuple[str, int]] | None = None,
     responses: list[Any] | None = None,
     max_batch_size: int = 8,
@@ -221,6 +240,24 @@ class TestInitAndResolve:
                     ("A", TritonModelConfigPb.DataType.TYPE_STRING),
                     ("B", TritonModelConfigPb.DataType.TYPE_STRING),
                 ]
+            )
+
+    def test_resolves_control_inputs_at_startup(self) -> None:
+        # Beside optional STRING controls, the text input is the required
+        # STRING input. Only optional dims=[1] inputs of a type a JSON value
+        # can fill are controls; other optional inputs are allowed and unsent.
+        _, handler = _make_handler(
+            inputs=[("TEXT", _STRING, [1]), *_CONTROL_INPUTS]
+            + [("ids", _DT.TYPE_INT32, [-1]), ("scale", _DT.TYPE_FP16, [1])],
+            optional_inputs=(*_CONTROL_NAMES, "ids", "scale"),
+        )
+        assert handler._input_name == "TEXT"
+        assert handler._controls == {name: dtype for name, dtype, _ in _CONTROL_INPUTS}
+
+    def test_all_string_inputs_optional_fails(self) -> None:
+        with pytest.raises(ValueError, match="0 required TYPE_STRING input tensor"):
+            _make_handler(
+                inputs=[("A", _STRING), ("B", _STRING)], optional_inputs=("A", "B")
             )
 
     def test_no_bytes_input_fails(self) -> None:
@@ -589,44 +626,150 @@ class TestValidation:
             ("truncation_side", "left"),
             ("mm_processor_kwargs", {"do_resize": False}),
             ("cache_salt", "salt"),
+            ("priority", -2),
         ],
     )
-    def test_unsupported_control_rejected(self, field: str, value: Any) -> None:
-        # The Triton path can neither apply nor skip these; silently ignoring
-        # them would let a client send ``truncate_prompt_tokens=128`` and get
-        # a full-length classification back. Reject explicitly with 400
-        # (ValueError → BackendError::InvalidArgument in the Rust binding).
-        with pytest.raises(ValueError, match=f"does not honor '{field}'"):
-            _run(self._handler(), {"input": "x", field: value})
+    def test_undeclared_control_rejected(self, field: str, value: Any) -> None:
+        # Silently dropping a control the model does not declare would let a
+        # client send ``truncate_prompt_tokens=128`` and get a full-length
+        # classification back. Reject with 400 (ValueError ->
+        # BackendError::InvalidArgument in the Rust binding) before inference.
+        model, handler = _make_handler()
+        with pytest.raises(ValueError, match=f"does not accept '{field}'"):
+            _run(handler, {"input": "x", field: value})
+        assert model.last_request is None
 
-    def test_unsupported_control_null_is_ignored(self) -> None:
-        # One null-row proves the None-means-unset contract; per-field
-        # rejection coverage lives in test_unsupported_control_rejected.
+    def test_pooling_request_rejected_before_controls(self) -> None:
+        with pytest.raises(ValueError, match="does not yet serve /v1/pooling"):
+            _run(
+                self._handler(),
+                {"input": "x", "encoding_format": "float", "cache_salt": "s"},
+            )
+
+    def test_unset_default_and_unknown_fields_send_no_control(self) -> None:
+        # null means unset; priority is always on the wire with default 0;
+        # a field this worker does not know is ignored, not rejected.
         probs = np.array([[0.5, 0.5]], dtype=np.float32)
-        _, handler = _make_handler(
-            responses=[
-                types.SimpleNamespace(outputs={"probs": _mock_fp32_tensor(probs)})
-            ]
-        )
-        responses = _run(handler, {"input": "x", "use_activation": None})
-        assert len(responses[0]["data"]) == 1
-
-    def test_priority_nonzero_rejected(self) -> None:
-        # `priority` is `i64` in NvCreateClassifyRequest and always
-        # serialized. Only non-default (non-zero) values must be rejected.
-        with pytest.raises(ValueError, match="does not honor 'priority'"):
-            _run(self._handler(), {"input": "x", "priority": -2})
-
-    def test_priority_zero_and_default_pass(self) -> None:
-        # Default 0 (or explicit 0) must not trip the guard.
-        probs = np.array([[0.5, 0.5]], dtype=np.float32)
-        for req in [{"input": "x", "priority": 0}, {"input": "x"}]:
-            _, handler = _make_handler(
+        for req in [
+            {"input": "x", "use_activation": None, "priority": 0},
+            {"input": "x"},
+            {"input": "x", "some_future_field": 1},
+        ]:
+            model, handler = _make_handler(
+                inputs=[("TEXT", _STRING, [1]), *_CONTROL_INPUTS],
+                optional_inputs=_CONTROL_NAMES,
                 responses=[
                     types.SimpleNamespace(outputs={"probs": _mock_fp32_tensor(probs)})
-                ]
+                ],
             )
             assert len(_run(handler, req)[0]["data"]) == 1
+            assert list(model.last_request.inputs) == ["TEXT"]
+
+    @pytest.mark.parametrize("max_batch_size", [8, 0])
+    def test_sends_each_set_control_as_a_typed_tensor_per_prompt(
+        self, max_batch_size: int
+    ) -> None:
+        prompts = ["a", "b"] if max_batch_size else ["a"]
+        probs = np.full((len(prompts), 2), 0.5, dtype=np.float32)
+        model, handler = _make_handler(
+            inputs=[("TEXT", _STRING, [1]), *_CONTROL_INPUTS],
+            optional_inputs=_CONTROL_NAMES,
+            max_batch_size=max_batch_size,
+            responses=[
+                types.SimpleNamespace(outputs={"probs": _mock_fp32_tensor(probs)})
+            ],
+        )
+        _run(
+            handler,
+            {
+                "input": prompts,
+                "use_activation": False,
+                "add_special_tokens": True,
+                "truncate_prompt_tokens": 128,
+                "truncation_side": "left",
+                "mm_processor_kwargs": {"do_resize": False, "size": [1, 2]},
+                "cache_salt": "salt",
+                "priority": -2,
+            },
+        )
+        inputs = model.last_request.inputs
+        shape = (len(prompts), 1) if max_batch_size else (1,)
+        expected = {
+            "use_activation": (np.bool_, False),
+            "add_special_tokens": (np.bool_, True),
+            "truncate_prompt_tokens": (np.int64, 128),
+            "truncation_side": (np.object_, b"left"),
+            "mm_processor_kwargs": (np.object_, b'{"do_resize":false,"size":[1,2]}'),
+            "cache_salt": (np.object_, b"salt"),
+            "priority": (np.int32, -2),
+        }
+        assert set(inputs) == {"TEXT", *expected}
+        for name, (dtype, value) in expected.items():
+            arr = inputs[name]
+            assert arr.shape == shape, name
+            assert arr.dtype == dtype, name
+            assert all(element == value for element in arr.reshape(-1)), name
+
+    @pytest.mark.parametrize(
+        ("dtype", "value", "np_dtype"),
+        [
+            (_DT.TYPE_INT8, -128, np.int8),
+            (_DT.TYPE_INT16, 32767, np.int16),
+            (_DT.TYPE_UINT8, 255, np.uint8),
+            (_DT.TYPE_UINT16, 65535, np.uint16),
+            (_DT.TYPE_UINT32, 4294967295, np.uint32),
+            (_DT.TYPE_UINT64, 2**64 - 1, np.uint64),
+            (_DT.TYPE_FP32, 3, np.float32),
+            (_DT.TYPE_FP32, 0.5, np.float32),
+            (_DT.TYPE_FP64, 0.25, np.float64),
+        ],
+    )
+    def test_numeric_control_types(self, dtype: int, value: Any, np_dtype) -> None:
+        probs = np.array([[0.5, 0.5]], dtype=np.float32)
+        model, handler = _make_handler(
+            inputs=[("TEXT", _STRING, [1]), ("truncate_prompt_tokens", dtype, [1])],
+            optional_inputs=("truncate_prompt_tokens",),
+            responses=[
+                types.SimpleNamespace(outputs={"probs": _mock_fp32_tensor(probs)})
+            ],
+        )
+        _run(handler, {"input": "x", "truncate_prompt_tokens": value})
+        arr = model.last_request.inputs["truncate_prompt_tokens"]
+        assert arr.dtype == np_dtype
+        assert arr.shape == (1, 1)
+        assert arr[0, 0] == value
+
+    @pytest.mark.parametrize(
+        ("dtype", "value", "reason"),
+        [
+            (_DT.TYPE_INT8, 128, "an integer out of TYPE_INT8 range"),
+            (_DT.TYPE_UINT8, -1, "an integer out of TYPE_UINT8 range"),
+            (_DT.TYPE_INT64, 2**63, "an integer out of TYPE_INT64 range"),
+            (_DT.TYPE_FP32, 1e39, "a number out of TYPE_FP32 range"),
+            (_DT.TYPE_INT64, 5.0, "a number"),
+            (_DT.TYPE_INT64, True, "a boolean"),
+            (_DT.TYPE_FP64, False, "a boolean"),
+            (_DT.TYPE_INT64, "5", "a string"),
+            (_DT.TYPE_BOOL, 1, "an integer"),
+            (_DT.TYPE_STRING, 7, "an integer"),
+            (_DT.TYPE_STRING, True, "a boolean"),
+        ],
+    )
+    def test_control_value_that_does_not_fit_rejected(
+        self, dtype: int, value: Any, reason: str
+    ) -> None:
+        model, handler = _make_handler(
+            inputs=[("TEXT", _STRING, [1]), ("truncate_prompt_tokens", dtype, [1])],
+            optional_inputs=("truncate_prompt_tokens",),
+        )
+        type_name = TritonModelConfigPb.DataType.Name(dtype)
+        with pytest.raises(ValueError) as excinfo:
+            _run(handler, {"input": "x", "truncate_prompt_tokens": value})
+        assert (
+            f"declares input 'truncate_prompt_tokens' as {type_name}, which cannot "
+            f"hold 'truncate_prompt_tokens' ({reason})"
+        ) in str(excinfo.value)
+        assert model.last_request is None
 
 
 class TestHealthProbe:

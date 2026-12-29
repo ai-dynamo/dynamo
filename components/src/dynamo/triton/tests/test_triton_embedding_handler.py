@@ -26,18 +26,19 @@ pytestmark = [
 
 
 def _make_config_proto(
-    inputs: list[tuple[str, int]],
+    inputs: list[tuple],
     outputs: list[tuple[str, int]],
     name: str = "mock-embedder",
     max_batch_size: int = 8,
     optional_inputs: tuple[str, ...] = (),
 ) -> TritonModelConfigPb.ModelConfig:
+    # An input may add a third element, its dims (default [-1]).
     config = TritonModelConfigPb.ModelConfig(name=name, max_batch_size=max_batch_size)
-    for input_name, dtype in inputs:
+    for input_name, dtype, *dims in inputs:
         config.input.add(
             name=input_name,
             data_type=dtype,
-            dims=[-1],
+            dims=dims[0] if dims else [-1],
             optional=input_name in optional_inputs,
         )
     for output_name, dtype in outputs:
@@ -101,7 +102,7 @@ def _run(
 
 def _make_handler(
     *,
-    inputs: list[tuple[str, int]] | None = None,
+    inputs: list[tuple] | None = None,
     outputs: list[tuple[str, int]] | None = None,
     responses: list[Any] | None = None,
     max_batch_size: int = 8,
@@ -374,10 +375,11 @@ class TestValidation:
             ("truncate_prompt_tokens", 256),
         ],
     )
-    def test_unsupported_control_rejected(self, field: str, value: Any) -> None:
-        _, handler = _make_handler()
-        with pytest.raises(ValueError, match=f"does not honor '{field}'"):
+    def test_undeclared_control_rejected(self, field: str, value: Any) -> None:
+        model, handler = _make_handler()
+        with pytest.raises(ValueError, match=f"does not accept '{field}'"):
             _run(handler, {"input": "x", field: value})
+        assert model.last_request is None
 
     def test_unsupported_control_null_is_ignored(self) -> None:
         # None means "unset" over the wire; must pass through.
@@ -385,7 +387,7 @@ class TestValidation:
         response = types.SimpleNamespace(
             outputs={"embedding": _mock_fp32_tensor(embedding)}
         )
-        _, handler = _make_handler(responses=[response])
+        model, handler = _make_handler(responses=[response])
 
         [body] = _run(
             handler,
@@ -397,6 +399,75 @@ class TestValidation:
             },
         )
         assert len(body["data"]) == 1
+        assert list(model.last_request.inputs) == ["TEXT"]
+
+    def test_sends_declared_controls_as_typed_tensors_per_prompt(self) -> None:
+        embeddings = np.full((2, 4), 0.5, dtype=np.float32)
+        response = types.SimpleNamespace(
+            outputs={"embedding": _mock_fp32_tensor(embeddings)}
+        )
+        DT = TritonModelConfigPb.DataType
+        model, handler = _make_handler(
+            inputs=[
+                ("TEXT", DT.TYPE_STRING, [1]),
+                ("dimensions", DT.TYPE_UINT32, [1]),
+                ("add_special_tokens", DT.TYPE_BOOL, [1]),
+                ("truncate_prompt_tokens", DT.TYPE_INT64, [1]),
+            ],
+            optional_inputs=(
+                "dimensions",
+                "add_special_tokens",
+                "truncate_prompt_tokens",
+            ),
+            responses=[response],
+        )
+        assert set(handler._controls) == {
+            "dimensions",
+            "add_special_tokens",
+            "truncate_prompt_tokens",
+        }
+
+        _run(
+            handler,
+            {
+                "input": ["a", "b"],
+                "dimensions": 4,
+                "add_special_tokens": False,
+                "truncate_prompt_tokens": -1,
+                "encoding_format": "float",
+            },
+        )
+
+        inputs = model.last_request.inputs
+        assert set(inputs) == {
+            "TEXT",
+            "dimensions",
+            "add_special_tokens",
+            "truncate_prompt_tokens",
+        }
+        for name, dtype, value in [
+            ("dimensions", np.uint32, 4),
+            ("add_special_tokens", np.bool_, False),
+            ("truncate_prompt_tokens", np.int64, -1),
+        ]:
+            assert inputs[name].dtype == dtype
+            assert inputs[name].tolist() == [[value], [value]]
+
+    def test_control_value_that_does_not_fit_rejected(self) -> None:
+        model, handler = _make_handler(
+            inputs=[
+                ("TEXT", TritonModelConfigPb.DataType.TYPE_STRING, [1]),
+                ("dimensions", TritonModelConfigPb.DataType.TYPE_UINT32, [1]),
+            ],
+            optional_inputs=("dimensions",),
+        )
+        with pytest.raises(
+            ValueError,
+            match=r"as TYPE_UINT32, which cannot hold 'dimensions' "
+            r"\(an integer out of TYPE_UINT32 range\)",
+        ):
+            _run(handler, {"input": "x", "dimensions": -4})
+        assert model.last_request is None
 
     @pytest.mark.parametrize("value", ["float", "base64", None])
     def test_valid_encoding_format_accepted(self, value: Any) -> None:
