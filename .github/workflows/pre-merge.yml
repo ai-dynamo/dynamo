@@ -209,7 +209,8 @@ jobs:
           docs/fern/scripts/tests/test_api_freshness.py \
           docs/fern/scripts/tests/test_relink_shared_reference.py \
           docs/fern/scripts/tests/test_resolve_translation_links.py \
-          docs/fern/scripts/tests/test_docs_routes.py
+          docs/fern/scripts/tests/test_docs_routes.py \
+          docs/fern/scripts/tests/test_gen_env_reference.py
     - name: Generate API references from source
       # The Python/Rust references are publish-time artifacts (generated in
       # fern-docs.yml against the branch being published), not committed
@@ -247,6 +248,11 @@ jobs:
           fi
         fi
         python3 docs/fern/scripts/gen_kubernetes_api.py --check "${SINCE[@]}"
+    - name: Check generated environment variable reference freshness
+      # The page is generated from lib/env-names/src/lib.rs and committed, so
+      # a registry change without regeneration fails here instead of
+      # shipping undocumented variables.
+      run: python3 docs/fern/scripts/gen_env_reference.py --check
 
   # Safe Fern docs checks run in pre-merge with read-only permissions.
   fern-check:
