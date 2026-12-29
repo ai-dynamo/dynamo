@@ -59,6 +59,11 @@ pub fn engine_factory(parameters: Parameters) -> EngineFactory {
                     "--dyn-structural-tag is not supported by the generic OpenEngine sidecar",
                 ));
             }
+            if target.worker.route_to_encoder {
+                return Err(invalid_argument(
+                    "--route-to-encoder is not supported by the generic OpenEngine sidecar",
+                ));
+            }
             let endpoint = GrpcEndpoint::parse(&target.url, "--grpc-endpoint")?;
             target.worker.model_name = parameters.model_path;
             let engine = OpenEngine::new(endpoint, parameters.transport);
@@ -114,6 +119,34 @@ mod tests {
             panic!("structural tags were accepted");
         };
         assert!(error.to_string().contains("--dyn-structural-tag"));
+    }
+
+    #[tokio::test]
+    async fn rejects_encoder_routing_before_discovery() {
+        use dynamo_backend_common::{BackendError, ErrorType, WorkerConfig};
+
+        let factory = engine_factory(Parameters {
+            model_path: "org/model".into(),
+            transport: GrpcTransportConfig::default(),
+        });
+        let worker = WorkerConfig {
+            route_to_encoder: true,
+            ..Default::default()
+        };
+        let Err(error) = factory(EngineTarget::new(
+            "invalid endpoint",
+            EngineHost::Sidecar,
+            worker,
+        ))
+        .await
+        else {
+            panic!("encoder routing was accepted");
+        };
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert!(error.to_string().contains("--route-to-encoder"));
     }
 
     #[test]
