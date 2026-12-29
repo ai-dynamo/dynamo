@@ -819,11 +819,8 @@ jobs:
               copy_image "${SOURCE}" "${TARGET}" "dynamo-sidecar:${NGC_VERSION_TAG}" || true
             fi
 
-            # ---- Global discovery MCS image (multi-arch; post-merge's
-            # global-discovery-mcs job builds it as <sha>-global-discovery-mcs).
-            # Under "all" it is skipped when absent, because release branches cut
-            # before that build existed never produce it; an explicit selection
-            # still requires it. ----
+            # ---- Global discovery MCS image. Under "all", skip it when absent: older
+            # release branches never build it. An explicit selection still requires it. ----
             if want global-discovery-mcs; then
               echo ""
               echo "=== Global Discovery MCS Image ==="

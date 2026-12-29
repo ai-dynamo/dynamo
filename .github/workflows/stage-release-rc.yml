@@ -377,10 +377,8 @@ jobs:
           if ctr_selected sglang-enterprise && { [ "${CSET}" != "all" ] || [ "${ENTERPRISE_SGLANG_ON_BRANCH}" = "true" ]; }; then
             TAGS+=("${SHA}-sglang-runtime-enterprise")
           fi
-          # post-merge-ci.yml builds <sha>-global-discovery-mcs only on branches
-          # cut after its global-discovery-mcs job was added. Same rule as the
-          # enterprise images: wait for it by name, or under "all" when the branch
-          # builds it; only a 404 means absent.
+          # Older branches never build <sha>-global-discovery-mcs. Under "all", wait
+          # for it only if post-merge-ci.yml has the job; only a 404 means absent.
           MCS_ON_BRANCH=false
           if [ "${CSET}" = "all" ]; then
             MCS_HTTP=$(curl -sS --retry 5 --retry-delay 2 -o "${RUNNER_TEMP}/post-merge-ci.yml" -w '%{http_code}' \

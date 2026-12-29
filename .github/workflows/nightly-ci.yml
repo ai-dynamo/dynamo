@@ -439,7 +439,6 @@ jobs:
           azure_acr_password: ${{ secrets.AZURE_ACR_PASSWORD }}
           extra_tags: |
             ${{ secrets.AZURE_ACR_HOSTNAME }}/${{ vars.ACR_REPOSITORY }}:${{ github.sha }}-global-discovery-mcs-nightly
-          # Build identity of the binaries, as post-merge-ci.yml passes it.
           extra_build_args: |
             VERSION=${{ github.ref_name }}
             GIT_HASH=${{ github.sha }}
