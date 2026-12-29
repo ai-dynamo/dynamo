@@ -471,6 +471,25 @@ fn stop_completion_preserves_matched_reason() {
     assert!(output.token_ids.is_empty());
 }
 
+#[test]
+fn in_stream_cancelled_error_keeps_its_cancellation_type() {
+    for retryable in [false, true] {
+        let response = pb::GenerateResponse {
+            event: Some(pb::generate_response::Event::Error(pb::EngineError {
+                code: pb::ErrorCode::Cancelled as i32,
+                message: "request cancelled".into(),
+                retryable,
+            })),
+            ..Default::default()
+        };
+        let error = convert::response(response, 3).unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::Cancelled)
+        );
+    }
+}
+
 #[tokio::test]
 async fn unsupported_sampling_controls_are_rejected() {
     let endpoint = serve(Mock::default()).await;
@@ -552,7 +571,7 @@ async fn unsupported_token_restrictions_are_rejected() {
             .stop_conditions(StopConditions::default())
             .sampling_options(SamplingOptions::default())
             .output_options(OutputOptions::default())
-            .extra_args(json!({"sampling_options": {(field): value}}))
+            .extra_args(Some(json!({"sampling_options": {(field): value}})))
             .build()
             .unwrap();
         let result = convert::request(&request, "token-restrictions", state);

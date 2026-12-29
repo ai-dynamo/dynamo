@@ -483,6 +483,7 @@ pub(super) fn response(
                     | pb::ErrorCode::DuplicateRequest
                     | pb::ErrorCode::RoleMismatch,
                 ) => Code::InvalidArgument,
+                Ok(pb::ErrorCode::Cancelled) => Code::Cancelled,
                 _ if error.retryable => Code::Unavailable,
                 _ => Code::Internal,
             };
