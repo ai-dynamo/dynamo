@@ -673,6 +673,26 @@ async fn server_info_is_probed_when_get_load_returns_no_ranks() {
 }
 
 #[tokio::test]
+async fn server_info_is_probed_with_load_ranks_but_no_publishers() {
+    let mock = Mock {
+        health_unimplemented: true,
+        telemetry: true,
+        ..Default::default()
+    };
+    let endpoint = serve(mock.clone()).await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    assert_eq!(engine.connected().unwrap().load_ranks, [0]);
+    assert!(engine.readiness().is_none());
+    // The worker does not call the publisher-ready callbacks when KV routing is disabled.
+    mock.server_info_unavailable.store(true, Ordering::Relaxed);
+    timeout(Duration::from_secs(5), mock.server_info_failed.notified())
+        .await
+        .expect("GetServerInfo probe runs without snapshot publishing");
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
 async fn health_load_kv_discovery_and_abort() {
     let mock = Mock {
         telemetry: true,

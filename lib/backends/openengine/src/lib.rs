@@ -222,17 +222,15 @@ impl OpenEngine {
             )?;
             Some(rx)
         } else {
-            if load_ranks.is_empty() {
-                telemetry::spawn(
-                    &self.tasks,
-                    &self.shutdown,
-                    telemetry::watch_server_info(
-                        pool.clone(),
-                        self.shutdown.clone(),
-                        self.lost.clone(),
-                    ),
-                )?;
-            }
+            telemetry::spawn(
+                &self.tasks,
+                &self.shutdown,
+                telemetry::watch_server_info(
+                    pool.clone(),
+                    self.shutdown.clone(),
+                    self.lost.clone(),
+                ),
+            )?;
             None
         };
         Ok(Connected {
