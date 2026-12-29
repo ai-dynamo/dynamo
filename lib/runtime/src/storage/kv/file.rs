@@ -60,16 +60,25 @@ impl FileStore {
         root_dir: P,
         on_key_lost: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        let fs = FileStore {
+        let fs = Self::without_expiry_thread(cancel_token, root_dir, on_key_lost);
+        let c = fs.clone();
+        thread::spawn(move || c.expiry_thread());
+        fs
+    }
+
+    /// The caller has to run the keep-alive passes.
+    fn without_expiry_thread<P: Into<PathBuf>>(
+        cancel_token: CancellationToken,
+        root_dir: P,
+        on_key_lost: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        FileStore {
             cancel_token,
             root: root_dir.into(),
             connection_id: rand::random::<u64>(),
             active_dirs: Arc::new(Mutex::new(HashMap::new())),
             on_key_lost: Arc::new(on_key_lost),
-        };
-        let c = fs.clone();
-        thread::spawn(move || c.expiry_thread());
-        fs
+        }
     }
 
     /// Keep our files alive and delete expired keys.
@@ -899,6 +908,12 @@ mod tests {
         cancel_token.cancel();
     }
 
+    /// A store whose passes run only when the test calls them.
+    fn manual_store(cancel_token: &CancellationToken, root: &std::path::Path) -> FileStore {
+        let token = cancel_token.clone();
+        FileStore::without_expiry_thread(cancel_token.clone(), root, move || token.cancel())
+    }
+
     /// https://github.com/ai-dynamo/dynamo/issues/18196: a peer removed our key while we were
     /// stalled. The next keep-alive must stop the runtime, not only log an error.
     #[tokio::test]
@@ -906,8 +921,8 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let owner_cancel = CancellationToken::new();
         let peer_cancel = CancellationToken::new();
-        let owner = FileStore::new(owner_cancel.clone(), temp_dir.path());
-        let peer = FileStore::new(peer_cancel.clone(), temp_dir.path());
+        let owner = manual_store(&owner_cancel, temp_dir.path());
+        let peer = manual_store(&peer_cancel, temp_dir.path());
         let owned = owner.get_or_create_bucket("v1/tests", None).await.unwrap();
         peer.get_or_create_bucket("v1/tests", None).await.unwrap();
         let key = Key::new("worker".to_string());
@@ -935,7 +950,7 @@ mod tests {
     async fn unregistering_during_keep_alive_is_not_a_lost_key() {
         let temp_dir = tempfile::tempdir().unwrap();
         let cancel_token = CancellationToken::new();
-        let store = FileStore::new(cancel_token.clone(), temp_dir.path());
+        let store = manual_store(&cancel_token, temp_dir.path());
         let bucket = store.get_or_create_bucket("v1/tests", None).await.unwrap();
 
         let done = CancellationToken::new();
@@ -971,8 +986,8 @@ mod tests {
     async fn stalled_store_gives_peers_one_ttl_before_expiring() {
         let temp_dir = tempfile::tempdir().unwrap();
         let cancel_token = CancellationToken::new();
-        let first = FileStore::new(cancel_token.clone(), temp_dir.path());
-        let peer = FileStore::new(cancel_token.clone(), temp_dir.path());
+        let first = manual_store(&cancel_token, temp_dir.path());
+        let peer = manual_store(&cancel_token, temp_dir.path());
         first.get_or_create_bucket("v1/tests", None).await.unwrap();
         let bucket = peer.get_or_create_bucket("v1/tests", None).await.unwrap();
         let key = Key::new("peer".to_string());
