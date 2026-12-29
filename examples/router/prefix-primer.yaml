@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Cold-prefix single-flight coalescing for concurrent agent swarms and parallel batches.
+#
+# The first request for a cold prefix (matching the leading `prefix_blocks` KV blocks)
+# dispatches immediately as the primer. Concurrent siblings sharing that prefix wait in a
+# prefix-keyed lane until the primer completes prefill (`Responding`) or `max_hold_ms`
+# elapses, then wake with a soft hint pointing to the worker that warmed the KV prefix.
+# Interactive traffic listed in `bypass_classes` is never held behind a cold-prefix primer.
+default_policy_class: background
+policy_classes:
+  - name: interactive
+    quantum: 600
+    slo_ttft_ms: 5000
+    controlled_delay: false
+    request_queue_limit_per_worker: 64
+  - name: background
+    quantum: 200
+    slo_ttft_ms: 15000
+    controlled_delay: false
+    request_queue_limit_per_worker: 256
+
+request_classifier:
+  type: prefix_primer
+  parameters:
+    prefix_blocks: 8
+    min_uncached_tokens: 512
+    max_hold_ms: 2500
+    warm_ttl_secs: 30.0
+    max_waiters_per_prefix: 64
+    max_tracked_prefixes: 16384
+    guide_to_primed_worker: true
+    bypass_classes:
+      - interactive

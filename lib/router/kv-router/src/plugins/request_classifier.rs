@@ -21,6 +21,7 @@ pub use dynamo_admission::{
     AbortCause, ClassifyEvent, ClassifyRequest, RequestClassifier, RequestClassifierContext,
     RequestClassifierError, RequestInputs, RequestProgress,
 };
+pub use dynamo_tokens::SequenceHash;
 
 // The router-wide busy thresholds a classifier reads from `ClassifyRequest::reject_thresholds`;
 // `has_room` on them is the fullness check the router runs on a rank's load and capacity.

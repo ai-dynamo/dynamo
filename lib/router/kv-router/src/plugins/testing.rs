@@ -567,8 +567,33 @@ pub fn classify_request(
     session_context: Option<SessionContext>,
     pinned_worker: Option<WorkerWithDpRank>,
 ) -> ClassifyRequest {
-    let mut request = ClassifyRequest::with_timing(isl_tokens, 0, tokio::time::Instant::now())
-        .with_pinned_worker(pinned_worker);
+    classify_request_with_hashes(
+        isl_tokens,
+        0,
+        request_id,
+        session_context,
+        pinned_worker,
+        None,
+    )
+}
+
+/// As [`classify_request`], additionally carrying initial cached token count and active-tracking
+/// sequence hashes for testing classifiers that inspect prefix hashes or radix-tree hits.
+pub fn classify_request_with_hashes(
+    isl_tokens: usize,
+    initial_cached_tokens: usize,
+    request_id: Option<&str>,
+    session_context: Option<SessionContext>,
+    pinned_worker: Option<WorkerWithDpRank>,
+    sequence_hashes: Option<&[dynamo_tokens::SequenceHash]>,
+) -> ClassifyRequest {
+    let mut request = ClassifyRequest::with_timing(
+        isl_tokens,
+        initial_cached_tokens,
+        tokio::time::Instant::now(),
+    )
+    .with_pinned_worker(pinned_worker)
+    .with_sequence_hashes(sequence_hashes);
     if let Some(request_id) = request_id {
         request = request.with_request_id(request_id);
     }
