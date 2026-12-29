@@ -261,7 +261,9 @@ def get_prefill_ttft(
         # the estimated decoding time can exceed the measured TTFT
         if not math.isfinite(ttft) or ttft <= 0:
             logger.warning(
-                f"Skipping DEP prefill sample at isl={isl}: corrected TTFT is {ttft} ms"
+                "Skipping DEP prefill sample at isl=%s: corrected TTFT is %s ms",
+                isl,
+                ttft,
             )
             return None
         return ttft
