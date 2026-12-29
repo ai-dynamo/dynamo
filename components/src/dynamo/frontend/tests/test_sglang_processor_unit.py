@@ -2914,30 +2914,57 @@ class TestBuildToolCallGuidedDecoding:  # FRONTEND.3 — guided-decoding setup f
                 sglang_tools=convert_tools([self._function_tool("lookup", {})]),
             )
 
-    def test_named_tool_choice_uses_only_selected_schema(self) -> None:
+    @pytest.mark.filterwarnings(
+        "ignore:max_rollback_tokens is deprecated.*:DeprecationWarning"
+    )
+    @pytest.mark.parametrize("empty_first", [False, True])
+    def test_named_tool_choice_uses_first_matching_schema(
+        self,
+        empty_first: bool,
+        tool_grammar_backend: XGrammarGrammarBackend,
+    ) -> None:
         parameters = {
             "type": "object",
             "properties": {"city": {"$ref": "#/$defs/City"}},
             "required": ["city"],
             "$defs": {"City": {"type": "string"}},
         }
+        empty = self._function_tool(
+            "lookup", {"type": "object", "additionalProperties": False}
+        )
+        city = self._function_tool("lookup", parameters)
         raw_tools = [
             self._function_tool("other", {"$defs": []}),
-            self._function_tool("lookup", parameters),
+            *([empty, city] if empty_first else [city, empty]),
         ]
+        request = {
+            "tools": raw_tools,
+            "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+        }
+        original = copy.deepcopy(request)
         guided = build_tool_call_guided_decoding(
-            {
-                "tools": raw_tools,
-                "tool_choice": {"type": "function", "function": {"name": "lookup"}},
-            },
+            request,
             tool_call_parser_name=None,
             sglang_tools=convert_tools(raw_tools),
         )
 
+        assert request == original
+        assert sglang_prepost_module.named_closed_zero_arg_tool(request) == (
+            "lookup" if empty_first else None
+        )
+        if empty_first:
+            assert guided == {"regex": r"\{\}"}
+            return
+
         assert guided is not None
         schema = guided["json"]
         assert "maxItems" not in schema
-        xgr.Grammar.from_json_schema(json.dumps(schema))
+        grammar = tool_grammar_backend.dispatch_json(json.dumps(schema))
+        assert isinstance(grammar, XGrammarGrammar)
+        call = '[{"name":"lookup","parameters":{"city":"Boston"}}]'
+        assert grammar.copy().matcher.accept_string(call)
+        assert not grammar.copy().matcher.accept_string(call.replace('"Boston"', "1"))
+        assert not grammar.copy().matcher.accept_string(call.replace("lookup", "other"))
 
     def test_auto_tool_choice_supports_older_structure_constraint_signature(
         self, monkeypatch

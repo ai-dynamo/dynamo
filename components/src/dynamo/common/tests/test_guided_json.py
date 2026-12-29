@@ -338,6 +338,37 @@ def test_required_tool_schema_keeps_id_resource_inline():
     assert schema["items"]["anyOf"][0]["properties"]["parameters"] == parameters
 
 
+def test_required_tool_schema_keeps_scoped_defs_visible_to_xgrammar() -> None:
+    # XGrammar resolves this pointer at the array root even with an explicit $id.
+    scoped = {
+        "$id": "urn:example:weather",
+        "type": "object",
+        "properties": {"city": {"$ref": "#/$defs/tool_0"}},
+        "$defs": {"tool_0": {"type": "string"}},
+    }
+    other = {
+        "type": "object",
+        "properties": {"city": {"$ref": "#/$defs/tool_0"}},
+        "$defs": {"tool_0": {"type": "number"}},
+    }
+    schema = build_required_tool_schema([("other", other), ("weather", scoped)], False)
+
+    other_ref = schema["items"]["anyOf"][0]["properties"]["parameters"]["$ref"]
+    assert _resolve_pointer(schema, other_ref)["$defs"]["tool_0"] == {"type": "number"}
+    assert schema["$defs"]["tool_0"] == {"type": "string"}
+    assert schema["items"]["anyOf"][1]["properties"]["parameters"] == scoped
+    _assert_backend_accepts(schema)
+
+
+def test_required_tool_schema_rejects_ambiguous_scoped_defs() -> None:
+    tools = [
+        (name, {"$id": f"urn:{name}", "$defs": {"value": {"const": value}}})
+        for name, value in [("first", True), ("second", 1)]
+    ]
+    with pytest.raises(ValueError, match="Conflicting scoped tool definition 'value'"):
+        build_required_tool_schema(tools, None)
+
+
 @pytest.mark.parametrize(
     ("parallel_tool_calls", "max_items"),
     [(None, None), (True, None), (False, 1)],

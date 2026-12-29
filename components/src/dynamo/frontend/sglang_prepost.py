@@ -438,17 +438,23 @@ def _is_named_tool_choice(tool_choice: Any) -> bool:
     )
 
 
-def named_closed_zero_arg_tool(request: dict[str, Any]) -> str | None:
+def _first_named_tool(tools: list[SglangTool], name: str) -> SglangTool | None:
+    """Match SGLang's first declaration when function names repeat."""
+    return next((tool for tool in tools if tool.function.name == name), None)
+
+
+def named_closed_zero_arg_tool(
+    request: dict[str, Any], *, sglang_tools: list[SglangTool] | None = None
+) -> str | None:
     """Return the named tool when its only valid argument value is ``{}``."""
     tool_choice = request.get("tool_choice", "auto")
     if not _is_named_tool_choice(tool_choice):
         return None
-    chosen_name = tool_choice["function"]["name"]
-    for tool in convert_tools(request.get("tools")) or []:
-        if tool.function.name == chosen_name and admits_only_empty_object(
-            tool.function.parameters
-        ):
-            return chosen_name
+    if sglang_tools is None:
+        sglang_tools = convert_tools(request.get("tools"))
+    selected = _first_named_tool(sglang_tools or [], tool_choice["function"]["name"])
+    if selected is not None and admits_only_empty_object(selected.function.parameters):
+        return selected.function.name
     return None
 
 
@@ -728,16 +734,15 @@ def build_tool_call_guided_decoding(
         return guided_decoding
 
     if is_forced_choice:
-        if named_closed_zero_arg_tool(request) is not None:
-            return {"regex": r"\{\}"}
-
         # SGLang nests parameter documents without rebasing their local $refs.
         forced_tools = sglang_tools
         if is_named_choice:
             name = sglang_tool_choice.function.name
-            selected = next((t for t in sglang_tools if t.function.name == name), None)
+            selected = _first_named_tool(sglang_tools, name)
             if selected is None:
                 raise InvalidArgument(f"tool_choice names unknown function {name!r}")
+            if admits_only_empty_object(selected.function.parameters):
+                return {"regex": r"\{\}"}
             forced_tools = [selected]
 
         try:
@@ -1086,7 +1091,7 @@ def preprocess_chat_request(
         force_reasoning=force_reasoning,
         positional_tool_history=positional_tool_history,
         named_zero_arg_tool=(
-            named_closed_zero_arg_tool(request)
+            named_closed_zero_arg_tool(request, sglang_tools=sglang_tools)
             if guided_decoding == {"regex": r"\{\}"}
             else None
         ),

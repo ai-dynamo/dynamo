@@ -136,32 +136,49 @@ def build_required_tool_schema(
     references (``#/definitions/...``, ``#/properties/...``, ``#``) pointing at
     the outer array, and would merge every tool's ``$defs`` into one map. A
     document that has local references or ``$defs`` therefore moves to
-    ``$defs.tool_{i}`` with its references rebased onto that root; any other
-    document stays inline. The callers' parameter dicts are not modified.
+    ``$defs.tool_{i}`` with its references rebased onto that root. Explicit
+    ``$id`` resources stay inline. The callers' parameter dicts are not modified.
     Port of ``build_required_schema`` in lib/frontend/protocols/src/openai/tools.rs.
 
-    Raises ``ValueError`` when a tool's ``$defs`` is not an object.
+    Raises ``ValueError`` for malformed ``$defs`` or conflicting scoped definitions.
     """
     defs: dict[str, Any] = {}
-    any_of = []
-    for index, (name, parameters) in enumerate(tools):
+    prepared = []
+    for name, parameters in tools:
         # vLLM and SGLang treat empty parameters like missing ones.
         schema = (
             copy.deepcopy(parameters)
             if parameters
             else {"type": "object", "properties": {}}
         )
-        if isinstance(schema, dict) and "$defs" in schema:
-            if not isinstance(schema["$defs"], dict):
-                raise ValueError(
-                    f"`$defs` in the parameters of tool '{name}' must be an "
-                    f"object, got {type(schema['$defs']).__name__}."
-                )
-        reference = f"#/$defs/tool_{index}"
+        prepared.append((name, schema))
+        if not isinstance(schema, dict) or "$defs" not in schema:
+            continue
+        if not isinstance(schema["$defs"], dict):
+            raise ValueError(
+                f"`$defs` in the parameters of tool '{name}' must be an "
+                f"object, got {type(schema['$defs']).__name__}."
+            )
+        if "$id" in schema:
+            # Keep resource-local pointers intact. XGrammar looks them up at
+            # the array root, so reserve their names before assigning tool keys.
+            for key, definition in schema["$defs"].items():
+                if key in defs and json.dumps(defs[key], sort_keys=True) != json.dumps(
+                    definition, sort_keys=True
+                ):
+                    raise ValueError(f"Conflicting scoped tool definition '{key}'")
+                defs[key] = definition
+
+    any_of = []
+    for index, (name, schema) in enumerate(prepared):
+        key = f"tool_{index}"
+        while key in defs:
+            key += "_"
+        reference = f"#/$defs/{key}"
         if _rebase_schema_refs(schema, reference) or (
-            isinstance(schema, dict) and "$defs" in schema
+            isinstance(schema, dict) and "$defs" in schema and "$id" not in schema
         ):
-            defs[f"tool_{index}"] = schema
+            defs[key] = schema
             schema = {"$ref": reference}
         any_of.append(
             {
