@@ -14,7 +14,7 @@ just that a value was returned.
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 
 import pytest
 
@@ -64,6 +64,7 @@ def _make_handler(
     handler._scale_ep_lock = asyncio.Lock()
     handler._scale_ep_in_progress = False
     handler.dp_range = (0, data_parallel_size)
+    handler._dp_range_has_changed = False
     handler.generate_endpoint = None
     handler.kv_publishers = None
     handler.fpm_relays = None
@@ -259,6 +260,7 @@ def _make_self(engine: _FakeVllmEngine, shutdown_log: list) -> SimpleNamespace:
         _shutdown_on_engine_dead=_shutdown_on_engine_dead,
         dp_range=(0, engine.vllm_config.parallel_config.data_parallel_size),
         launch_dp_range=(0, engine.vllm_config.parallel_config.data_parallel_size),
+        _dp_range_has_changed=False,
         generate_endpoint=_GENERATE_ENDPOINT,
         kv_publishers=None,
         fpm_relays=None,
@@ -395,6 +397,38 @@ def test_scale_success(prev_dp, new_dp):
         )
     else:
         handler.start_kv_publishers.assert_not_called()
+
+
+@pytest.mark.core
+def test_scale_round_trip_rejects_removed_ranks():
+    engine = _FakeVllmEngine(prev_dp=2)
+    handler = _make_self(engine, [])
+    assert BaseWorkerHandler._to_local_dp_rank(handler, 3) is None
+    publish = AsyncMock()
+
+    for size in [2, 4, 2, 2]:
+        result, _ = _run(
+            engine,
+            {"new_data_parallel_size": size},
+            fake_self=handler,
+            publish=publish,
+        )
+        assert result["status"] == "ok"
+        assert handler.dp_range == (0, size)
+        for rank in range(size):
+            assert BaseWorkerHandler._to_local_dp_rank(handler, rank) == rank
+    assert handler.launch_dp_range == (0, 2)
+    assert BaseWorkerHandler._to_local_dp_rank(handler, None) is None
+    for rank in [2, 3]:
+        with pytest.raises(
+            HttpError, match="outside the worker's current range"
+        ) as error:
+            BaseWorkerHandler._to_local_dp_rank(handler, rank)
+        assert error.value.code == 503
+    assert publish.await_args_list == [
+        call(_GENERATE_ENDPOINT, 0, 4),
+        call(_GENERATE_ENDPOINT, 0, 2),
+    ]
 
 
 @pytest.mark.parametrize("prev_dp,new_dp", [(2, 3), (3, 2)])

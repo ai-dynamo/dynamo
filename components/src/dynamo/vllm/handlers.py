@@ -1339,6 +1339,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
 
         self.dp_range = get_dp_range_for_worker(self.engine_client.vllm_config)
         self.launch_dp_range = self.dp_range
+        self._dp_range_has_changed = False
         self._pause_controller = VllmEnginePauseController(self.engine_client)
         self._pause_lock = asyncio.Lock()
         self._multimodal_request_processor = VllmMultimodalRequestProcessor(
@@ -1732,6 +1733,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             self.dp_range = get_dp_range_for_worker(self.engine_client.vllm_config)
             if self.dp_range == old_dp_range:
                 return response
+            self._dp_range_has_changed = True
             # The engine has already scaled, so a failure from here on is still
             # a success, reported as a warning.
             warnings = await _reconcile_dp_rank_sources(self, self.dp_range)
@@ -2547,7 +2549,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         if dp_rank is None:
             return None
         if dp_rank < self.dp_range[0] or dp_rank >= self.dp_range[0] + self.dp_range[1]:
-            if self.dp_range != self.launch_dp_range:
+            if self._dp_range_has_changed:
                 raise HttpError(
                     503,
                     f"DP rank {dp_rank} is outside the worker's current range {self.dp_range} after Elastic EP scaling",
