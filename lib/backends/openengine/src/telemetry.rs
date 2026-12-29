@@ -98,20 +98,73 @@ pub(super) async fn watch_server_info(
     shutdown: CancellationToken,
     lost: CancellationToken,
 ) {
+    watch_liveness(shutdown, lost, || async {
+        rpc("GetServerInfo", pool.server_info()).await.map(|_| ())
+    })
+    .await;
+}
+
+async fn watch_liveness<F>(
+    shutdown: CancellationToken,
+    lost: CancellationToken,
+    mut probe: impl FnMut() -> F,
+) where
+    F: Future<Output = Result<(), DynamoError>>,
+{
+    let mut stale_at = Instant::now() + STALENESS_LIMIT;
+    let mut warned = false;
     loop {
         let result = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
+            _ = tokio::time::sleep_until(stale_at) => {
+                lost.cancel();
+                return;
+            }
             result = async {
                 sleep(Duration::from_secs(1)).await;
-                rpc("GetServerInfo", pool.server_info()).await
+                probe().await
             } => result,
         };
-        if let Err(error) = result {
-            tracing::warn!(error = %error.to_string().escape_debug(), "OpenEngine liveness probe failed");
-            lost.cancel();
-            return;
+        match result {
+            Ok(()) => {
+                stale_at = Instant::now() + STALENESS_LIMIT;
+                warned = false;
+            }
+            Err(error) if !warned => {
+                warned = true;
+                tracing::warn!(error = %error.to_string().escape_debug(), "OpenEngine liveness probe failed; suppressing repeated warnings");
+            }
+            Err(_) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_probe_resets_the_liveness_recovery_window() {
+        let lost = CancellationToken::new();
+        let start = Instant::now();
+        let recovered_at = STALENESS_LIMIT - Duration::from_secs(5);
+        let watch = watch_liveness(CancellationToken::new(), lost.clone(), || {
+            std::future::ready(if start.elapsed() == recovered_at {
+                Ok(())
+            } else {
+                Err(connection_timeout("probe failed"))
+            })
+        });
+        let observe = async {
+            sleep(recovered_at + STALENESS_LIMIT - Duration::from_secs(1)).await;
+            assert!(!lost.is_cancelled());
+            timeout(Duration::from_secs(2), lost.cancelled())
+                .await
+                .expect("prolonged failures mark the engine lost");
+            assert!(start.elapsed() >= recovered_at + STALENESS_LIMIT);
+        };
+        tokio::join!(watch, observe);
     }
 }
 

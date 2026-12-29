@@ -646,7 +646,7 @@ async fn server_info_probes_detect_engine_loss_without_health_or_load() {
     assert!(engine.connected().unwrap().load_ranks.is_empty());
     assert!(!engine.lost.is_cancelled());
     mock.server_info_unavailable.store(true, Ordering::Relaxed);
-    let error = timeout(Duration::from_secs(5), engine.engine_lost())
+    let error = timeout(Duration::from_secs(35), engine.engine_lost())
         .await
         .expect("fallback probe detects engine loss");
     assert!(error.to_string().contains("liveness check failed"));
