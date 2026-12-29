@@ -172,18 +172,16 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Scri
     }
 }
 
-fn prefill_handoff_response() -> MockResponseFn {
-    Box::new(|_req, ctx| {
-        let output = Annotated::from_data(LLMEngineOutput {
-            token_ids: vec![1],
-            disaggregated_params: Some(Box::new(serde_json::json!({"ctx_request_id": 42}))),
-            ..LLMEngineOutput::length()
-        });
-        Ok(ResponseStream::new(
-            Box::pin(stream::once(async move { output })),
-            ctx,
-        ))
+fn prefill_handoff() -> Annotated<LLMEngineOutput> {
+    Annotated::from_data(LLMEngineOutput {
+        token_ids: vec![1],
+        disaggregated_params: Some(Box::new(serde_json::json!({"ctx_request_id": 42}))),
+        ..LLMEngineOutput::length()
     })
+}
+
+fn prefill_handoff_response() -> MockResponseFn {
+    stream_response(vec![prefill_handoff()])
 }
 
 fn prefill_terminal_response() -> MockResponseFn {
@@ -235,7 +233,7 @@ fn decode_immediate_response(tokens: Vec<u32>) -> MockResponseFn {
     })
 }
 
-fn decode_stream_response(items: Vec<Annotated<LLMEngineOutput>>) -> MockResponseFn {
+fn stream_response(items: Vec<Annotated<LLMEngineOutput>>) -> MockResponseFn {
     Box::new(move |_req, ctx| {
         Ok(ResponseStream::new(
             Box::pin(stream::iter(items.clone())),
@@ -1014,14 +1012,28 @@ async fn terminal_one_token_prefill_that_reports_failure_aborts_lifecycle() {
     }
 }
 
+#[rstest::rstest]
+#[case::at_dispatch(false)]
+#[case::after_transfer(true)]
 #[tokio::test]
-async fn prefill_failure_aborts_classifier_lifecycle_without_migration() {
+async fn prefill_failure_aborts_classifier_lifecycle_without_migration(
+    #[case] after_transfer: bool,
+) {
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let prefill_err = DynamoError::builder()
-        .error_type(ErrorType::Unknown)
-        .message("prefill failed")
-        .build();
-    let prefill_dispatch = ScriptedDispatch::new(vec![error_response(prefill_err)]);
+    let failure = if after_transfer {
+        stream_response(vec![
+            prefill_handoff(),
+            Annotated::from_error("late prefill failure"),
+        ])
+    } else {
+        error_response(
+            DynamoError::builder()
+                .error_type(ErrorType::Unknown)
+                .message("prefill failed")
+                .build(),
+        )
+    };
+    let prefill_dispatch = ScriptedDispatch::new(vec![failure]);
     let decode_dispatch = ScriptedDispatch::new(vec![]);
 
     let fixture = DisaggFixture::new(
@@ -1037,12 +1049,15 @@ async fn prefill_failure_aborts_classifier_lifecycle_without_migration() {
     )
     .await;
 
-    assert!(
-        fixture
-            .run("req-fail", test_request(vec![1, 2]))
-            .await
-            .is_err()
-    );
+    let Err(error) = fixture.run("req-fail", test_request(vec![1, 2])).await else {
+        panic!("prefill failure must reach the live caller");
+    };
+    if after_transfer {
+        assert!(
+            error.to_string().contains("late prefill failure"),
+            "{error}"
+        );
+    }
     assert_eq!(prefill_dispatch.calls(), 1);
     assert_eq!(decode_dispatch.calls(), 0);
 
@@ -1053,6 +1068,15 @@ async fn prefill_failure_aborts_classifier_lifecycle_without_migration() {
             request_id: "req-fail".to_string()
         }
     );
+    if after_transfer {
+        assert_eq!(
+            next_event(&mut rx).await,
+            ObservedEvent::Sent {
+                request_id: "req-fail".to_string(),
+                worker: prefill_worker,
+            }
+        );
+    }
     assert_eq!(
         next_event(&mut rx).await,
         ObservedEvent::Aborted {
@@ -1132,7 +1156,7 @@ async fn token_input_fixture(
 #[tokio::test]
 async fn disaggregated_request_reports_prompt_and_output_tokens() {
     // A classifier that charges work from streamed output must see a disaggregated reply.
-    let decode_dispatch = ScriptedDispatch::new(vec![decode_stream_response(vec![
+    let decode_dispatch = ScriptedDispatch::new(vec![stream_response(vec![
         Annotated::from_data(LLMEngineOutput {
             token_ids: vec![10, 11, 12],
             ..Default::default()
@@ -1292,7 +1316,7 @@ async fn decode_stream_that_ends_in_failure_aborts_prefill_classifier_lifecycle(
         });
         let prefill_dispatch = ScriptedDispatch::new(vec![prefill_handoff_response()]);
         let decode_dispatch =
-            ScriptedDispatch::new(vec![decode_stream_response(vec![healthy, last_item])]);
+            ScriptedDispatch::new(vec![stream_response(vec![healthy, last_item])]);
 
         let fixture = DisaggFixture::new(
             namespace,

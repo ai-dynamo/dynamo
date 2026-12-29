@@ -58,7 +58,7 @@ mod handoff;
 mod provider;
 mod query;
 use activation::ActivationSnapshot;
-use handoff::PrefillTask;
+use admission::PrefillTail;
 pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo};
 pub use query::PrefillReservation;
 
@@ -151,14 +151,14 @@ enum PrefillOutcome {
     Completed {
         result: PrefillResult,
         worker_id: u64,
-        worker_link: Option<TraceLink>,
+        worker_link: Option<Box<TraceLink>>,
     },
     Terminal {
         output: Box<Annotated<LLMEngineOutput>>,
     },
 }
 
-/// Turn a request whose prefill has finished into its decode leg.
+/// Prepare the decode leg once prefill supplies a valid handoff.
 ///
 /// Both surviving outcomes leave KV blocks staged on the prefill worker for one
 /// specific decode worker, and only that worker's KV-transfer-complete path
@@ -185,7 +185,7 @@ fn into_decode_request(
             worker_link,
         } => {
             req.prefill_result = Some(result);
-            req.migration_link = worker_link;
+            req.migration_link = worker_link.map(|link| *link);
             req.routing_mut().prefill_worker_id = Some(worker_id);
         }
         PrefillOutcome::Terminal { .. } => {
@@ -234,8 +234,8 @@ struct PreparedPrefill {
 enum PrefillCompletion {
     Handoff {
         result: PrefillResult,
-        worker_link: Option<TraceLink>,
-        completion: Option<PrefillTask>,
+        worker_link: Option<Box<TraceLink>>,
+        tail: PrefillTail,
     },
     Terminal {
         output: Box<Annotated<LLMEngineOutput>>,
@@ -799,7 +799,7 @@ impl EncoderHandoff {
 struct RemotePrefill {
     outcome: PrefillOutcome,
     topology_constraints: Option<RoutingConstraints>,
-    completion: Option<PrefillTask>,
+    tail: Option<PrefillTail>,
     backend_priority: Option<i32>,
     policy_class: Option<String>,
 }
@@ -1099,7 +1099,7 @@ impl PrefillRouter {
         let RemotePrefill {
             outcome,
             topology_constraints,
-            completion,
+            tail,
             backend_priority,
             policy_class,
         } = match prefill_result {
@@ -1169,7 +1169,7 @@ impl PrefillRouter {
                 "Context killed/stopped after prefill, allowing decode routing for KV transfer"
             );
         }
-        tracing::debug!("Prefill completed, proceeding to decode");
+        tracing::debug!("Prefill handoff ready, preparing decode");
 
         let mut decode_req = into_decode_request(req, outcome);
         if let Some(priority) = backend_priority {
@@ -1201,11 +1201,31 @@ impl PrefillRouter {
         };
         let migration_state = decode_req.migration_state.clone();
         let decode_result = dispatch_staged_decode(engine_ctx.as_ref(), async move {
+            // The same guard covers the remaining prefill frames, the phase
+            // barrier and decode routing. No additional cleanup window starts at EOF.
+            let completion = match tail {
+                Some(tail) => tail.finish(decode_req.prefill_result.as_mut()).await,
+                None => Ok(None),
+            };
+            let completion = match completion {
+                Ok(task) => Ok(task),
+                Err(error) => {
+                    let error = anyhow::Error::new(error);
+                    log_prefill_failure(&error);
+                    let client = context.context();
+                    if !client.is_killed() && !client.is_client_disconnected() {
+                        return Err(error);
+                    }
+                    // A late error cannot retract a transfer already staged for
+                    // a disconnected client. Dispatch only to release that KV.
+                    Err(error)
+                }
+            };
             // Background Prefill releases this barrier after its routing attribution.
             drop(tracker.set_phase(RequestPhase::Decode).await);
             let request = context.map(|_| decode_req);
             match completion {
-                Some(completion) => {
+                Ok(Some(completion)) => {
                     let ctx = request.context();
                     completion
                         .forward_decode(
@@ -1217,7 +1237,11 @@ impl PrefillRouter {
                         )
                         .await
                 }
-                None => next.generate(request).await,
+                Ok(None) => next.generate(request).await,
+                Err(error) => {
+                    let _ = next.generate(request).await;
+                    Err(error)
+                }
             }
         })
         .await;
@@ -1285,7 +1309,7 @@ impl PrefillRouter {
             state.store_prefill_release(Box::new(booking));
         }
         let tracker = request.tracker.clone();
-        let (outcome, completion) = if let Some(bootstrap_info) = prepared.bootstrap_info {
+        let (outcome, tail) = if let Some(bootstrap_info) = prepared.bootstrap_info {
             let completion = self.spawn_prefill_task(stream, tracker, prefill_phase_barrier);
             (
                 PrefillOutcome::Bootstrap {
@@ -1293,7 +1317,7 @@ impl PrefillRouter {
                     worker_id: prepared.worker_id,
                     prefill_dp_rank: prepared.prefill_dp_rank,
                 },
-                Some(completion),
+                Some(PrefillTail::Bootstrap(completion)),
             )
         } else {
             drop(prefill_phase_barrier);
@@ -1301,7 +1325,7 @@ impl PrefillRouter {
                 PrefillCompletion::Handoff {
                     result,
                     worker_link,
-                    completion,
+                    tail,
                 } => {
                     let outcome = match extract_bootstrap_info(&result.disaggregated_params) {
                         Some(bootstrap_info) => PrefillOutcome::Bootstrap {
@@ -1315,7 +1339,7 @@ impl PrefillRouter {
                             worker_link,
                         },
                     };
-                    (outcome, completion)
+                    (outcome, Some(tail))
                 }
                 PrefillCompletion::Terminal { output } => {
                     (PrefillOutcome::Terminal { output }, None)
@@ -1325,7 +1349,7 @@ impl PrefillRouter {
         Ok(RemotePrefill {
             outcome,
             topology_constraints: prepared.topology_constraints,
-            completion,
+            tail,
             backend_priority,
             policy_class,
         })

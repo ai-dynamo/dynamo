@@ -9,6 +9,7 @@ use dynamo_frontend_protocols::{
     request_state::tracker::RequestPhase,
     worker::llm_backend::{LLMEngineOutput, PreprocessedRequest},
 };
+use dynamo_protocols::types::{CompletionUsage, PromptTokensDetails};
 use dynamo_router_host::{
     LlmDispatch, PrefillRouter, RoutingHost,
     session_affinity::{AffinityCoordinator, SessionAffinityMode},
@@ -23,9 +24,34 @@ use dynamo_state_sync::load::{LoadThresholdHandle, RouterLoadSource, RoutingLoad
 use std::{sync::atomic::AtomicUsize, time::Duration};
 use tokio::sync::Notify;
 
-#[derive(Default)]
-struct Workers {
+#[derive(Clone, Copy, PartialEq)]
+enum DisconnectAt {
+    BeforeTransfer,
+    BeforeEof,
+    TailError,
+    DecodeAffinity,
+}
+
+struct Prefill {
+    disconnect_at: DisconnectAt,
+    blocked: Notify,
+    resume: Notify,
+    dropped: CancellationToken,
     staged: AtomicBool,
+}
+
+impl Prefill {
+    async fn pause_at(&self, point: DisconnectAt) {
+        if self.disconnect_at == point {
+            self.blocked.notify_one();
+            self.resume.notified().await;
+        }
+    }
+}
+
+struct Workers {
+    prefill: Arc<Prefill>,
+    decodes: AtomicUsize,
     released: Notify,
 }
 
@@ -40,18 +66,44 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Work
         let mut output = LLMEngineOutput::length();
         match input.phase() {
             RequestPhase::Prefill => {
-                assert!(!self.staged.swap(true, Ordering::SeqCst));
-                output.disaggregated_params =
-                    Some(Box::new(serde_json::json!({"ctx_request_id": 7})));
+                let prefill = self.prefill.clone();
+                let frames = stream! {
+                    let _dropped = prefill.dropped.clone().drop_guard();
+                    prefill.pause_at(DisconnectAt::BeforeTransfer).await;
+                    assert!(!prefill.staged.swap(true, Ordering::SeqCst));
+                    output.disaggregated_params = Some(Box::new(serde_json::json!({"ctx_request_id": 7})));
+                    yield Annotated::from_data(output);
+
+                    // The next poll proves the router has consumed the transfer frame.
+                    prefill.pause_at(DisconnectAt::BeforeEof).await;
+                    yield Annotated::from_data(LLMEngineOutput {
+                        completion_usage: Some(CompletionUsage {
+                            prompt_tokens: 1,
+                            completion_tokens: 0,
+                            total_tokens: 1,
+                            prompt_tokens_details: Some(PromptTokensDetails {
+                                cached_tokens: Some(1),
+                                ..Default::default()
+                            }),
+                            completion_tokens_details: None,
+                        }),
+                        ..Default::default()
+                    });
+                    if prefill.disconnect_at == DisconnectAt::TailError {
+                        prefill.pause_at(DisconnectAt::TailError).await;
+                        yield Annotated::from_error("late prefill failure");
+                    }
+                };
+                return Ok(ResponseStream::new(Box::pin(frames), ctx.context()));
             }
             RequestPhase::Decode => {
+                self.decodes.fetch_add(1, Ordering::SeqCst);
                 assert!(input.staged_kv_cleanup);
-                assert_eq!(
-                    input.prefill_result.unwrap().disaggregated_params["ctx_request_id"],
-                    7
-                );
+                let result = input.prefill_result.unwrap();
+                assert_eq!(result.disaggregated_params["ctx_request_id"], 7);
+                assert_eq!(result.prompt_tokens_details.unwrap().cached_tokens, Some(1));
                 assert!(ctx.context().is_killed());
-                assert!(self.staged.swap(false, Ordering::SeqCst));
+                assert!(self.prefill.staged.swap(false, Ordering::SeqCst));
                 self.released.notify_one();
             }
             RequestPhase::Aggregated => panic!("unexpected prefill bypass"),
@@ -111,6 +163,25 @@ impl
 
 #[tokio::test]
 async fn test_batch_disconnect_during_decode_affinity_wait_releases_staged_kv() {
+    batch_disconnect(DisconnectAt::DecodeAffinity).await;
+}
+
+#[tokio::test]
+async fn test_batch_disconnect_before_prefill_eof_releases_staged_kv() {
+    batch_disconnect(DisconnectAt::BeforeEof).await;
+}
+
+#[tokio::test]
+async fn test_batch_disconnect_before_prefill_error_releases_staged_kv() {
+    batch_disconnect(DisconnectAt::TailError).await;
+}
+
+#[tokio::test]
+async fn test_batch_disconnect_before_prefill_transfer_skips_decode() {
+    batch_disconnect(DisconnectAt::BeforeTransfer).await;
+}
+
+async fn batch_disconnect(disconnect_at: DisconnectAt) {
     let runtime = Runtime::from_current().unwrap();
     let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
         .await
@@ -128,7 +199,18 @@ async fn test_batch_disconnect_during_decode_affinity_wait_releases_staged_kv() 
         .await
         .unwrap()
         .unwrap();
-    let workers = Arc::new(Workers::default());
+    let prefill_stream = Arc::new(Prefill {
+        disconnect_at,
+        blocked: Notify::new(),
+        resume: Notify::new(),
+        dropped: CancellationToken::new(),
+        staged: AtomicBool::new(false),
+    });
+    let workers = Arc::new(Workers {
+        prefill: prefill_stream.clone(),
+        decodes: AtomicUsize::new(0),
+        released: Notify::new(),
+    });
     let host = |source, affinity: Option<AffinityCoordinator>| {
         let client = client.clone();
         let dispatch = workers.clone() as LlmDispatch;
@@ -163,7 +245,11 @@ async fn test_batch_disconnect_during_decode_affinity_wait_releases_staged_kv() 
     let affinity =
         AffinityCoordinator::new(Duration::from_secs(60), SessionAffinityMode::Hard).unwrap();
     let session = SessionAffinityId::new("batch-session");
-    let holder = affinity.hold_initialization(&session).await;
+    let holder = if disconnect_at == DisconnectAt::DecodeAffinity {
+        Some(affinity.hold_initialization(&session).await)
+    } else {
+        None
+    };
     let engine = Arc::new(BatchEngine {
         prompts: AtomicUsize::new(0),
         prefill,
@@ -176,10 +262,18 @@ async fn test_batch_disconnect_during_decode_affinity_wait_releases_staged_kv() 
         .json(&serde_json::json!({"model": BATCH_MODEL, "prompt": ["first", "second"]}))
         .send();
 
-    // Drop the HTTP request only once decode is parked behind the other session owner.
+    // Keep the producer blocked until the HTTP guard is gone, including the
+    // last poll of generate that races the kill.
+    let blocked = async {
+        if holder.is_some() {
+            affinity.wait_for_initializing_waiter().await;
+        } else {
+            prefill_stream.blocked.notified().await;
+        }
+    };
     tokio::select! {
         result = request => panic!("request finished before disconnect: {result:?}"),
-        result = timeout(limit, affinity.wait_for_initializing_waiter()) => result.unwrap(),
+        result = timeout(limit, blocked) => result.unwrap(),
     }
     request_metrics::assert_cancelled(
         &metrics,
@@ -189,12 +283,23 @@ async fn test_batch_disconnect_during_decode_affinity_wait_releases_staged_kv() 
     )
     .await;
     assert_eq!(metrics.get_client_disconnect_count(), 1);
-    assert!(workers.staged.load(Ordering::SeqCst));
-    drop(holder);
-    timeout(limit, workers.released.notified())
-        .await
-        .expect("decode never received the staged KV handoff after HTTP cancellation");
-    assert!(!workers.staged.load(Ordering::SeqCst));
+    assert_eq!(workers.decodes.load(Ordering::SeqCst), 0);
+    if disconnect_at == DisconnectAt::BeforeTransfer {
+        // Nothing to release. The caller must drop the blocked source immediately.
+        timeout(limit, prefill_stream.dropped.cancelled())
+            .await
+            .unwrap();
+        assert_eq!(workers.decodes.load(Ordering::SeqCst), 0);
+    } else {
+        assert!(prefill_stream.staged.load(Ordering::SeqCst));
+        drop(holder);
+        prefill_stream.resume.notify_one();
+        timeout(limit, workers.released.notified())
+            .await
+            .expect("decode never received the staged KV handoff after HTTP cancellation");
+        assert_eq!(workers.decodes.load(Ordering::SeqCst), 1);
+    }
+    assert!(!prefill_stream.staged.load(Ordering::SeqCst));
     assert_eq!(engine.prompts.load(Ordering::SeqCst), 1);
     stop_http_service(token, task).await;
     runtime.shutdown();

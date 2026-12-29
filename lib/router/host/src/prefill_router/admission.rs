@@ -12,11 +12,53 @@ use dynamo_runtime::{
     protocols::{annotated::Annotated, maybe_error::MaybeError},
 };
 
-use super::{PrefillCompletion, PrefillError, PrefillRouter, handoff::PrefillTask};
+use super::{
+    PrefillCompletion, PrefillError, PrefillResult, PrefillRouter, TraceLink, handoff::PrefillTask,
+};
 use dynamo_frontend_protocols::{
     request_state::tracker::RequestTracker,
     worker::llm_backend::{FinishReason, LLMEngineOutput},
 };
+
+/// Bootstrap prefill already has a completion observer. Otherwise the caller
+/// owns the remaining frames and must drain them before entering decode.
+pub(super) enum PrefillTail {
+    Bootstrap(PrefillTask),
+    Drain {
+        stream: ManyOut<Annotated<LLMEngineOutput>>,
+        task_guard: Option<dynamo_runtime::engine::EngineContextGuard>,
+    },
+}
+
+impl PrefillTail {
+    pub(super) async fn finish(
+        self,
+        mut result: Option<&mut PrefillResult>,
+    ) -> Result<Option<PrefillTask>, PrefillError> {
+        match self {
+            Self::Bootstrap(task) => Ok(Some(task)),
+            Self::Drain {
+                mut stream,
+                task_guard: _guard,
+            } => {
+                while let Some(frame) = stream.next().await {
+                    if let Some(error) = frame.err() {
+                        let detail =
+                            format!("Prefill router returned error in output stream: {error}");
+                        return Err(PrefillError::PrefillError(detail, Some(Box::new(error))));
+                    }
+                    if let Some(result) = result.as_deref_mut()
+                        && result.prompt_tokens_details.is_none()
+                        && let Some(usage) = frame.data.and_then(|output| output.completion_usage)
+                    {
+                        result.prompt_tokens_details = usage.prompt_tokens_details;
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+}
 
 impl PrefillRouter {
     pub(super) async fn consume_prefill_stream(
@@ -44,12 +86,6 @@ impl PrefillRouter {
             return Err(PrefillError::PrefillError(detail, Some(Box::new(error))));
         }
 
-        let mut prompt_tokens_details = first_output
-            .data
-            .as_ref()
-            .and_then(|output| output.completion_usage.as_ref())
-            .and_then(|usage| usage.prompt_tokens_details.clone());
-
         // For SGLang, check if the first output is a bootstrap message.
         let is_bootstrap = first_output
             .data
@@ -62,28 +98,17 @@ impl PrefillRouter {
                     && obj.contains_key("bootstrap_room")
             });
 
-        let completion = if !is_bootstrap {
+        let tail = if !is_bootstrap {
             if let Some(ref tracker) = tracker {
                 tracker.record_prefill_complete();
             }
-            while let Some(next) = prefill_response.next().await {
-                if let Some(error) = next.err() {
-                    let detail = format!("Prefill router returned error in output stream: {error}");
-                    return Err(PrefillError::PrefillError(detail, Some(Box::new(error))));
-                }
-                if let Some(output) = next.data.as_ref()
-                    && prompt_tokens_details.is_none()
-                {
-                    prompt_tokens_details = output
-                        .completion_usage
-                        .as_ref()
-                        .and_then(|usage| usage.prompt_tokens_details.clone());
-                }
+            PrefillTail::Drain {
+                stream: prefill_response,
+                task_guard,
             }
-            None
         } else {
             let prefill_context = prefill_response.context();
-            Some(PrefillTask::spawn(
+            PrefillTail::Bootstrap(PrefillTask::spawn(
                 async move {
                     let _task_guard = task_guard;
                     let mut prefill_output = None;
@@ -116,17 +141,38 @@ impl PrefillRouter {
             .and_then(|output| output.finish_reason.as_ref())
             .is_some_and(|reason| !matches!(reason, FinishReason::Length));
         if is_terminal {
+            tail.finish(None).await?;
             return Ok(PrefillCompletion::Terminal {
                 output: Box::new(first_output),
             });
         }
 
-        let Some(output) = &first_output.data else {
+        let (result, worker_link) = match Self::handoff_data(first_output) {
+            Ok(data) => data,
+            Err(error) => {
+                // Preserve a trailing worker error even on an invalid first frame.
+                tail.finish(None).await?;
+                return Err(error);
+            }
+        };
+        // Do not await EOF here. The caller must own the validated transfer
+        // and its tail together before it can be cancelled at the next await.
+        Ok(PrefillCompletion::Handoff {
+            result,
+            worker_link,
+            tail,
+        })
+    }
+
+    fn handoff_data(
+        first_output: Annotated<LLMEngineOutput>,
+    ) -> Result<(PrefillResult, Option<Box<TraceLink>>), PrefillError> {
+        let Some(output) = first_output.data else {
             return Err(PrefillError::NoDisaggregatedParams(
                 "Prefill router output has no data field".to_string(),
             ));
         };
-        let Some(disaggregated_params) = output.disaggregated_params.as_deref().cloned() else {
+        let Some(disaggregated_params) = output.disaggregated_params else {
             return Err(PrefillError::NoDisaggregatedParams(
                 "Prefill router output missing disaggregated_params".to_string(),
             ));
@@ -151,14 +197,15 @@ impl PrefillRouter {
             ));
         }
 
-        Ok(PrefillCompletion::Handoff {
-            result: dynamo_frontend_protocols::worker::preprocessor::PrefillResult {
-                disaggregated_params,
-                prompt_tokens_details,
+        Ok((
+            PrefillResult {
+                disaggregated_params: *disaggregated_params,
+                prompt_tokens_details: output
+                    .completion_usage
+                    .and_then(|usage| usage.prompt_tokens_details),
             },
-            worker_link: output.worker_trace_link.as_deref().cloned(),
-            completion,
-        })
+            output.worker_trace_link,
+        ))
     }
 
     pub(super) fn spawn_prefill_task(
@@ -174,7 +221,7 @@ impl PrefillRouter {
             let result =
                 match Self::consume_prefill_stream(prefill_stream, tracker, task_guard).await {
                     Ok(PrefillCompletion::Handoff {
-                        completion: Some(task),
+                        tail: PrefillTail::Bootstrap(task),
                         ..
                     }) => {
                         // The inner observer already logs its own failures.
@@ -183,7 +230,9 @@ impl PrefillRouter {
                     Ok(PrefillCompletion::Terminal { output }) => {
                         PrefillTask::check_output(&output).map(|()| None)
                     }
-                    Ok(_) => Ok(None),
+                    Ok(PrefillCompletion::Handoff { tail, .. }) => {
+                        tail.finish(None).await.map(|_| None)
+                    }
                     Err(error) => Err(error),
                 };
             result.inspect_err(|error| PrefillTask::log_failure(error, prefill_context.as_ref()))
@@ -306,7 +355,7 @@ mod tests {
                                         .await
                                         .unwrap();
                                 let PrefillCompletion::Handoff {
-                                    completion: Some(task),
+                                    tail: PrefillTail::Bootstrap(task),
                                     ..
                                 } = result
                                 else {
@@ -368,7 +417,7 @@ mod tests {
                 .await
                 .unwrap();
             let PrefillCompletion::Handoff {
-                completion: Some(completion),
+                tail: PrefillTail::Bootstrap(completion),
                 ..
             } = result
             else {
@@ -485,7 +534,10 @@ mod tests {
         )
         .await;
 
-        let Err(err) = result else {
+        let PrefillCompletion::Handoff { tail, .. } = result.unwrap() else {
+            panic!("expected a handoff");
+        };
+        let Err(err) = tail.finish(None).await else {
             panic!("expected a later output error");
         };
         assert!(err.to_string().contains("prefill stream failed"), "{err}");
