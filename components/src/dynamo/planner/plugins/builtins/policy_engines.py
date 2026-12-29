@@ -550,7 +550,8 @@ class BuiltinMpcPropose(_PolicyEnginePropose):
         # applies: one the pipeline gave up on, or dropped in a later stage,
         # would otherwise leave the controller planning around workers that
         # were never ordered.
-        effects, self._book = await asyncio.wrap_future(self._search)
+        effects, book = await asyncio.wrap_future(self._search)
+        self._book = book
         return effects
 
     def _deliver(self, sample: Mapping[str, Any]) -> None:

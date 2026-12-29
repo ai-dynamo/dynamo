@@ -1614,13 +1614,14 @@ class MPCAutoscaler:
         def book_decision(applied: ScalingDecision | None = None) -> None:
             booked = []
             for book, fleet, target in pools:
+                chosen: int | None = target
                 if applied is not None:
-                    target = (
+                    chosen = (
                         applied.num_prefill
                         if book is self._book_p
                         else applied.num_decode
                     )
-                booked.append((book, fleet, fleet if target is None else target))
+                booked.append((book, fleet, fleet if chosen is None else chosen))
             changed = [book for book, fleet, target in booked if target != fleet]
             if changed:
                 # Added workers join the fleet in service after the cold start.
