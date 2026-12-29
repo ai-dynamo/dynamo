@@ -3,7 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
 };
 
 use arc_swap::ArcSwap;
@@ -36,6 +36,7 @@ use dynamo_runtime::{
     protocols::EndpointId,
 };
 
+use crate::types::experimental::frames::FrameStreamEngine;
 use crate::types::{
     RealtimeBidirectionalEngine,
     generic::tensor::TensorStreamingEngine,
@@ -79,6 +80,14 @@ pub enum ModelManagerError {
 
     #[error("Model already exists: {0}")]
     ModelAlreadyExists(String),
+
+    /// The request names no model, and none is registered that could serve it.
+    #[error("No model is registered that can serve the request")]
+    NoModelRegistered,
+
+    /// The request names no model, and more than one could serve it.
+    #[error("Model name required: several models can serve the request")]
+    ModelNameRequired,
 }
 
 /// Sentinel label value used in frontend Prometheus metrics for requests
@@ -94,15 +103,53 @@ pub struct CommittedCatalog {
     cards: Arc<HashMap<String, Arc<ModelDeploymentCard>>>,
     pub(crate) aliases: Arc<HashMap<String, String>>,
     pub(crate) runtime_lora_groups: Option<Arc<HashSet<String>>>,
+    /// See [`Self::action_policies`].
+    action_policies: OnceLock<Vec<Arc<Model>>>,
 }
 
 impl CommittedCatalog {
-    pub(crate) fn canonical_name<'a>(&'a self, name: &'a str) -> &'a str {
+    /// Return the primary name for an alias in this catalog generation.
+    pub fn canonical_name<'a>(&'a self, name: &'a str) -> &'a str {
         self.aliases.get(name).map_or(name, String::as_str)
     }
 
+    /// The primary models with an action engine: what a session that names no policy
+    /// chooses among. Finding them walks the whole catalog, so the first such session
+    /// does it and the catalog keeps the result; a committed catalog does not change. A
+    /// frontend with no such session never pays for it.
+    fn action_policies(&self) -> &[Arc<Model>] {
+        self.action_policies.get_or_init(|| {
+            // The engine test first: it is false for nearly every entry, and the
+            // alias lookup hashes the name.
+            self.models
+                .iter()
+                .filter(|(name, model)| {
+                    model.has_action_engine() && !self.aliases.contains_key(*name)
+                })
+                .map(|(_, model)| model.clone())
+                .collect()
+        })
+    }
+
     pub(crate) fn get_model(&self, name: &str) -> Option<&Model> {
-        self.models.get(self.canonical_name(name)).map(Arc::as_ref)
+        self.get_model_exact(self.canonical_name(name))
+    }
+
+    /// Look up the registered name without canonicalizing aliases.
+    pub fn get_model_exact(&self, name: &str) -> Option<&Model> {
+        self.models.get(name).map(Arc::as_ref)
+    }
+
+    /// Every registered request name and its exact model, including aliases.
+    pub fn request_models(&self) -> impl Iterator<Item = (&str, &Model)> {
+        self.models
+            .iter()
+            .map(|(name, model)| (name.as_str(), model.as_ref()))
+    }
+
+    /// Deployment cards in the same catalog generation as the model entries.
+    pub fn model_cards(&self) -> impl Iterator<Item = &ModelDeploymentCard> {
+        self.cards.values().map(Arc::as_ref)
     }
 }
 
@@ -283,6 +330,7 @@ impl ModelManager {
             cards: Arc::new(cards),
             aliases: Arc::new(aliases),
             runtime_lora_groups,
+            action_policies: OnceLock::new(),
         }));
     }
 
@@ -319,12 +367,13 @@ impl ModelManager {
         self.catalog.load().models.get(model_name).cloned()
     }
 
-    /// Pin one catalog generation across runtime-LoRA resolution and engine selection.
+    /// Pin one catalog generation across related model lookups.
     pub fn catalog_snapshot(&self) -> Arc<CommittedCatalog> {
         self.catalog.load_full()
     }
 
-    /// Committed primary models with their aliases, sorted by name.
+    /// Committed primary models with their aliases and transport-independent worker topology,
+    /// sorted by name.
     pub fn committed_model_views(&self) -> Vec<ModelLoadView> {
         let catalog = self.catalog.load();
         let mut aliases_by_primary = HashMap::<&str, Vec<String>>::new();
@@ -997,10 +1046,9 @@ impl ModelManager {
             .is_some_and(|m| m.is_ready_to_serve())
     }
 
-    /// Snapshot the serving readiness of every registered primary model name.
+    /// Snapshot transport-independent serving readiness for every registered primary model.
     ///
-    /// Each value is derived from [`Model::is_ready_to_serve`], the same
-    /// selection gate used by request routing and KServe model readiness.
+    /// Each value reflects catalog topology and the attached engines.
     /// Results are sorted by model name so scrape output is deterministic.
     ///
     /// An alias is registered in `models` under its own name so that routing can
@@ -1044,12 +1092,8 @@ impl ModelManager {
             .collect()
     }
 
-    /// Display names filtered to models that can actually serve a request right
-    /// now — displayable AND with a complete worker set in at least one
-    /// namespace ([`Model::has_ready_workers`]). This is the gate the HTTP
-    /// listing/default-model paths should apply so a registered-but-incomplete
-    /// deployment (e.g. decode-only with no prefill peer) is neither advertised
-    /// nor chosen as an implicit default.
+    /// Visible catalog names with a complete live topology, independent of transport.
+    /// Used by frontend extensions and audio default selection.
     pub fn serving_ready_display_names(&self) -> HashSet<String> {
         self.catalog
             .load()
@@ -1387,6 +1431,35 @@ impl ModelManager {
             .get_transcriptions_engine()
     }
 
+    /// Select the action policy a session is for: the one `name` names, as a model or as
+    /// an alias, or with no name the only policy registered.
+    ///
+    /// - `ModelNotFound`: `name` is unknown or is not an action policy.
+    /// - `NoModelRegistered`: no name was given and no policy is registered.
+    /// - `ModelNameRequired`: no name was given and several policies are registered.
+    /// - `ModelUnavailable`: the policy has no worker set that can serve now.
+    ///
+    /// Without a name, every registered policy counts, also one that cannot serve now: a
+    /// session must not go to another policy because the one it was meant for is down.
+    pub fn select_action_engine(
+        &self,
+        name: Option<&str>,
+    ) -> Result<FrameStreamEngine, ModelManagerError> {
+        let catalog = self.catalog.load();
+        let model = match name {
+            Some(name) => catalog
+                .models
+                .get(name)
+                .ok_or_else(|| ModelManagerError::ModelNotFound(name.to_string()))?,
+            None => match catalog.action_policies() {
+                [] => return Err(ModelManagerError::NoModelRegistered),
+                [only] => only,
+                _ => return Err(ModelManagerError::ModelNameRequired),
+            },
+        };
+        model.get_action_engine()
+    }
+
     pub fn get_realtime_engine(
         &self,
         model: &str,
@@ -1443,7 +1516,7 @@ impl ModelManager {
     pub fn get_systemone_execution_selection(
         &self,
         requested_model: &str,
-        required_candidates: usize,
+        supports: impl Fn(&dynamo_decisions::Capabilities) -> bool,
     ) -> Result<SystemOneExecutionSelection, SystemOneSelectionError> {
         let catalog = self.catalog.load();
         let canonical_model = catalog
@@ -1452,7 +1525,7 @@ impl ModelManager {
             .map(String::as_str)
             .unwrap_or(requested_model);
         if let Some(model) = catalog.models.get(canonical_model) {
-            return model.get_systemone_execution_selection(required_candidates);
+            return model.get_systemone_execution_selection(supports);
         }
 
         Err(SystemOneSelectionError::NotFound)
@@ -2107,7 +2180,7 @@ impl ModelManager {
         prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
     ) -> anyhow::Result<Arc<KvRouter>> {
         self.kv_chooser_for_with_worker_role(
             endpoint,
@@ -2117,7 +2190,7 @@ impl ModelManager {
             None,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
         )
         .await
     }
@@ -2132,7 +2205,7 @@ impl ModelManager {
         worker_role: Option<WorkerType>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
     ) -> anyhow::Result<Arc<KvRouter>> {
         self.kv_chooser_for_with_policy(
             endpoint,
@@ -2143,7 +2216,7 @@ impl ModelManager {
             worker_role,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
         )
         .await
     }
@@ -2160,7 +2233,7 @@ impl ModelManager {
         worker_role: Option<WorkerType>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
     ) -> anyhow::Result<Arc<KvRouter>> {
         let client = endpoint.client().await?;
         let parent_token = endpoint.component().drt().child_token();
@@ -2175,7 +2248,7 @@ impl ModelManager {
             worker_role,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
             scheduler_load,
             parent_token,
         )
@@ -2191,7 +2264,7 @@ impl ModelManager {
         prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
     ) -> anyhow::Result<dynamo_router_host::ManagedKvRouter> {
         self.managed_kv_router_for_with_worker_role(
             endpoint,
@@ -2201,7 +2274,7 @@ impl ModelManager {
             None,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
         )
         .await
     }
@@ -2216,7 +2289,7 @@ impl ModelManager {
         worker_role: Option<WorkerType>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
     ) -> anyhow::Result<dynamo_router_host::ManagedKvRouter> {
         self.managed_kv_router_for_with_policy(
             endpoint,
@@ -2227,7 +2300,7 @@ impl ModelManager {
             worker_role,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
         )
         .await
     }
@@ -2244,7 +2317,7 @@ impl ModelManager {
         worker_role: Option<WorkerType>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
     ) -> anyhow::Result<dynamo_router_host::ManagedKvRouter> {
         let client = endpoint.client().await?;
         let source = dynamo_state_sync::load::RouterLoadSource::from_worker_role_or_metric(
@@ -2269,7 +2342,7 @@ impl ModelManager {
                 worker_role,
                 metric_worker_type,
                 model_name,
-                is_eagle,
+                lookahead_tokens,
                 load_context.scheduler_load_sender(),
                 load_context.cancellation_token(),
             )
@@ -2292,7 +2365,7 @@ impl ModelManager {
         worker_role: Option<WorkerType>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
         scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
         cancellation_token: CancellationToken,
     ) -> anyhow::Result<Arc<KvRouter>> {
@@ -2309,7 +2382,7 @@ impl ModelManager {
                 worker_role,
                 metric_worker_type,
                 model_name,
-                is_eagle,
+                lookahead_tokens,
                 scheduler_load,
                 cancellation_token,
             )
@@ -2329,7 +2402,7 @@ impl ModelManager {
         worker_role: Option<WorkerType>,
         metric_worker_type: &'static str,
         model_name: Option<String>,
-        is_eagle: bool,
+        lookahead_tokens: u32,
         scheduler_load: dynamo_state_sync::load::SchedulerLoadSender,
         cancellation_token: CancellationToken,
     ) -> anyhow::Result<Arc<KvRouter>> {
@@ -2423,7 +2496,7 @@ impl ModelManager {
             worker_role,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
             shared_cache,
             lora_domain.map(|domain| {
                 LoraKvPolicy::kv(
@@ -2859,7 +2932,7 @@ impl PrefillEndpointProvider for ModelManager {
             worker_role,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
             scheduler_load,
             cancellation_token,
         } = args;
@@ -2873,7 +2946,7 @@ impl PrefillEndpointProvider for ModelManager {
             worker_role,
             metric_worker_type,
             model_name,
-            is_eagle,
+            lookahead_tokens,
             scheduler_load,
             cancellation_token,
         )
@@ -3058,14 +3131,15 @@ mod tests {
         let _workers = register_systemone_model(&manager, "model-a");
         for unregistered in ["jev-latest", "default", "typo"] {
             assert!(matches!(
-                manager.get_systemone_execution_selection(unregistered, 2),
+                manager.get_systemone_execution_selection(unregistered, |caps| caps.max_candidates
+                    >= 2),
                 Err(SystemOneSelectionError::NotFound)
             ));
         }
         assert!(manager.register_alias("jev-latest", "model-a"));
         assert_eq!(
             manager
-                .get_systemone_execution_selection("jev-latest", 2)
+                .get_systemone_execution_selection("jev-latest", |caps| caps.max_candidates >= 2)
                 .unwrap()
                 .canonical_model,
             "model-a"
@@ -3073,18 +3147,19 @@ mod tests {
         assert!(manager.register_alias("public-model", "model-a"));
         assert_eq!(
             manager
-                .get_systemone_execution_selection("public-model", 2)
+                .get_systemone_execution_selection("public-model", |caps| caps.max_candidates >= 2)
                 .unwrap()
                 .canonical_model,
             "model-a"
         );
         assert!(matches!(
-            manager.get_systemone_execution_selection("typo", 2),
+            manager.get_systemone_execution_selection("typo", |caps| caps.max_candidates >= 2),
             Err(SystemOneSelectionError::NotFound)
         ));
         manager.add_worker_set("unsupported", "other", make_worker_set("other", "other"));
         assert!(matches!(
-            manager.get_systemone_execution_selection("unsupported", 2),
+            manager
+                .get_systemone_execution_selection("unsupported", |caps| caps.max_candidates >= 2),
             Err(SystemOneSelectionError::Unsupported)
         ));
     }
@@ -3096,17 +3171,19 @@ mod tests {
         assert!(manager.register_alias("jev-latest", "model-a"));
         workers_a.send(vec![]).unwrap();
         assert!(matches!(
-            manager.get_systemone_execution_selection("jev-latest", 2),
+            manager
+                .get_systemone_execution_selection("jev-latest", |caps| caps.max_candidates >= 2),
             Err(SystemOneSelectionError::Unavailable)
         ));
         let _workers_b = register_systemone_model(&manager, "model-b");
         assert!(matches!(
-            manager.get_systemone_execution_selection("jev-latest", 2),
+            manager
+                .get_systemone_execution_selection("jev-latest", |caps| caps.max_candidates >= 2),
             Err(SystemOneSelectionError::Unavailable)
         ));
         assert_eq!(
             manager
-                .get_systemone_execution_selection("model-b", 2)
+                .get_systemone_execution_selection("model-b", |caps| caps.max_candidates >= 2)
                 .unwrap()
                 .canonical_model,
             "model-b"
@@ -3118,7 +3195,7 @@ mod tests {
         let manager = ModelManager::new();
         let workers = register_systemone_model(&manager, "model-a");
         let selection = manager
-            .get_systemone_execution_selection("model-a", 2)
+            .get_systemone_execution_selection("model-a", |caps| caps.max_candidates >= 2)
             .unwrap();
         assert_eq!(selection.validate_dispatch(None), Ok(()));
         assert_eq!(selection.validate_dispatch(Some(1)), Ok(()));
@@ -3193,7 +3270,7 @@ mod tests {
                             Some(role),
                             metric_type,
                             Some("lora-chooser-role".into()),
-                            false,
+                            0,
                         )
                         .await
                         .unwrap();
@@ -3261,7 +3338,7 @@ mod tests {
                 None,
                 dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE,
                 Some("test-model".to_string()),
-                false,
+                0,
             )
             .await
             .unwrap();
@@ -3760,6 +3837,7 @@ mod tests {
     #[test]
     fn test_add_and_get_worker_set() {
         let mm = ModelManager::new();
+        assert!(mm.get_model("llama").is_none());
         let ws = make_worker_set("ns1", "abc");
         mm.add_worker_set("llama", "ns1", ws);
 
@@ -3768,15 +3846,6 @@ mod tests {
         let model = model.unwrap();
         assert!(model.has_worker_set("ns1"));
         assert_eq!(model.worker_set_count(), 1);
-    }
-
-    #[test]
-    fn test_add_worker_set_creates_model() {
-        let mm = ModelManager::new();
-        assert!(mm.get_model("llama").is_none());
-
-        mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
-        assert!(mm.get_model("llama").is_some());
     }
 
     #[test]
@@ -3995,15 +4064,6 @@ mod tests {
     }
 
     #[test]
-    fn test_primary_registration_succeeds_for_unreserved_name() {
-        let mm = ModelManager::new();
-        assert!(mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc")));
-        assert!(mm.get_model("llama").is_some());
-        // A second worker set for the same primary is fine (replicas share a name).
-        assert!(mm.add_worker_set("llama", "ns2", make_worker_set("ns2", "abc")));
-    }
-
-    #[test]
     fn test_unregister_alias_if_empty_keeps_mapping_with_remaining_worker_sets() {
         let mm = ModelManager::new();
         assert!(mm.register_alias("llama-alias", "llama"));
@@ -4139,16 +4199,11 @@ mod tests {
     #[test]
     fn test_model_display_names_includes_prefill() {
         let mm = ModelManager::new();
+        assert!(mm.model_display_names().is_empty());
         mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
 
         let names = mm.model_display_names();
         assert!(names.contains("llama"));
-    }
-
-    #[test]
-    fn test_model_display_names_empty() {
-        let mm = ModelManager::new();
-        assert!(mm.model_display_names().is_empty());
     }
 
     #[test]
@@ -4182,15 +4237,6 @@ mod tests {
     }
 
     #[test]
-    fn test_get_realtime_engine_missing() {
-        let mm = ModelManager::new();
-        assert!(matches!(
-            mm.get_realtime_engine("does-not-exist"),
-            Err(ModelManagerError::ModelNotFound(_))
-        ));
-    }
-
-    #[test]
     fn test_list_prefill_models() {
         let mm = ModelManager::new();
         mm.add_worker_set("llama", "ns1", make_worker_set("ns1", "abc"));
@@ -4207,6 +4253,7 @@ mod tests {
     #[test]
     fn test_save_and_remove_model_card() {
         let mm = ModelManager::new();
+        assert!(mm.remove_model_card("nonexistent").is_none());
         let card = ModelDeploymentCard::default();
         mm.save_model_card("instance/key/1", card.clone()).unwrap();
 
@@ -4216,12 +4263,6 @@ mod tests {
         let removed = mm.remove_model_card("instance/key/1");
         assert!(removed.is_some());
         assert!(mm.get_model_cards().is_empty());
-    }
-
-    #[test]
-    fn test_remove_model_card_nonexistent() {
-        let mm = ModelManager::new();
-        assert!(mm.remove_model_card("nonexistent").is_none());
     }
 
     #[test]
@@ -4698,6 +4739,7 @@ mod tests {
         manager: Arc<ModelManager>,
         card: ModelDeploymentCard,
         endpoint: Endpoint,
+        live_workers: &tokio::sync::watch::Receiver<Vec<u64>>,
     ) -> (
         WorkerSet,
         Option<Arc<dynamo_router_host::PrefillRouter>>,
@@ -4709,13 +4751,14 @@ mod tests {
             card.mdcsum().to_string(),
             card.clone(),
         );
+        worker_set.set_instance_watcher(live_workers.clone());
         worker_set.set_topology_target(
             dynamo_router_host::worker_set_target::CommittedWorkerSetTarget {
                 group: endpoint.id().to_string(),
                 endpoint,
                 generation: 1,
                 card: Arc::new(card),
-                admitted_ids: tokio::sync::watch::channel(Vec::new()).1,
+                admitted_ids: live_workers.clone(),
                 excludes_images: false,
             },
         );
@@ -4774,8 +4817,13 @@ mod tests {
         let mut serving = representative.clone();
         EncoderPolicy::EncoderRequired.project(&mut serving);
         assert_eq!(serving.mdcsum(), checksum);
-        let (prefill, _, _) =
-            topology_worker_set(manager.clone(), serving, component.endpoint("prefill"));
+        let (_workers, live_workers) = tokio::sync::watch::channel(vec![1]);
+        let (prefill, _, _) = topology_worker_set(
+            manager.clone(),
+            serving,
+            component.endpoint("prefill"),
+            &live_workers,
+        );
         manager
             .commit_discovery_group(
                 "prefill",
@@ -4786,8 +4834,12 @@ mod tests {
             )
             .unwrap();
         let card = topology_card(WorkerType::Decode);
-        let (decode, _, encoder) =
-            topology_worker_set(manager.clone(), card.clone(), component.endpoint("decode"));
+        let (decode, _, encoder) = topology_worker_set(
+            manager.clone(),
+            card.clone(),
+            component.endpoint("decode"),
+            &live_workers,
+        );
         manager
             .commit_discovery_group(
                 "decode",
@@ -4860,6 +4912,7 @@ mod tests {
             [WorkerType::Decode, WorkerType::Prefill, WorkerType::Encode],
         ];
 
+        let (_workers, live_workers) = tokio::sync::watch::channel(vec![1]);
         for (index, order) in orders.into_iter().enumerate() {
             let manager = Arc::new(ModelManager::new());
             let namespace = format!("epd-order-{index}");
@@ -4881,8 +4934,12 @@ mod tests {
                     WorkerType::Decode => decode_endpoint.clone(),
                     WorkerType::Aggregated => unreachable!(),
                 };
-                let (worker_set, prefill, encoder) =
-                    topology_worker_set(manager.clone(), topology_card(role), endpoint);
+                let (worker_set, prefill, encoder) = topology_worker_set(
+                    manager.clone(),
+                    topology_card(role),
+                    endpoint,
+                    &live_workers,
+                );
                 prefill_router = prefill.or(prefill_router);
                 encoder_router = encoder.or(encoder_router);
                 let card = worker_set.card().clone();
@@ -4947,6 +5004,7 @@ mod tests {
                     manager.clone(),
                     duplicate_card,
                     duplicate_endpoint.clone(),
+                    &live_workers,
                 );
                 let duplicate_card = duplicate.card().clone();
                 manager
@@ -5019,33 +5077,6 @@ mod tests {
     }
 
     #[test]
-    fn test_is_model_ready_to_serve_false_for_unknown_model() {
-        let mm = ModelManager::new();
-        assert!(!mm.is_model_ready_to_serve("llama"));
-        assert!(!mm.has_any_ready_model());
-    }
-
-    #[test]
-    fn test_is_model_ready_to_serve_false_for_card_only() {
-        // Reproduces the KServe race: a ModelDeploymentCard is saved before the
-        // WorkerSet is registered. `is_model_ready_to_serve` must still be false.
-        let mm = ModelManager::new();
-        let mut card = ModelDeploymentCard::default();
-        card.display_name = "llama".to_string();
-        mm.save_model_card("instance-1", card).unwrap();
-
-        assert!(!mm.get_model_cards().is_empty(), "card was saved");
-        assert!(
-            !mm.is_model_ready_to_serve("llama"),
-            "card-only registration must not report ready"
-        );
-        assert!(
-            !mm.has_any_ready_model(),
-            "card-only registration must not flip server_ready"
-        );
-    }
-
-    #[test]
     fn test_is_model_ready_to_serve_false_for_prefill_only_worker_set() {
         // Worker set exists but has no engines attached (the lifecycle state
         // between save_model_card and engine wire-up).
@@ -5060,24 +5091,16 @@ mod tests {
     }
 
     #[test]
-    fn test_is_model_ready_to_serve_true_after_chat_engine_added() {
-        let mm = ModelManager::new();
-        mm.add_chat_completions_model("llama", "abc", make_chat_engine())
-            .unwrap();
-
-        assert!(mm.is_model_ready_to_serve("llama"));
-        assert!(mm.has_any_ready_model());
-    }
-
-    #[test]
     fn test_has_any_ready_model_with_mixed_models() {
         // One model is fully wired, another is only card-registered. The
         // server-wide check must report ready as soon as any one model is.
         let mm = ModelManager::new();
+        assert!(!mm.is_model_ready_to_serve("unknown-llama"));
         let mut card = ModelDeploymentCard::default();
         card.display_name = "pending-llama".to_string();
         mm.save_model_card("instance-pending", card).unwrap();
 
+        assert!(!mm.is_model_ready_to_serve("pending-llama"));
         assert!(!mm.has_any_ready_model());
 
         mm.add_chat_completions_model("ready-llama", "abc", make_chat_engine())
@@ -5097,11 +5120,7 @@ mod tests {
         card.needs = vec![vec![
             dynamo_router_protocol::worker_type::WorkerType::Prefill,
         ]];
-        // Watch receiver keeps its last value after the sender drops, so
-        // worker_count stays 1 without holding the sender.
-        let (_tx, rx) = tokio::sync::watch::channel(vec![1u64]);
         let mut ws = WorkerSet::new(namespace.to_string(), mdcsum.to_string(), card);
-        ws.set_instance_watcher(rx);
         ws.chat_engine = Some(make_chat_engine());
         ws
     }
@@ -5211,6 +5230,103 @@ mod tests {
         ));
     }
 
+    fn commit_action_policy(manager: &ModelManager, name: &str, aliases: &[&str]) {
+        commit_action_policy_with(manager, name, aliases, |_| {});
+    }
+
+    fn commit_action_policy_with(
+        manager: &ModelManager,
+        name: &str,
+        aliases: &[&str],
+        configure: impl FnOnce(&mut WorkerSet),
+    ) {
+        let mut card = ModelDeploymentCard::with_name_only(name);
+        card.model_type = ModelType::Actions;
+        card.model_input = dynamo_model_card::model_type::ModelInput::Text;
+        card.worker_type = Some(WorkerType::Aggregated);
+        card.aliases = aliases.iter().map(|name| name.to_string()).collect();
+        let mut workers =
+            WorkerSet::new("deployment".into(), card.mdcsum().to_string(), card.clone());
+        workers.action_engine = Some(Arc::new(UncalledEngine));
+        configure(&mut workers);
+        manager
+            .commit_discovery_group(name, name, workers, vec![(name.to_string(), card)], vec![])
+            .unwrap();
+    }
+
+    #[test]
+    fn action_policy_selection_counts_primary_models_and_accepts_explicit_aliases() {
+        fn not_found(manager: &ModelManager, name: &str) -> bool {
+            matches!(
+                manager.select_action_engine(Some(name)),
+                Err(ModelManagerError::ModelNotFound(_))
+            )
+        }
+
+        let manager = ModelManager::new();
+        manager
+            .add_completions_model("text", "ck", Arc::new(UncalledEngine))
+            .unwrap();
+        assert!(matches!(
+            manager.select_action_engine(None),
+            Err(ModelManagerError::NoModelRegistered)
+        ));
+        assert!(not_found(&manager, "text"));
+
+        commit_action_policy(&manager, "first", &["first-alias", "another-alias"]);
+        let first = manager.select_action_engine(Some("first")).unwrap();
+        for name in [None, Some("first-alias"), Some("another-alias")] {
+            assert!(Arc::ptr_eq(
+                &first,
+                &manager.select_action_engine(name).unwrap()
+            ));
+        }
+        assert!(not_found(&manager, "missing"));
+
+        commit_action_policy(&manager, "second", &[]);
+        let second = manager.select_action_engine(Some("second")).unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(matches!(
+            manager.select_action_engine(None),
+            Err(ModelManagerError::ModelNameRequired)
+        ));
+        assert!(Arc::ptr_eq(
+            &first,
+            &manager.select_action_engine(Some("first-alias")).unwrap()
+        ));
+
+        manager.remove_discovery_group("first").unwrap();
+        assert!(not_found(&manager, "first-alias"));
+        assert!(Arc::ptr_eq(
+            &second,
+            &manager.select_action_engine(None).unwrap()
+        ));
+    }
+
+    /// A policy with no worker left is unavailable, not unknown, and still counts as a
+    /// registered policy: a session that names none does not go to the other one.
+    #[test]
+    fn action_policy_without_workers_is_unavailable_and_still_counted() {
+        let manager = ModelManager::new();
+        let (_workers, no_workers) = tokio::sync::watch::channel(Vec::new());
+        commit_action_policy_with(&manager, "down", &[], |workers| {
+            workers.set_instance_watcher(no_workers)
+        });
+        for name in [None, Some("down")] {
+            assert!(matches!(
+                manager.select_action_engine(name),
+                Err(ModelManagerError::ModelUnavailable(model)) if model == "down"
+            ));
+        }
+
+        commit_action_policy(&manager, "up", &[]);
+        assert!(matches!(
+            manager.select_action_engine(None),
+            Err(ModelManagerError::ModelNameRequired)
+        ));
+        manager.select_action_engine(Some("up")).unwrap();
+    }
+
     /// Registers one model that occupies `model_type`. Returns false when this test has no
     /// way to occupy that unit, which is the signal the caller turns into a failure.
     fn register_model_occupying(manager: &ModelManager, model_type: ModelType) -> bool {
@@ -5237,6 +5353,9 @@ mod tests {
                 "ck",
                 Arc::new(crate::engines::EchoBidirectionalEngine),
             )
+        } else if model_type == ModelType::Actions {
+            commit_action_policy(manager, name, &[]);
+            return true;
         } else if model_type == ModelType::Classify {
             manager.add_classify_model(name, "ck", Arc::new(UncalledEngine))
         } else if model_type == ModelType::Pooling {

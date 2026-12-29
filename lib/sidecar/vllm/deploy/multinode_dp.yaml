@@ -1,11 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# EXPERIMENTAL: multinode vLLM hybrid load balancing (hybrid-LB) data parallelism (DP) with explicit leader and worker templates.
+# Multinode vLLM hybrid load balancing (hybrid-LB) data parallelism (DP) with explicit leader and worker templates.
 # One engine group spans two Pods with four DP ranks. Every Pod runs the Dynamo
 # sidecar and serves only its two local ranks. The KV-aware router selects the
 # rank and the Pod that owns it.
 # For a DGD created before operator 1.6.0, see docs/fern/pages/kubernetes/installation/multinode-orchestration.md#use-the-variables-in-a-dgd-created-before-160.
+
+# Mounts: the sidecar reads model and tokenizer files from the paths passed to the
+# engine. Mount every local path the engine uses into both `main` and `runtime`
+# at the same mountPath.
 
 apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
@@ -20,7 +24,7 @@ spec:
       spec:
         containers:
         - name: main
-          image: <your-registry>/dynamo-frontend:1.6.0
+          image: nvcr.io/nvidia/ai-dynamo/dynamo-frontend:<tag>
           env:
           - name: DYN_ROUTER_MODE
             value: kv
@@ -35,7 +39,9 @@ spec:
         spec:
           initContainers:
           - name: runtime
-            image: <your-registry>/dynamo-sidecar:1.6.0
+            # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+            # (vllm-runtime), use command: [python3, -m, dynamo.vllm.sidecar].
+            image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
             command:
             - dynamo-vllm-sidecar
             args:
@@ -45,7 +51,7 @@ spec:
           containers:
           - name: main
             # Requires vLLM v0.32.0 or later for `vllm serve --grpc-port`.
-            image: vllm/vllm-openai:v0.32.0
+            image: vllm/vllm-openai:<tag>
             env:
             - name: VLLM_USE_RUST_FRONTEND
               value: '1'
@@ -104,7 +110,9 @@ spec:
         spec:
           initContainers:
           - name: runtime
-            image: <your-registry>/dynamo-sidecar:1.6.0
+            # dynamo-sidecar ships the native binary. On a Dynamo runtime image
+            # (vllm-runtime), use command: [python3, -m, dynamo.vllm.sidecar].
+            image: nvcr.io/nvidia/ai-dynamo/dynamo-sidecar:<tag>
             command:
             - dynamo-vllm-sidecar
             args:
@@ -113,7 +121,7 @@ spec:
             restartPolicy: Always
           containers:
           - name: main
-            image: vllm/vllm-openai:v0.32.0
+            image: vllm/vllm-openai:<tag>
             env:
             - name: VLLM_USE_RUST_FRONTEND
               value: '1'

@@ -41,7 +41,10 @@ type ClusterServiceClient interface {
 	// RegisterCluster creates or replaces the registration of a cluster and
 	// mints a new lease epoch. It is idempotent: a restarted controller
 	// registers again and keeps its exports. lease_ttl is clamped to
-	// [10 s, 5 m] and defaults to 30 s.
+	// [10 s, 5 m] and defaults to 30 s. While the lease is active, a
+	// registration with another non-empty instance_id fails with
+	// ALREADY_EXISTS and reason CLUSTER_ID_IN_USE: two clusters run with the
+	// same cluster id.
 	RegisterCluster(ctx context.Context, in *RegisterClusterRequest, opts ...grpc.CallOption) (*RegisterClusterResponse, error)
 	// HeartbeatCluster renews the lease. The epoch must be the current one;
 	// otherwise the call fails with ABORTED and reason LEASE_EPOCH_MISMATCH and
@@ -158,7 +161,10 @@ type ClusterServiceServer interface {
 	// RegisterCluster creates or replaces the registration of a cluster and
 	// mints a new lease epoch. It is idempotent: a restarted controller
 	// registers again and keeps its exports. lease_ttl is clamped to
-	// [10 s, 5 m] and defaults to 30 s.
+	// [10 s, 5 m] and defaults to 30 s. While the lease is active, a
+	// registration with another non-empty instance_id fails with
+	// ALREADY_EXISTS and reason CLUSTER_ID_IN_USE: two clusters run with the
+	// same cluster id.
 	RegisterCluster(context.Context, *RegisterClusterRequest) (*RegisterClusterResponse, error)
 	// HeartbeatCluster renews the lease. The epoch must be the current one;
 	// otherwise the call fails with ABORTED and reason LEASE_EPOCH_MISMATCH and

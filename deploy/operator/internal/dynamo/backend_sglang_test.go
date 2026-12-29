@@ -730,12 +730,15 @@ func TestSGLangEnvironmentLookups(t *testing.T) {
 		general      []corev1.EnvVar
 		env          []corev1.EnvVar
 		nativeWorker bool
+		authoredPort bool
 		gpus         int64
 		gpuError     bool
 		wantBase     int32
 		wantCount    int
 		wantError    string
 	}{
+		{name: "explicit exporter does not add rank ports", origin: "1.9.0", gpuError: true, authoredPort: true, wantBase: 30500, wantCount: 1},
+		{name: "engine validates its own port", origin: "1.9.0", env: []corev1.EnvVar{{Name: "NIXL_TELEMETRY_PROMETHEUS_PORT", Value: "70000"}}, gpuError: true},
 		{name: "legacy literals retain ports", origin: "1.7.0", gpus: 4, wantBase: 19090, wantCount: 4},
 		{name: "semantic literals retain ports", gpus: 4, wantBase: 19090, wantCount: 4},
 		{name: "general lookup reads the final topological order", general: []corev1.EnvVar{{Name: "NIXL_TELEMETRY_PROMETHEUS_PORT", Value: "$(BASE)"}}, env: []corev1.EnvVar{{Name: "BASE", Value: "30500"}}, gpus: 4, wantBase: 30500, wantCount: 4},
@@ -761,9 +764,11 @@ func TestSGLangEnvironmentLookups(t *testing.T) {
 				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Image: "engine:1.8.0", Command: []string{"python3", "-m", "dynamo.sglang"}, Env: env}}}}
 			component := v1beta1.DynamoComponentDeploymentSharedSpec{ComponentName: "worker", ComponentType: v1beta1.ComponentTypeWorker, PodTemplate: template}
 			role, nodes := RoleMain, int32(1)
+			if test.authoredPort || test.nativeWorker {
+				template.Spec.Containers[0].Ports = []corev1.ContainerPort{{Name: commonconsts.DynamoNixlPortName, ContainerPort: 30500}}
+			}
 			if test.nativeWorker {
 				template.Spec.Containers[0].Command = []string{"python3", "-m", "sglang.launch_server"}
-				template.Spec.Containers[0].Ports = []corev1.ContainerPort{{Name: commonconsts.DynamoNixlPortName, ContainerPort: 30500}}
 				leader := template.DeepCopy()
 				leader.Spec.InitContainers = []corev1.Container{{Name: "runtime", Image: "runtime:1.8.0", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)}}
 				component.PodTemplate = nil

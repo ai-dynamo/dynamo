@@ -43,7 +43,7 @@ pub struct CacheStats {
     pub hits: AtomicU64,
     /// Reads that had to call the backing store.
     pub misses: AtomicU64,
-    /// Entries dropped because a write conflicted or failed, or because the
-    /// cache was full.
+    /// Entries dropped because a write conflicted, failed or was abandoned
+    /// before it returned, or because the cache was full.
     pub invalidations: AtomicU64,
 }

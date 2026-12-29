@@ -78,6 +78,9 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 	)
 
 	tests := []dcdAdmissionTestCase{
+		{name: "standalone DCD rejects runtime power", deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
+			dcd.Spec.Experimental = &nvidiacomv1beta1.ExperimentalSpec{Power: &nvidiacomv1beta1.PowerSpec{LimitWattsPerGPU: 300}}
+		}), wantWebhookErrs: []string{"spec.experimental.power: Forbidden: runtime power limits are supported only on DynamoGraphDeployment components"}},
 		{name: "DGD-owned vLLM multi-GPU automatic candidate is admitted without checkpointRef", deployment: betaDCDForAdmission(func(dcd *nvidiacomv1beta1.DynamoComponentDeployment) {
 			enableBetaSnapshotFailover(&dcd.Spec.DynamoComponentDeploymentSharedSpec, "vllm")
 			dcd.OwnerReferences = []metav1.OwnerReference{{APIVersion: nvidiacomv1beta1.GroupVersion.String(), Kind: "DynamoGraphDeployment", Name: "graph", UID: "graph-uid", Controller: new(true)}}
@@ -1275,7 +1278,7 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 					NumShadows: 1,
 				},
 			}),
-			wantWebhookErrs: []string{`spec.experimental.failover: Forbidden: gpuMemoryService is required when failover mode is "InterPod"`},
+			wantWebhookErrs: []string{`spec.failover: Forbidden: gpuMemoryService is required when failover mode is "InterPod"`},
 		},
 		{
 			name: "inter-pod failover requires matching GMS mode",
@@ -1292,10 +1295,10 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 					NumShadows: 1,
 				},
 			}),
-			wantWebhookErrs: []string{`spec.experimental.failover.mode: Invalid value: "InterPod": must match gpuMemoryService.mode "IntraPod"`},
+			wantWebhookErrs: []string{`spec.failover.mode: Invalid value: "InterPod": must match gpuMemoryService.mode "IntraPod"`},
 		},
 		{
-			name: "matching inter-pod GMS failover is accepted",
+			name: "matching inter-pod GMS failover permits configurable shadow counts",
 			deployment: alphaDCDWithSharedSpec(nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec{
 				ComponentType: consts.ComponentTypeWorker,
 				Resources:     workerGPU,
@@ -1306,7 +1309,7 @@ func TestDynamoComponentDeploymentValidator_Validate(t *testing.T) {
 				Failover: &nvidiacomv1alpha1.FailoverSpec{
 					Enabled:    true,
 					Mode:       nvidiacomv1alpha1.GMSModeInterPod,
-					NumShadows: 1,
+					NumShadows: 2,
 				},
 			}),
 		},
