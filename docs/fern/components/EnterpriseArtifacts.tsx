@@ -22,11 +22,23 @@
 
 import { ENTERPRISE_ARTIFACTS, RELEASES } from "./releases.data";
 
+function enterpriseVersion(tag: string): [number, number, number] {
+  const match = tag.match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!match) throw new Error(`Invalid enterprise release tag: ${tag}`);
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
 export function EnterpriseArtifacts() {
   const release = RELEASES.find((r) => r.enterprise);
   if (!release) return null;
   const tag = release.version.replace(/^v/, "");
   const line = tag.split(".").slice(0, 2).join(".");
+  const [major, minor, patch] = enterpriseVersion(tag);
+  const artifacts = ENTERPRISE_ARTIFACTS.filter(({ since }) => {
+    if (!since) return true;
+    const [minMajor, minMinor, minPatch] = enterpriseVersion(since);
+    return (major - minMajor || minor - minMinor || patch - minPatch) >= 0;
+  });
 
   return (
     <>
@@ -42,7 +54,7 @@ export function EnterpriseArtifacts() {
           </tr>
         </thead>
         <tbody>
-          {ENTERPRISE_ARTIFACTS.map((artifact) => (
+          {artifacts.map((artifact) => (
             <tr key={artifact.component}>
               <td>{artifact.component}</td>
               <td>

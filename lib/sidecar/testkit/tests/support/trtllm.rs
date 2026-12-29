@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use tonic_health_v14 as tonic_health;
+use tonic_v14 as tonic;
+
 use std::collections::{HashMap, VecDeque};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -164,13 +167,12 @@ impl Fixture {
             self.config.model.clone(),
             "--disaggregation-mode".into(),
             self.config.disaggregation_mode.to_string(),
-            "--grpc-connections".into(),
-            self.config.connections.to_string(),
             "--grpc-startup-deadline-secs".into(),
             "5".into(),
             "--grpc-connect-attempt-timeout-secs".into(),
             "1".into(),
         ];
+        args.extend(self.config.grpc_args());
         if let Some(context_length) = context_length {
             args.extend(["--context-length".into(), context_length.to_string()]);
         }
@@ -362,10 +364,7 @@ impl Control for ControlledControl {
         let mut response = self.inner.get_server_info(request).await?;
         if self.is_encoder {
             response.get_mut().engine_role = pb::EngineRole::Encoder as i32;
-            response.get_mut().schema_release =
-                include_str!("../../../../backends/trtllm/proto/SCHEMA_RELEASE")
-                    .trim()
-                    .into();
+            response.get_mut().schema_release = dynamo_trtllm::TESTED_SCHEMA_RELEASES[0].into();
         }
         Ok(response)
     }
@@ -472,7 +471,7 @@ impl WireFixture for Fixture {
             sampling.frequency_penalty,
             request.sampling_options.frequency_penalty.map(f64::from)
         );
-        let extra = dynamo_backend_common::transport::struct_to_json(
+        let extra = dynamo_backend_common::transport::struct_to_json_v14(
             native.extra.unwrap(),
             "TensorRT-LLM",
             "request extensions",

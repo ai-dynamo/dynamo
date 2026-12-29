@@ -1483,13 +1483,9 @@ mod tests {
         }
 
         let (tx, rx) = tokio::sync::watch::channel(worker_configs(key, fleet));
-        let crate::PromptFormatter::OAI(formatter) =
-            crate::prompt::prompt_formatter_from_mdc(&mdc).unwrap();
         let tokenizer = mdc.tokenizer().unwrap();
-        let preprocessor = OpenAIPreprocessor::new_with_parts_and_runtime_configs(
-            mdc, formatter, tokenizer, None, rx,
-        )
-        .unwrap();
+        let preprocessor =
+            OpenAIPreprocessor::new_with_model_formatter(mdc, tokenizer, None, Some(rx)).unwrap();
         (preprocessor, tx)
     }
 
@@ -1648,13 +1644,9 @@ mod tests {
             .set_engine_specific(SGLANG_GENERATE_CAPABILITY, true)
             .unwrap();
         let (_tx, rx) = tokio::sync::watch::channel(worker_configs(key, &[Some(true), None]));
-        let crate::PromptFormatter::OAI(formatter) =
-            crate::prompt::prompt_formatter_from_mdc(&mdc).unwrap();
         let tokenizer = mdc.tokenizer().unwrap();
-        let preprocessor = OpenAIPreprocessor::new_with_parts_and_runtime_configs(
-            mdc, formatter, tokenizer, None, rx,
-        )
-        .unwrap();
+        let preprocessor =
+            OpenAIPreprocessor::new_with_model_formatter(mdc, tokenizer, None, Some(rx)).unwrap();
 
         let mut budgeted = preprocessed_request();
         budgeted.require_reasoning = true;

@@ -13,6 +13,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use dynamo_kv_router::KvRouterConfig;
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
@@ -285,6 +286,66 @@ async fn the_gate_holds_turns_without_a_queue_threshold() {
 
     harness.finish("a2");
     cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn retention_timer_releases_a_held_turn_early_only_after_single_choice_stop() {
+    enum ReplyOutcome {
+        Unknown,
+        SingleChoiceStop,
+        Other,
+        ToolCall,
+    }
+
+    for (configured, outcome, releases_early) in [
+        (true, ReplyOutcome::SingleChoiceStop, true),
+        (true, ReplyOutcome::ToolCall, false),
+        (true, ReplyOutcome::Other, false),
+        (true, ReplyOutcome::Unknown, false),
+        (false, ReplyOutcome::SingleChoiceStop, false),
+    ] {
+        let mut parameters = String::from(
+            r#"
+    buffer_per_program: 100
+    resume_timeout_seconds: 600
+    session_retention_seconds: 120"#,
+        );
+        if configured {
+            parameters.push_str("\n    non_tool_retention_seconds: 5");
+        }
+        let (scheduler, cancel) = scheduler_with_policy(8, None, &parameters);
+        let mut harness = Harness {
+            scheduler,
+            lifecycles: HashMap::new(),
+        };
+        let mut a1 = harness.submit(turn("a1", "a", 200, false)).await;
+        assert_eq!(harness.admitted(&mut a1, 1).await, worker());
+        harness.finish("a1");
+        harness.settle_events().await;
+        let mut b1 = harness.submit(turn("b1", "b", 200, false)).await;
+        assert!(harness.still_held(&mut b1).await);
+
+        // Publish after Completed and after the gate holds B, as the frontend can do.
+        let progress = harness.lifecycles["a1"].progress_updater();
+        match outcome {
+            ReplyOutcome::SingleChoiceStop => progress.record_single_choice_stop(),
+            ReplyOutcome::Other => progress.record_reply_end(false),
+            ReplyOutcome::ToolCall => progress.record_reply_end(true),
+            ReplyOutcome::Unknown => {}
+        }
+
+        let one_second = Duration::from_secs(1);
+        tokio::time::advance(Duration::from_secs(5)).await;
+        if !releases_early {
+            assert!(tokio::time::timeout(one_second, b1.as_mut()).await.is_err());
+            tokio::time::advance(Duration::from_secs(114)).await;
+        }
+        // Wait for the gate's own timer. An admission barrier would also recheck the gate.
+        let admitted = tokio::time::timeout(one_second, b1).await.unwrap().unwrap();
+        assert_eq!(admitted.response.best_worker, worker());
+        harness.finish("b1");
+        cancel.cancel();
+    }
 }
 
 #[tokio::test]

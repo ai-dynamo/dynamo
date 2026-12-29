@@ -22,43 +22,42 @@ use dynamo_model_card::readiness::{ReadinessUnit, evaluate_readiness};
 use dynamo_router_protocol::worker_type::WorkerType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TopologyReadinessState {
+pub(crate) enum TopologyReadinessState {
     Ready,
     Unavailable,
     Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TopologyMember {
-    pub endpoint: EndpointId,
-    pub roles: Vec<WorkerRole>,
-    pub pool_id: Option<PoolId>,
+pub(crate) struct TopologyMember {
+    pub(crate) endpoint: EndpointId,
+    pub(crate) roles: Vec<WorkerRole>,
+    pub(crate) pool_id: Option<PoolId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AdapterReadiness {
-    pub model: CanonicalModelId,
-    pub state: TopologyReadinessState,
-    pub missing_roles: Vec<WorkerRole>,
+pub(crate) struct AdapterReadiness {
+    pub(crate) model: CanonicalModelId,
+    pub(crate) state: TopologyReadinessState,
+    pub(crate) missing_roles: Vec<WorkerRole>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TopologyEntry {
-    pub namespace: String,
-    pub model: CanonicalModelId,
-    pub state: TopologyReadinessState,
-    pub present_roles: Vec<WorkerRole>,
-    pub missing_roles: Vec<WorkerRole>,
-    pub members: Vec<TopologyMember>,
-    pub duplicate_role_endpoints: Vec<WorkerRole>,
-    pub legacy_fallback_active: bool,
-    pub adapters: Vec<AdapterReadiness>,
+pub(crate) struct TopologyEntry {
+    pub(crate) namespace: String,
+    pub(crate) model: CanonicalModelId,
+    pub(crate) state: TopologyReadinessState,
+    pub(crate) present_roles: Vec<WorkerRole>,
+    pub(crate) missing_roles: Vec<WorkerRole>,
+    pub(crate) members: Vec<TopologyMember>,
+    pub(crate) duplicate_role_endpoints: Vec<WorkerRole>,
+    pub(crate) adapters: Vec<AdapterReadiness>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TopologySnapshot {
-    pub revision: u64,
-    pub entries: Vec<TopologyEntry>,
+pub(crate) struct TopologySnapshot {
+    pub(crate) revision: u64,
+    pub(crate) entries: Vec<TopologyEntry>,
 }
 
 #[derive(Default)]
@@ -353,8 +352,13 @@ fn derive_topology(
                     sorted_worker_roles(evaluation.missing)
                 },
                 members: group.members,
-                duplicate_role_endpoints: sorted_worker_roles(evaluation.ambiguous),
-                legacy_fallback_active: evaluation.has_legacy,
+                duplicate_role_endpoints: sorted_worker_roles(
+                    evaluation
+                        .ambiguous
+                        .into_iter()
+                        .filter(|role| matches!(role, WorkerType::Prefill | WorkerType::Decode))
+                        .collect(),
+                ),
                 adapters,
             }
         })
@@ -530,8 +534,11 @@ mod tests {
             generation: 1,
             domain: Some(domain),
             namespace: endpoint.namespace,
-            registrations: vec![CanonicalModelRegistration::new(
-                model(canonical_model),
+            registrations: vec![CanonicalModelRegistration::with_target(
+                model(canonical_model).clone(),
+                ModelTarget::Base {
+                    base_model: model(canonical_model),
+                },
                 Vec::new(),
             )],
             models: vec![canonical_model.to_string()],
@@ -937,7 +944,7 @@ mod tests {
         ]);
         let complete_catalog = catalog(&view, 1);
         let catalog_without_encode = PoolCatalogSnapshot::new(
-            complete_catalog.identity(),
+            PoolRelayIdentity::new(7, 11),
             complete_catalog.revision(),
             complete_catalog
                 .pools()
@@ -1130,7 +1137,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_fallback_bypasses_the_ambiguity_gate() {
+    fn untyped_card_does_not_hide_duplicate_roles() {
         let view = view(vec![
             endpoint("production.old-a.generate", "llama", 1, None, Vec::new()),
             endpoint(
@@ -1153,11 +1160,10 @@ mod tests {
         let snapshot = publisher.snapshot();
         let topology = entry(&snapshot, "llama");
 
-        assert_eq!(topology.state, TopologyReadinessState::Ready);
-        assert!(topology.legacy_fallback_active);
-        // The core COMPAT branch does not evaluate ambiguity for legacy namespaces,
-        // so the fact list stays empty rather than reporting the duplicate prefill.
-        assert!(topology.duplicate_role_endpoints.is_empty());
+        assert_eq!(topology.state, TopologyReadinessState::Unavailable);
+        // The untyped-only gate is covered by `mixed_and_untyped_only_topologies_are_unavailable`;
+        // this checks that an untyped card does not skip the ambiguity evaluation.
+        assert_eq!(topology.duplicate_role_endpoints, vec![WorkerRole::Prefill]);
     }
 
     #[test]
@@ -1198,7 +1204,7 @@ mod tests {
         let topology = entry(&snapshot, "llama");
 
         assert_eq!(topology.state, TopologyReadinessState::Unavailable);
-        assert_eq!(topology.duplicate_role_endpoints, [WorkerRole::Encode]);
+        assert!(topology.duplicate_role_endpoints.is_empty());
     }
 
     #[test]
@@ -1273,7 +1279,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_and_legacy_only_topologies_follow_core_fallback() {
+    fn mixed_and_untyped_only_topologies_are_unavailable() {
         let mixed = view(vec![
             endpoint("production.legacy.generate", "llama", 1, None, Vec::new()),
             endpoint(
@@ -1297,9 +1303,8 @@ mod tests {
         );
         let snapshot = mixed_publisher.snapshot();
         let topology = entry(&snapshot, "llama");
-        assert_eq!(topology.state, TopologyReadinessState::Ready);
-        assert!(topology.legacy_fallback_active);
-        assert!(topology.missing_roles.is_empty());
+        assert_eq!(topology.state, TopologyReadinessState::Unavailable);
+        assert_eq!(topology.missing_roles, vec![WorkerRole::Decode]);
 
         let legacy = view(vec![endpoint(
             "production.legacy.generate",
@@ -1312,8 +1317,7 @@ mod tests {
         publish_live(&publisher, &legacy);
         let snapshot = publisher.snapshot();
         let topology = entry(&snapshot, "mistral");
-        assert_eq!(topology.state, TopologyReadinessState::Ready);
-        assert!(topology.legacy_fallback_active);
+        assert_eq!(topology.state, TopologyReadinessState::Unavailable);
     }
 
     #[test]

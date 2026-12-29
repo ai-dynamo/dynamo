@@ -3,6 +3,10 @@
 
 //! Thin client for TensorRT-LLM's OpenEngine gRPC services (`openengine.v1`).
 
+use prost_types_v14 as prost_types;
+use tonic_health_v14 as tonic_health;
+use tonic_v14 as tonic;
+
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -13,9 +17,8 @@ use sha2::Sha256;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use dynamo_backend_common::error::connection_timeout;
-use dynamo_backend_common::transport::{
-    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig,
-};
+use dynamo_backend_common::transport::v14::{GrpcChannelPool, is_broken_stream, response_status};
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
 use tonic::transport::Channel;
 use tonic_health::pb::health_check_response::ServingStatus;
@@ -24,9 +27,8 @@ use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
 pub(crate) use dynamo_backend_common::error::{
     engine_shutdown, invalid_argument, stream_incomplete,
 };
-pub(crate) use dynamo_backend_common::transport::{
-    cancelled, status_to_dynamo, stream_status_to_dynamo,
-};
+pub(crate) use dynamo_backend_common::transport::cancelled;
+pub(crate) use dynamo_backend_common::transport::v14::{status_to_dynamo, stream_status_to_dynamo};
 
 use crate::convert::TokenIdsPrompt;
 use crate::proto as pb;
@@ -46,11 +48,13 @@ const ENCODER_RELEASE_RETRY_DELAY: Duration = Duration::from_millis(50);
 pub async fn generate_stream(
     channel: Channel,
     request: tonic::Request<pb::GenerateRequest>,
+    max_message_size: usize,
 ) -> Result<tonic::Response<tonic::Streaming<pb::GenerateResponse>>, tonic::Status> {
-    dynamo_backend_common::transport::generate_stream::<TokenIdsPrompt, _>(
+    dynamo_backend_common::transport::v14::generate_stream::<TokenIdsPrompt, _>(
         channel,
         request,
         "/openengine.v1.Inference/Generate",
+        max_message_size,
     )
     .await
 }
@@ -146,17 +150,23 @@ impl TrtllmClient {
         self.pool.next_channel()
     }
 
+    fn encoder_response_limit(&self) -> usize {
+        // Leave room for the request ID and protobuf envelope, not image payloads.
+        self.pool
+            .max_message_size()
+            .min(crate::encoder_handoff::MAX_ENCODER_HANDOFF_BYTES * 2)
+    }
+
     fn encoder(&self) -> EncoderClient<Channel> {
         EncoderClient::new(self.pool.next_channel())
-            // Leave room for the request ID and protobuf envelope, not image payloads.
-            .max_decoding_message_size(crate::encoder_handoff::MAX_ENCODER_HANDOFF_BYTES * 2)
-            .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
+            .max_decoding_message_size(self.encoder_response_limit())
+            .max_encoding_message_size(self.pool.max_message_size())
     }
 
     fn control(&self) -> ControlClient<Channel> {
         ControlClient::new(self.pool.next_channel())
-            .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
-            .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
+            .max_decoding_message_size(self.pool.max_message_size())
+            .max_encoding_message_size(self.pool.max_message_size())
     }
 
     pub(crate) async fn generate(
@@ -218,7 +228,7 @@ impl TrtllmClient {
                     .map_err(|_| invalid_argument("invalid affinity signature"))?,
             );
         }
-        generate_stream(self.pool.next_channel(), rpc)
+        generate_stream(self.pool.next_channel(), rpc, self.pool.max_message_size())
             .await
             .map(tonic::Response::into_inner)
             .map_err(|status| stream_status_to_dynamo("Generate", status))
@@ -435,11 +445,17 @@ impl TrtllmClient {
         &self,
         request: pb::EncodeRequest,
     ) -> Result<pb::EncodeResponse, DynamoError> {
+        self.pool.check_request_size(&request)?;
         self.encoder()
             .encode(request)
             .await
             .map(tonic::Response::into_inner)
-            .map_err(|status| stream_status_to_dynamo("Encode", status))
+            .map_err(|status| {
+                stream_status_to_dynamo(
+                    "Encode",
+                    response_status(status, self.encoder_response_limit()),
+                )
+            })
     }
 
     pub(crate) async fn release_encoder_handoff(
@@ -465,7 +481,7 @@ impl TrtllmClient {
                         && (matches!(
                             status.code(),
                             tonic::Code::Unavailable | tonic::Code::DeadlineExceeded
-                        ) || dynamo_backend_common::transport::is_broken_stream(&status)) =>
+                        ) || is_broken_stream(&status)) =>
                 {
                     attempt += 1;
                     sleep_until((Instant::now() + ENCODER_RELEASE_RETRY_DELAY).min(deadline)).await;

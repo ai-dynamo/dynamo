@@ -4,7 +4,7 @@
 //! Protocol types for SGLang-compatible cross-encoder reranking at
 //! `POST /v1/rerank`.
 
-use dynamo_runtime::protocols::annotated::AnnotationsProvider;
+use dynamo_error::annotated::AnnotationsProvider;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use validator::Validate;

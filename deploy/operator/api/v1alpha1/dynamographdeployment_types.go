@@ -341,8 +341,7 @@ type ServiceReplicaStatus struct {
 	// +optional
 	RuntimeComponentName string `json:"runtimeComponentName,omitempty"`
 
-	// GPUPowerLimitWatts is the effective per-GPU power limit propagated to the
-	// component's Pods. Omission means no power limit is configured.
+	// GPUPowerLimitWatts is the per-GPU power limit from workload template annotations, when present.
 	// +optional
 	// +kubebuilder:validation:Minimum=1
 	GPUPowerLimitWatts *int64 `json:"gpuPowerLimitWatts,omitempty"`

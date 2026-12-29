@@ -10,7 +10,6 @@ use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 pub use dynamo_kv_hints::{
     KV_HINT_TRANSFER_CAPABILITY_KEY, KvHint, KvHintAction, KvSourceLocationsPayload,
 };
-use dynamo_lora::runtime::RuntimeLoraSourceUri;
 use dynamo_router_protocol::worker::WorkerId;
 use dynamo_scheduler::host::{RouterConfigOverride, RoutingConstraints};
 use serde::{Deserialize, Serialize};
@@ -69,17 +68,9 @@ pub struct RoutingHints {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lora_name: Option<String>,
 
-    /// Canonical base model for a request-time LoRA adapter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_model_name: Option<String>,
-
-    /// Opaque source URI sent only to the selected worker.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lora_source_uri: Option<RuntimeLoraSourceUri>,
-
-    /// Request-time LoRA resolver protocol version.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lora_resolution_version: Option<u16>,
+    /// Resolver metadata retains its existing flat wire keys.
+    #[serde(flatten, default)]
+    pub runtime_lora: super::lora::RuntimeLoraHints,
 
     /// Cache namespace for request-scoped KV cache isolation.
     #[serde(
@@ -242,8 +233,8 @@ pub struct AgentContext {
 
     /// Causal trigger that produced the request, derived from inbound request content.
     #[builder(default, setter(strip_option))]
-    // Optional for v1.2/v1.3 payloads during the v1.4/v1.5 N-2 window.
-    // TODO(v1.6): Make required after v1.3 falls outside the N-2 window.
+    // Frontends through v1.8 omit this on routes that do not classify the request body.
+    // TODO(v1.11): Make required after v1.8 falls outside the N-2 window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_trigger: Option<InputTrigger>,
 }
@@ -444,10 +435,12 @@ pub struct PreprocessedRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_embeds: Option<String>,
 
-    // Multimodal data
-    #[builder(default)]
+    /// Multimodal data. Behind `Arc`, like `token_ids`, so a clone of the request (each
+    /// migration attempt gets one) shares inline media that can be megabytes; a path that
+    /// changes it uses `Arc::make_mut`.
+    #[builder(default, setter(custom))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub multi_modal_data: Option<MultimodalDataMap>,
+    pub multi_modal_data: Option<Arc<MultimodalDataMap>>,
 
     /// User-provided backend cache identities aligned with `multi_modal_data`.
     #[builder(default)]
@@ -649,9 +642,7 @@ pub struct PreprocessedRequest {
 /// worker decodes the blob through rmp-serde's `deserialize_seq`, one token per
 /// byte, with no error.
 static TOKEN_IDS_AS_BYTES: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-    dynamo_runtime::config::env_is_truthy(
-        dynamo_runtime::config::environment_names::request_plane::DYN_TOKEN_IDS_AS_BYTES,
-    )
+    dynamo_truthy::env_is_truthy(dynamo_env_names::request_plane::DYN_TOKEN_IDS_AS_BYTES)
 });
 
 /// Readers decode the packed form as signed int32 (the engines' token type), so
@@ -768,6 +759,13 @@ impl std::fmt::Debug for PreprocessedRequest {
             .field("output_options", &self.output_options)
             .field("extra_args", &"[REDACTED]")
             .finish_non_exhaustive()
+    }
+}
+
+impl PreprocessedRequestBuilder {
+    pub fn multi_modal_data(&mut self, media: Option<MultimodalDataMap>) -> &mut Self {
+        self.multi_modal_data = Some(media.map(Arc::new));
+        self
     }
 }
 
@@ -1086,42 +1084,6 @@ mod tests {
     }
 
     #[test]
-    fn worker_extension_numbers_remain_native_for_independent_receivers() {
-        use dynamo_runtime::pipeline::network::RequestPlanePayloadCodec;
-        #[derive(Deserialize)]
-        struct BackendSettings {
-            temperature: f64,
-            ranks: Vec<u64>,
-        }
-        #[derive(Deserialize)]
-        struct BackendRequest {
-            extra_args: BackendSettings,
-        }
-        let request: PreprocessedRequest = serde_json::from_value(serde_json::json!({
-            "model": "m", "token_ids": [1, 2, 3], "stop_conditions": {},
-            "sampling_options": {}, "output_options": {},
-            "extra_args": {"temperature": 0.7, "ranks": [0, 5]}
-        }))
-        .unwrap();
-        for codec in [
-            RequestPlanePayloadCodec::Json,
-            RequestPlanePayloadCodec::Msgpack,
-        ] {
-            let received: BackendRequest = codec.decode(&codec.encode(&request).unwrap()).unwrap();
-            assert_eq!(received.extra_args.temperature, 0.7);
-            assert_eq!(received.extra_args.ranks, vec![0, 5]);
-        }
-    }
-
-    #[test]
-    fn packed_token_ids_deserialize_from_msgpack_bytes() {
-        let ids = vec![0u32, 1, 128_000, i32::MAX as u32];
-        let payload = rmp_serde::to_vec_named(&PackedTokenIds(&le_bytes(&ids))).unwrap();
-        let decoded: TokenIdsOnly = rmp_serde::from_slice(&payload).unwrap();
-        assert_eq!(*decoded.token_ids, ids);
-    }
-
-    #[test]
     fn packed_token_ids_reject_odd_byte_length() {
         let payload = rmp_serde::to_vec_named(&PackedTokenIds(&[1, 0, 0])).unwrap();
         assert!(rmp_serde::from_slice::<TokenIdsOnly>(&payload).is_err());
@@ -1257,6 +1219,39 @@ mod tests {
 
         let decoded: PreprocessedRequest = serde_json::from_str(&json).expect("deserializes");
         assert_eq!(decoded.token_ids.as_slice(), &[11, 22, 33]);
+    }
+
+    #[test]
+    fn shared_media_is_compatible_with_legacy_readers_and_writers() {
+        // The request as a peer reads and writes it without the shared field.
+        #[derive(Serialize, Deserialize)]
+        struct Legacy {
+            token_ids: Vec<TokenIdType>,
+            multi_modal_data: Option<MultimodalDataMap>,
+        }
+        const INLINE: &str = "data:image/jpeg;base64,/9j/AA==";
+        let wire = serde_json::json!({"image_url": [{"Url": INLINE}]});
+        let legacy = Legacy {
+            token_ids: vec![1],
+            multi_modal_data: Some(MultimodalDataMap::from([(
+                "image_url".to_string(),
+                vec![MultimodalData::RawUrl(INLINE.to_string())],
+            )])),
+        };
+
+        let json = serde_json::to_vec(&legacy).unwrap();
+        let current: PreprocessedRequest = serde_json::from_slice(&json).unwrap();
+        assert!(current.multi_modal_data.is_some());
+        let back: Legacy = serde_json::from_slice(&serde_json::to_vec(&current).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&back.multi_modal_data).unwrap(), wire);
+
+        // Named MessagePack is the default request codec.
+        let packed = rmp_serde::to_vec_named(&legacy).unwrap();
+        let current: PreprocessedRequest = rmp_serde::from_slice(&packed).unwrap();
+        assert!(current.multi_modal_data.is_some());
+        let packed = rmp_serde::to_vec_named(&current).unwrap();
+        let back: Legacy = rmp_serde::from_slice(&packed).unwrap();
+        assert_eq!(serde_json::to_value(&back.multi_modal_data).unwrap(), wire);
     }
 
     #[test]
@@ -1558,7 +1553,8 @@ mod tests {
     }
 
     #[test]
-    fn agent_context_accepts_missing_input_trigger() {
+    fn agent_context_input_trigger_wire_compatibility() {
+        // Frontends through v1.8 send no trigger on native `/generate`.
         let context: AgentContext = serde_json::from_str(r#"{"session_id":"root"}"#).unwrap();
         assert_eq!(context.input_trigger, None);
     }

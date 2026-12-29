@@ -43,8 +43,10 @@ anyhow = { workspace = true }
 arc-swap = "1.9.1"
 async-stream = { workspace = true }
 async-trait = { workspace = true }
+dashmap = { workspace = true }
 dynamo-protocols = { workspace = true }
 futures = { workspace = true }
+lru = { workspace = true }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }
 rand = { workspace = true }
@@ -67,11 +69,6 @@ rstest = "0.18.2"
 serial_test = "3"
 temp-env = { version = "0.3.6", features = ["async_closure"] }
 tempfile = { workspace = true }
-tokenizers = { version = "0.23.2", default-features = false, features = [
-  "onig",
-  "esaxx_fast",
-  "rustls-tls",
-] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true }
 tracing-subscriber = { workspace = true }

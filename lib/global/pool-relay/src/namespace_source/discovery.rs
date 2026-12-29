@@ -19,13 +19,16 @@ use tokio_util::sync::CancellationToken;
 /// rather than arbitrated per namespace.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PoolRelayDiscoveryConfig {
+    /// Namespaces to watch. Ignored when `watch_all` is set.
     pub namespaces: Vec<String>,
+    /// Endpoint name prefixes to include within the watched namespaces.
     pub endpoint_prefixes: Vec<String>,
+    /// Watch every namespace instead of an explicit list.
     pub watch_all: bool,
 }
 
 impl PoolRelayDiscoveryConfig {
-    pub fn validate(&self) -> anyhow::Result<()> {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.watch_all || !self.namespaces.is_empty(),
             "Pool Relay requires at least one discovery namespace or explicit watch_all"
@@ -101,7 +104,7 @@ impl PoolRelayDiscoveryConfig {
 }
 
 pub(crate) struct DiscoveryNamespaces {
-    pub config: PoolRelayDiscoveryConfig,
+    pub(crate) config: PoolRelayDiscoveryConfig,
 }
 
 impl NamespaceSource for DiscoveryNamespaces {

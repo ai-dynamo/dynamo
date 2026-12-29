@@ -97,6 +97,28 @@ async def _collect_handler_chunks(responses):
     return chunks, handler
 
 
+@pytest.mark.asyncio
+@pytest.mark.core
+async def test_generate_tokens_reports_repetition_finish_as_stop():
+    # The frontend's FinishReason has no "repetition"; it would fail the response.
+    responses = [
+        _request_output(
+            [
+                _output(
+                    [7, 7, 7, 7],
+                    finish_reason="repetition",
+                    stop_reason="repetition_detected",
+                )
+            ]
+        )
+    ]
+
+    chunks, _ = await _collect_handler_chunks(responses)
+
+    assert chunks[-1]["finish_reason"] == "stop"
+    assert chunks[-1]["token_ids"] == [7, 7, 7, 7]
+
+
 def test_build_sampling_params_forces_delta_token_mode():
     request = {
         "token_ids": [1, 2, 3],

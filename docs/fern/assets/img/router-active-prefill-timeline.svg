@@ -1,0 +1,113 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 588" class="dyo" role="img" aria-labelledby="dyo-title dyo-desc">
+<title id="dyo-title">How the AIS prefill load model decays active prefill load</title>
+<desc id="dyo-desc">Illustrative example with equal rates. At dispatch, a worker has two active prefills: A, modeled at 8 ms and 80 tokens, and B, modeled at 6 ms and 60 tokens, 14 ms in total. At t = 8 ms A emits its first token, is removed, and B becomes the anchor. At t = 10 ms, 10 ms of the 14 ms modeled backlog has elapsed, so 4 ms of B remain. The router&#x27;s active_prefill_tokens signal falls continuously from 140 to 0 over 14 ms with the AIS model; with the default model it stays at 140 until A&#x27;s first token at 8 ms, then 60 until B&#x27;s at 14 ms. Steps: add the request with its effective prompt tokens and predicted prefill duration; decay from the oldest anchor, letting elapsed time spill into later modeled work; on first token, remove the prompt load and make the next active prefill the anchor.</desc>
+<style>.dyo{--dyo-text:#202020;--dyo-muted:#717171;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#4E7A00;--dyo-gfill:#F7FAEF;--dyo-nfill:#FAFAFA;--dyo-nstroke:#202020;--dyo-sfill:#F7FAEF;--dyo-hover:#E8F2D2;--dyo-pick:#E3F0C4;--dyo-faint:#D9D9D9;}@media (prefers-color-scheme: dark){.dyo{--dyo-text:#E6E6E6;--dyo-muted:#A0A0A0;--dyo-dash:#8a8a8a;--dyo-green:#76B900;--dyo-gtext:#9FD62B;--dyo-gfill:#1F2A12;--dyo-nfill:#1A1A1A;--dyo-nstroke:#E6E6E6;--dyo-sfill:#1F2A12;--dyo-hover:#2C3B19;--dyo-pick:#34481A;--dyo-faint:#4A4A4A;}}
+.dyo{font-family:Inter,system-ui,sans-serif;}
+.dyo rect,.dyo polyline,.dyo path,.dyo polygon,.dyo line{fill:none;}
+.dyo .dyo-gbox{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-gbox-strong{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-pick{fill:var(--dyo-pick);stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-nbox{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-shadow{fill:var(--dyo-sfill);stroke:var(--dyo-green);stroke-width:1;}
+.dyo .dyo-nshadow{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1;}
+.dyo .dyo-container{fill:none;stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-group{fill:none;stroke:var(--dyo-faint);stroke-width:1.5;stroke-dasharray:2 5;stroke-linecap:round;}
+.dyo .dyo-pool{fill:none;stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo .dyo-bar{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-chip{fill:none;stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-chip-core{fill:var(--dyo-green);}
+.dyo .dyo-icon{fill:none;stroke:var(--dyo-muted);stroke-width:2;}
+.dyo .dyo-lifeline{stroke:var(--dyo-faint);stroke-width:2;stroke-dasharray:4 6;}
+.dyo .dyo-activation{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-notebox{fill:var(--dyo-nfill);stroke:var(--dyo-faint);stroke-width:1.5;}
+.dyo .dyo-solid{stroke:var(--dyo-text);stroke-width:2;}
+.dyo .dyo-dash{stroke:var(--dyo-dash);stroke-width:2;stroke-dasharray:8 6;}
+.dyo .dyo-green{stroke:var(--dyo-green);stroke-width:2.5;}
+.dyo .dyo-plot{stroke:var(--dyo-green);stroke-width:4;}
+.dyo .dyo-plot-dash{stroke:var(--dyo-dash);stroke-width:3;stroke-dasharray:10 7;}
+.dyo .dyo-axis{stroke:var(--dyo-muted);stroke-width:1.5;}
+.dyo .dyo-mk-text{fill:var(--dyo-text);}
+.dyo .dyo-mk-muted{fill:var(--dyo-dash);}
+.dyo .dyo-mk-green{fill:var(--dyo-green);}
+.dyo .dyo-step{fill:var(--dyo-green);stroke:none;}
+.dyo .dyo-diamond{fill:var(--dyo-gfill);stroke:var(--dyo-green);stroke-width:1.5;}
+.dyo .dyo-terminal{fill:var(--dyo-nfill);stroke:var(--dyo-nstroke);stroke-width:1.5;}
+.dyo text{fill:var(--dyo-text);}
+.dyo .t-title{font-size:23.8px;font-weight:700;}
+.dyo .t-gtitle{font-size:23.8px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-name{font-size:21.4px;font-weight:700;}
+.dyo .t-gname{font-size:21.4px;font-weight:700;fill:var(--dyo-gtext);}
+.dyo .t-body{font-size:20.2px;}
+.dyo .t-sub{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-label-strong{font-size:19.0px;}
+.dyo .t-italic{font-size:19.0px;font-style:italic;fill:var(--dyo-muted);}
+.dyo .t-mono{font-size:19.0px;font-family:"JetBrains Mono",ui-monospace,Menlo,monospace;}
+.dyo .t-section{font-size:19.0px;font-weight:700;letter-spacing:0.06em;fill:var(--dyo-gtext);}
+.dyo .t-small{font-size:19.0px;fill:var(--dyo-muted);}
+.dyo .t-step{font-size:19.0px;font-weight:700;fill:#FFFFFF;}
+</style>
+<defs>
+<marker id="ah-solid" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-text"/></marker>
+<marker id="ah-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-muted"/></marker>
+<marker id="ah-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dyo-mk-green"/></marker>
+</defs>
+<g transform="scale(0.840000)">
+<rect x="20" y="20" width="600" height="400" rx="6" class="dyo-notebox"/>
+<text x="40" y="60" text-anchor="start" class="t-name">Modeled backlog</text>
+<text x="45" y="115" text-anchor="start" class="t-label-strong">At dispatch</text>
+<rect x="45" y="130" width="314.286" height="60" class="dyo-gbox"/>
+<text x="202.143" y="167" text-anchor="middle" class="t-label-strong">Prefill A · 8 ms · 80 tokens</text>
+<rect x="359.286" y="130" width="235.714" height="60" class="dyo-pool"/>
+<text x="477.143" y="167" text-anchor="middle" class="t-label-strong">B · 6 ms · 60 tokens</text>
+<polyline points="359.286,196 359.286,250" class="dyo-dash"/>
+<text x="351.286" y="228" text-anchor="end" class="t-italic">8 ms: A&#x27;s first token,</text>
+<text x="351.286" y="252" text-anchor="end" class="t-italic">B becomes the anchor</text>
+<text x="45" y="290" text-anchor="start" class="t-label-strong">At t = 10 ms</text>
+<rect x="45" y="305" width="392.857" height="60" class="dyo-notebox"/>
+<text x="241.429" y="342" text-anchor="middle" class="t-label">10 ms elapsed</text>
+<rect x="437.857" y="305" width="157.143" height="60" class="dyo-pool"/>
+<text x="516.429" y="342" text-anchor="middle" class="t-label-strong">B · 4 ms left</text>
+<polyline points="437.857,280 437.857,300" class="dyo-solid"/>
+<text x="437.857" y="274" text-anchor="middle" class="t-section">NOW</text>
+<text x="45" y="402" text-anchor="start" class="t-label-strong">14 ms modeled − 10 ms elapsed = 4 ms remaining</text>
+<rect x="640" y="20" width="340" height="400" rx="6" class="dyo-notebox"/>
+<text x="660" y="60" text-anchor="start" class="t-name">Router load signal</text>
+<text x="660" y="88" text-anchor="start" class="t-mono">active_prefill_tokens</text>
+<polyline points="710,120 710,300 960,300" class="dyo-axis"/>
+<text x="700" y="306" text-anchor="end" class="t-small">0</text>
+<text x="700" y="233.143" text-anchor="end" class="t-small">60</text>
+<text x="700" y="136" text-anchor="end" class="t-small">140</text>
+<text x="710" y="326" text-anchor="middle" class="t-small">0</text>
+<text x="847.143" y="326" text-anchor="middle" class="t-small">8</text>
+<text x="950" y="326" text-anchor="middle" class="t-small">14 ms</text>
+<polyline points="710,130 847.143,130 847.143,227.143 950,227.143 950,300" class="dyo-plot-dash"/>
+<polyline points="710,130 950,300" class="dyo-plot"/>
+<polyline points="660,355 700,355" class="dyo-plot"/>
+<text x="710" y="361" text-anchor="start" class="t-small">AIS: decays continuously</text>
+<polyline points="660,390 700,390" class="dyo-plot-dash"/>
+<text x="710" y="396" text-anchor="start" class="t-small">Default: full until first token</text>
+<rect x="20" y="450" width="960" height="210" rx="6" class="dyo-gbox"/>
+<circle cx="65" cy="500" r="17.8571" class="dyo-step"/>
+<text x="65" y="507.143" text-anchor="middle" class="t-step">1</text>
+<text x="95" y="507" text-anchor="start" class="t-name">Add request</text>
+<text x="95" y="545" text-anchor="start" class="t-sub">Charge effective prompt</text>
+<text x="95" y="572" text-anchor="start" class="t-sub">tokens and the predicted</text>
+<text x="95" y="599" text-anchor="start" class="t-sub">prefill duration.</text>
+<circle cx="385" cy="500" r="17.8571" class="dyo-step"/>
+<text x="385" y="507.143" text-anchor="middle" class="t-step">2</text>
+<text x="415" y="507" text-anchor="start" class="t-name">Observe</text>
+<text x="415" y="545" text-anchor="start" class="t-sub">Decay from the oldest</text>
+<text x="415" y="572" text-anchor="start" class="t-sub">anchor; elapsed time can</text>
+<text x="415" y="599" text-anchor="start" class="t-sub">spill into later work.</text>
+<circle cx="705" cy="500" r="17.8571" class="dyo-step"/>
+<text x="705" y="507.143" text-anchor="middle" class="t-step">3</text>
+<text x="735" y="507" text-anchor="start" class="t-name">First token</text>
+<text x="735" y="545" text-anchor="start" class="t-sub">Remove prompt load; the</text>
+<text x="735" y="572" text-anchor="start" class="t-sub">next active prefill</text>
+<text x="735" y="599" text-anchor="start" class="t-sub">becomes the anchor.</text>
+<text x="20" y="690" text-anchor="start" class="t-small">Illustrative equal-rate example. AIS changes router accounting only, not engine batching.</text>
+</g>
+</svg>

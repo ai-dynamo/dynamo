@@ -202,7 +202,7 @@ const testCases = [
     desc: 'common sidecar source avoids unrelated build and E2E filters'
   },
   {
-    file: 'lib/backends/trtllm/proto/openengine/v1/generation.proto',
+    file: 'lib/backends/triton/proto/model_config.proto',
     expect: { sidecar: true, rust: true, core: false, frontend: false, vllm: false, sglang: false, trtllm: false },
     desc: 'sidecar proto contracts trigger Rust checks without backend E2E'
   },
@@ -250,6 +250,16 @@ const testCases = [
     file: 'lib/sidecar/vllm/deploy/agg.yaml',
     expect: { sidecar: true, rust: false, core: false, frontend: false, vllm: false, sglang: false, trtllm: false },
     desc: 'sidecar deployment config avoids Rust and E2E checks'
+  },
+  {
+    file: 'lib/sidecar/trtllm/launch/disagg_multimodal_e_pd.sh',
+    expect: { sidecar: true, rust: true, core: false, frontend: false, vllm: false, sglang: false, trtllm: false },
+    desc: 'the EPD launcher is compiled into the sidecar testkit schema-release parity test'
+  },
+  {
+    file: 'lib/sidecar/trtllm/launch/disagg_multimodal_e_p_d.sh',
+    expect: { sidecar: true, rust: false, core: false, frontend: false, vllm: false, sglang: false, trtllm: false },
+    desc: 'other sidecar launchers stay out of the Rust checks'
   },
   {
     file: 'lib/sidecar/README.md',
@@ -385,8 +395,23 @@ const testCases = [
   },
   {
     file: 'deploy/global-discovery-mcs/docs/api.md',
-    expect: { global_discovery_mcs: false, ignore: true },
+    expect: { global_discovery_mcs: false, global_discovery_mcs_image: false, ignore: true },
     desc: 'MCS documentation alone skips the MCS checks'
+  },
+  {
+    file: 'deploy/global-discovery-mcs/Dockerfile',
+    expect: { global_discovery_mcs: true, global_discovery_mcs_image: true },
+    desc: 'MCS Dockerfile triggers the module checks and the image build'
+  },
+  {
+    file: 'container/compliance/policy/licenses.toml',
+    expect: { global_discovery_mcs: false, global_discovery_mcs_image: true },
+    desc: 'compliance policy changes build the MCS image without the module checks'
+  },
+  {
+    file: 'deploy/helm/charts/global-discovery-mcs/values.yaml',
+    expect: { global_discovery_mcs: true, global_discovery_mcs_image: false },
+    desc: 'MCS chart changes skip the image build'
   },
 
   // Framework snapshot lifecycle: backend filter + that framework's checkpoint filter
