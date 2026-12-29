@@ -12,6 +12,7 @@ use dynamo_backend_common::{
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic_v14::{Request, Response, transport::Server};
 
@@ -22,6 +23,7 @@ struct Mock {
     healthy: Arc<AtomicBool>,
     health_unimplemented: bool,
     server_info_unavailable: Arc<AtomicBool>,
+    server_info_failed: Arc<Notify>,
     model_unavailable_once: Arc<AtomicBool>,
     extra_model: bool,
     generate_error: Option<Status>,
@@ -30,6 +32,7 @@ struct Mock {
     reported_prompt_tokens: Option<u32>,
     abort: Arc<Mutex<Option<pb::AbortRequest>>>,
     telemetry: bool,
+    empty_load: bool,
 }
 
 #[async_trait::async_trait]
@@ -84,6 +87,7 @@ impl pb::control_server::Control for Mock {
         _: Request<pb::GetServerInfoRequest>,
     ) -> Result<Response<pb::ServerInfo>, Status> {
         if self.server_info_unavailable.load(Ordering::Relaxed) {
+            self.server_info_failed.notify_one();
             return Err(Status::unavailable("mock server is unavailable"));
         }
         Ok(Response::new(pb::ServerInfo {
@@ -123,6 +127,9 @@ impl pb::control_server::Control for Mock {
         &self,
         request: Request<pb::GetLoadRequest>,
     ) -> Result<Response<pb::LoadInfo>, Status> {
+        if self.empty_load {
+            return Ok(Response::new(pb::LoadInfo::default()));
+        }
         if !self.telemetry {
             return Err(Status::unimplemented("GetLoad"));
         }
@@ -643,6 +650,25 @@ async fn server_info_probes_detect_engine_loss_without_health_or_load() {
         .await
         .expect("fallback probe detects engine loss");
     assert!(error.to_string().contains("liveness check failed"));
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn server_info_is_probed_when_get_load_returns_no_ranks() {
+    let mock = Mock {
+        health_unimplemented: true,
+        empty_load: true,
+        ..Default::default()
+    };
+    let endpoint = serve(mock.clone()).await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    assert!(engine.readiness().is_none());
+    assert!(engine.connected().unwrap().load_ranks.is_empty());
+    mock.server_info_unavailable.store(true, Ordering::Relaxed);
+    timeout(Duration::from_secs(5), mock.server_info_failed.notified())
+        .await
+        .expect("GetServerInfo probe runs without load ranks");
     engine.cleanup().await.unwrap();
 }
 

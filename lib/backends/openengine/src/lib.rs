@@ -222,7 +222,7 @@ impl OpenEngine {
             )?;
             Some(rx)
         } else {
-            if load_ranks.is_none() {
+            if load_ranks.is_empty() {
                 telemetry::spawn(
                     &self.tasks,
                     &self.shutdown,
@@ -239,7 +239,7 @@ impl OpenEngine {
             pool,
             config,
             kv_ranks,
-            load_ranks: load_ranks.unwrap_or_default(),
+            load_ranks,
             max_tokens: model.max_output_tokens,
             readiness,
             reasoning_parser: parser_name(model.reasoning_parser),

@@ -143,12 +143,9 @@ fn snapshots(load: pb::LoadInfo) -> Result<BTreeMap<u32, ComponentSnapshot>, Dyn
     Ok(result)
 }
 
-pub(super) async fn load_ranks(
-    pool: &Client,
-    rank_count: u32,
-) -> Result<Option<Vec<u32>>, DynamoError> {
+pub(super) async fn load_ranks(pool: &Client, rank_count: u32) -> Result<Vec<u32>, DynamoError> {
     let Some(sample) = load(pool).await? else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     if sample.ranks.is_empty()
         || sample
@@ -156,7 +153,7 @@ pub(super) async fn load_ranks(
             .iter()
             .all(|rank| rank.total_kv_blocks.unwrap_or(0) == 0)
     {
-        return Ok(Some(Vec::new()));
+        return Ok(Vec::new());
     }
     let ranks: Vec<_> = snapshots(sample)?.into_keys().collect();
     if ranks.iter().copied().ne(0..rank_count) {
@@ -165,7 +162,7 @@ pub(super) async fn load_ranks(
             "GetLoad ranks do not match the advertised parallelism",
         ));
     }
-    Ok(Some(ranks))
+    Ok(ranks)
 }
 
 pub(super) fn metrics(
