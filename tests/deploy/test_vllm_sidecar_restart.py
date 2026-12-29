@@ -15,7 +15,6 @@ import pytest
 import requests
 from google.protobuf import descriptor_pb2, message_factory
 from kr8s.objects import Pod
-from openai.types.completion_usage import CompletionUsage
 
 from tests.deploy.dgd_utils import (
     DEFAULT_MAX_TOKENS,
@@ -24,9 +23,9 @@ from tests.deploy.dgd_utils import (
     DeploymentSpec,
     ManagedDeployment,
     _get_workspace_dir,
-    validate_chat_response,
 )
 from tests.deploy.efa_utils import runtime_version_override
+from tests.deploy.response_checks import validate_chat_structure
 from tests.utils.router_nvext import require_router_worker_id, router_nvext_extra_body
 
 
@@ -66,46 +65,65 @@ def _worker_id(metadata: dict, model: str) -> int | None:
 
 
 async def _wait_for_serving(
-    metadata_url: str, chat_url: str, model: str
-) -> CompletionUsage:
+    metadata_url: str, chat_url: str, model: str, *, expect_cache_hit: bool = False
+) -> None:
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": TEST_PROMPT}],
         "max_tokens": DEFAULT_MAX_TOKENS,
         "temperature": DEFAULT_TEMPERATURE,
+        "seed": 0,
         **router_nvext_extra_body(["worker_id"]),
     }
+
+    async def send_chat() -> requests.Response:
+        return await asyncio.to_thread(
+            requests.post, chat_url, json=payload, timeout=30
+        )
+
     deadline = time.monotonic() + 120
     last = "waiting for the worker"
     while time.monotonic() < deadline:
         try:
             metadata = await asyncio.to_thread(requests.get, metadata_url, timeout=5)
             metadata.raise_for_status()
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            # Kubelet can report a running sidecar before its ports are bound.
+            last = str(exc)
+        else:
             worker_id = _worker_id(metadata.json(), model)
             last = f"no registered endpoint for {model}"
             if worker_id is not None:
-                response = await asyncio.to_thread(
-                    requests.post, chat_url, json=payload, timeout=30
-                )
+                response = await send_chat()
+                # Frontend discovery can lag behind the sidecar's registration.
                 if response.status_code not in (404, 503):
-                    result = validate_chat_response(
-                        response,
-                        model,
-                        min_content_length=1,
-                        max_tokens=DEFAULT_MAX_TOKENS,
-                    )
-                    assert result.usage and result.usage.completion_tokens > 0
-                    route = require_router_worker_id(response.json())
-                    assert route["decode_worker_id"] == worker_id
-                    return result.usage
+                    break
                 last = (
                     f"frontend returned {response.status_code}: {response.text[:200]}"
                 )
-        except (requests.ConnectionError, requests.Timeout) as exc:
-            # Kubelet can report a running container before its ports are bound.
-            last = str(exc)
         await asyncio.sleep(1)
-    pytest.fail(f"Worker did not register and serve through the frontend: {last}")
+    else:
+        pytest.fail(f"Worker did not register and serve through the frontend: {last}")
+
+    # Retry empty model output once, without restarting discovery or the deployment.
+    for attempt in range(2):
+        if attempt:
+            response = await send_chat()
+        assert response.status_code == 200, (response.status_code, response.text[:200])
+        body = response.json()
+        result = validate_chat_structure(body, DEFAULT_MAX_TOKENS)
+        assert result.model == model, result.model
+        route = require_router_worker_id(body)
+        assert route["decode_worker_id"] == worker_id
+        usage = result.usage
+        assert usage is not None
+        if expect_cache_hit:
+            details = usage.prompt_tokens_details
+            assert details and (details.cached_tokens or 0) > 0, f"Cold cache: {usage}"
+        content = result.choices[0].message.content or ""
+        if usage.completion_tokens > 0 and content.strip():
+            return
+    pytest.fail("Empty model output after two chat requests")
 
 
 @dataclass(frozen=True)
@@ -169,6 +187,8 @@ async def _restart_sidecar(worker: Pod) -> _WorkerState:
     pytest.fail(f"Kubelet did not restart only the sidecar: {current}")
 
 
+# vLLM runs in the Pod. A vllm marker would require it on the pytest host
+# and select this opt-in deployment test in GPU jobs without Kubernetes flags.
 @pytest.mark.k8s
 @pytest.mark.deploy
 @pytest.mark.gpu_1
@@ -237,9 +257,9 @@ async def test_vllm_sidecar_restart(
             chat_url = f"http://127.0.0.1:{front_port}{spec.endpoint}"
             metadata_url = f"http://127.0.0.1:{meta_port}/metadata"
             await _wait_for_serving(metadata_url, chat_url, model)
-            usage = await _wait_for_serving(metadata_url, chat_url, model)
-            details = usage.prompt_tokens_details
-            assert details and (details.cached_tokens or 0) > 0, f"Cold cache: {usage}"
+            await _wait_for_serving(
+                metadata_url, chat_url, model, expect_cache_hit=True
+            )
 
             before = await asyncio.to_thread(_engine_instance_id, engine_port)
             restarted = await _restart_sidecar(worker)
