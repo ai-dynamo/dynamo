@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 ## GLM-5.3-Flash benchmark
 
 [perf.yaml](perf.yaml) contains an AIPerf ConfigMap and a CPU-only Kubernetes
-Job for text trace replay against the SGLang recipes. It follows the
+Job for text trace replay against SGLang and vLLM. It follows the
 [Kimi-K3 benchmark](../../kimi-k3/perf/perf.yaml) configuration format and shares
 the agentic trace used by [GLM-5.2](../../glm-5.2/perf/README.md).
 
@@ -17,6 +17,60 @@ the trace at the same concurrency (default `64`). Results are saved on the
 `shared-model-cache` PVC. This workload measures text serving, including prefix
 reuse; it does not send images or video. Benchmark warmup is routed normally and
 does not guarantee that every worker receives a warmup request.
+
+## GB300 vLLM
+
+Deploy the [GB300 worker and frontend](../README.md#gb300-vllm-aggregated) and run the smoke test.
+The [GB300 overlay](../vllm/agg-gb300-agentic/perf/kustomization.yaml) reuses the AIPerf
+configuration in `perf.yaml` and selects the FP8 model, its pinned tokenizer revision,
+the GB300 frontend and a dedicated output directory.
+
+The GLM-specific image runs vLLM `0.28.1rc1.dev580+g385dce36b` with `ai-dynamo==1.4.1`. The vLLM worker uses standard decoding with no speculative tokens or simulated acceptance. AIPerf 0.13.0 streams chat requests with server token counts and `ignore_eos=true`. The benchmark warms up with 56 requests and then runs at concurrency 56. Concurrency 56 matches the GB200 SGLang reference workload.
+
+The agentic trace contains 3,541 records. The GLM input limit of 500,000 tokens excludes 48 records before replay. The 12,000-token output cap shortens 37 of the 3,493 retained requests. The error count covers only measured requests.
+
+The targets are TTFT p50 below 5,000 ms and AIPerf Gen TPS/user p50 of at least 50 tok/s. System throughput per GPU is aggregate output tok/s divided by four.
+
+| GPU | Worker | Concurrency | Valid | Errors | User output tok/s p50 | System output tok/s/GPU | TTFT p50 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GB300 | 1 × TP4 | 56 | 3493 | 0 | 27.68 | 342.81 | 405.83 |
+
+This run met the TTFT target but fell below the per-user throughput target at concurrency 56.
+
+Use a dedicated namespace for this deployment. Provide a writable
+`shared-model-cache` PVC for the tokenizer, trace and results. The helper and the
+CPU-only Job run on the frontend node so they can share a ReadWriteOnce volume.
+Reserve another 8 CPU cores and 32 GiB of memory for the Job. Run from the
+repository root with the same Kubernetes context and `NAMESPACE` as the deployment.
+
+```bash
+PERF=recipes/glm-5.3-flash/vllm/agg-gb300-agentic/perf
+TRACE=64k_400_90kv_agent_new_noschedule_short_15perc.jsonl
+git lfs pull --include="recipes/kimi-k2.6/perf/traces/$TRACE"
+kubectl apply -n "$NAMESPACE" -f "$PERF/helper.yaml"
+kubectl wait -n "$NAMESPACE" --for=condition=Ready pod/glm53-perf-helper --timeout=300s
+kubectl exec -n "$NAMESPACE" glm53-perf-helper -- mkdir -p /model-cache/traces
+kubectl cp -n "$NAMESPACE" "recipes/kimi-k2.6/perf/traces/$TRACE" "glm53-perf-helper:/model-cache/traces/$TRACE"
+kubectl exec -n "$NAMESPACE" glm53-perf-helper -- sha256sum "/model-cache/traces/$TRACE"
+```
+
+Check the SHA-256 against [Trace and load settings](#trace-and-load-settings).
+Submit the GB300 overlay once in place of the base Job.
+
+```bash
+kubectl apply -n "$NAMESPACE" -k recipes/glm-5.3-flash/vllm/agg-gb300-agentic/perf
+kubectl logs -n "$NAMESPACE" --pod-running-timeout=5m -f job/glm53-flash-bench
+kubectl wait -n "$NAMESPACE" --for=condition=Complete job/glm53-flash-bench --timeout=21600s
+```
+
+Copy the artifacts before cleanup. For a repeat run, set `ARTIFACT_DIR` to a
+fresh directory and reset the worker and frontend caches.
+
+```bash
+kubectl cp -n "$NAMESPACE" glm53-perf-helper:/model-cache/aiperf-artifacts/gb300-c56 ./gb300-vllm-c56
+kubectl delete -n "$NAMESPACE" -k "$PERF"
+kubectl delete -n "$NAMESPACE" -f "$PERF/helper.yaml"
+```
 
 ## Select a target
 

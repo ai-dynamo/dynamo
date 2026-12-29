@@ -224,20 +224,20 @@ its throughput directly with real-verification runs.
 
 This recipe references an upstream third-party vLLM container image. NVIDIA does not publish or distribute this image. Users should review the upstream image’s open-source license and codec terms before use or redistribution.
 
-Dynamo + vLLM deployment profiles for the GB200 and H200 agentic workload:
+Dynamo + vLLM deployment profiles for the GB200, GB300 and H200 agentic workload:
 
-|                          | GB200 Aggregated              | GB200 Disaggregated                         | H200 Aggregated             | H200 Disaggregated                      |
-| ------------------------ | ----------------------------- | ------------------------------------------- | --------------------------- | --------------------------------------- |
-| **GPU**                  | 4x GB200                      | 4x GB200 prefill + 4x GB200 decode          | 8x H200                     | 8x H200 prefill + 8x H200 decode        |
-| **Nodes**                | 1                             | 2                                           | 1                           | 2                                       |
-| **Mode**                 | Aggregated                    | Prefill/decode disaggregated                | Aggregated                  | Prefill/decode disaggregated            |
-| **Framework**            | vLLM                          | vLLM                                        | vLLM                        | vLLM                                    |
-| **Precision**            | FP8-quantized checkpoint + BF16 KV cache | FP8-quantized checkpoint + BF16 KV cache | FP8-quantized checkpoint + BF16 KV cache | FP8-quantized checkpoint + BF16 KV cache |
-| **Parallelism**          | TP4                           | TP4 prefill / TP4 decode                    | TP8                         | TP8 prefill / TP8 decode                |
-| **Routing**              | KV-aware                      | KV-aware                                    | Round-robin                 | KV-aware                                |
-| **Speculative decoding** | None                          | None                                        | MTP7                        | MTP7 on prefill and decode              |
-| **Context length**       | Up to 1,048,576               | Up to 1,048,576                             | Up to 1,048,576             | Up to 1,048,576                         |
-| **KV transfer**          | N/A                           | NIXL/UCX over TCP (MNNVL upgrade: see below) | N/A                         | NIXL with GPU buffers and RDMA resources |
+|                          | GB200 Aggregated              | GB300 Aggregated              | GB200 Disaggregated                         | H200 Aggregated             | H200 Disaggregated                      |
+| ------------------------ | ----------------------------- | ----------------------------- | ------------------------------------------- | --------------------------- | --------------------------------------- |
+| **GPU**                  | 4x GB200                      | 4x GB300                      | 4x GB200 prefill + 4x GB200 decode          | 8x H200                     | 8x H200 prefill + 8x H200 decode        |
+| **Nodes**                | 1                             | 1                             | 2                                           | 1                           | 2                                       |
+| **Mode**                 | Aggregated                    | Aggregated                    | Prefill/decode disaggregated                | Aggregated                  | Prefill/decode disaggregated            |
+| **Framework**            | vLLM                          | vLLM                          | vLLM                                        | vLLM                        | vLLM                                    |
+| **Precision**            | FP8-quantized checkpoint + BF16 KV cache | FP8-quantized checkpoint + BF16 KV cache | FP8-quantized checkpoint + BF16 KV cache | FP8-quantized checkpoint + BF16 KV cache | FP8-quantized checkpoint + BF16 KV cache |
+| **Parallelism**          | TP4                           | TP4                           | TP4 prefill / TP4 decode                    | TP8                         | TP8 prefill / TP8 decode                |
+| **Routing**              | KV-aware                      | KV-aware                      | KV-aware                                    | Round-robin                 | KV-aware                                |
+| **Speculative decoding** | None                          | None                          | None                                        | MTP7                        | MTP7 on prefill and decode              |
+| **Context length**       | Up to 1,048,576               | Up to 1,048,576               | Up to 1,048,576                             | Up to 1,048,576             | Up to 1,048,576                         |
+| **KV transfer**          | N/A                           | N/A                           | NIXL/UCX over TCP (MNNVL upgrade: see below) | N/A                         | NIXL with GPU buffers and RDMA resources |
 
 
 ### Supported features
@@ -253,7 +253,41 @@ Dynamo + vLLM deployment profiles for the GB200 and H200 agentic workload:
    GLA/KDA attention kernels. `ai-dynamo` is pip-installed at pod startup.
 3. **Hugging Face access** to `zai-org/GLM-5.3-Flash`.
 
+### GB300 vLLM aggregated
+
+Use one ARM64 node with four free GB300 GPUs connected by NVLink and labeled `nvidia.com/gpu.product=NVIDIA-GB300`. The TP4 worker requests 32 CPU cores and 640 GiB of host memory. The frontend requests 8 cores and 32 GiB. Both components tolerate GPU and ARM64 `NoSchedule` taints. The node must be able to pull `vllm/vllm-openai:glm53-flash` and reach PyPI and Hugging Face.
+
+An init container downloads the pinned FP8 checkpoint into a 360 GiB memory-backed volume. The worker reads it offline and uses a separate 200 GiB shared-memory volume. A worker Pod replacement downloads the weights again. The worker uses `--disable-custom-all-reduce` to run intra-node collectives through NCCL without a ComputeDomain. The benchmark uses a separate PVC for the trace and results.
+
+Run from the repository root with `NAMESPACE` set to an existing Dynamo namespace.
+Stop the watch after both components are ready.
+
+```bash
+DGD=glm53-flash-agg-gb300-agentic
+kubectl apply -n "$NAMESPACE" -f recipes/glm-5.3-flash/vllm/agg-gb300-agentic/deploy.yaml
+kubectl get dgd "$DGD" -n "$NAMESPACE" -w
+```
+
+```bash
+kubectl port-forward -n "$NAMESPACE" svc/glm53-flash-agg-gb300-agentic-frontend 8000:8000
+```
+
+In another terminal, confirm model registration and send a short request.
+
+```bash
+curl -fsS http://localhost:8000/v1/models
+curl -fsS http://localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"zai-org/GLM-5.3-Flash","messages":[{"role":"user","content":"What is 2 + 2? Reply with the number only."}],"temperature":0,"max_tokens":128,"chat_template_kwargs":{"enable_thinking":false}}'
+```
+
+See the [GB300 benchmark](perf/README.md#gb300-vllm) for trace staging and results.
+Release the GPUs and temporary checkpoint with
+`kubectl delete -n "$NAMESPACE" -f recipes/glm-5.3-flash/vllm/agg-gb300-agentic/deploy.yaml`.
+
 ### Quick Start
+
+The following steps use the GB200 and H200 persistent model cache.
 
 #### 1. Create namespace and secret
 
@@ -307,6 +341,8 @@ kubectl apply -f recipes/glm-5.3-flash/vllm/${MODE}-${SKU}-agentic/deploy.yaml -
 - **Both disaggregated targets:** `n>1` requests are not supported.
 
 ## Benchmarking
+
+For vLLM on GB300, use the [TP4 benchmark overlay](perf/README.md#gb300-vllm).
 
 Use the [AIPerf benchmark recipe](perf/README.md) for agentic text trace replay against
 the SGLang B200 and GB200 deployments. It includes trace staging, target selection,

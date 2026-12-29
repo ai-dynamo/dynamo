@@ -1,0 +1,60 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../perf
+  - service.yaml
+patches:
+  - patch: |-
+      apiVersion: batch/v1
+      kind: Job
+      metadata:
+        name: glm53-flash-bench
+      spec:
+        activeDeadlineSeconds: 21600
+        template:
+          spec:
+            nodeSelector:
+              nvidia.com/gpu.product: NVIDIA-GB300
+              kubernetes.io/arch: arm64
+            affinity:
+              podAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                  - labelSelector:
+                      matchLabels:
+                        nvidia.com/dynamo-component-type: frontend
+                        nvidia.com/dynamo-graph-deployment-name: glm53-flash-agg-gb300-agentic
+                    topologyKey: kubernetes.io/hostname
+            containers:
+              - name: aiperf
+                resources:
+                  requests:
+                    cpu: "8"
+                    memory: 32Gi
+                env:
+                  - name: TARGET_MODEL
+                    value: zai-org/GLM-5.3-Flash
+                  - name: TOKENIZER
+                    value: zai-org/GLM-5.3-Flash
+                  - name: TOKENIZER_REVISION
+                    value: 46a050bec13002ad29ee795c16e61cf4fa3c4a9c
+                  - name: INFERENCE_URL
+                    value: http://glm53-bench:8000/v1/chat/completions
+                  - name: CONCURRENCY
+                    value: "56"
+                  - name: ARTIFACT_DIR
+                    value: /model-cache/aiperf-artifacts/gb300-c56
