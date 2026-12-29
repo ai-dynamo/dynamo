@@ -107,6 +107,10 @@ The aggregated launcher does not accept custom configuration files. Add `guided_
 
 See the [shared operational limits](#operational-limits) for migration rules, observability, planning, cache offloading, and shutdown behavior.
 
+## LPX
+
+The sidecar accepts a cache namespace only when the engine reports `supports_cache_salt` as true. Otherwise, it rejects the request. It also rejects the request if `extra_args.nvext.cache_salt` is neither null nor empty and does not match the request's cache namespace. If the sidecar rejects a decode request for either reason, it sends no cleanup request, so the prefill blocks stay held until their lease expires. Worker registration omits this capability, and Dynamo does not migrate requests rejected for either reason. The sidecar reads `supports_cache_salt` only at startup. Before sending requests with a cache namespace, upgrade every LPX sidecar. Upgrade the engines first or restart any sidecar that started before its engine reported support. Verify each sidecar by checking its startup log for `supports_cache_salt=true` or sending it a test request with a cache namespace.
+
 ## Direct mode
 
 In direct mode (`python -m dynamo.frontend --direct --engine-url HOST:PORT`) the frontend runs the engine code the sidecar uses (`dynamo-sglang`) itself and dials each engine, so that engine's sidecar limits apply. Of the engines with a sidecar, direct mode supports SGLang's Rust server only, and adds the limits below. It also serves the experimental `policy-scheduler` backend, which has no sidecar; the [frontend configuration reference](../../docs/fern/pages/reference/components/frontend-configuration.mdx#direct-engine-mode) describes it.

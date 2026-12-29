@@ -89,7 +89,7 @@ const GH = "https://github.com/ai-dynamo/dynamo/releases/tag/";
 export const RELEASES: Release[] = [
   {
     version: "v1.8.0",
-    notesHref: "/dynamo/dev/reference/releases/v1-8-0",
+    notesHref: "/dynamo/reference/releases/v1-8-0",
     date: "Dec 17, 2026",
     kind: "stable",
     github: `${GH}v1.8.0`,
@@ -104,7 +104,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.7.1.post1",
-    notesHref: "/dynamo/dev/reference/releases/v1-7-0#v171post1",
+    notesHref: "/dynamo/reference/releases/v1-7-0#v171post1",
     date: "Dec 4, 2026",
     kind: "patch",
     partial: true,
@@ -116,7 +116,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.7.1",
-    notesHref: "/dynamo/dev/reference/releases/v1-7-0#v171",
+    notesHref: "/dynamo/reference/releases/v1-7-0#v171",
     date: "Dec 3, 2026",
     kind: "patch",
     github: `${GH}v1.7.1`,
@@ -129,7 +129,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.7.0",
-    notesHref: "/dynamo/dev/reference/releases/v1-7-0",
+    notesHref: "/dynamo/reference/releases/v1-7-0",
     date: "Nov 23, 2026",
     kind: "stable",
     github: `${GH}v1.7.0`,
@@ -144,7 +144,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.6.2",
-    notesHref: "/dynamo/dev/reference/releases/v1-6-0#v162",
+    notesHref: "/dynamo/reference/releases/v1-6-0#v162",
     date: "Nov 5, 2026",
     kind: "patch",
     github: `${GH}v1.6.2`,
@@ -157,7 +157,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.6.1",
-    notesHref: "/dynamo/dev/reference/releases/v1-6-0#v161",
+    notesHref: "/dynamo/reference/releases/v1-6-0#v161",
     date: "Oct 27, 2026",
     kind: "patch",
     github: `${GH}v1.6.1`,
@@ -170,7 +170,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.6.0",
-    notesHref: "/dynamo/dev/reference/releases/v1-6-0",
+    notesHref: "/dynamo/reference/releases/v1-6-0",
     date: "Oct 22, 2026",
     kind: "stable",
     github: `${GH}v1.6.0`,
@@ -185,7 +185,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.5.1",
-    notesHref: "/dynamo/dev/reference/releases/v1-5-0#v151",
+    notesHref: "/dynamo/reference/releases/v1-5-0#v151",
     date: "Oct 6, 2026",
     kind: "patch",
     github: `${GH}v1.5.1`,
@@ -198,7 +198,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.5.0",
-    notesHref: "/dynamo/dev/reference/releases/v1-5-0",
+    notesHref: "/dynamo/reference/releases/v1-5-0",
     date: "Sep 18, 2026",
     kind: "stable",
     github: `${GH}v1.5.0`,
@@ -213,7 +213,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.4.2",
-    notesHref: "/dynamo/dev/reference/releases/v1-4-0#v142",
+    notesHref: "/dynamo/reference/releases/v1-4-0#v142",
     date: "Aug 28, 2026",
     kind: "patch",
     github: `${GH}v1.4.2`,
@@ -226,7 +226,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.4.1",
-    notesHref: "/dynamo/dev/reference/releases/v1-4-0#v141",
+    notesHref: "/dynamo/reference/releases/v1-4-0#v141",
     date: "Aug 21, 2026",
     kind: "patch",
     github: `${GH}v1.4.1`,
@@ -238,7 +238,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.4.0",
-    notesHref: "/dynamo/dev/reference/releases/v1-4-0",
+    notesHref: "/dynamo/reference/releases/v1-4-0",
     date: "Aug 14, 2026",
     kind: "stable",
     github: `${GH}v1.4.0`,
@@ -252,7 +252,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.3.1",
-    notesHref: "/dynamo/dev/reference/releases/v1-3-0#v131",
+    notesHref: "/dynamo/reference/releases/v1-3-0#v131",
     date: "Aug 5, 2026",
     kind: "patch",
     github: `${GH}v1.3.1`,
@@ -264,7 +264,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.3.0",
-    notesHref: "/dynamo/dev/reference/releases/v1-3-0",
+    notesHref: "/dynamo/reference/releases/v1-3-0",
     date: "Jul 20, 2026",
     kind: "stable",
     github: `${GH}v1.3.0`,
@@ -288,7 +288,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.2.1",
-    notesHref: "/dynamo/dev/reference/releases/v1-2-0",
+    notesHref: "/dynamo/reference/releases/v1-2-0",
     date: "Jun 13, 2026",
     kind: "patch",
     github: `${GH}v1.2.1`,
@@ -298,7 +298,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.2.0",
-    notesHref: "/dynamo/dev/reference/releases/v1-2-0",
+    notesHref: "/dynamo/reference/releases/v1-2-0",
     date: "Jun 2, 2026",
     kind: "stable",
     github: `${GH}v1.2.0`,
@@ -330,7 +330,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.1.1",
-    notesHref: "/dynamo/dev/reference/releases/v1-1-0",
+    notesHref: "/dynamo/reference/releases/v1-1-0",
     date: "May 5, 2026",
     kind: "patch",
     github: `${GH}v1.1.1`,
@@ -340,7 +340,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.1.0",
-    notesHref: "/dynamo/dev/reference/releases/v1-1-0",
+    notesHref: "/dynamo/reference/releases/v1-1-0",
     date: "May 1, 2026",
     kind: "stable",
     github: `${GH}v1.1.0`,
@@ -380,7 +380,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.0.2",
-    notesHref: "/dynamo/dev/reference/releases/v1-0-0",
+    notesHref: "/dynamo/reference/releases/v1-0-0",
     date: "Apr 22, 2026",
     kind: "patch",
     github: `${GH}v1.0.2`,
@@ -390,7 +390,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.0.1",
-    notesHref: "/dynamo/dev/reference/releases/v1-0-0",
+    notesHref: "/dynamo/reference/releases/v1-0-0",
     date: "Mar 16, 2026",
     kind: "patch",
     github: `${GH}v1.0.1`,
@@ -400,7 +400,7 @@ export const RELEASES: Release[] = [
   },
   {
     version: "v1.0.0",
-    notesHref: "/dynamo/dev/reference/releases/v1-0-0",
+    notesHref: "/dynamo/reference/releases/v1-0-0",
     date: "Mar 12, 2026",
     kind: "stable",
     github: `${GH}v1.0.0`,
