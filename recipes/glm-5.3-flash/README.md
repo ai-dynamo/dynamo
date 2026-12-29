@@ -7,32 +7,67 @@ Recipes for [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash), a mix
 
 ## SGLang
 
-Deploy GLM-5.3-Flash with NVIDIA Dynamo and SGLang using the B200 and GB200 Kustomize
+Deploy GLM-5.3-Flash with NVIDIA Dynamo and SGLang using the B200, GB200 and GB300 Kustomize
 overlays. These recipes use `RadixArk/GLM-5.3-Flash-NVFP4` at revision
 `f46cf340d35a22d0d83d0c1dac8957cf2b1bcd35`.
 
-| Setting | B200 Aggregated | GB200 Aggregated | GB200 Disaggregated |
-| --- | --- | --- | --- |
-| GPUs | 4x B200 on one node | 4x GB200 | 12x GB200: 8 prefill + 4 decode |
-| CPU architecture | amd64 | arm64 | arm64 |
-| Workers | 1x TP4 | 1x TP4 | 2x prefill TP4/EP4 + 1x decode TP4 |
-| GPUs per worker Pod | 4 | 4 | 4 |
-| Weight / KV precision | NVFP4 / FP8 E4M3 | NVFP4 / FP8 E4M3 | NVFP4 / FP8 E4M3 |
-| Routing | Round-robin | Round-robin | KV-aware, worker KV events |
-| Speculative decoding | EAGLE, 3 steps / 4 draft tokens, ReplaySSM | Same | Same, decode only |
-| HiCache CPU capacity | 100 GB per TP rank; ~400 GB per worker Pod | Same | 100 GB per prefill TP rank; ~400 GB per prefill Pod; none on decode |
-| Host memory request / limit per worker Pod | 448 GiB / 448 GiB | 448 GiB / 448 GiB | Prefill: 448 GiB / 448 GiB; decode: 256 GiB request, no explicit limit |
-| Static memory fraction | 0.70 | 0.70 | Prefill 0.70 / decode 0.82 |
-| Maximum running requests | 64 | 64 | Prefill 64 / decode 128 per worker |
-| Maximum decode CUDA graph batch size | 64 | 64 | 128 on decode |
-| KV transfer | Not applicable | Not applicable | Mooncake over NVLink with MNNVL |
-| ComputeDomain | None | Created by overlay | Created by overlay |
-| Overlay | `nscale` | `gb200` | `gb200` |
-| Input modalities | Text, images, video | Text, images, video | Text, images |
+| Setting | B200 Aggregated | GB200 Aggregated | GB300 Aggregated | GB200 Disaggregated |
+| --- | --- | --- | --- | --- |
+| GPUs | 4x B200 on one node | 4x GB200 | 4x GB300 | 12x GB200: 8 prefill + 4 decode |
+| CPU architecture | amd64 | arm64 | arm64 | arm64 |
+| Workers | 1x TP4 | 1x TP4 | 1x TP4 | 2x prefill TP4/EP4 + 1x decode TP4 |
+| GPUs per worker Pod | 4 | 4 | 4 | 4 |
+| Weight / KV precision | NVFP4 / FP8 E4M3 | NVFP4 / FP8 E4M3 | NVFP4 / FP8 E4M3 | NVFP4 / FP8 E4M3 |
+| Routing | Round-robin | Round-robin | Round-robin | KV-aware, worker KV events |
+| Speculative decoding | EAGLE, 3 steps / 4 draft tokens, ReplaySSM | Same | Same | Same, decode only |
+| HiCache CPU capacity | 100 GB per TP rank; ~400 GB per worker Pod | Same | Same | 100 GB per prefill TP rank; ~400 GB per prefill Pod; none on decode |
+| Host memory request / limit per worker Pod | 448 GiB / 448 GiB | 448 GiB / 448 GiB | 768 GiB request, no explicit limit | Prefill: 448 GiB / 448 GiB; decode: 256 GiB request, no explicit limit |
+| Static memory fraction | 0.70 | 0.70 | 0.70 | Prefill 0.70 / decode 0.82 |
+| Maximum running requests | 64 | 64 | 64 | Prefill 64 / decode 128 per worker |
+| Maximum decode CUDA graph batch size | 64 | 64 | 64 | 128 on decode |
+| KV transfer | Not applicable | Not applicable | Not applicable | Mooncake over NVLink with MNNVL |
+| ComputeDomain | None | Created by overlay | None | Created by overlay |
+| Overlay | `nscale` | `gb200` | `gb300` | `gb200` |
+| Input modalities | Text, images, video | Text, images, video | Text, images, video | Text, images |
 
 Video input is unavailable in the SGLang disaggregated recipe because frontend decoding is unsupported on this path and the runtime image omits SGLang's video decoder dependencies.
 
+### GB300 SGLang aggregated
+
+Use one ARM64 node with four free GB300 GPUs connected by NVLink and labeled `nvidia.com/gpu.product=NVIDIA-GB300`. The TP4 worker requests 16 CPU cores and 768 GiB of host memory, including room for HiCache and the memory-backed weight cache. The frontend requests 4 cores and 16 GiB. Provide access to the GLM-specific SGLang runtime, PyPI and Hugging Face.
+
+An init container downloads the pinned RadixArk NVFP4 checkpoint into a 224 GiB memory-backed volume. Replacing the worker Pod downloads it again. The deployment uses intra-node communication without a ComputeDomain. The benchmark uses a separate PVC for the trace and results.
+
+Run from the repository root with `NAMESPACE` set to an existing Dynamo namespace.
+Stop the watch after both components are ready.
+
+```bash
+DGD=glm53-flash-sglang-agg-gb300
+RECIPE=recipes/glm-5.3-flash/sglang/agg-gb300-agentic
+kubectl apply -n "$NAMESPACE" -f "$RECIPE/deploy-gb300.yaml"
+kubectl get dgd "$DGD" -n "$NAMESPACE" -w
+```
+
+```bash
+kubectl port-forward -n "$NAMESPACE" svc/glm53-flash-sglang-agg-gb300-frontend 8000:8000
+```
+
+In another terminal, confirm registration and send a short chat request.
+
+```bash
+curl -fsS http://localhost:8000/v1/models
+curl -fsS http://localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"RadixArk/GLM-5.3-Flash-NVFP4","messages":[{"role":"user","content":"What is 2 + 2? Reply with the number only."}],"temperature":0,"max_tokens":128,"chat_template_kwargs":{"enable_thinking":false}}'
+```
+
+See the [GB300 benchmark](perf/README.md#gb300-sglang) for trace staging and results.
+Release the GPUs and temporary checkpoint with
+`kubectl delete -n "$NAMESPACE" -f "$RECIPE/deploy-gb300.yaml"`.
+
 ### SGLang Prerequisites
+
+The following storage and deployment steps apply to B200 and GB200.
 
 - A Dynamo operator that supports `nvidia.com/v1beta1`, with its discovery and
   event services installed. See the [Kubernetes quickstart](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/kubernetes/getting-started/quickstart.mdx).
@@ -172,6 +207,7 @@ Edit `kustomize/base/deploy.yaml` for serving settings. GB200 components cover
 `scheduling`, `compute-domain`, and optional `synthetic-acceptance`. The B200
 `nscale` component covers placement and worker probes; B200 also has an optional
 `synthetic-acceptance` component.
+GB300 uses the scheduling component and the default verification policy.
 Regenerate the public overlay and manifest after edits:
 
 ```bash
@@ -182,7 +218,7 @@ python3 scripts/kustomize-matrix.py check "$RECIPE/.kustomize-matrix.yaml"
 
 ### Changes from the Source Configurations
 
-- All three recipes use canonical worker cache names, exec-form commands, and
+- The B200 and GB200 recipes use canonical worker cache names, exec-form commands, and
   the standard beta worker security context. All workers enable multimodal
   processing and `--mm-enable-dp-encoder`. Aggregated workers enable frontend
   media decoding; disaggregated workers omit `--frontend-decoding`.
@@ -197,7 +233,9 @@ python3 scripts/kustomize-matrix.py check "$RECIPE/.kustomize-matrix.yaml"
 
 ### Synthetic Acceptance
 
-Real speculative verification is the default for all three targets. To use
+GB300 uses real EAGLE verification. The optional synthetic component applies to B200 and GB200.
+
+Real speculative verification is the default for all four targets. To use
 synthetic acceptance on B200 or GB200, select a target below
 and compose its optional component. The component sets
 `SGLANG_SIMULATE_ACC_LEN=2.5657`, `SGLANG_SIMULATE_ACC_METHOD=match-expected`,
@@ -307,6 +345,8 @@ kubectl apply -f recipes/glm-5.3-flash/vllm/${MODE}-${SKU}-agentic/deploy.yaml -
 - **Both disaggregated targets:** `n>1` requests are not supported.
 
 ## Benchmarking
+
+For SGLang on GB300, use the [TP4 benchmark overlay](perf/README.md#gb300-sglang).
 
 Use the [AIPerf benchmark recipe](perf/README.md) for agentic text trace replay against
 the SGLang B200 and GB200 deployments. It includes trace staging, target selection,

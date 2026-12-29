@@ -158,6 +158,38 @@ targets:
     kustomization: recipes/glm-5.3-flash/sglang/agg-gb200-agentic/kustomize/overlays/gb200/kustomization.yaml
   expected_performance:
     available: false
+- id: sglang-agg-gb300
+  recommended: false
+  hardware:
+    gpu: GB300
+    count: 4
+  runtime:
+    framework: sglang
+    image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.6.0-glm-5.3-flash-dev.1
+  model:
+    hf_id: RadixArk/GLM-5.3-Flash-NVFP4
+    revision: f46cf340d35a22d0d83d0c1dac8957cf2b1bcd35
+    precision: NVFP4
+  topology: aggregated
+  techniques:
+  - nvfp4
+  - fp8-kv-cache
+  - eagle-speculative-decode
+  - replayssm
+  - hicache
+  workload:
+    type: agentic
+    traffic: 15% agentic Mooncake replay, 500K input limit and 12K output cap, concurrency 56
+    sla: TTFT p50 < 5000ms and >= 50 tok/s/user p50
+  deploy:
+    asset: recipes/glm-5.3-flash/sglang/agg-gb300-agentic/deploy-gb300.yaml
+    kustomization: recipes/glm-5.3-flash/sglang/agg-gb300-agentic/kustomize/overlays/gb300/kustomization.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/glm-5.3-flash/sglang/agg-gb300-agentic/perf/kustomization.yaml
+  expected_performance:
+    available: true
+    summary: 633.62 output tok/s/GPU, 51.61 user tok/s p50, TTFT p50 243.37 ms at concurrency 56 with real EAGLE verification, 3493 valid requests and 0 errors. This run met both p50 targets.
 - id: sglang-disagg-gb200
   recommended: false
   hardware:
