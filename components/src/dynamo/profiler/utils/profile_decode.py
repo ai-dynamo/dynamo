@@ -31,13 +31,16 @@ def get_num_request_range(
     max_concurrency = min(engine_max_concurrency, DECODE_MAX_CONCURRENCY)
     conc_per_dp = max_concurrency // attn_dp_size
     if conc_per_dp < granularity:
-        ans = list(range(attn_dp_size, conc_per_dp * attn_dp_size + 1, attn_dp_size))
-    else:
-        # Sweep within the KV-cache capacity: `granularity` evenly-spaced
-        # multiples of attn_dp_size spanning [attn_dp_size, conc_per_dp * attn_dp_size].
-        step = (conc_per_dp - 1) / (granularity - 1)
-        ans = [attn_dp_size + int(i * step) * attn_dp_size for i in range(granularity)]
-    return ans
+        return list(range(attn_dp_size, conc_per_dp * attn_dp_size + 1, attn_dp_size))
+    if granularity == 1:
+        # Match the planner's single sample at the upper bound.
+        return [conc_per_dp * attn_dp_size]
+
+    # A floating-point step can round down even at the last sample.
+    return [
+        (1 + i * (conc_per_dp - 1) // (granularity - 1)) * attn_dp_size
+        for i in range(granularity)
+    ]
 
 
 def _profile_decode_helper(
