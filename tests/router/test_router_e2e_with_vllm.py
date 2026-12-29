@@ -18,6 +18,7 @@ import pytest
 
 from tests.router.e2e_harness import (
     ManagedEngineProcessMixin,
+    run_basic_router_test,
     run_disagg_router_decisions_test,
     run_indexers_sync_test,
     run_router_decisions_test,
@@ -603,11 +604,10 @@ def test_vllm_kv_router_e2e_contract(
     set_ucx_tls_no_mm,
     request_plane,
 ):
-    """Verify vLLM KV-router contract with runtime-resolved block_size (no --block-size CLI flag)."""
     run_router_e2e_contract_test(
         engine_process_cls=VLLMProcess,
         engine_args_name="vllm_args",
-        engine_args=VLLM_ARGS_NO_BLOCK_SIZE,
+        engine_args=VLLM_ARGS,
         request=request,
         request_plane=request_plane,
         model_name=MODEL_NAME,
@@ -615,6 +615,34 @@ def test_vllm_kv_router_e2e_contract(
         component_name="backend",
         num_workers=2,
         single_gpu=True,
+    )
+
+
+@pytest.mark.nightly
+@pytest.mark.gpu_1
+@pytest.mark.profiled_vram_gib(6.9)  # actual profiled peak with kv-bytes
+@pytest.mark.requested_vllm_kv_cache_bytes(
+    331_801_000
+)  # KV cache cap (2x safety over min=165_900_288)
+@pytest.mark.timeout(360)  # vLLM 0.20.x startup can exceed 150s on contended CI runners
+@pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
+def test_vllm_kv_router_without_block_size_specified_in_vllm_args(
+    request,
+    runtime_services_dynamic_ports,
+    predownload_models,
+    set_ucx_tls_no_mm,
+    request_plane,
+):
+    run_basic_router_test(
+        engine_process_cls=VLLMProcess,
+        engine_args_name="vllm_args",
+        engine_args=VLLM_ARGS_NO_BLOCK_SIZE,
+        num_workers=2,
+        single_gpu=True,
+        request=request,
+        request_plane=request_plane,
+        block_size=BLOCK_SIZE,
+        model_name=MODEL_NAME,
     )
 
 
