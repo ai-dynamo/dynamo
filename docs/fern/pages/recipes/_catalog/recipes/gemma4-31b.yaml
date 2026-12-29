@@ -7,8 +7,8 @@ page: pages/recipes/model-recipes/gemma-4-31b.mdx
 provider: google
 model:
   name: Gemma-4-31B
-  hf_id: nvidia/Gemma-4-31B-IT-NVFP4 (B200/GB200) / google/gemma-4-31B-it (H200)
-  precision: NVFP4 + FP8 KV (B200/GB200) / BF16 + 16-bit KV (H200)
+  hf_id: nvidia/Gemma-4-31B-IT-NVFP4 (B200/GB200/GB300) / google/gemma-4-31B-it (H200)
+  precision: NVFP4 + FP8 KV (B200/GB200/GB300) / BF16 + 16-bit KV (H200)
 status: experimental
 targets:
 - id: agg-b200-agentic
@@ -90,6 +90,36 @@ targets:
   expected_performance:
     available: true
     summary: 153.020 output tok/s/GPU, 63.02 user output tok/s P50, TTFT P50 979.09 ms at concurrency 32 over 2 TP4 workers
+- id: vllm-agg-gb300-agentic
+  badge: community
+  maintainer: "@hrittikhere"
+  recommended: false
+  hardware:
+    gpu: GB300
+    count: 8
+  runtime:
+    framework: vllm
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+  topology: aggregated
+  techniques:
+  - tp1
+  - nvfp4
+  - fp8-kv-cache
+  - kv-aware-routing
+  - mtp-speculative-decoding
+  - cpu-kv-offload
+  workload:
+    type: agentic-trace-replay
+    traffic: Mooncake agentic trace, 64K median ISL / 400 median OSL, 90% KV-cache reuse, concurrency 280
+  deploy:
+    asset: recipes/gemma4-31b/vllm/agg-gb300-agentic/deploy.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/gemma4-31b/perf/perf.yaml
+    patch: recipes/gemma4-31b/vllm/agg-gb300-agentic/perf-patch.yaml
+  expected_performance:
+    available: true
+    summary: 1,410.75 output tok/s/GPU, 58.81 user output tok/s p50, TTFT p50 4,570.33 ms at concurrency 280 over 8 TP1 workers (3,411 valid, 130 context rejections)
 - id: vllm-agg-h200-certified
   recommended: false
   hardware:

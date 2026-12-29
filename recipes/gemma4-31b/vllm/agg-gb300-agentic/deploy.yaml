@@ -1,0 +1,145 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: gemma4-31b-vllm-gb300-agg
+spec:
+  backendFramework: vllm
+  components:
+    - name: Frontend
+      type: frontend
+      replicas: 1
+      podTemplate:
+        spec:
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+              imagePullPolicy: IfNotPresent
+              command: [python3]
+              args: [-m, dynamo.frontend, --router-mode, kv, --http-port, "8000"]
+              env:
+                - name: POD_UID
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.uid
+                - name: HF_HUB_OFFLINE
+                  value: "1"
+                - name: TRANSFORMERS_OFFLINE
+                  value: "1"
+                - name: HF_MODULES_CACHE
+                  value: /tmp/hf_modules
+                - name: DYN_HTTP_BODY_LIMIT_MB
+                  value: "200"
+              resources:
+                requests:
+                  cpu: "12"
+                  memory: 16Gi
+    - name: Worker
+      type: worker
+      replicas: 8
+      sharedMemorySize: 168Gi
+      podTemplate:
+        spec:
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+              imagePullPolicy: IfNotPresent
+              workingDir: /workspace/
+              command: [python3]
+              args:
+                - -m
+                - dynamo.vllm
+                - --model
+                - $(MODEL_NAME)
+                - --served-model-name
+                - $(SERVED_MODEL_NAME)
+                - --tensor-parallel-size
+                - "1"
+                - --max-model-len
+                - "262144"
+                - --max-num-seqs
+                - "32"
+                - --max-num-batched-tokens
+                - "12288"
+                - --enable-chunked-prefill
+                - --enable-prefix-caching
+                - --gpu-memory-utilization
+                - "0.93"
+                - --kv-cache-dtype
+                - fp8
+                - --dyn-tool-call-parser
+                - gemma4
+                - --dyn-reasoning-parser
+                - gemma4
+                - --speculative-config
+                - $(SPECULATIVE_CONFIG)
+                - --kv-offloading-size
+                - "128"
+                - --kv-offloading-backend
+                - native
+              env:
+                - name: MODEL_NAME
+                  value: nvidia/Gemma-4-31B-IT-NVFP4
+                - name: SERVED_MODEL_NAME
+                  value: $(MODEL_NAME)
+                - name: HF_HOME
+                  value: /shared-model-cache
+                - name: POD_UID
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.uid
+                - name: HF_HUB_OFFLINE
+                  value: "1"
+                - name: TRANSFORMERS_OFFLINE
+                  value: "1"
+                - name: HF_MODULES_CACHE
+                  value: /tmp/hf_modules
+                - name: DYN_HTTP_BODY_LIMIT_MB
+                  value: "200"
+                - name: SPECULATIVE_CONFIG
+                  value: '{"method":"mtp","num_speculative_tokens":3,"model":"google/gemma-4-31B-it-assistant"}'
+                - name: VLLM_WORKER_MULTIPROC_METHOD
+                  value: spawn
+                - name: VLLM_ENGINE_READY_TIMEOUT_S
+                  value: "3600"
+                - name: VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
+                  value: "1"
+                - name: PYTHONHASHSEED
+                  value: "0"
+                - name: NCCL_IB_DISABLE
+                  value: "1"
+              securityContext:
+                runAsUser: 0
+                runAsGroup: 0
+                capabilities:
+                  add: [IPC_LOCK, SYS_PTRACE, SYS_RESOURCE]
+              resources:
+                requests:
+                  cpu: "24"
+                  memory: 340Gi
+                  nvidia.com/gpu: "1"
+                limits:
+                  nvidia.com/gpu: "1"
+              volumeMounts:
+                - name: shared-model-cache
+                  mountPath: /shared-model-cache
+                  subPath: gemma4-gb300
+                  readOnly: true
+          volumes:
+            - name: shared-model-cache
+              persistentVolumeClaim:
+                claimName: shared-model-cache

@@ -331,13 +331,13 @@ Start with the model, runtime, and hardware you need to run. Model cards follow 
     <div className="dynamo-model-tags"><span>vLLM</span><span>4x B200 / 4x H200</span><span>Chat + agentic</span></div>
   <a className="dynamo-card-link" href="nemotron-3-super.mdx" aria-label="Open the Nemotron 3 Super recipe">Open recipe</a>
   </div>
-  <div className="dynamo-model-card" data-recipe-card data-provider="google" data-runtime="trtllm vllm" data-hardware="h200 b200 gb200" data-technique="aggregated kv-routing spec-decoding" data-workload="agentic-coding long-context-reuse multimodal-reuse" data-targets="agg-b200-agentic agg-gb200-agentic agg-h200-agentic vllm-agg-h200-certified">
+  <div className="dynamo-model-card" data-recipe-card data-provider="google" data-runtime="trtllm vllm" data-hardware="h200 b200 gb200 gb300" data-technique="aggregated kv-routing spec-decoding" data-workload="agentic-coding long-context-reuse multimodal-reuse" data-targets="agg-b200-agentic agg-gb200-agentic agg-h200-agentic vllm-agg-gb300-agentic vllm-agg-h200-certified">
     <div className="dynamo-model-card-top">
       <img className="dynamo-model-logo" src="../../../assets/img/recipes/providers/google.webp" alt="" />
       <div><h3>Gemma-4-31B</h3><p>Google / NVIDIA</p></div>
     </div>
-    <p className="dynamo-model-summary">Aggregated TensorRT-LLM recipes for long-context agentic traffic on B200, GB200, or H200, plus a certified vLLM target on H200, with KV-aware routing and CPU KV-cache offload.</p>
-    <div className="dynamo-model-tags"><span>TensorRT-LLM · vLLM</span><span>8x B200/GB200/H200</span><span>Agentic + multimodal</span></div>
+    <p className="dynamo-model-summary">Serve long-context agentic traffic with vLLM on GB300, TensorRT-LLM on B200, GB200 or H200, or certified vLLM on H200.</p>
+    <div className="dynamo-model-tags"><span>TensorRT-LLM · vLLM</span><span>8x B200/GB200/GB300/H200</span><span>Agentic + multimodal</span></div>
   <a className="dynamo-card-link" href="gemma-4-31b.mdx" aria-label="Open the Gemma-4-31B recipe">Open recipe</a>
   </div>
   <div className="dynamo-model-card" data-recipe-card data-provider="thinkingmachines" data-runtime="sglang" data-hardware="b200 vr200" data-technique="aggregated disaggregated kv-routing" data-workload="chat" data-targets="agg-b200 disagg-b200 agg-vr200 disagg-vr200">
