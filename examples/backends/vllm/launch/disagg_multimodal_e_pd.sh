@@ -39,6 +39,10 @@ while [[ $# -gt 0 ]]; do
             echo ""
             echo "Disaggregated multimodal serving with separate Encode and aggregated PD worker"
             echo ""
+            echo "Single-GPU mode uses the first CUDA_VISIBLE_DEVICES entry; missing or empty is an error."
+            echo "Explicit DYN_ENCODE_WORKER_GPU and DYN_PD_WORKER_GPU values override it."
+            echo "Set CUDA_VISIBLE_DEVICES unless every worker has an explicit GPU override."
+            echo ""
             echo "Options:"
             echo "  --model <model_name>          Specify the VLM model to use (default: $MODEL_NAME)"
             echo "                                LLaVA 1.5 7B, Qwen2.5-VL, and Phi3V models have predefined templates"
@@ -55,7 +59,7 @@ while [[ $# -gt 0 ]]; do
             echo "  $0 --model microsoft/Phi-3.5-vision-instruct"
             echo "  $0 --model Qwen/Qwen2.5-VL-7B-Instruct"
             echo "  $0 --no-enable-prefix-caching --multimodal-embedding-cache-capacity-gb 2"
-            echo "  $0 --model Qwen/Qwen2-VL-2B-Instruct --single-gpu"
+            echo "  CUDA_VISIBLE_DEVICES=0 $0 --model Qwen/Qwen2-VL-2B-Instruct --single-gpu"
             echo ""
             exit 0
             ;;
@@ -98,10 +102,10 @@ if [[ "$FRONTEND_DECODING" == "true" ]]; then
 fi
 
 # GPU assignments (override via environment variables)
-# In single-GPU mode both workers share the same GPU.
+# In single-GPU mode both workers share the inherited GPU (see inherited_gpu_id).
 if [[ "$SINGLE_GPU" == "true" ]]; then
-    DYN_ENCODE_WORKER_GPU=${DYN_ENCODE_WORKER_GPU:-0}
-    DYN_PD_WORKER_GPU=${DYN_PD_WORKER_GPU:-0}
+    DYN_ENCODE_WORKER_GPU=${DYN_ENCODE_WORKER_GPU:-$(inherited_gpu_id)}
+    DYN_PD_WORKER_GPU=${DYN_PD_WORKER_GPU:-$(inherited_gpu_id)}
     DYN_ENCODE_GPU_MEM=${DYN_ENCODE_GPU_MEM:-0.1}
     DYN_PD_GPU_MEM=${DYN_PD_GPU_MEM:-0.7}
     EXTRA_ARGS="--enforce-eager --max-model-len $PD_MAX_MODEL_LEN"
@@ -139,18 +143,8 @@ fi
 # GPU0 peak ~13.5 GB at DYN_ENCODE_GPU_MEM=0.05, 0.5, 0.9 (identical within jitter).
 # The static peak is bounded by the model's fp16 weights (~14 GB), independent
 # of GPU size. So sizing for this script: encoder needs ~14 GB free per worker GPU.
-#
-# VLLM_USE_V2_MODEL_RUNNER=0 forces vLLM's V1 model runner for the encode worker.
-# vLLM 0.25.x's V2 model runner has a broken encoder-only init for dense VLMs:
-# the mm_encoder_only load runs a memory profile_run that executes the language
-# model on Meta tensors, hitting the `_C::rms_norm` custom op (no fake/Meta
-# kernel) and crashing at startup with NotImplementedError even under
-# --enforce-eager. The V1 runner keeps vLLM's encoder-only vision tower (no full
-# model load). Short-term workaround; drop it (set VLLM_USE_V2_MODEL_RUNNER=1)
-# once the V2 encoder-only path is fixed upstream. MoE VLMs are unaffected.
 echo "Starting encode worker on GPU $DYN_ENCODE_WORKER_GPU (--gpu-memory-utilization $DYN_ENCODE_GPU_MEM)..."
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT1:-8081} \
-VLLM_USE_V2_MODEL_RUNNER=${VLLM_USE_V2_MODEL_RUNNER:-0} \
 CUDA_VISIBLE_DEVICES=$DYN_ENCODE_WORKER_GPU \
 python -m dynamo.vllm \
   --enable-multimodal \

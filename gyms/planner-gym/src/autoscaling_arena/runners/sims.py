@@ -19,6 +19,7 @@ sweep and scorecard live one layer up (Phases 3–4).
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -27,7 +28,9 @@ import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Optional, Union
+from typing import Any, Literal, Optional, Union
+
+from autoscaling_arena.runners.budgeted_replay import BudgetedReplayPlannerAdapter
 
 from dynamo._core import run_mocker_trace_replay as _run_mocker_trace_replay
 from dynamo.planner.config.planner_config import PlannerConfig
@@ -40,9 +43,6 @@ from dynamo.replay.config import load_engine_args as _load_engine_args
 from dynamo.replay.report import PlannerReplayDetails, ReplayReport
 from dynamo.replay.reporting import write_report_json
 
-if TYPE_CHECKING:
-    from dynamo.mocker import MockEngineArgs
-
 EngineFactory = Callable[[PlannerConfig, WorkerCapabilities], EngineProtocol]
 
 TELEMETRY_CONTRACT = "dynamo.replay.telemetry.v1"
@@ -54,8 +54,19 @@ logger = logging.getLogger(__name__)
 # whole. Keep the substrate-sensitive derivations bound to Dynamo's current
 # Planner preparation implementation instead of copying them here.
 _engine_caps = _replay_planner._engine_caps
+_performance_config = _replay_planner.performance_config
 _generate_ais_decode_fpms = _replay_planner._generate_ais_decode_fpms
 _generate_ais_prefill_fpms = _replay_planner._generate_ais_prefill_fpms
+
+
+def _native_replay_accepts(parameter: str) -> bool:
+    """Whether the compiled replay entry point exposes ``parameter``.
+
+    Compiled bindings publish ``__text_signature__``. When it is unavailable
+    (a Python stand-in, for instance) assume the current contract.
+    """
+    signature = getattr(_run_mocker_trace_replay, "__text_signature__", None)
+    return signature is None or parameter in signature
 
 
 @dataclass(frozen=True)
@@ -1022,11 +1033,45 @@ def _validate_telemetry_destination(
             )
 
 
+def _reject_unknown_planner_fields(substrate_config: Mapping[str, Any]) -> None:
+    """Fail on keys that are not fields of this Dynamo's ``PlannerConfig``.
+
+    ``PlannerConfig`` drops an unknown key silently. An alias of a field is
+    rejected as well: the match runner sets some fields by name, and the name
+    wins over the alias.
+    """
+
+    fields = PlannerConfig.model_fields
+    unknown = sorted(set(substrate_config) - set(fields))
+    if not unknown:
+        return
+    aliases = {
+        choice: name
+        for name, field in fields.items()
+        for choice in getattr(field.validation_alias, "choices", ())
+        if isinstance(choice, str) and choice != name
+    }
+    hints = [f"use {aliases[key]} for {key}" for key in unknown if key in aliases]
+    raise ValueError(
+        "substrate_config has keys that this Dynamo's PlannerConfig does not "
+        f"define: {unknown} (Match Config: backend.planner_config)"
+        + "".join(f"; {hint}" for hint in hints)
+    )
+
+
 def _as_config(substrate_config: Union[PlannerConfig, str, dict]) -> PlannerConfig:
+    """Build the ``PlannerConfig`` of a replay.
+
+    Unknown keys are rejected for mapping input only, which is what the match
+    runner passes. ``PlannerConfig`` validates first, so its own messages (for
+    example for a retired key) are not replaced.
+    """
     if isinstance(substrate_config, PlannerConfig):
-        return substrate_config
+        return copy.deepcopy(substrate_config)
     if isinstance(substrate_config, dict):
-        return PlannerConfig.from_config_arg(json.dumps(substrate_config))
+        config = PlannerConfig.from_config_arg(json.dumps(substrate_config))
+        _reject_unknown_planner_fields(substrate_config)
+        return config
     return PlannerConfig.from_config_arg(substrate_config)
 
 
@@ -1040,7 +1085,7 @@ def _normalize_engine_args_role(
 
     Arena callers commonly reuse one role-neutral substrate JSON object for
     both disaggregated pools. Dynamo's unified replay validates the role on
-    each ``MockEngineArgs``, so infer it from the slot unless the caller
+    each engine launch config, so infer it from the slot unless the caller
     already supplied ``worker_type`` or the legacy role flags.
     """
 
@@ -1049,6 +1094,31 @@ def _normalize_engine_args_role(
     values = json.loads(raw_args)
     if not isinstance(values, dict):
         raise ValueError(f"{argument_name} must contain a JSON object")
+
+    if "engine" in values:
+        engine = values["engine"]
+        if not isinstance(engine, dict):
+            raise ValueError(f"{argument_name}.engine must be a mapping")
+        declared = engine.get("worker_type")
+        if declared is not None and declared != expected:
+            raise ValueError(
+                f"{argument_name}.engine.worker_type must be {expected!r}, "
+                f"got {declared!r}"
+            )
+        engine["worker_type"] = expected
+        timing = engine.get("timing_model", {})
+        if isinstance(timing, dict) and timing.get("type") == "external":
+            perf_config = timing.get("config")
+            if isinstance(perf_config, dict):
+                declared = perf_config.get("worker_type")
+                if declared is not None and declared != expected:
+                    raise ValueError(
+                        f"{argument_name}.engine.timing_model.config.worker_type "
+                        f"must be {expected!r}, got {declared!r}"
+                    )
+                if timing.get("provider") in {"ais", "aic"}:
+                    perf_config["worker_type"] = expected
+        return json.dumps(values)
 
     declared = values.get("worker_type")
     if declared is not None and declared != expected:
@@ -1068,6 +1138,45 @@ def _normalize_engine_args_role(
             )
         perf_config["worker_type"] = expected
     return json.dumps(values)
+
+
+def _replay_telemetry_consumer(
+    engine: Any, *, telemetry_sample_interval_s: Optional[float]
+) -> Optional[Callable[[dict[str, Any]], None]]:
+    """Return the engine's telemetry hook when it consumes replay telemetry.
+
+    An adapter opts in with ``consumes_replay_telemetry = True`` and an
+    ``on_telemetry(sample)`` method; ``telemetry_interval_s`` (optional)
+    pins the cadence its observation contract was derived at. Running such
+    an adapter without telemetry, at another cadence, or on a Dynamo build
+    without ``telemetry_callback`` is a configuration error, not a silent
+    degradation.
+    """
+    if not getattr(engine, "consumes_replay_telemetry", False):
+        return None
+    name = type(engine).__name__
+    hook = getattr(engine, "on_telemetry", None)
+    if not callable(hook):
+        raise TypeError(f"{name} consumes replay telemetry but has no on_telemetry()")
+    if telemetry_sample_interval_s is None:
+        raise ValueError(
+            f"{name} consumes replay telemetry; set telemetry_sample_interval_s "
+            "(Match Config: backend.replay.telemetry_sample_interval_s)"
+        )
+    required = getattr(engine, "telemetry_interval_s", None)
+    if required is not None and not math.isclose(
+        float(required), float(telemetry_sample_interval_s)
+    ):
+        raise ValueError(
+            f"{name} observes telemetry at {float(required):g} s; the replay "
+            f"samples every {telemetry_sample_interval_s:g} s"
+        )
+    if not _native_replay_accepts("telemetry_callback"):
+        raise RuntimeError(
+            "this Dynamo build's run_mocker_trace_replay() has no "
+            f"telemetry_callback; {name} cannot observe replay telemetry"
+        )
+    return hook
 
 
 def _supports_planner_bootstrap(engine: EngineProtocol) -> bool:
@@ -1098,14 +1207,14 @@ def _resolved_performance_model_metadata(
     metadata: Optional[dict[str, Any]],
     *,
     mode: str,
-    extra_engine_args: Optional[MockEngineArgs],
-    prefill_engine_args: Optional[MockEngineArgs],
-    decode_engine_args: Optional[MockEngineArgs],
+    extra_engine_args: Optional[dict[str, Any]],
+    prefill_engine_args: Optional[dict[str, Any]],
+    decode_engine_args: Optional[dict[str, Any]],
 ) -> Optional[dict[str, Any]]:
     """Backfill each AIS role's version from its own lowered engine arguments.
 
     Match Config permits an omitted AIS backend version. Dynamo resolves that
-    version while lowering ``MockEngineArgs``; keeping the role-specific
+    version while lowering canonical engine arguments; keeping the role-specific
     metadata and filling it here avoids the canonical no-metadata fallback,
     which intentionally chooses one reference identity for both roles.
     Caller-owned metadata is never mutated and an explicit version wins.
@@ -1143,7 +1252,7 @@ def _resolved_performance_model_metadata(
         if not isinstance(raw_config, Mapping):
             continue
         config = dict(raw_config)
-        canonical = engine_args.ais_perf_config or {}
+        canonical = _performance_config(engine_args) or {}
         if (
             "backend_version" not in config
             and config.get("backend") == canonical.get("backend")
@@ -1159,9 +1268,9 @@ def _bootstrap_ais_regressions(
     engine: EngineProtocol,
     config: PlannerConfig,
     *,
-    extra_engine_args: Optional[MockEngineArgs],
-    prefill_engine_args: Optional[MockEngineArgs],
-    decode_engine_args: Optional[MockEngineArgs],
+    extra_engine_args: Optional[dict[str, Any]],
+    prefill_engine_args: Optional[dict[str, Any]],
+    decode_engine_args: Optional[dict[str, Any]],
     performance_model_metadata: Optional[dict[str, Any]],
     benchmark_granularity: int,
 ) -> None:
@@ -1190,7 +1299,7 @@ def _bootstrap_ais_regressions(
             or (
                 decode_engine_args
                 if decode_engine_args is not None
-                and decode_engine_args.ais_perf_config is not None
+                and _performance_config(decode_engine_args) is not None
                 else None
             )
             or prefill_engine_args
@@ -1321,12 +1430,16 @@ def run_arena_replay(
     sla_itl_ms: Optional[float] = None,
     sla_e2e_ms: Optional[float] = None,
     capture_per_request: bool = True,
+    capture_planner_details: bool = True,
+    hold_gpu_budget: bool = False,
+    feasible_targets: Optional[tuple[tuple[int, int], ...]] = None,
     telemetry_sample_interval_s: Optional[float] = 5.0,
     telemetry_jsonl_path: Optional[str] = None,
     ais_bootstrap: bool = True,
     performance_model_metadata: Optional[dict[str, Any]] = None,
     benchmark_granularity: int = 8,
     report_json: Optional[str] = None,
+    report_jsonl_path: Optional[str] = None,
 ) -> ArenaReplayResult:
     """Drive one autoscaler through one DynoSim match.
 
@@ -1338,7 +1451,9 @@ def run_arena_replay(
         trace_format: ``"mooncake"`` for a single Mooncake JSONL trace or
             ``"dynamo"`` for one or more native Dynamo request-trace shards.
         autoscaler: factory ``(PlannerConfig, WorkerCapabilities) -> EngineProtocol``
-            building the autoscaler-under-test (e.g. ``StaticAutoscaler``).
+            building the autoscaler-under-test (e.g. ``StaticAutoscaler``). Its
+            capabilities carry the ``max_kv_tokens`` of one attention-DP rank,
+            as Dynamo reports it.
         substrate_config: deployment substrate descriptor (mode, per-engine GPU
             counts, SLA targets) — NOT autoscaler-algorithm config. A
             ``PlannerConfig``, JSON string, or dict.
@@ -1356,10 +1471,17 @@ def run_arena_replay(
             timestamps).
         sla_ttft_ms / sla_itl_ms / sla_e2e_ms: **goodput** SLA passed to the
             collector so the trace_report carries ``goodput_*`` (SLA-gated
-            output tok/s) for ANY autoscaler. Independent of the planner's own
-            scaling SLA in ``substrate_config``.
+            output tok/s) for any autoscaler. Explicit TTFT and ITL bounds also
+            become the Planner's scaling targets for this run.
         capture_per_request: retain terminal request records in the canonical
             replay report so the scorecard can evaluate multiple SLO profiles.
+        capture_planner_details: retain per-tick planner diagnostics and charts.
+            Lifecycle and scaling events are always retained for exact scoring.
+        hold_gpu_budget: count starting and draining workers against the GPU
+            budget, and admit a scale-up only against GPUs that are free.
+            Without it the budget bounds the target fleet only.
+        feasible_targets: with ``hold_gpu_budget``, the ``(prefill, decode)``
+            fleets the run allows; every admitted fleet is one of them.
         telemetry_sample_interval_s: simulated-time cadence for persisted
             replay telemetry. ``None`` disables telemetry capture.
         telemetry_jsonl_path: optional durable JSONL destination for the replay
@@ -1401,15 +1523,36 @@ def run_arena_replay(
     )
     if not replay_trace_files:
         raise ValueError("trace_files must contain at least one trace file")
+    if report_jsonl_path is not None:
+        output = Path(report_jsonl_path).expanduser().resolve()
+        if any(
+            _paths_refer_to_same_file(output, Path(source))
+            for source in replay_trace_files
+        ):
+            raise ValueError("request JSONL output must not overwrite a trace input")
+        if report_json is not None and _paths_refer_to_same_file(
+            output, Path(report_json)
+        ):
+            raise ValueError("request JSONL and summary outputs must differ")
+        if telemetry_jsonl_path is not None and _paths_refer_to_same_file(
+            output, Path(telemetry_jsonl_path)
+        ):
+            raise ValueError("request JSONL and telemetry outputs must differ")
     if trace_format != "dynamo" and len(replay_trace_files) != 1:
         raise ValueError(
             f"trace_format={trace_format!r} requires exactly one trace file"
         )
 
     config = _as_config(substrate_config)
-    # Rivals run in advisory mode like the planner replay (decisions are applied
-    # by the harness, not by a live orchestrator).
-    config.advisory = True
+    # The arena replays every rival's decisions; an advisory planner would hold
+    # the replayed deployment fixed and only record recommendations. Set it
+    # explicitly: a PlannerConfig passed in directly bypasses match_config's
+    # reserved-field check.
+    config.advisory = False
+    if sla_ttft_ms is not None:
+        config.ttft_ms = sla_ttft_ms
+    if sla_itl_ms is not None:
+        config.itl_ms = sla_itl_ms
 
     p_args = _load_engine_args(
         _normalize_engine_args_role(
@@ -1471,14 +1614,24 @@ def run_arena_replay(
         )
 
     engine = autoscaler(config, capabilities)
-    warmup_observations = _planner_warmup_observations(config, engine)
-    adapter = ReplayPlannerAdapter(
-        planner_config=config,
-        engine=engine,
-        capabilities=capabilities,
-        warmup_observations=warmup_observations,
-        benchmark_granularity=benchmark_granularity,
+    telemetry_consumer = _replay_telemetry_consumer(
+        engine, telemetry_sample_interval_s=telemetry_sample_interval_s
     )
+    warmup_observations = _planner_warmup_observations(config, engine)
+    adapter_options: dict[str, Any] = {
+        "planner_config": config,
+        "engine": engine,
+        "capabilities": capabilities,
+        "warmup_observations": warmup_observations,
+        "benchmark_granularity": benchmark_granularity,
+        "capture_details": capture_planner_details,
+    }
+    if hold_gpu_budget:
+        adapter = BudgetedReplayPlannerAdapter(
+            **adapter_options, feasible_targets=feasible_targets
+        )
+    else:
+        adapter = ReplayPlannerAdapter(**adapter_options)
 
     temporary_telemetry_dir: Optional[tempfile.TemporaryDirectory[str]] = None
     try:
@@ -1509,8 +1662,20 @@ def run_arena_replay(
                     }
                 )
 
+            telemetry_kwargs: dict[str, Any] = {}
+            if telemetry_consumer is not None:
+                # Telemetry-driven policies observe every sample
+                # through the native callback, before the scaling callback at
+                # the same simulated instant; the JSONL artifact is still
+                # written. Other engines keep the native call unchanged.
+                telemetry_kwargs["telemetry_callback"] = telemetry_consumer
             native = _run_mocker_trace_replay(
                 replay_trace_files,
+                **(
+                    {"report_jsonl_path": report_jsonl_path}
+                    if report_jsonl_path is not None
+                    else {}
+                ),
                 extra_engine_args=agg_args,
                 prefill_engine_args=p_args,
                 decode_engine_args=d_args,
@@ -1539,11 +1704,14 @@ def run_arena_replay(
                     str(telemetry_path) if telemetry_path is not None else None
                 ),
                 scaling_policy=adapter,
+                **telemetry_kwargs,
             )
             planner = adapter.finalize(native.lifecycle_operations)
+            # GPU-hour integration needs lifecycle events even without tick diagnostics.
+            planner.lifecycle_operations = list(native.lifecycle_operations)
             replay_report = ReplayReport(
                 summary=native.summary,
-                per_request=native.per_request,
+                per_request=native.per_request if capture_per_request else None,
                 coverage=native.coverage,
                 planner=planner,
             )

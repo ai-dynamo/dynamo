@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import copy
 import re
 import sys
 from pathlib import Path
@@ -99,15 +100,26 @@ def parse_args():
     parser.add_argument(
         "--cuda-version",
         type=str,
-        default="13.0",
-        choices=["13.0", "13.1"],
+        default=None,
+        choices=["13.0", "13.2", "13.4"],
         help=(
-            "CUDA version to use. [13.0 for vllm and sglang, 13.1 for trtllm].\n"
+            "CUDA version to use. Defaults to the framework's version:\n"
+            "13.2 for vllm, 13.4 for trtllm, 13.0 for sglang and dynamo.\n"
             "Not required for non-cuda devices.\n"
             "Not supported by Triton - CUDA version is predefined by its release image."
         ),
     )
     parser.add_argument("--make-efa", action="store_true", help="Enable AWS EFA")
+    parser.add_argument(
+        "--variant",
+        type=str,
+        default="",
+        choices=["", "enterprise"],
+        help=(
+            "Optional runtime variant from context.yaml's <framework>.variants.\n"
+            "  enterprise  vllm or sglang cuda runtime on the NIM enterprise base"
+        ),
+    )
     parser.add_argument(
         "--output-short-filename",
         action="store_true",
@@ -133,7 +145,7 @@ def validate_args(args):
                 "wheel_builder",
                 "base",
             ],
-            "cuda_version": ["13.0"],
+            "cuda_version": ["13.2"],
         },
         "trtllm": {
             "device": ["cuda"],
@@ -144,7 +156,7 @@ def validate_args(args):
                 "wheel_builder",
                 "base",
             ],
-            "cuda_version": ["13.1"],
+            "cuda_version": ["13.4"],
         },
         "sglang": {
             "device": ["cuda", "xpu"],
@@ -165,7 +177,7 @@ def validate_args(args):
             "target": [
                 "runtime",
             ],
-            "cuda_version": ["13.4"],
+            "cuda_version": ["13.5"],
         },
         "dynamo": {
             "device": ["cuda"],
@@ -194,6 +206,19 @@ def validate_args(args):
                 "fixed by the Triton release image."
             )
         args.cuda_version = valid_inputs["triton"]["cuda_version"][0]
+    elif args.cuda_version is None:
+        args.cuda_version = valid_inputs[args.framework]["cuda_version"][0]
+
+    if args.variant == "enterprise" and not (
+        args.framework in ("vllm", "sglang")
+        and args.device == "cuda"
+        and args.target == "runtime"
+        and not args.make_efa
+    ):
+        raise ValueError(
+            "--variant enterprise requires --framework vllm or sglang --device cuda "
+            "--target runtime without --make-efa"
+        )
 
     if args.framework in valid_inputs:
         cuda_version_valid = (
@@ -252,6 +277,13 @@ def _inject_python_index_mounts(dockerfile: str) -> str:
     return "".join(instructions)
 
 
+def _dynamo_version() -> str:
+    """Return the project version from the repository's pyproject.toml."""
+    text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text()
+    match = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
+    return match.group(1) if match else ""
+
+
 def _render_context(args, context=None):
     # device_key is the lookup key into context.yaml's per-device dict
     # (e.g. "cuda12.9", "xpu"). Computed here so it's available to every
@@ -278,10 +310,12 @@ def _render_context(args, context=None):
         platform=args.platform,
         cuda_version=args.cuda_version,
         make_efa=args.make_efa,
+        variant=args.variant,
         compliance_base_stage=compliance_base_stage,
         compliance_baseline_sbom=compliance_baseline_sbom,
         compliance_ecosystems=compliance_ecosystems,
         compliance_source_ecosystem_flags=compliance_source_ecosystem_flags,
+        dynamo_version=_dynamo_version(),
     )
 
 
@@ -341,7 +375,8 @@ def render(args, context, script_dir):
     if args.output_short_filename:
         filename = "rendered.Dockerfile"
     else:
-        filename = f"{args.framework}-{args.target}-{args.device}{args.cuda_version}-{args.platform}-rendered.Dockerfile"
+        variant = f"-{args.variant}" if args.variant else ""
+        filename = f"{args.framework}-{args.target}{variant}-{args.device}{args.cuda_version}-{args.platform}-rendered.Dockerfile"
 
     with open(f"{script_dir}/{filename}", "w") as f:
         f.write(cleaned)
@@ -356,6 +391,21 @@ def render(args, context, script_dir):
     print(f"INFO: Generated Dockerfile written to {script_dir}/{filename}")
 
 
+def apply_variant(context, framework, device_key, variant):
+    """Overlay <framework>.variants.<variant>.<device_key> onto the device block."""
+    if not variant:
+        return context
+    try:
+        overlay = context[framework]["variants"][variant][device_key]
+    except KeyError:
+        raise ValueError(
+            f"context.yaml has no {framework}.variants.{variant}.{device_key} block"
+        ) from None
+    context = copy.deepcopy(context)
+    context[framework][device_key].update(overlay)
+    return context
+
+
 def main():
     args = parse_args()
     # Normalize platform to template variable ('amd64', 'arm64', or 'multi')
@@ -368,6 +418,10 @@ def main():
     script_dir = Path(__file__).parent
     with open(f"{script_dir}/context.yaml", "r") as f:
         context = yaml.safe_load(f)
+    device_key = (
+        args.device + args.cuda_version if args.device == "cuda" else args.device
+    )
+    context = apply_variant(context, args.framework, device_key, args.variant)
 
     render(args, context, script_dir)
 

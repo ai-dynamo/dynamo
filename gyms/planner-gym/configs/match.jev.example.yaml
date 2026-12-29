@@ -18,13 +18,13 @@ backend:
     common:
       system: h200_sxm
       backend: vllm
-      backend_version: 0.24.0
+      backend_version: current
       tp_size: 1
       moe_tp_size: 1
       moe_ep_size: 1
       attention_dp_size: 1
       runtime:
-        cold_start_delay_s: 30
+        cold_start_delay_s: 60
       extra_args: {}
     prefill:
       runtime:

@@ -90,7 +90,39 @@ targets:
   expected_performance:
     available: true
     summary: 153.020 output tok/s/GPU, 63.02 user output tok/s P50, TTFT P50 979.09 ms at concurrency 32 over 2 TP4 workers
+- id: vllm-agg-h200-certified
+  recommended: false
+  hardware:
+    gpu: H200
+    count: 8
+  runtime:
+    framework: vllm
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.8.0
+  topology: aggregated
+  techniques:
+  - tp4
+  - bf16
+  - kv-aware-routing
+  - cpu-kv-offload
+  workload:
+    type: agentic-trace-replay
+    traffic: Mooncake agentic trace, 64K median ISL / 400 median OSL, 90% KV-cache reuse, concurrency 32, input capped at 262,144 tokens
+  deploy:
+    asset: recipes/certified/gemma4-31b/vllm/agg-h200-agentic/deploy.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/gemma4-31b/perf/perf.yaml
+  expected_performance:
+    available: true
+    summary: 176.3 output tok/s/GPU, 62.96 user output tok/s P50, TTFT P50 64.7 ms at concurrency 32 over 2 TP4 workers
+  badge: nvidia-certified
+  certification:
+    source: nim-factory
+    ref: 01MA1GVX79WM0F7BZC2J4PBKVG
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.8.0
+    date: "2026-12-17"
 related_benchmarks: []
 maintainer: null
 gaps:
 - maintainer unknown
+- The H200 Certified target uses the 1.8.0 enterprise images, which publish with the release. NIM Factory certified it on the 1.8.0-rc.9 vLLM runtime image.

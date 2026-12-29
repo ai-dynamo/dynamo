@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use tonic_v14 as tonic;
+
 use std::collections::VecDeque;
 use std::fmt;
 use std::pin::Pin;
@@ -9,10 +11,10 @@ use std::sync::{Arc, Mutex};
 
 use clap::ValueEnum;
 use dashmap::DashMap;
-use dynamo_mocker::common::protocols::{EngineType, MockEngineArgs, WorkerType};
+use dynamo_mocker::common::protocols::{EngineType, MockerConfig, WorkerType};
 use dynamo_mocker::live::{LiveEngine, LiveEngineConfig, LiveRequest, RequestOutputBuffering};
 use dynamo_mocker::scheduler::MockerMetrics;
-use dynamo_trtllm_sidecar::proto as pb;
+use dynamo_trtllm::proto as pb;
 use futures::Stream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tonic::{Request, Response, Status};
@@ -50,6 +52,9 @@ impl fmt::Display for ServerMode {
         })
     }
 }
+
+/// TensorRT-LLM release this mocker matches, checked by `tests/sidecar.rs::parity_with_live_engine`.
+pub const ENGINE_VERSION: &str = "1.4.0rc5";
 
 #[derive(Clone, Debug)]
 pub struct MockerServerConfig {
@@ -125,13 +130,13 @@ pub struct TrtllmMockerService {
 }
 
 impl TrtllmMockerService {
-    pub fn new(config: MockerServerConfig, engine_args: MockEngineArgs) -> anyhow::Result<Self> {
+    pub fn new(config: MockerServerConfig, engine_args: MockerConfig) -> anyhow::Result<Self> {
         // Normalizing first is what applies the TensorRT-LLM rules: block-size
         // floor and default, the max_model_len rejection, and the capacity
         // scheduler policy check.
         let engine_args = engine_args.normalized()?;
         anyhow::ensure!(
-            engine_args.engine_type == EngineType::Trtllm,
+            engine_args.backend == EngineType::Trtllm,
             "Mocker engine_type must be trtllm"
         );
         anyhow::ensure!(engine_args.dp_size == 1, "Mocker dp_size must be 1");
@@ -159,7 +164,9 @@ impl TrtllmMockerService {
             served_model_name: config.model.clone(),
             served_model_aliases: Vec::new(),
             max_context_length: Some(config.context_length),
-            max_output_tokens: Some(request::MAX_NEW_TOKENS),
+            // Preserve the sidecar's default budget when max_tokens is omitted.
+            // Explicit requests may use the larger request::MAX_NEW_TOKENS cap.
+            max_output_tokens: Some(32_768),
             tokenizer_modes: Vec::new(),
             supports_text_input: Some(false),
             supports_token_ids_input: Some(true),
@@ -177,7 +184,7 @@ impl TrtllmMockerService {
                 guided_decoding: None,
                 max_num_sequences: Some(1),
                 supports_priority: Some(false),
-                supports_stop_in_output: Some(false),
+                supports_stop_in_output: Some(true),
                 supports_cache_salt: Some(false),
                 supports_prefix_cache_bypass: Some(false),
             }),
@@ -189,7 +196,7 @@ impl TrtllmMockerService {
         };
         let server_info = pb::ServerInfo {
             engine_name: "tensorrt_llm".to_string(),
-            engine_version: env!("CARGO_PKG_VERSION").to_string(),
+            engine_version: ENGINE_VERSION.to_string(),
             engine_role: match config.mode {
                 ServerMode::Aggregated => pb::EngineRole::Aggregated,
                 ServerMode::Prefill => pb::EngineRole::Prefill,
@@ -230,13 +237,13 @@ impl TrtllmMockerService {
                 total_kv_blocks: Some(u64::try_from(engine_args.num_gpu_blocks).map_err(|_| {
                     anyhow::anyhow!("num_gpu_blocks exceeds the Control API range")
                 })?),
-                max_running_requests: engine_args
-                    .max_num_seqs
+                max_running_requests: (engine_args.max_num_seqs != usize::MAX)
+                    .then_some(engine_args.max_num_seqs)
                     .map(u64::try_from)
                     .transpose()
                     .map_err(|_| anyhow::anyhow!("max_num_seqs exceeds the Control API range"))?,
-                max_batched_tokens: engine_args
-                    .max_num_batched_tokens
+                max_batched_tokens: (engine_args.max_num_batched_tokens != usize::MAX)
+                    .then_some(engine_args.max_num_batched_tokens)
                     .map(u64::try_from)
                     .transpose()
                     .map_err(|_| {
@@ -567,17 +574,20 @@ impl pb::inference_server::Inference for TrtllmMockerService {
                 let Some(token_id) = signal.token_id else {
                     break Exit::MissingToken;
                 };
-                if prepared.is_stop_token(token_id, generated) {
+                let stopped = prepared.is_stop_token(token_id, generated);
+                if !stopped || prepared.streams_stop_token() {
+                    // Position before the increment: the first output token is 0,
+                    // which is the one a decode request replays from the handoff.
+                    let position = generated;
+                    generated += 1;
+                    yield response(
+                        request_id,
+                        pb::generate_response::Event::Token(prepared.token_output(token_id, position)),
+                    );
+                }
+                if stopped {
                     break Exit::Stopped(token_id);
                 }
-                // Position before the increment: the first output token is 0,
-                // which is the one a decode request replays from the handoff.
-                let position = generated;
-                generated += 1;
-                yield response(
-                    request_id,
-                    pb::generate_response::Event::Token(prepared.token_output(token_id, position)),
-                );
                 if signal.completed {
                     break Exit::Completed;
                 }
@@ -674,9 +684,19 @@ impl pb::control_server::Control for TrtllmMockerService {
         _request: Request<pb::GetLoadRequest>,
     ) -> Result<Response<pb::LoadInfo>, Status> {
         let metrics = self.engine.metrics_receiver().borrow().clone();
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| Status::internal(error.to_string()))?
+            .as_nanos() as u64;
+        let dp_size = self
+            .server_info
+            .parallelism
+            .as_ref()
+            .and_then(|parallelism| parallelism.data_parallel_size)
+            .unwrap_or(1);
         Ok(Response::new(pb::LoadInfo {
             instance_id: self.server_info.instance_id.clone(),
-            timestamp_unix_nanos: None,
+            timestamp_unix_nanos: Some(timestamp),
             running_requests: Some(metrics.running_requests as u32),
             queued_requests: Some(metrics.waiting_requests as u32),
             active_kv_sessions: (self.config.mode != ServerMode::Aggregated).then(|| {
@@ -691,7 +711,14 @@ impl pb::control_server::Control for TrtllmMockerService {
             waiting_tokens: None,
             prefill_batch_size: None,
             decode_batch_size: None,
-            ranks: Vec::new(),
+            ranks: (0..dp_size)
+                .map(|rank| pb::RankLoadInfo {
+                    data_parallel_rank: Some(rank),
+                    used_kv_blocks: Some(metrics.active_decode_blocks),
+                    total_kv_blocks: Some(metrics.total_blocks),
+                    ..Default::default()
+                })
+                .collect(),
             attributes: None,
         }))
     }
@@ -787,6 +814,13 @@ impl pb::control_server::Control for TrtllmMockerService {
     // KV events stay UNIMPLEMENTED on purpose: the real TensorRT-LLM OpenEngine
     // server does not implement them, and a mocker that did would let a test
     // pass here and fail against a real engine.
+    async fn shutdown(
+        &self,
+        _request: Request<pb::ShutdownRequest>,
+    ) -> Result<Response<pb::ShutdownResponse>, Status> {
+        Err(Status::unimplemented("engine shutdown is not implemented"))
+    }
+
     async fn get_kv_event_sources(
         &self,
         _request: Request<pb::GetKvEventSourcesRequest>,
