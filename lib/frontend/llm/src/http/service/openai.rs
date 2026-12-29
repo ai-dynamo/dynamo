@@ -3240,6 +3240,15 @@ where
 {
     match from_slice_dedup_reasoning(endpoint, body) {
         Ok(request) => Ok(request),
+        // Without control characters or invalid UTF-8, recovery would parse the same body again.
+        // `is_data` alone is not enough: some fields report a syntax error as a data error.
+        Err(original_error)
+            if original_error.is_data()
+                && !body.iter().any(|byte| *byte <= 0x1f)
+                && std::str::from_utf8(body).is_ok() =>
+        {
+            Err(json_deserialize_error(original_error))
+        }
         Err(original_error) => {
             if let Some(escaped_body) = escape_json_string_control_chars(body) {
                 match from_slice_dedup_reasoning(endpoint, &escaped_body) {
@@ -8137,6 +8146,46 @@ mod tests {
         assert_eq!(request.inner.messages.len(), 2);
         let value = serde_json::to_value(&request.inner.messages[1]).unwrap();
         assert_eq!(value["reasoning_content"], "r2");
+    }
+
+    #[test]
+    fn test_parse_chat_completion_request_recovers_strings_after_duplicate_reasoning() {
+        for (content, expected) in [
+            (&b"line1\nline2"[..], "line1\nline2"),
+            (&b"bad \xff byte"[..], "bad \u{fffd} byte"),
+        ] {
+            let mut body = br#"{"model":"m","messages":[{"role":"assistant","content":"a","reasoning":"r1","reasoning_content":"r2"},{"role":"user","content":""#.to_vec();
+            body.extend_from_slice(content);
+            body.extend_from_slice(br#""}]}"#);
+            let request: NvCreateChatCompletionRequest =
+                parse_json_request("chat completions", &body).expect("request should parse");
+            let messages = serde_json::to_value(&request.inner.messages).unwrap();
+            assert_eq!(messages[0]["reasoning_content"], "r2");
+            assert_eq!(messages[1]["content"], expected);
+        }
+    }
+
+    #[test]
+    fn test_parse_json_request_recovers_fields_that_wrap_syntax_errors() {
+        // Both fields report an inner syntax error as a data error.
+        let body = b"{\"model\":\"m\",\"prompt\":\"p\",\"nvext\":{\"metadata_upload\":{\"url\":\"https://b.example.com/k\n\"}}}";
+        parse_json_request::<NvCreateCompletionRequest>("completions", body)
+            .expect("metadata_upload with a raw newline should parse");
+
+        for (body, expected) in [
+            (
+                &b"{\"model\":\"m\",\"prompt\":\"p\",\"input_reference\":\"a\nb\"}"[..],
+                "a\nb",
+            ),
+            (
+                &b"{\"model\":\"m\",\"prompt\":\"p\",\"input_reference\":\"a\xffb\"}"[..],
+                "a\u{fffd}b",
+            ),
+        ] {
+            let request: NvCreateImageRequest = parse_json_request("images", body)
+                .expect("input_reference with an invalid byte should parse");
+            assert_eq!(request.input_reference, Some(vec![expected.to_string()]));
+        }
     }
 
     #[test]
