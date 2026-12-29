@@ -74,7 +74,7 @@ AIPerf 0.12.0 reported inconsistent `total_output_tokens` values on these vLLM r
 
 Both experimental targets use TensorRT-LLM 1.3.0rc24 in the Lightning-specific Dynamo runtime, with TP1, FP8 KV cache and the BF16 base checkpoint. Choose three-token MTP or standard decoding. Neither TensorRT-LLM profile requires an external draft model. The shared GB300 download Job also stages the DSpark draft for vLLM.
 
-Concurrency 64 was the highest setting that passed, both with three-token MTP and without speculative decoding. Each row reports a single full replay, so treat 64 as a starting point and not a proven limit. Both methods used normal acceptance. Each AIPerf 0.12.0 replay sent all 3,541 requests after two warm-up bursts. The targets are TTFT p50 below 5,000 ms and Gen TPS/user p50 of at least 50 tok/s. Output tok/s/GPU equals aggregate throughput on this single GPU.
+Concurrency 64 was the highest setting that passed, both with three-token MTP and without speculative decoding. Treat 64 as a starting point and not a proven limit. Both methods used normal acceptance. Each AIPerf 0.12.0 replay sent all 3,541 requests after two warm-up bursts. The targets are TTFT p50 below 5,000 ms and Gen TPS/user p50 of at least 50 tok/s. Output tok/s/GPU equals aggregate throughput on this single GPU.
 
 AIPerf recorded 130 empty responses per run. These match the sessions rejected for context length by vLLM. TensorRT-LLM logs also show prompts exceeding the 262,144-token context window. Percentiles cover the 3,411 valid responses.
 

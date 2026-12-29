@@ -50,7 +50,8 @@ more GPUs.
 1. Dynamo Platform and the `DynamoGraphDeployment` CRD installed on the target
    Kubernetes cluster.
 2. For GB300, follow the [GB300 steps below](#gb300) to populate the cache with
-   the [pinned checkpoints](../README.md#gb300). For the other targets, use
+   the [pinned checkpoints](../README.md#gb300). For the other targets,
+   create the shared model cache from `../model-cache/model-cache.yaml`, then run
    the matching NVFP4 or BF16 download Job with `hf-token-secret`.
 3. An image-pull secret if your cluster requires one.
 4. For disaggregated recipes that use AWS EFA, EFA userspace must be prepared by

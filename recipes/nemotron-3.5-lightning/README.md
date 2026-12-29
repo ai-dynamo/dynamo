@@ -111,6 +111,10 @@ If the existing cache points to different revisions, use a separate Dynamo
 namespace with its own `shared-model-cache` PVC. Reuse the populated PVC when
 switching profiles. The serving pods load the checkpoints offline.
 
+Do not run the other download Jobs against the GB300 cache. They download the
+latest revisions, which can change the checkpoint that GB300 loads on its next
+restart.
+
 ### H100, H200, B200 and GB200
 
 [`model-cache/model-download.yaml`](model-cache/model-download.yaml) downloads:
