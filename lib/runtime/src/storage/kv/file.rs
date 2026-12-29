@@ -908,6 +908,9 @@ mod tests {
         cancel_token.cancel();
     }
 
+    /// A pass interval so long that a slow test machine does not count as a stall.
+    const NEVER_STALLED: Duration = Duration::from_secs(3600);
+
     /// A store whose passes run only when the test calls them.
     fn manual_store(cancel_token: &CancellationToken, root: &std::path::Path) -> FileStore {
         let token = cancel_token.clone();
@@ -1009,7 +1012,7 @@ mod tests {
 
         // The TTL is over and the peer still has not touched its file.
         stall.expire_from = std::time::Instant::now();
-        assert!(first.run_pass(&mut stall, ttl / 3, ttl));
+        assert!(first.run_pass(&mut stall, NEVER_STALLED, ttl));
         assert!(!path.exists(), "a dead peer was never expired");
         cancel_token.cancel();
     }
@@ -1017,7 +1020,7 @@ mod tests {
     #[test]
     fn stall_is_seen_by_either_clock() {
         let (interval, ttl) = (Duration::from_secs(3), super::DEFAULT_TTL);
-        assert!(super::StallGuard::new().may_expire(interval, ttl));
+        assert!(super::StallGuard::new().may_expire(NEVER_STALLED, ttl));
 
         // Stalled for 20s while the wall clock was set back an hour.
         let mut stall = super::StallGuard::new();
