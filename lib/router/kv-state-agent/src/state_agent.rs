@@ -2425,14 +2425,19 @@ mod tests {
         assert_eq!(normalized.source_fault, Some("unknown raw event ownership"));
 
         // A cache owner's clear scoped elsewhere faults as its store there does.
-        for (locality, fault) in [
-            (Locality::Local, None),
-            (Locality::Remote, Some("KVCR event enrichment failed")),
+        for (medium, locality, fault) in [
+            ("CPU", Locality::Local, None),
+            (
+                "CPU",
+                Locality::Remote,
+                Some("KVCR event enrichment failed"),
+            ),
+            ("FS", Locality::Local, Some("KVCR event enrichment failed")),
         ] {
             let normalized = normalize_raw_batch(
                 vec![RawKvEvent::AllBlocksCleared {
                     ownership: Some("kvcr".to_string()),
-                    medium: Some("CPU".to_string()),
+                    medium: Some(medium.to_string()),
                     locality: Some(locality),
                 }],
                 worker,
@@ -2441,7 +2446,7 @@ mod tests {
                 &mut framework,
                 &mut cache_owner,
             );
-            assert_eq!(normalized.cache_owner_fault, fault, "{locality:?}");
+            assert_eq!(normalized.cache_owner_fault, fault, "{medium} {locality:?}");
             assert_eq!(normalized.events.len(), usize::from(fault.is_none()));
         }
     }

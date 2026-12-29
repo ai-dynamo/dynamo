@@ -77,8 +77,9 @@ sent as a tail slot and the v1.2 forms that omitted unused slots; send
 A map event may carry the optional named field `medium`, the tier the engine
 reset. It uses the same names as `medium` on `BlockStored`, and it narrows the
 clear to that tier: `"GPU"` clears the device tier and leaves host memory and
-disk alone. A clear with no `medium`, or with one the parser does not know,
-clears every tier, as before.
+disk alone. A clear with no `medium` clears every tier, as before. A clear
+that names a medium the parser does not know is dropped, as a store or a
+removal of that medium is: no block of that medium is tracked.
 
 A map event that names a `medium` may also carry `locality`, as `BlockStored`
 does. A clear that names a medium and whose `locality` is present and not

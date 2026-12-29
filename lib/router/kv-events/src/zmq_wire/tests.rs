@@ -3277,15 +3277,13 @@ fn msgpack_extensions_decode_as_opaque_keys() {
     ));
 }
 
-/// vLLM names the tier it reset on a map-form clear. Only a medium this crate
-/// knows narrows the clear; anything else keeps clearing every tier.
+/// vLLM names the tier it reset on a map-form clear.
 #[test]
 fn all_blocks_cleared_medium_scopes_the_clear_to_one_tier() {
     let worker = WorkerWithDpRank::new(3, 0);
     for (medium, expected) in [
         (Some("GPU"), Some(StorageTier::Device)),
         (Some("CPU"), Some(StorageTier::HostPinned)),
-        (Some("somewhere"), None),
         (None, None),
     ] {
         let mut fields = serde_json::json!({"type": "AllBlocksCleared"});
@@ -3308,6 +3306,38 @@ fn all_blocks_cleared_medium_scopes_the_clear_to_one_tier() {
 
     let positional: RawKvEvent = from_slice(&to_vec(&("AllBlocksCleared",)).unwrap()).unwrap();
     assert_eq!(positional.clear_tier(), None);
+}
+
+/// The Mooncake connector in vllm-project/vllm#75917 resets its store with `medium="cpu"`.
+#[test]
+fn a_clear_of_an_unindexed_medium_is_filtered_and_keeps_every_tier() {
+    let worker = WorkerWithDpRank::new(3, 0);
+    for (medium, locality, reason) in [
+        ("cpu", None, ZmqEventFilterReason::UnknownMedium),
+        ("FS", Some("LOCAL"), ZmqEventFilterReason::UnknownMedium),
+        ("FS", Some("REMOTE"), ZmqEventFilterReason::NonLocalLocality),
+    ] {
+        let mut normalizer = ZmqEventNormalizer::new(2);
+        for store_medium in ["GPU", "CPU"] {
+            let store = namespaced_block_stored(1, None, Some("ns"), store_medium);
+            normalizer.preprocess_with_reason(store, worker).unwrap();
+        }
+        let mut fields = serde_json::json!({"type": "AllBlocksCleared", "medium": medium});
+        if let Some(locality) = locality {
+            fields["locality"] = locality.into();
+        }
+        let raw: RawKvEvent = from_slice(&to_vec_named(&fields).unwrap()).unwrap();
+        assert_eq!(
+            normalizer.preprocess_with_reason(raw, worker).unwrap_err(),
+            reason,
+            "medium {medium}, locality {locality:?}"
+        );
+        assert!(normalizer.cache_namespaces.contains_key(&(worker, 1)));
+        assert_eq!(
+            normalizer.cache_namespace_tiers[&(worker, 1)].count_ones(),
+            2
+        );
+    }
 }
 
 #[test]

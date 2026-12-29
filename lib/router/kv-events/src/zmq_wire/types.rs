@@ -209,8 +209,8 @@ impl RawKvEvent {
         }
     }
 
-    /// The tier a clear is scoped to. A clear with no medium, or with one this consumer does
-    /// not index, resets every tier as it did before clears carried a medium.
+    /// The tier a clear is scoped to. A clear with no medium resets every tier. The normalizer
+    /// filters one whose medium this consumer does not index.
     pub fn clear_tier(&self) -> Option<StorageTier> {
         match self {
             Self::AllBlocksCleared { medium, .. } => {

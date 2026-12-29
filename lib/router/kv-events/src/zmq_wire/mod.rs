@@ -436,6 +436,17 @@ impl ZmqEventNormalizer {
             }
         }
 
+        // No block of an unindexed medium is tracked, so a clear scoped to one
+        // resets nothing here.
+        if let RawKvEvent::AllBlocksCleared {
+            medium: Some(medium),
+            ..
+        } = &raw
+            && StorageTier::from_kv_medium(medium).is_none()
+        {
+            return Err(ZmqEventFilterReason::UnknownMedium);
+        }
+
         // An event of an unrecognized medium is rejected above and teaches
         // nothing.
         if is_store {
