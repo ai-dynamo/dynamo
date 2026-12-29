@@ -105,4 +105,11 @@ var (
 		Name:             "GraphWideBackendInheritance",
 		MinOriginVersion: *semver.MustParse("1.8.0"),
 	}
+
+	// WorkerHashNormalization preserves the stored hashes of older DGDs across
+	// upgrades that change how local workload settings enter the worker hash.
+	WorkerHashNormalization = Gate{
+		Name:             "WorkerHashNormalization",
+		MinOriginVersion: *semver.MustParse("1.9.0"),
+	}
 )

@@ -299,6 +299,38 @@ func TestLPXPCSNamePreservesReadablePrefixWithinGroveBudget(t *testing.T) {
 	}
 }
 
+func TestLPXInputRevision_DefaultSharedMemory(t *testing.T) {
+	t.Log("Record the serving hash and LPX revision with the default shared memory size")
+	dgd := &v1beta1.DynamoGraphDeployment{
+		Name: "hybrid", Namespace: "test",
+		Annotations: map[string]string{commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.9.0"},
+		Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{
+			ComponentName: "decode", ComponentType: v1beta1.ComponentTypeLPX,
+			LPX: &v1beta1.LPXConfig{BuildID: "hybrid-build"},
+			Roles: []v1beta1.ComponentRoleSpec{
+				{Name: v1beta1.ComponentRoleLPXAgent, PodTemplate: &corev1.PodTemplateSpec{}},
+				{Name: v1beta1.ComponentRoleLPXConductor, PodTemplate: &corev1.PodTemplateSpec{}},
+			},
+		}}},
+	}
+	hash := mustComputeBetaDGDWorkersSpecHash(t, dgd)
+	revision, err := LPXInputRevision(dgd, "")
+	require.NoError(t, err)
+
+	t.Log("An explicit default keeps both identities while a changed size updates both")
+	for _, size := range []string{"8Gi", "8192Mi", "16Gi", "0"} {
+		changed := dgd.DeepCopy()
+		changed.Spec.Components[0].SharedMemorySize = new(resource.MustParse(size))
+		original := changed.DeepCopy()
+		got, err := LPXInputRevision(changed, "")
+		require.NoError(t, err)
+		same := size == "8Gi" || size == "8192Mi"
+		require.Equal(t, same, hash == mustComputeBetaDGDWorkersSpecHash(t, changed), size)
+		require.Equal(t, same, revision == got, size)
+		require.Equal(t, original, changed)
+	}
+}
+
 func TestLPXInputRevision(t *testing.T) {
 	const updatedMetadata = "updated"
 	t.Log("Create a DGD with independent prefill and LPX engine capacity")
