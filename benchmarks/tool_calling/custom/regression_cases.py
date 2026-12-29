@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import json
 import struct
 import zlib
@@ -45,6 +46,21 @@ _VISION_IDS = (
     "regression_tool_images_out_of_order_response_format",
     "regression_tool_images_across_two_rounds",
     "regression_tool_images_with_user_image",
+)
+
+
+_GUIDED_PROFILES = ("glm5", "glm47", "minimax_m2")
+_GUIDED_CASE_IDS = (
+    "regression_guided_json_answer_in_content",
+    "regression_guided_choice_answer_in_content",
+    "regression_guided_regex_answer_in_content",
+    "regression_guided_grammar_answer_in_content",
+    "regression_response_format_answer_in_content",
+)
+_GUIDED_REFS = (
+    "https://github.com/ai-dynamo/dynamo/issues/18527",
+    "https://github.com/ai-dynamo/dynamo/pull/18718",
+    "https://linear.app/nvidia/issue/DGH-2516",
 )
 
 
@@ -725,3 +741,112 @@ def build_regression_cases(
     cases.extend(_media_identity_cases(case_factory))
     cases.extend(_media_order_cases(case_factory))
     return tuple(cases)
+
+
+def guided_output_case_ids(profile: str) -> tuple[str, ...]:
+    """Select the bounded reproduction only for the affected parser families."""
+
+    return _GUIDED_CASE_IDS if profile in (*_GUIDED_PROFILES, "all") else ()
+
+
+def build_guided_output_cases(
+    case_factory: Callable[..., Any], profile: str
+) -> tuple[Any, ...]:
+    """Keep the customer's default thinking and sampling settings untouched."""
+
+    if not guided_output_case_ids(profile):
+        return ()
+    parser_configuration = (
+        {
+            "chat_processor": "dynamo",
+            "dynamo_reasoning_parser": "minimax_m2",
+            "dynamo_tool_call_parser": "minimax_m2",
+            "native_reasoning_parser": "minimax-append-think",
+        }
+        if profile == "minimax_m2"
+        else {
+            "chat_processor": "dynamo",
+            "dynamo_reasoning_parser": "glm45",
+            "dynamo_tool_call_parser": "glm47",
+            "native_reasoning_parser": "glm45",
+        }
+    )
+    schema = {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+        "required": ["name", "age"],
+    }
+    json_prompt = "Give me a JSON object with name and age for Alice, 30."
+    literal_prompt = "Return exactly Alice."
+    definitions = (
+        (
+            _GUIDED_CASE_IDS[0],
+            json_prompt,
+            {"guided_json": schema},
+            {"name": "Alice", "age": 30},
+            None,
+        ),
+        (
+            _GUIDED_CASE_IDS[1],
+            literal_prompt,
+            {"guided_choice": ["Alice", "Bob"]},
+            None,
+            "Alice",
+        ),
+        (
+            _GUIDED_CASE_IDS[2],
+            literal_prompt,
+            {"guided_regex": "Alice"},
+            None,
+            "Alice",
+        ),
+        (
+            _GUIDED_CASE_IDS[3],
+            literal_prompt,
+            {"guided_grammar": 'root ::= "Alice"'},
+            None,
+            "Alice",
+        ),
+        (
+            _GUIDED_CASE_IDS[4],
+            json_prompt,
+            {
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {"name": "p", "schema": schema},
+                }
+            },
+            {"name": "Alice", "age": 30},
+            None,
+        ),
+    )
+    return tuple(
+        case_factory(
+            case_id=case_id,
+            description="standalone guided answers reach content with correct reasoning usage",
+            messages=({"role": "user", "content": prompt},),
+            tools=(),
+            tool_choice=None,
+            expected_finish_reasons=("stop",),
+            expect_no_tool_calls=True,
+            min_tool_calls=0,
+            exact_tool_calls=0,
+            expected_json=copy.deepcopy(expected_json),
+            expected_content=expected_content,
+            expect_content=True,
+            expect_usage=True,
+            expect_reasoning_usage=True,
+            max_tokens=256,
+            preserve_request_defaults=True,
+            request_overrides={
+                "temperature": None,
+                "stream_options": {"include_usage": True},
+                **copy.deepcopy(constraints),
+            },
+            required_capabilities=("guided_reasoning_three_parsers",),
+            required_parser_configuration=dict(parser_configuration),
+            regression_refs=_GUIDED_REFS,
+            profiles=_GUIDED_PROFILES,
+        )
+        for case_id, prompt, constraints, expected_json, expected_content in definitions
+    )

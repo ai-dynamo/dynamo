@@ -44,9 +44,8 @@ from pathlib import Path
 from typing import Any
 
 from case_profile_loader import available_case_profiles, load_case_profile
-from guided_output_cases import build_guided_output_cases
 from model_profiles import INLINE_CASE_PROFILES, model_case_profile
-from regression_cases import build_regression_cases
+from regression_cases import build_guided_output_cases, build_regression_cases
 from request_policy import effective_tool_policy
 from responses_adapter import build_responses_payload
 from responses_adapter import parse_nonstream as parse_responses_nonstream
