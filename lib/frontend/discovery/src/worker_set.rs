@@ -835,7 +835,7 @@ impl Drop for WorkerSet {
 mod tests {
     use super::*;
     use crate::types::Annotated;
-    use crate::types::experimental::frames::{Frame, FrameResponse};
+    use crate::types::experimental::frames::{RequestItem, ResponseItem};
     use crate::types::generic::tensor::{NvCreateTensorRequest, NvCreateTensorResponse};
     use crate::types::openai::audios::{NvAudioSpeechResponse, NvCreateAudioSpeechRequest};
     use crate::types::openai::chat_completions::{
@@ -922,8 +922,11 @@ mod tests {
     struct StubFrameEngine;
 
     #[async_trait]
-    impl AsyncEngine<ManyIn<Frame>, ManyOut<FrameResponse>, Error> for StubFrameEngine {
-        async fn generate(&self, _frames: ManyIn<Frame>) -> Result<ManyOut<FrameResponse>, Error> {
+    impl AsyncEngine<ManyIn<RequestItem>, ManyOut<ResponseItem>, Error> for StubFrameEngine {
+        async fn generate(
+            &self,
+            _frames: ManyIn<RequestItem>,
+        ) -> Result<ManyOut<ResponseItem>, Error> {
             unimplemented!("stub for is_prefill_set classification tests only")
         }
     }

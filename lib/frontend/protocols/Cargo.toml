@@ -21,7 +21,7 @@ testing = []
 # repo
 dynamo-admission = { workspace = true }
 dynamo-env-names = { workspace = true }
-dynamo-error = { workspace = true }
+dynamo-error = { workspace = true, features = ["http"] }
 dynamo-kv-hashing = { workspace = true }
 dynamo-kv-hints = { workspace = true }
 dynamo-lora = { workspace = true }
@@ -69,7 +69,6 @@ sha2 = "0.10"
 utoipa = { version = "5.3", features = ["axum_extras", "rc_schema", "preserve_order"] }
 
 [dev-dependencies]
-dynamo-error = { workspace = true, features = ["http"] }
 rstest = "0.18.2"
 temp-env = "0.3.6"
 tempfile = { workspace = true }

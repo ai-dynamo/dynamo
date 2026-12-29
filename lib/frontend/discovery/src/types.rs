@@ -245,7 +245,9 @@ pub use generic::realtime::RealtimeBidirectionalEngine;
 /// Experimental APIs' engine types, with no compatibility guarantee: see [`crate::experimental`].
 pub mod experimental {
     pub mod frames {
-        pub use crate::experimental::frames::{Frame, FrameKind, FrameResponse, FrameStreamEngine};
+        pub use crate::experimental::frames::{
+            Frame, FrameKind, FrameResponse, FrameStreamEngine, RequestItem, ResponseItem,
+        };
     }
 }
 

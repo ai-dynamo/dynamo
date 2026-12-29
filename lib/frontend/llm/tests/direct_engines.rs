@@ -14,7 +14,9 @@ use dynamo_backend_common::direct::{
     DirectDispatch, DirectEngineFactory, DirectEngineOptions, DirectEngineSpec,
     instance_id_for_url, serve_direct_engines_with_shutdown_drain,
 };
-use dynamo_backend_common::experimental::frames::{Frame, FrameEngine, FrameResponse, ModelType};
+use dynamo_backend_common::experimental::frames::{
+    Frame, FrameEngine, FrameResponse, ModelType, RequestHead, ResponseHead, call,
+};
 use dynamo_backend_common::plugins::host::{self, EnginePluginRegistryHostExt};
 use dynamo_backend_common::plugins::{
     EngineBuild, EngineFactory, EngineHost, EngineParameters, EnginePluginRegistry, EngineTarget,
@@ -630,6 +632,10 @@ async fn kv_routing_scores_published_blocks_and_reaches_engines_without_publishe
     assert_eq!(frontend.states[B].cached_tokens.load(Ordering::SeqCst), 0);
 }
 
+fn policy_head(model: impl Into<String>) -> RequestHead {
+    RequestHead::websocket(dynamo_protocols::experimental::openpi::PATH, model)
+}
+
 struct EchoFrames(ModelType);
 
 #[async_trait]
@@ -645,13 +651,18 @@ impl FrameEngine for EchoFrames {
         })
     }
 
-    async fn generate(&self, frames: ManyIn<Frame>) -> Result<ManyOut<FrameResponse>, DynamoError> {
+    async fn generate(
+        &self,
+        head: RequestHead,
+        frames: ManyIn<Frame>,
+    ) -> Result<(ResponseHead, ManyOut<FrameResponse>), DynamoError> {
+        assert_eq!(head, policy_head("policy"));
         let context = frames.context();
         let (frames, _) = frames.into_parts();
         let frames = frames.take().expect("a session's frames are taken once");
-        Ok(ResponseStream::new(
-            Box::pin(frames.map(FrameResponse::from_data)),
-            context,
+        Ok((
+            ResponseHead::switching_protocols(),
+            ResponseStream::new(Box::pin(frames.map(FrameResponse::from_data)), context),
         ))
     }
 
@@ -680,8 +691,9 @@ impl FrameEngine for RefusingPolicy {
 
     async fn generate(
         &self,
+        _head: RequestHead,
         _frames: ManyIn<Frame>,
-    ) -> Result<ManyOut<FrameResponse>, DynamoError> {
+    ) -> Result<(ResponseHead, ManyOut<FrameResponse>), DynamoError> {
         self.sessions.fetch_add(1, Ordering::SeqCst);
         Err(error(self.refusal, "policy refused the session"))
     }
@@ -763,7 +775,7 @@ async fn open_policy_session(
     manager: &ModelManager,
     frames: Vec<Frame>,
 ) -> Option<Result<ManyOut<FrameResponse>, dynamo_runtime::pipeline::Error>> {
-    let (_, policy) = match manager.select_frame_engine(None, ModelType::Actions) {
+    let (model, policy) = match manager.select_frame_engine(None, ModelType::Actions) {
         Ok(policy) => policy,
         Err(ModelManagerError::NoModelRegistered | ModelManagerError::ModelUnavailable(_)) => {
             return None;
@@ -771,7 +783,11 @@ async fn open_policy_session(
         Err(error) => panic!("{error}"),
     };
     let input = Context::new(RequestStream::new(Box::pin(futures::stream::iter(frames))));
-    Some(policy.generate(input).await)
+    Some(
+        call(&policy, policy_head(model), input)
+            .await
+            .map(|(_, stream)| stream),
+    )
 }
 
 #[tokio::test]
@@ -1038,7 +1054,11 @@ impl FrameEngine for NamedEchoPolicy {
         })
     }
 
-    async fn generate(&self, frames: ManyIn<Frame>) -> Result<ManyOut<FrameResponse>, DynamoError> {
+    async fn generate(
+        &self,
+        _head: RequestHead,
+        frames: ManyIn<Frame>,
+    ) -> Result<(ResponseHead, ManyOut<FrameResponse>), DynamoError> {
         let context = frames.context();
         let (frames, _) = frames.into_parts();
         let frames = frames.take().expect("a session's frames are taken once");
@@ -1047,7 +1067,10 @@ impl FrameEngine for NamedEchoPolicy {
             Frame::text(label),
         )))
         .chain(frames.map(FrameResponse::from_data));
-        Ok(ResponseStream::new(Box::pin(out), context))
+        Ok((
+            ResponseHead::switching_protocols(),
+            ResponseStream::new(Box::pin(out), context),
+        ))
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
@@ -1079,12 +1102,12 @@ async fn least_loaded_routes_action_sessions_to_idle_policy_until_active_session
         let manager = manager.clone();
         async move {
             let (tx, rx) = tokio::sync::mpsc::channel::<Frame>(4);
-            let (_, policy) = manager.select_frame_engine(None, ModelType::Actions).ok()?;
+            let (model, policy) = manager.select_frame_engine(None, ModelType::Actions).ok()?;
             let input = Context::new(RequestStream::new(Box::pin(
                 tokio_stream::wrappers::ReceiverStream::new(rx),
             )));
-            match policy.generate(input).await {
-                Ok(mut stream) => {
+            match call(&policy, policy_head(model), input).await {
+                Ok((_, mut stream)) => {
                     let hello = stream.next().await.unwrap().0.data.unwrap();
                     let label = String::from_utf8(hello.data.to_vec()).unwrap();
                     Some((label, tx, stream))

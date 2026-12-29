@@ -73,6 +73,10 @@ impl PolicyScheduler for Scheduler {
     }
 }
 
+fn openpi_head() -> RequestHead {
+    RequestHead::websocket("/v1/realtime/robot/openpi", "test")
+}
+
 /// A stock observation map whose one value scripts the test scheduler.
 fn stock(script: &str) -> Frame {
     Frame::binary(
@@ -207,20 +211,28 @@ async fn plugin_registers_and_builds_per_url_action_engine_and_serves_metadata()
     let engine_config = engine.start(42).await.unwrap();
     assert_eq!(engine_config.model, "test");
 
-    let frames = Context::new(RequestStream::new(Box::pin(futures::stream::iter([
-        Frame::binary(vec![0x80]),
-    ]))));
-    let mut stream = engine.generate(frames).await.unwrap();
-    let frame0 = stream.next().await.unwrap().0.data.unwrap();
-    assert_eq!(frame0.data.as_ref(), b"meta-a");
-    let action = stream.next().await.unwrap().0.data.unwrap();
-    assert_eq!(action.data.as_ref(), b"meta-a");
+    // Stock clients wait for metadata before sending their first observation.
+    let (tx, rx) = oneshot::channel();
+    let frames = Context::new(RequestStream::new(Box::pin(futures::stream::once(
+        async move { rx.await.unwrap() },
+    ))));
+    tokio::time::timeout(BUDGET, async {
+        let (head, mut stream) = engine.generate(openpi_head(), frames).await.unwrap();
+        assert_eq!(head.status, 101);
+        let frame0 = stream.next().await.unwrap().0.data.unwrap();
+        assert_eq!(frame0.data.as_ref(), b"meta-a");
+        tx.send(Frame::binary(vec![0x80])).unwrap();
+        let action = stream.next().await.unwrap().0.data.unwrap();
+        assert_eq!(action.data.as_ref(), b"meta-a");
+    })
+    .await
+    .expect("OpenPI must send metadata before the first observation and answer it");
 
     engine.cleanup().await.unwrap();
     let after_cleanup = Context::new(RequestStream::new(Box::pin(futures::stream::iter([
         Frame::binary(vec![0x80]),
     ]))));
-    assert!(engine.generate(after_cleanup).await.is_err());
+    assert!(engine.generate(openpi_head(), after_cleanup).await.is_err());
 }
 
 #[tokio::test]
@@ -232,7 +244,7 @@ async fn open_sessions_end_with_1012_when_replica_is_cleaned_up() {
             Frame::binary(vec![0x80]),
         ]))))
     };
-    let mut active = replica.generate(input()).await.unwrap();
+    let (_, mut active) = replica.generate(openpi_head(), input()).await.unwrap();
     assert_eq!(
         active.next().await.unwrap().0.data.unwrap().data.as_ref(),
         b"a"
@@ -241,7 +253,7 @@ async fn open_sessions_end_with_1012_when_replica_is_cleaned_up() {
     let stopped = active.next().await.unwrap().0.data.unwrap();
     assert_eq!((stopped.kind, stopped.code), (FrameKind::Close, Some(1012)));
     assert!(active.next().await.is_none());
-    assert!(replica.generate(input()).await.is_err());
+    assert!(replica.generate(openpi_head(), input()).await.is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -282,9 +294,12 @@ async fn a_replica_that_is_not_serving_refuses_new_sessions() {
     let server = spawn_server(b"a", 1).await;
     let replica = PolicyReplica::new(server.url.clone(), server.client.clone());
     let open = || {
-        replica.generate(Context::new(RequestStream::new(Box::pin(
-            futures::stream::iter([Frame::binary(vec![0x80])]),
-        ))))
+        replica.generate(
+            openpi_head(),
+            Context::new(RequestStream::new(Box::pin(futures::stream::iter([
+                Frame::binary(vec![0x80]),
+            ])))),
+        )
     };
     // Before `start`, the replica has no metadata to open a session with.
     assert!(open().await.is_err());
@@ -417,13 +432,8 @@ async fn an_unbudgeted_predict_gives_up_on_a_silent_scheduler() {
 async fn pipelined_stock_observations_are_answered_in_order() {
     let server = spawn_server(b"a", 1).await;
     let replica = started_replica(&server).await;
-    let frames = futures::stream::iter([stock("slow"), stock("fast")]);
-    let mut session = replica
-        .generate(Context::new(RequestStream::new(Box::pin(frames))))
-        .await
-        .unwrap();
+    let mut session = session(&replica, [stock("slow"), stock("fast")]).await;
     let mut reply = async || session.next().await.unwrap().0.data.unwrap().data;
-    assert_eq!(reply().await.as_ref(), b"a", "metadata comes first");
     for script in ["slow", "fast"] {
         assert!(
             reply().await.ends_with(script.as_bytes()),
@@ -435,8 +445,11 @@ async fn pipelined_stock_observations_are_answered_in_order() {
 /// A session over `frames`, past its metadata frame.
 async fn session(replica: &PolicyReplica, frames: [Frame; 2]) -> ManyOut<FrameResponse> {
     let frames = futures::stream::iter(frames);
-    let mut session = replica
-        .generate(Context::new(RequestStream::new(Box::pin(frames))))
+    let (_, mut session) = replica
+        .generate(
+            openpi_head(),
+            Context::new(RequestStream::new(Box::pin(frames))),
+        )
         .await
         .unwrap();
     let metadata = session.next().await.unwrap().0.data.unwrap();

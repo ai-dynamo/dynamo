@@ -2852,6 +2852,8 @@ pub(crate) async fn build_local_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::experimental::frames::{Frame, FrameResponse, RequestHead, ResponseHead};
+    use dynamo_runtime::pipeline::{ManyIn, ManyOut};
 
     #[test]
     fn model_taint_update_request_deserializes_and_deduplicates() {
@@ -2992,11 +2994,9 @@ mod tests {
         }
         async fn generate(
             &self,
-            _frames: dynamo_runtime::pipeline::ManyIn<crate::experimental::frames::Frame>,
-        ) -> Result<
-            dynamo_runtime::pipeline::ManyOut<crate::experimental::frames::FrameResponse>,
-            DynamoError,
-        > {
+            _head: RequestHead,
+            _frames: ManyIn<Frame>,
+        ) -> Result<(ResponseHead, ManyOut<FrameResponse>), DynamoError> {
             unreachable!("not used in validation tests")
         }
         async fn cleanup(&self) -> Result<(), DynamoError> {
