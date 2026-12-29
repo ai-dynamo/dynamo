@@ -22,6 +22,22 @@ pytestmark = [
 
 
 @pytest.mark.parametrize(
+    "dp_size, capacity, granularity, expected",
+    [
+        (1, 16, 12, [1, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 16]),
+        (4, 67, 12, [4, 8, 12, 20, 24, 28, 36, 40, 44, 52, 56, 64]),
+        (4, 67, 1, [64]),
+        (4, 11, 5, [4, 8]),
+        (4, 3, 1, []),
+    ],
+)
+def test_decode_concurrency_sweep(dp_size, capacity, granularity, expected):
+    assert (
+        profile_decode.get_num_request_range(dp_size, capacity, granularity) == expected
+    )
+
+
+@pytest.mark.parametrize(
     "sparse,max_kv_tokens,expected_samples,single_context",
     [
         pytest.param(False, 100_000, 36, False, id="full"),
