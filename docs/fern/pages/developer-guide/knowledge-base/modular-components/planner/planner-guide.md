@@ -350,8 +350,8 @@ Requirements and limits:
   search has ended. The controller does not record that decision, so the next search plans from
   the fleet in service.
 - The MPC records a decision once the pipeline has the fleet it applies. A fleet that a later
-  stage or a budget changed is recorded as it was applied, and a decision that a constraint
-  dropped, or whose tick was skipped, is not recorded.
+  stage or a budget changed is recorded as it was applied. A decision that a constraint dropped,
+  whose tick was skipped, or that the Planner made with `advisory: true` is not recorded.
 - The sections are fixed at startup. A runtime change of the GPU budget, the minimum endpoints,
   or the SLA targets builds the policy again: it applies from the next decision, and a policy
   on frontend feedback first waits for the scrapes that begin after the change. A minimum above

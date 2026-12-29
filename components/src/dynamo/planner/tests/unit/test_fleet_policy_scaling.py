@@ -1066,6 +1066,21 @@ async def test_an_mpc_decision_a_constraint_lowered_is_booked_as_it_was_applied(
     assert controller._book_d.orders == [[60.0, 1]]
 
 
+async def test_an_mpc_decision_of_an_advisory_planner_is_not_booked(stub_perf_model):
+    planner = config(
+        ais_perf_model=PERF_MODEL, mpc_scaling=SLOW_START_MPC, advisory=True
+    )
+    engine = OrchestratorEngineAdapter(planner, capabilities(), clock=VirtualClock())
+    controller = engine._builtins["mpc_propose"]._policy()
+    _, effects = await mpc_tick_at_30s(engine)
+    await engine.shutdown()
+
+    # The decision is reported, and the host applies none of it: the
+    # controller has ordered no worker.
+    assert effects.scale_to.num_decode > 1
+    assert controller._book_d.orders == [] and controller._hold_until == 0.0
+
+
 def test_a_rank_that_has_not_reported_again_keeps_its_frame(stub_perf_model):
     # The MPC counts a decode pass once, at the first decision that sees its
     # frame. The pipeline carries frames encoded, so the plugin must hand the

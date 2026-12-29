@@ -1087,8 +1087,9 @@ class OrchestratorEngineAdapter:
         )
         if policy is not None:
             # The stages after PROPOSE and the final budgets may have changed
-            # or dropped the fleet the policy proposed.
-            policy.settle(scale_to)
+            # or dropped the fleet the policy proposed, and an advisory
+            # Planner applies none.
+            policy.settle(None if self._config.advisory else scale_to)
 
         # 5. Populate diagnostics from the shared scaling state. Consumed by
         #    the diagnostics recorder for HTML reports + Prometheus gauges.
