@@ -511,7 +511,6 @@ struct BackendErrorEngine {
     delay: std::time::Duration,
     failure: BackendFailure,
     waiting: Option<Arc<tokio::sync::Notify>>,
-    batch_sibling: Option<std::sync::OnceLock<Arc<dyn AsyncEngineContext>>>,
 }
 
 impl BackendErrorEngine {
@@ -524,19 +523,9 @@ impl BackendErrorEngine {
             self.failure,
             BackendFailure::GenerateInvalidArgument | BackendFailure::GenerateInternal
         ) {
-            // A batch links a prompt only once generate returns a stream. Let
-            // the first prompt observe the disconnect while the second fails.
-            let cancellation = if let Some(sibling) = &self.batch_sibling {
-                if sibling.set(ctx.clone()).is_ok() {
-                    return Ok(ResponseStream::new(Box::pin(futures::stream::empty()), ctx));
-                }
-                sibling.get().unwrap()
-            } else {
-                &ctx
-            };
             if let Some(waiting) = &self.waiting {
                 waiting.notify_one();
-                cancellation.killed().await;
+                ctx.killed().await;
             }
             if self.failure == BackendFailure::GenerateInternal {
                 anyhow::bail!("mock dispatch failure");
@@ -2277,7 +2266,6 @@ async fn test_unary_backend_error_metrics(
         BackendErrorEngine {
             failure,
             waiting: waiting.clone(),
-            batch_sibling: body["prompt"].is_array().then(Default::default),
             ..Default::default()
         },
     )
@@ -3070,16 +3058,16 @@ impl
     }
 }
 
-/// One prompt's preflight error stops the prompts still running behind it.
-///
-/// Each prompt gets its own context so it can carry its own request id. Before
-/// those contexts were linked to the request, the failing prompt returned an
-/// HTTP error and dropped its siblings' streams without killing them, leaving
-/// backends generating for a response that would never be sent.
-#[tokio::test]
-async fn test_batch_preflight_error_kills_sibling_prompts() {
-    const MODEL: &str = "batch-sibling-model";
+const BATCH_MODEL: &str = "batch-sibling-model";
 
+async fn start_batch_service(
+    engine: dynamo_discovery::types::openai::completions::OpenAICompletionsStreamingEngine,
+) -> (
+    u16,
+    Arc<Metrics>,
+    CancellationToken,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder()
         .port(port)
@@ -3089,23 +3077,129 @@ async fn test_batch_preflight_error_kills_sibling_prompts() {
         .unwrap();
     let state = service.state_clone();
 
-    let token = CancellationToken::new();
-    let cancel_token = token.clone();
-    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
-    wait_for_service_ready(port).await;
-
-    let card = ModelDeploymentCard::with_name_only(MODEL);
-    let engine = Arc::new(BatchSiblingEngine::new());
+    let card = ModelDeploymentCard::with_name_only(BATCH_MODEL);
     state
         .manager()
-        .add_completions_model(MODEL, card.mdcsum(), engine.clone())
+        .add_completions_model(BATCH_MODEL, card.mdcsum(), engine)
         .unwrap();
+    let token = CancellationToken::new();
+    let task = service.spawn_with_listener(token.clone(), listener).await;
+    wait_for_service_ready(port).await;
+    (port, state.metrics_clone(), token, task)
+}
+
+enum BatchPrologue {
+    Pending,
+    PromptContext,
+    SeparateContext(Arc<dyn AsyncEngineContext>),
+}
+
+struct BatchDispatchEngine {
+    started: tokio::sync::mpsc::Sender<Arc<dyn AsyncEngineContext>>,
+    prologue: BatchPrologue,
+}
+
+#[async_trait]
+impl
+    AsyncEngine<
+        SingleIn<NvCreateCompletionRequest>,
+        ManyOut<Annotated<NvCreateCompletionResponse>>,
+        Error,
+    > for BatchDispatchEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateCompletionRequest>,
+    ) -> Result<ManyOut<Annotated<NvCreateCompletionResponse>>, Error> {
+        let ctx = request.context();
+        self.started.try_send(ctx.clone()).unwrap();
+        let stream_ctx = match &self.prologue {
+            BatchPrologue::Pending => return std::future::pending().await,
+            BatchPrologue::PromptContext => &ctx,
+            BatchPrologue::SeparateContext(other) => other,
+        };
+        // Make the prologue ready in the same poll as the parent kill.
+        ctx.killed().await;
+        Ok(ResponseStream::new(
+            Box::pin(futures::stream::empty()),
+            stream_ctx.clone(),
+        ))
+    }
+}
+
+#[rstest::rstest]
+#[case::stalled(
+    serde_json::json!(["first", "second"]),
+    RequestType::Unary,
+    BatchPrologue::Pending
+)]
+#[case::late_stream(
+    serde_json::json!([[1, 2], [3, 4]]),
+    RequestType::Stream,
+    BatchPrologue::PromptContext
+)]
+#[case::separate_context(
+    serde_json::json!(["first", "second"]),
+    RequestType::Unary,
+    BatchPrologue::SeparateContext(dynamo_runtime::pipeline::Context::new(()).context())
+)]
+#[tokio::test]
+async fn test_batch_disconnect_during_generate(
+    #[case] prompt: serde_json::Value,
+    #[case] kind: RequestType,
+    #[case] prologue: BatchPrologue,
+) {
+    let (started, mut dispatched) = tokio::sync::mpsc::channel(2);
+    let engine = Arc::new(BatchDispatchEngine { started, prologue });
+    let (port, metrics, token, task) = start_batch_service(engine.clone()).await;
+    let stream = matches!(kind, RequestType::Stream);
+    let request = reqwest::Client::new()
+        .post(format!("http://localhost:{port}/v1/completions"))
+        .json(&serde_json::json!({"model": BATCH_MODEL, "prompt": prompt, "stream": stream}))
+        .send();
+
+    // Drop the HTTP request while the first prompt is waiting for its prologue.
+    let limit = std::time::Duration::from_secs(5);
+    let first = tokio::select! {
+        result = request => panic!("request finished before disconnect: {result:?}"),
+        ctx = timeout(limit, dispatched.recv()) => ctx.unwrap().unwrap(),
+    };
+    timeout(limit, first.killed())
+        .await
+        .expect("in-progress prompt was not killed");
+    assert!(first.is_client_disconnected());
+    request_metrics::assert_cancelled(&metrics, BATCH_MODEL, Endpoint::Completions, kind).await;
+    assert_eq!(metrics.get_client_disconnect_count(), 1);
+    assert!(
+        dispatched.is_empty(),
+        "dispatched a prompt after disconnect"
+    );
+    if let BatchPrologue::SeparateContext(ctx) = &engine.prologue {
+        assert!(ctx.is_killed(), "late response stream was left running");
+        assert!(
+            ctx.is_client_disconnected(),
+            "late stream missed the disconnect"
+        );
+    }
+    stop_http_service(token, task).await;
+}
+
+/// One prompt's preflight error stops the prompts still running behind it.
+///
+/// Each prompt gets its own context so it can carry its own request id. Before
+/// those contexts were linked to the request, the failing prompt returned an
+/// HTTP error and dropped its siblings' streams without killing them, leaving
+/// backends generating for a response that would never be sent.
+#[tokio::test]
+async fn test_batch_preflight_error_kills_sibling_prompts() {
+    let engine = Arc::new(BatchSiblingEngine::new());
+    let (port, _, token, task) = start_batch_service(engine.clone()).await;
 
     let request_task = tokio::spawn(async move {
         reqwest::Client::new()
             .post(format!("http://localhost:{port}/v1/completions"))
             .json(&serde_json::json!({
-                "model": MODEL,
+                "model": BATCH_MODEL,
                 "stream": true,
                 // The sibling is first so it is running by the time the second
                 // prompt's check fails.
@@ -3125,8 +3219,7 @@ async fn test_batch_preflight_error_kills_sibling_prompts() {
 
     engine.wait_for_sibling_cancellation().await;
 
-    cancel_token.cancel();
-    task.await.unwrap().unwrap();
+    stop_http_service(token, task).await;
 }
 
 #[rstest::rstest]
@@ -4290,48 +4383,91 @@ async fn start_video_service(
     (port, metrics, token, task)
 }
 
-struct EofVideosEngine {
-    kill: bool,
+#[derive(Clone, Copy)]
+enum VideoStop {
+    AtEof { kill: bool },
+    BeforeFrames,
+    WhilePending,
+    KillBeforeFrames,
+}
+
+struct StoppingVideosEngine {
+    stop: VideoStop,
+    pending: tokio::sync::mpsc::Sender<Arc<dyn AsyncEngineContext>>,
 }
 
 #[async_trait]
 impl AsyncEngine<SingleIn<NvCreateVideoRequest>, ManyOut<Annotated<NvVideosResponse>>, Error>
-    for EofVideosEngine
+    for StoppingVideosEngine
 {
     async fn generate(
         &self,
         request: SingleIn<NvCreateVideoRequest>,
     ) -> Result<ManyOut<Annotated<NvVideosResponse>>, Error> {
+        use dynamo_frontend_protocols::openai::videos::VideoData;
+
         let ctx = request.context();
         let producer = ctx.clone();
-        let kill = self.kill;
-        let stream = futures::stream::poll_fn(move |_| {
-            if kill {
-                producer.kill();
-            } else {
-                producer.stop_generating();
+        let stop = self.stop;
+        let pending = self.pending.clone();
+        let stream = stream! {
+            match stop {
+                VideoStop::AtEof { kill } => {
+                    if kill {
+                        producer.kill();
+                    } else {
+                        producer.stop_generating();
+                    }
+                    return;
+                }
+                VideoStop::BeforeFrames => producer.stop_generating(),
+                VideoStop::KillBeforeFrames => producer.kill(),
+                VideoStop::WhilePending => {}
             }
-            std::task::Poll::Ready(None)
-        });
+            for bytes in [b"one", b"two"] {
+                let mut response = NvVideosResponse::empty();
+                response.data.push(VideoData {
+                    output_format: "jpeg".into(),
+                    b64_json: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+                    url: None,
+                    fps: None,
+                    audio_sample_rate: None,
+                });
+                yield Annotated::from_data(response);
+            }
+            if matches!(stop, VideoStop::WhilePending) {
+                pending.try_send(producer).unwrap();
+                std::future::pending::<()>().await;
+            }
+        };
         Ok(ResponseStream::new(Box::pin(stream), ctx))
     }
 }
 
-#[rstest::rstest]
-#[tokio::test]
-async fn test_mjpeg_eof_in_the_same_poll_as_stop_or_kill(#[values(false, true)] kill: bool) {
+async fn assert_mjpeg_stop(stop: VideoStop, expected: &[u8], cancelled: bool) {
+    let (pending, mut rx) = tokio::sync::mpsc::channel(1);
     let (port, metrics, token, task) =
-        start_video_service(Arc::new(EofVideosEngine { kill })).await;
+        start_video_service(Arc::new(StoppingVideosEngine { stop, pending })).await;
+    let limit = std::time::Duration::from_secs(5);
     let response = reqwest::Client::new()
         .post(format!("http://localhost:{port}/v1/videos/stream"))
         .json(&serde_json::json!({"model": "video-model", "prompt": "cat"}))
-        .timeout(std::time::Duration::from_secs(5))
+        .timeout(limit)
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(response.bytes().await.unwrap().is_empty());
-    if kill {
+    if matches!(stop, VideoStop::WhilePending) {
+        // Wake the monitor after the producer has run out of frames, with no EOF.
+        let ctx = timeout(limit, rx.recv()).await.unwrap().unwrap();
+        ctx.stop_generating();
+    }
+    let body = response
+        .bytes()
+        .await
+        .expect("MJPEG body did not close on stop");
+    assert_eq!(body.as_ref(), expected);
+    if cancelled {
         request_metrics::assert_cancelled(
             &metrics,
             "video-model",
@@ -4351,7 +4487,33 @@ async fn test_mjpeg_eof_in_the_same_poll_as_stop_or_kill(#[values(false, true)] 
         );
         assert_eq!(metrics.get_inflight_count("video-model"), 0);
     }
+    assert_eq!(metrics.get_client_disconnect_count(), 0);
     stop_http_service(token, task).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_mjpeg_eof_in_the_same_poll_as_stop_or_kill(#[values(false, true)] kill: bool) {
+    assert_mjpeg_stop(VideoStop::AtEof { kill }, b"", kill).await;
+}
+
+const MJPEG_FRAMES: &[u8] = concat!(
+    "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 3\r\n\r\none\r\n",
+    "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 3\r\n\r\ntwo\r\n",
+)
+.as_bytes();
+
+#[rstest::rstest]
+#[case::ready_eof(VideoStop::BeforeFrames, MJPEG_FRAMES, false)]
+#[case::pending(VideoStop::WhilePending, MJPEG_FRAMES, true)]
+#[case::killed(VideoStop::KillBeforeFrames, b"", true)]
+#[tokio::test]
+async fn test_mjpeg_stop_with_ready_frames(
+    #[case] stop: VideoStop,
+    #[case] expected: &[u8],
+    #[case] cancelled: bool,
+) {
+    assert_mjpeg_stop(stop, expected, cancelled).await;
 }
 
 /// The frontend owns the `seconds`, `nvext.fps`, and

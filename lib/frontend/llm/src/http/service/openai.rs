@@ -42,6 +42,7 @@ use dynamo_preprocessor::parsing_options::apply_request_tool_call_parsing_option
 
 use super::{
     RouteDoc,
+    decision_lifecycle::run_until_killed,
     disconnect::{
         StreamErrorSignal, monitor_for_disconnects_with_activity_and_error_signal,
         monitor_for_disconnects_with_error_signal, monitor_for_responses_disconnects,
@@ -2059,6 +2060,23 @@ where
     .await
 }
 
+fn link_batch_context(
+    parent: &dyn AsyncEngineContext,
+    child: &Arc<dyn AsyncEngineContext>,
+    guard: &mut InflightGuard,
+) -> Result<(), ErrorResponse> {
+    // Linking does not replay a disconnect that raced with registration.
+    parent.link_child(child.clone());
+    if let Some(response) = cancelled_response(guard, parent) {
+        if parent.is_client_disconnected() {
+            child.mark_client_disconnected();
+        }
+        child.kill();
+        return Err(response);
+    }
+    Ok(())
+}
+
 /// Handle batch prompt completions (multiple prompts with n choices each)
 #[tracing::instrument(skip_all)]
 async fn completions_batch(
@@ -2163,11 +2181,20 @@ async fn completions_batch(
             &mut single_request_context,
         );
 
+        let prompt_ctx = single_request_context.context();
+        link_batch_context(parent_ctx.as_ref(), &prompt_ctx, &mut inflight_guard)?;
+
         // Generate stream for this prompt. One range per prompt: each covers that
         // prompt's preprocessing, routing and wire handoff.
         let nvtx_generate =
             dynamo_nvtx_keyed_range!("frontend.http.completions.generate", nvtx_key);
-        let stream = engine.generate(single_request_context).await.map_err(|e| {
+        let Some(result) =
+            run_until_killed(parent_ctx.as_ref(), engine.generate(single_request_context)).await
+        else {
+            inflight_guard.mark_error(ErrorType::Cancelled);
+            return Err(ErrorMessage::client_disconnected());
+        };
+        let stream = result.map_err(|e| {
             if dynamo_error::request_was_rejected(e.as_ref()) {
                 state
                     .metrics_clone()
@@ -2179,7 +2206,11 @@ async fn completions_batch(
         })?;
         drop(nvtx_generate);
 
-        parent_ctx.link_child(stream.context());
+        // A registered engine may return its own response context.
+        let stream_ctx = stream.context();
+        if !Arc::ptr_eq(&prompt_ctx, &stream_ctx) {
+            link_batch_context(parent_ctx.as_ref(), &stream_ctx, &mut inflight_guard)?;
+        }
 
         // Remap choice indices: choice.index += prompt_idx * n
         let prompt_idx_u32 = prompt_idx as u32;
@@ -7139,29 +7170,25 @@ async fn video_stream(
     stream_handle.arm();
     let monitored_stream = async_stream::stream! {
         tokio::pin!(mjpeg_stream);
-        let killed = ctx.killed();
-        tokio::pin!(killed);
+        let stopped = ctx.stopped();
+        tokio::pin!(stopped);
         loop {
-            tokio::select! {
-                frame = mjpeg_stream.next() => {
-                    match frame {
-                        Some(item) => yield item,
-                        None => {
-                            if !request_cancelled(ctx.as_ref()) {
-                                inflight.mark_ok();
-                            }
-                            stream_handle.disarm();
-                            break;
-                        }
-                    }
-                }
-                _ = &mut killed => {
-                    tracing::trace!("Context killed; breaking MJPEG stream");
-                    stream_handle.disarm();
-                    break;
-                }
+            // A soft stop can accompany buffered frames and a graceful EOF.
+            let frame = tokio::select! {
+                biased;
+                frame = mjpeg_stream.next() => frame,
+                () = &mut stopped => break,
+            };
+            if request_cancelled(ctx.as_ref()) {
+                break;
             }
+            let Some(frame) = frame else {
+                inflight.mark_ok();
+                break;
+            };
+            yield frame;
         }
+        stream_handle.disarm();
     };
 
     axum::http::Response::builder()
