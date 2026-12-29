@@ -13,7 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 ---
-# Aggregated vLLM deployment for Nemotron 3.5 Lightning BF16 on 1x GB300 with DSpark speculative decoding.
 apiVersion: v1
 kind: ConfigMap
 metadata:

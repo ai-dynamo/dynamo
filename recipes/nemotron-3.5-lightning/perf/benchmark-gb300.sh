@@ -36,7 +36,6 @@ esac
 MODEL=nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
 URL="${URL:-http://vllm-agg-gb300-$1-bf16-frontend:8000}"
 TRACE_FILE="$(dirname "$0")/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl"
-RESULT_DIR="${RESULT_DIR:-gb300-$1-$CONCURRENCY-$(date -u +%Y%m%dT%H%M%SZ)}"
 
 python3 - "${TRACE_FILE}" <<'PYTHON'
 import hashlib
@@ -51,6 +50,7 @@ if hashlib.sha256(trace).hexdigest() != "f20d3f2bc83dd1306cda659fbe34e7c4d85ca54
     sys.exit("Unexpected trace. Fetch the Kimi K2.6 trace with Git LFS.")
 PYTHON
 
+RESULT_DIR="${RESULT_DIR:-$(mktemp -d "gb300-$1-$CONCURRENCY-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")}"
 mkdir -p "${RESULT_DIR}"
 run_profile() {
   local request_count="$1"

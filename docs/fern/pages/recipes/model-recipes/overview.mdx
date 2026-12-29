@@ -292,7 +292,7 @@ Start with the model, runtime, and hardware you need to run. Model cards follow 
       <div><h3>Nemotron 3.5 Lightning</h3><p>NVIDIA</p></div>
     </div>
     <p className="dynamo-model-summary">30B hybrid Mamba/Attention/MoE recipe matrix for H100, H200, B200, GB200, and GB300, with NVFP4 and BF16 variants, vLLM MTP/DFlash/DSpark targets, DSpark with KV-routing, and experimental TensorRT-LLM MTP/no-spec.</p>
-    <div className="dynamo-model-tags"><span>vLLM + TRT-LLM</span><span>1-4x GPU</span><span>Agentic · 1M context</span></div>
+    <div className="dynamo-model-tags"><span>vLLM + TRT-LLM</span><span>1-4x GPU</span><span>Agentic · 1M context (GB300 tested at 262K)</span></div>
   <a className="dynamo-card-link" href="nemotron-3-5-lightning.mdx" aria-label="Open the Nemotron 3.5 Lightning recipe">Open recipe</a>
   </div>
   <div className="dynamo-model-card" data-recipe-card data-provider="nvidia" data-runtime="vllm" data-hardware="h200" data-technique="aggregated prompt-caching session-affinity" data-workload="video-understanding" data-targets="agg-h200-round-robin agg-h200-session-affinity">
