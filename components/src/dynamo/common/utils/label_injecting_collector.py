@@ -78,6 +78,7 @@ class LabelInjectingCollector(Collector):
                     value=sample.value,
                     timestamp=sample.timestamp,
                     exemplar=sample.exemplar,
+                    native_histogram=sample.native_histogram,
                 )
                 new_samples.append(new_sample)
 
