@@ -116,6 +116,17 @@ mod tests {
     }
 
     #[test]
+    fn decode_scorer_prefers_smaller_post_admission_decode_footprint() {
+        let policy = create_policy(WorkerType::Decode, 0.0);
+        let selected = SelectionCase::new(33, 16)
+            .worker(1, CaseWorker::new().active_decode_blocks(100))
+            .worker(2, CaseWorker::new().active_decode_blocks(40))
+            .select(&policy)
+            .unwrap();
+        assert_eq!(selected.worker_id, 2);
+    }
+
+    #[test]
     fn unsupported_worker_types_return_selection_errors() {
         let case = SelectionCase::new(16, 16).worker(0, CaseWorker::new().total_kv_blocks(1024));
 

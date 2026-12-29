@@ -41,7 +41,8 @@ pub struct WorkerLoadProjection {
 
 impl WorkerLoadProjection {
     pub fn potential_decode_blocks(self) -> usize {
-        self.active_decode_blocks + self.additional_active_blocks
+        self.active_decode_blocks
+            .saturating_add(self.additional_active_blocks)
     }
 }
 
@@ -1053,5 +1054,15 @@ mod tests {
         assert!(reproject(&[worker_a], &mut full_ranks));
         assert!(registry.set_worker_capacity(worker_a, WorkerCapacity::new(Some(100), Some(16))));
         assert!(!reproject(&[worker_a], &mut full_ranks));
+    }
+
+    #[test]
+    fn potential_decode_blocks_saturates_on_overflow() {
+        let projection = WorkerLoadProjection {
+            active_decode_blocks: usize::MAX,
+            additional_active_blocks: 1,
+            ..Default::default()
+        };
+        assert_eq!(projection.potential_decode_blocks(), usize::MAX);
     }
 }

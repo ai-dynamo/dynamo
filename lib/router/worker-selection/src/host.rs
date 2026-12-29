@@ -82,6 +82,11 @@ pub trait WorkerSelectionRequestHostExt<'a>: sealed::Sealed + Sized {
     /// path supplies, reads as zero request blocks.
     fn new(info: RequestInfo<'a>, block_size: u32) -> Self;
 
+    /// Prompt blocks the slot tracker hashed for this request (`token_seq.len()`). Blocks of
+    /// [`WorkerSelectionRequest::request_blocks`] beyond this count are added by
+    /// [`WorkerSelectionRequest::potential_decode_blocks`].
+    fn with_tracked_request_blocks(self, tracked_request_blocks: usize) -> Self;
+
     /// Whether this selection only previews a worker, as a peek does.
     fn with_preview(self, preview: bool) -> Self;
 
@@ -212,7 +217,7 @@ pub fn worker_load_input(load: WorkerLoadProjection, observed: bool) -> WorkerLo
         available: observed,
         active_prefill_tokens: load.active_prefill_tokens,
         active_decode_blocks: load.active_decode_blocks,
-        decode_cost_blocks: load.potential_decode_blocks() as f64,
+        decode_cost_blocks: load.potential_decode_blocks(),
         active_requests: load.active_requests,
     }
 }

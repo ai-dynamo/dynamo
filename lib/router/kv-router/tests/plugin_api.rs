@@ -57,6 +57,7 @@ impl WorkerScorer for ContractPolicy {
             let _: u64 = request.request_blocks();
             let _: u32 = request.block_size();
             let load = candidate.load().expect("requested load inputs");
+            let _: u64 = request.potential_decode_blocks(load);
             *cost = load.active_requests() as f64 + load.decode_cost_blocks();
         }
         Ok(())
