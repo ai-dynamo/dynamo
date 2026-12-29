@@ -28,6 +28,8 @@ patches:
         activeDeadlineSeconds: 21600
         template:
           spec:
+            securityContext:
+              fsGroup: 1000
             nodeSelector:
               nvidia.com/gpu.product: NVIDIA-GB300
               kubernetes.io/arch: arm64

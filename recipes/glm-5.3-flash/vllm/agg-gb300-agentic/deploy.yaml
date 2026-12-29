@@ -61,6 +61,7 @@ spec:
               args:
                 - |
                   exec python3 -m dynamo.frontend \
+                    --reject-media \
                     --router-mode kv \
                     --http-host 0.0.0.0 \
                     --http-port 8000 \
