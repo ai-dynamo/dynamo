@@ -91,8 +91,11 @@ python3 benchmarks/tool_calling/utils/run_verification.py \
 - `--output-dir PATH`: use a chosen empty results directory.
 - `--deployment TEXT`: add build/parser/checkpoint details to the PR summary;
   omitted details are marked `not recorded`.
-- `--request-contract-json JSON`: override the selected profile's template
-  controls for **Custom only**. Normally omit it to use the profile defaults.
+- `--request-contract-json JSON`: describe the deployment for **Custom only**:
+  capabilities, parser configuration, schema mode, and provenance. Thinking
+  controls come from the model profile, so omitting them sends the same
+  requests as the E2E nightly. A contract may repeat the profile's controls,
+  but qualification rejects controls the profile does not already set.
 - `--dry-run`: plan both suites without requests or Docker.
 - `--help`: show all arguments.
 
@@ -108,7 +111,9 @@ Every recognized family has an explicit entry in
 All families use the same 72 qualification scenarios, with additive regressions
 where applicable. The family configuration sets reasoning controls and
 expectations, forbidden parser markers, and any temperature override. Muse and
-Qwen use this same structure.
+Qwen use this same structure. It is the only source of thinking controls: when
+a model's template needs another switch, such as MiniMax M3's `thinking_mode`
+or GLM 5.3's `clear_thinking`, add it to that model's entry.
 
 - **Recognized family:** use its matching profile and supported request controls.
 - **Unknown family or alias:** selection falls back to `generic`. This baseline
@@ -122,12 +127,13 @@ Qwen use this same structure.
   described in [Extend coverage](#extend-coverage). Keep the real served model ID
   in requests; do not rename `--model` to force a different profile.
 
-For families that accept template controls, the `enabled` and `disabled` objects
-merge into the cases' existing `chat_template_kwargs`. They do not replace the
-profile, remove existing keys, set top-level request fields such as
-`reasoning_effort`, or change reasoning expectations. Empty objects retain the
-original controls. Always-on families retain their configured controls and
-expectations; deployment capabilities and provenance still apply.
+For families that accept template controls, a legacy contract may repeat any
+subset of the profile's `enabled` and `disabled` controls with identical values
+and types. Always-on families accept empty control objects and retain their
+configured request defaults. Update the model profile before changing a
+nightly's controls: a contract-only change stops qualification before dispatch
+until the profile is updated. Deployment capabilities and provenance still
+apply independently.
 
 Declare `capabilities:["vision"]` in the request contract only for a deployment
 that supports image inputs; it adds eight cases in both modes. See
@@ -244,8 +250,6 @@ through the existing request contract, for example:
 
 ```json
 {
-  "enabled": {"enable_thinking": true},
-  "disabled": {"enable_thinking": false},
   "capabilities": ["vision"],
   "schema_mode": "auto",
   "provenance": {
@@ -300,7 +304,7 @@ top-level `parser_configuration` in the request contract:
 
 | Model profile | `chat_processor` | `dynamo_reasoning_parser` | `dynamo_tool_call_parser` | `native_reasoning_parser` |
 |---|---|---|---|---|
-| `glm5`, `glm47` | `dynamo` | `glm45` | `glm47` | `glm45` |
+| `glm5`, `glm53`, `glm47` | `dynamo` | `glm45` | `glm47` | `glm45` |
 | `minimax_m2` | `dynamo` | `minimax_m2` | `minimax_m2` | `minimax-append-think` |
 
 Missing or mismatched configuration produces an explicit inconclusive record

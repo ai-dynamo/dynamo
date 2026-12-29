@@ -57,7 +57,9 @@ def capability_case_ids() -> tuple[str, ...]:
 
 def catalog_case_ids(profile: str = "generic") -> set[str]:
     direct_ids = (
-        GUIDED_OUTPUT_CASE_IDS if profile in ("glm5", "glm47", "minimax_m2") else set()
+        GUIDED_OUTPUT_CASE_IDS
+        if profile in ("glm5", "glm53", "glm47", "minimax_m2")
+        else set()
     )
     if profile == "muse_glimmer":
         direct_ids = {"regression_muse_marker_string_stays_one_argument"}
@@ -153,7 +155,7 @@ def test_guided_answers_remain_available_only_for_customer_parser_families() -> 
         actual = {case.case_id for case in guided_cases}
         assert actual == (
             GUIDED_OUTPUT_CASE_IDS
-            if profile in ("glm5", "glm47", "minimax_m2")
+            if profile in ("glm5", "glm53", "glm47", "minimax_m2")
             else set()
         ), profile
         assert all(

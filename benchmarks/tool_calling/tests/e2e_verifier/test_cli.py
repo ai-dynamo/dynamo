@@ -118,7 +118,7 @@ def test_custom_selection_appends_matching_model_specific_cases() -> None:
         ("Qwen/Qwen3.6-35B-A3B", "qwen3_coder", 2, 0.0),
         ("Qwen/Qwen3.6-27B", "qwen3_coder_xml", 2, 0.0),
         ("Qwen/Qwen3.5-0.8B", "qwen3_5", 0, 0.0),
-        ("z-ai/GLM-5.3-Flash", "glm5", 0, 0.0),
+        ("z-ai/GLM-5.3-Flash", "glm53", 0, 0.0),
         ("z-ai/GLM-4.7", "glm47", 0, 0.0),
         ("MiniMaxAI/MiniMax-M2.7", "minimax_m2", 0, 0.0),
         ("nvidia/MiniMax-M3-NVFP4", "minimax_m3", 0, 0.0),

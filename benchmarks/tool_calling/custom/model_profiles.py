@@ -136,6 +136,8 @@ def model_case_profile(model: str) -> str:
         return "qwen3_coder"
     if "qwen3.5" in normalized or "qwen3-5" in normalized:
         return "qwen3_5"
+    if "glm-5.3" in normalized or "glm53" in normalized or "glm-53" in normalized:
+        return "glm53"
     if "glm5" in normalized or "glm-5" in normalized or "glm-51" in normalized:
         return "glm5"
     if "glm47" in normalized or "glm-4.7" in normalized or "glm-47" in normalized:

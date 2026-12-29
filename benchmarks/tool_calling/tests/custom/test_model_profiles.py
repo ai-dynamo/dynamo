@@ -30,6 +30,7 @@ MODEL_NAMES = {
     "qwen3_coder_xml": "Qwen/Qwen3.6-27B",
     "qwen3_5": "Qwen/Qwen3.5-0.8B",
     "glm5": "zai-org/GLM-5.2-NVFP4",
+    "glm53": "zai-org/GLM-5.3-Flash",
     "glm47": "zai-org/GLM-4.7",
     "minimax_m2": "MiniMaxAI/MiniMax-M2.7",
     "minimax_m3": "nvidia/MiniMax-M3-NVFP4",
@@ -86,7 +87,6 @@ def test_known_dashboard_models_resolve_to_explicit_families() -> None:
     }
     models.update(
         {
-            "zai-org/GLM-5.3-Flash": "glm5",
             "deepseek-ai/DeepSeek-V4.1-Flash-1214": "deepseek_v4",
             "deepseek-ai/DeepSeek-V4-Pro": "deepseek_v4",
         }

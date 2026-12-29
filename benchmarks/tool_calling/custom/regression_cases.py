@@ -49,7 +49,7 @@ _VISION_IDS = (
 )
 
 
-_GUIDED_PROFILES = ("glm5", "glm47", "minimax_m2")
+_GUIDED_PROFILES = ("glm5", "glm53", "glm47", "minimax_m2")
 _GUIDED_CASE_IDS = (
     "regression_guided_json_answer_in_content",
     "regression_guided_choice_answer_in_content",

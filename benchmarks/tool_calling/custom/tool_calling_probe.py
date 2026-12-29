@@ -3057,7 +3057,7 @@ def build_cases(profile: str = "generic") -> tuple[Case, ...]:
             tool_choice={"type": "function", "function": {"name": "get_server_time"}},
             expected_tool_names=("get_server_time",),
             exact_tool_calls=1,
-            profiles=("glm5", "glm47"),
+            profiles=("glm5", "glm53", "glm47"),
         ),
         Case(
             case_id="glm_scalar_arguments",
@@ -3075,7 +3075,7 @@ def build_cases(profile: str = "generic") -> tuple[Case, ...]:
             tool_choice={"type": "function", "function": {"name": "book_flight"}},
             expected_tool_names=("book_flight",),
             expected_arg_fragments=("Paris", "2", "true"),
-            profiles=("glm5", "glm47"),
+            profiles=("glm5", "glm53", "glm47"),
         ),
         Case(
             case_id="glm_nested_arguments",
@@ -3097,7 +3097,7 @@ def build_cases(profile: str = "generic") -> tuple[Case, ...]:
             expected_tool_names=("configure_pipeline",),
             expected_arg_fragments=("alpha", "beta", "2500"),
             max_tokens=4096,
-            profiles=("glm5", "glm47"),
+            profiles=("glm5", "glm53", "glm47"),
         ),
         Case(
             case_id="glm_xml_delimiter_string_argument",
@@ -3130,7 +3130,7 @@ def build_cases(profile: str = "generic") -> tuple[Case, ...]:
                 GLM_ARG_VALUE_SENTINEL,
                 "<tool_call>",
             ),
-            profiles=("glm5", "glm47"),
+            profiles=("glm5", "glm53", "glm47"),
         ),
         Case(
             case_id="glm_same_name_parallel_weather",
@@ -3159,7 +3159,7 @@ def build_cases(profile: str = "generic") -> tuple[Case, ...]:
                 "</arg_value>",
                 "get_weatherlocation",
             ),
-            profiles=("glm5", "glm47"),
+            profiles=("glm5", "glm53", "glm47"),
         ),
         Case(
             case_id="glm_marker_context_isolation",
@@ -3204,7 +3204,7 @@ def build_cases(profile: str = "generic") -> tuple[Case, ...]:
                 "shadow_tool",
                 "Sydney",
             ),
-            profiles=("glm5", "glm47"),
+            profiles=("glm5", "glm53", "glm47"),
         ),
         Case(
             case_id="minimax_m2_no_arg_named_tool",

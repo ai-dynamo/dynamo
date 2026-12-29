@@ -194,6 +194,46 @@ def _contract_capabilities(request_contract_json: str) -> tuple[str, ...]:
     return tuple(sorted(set(capabilities)))
 
 
+def _check_contract_controls(request_contract_json: str, profile: str) -> None:
+    """Reject thinking controls that the model profile does not already set.
+
+    Qualification takes its thinking controls from
+    ``custom/configs/model_profiles.json``, so standalone and nightly runs send
+    the same requests. A contract may repeat those values but not add or change
+    them.
+    """
+
+    contract = json.loads(request_contract_json or "{}")
+    if not isinstance(contract, dict):
+        raise ValueError("request contract must be an object")
+    settings = model_profile(profile)
+    for name, request in (
+        ("enabled", settings.enabled_request),
+        ("disabled", settings.disabled_request),
+    ):
+        supplied = contract.get(name, {})
+        if not isinstance(supplied, dict):
+            raise ValueError(f"request contract {name} controls must be an object")
+        expected = (
+            request.get("chat_template_kwargs") or {}
+            if settings.accepts_template_controls
+            else {}
+        )
+        differing = sorted(
+            key
+            for key, value in supplied.items()
+            if key not in expected
+            or type(expected[key]) is not type(value)
+            or expected[key] != value
+        )
+        if differing:
+            raise ValueError(
+                f"request contract {name} controls {differing} differ from "
+                f"model profile {profile}; qualification takes thinking controls "
+                "from custom/configs/model_profiles.json"
+            )
+
+
 def _capability_groups(
     config: Mapping[str, Any],
     generic_case_ids: Sequence[str],
@@ -419,8 +459,10 @@ def _record_custom_selection(
     result: dict[str, Any],
     model: str,
     capabilities: Sequence[str] = (),
+    request_contract_json: str = "{}",
 ) -> tuple[dict[str, Any], Path]:
     selection, selection_hash = _custom_selection(config, model, capabilities)
+    _check_contract_controls(request_contract_json, selection["resolved_case_profile"])
     selection_path = output_dir / CUSTOM_SELECTION_FILE
     _write_json(selection_path, selection)
     result["coverage"].update(
@@ -515,6 +557,7 @@ def _run_custom(
         result,
         args.model,
         _contract_capabilities(args.request_contract_json),
+        args.request_contract_json,
     )
     completed = _run_command(
         _custom_command(args, config, selection),
@@ -1159,6 +1202,7 @@ def run(args: argparse.Namespace) -> int:
                     result,
                     args.model,
                     _contract_capabilities(args.request_contract_json),
+                    args.request_contract_json,
                 )
                 result["artifacts"] = {
                     "command": _redact_commands(
