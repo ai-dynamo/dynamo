@@ -93,6 +93,28 @@ async fn load(pool: &Client) -> Result<Option<pb::LoadInfo>, DynamoError> {
     optional_rpc("GetLoad", pool.load(true)).await
 }
 
+pub(super) async fn watch_server_info(
+    pool: Client,
+    shutdown: CancellationToken,
+    lost: CancellationToken,
+) {
+    loop {
+        let result = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            result = async {
+                sleep(Duration::from_secs(1)).await;
+                rpc("GetServerInfo", pool.server_info()).await
+            } => result,
+        };
+        if let Err(error) = result {
+            tracing::warn!(error = %error.to_string().escape_debug(), "OpenEngine liveness probe failed");
+            lost.cancel();
+            return;
+        }
+    }
+}
+
 fn snapshots(load: pb::LoadInfo) -> Result<BTreeMap<u32, ComponentSnapshot>, DynamoError> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -121,9 +143,12 @@ fn snapshots(load: pb::LoadInfo) -> Result<BTreeMap<u32, ComponentSnapshot>, Dyn
     Ok(result)
 }
 
-pub(super) async fn load_ranks(pool: &Client, rank_count: u32) -> Result<Vec<u32>, DynamoError> {
+pub(super) async fn load_ranks(
+    pool: &Client,
+    rank_count: u32,
+) -> Result<Option<Vec<u32>>, DynamoError> {
     let Some(sample) = load(pool).await? else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     if sample.ranks.is_empty()
         || sample
@@ -131,7 +156,7 @@ pub(super) async fn load_ranks(pool: &Client, rank_count: u32) -> Result<Vec<u32
             .iter()
             .all(|rank| rank.total_kv_blocks.unwrap_or(0) == 0)
     {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let ranks: Vec<_> = snapshots(sample)?.into_keys().collect();
     if ranks.iter().copied().ne(0..rank_count) {
@@ -140,7 +165,7 @@ pub(super) async fn load_ranks(pool: &Client, rank_count: u32) -> Result<Vec<u32
             "GetLoad ranks do not match the advertised parallelism",
         ));
     }
-    Ok(ranks)
+    Ok(Some(ranks))
 }
 
 pub(super) fn metrics(

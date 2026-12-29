@@ -213,13 +213,24 @@ impl OpenEngine {
             )?;
             Some(rx)
         } else {
+            if load_ranks.is_none() {
+                telemetry::spawn(
+                    &self.tasks,
+                    &self.shutdown,
+                    telemetry::watch_server_info(
+                        pool.clone(),
+                        self.shutdown.clone(),
+                        self.lost.clone(),
+                    ),
+                )?;
+            }
             None
         };
         Ok(Connected {
             pool,
             config,
             kv_ranks,
-            load_ranks,
+            load_ranks: load_ranks.unwrap_or_default(),
             max_tokens: model.max_output_tokens,
             readiness,
             reasoning_parser: parser_name(model.reasoning_parser),
@@ -364,7 +375,7 @@ impl LLMEngine for OpenEngine {
 
     async fn engine_lost(&self) -> DynamoError {
         self.lost.cancelled().await;
-        engine_shutdown("OpenEngine load snapshots expired")
+        engine_shutdown("OpenEngine liveness check failed")
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {

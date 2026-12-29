@@ -20,6 +20,8 @@ use super::*;
 #[derive(Clone, Default)]
 struct Mock {
     healthy: Arc<AtomicBool>,
+    health_unimplemented: bool,
+    server_info_unavailable: Arc<AtomicBool>,
     model_unavailable_once: Arc<AtomicBool>,
     extra_model: bool,
     generate_error: Option<Status>,
@@ -81,6 +83,9 @@ impl pb::control_server::Control for Mock {
         &self,
         _: Request<pb::GetServerInfoRequest>,
     ) -> Result<Response<pb::ServerInfo>, Status> {
+        if self.server_info_unavailable.load(Ordering::Relaxed) {
+            return Err(Status::unavailable("mock server is unavailable"));
+        }
         Ok(Response::new(pb::ServerInfo {
             engine_role: pb::EngineRole::Aggregated as i32,
             supported_models: if self.extra_model {
@@ -143,6 +148,9 @@ impl pb::control_server::Control for Mock {
         &self,
         _: Request<pb::HealthRequest>,
     ) -> Result<Response<pb::HealthResponse>, Status> {
+        if self.health_unimplemented {
+            return Err(Status::unimplemented("Health"));
+        }
         let state = if self.healthy.load(Ordering::Relaxed) {
             pb::HealthState::Ready
         } else {
@@ -615,6 +623,26 @@ async fn model_discovery_retries_unavailable() {
         engine.start(0).await.unwrap().served_model_name.as_deref(),
         Some("mock")
     );
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn server_info_probes_detect_engine_loss_without_health_or_load() {
+    let mock = Mock {
+        health_unimplemented: true,
+        ..Default::default()
+    };
+    let endpoint = serve(mock.clone()).await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    assert!(engine.readiness().is_none());
+    assert!(engine.connected().unwrap().load_ranks.is_empty());
+    assert!(!engine.lost.is_cancelled());
+    mock.server_info_unavailable.store(true, Ordering::Relaxed);
+    let error = timeout(Duration::from_secs(5), engine.engine_lost())
+        .await
+        .expect("fallback probe detects engine loss");
+    assert!(error.to_string().contains("liveness check failed"));
     engine.cleanup().await.unwrap();
 }
 
