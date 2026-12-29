@@ -30,6 +30,7 @@ struct Mock {
     model_unavailable_once: Arc<AtomicBool>,
     extra_model: bool,
     generate_error: Option<Status>,
+    generate_frame_error: Option<pb::EngineError>,
     generate_request_limit: Option<usize>,
     first_token_text_bytes: usize,
     reported_prompt_tokens: Option<u32>,
@@ -62,6 +63,16 @@ impl pb::inference_server::Inference for Mock {
             Some(pb::generate_request::Input::TokenIds(_))
         ));
         let request_id = request.request_id;
+        if let Some(error) = &self.generate_frame_error {
+            let response = pb::GenerateResponse {
+                request_id,
+                event: Some(Event::Error(error.clone())),
+                usage: None,
+            };
+            return Ok(Response::new(Box::pin(futures::stream::iter([Ok(
+                response,
+            )]))));
+        }
         let first_token_text_bytes = self.first_token_text_bytes;
         let prompt_tokens = self.reported_prompt_tokens.unwrap_or(3);
         let stream = async_stream::stream! {
@@ -937,6 +948,64 @@ async fn successful_load_and_generation_prevent_false_liveness_withdrawal() {
     timeout(Duration::from_secs(5), engine.engine_lost())
         .await
         .expect("everything unavailable for the recovery window marks the worker lost");
+    engine.cleanup().await.unwrap();
+}
+
+#[tokio::test]
+async fn failing_generate_frames_do_not_keep_the_worker_alive() {
+    let mock = Mock {
+        health_unimplemented: true,
+        telemetry: true,
+        generate_frame_error: Some(pb::EngineError {
+            code: pb::ErrorCode::Unspecified as i32,
+            message: "mock retryable engine error".into(),
+            retryable: true,
+        }),
+        ..Default::default()
+    };
+    let endpoint = serve(mock.clone()).await;
+    let engine = OpenEngine::new(endpoint, GrpcTransportConfig::default());
+    engine.start(0).await.unwrap();
+    assert!(engine.readiness().is_none());
+    mock.server_info_unavailable.store(true, Ordering::Relaxed);
+    mock.load_unavailable.store(true, Ordering::Relaxed);
+
+    let request = PreprocessedRequest::builder()
+        .model("mock".to_string())
+        .token_ids(vec![1, 2, 3])
+        .stop_conditions(StopConditions::default())
+        .sampling_options(SamplingOptions::default())
+        .output_options(OutputOptions::default())
+        .build()
+        .unwrap();
+    for _ in 0..3 {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(8)).await;
+        tokio::time::resume();
+        let mut stream = engine
+            .generate(request.clone(), GenerateContext::new(mock_context(), None))
+            .await
+            .unwrap();
+        let error = timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            error.error_type(),
+            ErrorType::Backend(BackendError::CannotConnect)
+        );
+        assert!(error.to_string().contains("mock retryable engine error"));
+        assert!(!engine.lost.is_cancelled());
+    }
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(7)).await;
+    tokio::time::resume();
+    let error = timeout(Duration::from_secs(2), engine.engine_lost())
+        .await
+        .expect("error frames must not extend the outage deadline");
+    assert!(error.to_string().contains("liveness check failed"));
     engine.cleanup().await.unwrap();
 }
 

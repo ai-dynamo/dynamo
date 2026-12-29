@@ -76,10 +76,10 @@ impl ResponseHandler for ResponseState {
                 "Generate response has the wrong request ID",
             ));
         }
+        let chunk = convert::response(response, self.prompt_tokens)?;
         if let Some(last_contact) = &self.last_contact {
             last_contact.record();
         }
-        let chunk = convert::response(response, self.prompt_tokens)?;
         if let Some(chunk) = &chunk {
             self.completion_tokens = self
                 .completion_tokens
