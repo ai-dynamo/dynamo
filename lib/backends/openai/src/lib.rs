@@ -14,14 +14,15 @@ use dynamo_backend_common::{
         stream_incomplete,
     },
     experimental::frames::{
-        Frame, FrameEngine, FrameResponse, ModelType, RequestHead, ResponseHead,
+        Frame, FrameEngine, FrameKind, FrameResponse, ModelType, RequestHead, ResponseHead,
     },
 };
-use dynamo_runtime::pipeline::{
-    AsyncEngineContextProvider, DataStream, ManyIn, ManyOut, ResponseStream,
+use dynamo_runtime::{
+    error::MaybeError,
+    pipeline::{AsyncEngineContextProvider, DataStream, ManyIn, ManyOut, ResponseStream},
 };
 use futures::StreamExt;
-use reqwest::{Client, Url};
+use reqwest::{Client, Response, Url};
 use serde::Deserialize;
 use tokio_tungstenite::Connector;
 use tokio_util::sync::CancellationToken;
@@ -107,6 +108,7 @@ impl Transport {
             .no_proxy()
             .use_preconfigured_tls(tls.clone())
             .connect_timeout(PROBE_TIMEOUT)
+            .read_timeout(Duration::from_secs(300))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()?;
@@ -166,16 +168,44 @@ impl OpenAiEngine {
         let mut url = self.base.clone();
         url.set_path(&head.path);
         url.set_query(head.query.as_deref());
-        if !head.websocket
-            || head.method != "GET"
+        if head.websocket {
+            if head.method != "GET"
+                || !matches!(
+                    head.path.as_str(),
+                    "/v1/realtime" | "/v1/audio/speech/stream"
+                )
+            {
+                return Err(invalid_argument("unsupported OpenAI WebSocket endpoint"));
+            }
+            return session::connect(url, self.transport.connector.clone(), &head.headers, input)
+                .await;
+        }
+        if head.method != "POST"
             || !matches!(
                 head.path.as_str(),
-                "/v1/realtime" | "/v1/audio/speech/stream"
+                "/v1/chat/completions"
+                    | "/v1/completions"
+                    | "/v1/audio/speech"
+                    | "/v1/audio/transcriptions"
             )
         {
-            return Err(invalid_argument("unsupported OpenAI WebSocket endpoint"));
+            return Err(invalid_argument("unsupported OpenAI HTTP endpoint"));
         }
-        session::connect(url, self.transport.connector.clone(), &head.headers, input).await
+        let mut request = self.transport.client.post(url);
+        for (name, value) in &head.headers {
+            if ["content-type", "accept", "openai-beta", "x-request-id"]
+                .iter()
+                .any(|allowed| name.eq_ignore_ascii_case(allowed))
+            {
+                request = request.header(name.as_str(), value.as_str());
+            }
+        }
+        let body = reqwest::Body::wrap_stream(input.map(|frame| match frame.kind {
+            FrameKind::Binary | FrameKind::Text => Ok(frame.data),
+            _ => Err(invalid_argument("unexpected control frame in HTTP body")),
+        }));
+        let response = request.body(body).send().await.map_err(transport_error)?;
+        Ok(http_response(response))
     }
 }
 
@@ -205,6 +235,34 @@ where
     }
 }
 
+fn http_response(response: Response) -> (ResponseHead, DataStream<FrameResponse>) {
+    // Preserve native error bodies as well as successful JSON, SSE, and binary audio.
+    let headers = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| {
+            matches!(
+                name.as_str(),
+                "content-type"
+                    | "content-encoding"
+                    | "cache-control"
+                    | "retry-after"
+                    | "x-request-id"
+            )
+        })
+        .filter_map(|(name, value)| Some((name.to_string(), value.to_str().ok()?.to_owned())))
+        .collect();
+    let head = ResponseHead {
+        status: response.status().as_u16(),
+        headers,
+    };
+    let body = response.bytes_stream().map(|chunk| match chunk {
+        Ok(bytes) => FrameResponse::from_data(Frame::binary(bytes)),
+        Err(error) => FrameResponse::from_err(transport_error(error)),
+    });
+    (head, body.boxed())
+}
+
 fn transport_error(error: reqwest::Error) -> DynamoError {
     if error.is_timeout() {
         connection_timeout("OpenAI upstream timed out")
@@ -219,7 +277,11 @@ fn transport_error(error: reqwest::Error) -> DynamoError {
 impl FrameEngine for OpenAiEngine {
     fn model_type(&self) -> ModelType {
         // /v1/models lists model IDs without specifying which endpoints each model supports.
-        ModelType::Audios | ModelType::Realtime
+        ModelType::Chat
+            | ModelType::Completions
+            | ModelType::Audios
+            | ModelType::Transcriptions
+            | ModelType::Realtime
     }
 
     async fn start(&self, _worker_id: u64) -> Result<EngineConfig, DynamoError> {
@@ -264,6 +326,7 @@ impl FrameEngine for OpenAiEngine {
         // The returned stream owns the connection. Dropping it cancels upstream I/O.
         let closed = self.closed.clone();
         let stop = context.clone();
+        let websocket = reply.status == 101;
         let stream = async_stream::stream! {
             let withdrawn = closed.cancelled();
             let stopped = stop.stopped();
@@ -272,7 +335,11 @@ impl FrameEngine for OpenAiEngine {
                 tokio::select! {
                     biased;
                     _ = &mut withdrawn => {
-                        yield FrameResponse::from_data(Frame::close(Some(1012), Some("OpenAI replica stopped".into())));
+                        if websocket {
+                            yield FrameResponse::from_data(Frame::close(Some(1012), Some("OpenAI replica stopped".into())));
+                        } else {
+                            yield FrameResponse::from_err(engine_shutdown("OpenAI replica stopped"));
+                        }
                         break;
                     }
                     _ = &mut stopped => break,
@@ -290,6 +357,8 @@ impl FrameEngine for OpenAiEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use futures::stream;
 
     #[test]
     fn canonical_api_root() {
@@ -347,5 +416,27 @@ mod tests {
             assert!(models(ids).single_id(None).is_err());
             assert!(models(ids).single_id(Some("a")).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn preserves_upstream_status_and_bytes_without_relaying_cookies() {
+        let body = reqwest::Body::wrap_stream(stream::iter([
+            Ok::<_, std::io::Error>(vec![0, 255]),
+            Ok(vec![42]),
+        ]));
+        let response = http::Response::builder()
+            .status(429)
+            .header("Retry-After", "3")
+            .header("Set-Cookie", "session=secret")
+            .body(body)
+            .unwrap();
+        let (reply, mut stream) = http_response(response.into());
+        assert_eq!(reply.status, 429);
+        assert_eq!(reply.headers, [("retry-after".to_owned(), "3".to_owned())]);
+        let mut bytes = Vec::new();
+        while let Some(frame) = stream.next().await {
+            bytes.extend_from_slice(&frame.0.data.unwrap().data);
+        }
+        assert_eq!(bytes, [0, 255, 42]);
     }
 }

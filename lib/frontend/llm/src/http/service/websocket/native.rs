@@ -34,10 +34,7 @@ struct SessionQuery {
 }
 
 pub(in crate::http::service) fn speech_router(state: Arc<ServiceState>) -> (Vec<RouteDoc>, Router) {
-    let (mut docs, post) = openai::audios_router(state.clone(), None);
-    let (stream_docs, stream) = router(state, "/v1/audio/speech/stream", ModelType::Audios);
-    docs.extend(stream_docs);
-    (docs, post.merge(stream))
+    router(state, "/v1/audio/speech/stream", ModelType::Audios)
 }
 
 pub(in crate::http::service) fn realtime_router(

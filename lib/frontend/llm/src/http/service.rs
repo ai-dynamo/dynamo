@@ -9,9 +9,8 @@
 //! In order to create a common pattern, the HttpService forwards the incoming OAI Chat Request or OAI Completion Request to the
 //! to a model-specific engines.  The engines can be attached and detached dynamically using the [`ModelManager`](dynamo_discovery::ModelManager).
 //!
-//! Note: All requests, whether the client requests `stream=true` or `stream=false`, are propagated downstream as `stream=true`.
-//! This enables use to handle only 1 pattern of request-response in the downstream services. Non-streaming user requests are
-//! aggregated by the HttpService and returned as a single response.
+//! Typed completion handlers aggregate streamed responses for non-streaming clients.
+//! The direct OpenAI relay preserves the client's streaming mode.
 //!
 //! TODO(): Add support for model-specific metadata and status. Status will allow us to return a 503 when the model is supposed
 //! to be ready, but there is a problem with the model.
@@ -25,6 +24,7 @@ mod image_edits;
 mod image_omission;
 pub mod metadata;
 mod openai;
+pub(crate) mod openai_relay;
 mod transcriptions;
 
 pub mod busy_threshold;
@@ -45,6 +45,14 @@ pub mod systemone;
 mod unified_replay_tests;
 mod websocket;
 
+struct StopGeneration(dynamo_runtime::engine::Context);
+
+impl Drop for StopGeneration {
+    fn drop(&mut self) {
+        self.0.stop_generating();
+    }
+}
+
 pub use crate::frontend_input::route_doc::{OpenApiRouteKind, RouteDoc};
 pub use axum;
 pub use frontend_extension::{
@@ -52,10 +60,38 @@ pub use frontend_extension::{
     validate_extension_route_method, validate_extension_route_path,
 };
 
+use std::{collections::HashMap, sync::Arc};
+
 use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, is_thinking_control_key,
 };
-use dynamo_model_card::frontend_config::ChatTemplateDefaults;
+use dynamo_model_card::{
+    endpoint_type::EndpointType,
+    frontend_config::{ChatTemplateDefaults, FrontendApiConfig},
+};
+
+type EndpointRoutes = HashMap<EndpointType, (Vec<RouteDoc>, axum::Router)>;
+
+// Replace handlers before the service attaches its endpoint gates and middleware.
+fn finalize_endpoint_routes(
+    config: &FrontendApiConfig,
+    state: &Arc<service_v2::State>,
+    routes: &mut EndpointRoutes,
+) -> anyhow::Result<()> {
+    if config.openai_relay() {
+        openai_relay::override_routes(state, routes)?;
+    }
+    // Speech POST and WebSocket input share the Audios endpoint gate.
+    // Attach the socket after choosing the POST handler.
+    if config.native_websockets()
+        && let Some((docs, router)) = routes.get_mut(&EndpointType::Audios)
+    {
+        let (stream_docs, stream) = websocket::native::speech_router(state.clone());
+        docs.extend(stream_docs);
+        *router = std::mem::take(router).merge(stream);
+    }
+    Ok(())
+}
 
 /// Layer the frontend's default chat template kwargs under the request's own. The chat
 /// handlers call this before they resolve thinking controls, so every later reader sees

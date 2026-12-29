@@ -11,7 +11,7 @@ use crate::{
     entrypoint::EngineConfig,
     frontend_input::{FrontendInput, InputHost, InputSetup, run_frontend_input},
     http::service::{
-        FrontendRouteExtension,
+        FrontendRouteExtension, openai_relay,
         service_v2::{self, HostedHttpService},
     },
 };
@@ -94,6 +94,9 @@ impl FrontendInput for HttpInput {
             .embed_system_routes();
         if config.frontend_api_config().native_websockets() {
             setup.enable_frame_types(ModelType::Realtime | ModelType::Audios);
+        }
+        if config.frontend_api_config().openai_relay() {
+            setup.enable_frame_types(openai_relay::model_types());
         }
         Ok(())
     }
