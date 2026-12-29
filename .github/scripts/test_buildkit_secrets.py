@@ -1,15 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run the BuildKit secret selection helper in bash with synthetic inputs."""
+"""Run the BuildKit secret selection helper in bash, and the EPP Makefile's
+secret selection in make, with synthetic inputs."""
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 HELPER = Path(__file__).with_name("buildkit_secrets.sh")
+EPP_MAKEFILE_DIR = (
+    Path(__file__).resolve().parents[2] / "deploy/inference-gateway/ext-proc"
+)
+BASH = shutil.which("bash")
+MAKE = shutil.which("make")
 WARNING = "IRSA not available for this test"
 # Prints the helper's stdout, then each array element on its own line.
 DRIVER = """
@@ -25,8 +32,31 @@ for arg in "${ARGS[@]}"; do echo "$arg"; done
 """
 
 
+def bash_version():
+    if BASH is None:
+        return None
+    result = subprocess.run(
+        [BASH, "-c", 'echo "${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"'],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return tuple(int(part) for part in result.stdout.split())
+
+
+def skip_or_fail(test, reason):
+    # CI must run these tests; a developer shell without the tool skips them.
+    if os.environ.get("CI"):
+        test.fail(reason)
+    test.skipTest(reason)
+
+
 class BuildkitSecretsTest(unittest.TestCase):
     def setUp(self):
+        # The helper uses `local -n`, which needs bash 4.3 (macOS ships 3.2).
+        version = bash_version()
+        if version is None or version < (4, 3):
+            skip_or_fail(self, f"bash 4.3+ required on PATH, found {version}")
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
@@ -38,7 +68,7 @@ class BuildkitSecretsTest(unittest.TestCase):
 
     def run_helper(self, mode, **env):
         result = subprocess.run(
-            ["bash", "-c", DRIVER],
+            [BASH, "-c", DRIVER],
             env={
                 "PATH": os.environ["PATH"],
                 "HELPER": str(HELPER),
@@ -56,7 +86,7 @@ class BuildkitSecretsTest(unittest.TestCase):
     def irsa_available(self, **env):
         return (
             subprocess.run(
-                ["bash", "-c", 'source "$HELPER"; irsa_credentials_available'],
+                [BASH, "-c", 'source "$HELPER"; irsa_credentials_available'],
                 env={"PATH": os.environ["PATH"], "HELPER": str(HELPER), **env},
             ).returncode
             == 0
@@ -138,6 +168,57 @@ class BuildkitSecretsTest(unittest.TestCase):
         for name, env in cases.items():
             with self.subTest(name):
                 self.assertEqual(self.run_helper("pypi", **env), ([], []))
+
+
+class EppMakefileSecretsTest(unittest.TestCase):
+    def setUp(self):
+        if MAKE is None:
+            skip_or_fail(self, "make not found on PATH")
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.token = Path(temp.name) / "token"
+        self.token.write_text("token")
+        self.missing = Path(temp.name) / "missing"
+
+    def secret_args(self, token_file):
+        # IMAGE_BUILD_CMD=echo prints the Buildx arguments instead of building.
+        result = subprocess.run(
+            [
+                MAKE,
+                "-s",
+                "-C",
+                str(EPP_MAKEFILE_DIR),
+                "image-multiarch-push",
+                "IMAGE_BUILD_CMD=echo",
+                "GIT_TAG=test",
+                "USE_SCCACHE=true",
+                "SCCACHE_BUCKET=bucket",
+                "SCCACHE_REGION=region",
+            ],
+            env={
+                "PATH": os.environ["PATH"],
+                "AWS_WEB_IDENTITY_TOKEN_FILE": str(token_file),
+                "AWS_ROLE_ARN": "arn:aws:iam::0:role/test",
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        args = result.stdout.split()
+        self.assertIn("USE_SCCACHE=true", args)
+        return [arg for arg in args if arg.startswith("id=aws-")]
+
+    def test_token_file_present(self):
+        self.assertEqual(
+            self.secret_args(self.token),
+            [
+                f"id=aws-web-identity-token,src={self.token}",
+                "id=aws-role-arn,env=AWS_ROLE_ARN",
+            ],
+        )
+
+    def test_token_file_missing(self):
+        self.assertEqual(self.secret_args(self.missing), [])
 
 
 if __name__ == "__main__":

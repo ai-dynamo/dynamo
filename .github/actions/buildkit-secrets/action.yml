@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: 'BuildKit Secrets Helper'
+description: 'Output the path of buildkit_secrets.sh at the workflow revision, for steps whose workspace is checked out at another ref'
+
+outputs:
+  helper:
+    description: 'Absolute path of .github/scripts/buildkit_secrets.sh to source'
+    value: ${{ steps.locate.outputs.helper }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Locate helper
+      id: locate
+      shell: bash
+      run: |
+        HELPER="$(cd "${GITHUB_ACTION_PATH}/../../scripts" && pwd)/buildkit_secrets.sh"
+        test -f "${HELPER}"
+        echo "helper=${HELPER}" >> "$GITHUB_OUTPUT"

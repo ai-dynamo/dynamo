@@ -4,8 +4,6 @@
 # Shared BuildKit --secret selection for CI builds. Source this file; each add_*
 # function appends to the bash array named by its first argument.
 
-# True when the runner has IRSA credentials: a web identity token file that
-# exists and a role ARN.
 irsa_credentials_available() {
   [ -n "${AWS_WEB_IDENTITY_TOKEN_FILE:-}" ] \
     && [ -f "${AWS_WEB_IDENTITY_TOKEN_FILE}" ] \

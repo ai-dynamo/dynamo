@@ -112,7 +112,9 @@ ifeq ($(USE_SCCACHE),true)
   SCCACHE_ARGS += --build-arg USE_SCCACHE=true
   SCCACHE_ARGS += --build-arg SCCACHE_BUCKET=$(SCCACHE_BUCKET)
   SCCACHE_ARGS += --build-arg SCCACHE_REGION=$(SCCACHE_REGION)
-  ifneq ($(AWS_WEB_IDENTITY_TOKEN_FILE),)
+  # Same check as irsa_credentials_available in .github/scripts/buildkit_secrets.sh:
+  # Buildx fails on a --secret whose src file is missing.
+  ifneq ($(wildcard $(AWS_WEB_IDENTITY_TOKEN_FILE)),)
     ifneq ($(AWS_ROLE_ARN),)
       SCCACHE_ARGS += --secret id=aws-web-identity-token,src=$(AWS_WEB_IDENTITY_TOKEN_FILE)
       SCCACHE_ARGS += --secret id=aws-role-arn,env=AWS_ROLE_ARN
