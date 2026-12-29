@@ -16,8 +16,11 @@ import functools
 import logging
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
+from queue import Empty, SimpleQueue
 from typing import TYPE_CHECKING, Any, Optional
+from weakref import WeakKeyDictionary
 
 import torch
 from vllm.config import ModelConfig
@@ -66,8 +69,11 @@ from .prefill_worker_utils import parse_image_item
 if TYPE_CHECKING:
     from vllm.multimodal.cache.base import (
         MultiModalProcessorCacheInItem,
+        MultiModalProcessorCacheItemMetadata,
         MultiModalProcessorCacheOutItem,
     )
+
+    _MmKwargsHandoff = SimpleQueue[dict[str, list[MultiModalKwargsItem]]]
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +87,6 @@ MmUuids = dict[str, list[str | None]]
 # executor, which media loading and other to_thread callers share.
 _MM_UUID_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mm-uuid")
 
-# Prune records for evicted items in batches.
 _INJECTED_MM_HASHES_PRUNE_AT = 4096
 
 
@@ -89,6 +94,23 @@ _INJECTED_MM_HASHES_PRUNE_AT = 4096
 class _CacheInjection:
     # Set on the event loop only after the executor result reaches its caller.
     accepted: bool = False
+    # A cancelled hit may have promoted a key only on the sender. Retain a
+    # replay tensor only while its raw metadata is still in the sender LRU.
+    raw_hits: (
+        WeakKeyDictionary[MultiModalProcessorCacheItemMetadata, MultiModalKwargsItem]
+        | None
+    ) = None
+
+    def remember_hit(
+        self, metadata: MultiModalProcessorCacheItemMetadata, item: MultiModalKwargsItem
+    ) -> None:
+        if self.raw_hits is None:
+            self.raw_hits = WeakKeyDictionary()
+        self.raw_hits[metadata] = item
+
+    def accept(self) -> None:
+        self.accepted = True
+        self.raw_hits = None
 
 
 class _TransferAwareSenderCache(LruKeyReplicatedSenderCache):
@@ -112,10 +134,18 @@ class _TransferAwareSenderCache(LruKeyReplicatedSenderCache):
 
     def _can_render(self, mm_hash: str) -> bool:
         entry = self._injected.get(mm_hash)
-        if entry is None:
-            return True
-        transfer, has_updates = entry
-        return transfer.accepted and has_updates
+        return entry is None or entry[1]
+
+    def get_cached_item(self, mm_hash: str) -> MultiModalProcessorCacheInItem:
+        # vLLM snapshots hits before earlier misses in a large request can
+        # evict them. Only unconfirmed raw hits have a local payload.
+        entry = self._injected.get(mm_hash)
+        pending = entry[0].raw_hits if entry is not None else None
+        if pending is not None:
+            metadata = self._cache.peek(mm_hash)
+            if metadata is not None and metadata in pending:
+                return pending[metadata], metadata.prompt_updates
+        return None
 
     def get_and_update_item(
         self, mm_item: MultiModalProcessorCacheInItem, mm_hash: str
@@ -126,11 +156,26 @@ class _TransferAwareSenderCache(LruKeyReplicatedSenderCache):
             # failed probe must leave both caches' eviction order untouched.
             self.invalidate(mm_hash)
         item, updates = super().get_and_update_item(mm_item, mm_hash)
+        # A raw hit can supply prompt updates even when its last transfer
+        # was cancelled. Resend once, since the receiver may have evicted it.
+        pending = previous[0].raw_hits if previous is not None else None
+        if (
+            item is None
+            and updates
+            and (pending is not None or self.injecting is not None)
+        ):
+            # super() already promoted the hit and counted it in the stats.
+            metadata = self._cache.__getitem__(mm_hash, update_info=False)
+            if pending is not None:
+                replay = pending.pop(metadata, None)
+                if self.injecting is None:
+                    item = replay
+            if self.injecting is not None and mm_item is not None:
+                self.injecting.remember_hit(metadata, mm_item[0])
+
         if self.injecting is not None and self.is_cached_item(mm_hash):
             if previous is not None and mm_item is not None:
                 transfer, _ = previous
-                # A cancelled hit promotes the key on the sender alone. Resend
-                # the tensor without discarding any valid raw prompt updates.
                 if transfer is not self.injecting and not transfer.accepted:
                     item = mm_item[0]
             self._injected[mm_hash] = (self.injecting, bool(updates))
@@ -1141,14 +1186,22 @@ class VllmMultimodalRequestProcessor:
                 cache, LruKeyReplicatedSenderCache
             ):
                 transfer = _CacheInjection()
-                await asyncio.get_running_loop().run_in_executor(
-                    renderer._mm_executor,
-                    self._inject_mm_kwargs,
-                    mm_hashes_dict,
-                    mm_kwargs_dict,
-                    transfer,
-                )
-                transfer.accepted = True
+                handoff: _MmKwargsHandoff = SimpleQueue()
+                handoff.put(mm_kwargs_dict)
+                try:
+                    await asyncio.get_running_loop().run_in_executor(
+                        renderer._mm_executor,
+                        self._inject_mm_kwargs,
+                        mm_hashes_dict,
+                        handoff,
+                        transfer,
+                    )
+                except asyncio.CancelledError:
+                    # Cancelled work items keep their arguments until dequeued.
+                    with suppress(Empty):
+                        handoff.get_nowait()
+                    raise
+                transfer.accept()
             return engine_input
         except MultimodalTransferError:
             raise
@@ -1163,9 +1216,13 @@ class VllmMultimodalRequestProcessor:
     def _inject_mm_kwargs(
         self,
         mm_hashes: dict[str, list[str]],
-        mm_kwargs: dict[str, list[MultiModalKwargsItem]],
+        handoff: _MmKwargsHandoff,
         transfer: _CacheInjection,
     ) -> None:
+        try:
+            mm_kwargs = handoff.get_nowait()
+        except Empty:
+            return
         renderer = self.engine_client.renderer
         # Honor queued receiver misses before deciding to send data=None.
         renderer._drain_mm_cache_invalidations()

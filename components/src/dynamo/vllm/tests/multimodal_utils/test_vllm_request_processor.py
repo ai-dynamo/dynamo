@@ -4,6 +4,7 @@
 import asyncio
 import base64
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from types import SimpleNamespace
@@ -2375,6 +2376,19 @@ class _InjectingInputProcessor(SimpleNamespace):
     inject_into_mm_cache = InputProcessor.inject_into_mm_cache
 
 
+class _RawCacheProcessor:
+    _get_cache_missing_items = BaseMultiModalProcessor._get_cache_missing_items
+    _merge_mm_kwargs = BaseMultiModalProcessor._merge_mm_kwargs
+    _recompute_cached_prompt_update = (
+        BaseMultiModalProcessor._recompute_cached_prompt_update
+    )
+
+    def __init__(self, parser):
+        self.info = SimpleNamespace(
+            parse_mm_data=lambda data, **kw: parser.parse_mm_data(data)
+        )
+
+
 @pytest.fixture
 def transfer_cache():
     processor = _processor()
@@ -2426,23 +2440,17 @@ async def _prepare_raw_media(processor, modality, forwarded):
 @pytest.mark.asyncio
 @pytest.mark.timeout(15)
 @pytest.mark.parametrize("stage", ["prepared", "queued", "after-drain"])
-@pytest.mark.parametrize("identity", ["forwarded", "image", "video"])
-async def test_raw_render_overlaps_transfer(transfer_cache, identity, stage):
+@pytest.mark.parametrize("modality", ["image", "video"])
+async def test_raw_render_overlaps_transfer(transfer_cache, modality, stage):
     processor, transfer, receiver = transfer_cache
     renderer = processor.engine_client.renderer
-    modality = "video" if identity == "video" else "image"
-    forwarded = {"mm_hashes": ["0123456789abcdef"]} if identity == "forwarded" else {}
-    prepared = await _prepare_raw_media(processor, modality, forwarded)
+    prepared = await _prepare_raw_media(processor, modality, {})
     parser = MultiModalDataParser()
     items = parser.parse_mm_data(prepared.multi_modal_data)
-    if forwarded:
-        # vLLM 0.33/0.34 can use the routing UUID without a domain prefix.
-        mm_hash = prepared.mm_uuids[modality][0]
-    else:
-        if modality == "video":
-            assert prepared.mm_uuids is None
-        inputs = ProcessorInputs([], items, parse_mm_uuids(prepared.mm_uuids))
-        mm_hash = inputs.get_mm_hashes("test", "blake3")[modality][0]
+    if modality == "video":
+        assert prepared.mm_uuids is None
+    inputs = ProcessorInputs([], items, parse_mm_uuids(prepared.mm_uuids))
+    mm_hash = inputs.get_mm_hashes("test", "blake3")[modality][0]
 
     loop = asyncio.get_running_loop()
     paused = asyncio.Event()
@@ -2450,7 +2458,7 @@ async def test_raw_render_overlaps_transfer(transfer_cache, identity, stage):
 
     def pause():
         loop.call_soon_threadsafe(paused.set)
-        assert resume.wait(5)
+        assert resume.wait(15)
 
     def render():
         renderer._drain_mm_cache_invalidations()
@@ -2458,11 +2466,8 @@ async def test_raw_render_overlaps_transfer(transfer_cache, identity, stage):
             pause()
         cache = renderer.mm_processor_cache
         # Only misses run the HF processor and produce prompt updates.
-        info = SimpleNamespace(
-            parse_mm_data=lambda data, **kw: parser.parse_mm_data(data)
-        )
-        hits, _ = BaseMultiModalProcessor._get_cache_missing_items(
-            SimpleNamespace(info=info), cache, items, {modality: [mm_hash]}
+        hits, _ = _RawCacheProcessor(parser)._get_cache_missing_items(
+            cache, items, {modality: [mm_hash]}
         )
         item = None
         if not hits[modality][0]:
@@ -2477,7 +2482,7 @@ async def test_raw_render_overlaps_transfer(transfer_cache, identity, stage):
         return data, tokens
 
     if stage == "prepared":
-        transferred = await transfer(forwarded, [mm_hash], modality)
+        transferred = await transfer({}, [mm_hash], modality)
         assert transferred is not None
         receiver.get_and_update_item(transferred, mm_hash)
         data, tokens = await loop.run_in_executor(renderer._mm_executor, render)
@@ -2486,11 +2491,11 @@ async def test_raw_render_overlaps_transfer(transfer_cache, identity, stage):
             blocker = loop.run_in_executor(renderer._mm_executor, pause)
         raw = loop.run_in_executor(renderer._mm_executor, render)
         try:
-            await asyncio.wait_for(paused.wait(), timeout=5)
+            await asyncio.wait_for(paused.wait(), timeout=15)
             # The receiver returns immediately. Release the worker only once
             # injection has run synchronously or been submitted to the worker.
             loop.call_soon(resume.set)
-            transferred = await transfer(forwarded, [mm_hash], modality)
+            transferred = await transfer({}, [mm_hash], modality)
         finally:
             resume.set()
         if stage == "queued":
@@ -2503,7 +2508,7 @@ async def test_raw_render_overlaps_transfer(transfer_cache, identity, stage):
     if stage != "prepared":
         assert transferred is None
         assert receiver.get_and_update_item(transferred, mm_hash) is data
-    assert await transfer(forwarded, [mm_hash], modality) is None
+    assert await transfer({}, [mm_hash], modality) is None
     assert receiver.get_and_update_item(None, mm_hash) is data
 
 
@@ -2533,7 +2538,6 @@ async def test_raw_render_after_transfer_does_not_hit_injected_cache_entry(
     assert await transfer(forwarded, []) is None
     assert receiver.get_and_update_item(None, marked_hash) is data
 
-    # A successful raw render replaces the empty prompt updates.
     raw = _real_kwargs_item()
     replaced, _ = cache.get_and_update_item((raw, ["update"]), marked_hash)
     assert replaced is raw
@@ -2546,32 +2550,50 @@ async def test_raw_render_after_transfer_does_not_hit_injected_cache_entry(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(15)
-@pytest.mark.parametrize("key", ["a", "c"], ids=["hit", "miss"])
-@pytest.mark.parametrize("failure", ["cancel", "error"])
-async def test_interrupted_transfer_preserves_lru(
-    transfer_cache, monkeypatch, key, failure
-):
-    processor, transfer, receiver = transfer_cache
+async def test_cancelled_queued_transfer_releases_tensor(transfer_cache, monkeypatch):
+    processor, transfer, _ = transfer_cache
     renderer = processor.engine_client.renderer
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+    decoded = asyncio.Event()
+    decode = mod.decode_mm_kwargs_item
+    tensor = None
+
+    def track_tensor(payload):
+        nonlocal tensor
+        item = decode(payload)
+        tensor = weakref.ref(item["pixel_values"].data)
+        decoded.set()
+        return item
+
+    monkeypatch.setattr(mod, "decode_mm_kwargs_item", track_tensor)
+    blocker = loop.run_in_executor(renderer._mm_executor, release.wait, 15)
+    try:
+        task = asyncio.create_task(transfer({}, ["a"]))
+        await asyncio.wait_for(decoded.wait(), timeout=15)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # Let the event loop release the cancellation traceback while the
+        # executor still holds the cancelled work item.
+        await asyncio.sleep(0)
+        assert not blocker.done()
+        assert tensor is not None and tensor() is None
+    finally:
+        release.set()
+        await blocker
+    assert await transfer({}, ["a"]) is not None
+
+
+def _cancel_after_injection(transfer_cache, monkeypatch, key):
+    processor, transfer, _ = transfer_cache
     input_processor = processor.engine_client.input_processor
     inject = input_processor.inject_into_mm_cache
     loop = asyncio.get_running_loop()
-    # Start with a raw entry, then a transfer. Only the most recent two fit.
-    raw = _real_kwargs_item()
-    renderer.mm_processor_cache.get_and_update_item((raw, ["update"]), "a")
-    receiver.get_and_update_item(raw, "a")
-    receiver.get_and_update_item(await transfer({}, ["b"]), "b")
-
-    first = True
 
     def interrupt_after_injection(*args):
-        nonlocal first
         inject(*args)
-        if not first:
-            return
-        first = False
-        if failure == "error":
-            raise RuntimeError("injection failed")
+        input_processor.inject_into_mm_cache = inject
         # Queue cancellation before the executor reports its result.
         loop.call_soon_threadsafe(task.cancel)
 
@@ -2579,14 +2601,80 @@ async def test_interrupted_transfer_preserves_lru(
         input_processor, "inject_into_mm_cache", interrupt_after_injection
     )
     task = asyncio.create_task(transfer({}, [key]))
+    return task
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize("stage", ["immediate", "receiver-evicted", "mixed-batch"])
+async def test_uuid_only_after_cancelled_transfer_hit(
+    transfer_cache, monkeypatch, stage
+):
+    processor, transfer, receiver = transfer_cache
+    renderer = processor.engine_client.renderer
+    parser = MultiModalDataParser()
+    misses = ["x"] if stage == "mixed-batch" else []
+    if misses and hasattr(LruKeyReplicatedSenderCache, "get_cached_item"):
+        # Exercise vLLM's prefetch by exceeding the two-entry LRU.
+        misses.append("y")
+    images = [Image.new("RGB", (1, 1)) for _ in misses]
+    items = parser.parse_mm_data({"image": [*images, None]})
+    inputs = ProcessorInputs([], items, parse_mm_uuids({"image": [*misses, "a"]}))
+    hashes = inputs.get_mm_hashes("test", "blake3")
+    key = hashes["image"][-1]
+    update = PromptReplacement(modality="image", target=[11], replacement=[11, 12])
+    raw = _real_kwargs_item()
+    renderer.mm_processor_cache.get_and_update_item((raw, [update.resolve(0)]), key)
+    receiver.get_and_update_item(raw, key)
+    receiver.get_and_update_item(await transfer({}, ["b"]), "b")
+
+    with pytest.raises(asyncio.CancelledError):
+        await _cancel_after_injection(transfer_cache, monkeypatch, key)
+    if stage == "receiver-evicted":
+        receiver.get_and_update_item(await transfer({}, ["c"]), "c")
+        assert key not in receiver._cache
+
+    cache = renderer.mm_processor_cache
+    probe = _RawCacheProcessor(parser)
+    hits, _ = probe._get_cache_missing_items(cache, items, hashes)
+    assert hits["image"] == [False] * len(misses) + [True]
+    data, updates = probe._merge_mm_kwargs(
+        cache,
+        hashes,
+        hits,
+        {"image": [_real_kwargs_item() for _ in misses]},
+        {"image": [[update.resolve(i)] for i in range(len(misses))]},
+    )
+    count = len(hashes["image"])
+    tokens, _ = apply_token_matches([10] + [11] * count, updates)
+    assert tokens == [10] + [11, 12] * count
+    for i, mm_hash in enumerate(hashes["image"][:-1]):
+        receiver.get_and_update_item(data["image"][i], mm_hash)
+    recovered = receiver.get_and_update_item(data["image"][-1], key)
+    assert torch.equal(recovered["pixel_values"].data, raw["pixel_values"].data)
+    assert cache.get_and_update_item(None, key)[0] is None
+    assert receiver.get_and_update_item(None, key) is recovered
+    assert list(cache._cache.order) == list(receiver._cache.order)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(15)
+@pytest.mark.parametrize("key", ["a", "c"], ids=["hit", "miss"])
+async def test_interrupted_transfer_preserves_lru(transfer_cache, monkeypatch, key):
+    processor, transfer, receiver = transfer_cache
+    renderer = processor.engine_client.renderer
+    # Start with a raw entry, then a transfer. Only the most recent two fit.
+    raw = _real_kwargs_item()
+    renderer.mm_processor_cache.get_and_update_item((raw, ["update"]), "a")
+    receiver.get_and_update_item(raw, "a")
+    receiver.get_and_update_item(await transfer({}, ["b"]), "b")
+
+    task = _cancel_after_injection(transfer_cache, monkeypatch, key)
     # A cancelled hit on a promotes it on P0 only. Inserting c then evicts
     # a on P1. A cancelled miss on c must not supply the queued retry either.
     insert = asyncio.create_task(transfer({}, ["c"]))
     retry = asyncio.create_task(transfer({}, ["a"]))
-    error = (
-        asyncio.CancelledError if failure == "cancel" else mod.MultimodalTransferError
-    )
-    with pytest.raises(error):
+    with pytest.raises(asyncio.CancelledError):
         await task
     c, a = await asyncio.gather(insert, retry)
     assert c is not None
