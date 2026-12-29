@@ -101,8 +101,8 @@ class EmittedLoadChange:
 
 @dataclass(frozen=True)
 class GatedStartupCancel:
-    """Raw load wishes per pool that passed the load gates and gave up
-    replicas still starting, with the inventory they were measured on:
+    """Raw reducing wishes that passed the gates during startup,
+    with the inventory they were measured on:
     ``(ready prefill, ready decode, pending prefill, pending decode)``.
     ``repeated`` names the pools whose wish repeated an earlier one."""
 
@@ -1683,11 +1683,13 @@ class LoadScalingMixin:
             ):
                 out[pool] = (None, "scale_cooldown")
 
+        # The host confirms the whole target pair during startup, including
+        # reductions of a ready-only peer. Keep its passed wish too.
         # ``_after_load_decision`` keeps the pools the emitted decision moves.
         passed = {
             pool: desired
             for pool, (desired, _) in out.items()
-            if desired is not None and wishes[pool].reduces and wishes[pool].pending
+            if desired is not None and wishes[pool].reduces and any(inventory[2:])
         }
         self._load_startup_cancel = (
             GatedStartupCancel(inventory, passed, frozenset(repeats & passed.keys()))

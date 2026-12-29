@@ -21,6 +21,7 @@ from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.connectors.clients.kubernetes_api import KubernetesAPI
 from dynamo.planner.connectors.global_planner import GlobalPlannerConnector
 from dynamo.planner.connectors.kubernetes import KubernetesConnector
+from dynamo.planner.core.perf_model.ais_adapter import PlannerEnginePerfModel
 from dynamo.planner.core.state_machine import PlannerScalingState
 from dynamo.planner.core.types import (
     EngineCapabilities,
@@ -574,6 +575,119 @@ async def test_builtin_pipeline_cancels_pending_decode_after_observation_window(
             assert effects.scale_to is not None
             assert effects.scale_to.num_decode == 4
             assert effects.scale_to.num_prefill is None
+        tick = effects.next_tick
+
+
+@pytest.mark.asyncio
+async def test_builtin_pipeline_keeps_ready_peer_reduction_with_startup_cancellation():
+    config = _config(
+        prefill_min_endpoint=3,
+        decode_min_endpoint=4,
+        load_scale_down_hold_share_ticks=0.25,
+    )
+    adapter = OrchestratorEngineAdapter(config, _caps(), clock=VirtualClock())
+    counts = _counts(ready=4, pending=1, prefill=4)
+    obs = _obs(ready=4, kv=100, prefill=4, decode_requests=1, prefill_queue=1)
+    tick = adapter.initial_tick(start_s=0.0)
+
+    # Eight ready GPUs give both pools a two-tick hold. Confirmation then
+    # needs the same pair on the next load tick, even though only decode starts.
+    for index in range(3):
+        assert tick is not None
+        effects = await adapter.tick(
+            tick,
+            TickInput(now_s=tick.at_s, worker_counts=counts, fpm_observations=obs),
+        )
+        if index < 2:
+            assert effects.scale_to is None, index
+        else:
+            assert effects.scale_to is not None
+            assert effects.scale_to.num_prefill == 3
+            assert effects.scale_to.num_decode == 4
+        tick = effects.next_tick
+
+
+@pytest.mark.asyncio
+async def test_builtin_pipeline_repeats_sla_decode_reduction_without_ttft():
+    config = PlannerConfig(
+        mode="agg",
+        optimization_target="sla",
+        enable_throughput_scaling=False,
+        enable_load_scaling=True,
+        served_model_name="test",
+        min_endpoint=1,
+        min_gpu_budget=-1,
+        max_gpu_budget=-1,
+        load_scale_down_hold_share_ticks=0.5,
+        load_agg_itl_estimate="expected",
+        ais_perf_model={
+            "model": "example/model",
+            "system": "unprofiled",
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+        },
+    )
+    caps = _caps()
+    regression = PlannerEnginePerfModel(
+        worker_type="aggregated", config=config, capabilities=caps.decode
+    )
+    regression.load_benchmark_fpms(
+        [
+            ForwardPassMetrics(
+                worker_id="history",
+                wall_time=0.002 + 0.0001 * batch,
+                scheduled_requests=ScheduledRequestMetrics(
+                    num_decode_requests=batch,
+                    sum_decode_kv_tokens=batch * 20,
+                ),
+            )
+            for batch in range(1, 17)
+        ]
+    )
+    # One live prefill pass supplies the next request's input length, without
+    # training a mixed pass. TTFT remains unavailable while decode has a fit.
+    regression.add_observations(
+        {
+            ("history", 0): ForwardPassMetrics(
+                worker_id="history",
+                wall_time=0.01,
+                scheduled_requests=ScheduledRequestMetrics(
+                    num_prefill_requests=1, sum_prefill_tokens=100
+                ),
+            )
+        }
+    )
+    assert regression.has_sufficient_data()
+    assert regression.has_live_prefill
+    adapter = OrchestratorEngineAdapter(config, caps, clock=VirtualClock())
+    adapter.install_regressions(agg=regression)
+    counts = _counts(ready=4, pending=1, prefill=0)
+    obs = _obs(ready=4, kv=100, prefill=0, decode_requests=1)
+    for fpm in obs.decode.values():
+        fpm.wall_time = 0.0025
+    tick = adapter.initial_tick(start_s=0.0)
+
+    for index in range(3):
+        assert tick is not None
+        effects = await adapter.tick(
+            tick,
+            TickInput(now_s=tick.at_s, worker_counts=counts, fpm_observations=obs),
+        )
+        group = [obs.decode[("d0", 0)]]
+        assert (
+            regression.estimate_queued_prefill_time(
+                group, max_num_batched_tokens=caps.decode.max_num_batched_tokens
+            )
+            is None
+        )
+        itl = regression.estimate_scheduled_decode_itl(group, expected=True)
+        assert itl is not None and 0 < itl * 1000 < config.itl_ms * 0.8
+        if index < 2:
+            assert effects.scale_to is None, index
+        else:
+            assert effects.scale_to is not None
+            assert effects.scale_to.num_prefill is None
+            assert effects.scale_to.num_decode == 3
         tick = effects.next_tick
 
 
