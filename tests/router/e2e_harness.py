@@ -433,41 +433,6 @@ def run_router_e2e_contract_test(
         )
 
 
-def run_cache_salt_isolation_test(
-    *,
-    engine_process_cls,
-    engine_args_name: str,
-    engine_args: dict[str, Any],
-    request,
-    request_plane: str,
-    model_name: str,
-    block_size: int,
-    component_name: str,
-):
-    process = _create_engine_process(
-        engine_process_cls=engine_process_cls,
-        engine_args_name=engine_args_name,
-        engine_args=engine_args,
-        request=request,
-        request_plane=request_plane,
-        default_process_kwargs={"num_workers": 2, "single_gpu": True},
-        engine_process_kwargs=None,
-    )
-    with (
-        process as engine_workers,
-        managed_runtime(request_plane=request_plane) as runtime,
-    ):
-        endpoint = runtime.endpoint(
-            f"{engine_workers.namespace}.{component_name}.generate"
-        )
-        _test_router_cache_salt_isolation(
-            engine_workers,
-            endpoint,
-            model_name,
-            block_size,
-        )
-
-
 def run_lora_isolation_test(
     *,
     engine_process_cls,
