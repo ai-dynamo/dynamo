@@ -310,6 +310,10 @@ newer booking that reused the same request id and worker.
   transport setup, the first response, the remaining prefill frames and decode
   dispatch. The route keeps its original budget. Selection and admission before
   dispatch remain cancellable.
+  For staged decode, TCP and Velo defer stop and kill until the response prologue.
+  The worker sends it after its engine takes the request. The router still owns
+  the pending registration, so an earlier establishment timeout or the cleanup
+  deadline can end the wait. No extra task or timeout starts at the handshake.
   An empty stream, a failure before transfer or a terminal prefill needs no decode.
   After a valid transfer, a late prefill error still allows cleanup on disconnect.
   A live caller receives that error without starting decode. With bootstrap information,

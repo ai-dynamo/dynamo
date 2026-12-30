@@ -16,7 +16,8 @@ use dynamo_runtime::{
     error::{DynamoError, ErrorClass, ErrorType, match_error_chain},
     pipeline::{
         AsyncEngineContextProvider, Context, ManyOut, Operator, ResponseStream, RouterMode,
-        ServerStreamingEngine, SingleIn, async_trait, propagate_first_response_guard,
+        ServerStreamingEngine, SingleIn, async_trait, defer_cancellation_until_prologue,
+        propagate_first_response_guard,
     },
     protocols::{EndpointId, annotated::Annotated},
 };
@@ -1227,6 +1228,9 @@ impl PrefillRouter {
             };
             // Background Prefill releases this barrier after its routing attribution.
             drop(tracker.set_phase(RequestPhase::Decode).await);
+            // Only the decode worker can release staged KV. Even a disconnect
+            // during setup must leave its response registration open until generate returns.
+            defer_cancellation_until_prologue(&mut context);
             let request = context.map(|_| decode_req);
             match completion {
                 Ok(Some(completion)) => {

@@ -135,6 +135,17 @@ pub mod testing {
     }
 }
 
+const DEFER_CANCELLATION_KEY: &str = "dynamo.request_plane.defer_cancellation_until_prologue";
+
+struct DeferCancellationUntilPrologue;
+
+/// Defer TCP and Velo stop or kill until the worker returns its prologue.
+/// The caller can still drop the pending dispatch at its deadline. QUIC
+/// handles cancellation separately.
+pub fn defer_cancellation_until_prologue<T: Data>(context: &mut context::Context<T>) {
+    context.insert(DEFER_CANCELLATION_KEY, DeferCancellationUntilPrologue);
+}
+
 const FIRST_RESPONSE_GUARD_CONTEXT_KEY: &str = "dynamo.request_plane.first_response_guard";
 // A timeout cannot safely release registered memory while a remote read may
 // still be active. Bound the detached pre-first-response phase process-wide.
@@ -822,7 +833,11 @@ impl AddressedPushRouter {
     {
         let engine_ctx = context.context();
         let defer_cancellation_until_prologue =
-            matches!(prologue_wait, PrologueWait::Retained { .. });
+            matches!(prologue_wait, PrologueWait::Retained { .. })
+                || context
+                    .get_optional::<DeferCancellationUntilPrologue>(DEFER_CANCELLATION_KEY)
+                    .map_err(Error::msg)?
+                    .is_some();
 
         let queue_start = Instant::now();
         REQUEST_PLANE_INFLIGHT.inc();
@@ -1847,8 +1862,19 @@ mod tests {
         assert_eq!(guard_dropped_rx.try_recv(), Ok(()));
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum Dispatch {
+        Ordinary,
+        Deferred,
+        Retained,
+    }
+
+    #[rstest::rstest]
+    #[case::ordinary(Dispatch::Ordinary)]
+    #[case::caller_owned(Dispatch::Deferred)]
+    #[case::retained(Dispatch::Retained)]
     #[tokio::test]
-    async fn first_response_guard_defers_cancellation_until_prologue() {
+    async fn cancellation_during_response_setup(#[case] dispatch: Dispatch) {
         #[derive(Serialize)]
         struct SignalsDrop {
             value: u64,
@@ -1921,7 +1947,6 @@ mod tests {
                         } else {
                             AddressedPushRouter::new(client, server).unwrap()
                         };
-                        let (guard_dropped_tx, mut guard_dropped_rx) = oneshot::channel();
                         let (request_dropped_tx, mut request_dropped_rx) = oneshot::channel();
                         let mut request = Context::new(AddressedRequest::new(
                             SignalsDrop {
@@ -1930,10 +1955,19 @@ mod tests {
                             },
                             "worker".into(),
                         ));
-                        attach_first_response_guard(
-                            &mut request,
-                            Arc::new(DropSignal(Some(guard_dropped_tx))),
-                        );
+                        let mut guard_dropped = if dispatch == Dispatch::Retained {
+                            let (tx, rx) = oneshot::channel();
+                            attach_first_response_guard(
+                                &mut request,
+                                Arc::new(DropSignal(Some(tx))),
+                            );
+                            Some(rx)
+                        } else {
+                            if dispatch == Dispatch::Deferred {
+                                super::defer_cancellation_until_prologue(&mut request);
+                            }
+                            None
+                        };
                         let context = request.context();
                         let generation = tokio::spawn(async move {
                             let response: ManyOut<Annotated<u64>> =
@@ -1943,7 +1977,9 @@ mod tests {
                         let connection_info = connection_rx.recv().await.unwrap();
                         // The frame is sent: the typed request is gone, the guard is not.
                         assert_eq!(request_dropped_rx.try_recv(), Ok(()));
-                        assert_eq!(guard_dropped_rx.try_recv(), Err(TryRecvError::Empty));
+                        if let Some(rx) = &mut guard_dropped {
+                            assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+                        }
                         let worker_context = Context::with_id_and_metadata(
                             (),
                             context.id().to_string(),
@@ -1975,6 +2011,14 @@ mod tests {
                             )
                         };
 
+                        if dispatch == Dispatch::Ordinary {
+                            context.kill();
+                            worker_context.killed().await;
+                            let mut response = generation.await.unwrap().unwrap();
+                            assert!(response.next().await.is_none());
+                            continue;
+                        }
+
                         for kill in [false, true] {
                             if kill {
                                 context.kill();
@@ -1985,9 +2029,20 @@ mod tests {
                             tokio::time::advance(Duration::from_millis(100)).await;
                             tokio::time::resume();
                             assert!(!worker_context.is_stopped());
-                            assert_eq!(guard_dropped_rx.try_recv(), Err(TryRecvError::Empty));
+                            if let Some(rx) = &mut guard_dropped {
+                                assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+                            }
                             assert!(!generation.is_finished());
                         }
+
+                        let Some(guard_dropped_rx) = guard_dropped else {
+                            // Expiring the caller's budget must tear down a pending
+                            // registration even while the worker withholds its prologue.
+                            generation.abort();
+                            assert!(generation.await.unwrap_err().is_cancelled());
+                            worker_context.killed().await;
+                            continue;
+                        };
 
                         if let Some(sender) = &mut tcp_sender {
                             sender
@@ -2014,7 +2069,7 @@ mod tests {
                     runtime.velo_response_service().shutdown().await;
                 })
                 .await
-                .expect("guarded dispatch did not complete after the error prologue");
+                .expect("dispatch did not release its response registration");
             },
         )
         .await;

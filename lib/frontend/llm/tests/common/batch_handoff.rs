@@ -18,7 +18,10 @@ use dynamo_runtime::{
     DistributedRuntime, Runtime,
     component::Instance,
     distributed::DistributedConfig,
-    pipeline::{AddressedRequest, ManyIn, Operator, RouterMode, StreamingDispatch},
+    pipeline::{
+        AddressedRequest, ManyIn, Operator, RouterMode, StreamingDispatch,
+        network::{Ingress, ResponsePlaneMode},
+    },
 };
 use dynamo_state_sync::load::{LoadThresholdHandle, RouterLoadSource, RoutingLoadContext};
 use std::{sync::atomic::AtomicUsize, time::Duration};
@@ -34,6 +37,7 @@ enum DisconnectAt {
     BeforeEof,
     TailError,
     DecodeAffinity,
+    VeloDecode,
 }
 
 impl DisconnectAt {
@@ -63,6 +67,38 @@ struct Workers {
     prefill: Arc<Prefill>,
     decodes: AtomicUsize,
     released: Notify,
+    worker_context: std::sync::OnceLock<Arc<dyn AsyncEngineContext>>,
+}
+
+impl Workers {
+    fn release(&self, input: PreprocessedRequest) {
+        self.decodes.fetch_add(1, Ordering::SeqCst);
+        let result = input.prefill_result.unwrap();
+        assert_eq!(result.disaggregated_params["ctx_request_id"], 7);
+        assert_eq!(result.prompt_tokens_details.unwrap().cached_tokens, Some(1));
+        assert!(self.prefill.staged.swap(false, Ordering::SeqCst));
+        self.released.notify_one();
+    }
+}
+
+// Velo ingress calls the worker before sending its response prologue.
+#[async_trait]
+impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
+    for Workers
+{
+    async fn generate(
+        &self,
+        request: SingleIn<PreprocessedRequest>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        let (input, ctx) = request.into_parts();
+        assert!(!ctx.context().is_stopped());
+        self.worker_context.set(ctx.context()).unwrap();
+        self.release(input);
+        Ok(ResponseStream::new(
+            Box::pin(futures::stream::pending()),
+            ctx.context(),
+        ))
+    }
 }
 
 #[async_trait]
@@ -102,6 +138,7 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Work
 
                     // The next poll proves the router has consumed the transfer frame.
                     prefill.pause_at(DisconnectAt::BeforeEof).await;
+                    prefill.pause_at(DisconnectAt::VeloDecode).await;
                     yield Annotated::from_data(LLMEngineOutput {
                         completion_usage: Some(CompletionUsage {
                             prompt_tokens: 1,
@@ -123,14 +160,9 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Work
                 return Ok(ResponseStream::new(Box::pin(frames), ctx.context()));
             }
             RequestPhase::Decode => {
-                self.decodes.fetch_add(1, Ordering::SeqCst);
                 assert!(input.staged_kv_cleanup);
-                let result = input.prefill_result.unwrap();
-                assert_eq!(result.disaggregated_params["ctx_request_id"], 7);
-                assert_eq!(result.prompt_tokens_details.unwrap().cached_tokens, Some(1));
                 assert!(ctx.context().is_killed());
-                assert!(self.prefill.staged.swap(false, Ordering::SeqCst));
-                self.released.notify_one();
+                self.release(input);
             }
             RequestPhase::Aggregated => panic!("unexpected prefill bypass"),
         }
@@ -221,9 +253,19 @@ async fn test_batch_disconnect_before_prefill_transfer_skips_decode(#[case] poin
     batch_disconnect(point).await;
 }
 
+#[tokio::test]
+async fn test_batch_disconnect_before_velo_decode_releases_staged_kv() {
+    batch_disconnect(DisconnectAt::VeloDecode).await;
+}
+
 async fn batch_disconnect(disconnect_at: DisconnectAt) {
     let runtime = Runtime::from_current().unwrap();
-    let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+    let velo = disconnect_at == DisconnectAt::VeloDecode;
+    let config = DistributedConfig {
+        response_plane: velo.then_some(ResponsePlaneMode::Velo),
+        ..DistributedConfig::process_local()
+    };
+    let distributed = DistributedRuntime::new(runtime.clone(), config)
         .await
         .unwrap();
     let endpoint = distributed
@@ -233,12 +275,7 @@ async fn batch_disconnect(disconnect_at: DisconnectAt) {
         .unwrap()
         .endpoint("generate");
     let client = endpoint.client().await.unwrap();
-    endpoint.register_endpoint_instance().await.unwrap();
     let limit = Duration::from_secs(5);
-    timeout(limit, client.wait_for_instances())
-        .await
-        .unwrap()
-        .unwrap();
     let prefill_stream = Arc::new(Prefill {
         disconnect_at,
         blocked: Notify::new(),
@@ -250,10 +287,47 @@ async fn batch_disconnect(disconnect_at: DisconnectAt) {
         prefill: prefill_stream.clone(),
         decodes: AtomicUsize::new(0),
         released: Notify::new(),
+        worker_context: Default::default(),
     });
+    let started = if velo {
+        assert_eq!(distributed.response_plane(), ResponsePlaneMode::Velo);
+        let ingress = Ingress::for_engine(workers.clone()).unwrap();
+        Some(
+            endpoint
+                .clone()
+                .endpoint_builder()
+                .handler(ingress)
+                .graceful_shutdown(false)
+                .start_with_registration()
+                .await
+                .unwrap(),
+        )
+    } else {
+        // Mock dispatch needs discovery only. Keep the process-wide request
+        // listener on the runtime that owns the Velo worker.
+        let id = endpoint.id();
+        distributed
+            .discovery()
+            .register(dynamo_runtime::discovery::DiscoverySpec::Endpoint {
+                namespace: id.namespace,
+                component: id.component,
+                endpoint: id.name,
+                transport: dynamo_runtime::component::TransportType::Direct("mock".into()),
+                device_type: None,
+                request_plane_codec: None,
+            })
+            .await
+            .unwrap();
+        None
+    };
+    timeout(limit, client.wait_for_instances())
+        .await
+        .unwrap()
+        .unwrap();
     let host = |source, affinity: Option<AffinityCoordinator>| {
         let client = client.clone();
-        let dispatch = workers.clone() as LlmDispatch;
+        let dispatch =
+            (!velo || source == RouterLoadSource::Prefill).then(|| workers.clone() as LlmDispatch);
         let token = distributed.child_token();
         async move {
             let load = RoutingLoadContext::start(
@@ -345,6 +419,16 @@ async fn batch_disconnect(disconnect_at: DisconnectAt) {
     }
     assert!(!prefill_stream.staged.load(Ordering::SeqCst));
     assert_eq!(engine.prompts.load(Ordering::SeqCst), 1);
+    if let Some(started) = started {
+        let worker = workers
+            .worker_context
+            .get()
+            .expect("Velo ingress skipped generate");
+        timeout(limit, worker.killed())
+            .await
+            .expect("kill did not resume after the prologue");
+        timeout(limit, started.shutdown()).await.unwrap().unwrap();
+    }
     stop_http_service(token, task).await;
     runtime.shutdown();
 }
