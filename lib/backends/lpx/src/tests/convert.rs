@@ -99,6 +99,13 @@ fn choices_require_explicit_engine_support_and_keep_the_output_budget() {
         });
         assert!(send(&request).is_err());
     }
+    // The shared validator omits an empty list when it counts constraints.
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        choice: Some(vec![]),
+        regex: Some(".*".to_owned()),
+        ..Default::default()
+    });
+    assert!(send(&request).is_err());
     request.sampling_options.guided_decoding = None;
     assert!(send(&request).expect("unconstrained").guided.is_none());
 }
@@ -942,14 +949,16 @@ fn invalid_guides_fail_even_for_advertised_modes() {
         assert!(error.message().contains(field), "{error}");
     };
     for backend in ["", "llguidance", "xgrammar"] {
-        reject(
-            GuidedDecodingOptions {
-                choice: Some(vec!["yes".to_owned()]),
-                backend: Some(backend.into()),
-                ..Default::default()
-            },
-            "backend",
-        );
+        for choice in [None, Some(vec!["yes".to_owned()])] {
+            reject(
+                GuidedDecodingOptions {
+                    choice,
+                    backend: Some(backend.into()),
+                    ..Default::default()
+                },
+                "backend",
+            );
+        }
     }
     reject(
         GuidedDecodingOptions {
