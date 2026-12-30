@@ -5,11 +5,11 @@ SPDX-License-Identifier: Apache-2.0
 
 # Nemotron-3-Super Recipes
 
-Recipes for **nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4** (B200) and **nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8** (H200) — a ~120B hybrid Mamba/Attention/MoE model (~12B active).
+Recipes for **nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4** (B200 and GB300) and **nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8** (H200) — a ~120B hybrid Mamba/Attention/MoE model (~12B active).
 
-We ship Dynamo + vLLM deployment profiles across two GPU SKUs and two serving modes.
+Use the [GB300 agentic profile](#gb300-agentic-deployment) for two ARM64 nodes with four GPUs each. B200 and H200 support both chat and agentic workloads.
 
-## Configurations
+## B200 and H200 Configurations
 
 |                          | B200 chat                    | H200 chat                     | B200 agentic                 | H200 agentic                 |
 |--------------------------|------------------------------|-------------------------------|------------------------------|------------------------------|
@@ -32,7 +32,40 @@ We ship Dynamo + vLLM deployment profiles across two GPU SKUs and two serving mo
 - Tool calling
 - Function calling with JSON arguments
 
-## Prerequisites
+## GB300 Agentic Deployment
+
+This [aggregated deployment](vllm/agg-gb300-agentic/deploy.yaml) runs Dynamo 1.8.0 with vLLM 0.35.0. Each of the two workers uses tensor parallelism across four GPUs (TP4), expert parallelism and DeepEP low-latency communication. The NVFP4 target verifies up to three speculative tokens from the separate [BF16 MTPv2 head](https://huggingface.co/nvidia/Nemotron-3-Super-120B-A12B-BF16-MTPv2). Workers use FP8 KV cache and a 262,144-token context. The frontend uses the KV router. Workers cache prefixes locally with KV event publication off.
+
+### Prerequisites
+
+- Install the Dynamo Kubernetes Platform with the `nvidia.com/v1beta1` DynamoGraphDeployment (DGD) API.
+- Reserve two ARM64 nodes labeled `nvidia.com/gpu.product=NVIDIA-GB300`. Each worker needs four free NVLink-connected GPUs, 24 CPU cores and 256 GiB of host memory including 16 GiB of shared memory. The operator manages `/dev/shm`.
+- Allow 8 cores and 8 GiB for the frontend, plus 12 cores and 24 GiB on the same host for AIPerf. The download Job requests 4 cores and 8 GiB. All components tolerate the `nvidia.com/gpu` and `kubernetes.io/arch` NoSchedule taints.
+- Provide access to the image registries, PyPI, Debian package repositories and the two public Hugging Face repositories. No token is required. Install Bash, Python 3, kubectl 1.30 or later, curl, gzip and Git LFS locally.
+
+### Deployment and Smoke Test
+
+Run these commands from the repository root. Start in a dedicated namespace. If your cluster uses KAI, also run `kubectl label namespace "$NAMESPACE" kai.scheduler/enabled=true` before creating pods.
+
+```bash
+export NAMESPACE=nemotron-super-gb300
+export BASE=recipes/nemotron-3-super
+kubectl create namespace "$NAMESPACE"
+```
+
+Set `storageClassName` in [model-cache.yaml](model-cache/model-cache.yaml) to a class supporting a 200 GiB ReadWriteMany volume across both nodes. The [download Job](model-cache/model-download-gb300.yaml) verifies both pinned snapshots, records their offline references and isolates them under `gb300-mtpv2/` on the `model-cache` claim. Reuse this directory on subsequent deployments.
+
+```bash
+kubectl apply -n "$NAMESPACE" -f "$BASE/model-cache/model-cache.yaml"
+bash "$BASE/gb300.sh" download
+kubectl apply -n "$NAMESPACE" -f "$BASE/vllm/agg-gb300-agentic/deploy.yaml"
+kubectl wait -n "$NAMESPACE" --for=condition=Ready dgd/nemotron-3-super-gb300-agentic --timeout=110m
+bash "$BASE/gb300.sh" smoke
+```
+
+The smoke test forwards the operator's frontend Service to a free local port, checks model discovery and requests a chat completion. Confirm the response contains an answer before running the [agentic replay](perf/README.md#gb300-agentic-replay). Allow time for cold compilation and graph capture on both workers. The deployment disables the vLLM Omni Quack FP8 override to avoid tuning each new prompt shape during requests.
+
+## B200 and H200 Prerequisites
 
 1. **Dynamo Platform installed** on the target cluster (DGD CRDs registered with `nvidia.com/v1beta1` served).
 2. **Namespace labeled for KAI**:
@@ -49,7 +82,7 @@ We ship Dynamo + vLLM deployment profiles across two GPU SKUs and two serving mo
      -n ${NAMESPACE}
    ```
 
-## Quick Start
+## B200 and H200 Quick Start
 
 ### 1. Create storage
 
@@ -118,6 +151,9 @@ See [`perf/README.md`](perf/README.md) for the full benchmark workflow — stagi
 | Agentic (15% subset) | B200 | 2                    | 192         | 63.16             | 1388.4                  |
 | Chat (15% subset)    | H200 | 2                    | 64          | 56.07             | 404.6                   |
 | Agentic (15% subset) | H200 | 2                    | 128         | 62.94             | 851.0                   |
+| Agentic (15% subset) | GB300 | 2                   | 192         | 69.00             | 1698.86                 |
+
+On GB300, median time to first token was 243.24 ms across 3,411 successful requests. Another 130 requests exceeded the context limit. See [GB300 benchmark details](perf/README.md#gb300-agentic-replay) for measurement conditions and error counts.
 
 ## Spec-dec toggle (B200)
 
@@ -134,16 +170,20 @@ To turn MTP off, remove the `- --speculative-config=$(SPECULATIVE_CONFIG)` line 
 ```text
 recipes/nemotron-3-super/
   README.md
+  gb300.sh                    # GB300 download, smoke test and replay
   model-cache/
     model-cache.yaml          # PVC (RWX, 200Gi on storageClass vast)
     model-download.yaml       # Job: hf download NVFP4 checkpoint (B200)
     model-download-fp8.yaml   # Job: hf download FP8 checkpoint (H200)
+    model-download-gb300.yaml  # NVFP4 target and BF16 MTPv2 head
   vllm/
+    agg-gb300-agentic/deploy.yaml  # Two TP4 workers and benchmark Service
     agg-b200-chat/deploy.yaml      # DGD: B200×4, NVFP4, DeepEP high-throughput
     agg-b200-agentic/deploy.yaml   # DGD: B200×4, NVFP4, DeepEP low-latency
     agg-h200-chat/deploy.yaml      # DGD: H200×4, FP8, FlashInfer NVLink one-sided, MTP spec-dec
     agg-h200-agentic/deploy.yaml   # DGD: H200×4, FP8, DeepEP high-throughput, MTP spec-dec
   perf/
     README.md                 # benchmark workflow
-    perf.yaml                 # AIPerf trace-replay Job
+    perf.yaml                 # B200 and H200 replay
+    gb300-agentic.yaml        # GB300 agentic replay
 ```

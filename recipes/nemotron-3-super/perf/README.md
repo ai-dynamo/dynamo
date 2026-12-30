@@ -5,13 +5,42 @@ SPDX-License-Identifier: Apache-2.0
 
 # Nemotron-3-Super Benchmark Recipe
 
-A single [AIPerf](https://github.com/ai-dynamo/aiperf) trace-replay Job — [perf.yaml](perf.yaml) — covers every Nemotron-3-Super DGD variant (B200/H200 × chat/agent traces). The benchmark is identical across variants; only `ENDPOINT`, `TRACE_FILE`, and `TARGET_MODEL` need to change.
+## GB300 Agentic Replay
+
+Complete the [GB300 deployment and smoke test](../README.md#gb300-agentic-deployment) first. Use the same shell and repository root. The [GB300 Job](gb300-agentic.yaml) uses the pinned tokenizer, a headless Service for the frontend and AIPerf 0.12.0. The helper verifies the Git LFS file and compresses it for a ConfigMap. It creates a uniquely named Job, waits up to 600 seconds for the pod to become ready, then follows the logs until the benchmark finishes. It checks for a failed pod and allows up to 600 seconds for the Job to report completion.
+
+```bash
+git lfs pull --include="$BASE/perf/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl"
+bash "$BASE/gb300.sh" benchmark
+```
+
+Two five-request warm-up bursts at concurrency one precede the full 15% agentic trace. AIPerf replays all 3,541 records with streaming, 512-token input blocks, seed 42, server token counts and `ignore_eos=true`. The client checks its HTTP connection limit of 1,024 per pool. Results are under `gb300-mtpv2/perf/<job-name>/full/` on the claim. Use `profile_export_aiperf.json` for aggregate metrics and `profile_export.jsonl` for request errors.
+
+| Concurrency | TTFT p50 (ms) | Gen tok/s/user p50 | Output tok/s | Output tok/s/GPU | Succeeded | Context rejections | Other errors |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 192 | 243.24 | 69.00 | 13,590.85 | 1,698.86 | 3,411 | 130 | 0 |
+
+Both targets passed on successful responses. Median time to first token (TTFT) was below 5,000 ms and median AIPerf generation throughput (`output_token_throughput_per_user.p50`) was at least 50 tok/s/user. The 130 HTTP 400 responses exceeded the 262,144-token context. Output per GPU divides `output_token_throughput.avg` by eight and includes reasoning tokens. In 1,844 responses the token budget ended during reasoning. Dividing aggregate throughput by concurrency gives 70.79 tok/s, a different statistic from the per-user median.
+
+Before warm-up, the reference run checked two 8,016-token prompts with four output tokens each. The smoke helper uses a shorter prompt to check connectivity. Neither preflight contributes to the measured results.
+
+The reference run used two nodes with local copies of the pinned snapshots and persistent compiler caches. The portable deployment uses shared storage for checkpoints and pod-local compiler caches. During the middle 60% of request dispatches, 158 samples at two-second intervals showed a median of 192 requests in flight at the frontend (range 191–192). HTTP traces showed no connection-pool waits. Across both workers the median running count was 191 and the median waiting count was zero.
+
+To release the GPUs after the Job finishes, remove only the DGD. Keep the claim for future runs. For an independent repeat, redeploy and wait for fresh workers and frontend before running the smoke test and replay again.
+
+```bash
+kubectl delete -n "$NAMESPACE" dgd/nemotron-3-super-gb300-agentic --cascade=foreground --wait=true --timeout=15m
+```
+
+## B200 and H200 Replays
+
+The [AIPerf](https://github.com/ai-dynamo/aiperf) Job in [perf.yaml](perf.yaml) covers B200 and H200 chat and agentic deployments. Set the endpoint, trace, model and concurrency for the selected target.
 
 The Job waits for `GET /v1/models` on the DGD frontend to return the configured `TARGET_MODEL` (up to ~1h by default), runs a short warmup, then replays the configured trace at a single `CONCURRENCY` value and writes raw artifacts to the shared `model-cache` PVC.
 
 The bench pod is **co-located with the DGD frontend** (`podAffinity` on the frontend's host) so client → server traffic stays on a single node.
 
-## Targeting a variant
+### Targeting a Variant
 
 Edit the `env` block in [perf.yaml](perf.yaml):
 

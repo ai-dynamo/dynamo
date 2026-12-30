@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+set -euo pipefail
+
+: "${NAMESPACE:?Export the Nemotron 3 Super namespace first}"
+cd "$(dirname "$0")"
+dgd=nemotron-3-super-gb300-agentic
+model=nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4
+tmp=$(mktemp -d)
+cleanup() {
+    if [[ -n "${forward_pid:-}" ]]; then
+        kill "$forward_pid" 2>/dev/null || true
+        wait "$forward_pid" 2>/dev/null || true
+    fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+kube() { kubectl -n "$NAMESPACE" "$@"; }
+
+run_job() {
+    local JOB phase attempt
+    JOB=$(kube create -f "$1" -o name)
+    echo "Created $JOB"
+    # kubectl 1.30 can return "no matching resources" before the controller creates a pod.
+    for ((attempt=0; attempt<60; attempt++)); do
+        phase=$(kube get pods -l "job-name=${JOB##*/}" -o jsonpath='{.items[*].status.phase}')
+        [[ -n "$phase" ]] && break
+        sleep 1
+    done
+    [[ -n "$phase" ]] || { echo "No pod for $JOB" >&2; return 1; }
+    if [[ "$phase" != Succeeded && "$phase" != Failed ]]; then
+        kubectl wait -n "${NAMESPACE}" --for=condition=Ready pod -l "job-name=${JOB##*/}" --timeout=600s
+    fi
+    kubectl logs -n "${NAMESPACE}" -f "${JOB}"
+    # A failed Job never sets Complete. Check the pod exit before waiting.
+    phase=$(kube get pods -l "job-name=${JOB##*/}" -o jsonpath='{.items[*].status.phase}')
+    if [[ "$phase" == Failed ]]; then
+        echo "$JOB failed" >&2
+        return 1
+    fi
+    kubectl wait -n "${NAMESPACE}" --for=condition=Complete "${JOB}" --timeout=600s
+}
+
+case "${1:-}" in
+    download)
+        run_job model-cache/model-download-gb300.yaml
+        ;;
+    smoke)
+        : >"$tmp/forward.log"
+        kubectl -n "$NAMESPACE" port-forward --address 127.0.0.1 "svc/$dgd-frontend" :8000 >"$tmp/forward.log" 2>&1 &
+        forward_pid=$!
+        for ((attempt=0; attempt<60; attempt++)); do
+            port=$(sed -n 's/^Forwarding from 127\.0\.0\.1:\([0-9]*\) .*/\1/p' "$tmp/forward.log")
+            [[ -n "$port" ]] && break
+            kill -0 "$forward_pid" 2>/dev/null || break
+            sleep 1
+        done
+        [[ -n "$port" ]] || { cat "$tmp/forward.log" >&2; exit 1; }
+        url="http://127.0.0.1:$port/v1"
+        curl -fsS --max-time 30 "$url/models" | python3 -c '
+import json, sys
+if sys.argv[1] not in [row["id"] for row in json.load(sys.stdin)["data"]]:
+    sys.exit("Expected model was not registered")
+' "$model"
+        curl -fsS --max-time 240 "$url/chat/completions" \
+            -H 'Content-Type: application/json' \
+            -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"What is two plus two?\"}],
+                 \"max_tokens\":64,\"temperature\":0,\"chat_template_kwargs\":{\"enable_thinking\":false}}"
+        ;;
+    benchmark)
+        workers="nvidia.com/dynamo-graph-deployment-name=$dgd,nvidia.com/dynamo-component-type=worker"
+        if [[ $(kube get pods -l "$workers" -o name | wc -l) -ne 2 ]]; then
+            echo "Expected two TP4 worker pods for $dgd" >&2
+            exit 1
+        fi
+        kube wait --for=condition=Ready pod -l "$workers" --timeout=10m
+        trace=perf/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl
+        python3 - "$trace" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+if hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest() != "f20d3f2bc83dd1306cda659fbe34e7c4d85ca5497626c98bc0b1c4d2211379d0":
+    sys.exit("Unexpected agentic trace. Fetch the 15% JSONL with git lfs pull.")
+PY
+        gzip -nc "$trace" >"$tmp/trace.jsonl.gz"
+        kube create configmap nemotron-super-agentic-15pct --from-file="$tmp/trace.jsonl.gz" \
+            --dry-run=client -o yaml | kube apply --server-side -f -
+        run_job perf/gb300-agentic.yaml
+        ;;
+    *)
+        echo "Usage: bash gb300.sh {download|smoke|benchmark}" >&2
+        exit 2
+        ;;
+esac
