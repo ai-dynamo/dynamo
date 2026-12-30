@@ -6820,6 +6820,187 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             {"prompt_logprobs": payload} if backend_end == "metadata" else None
         )
 
+    @pytest.mark.parametrize(
+        ("request_fields", "frames", "text", "reported", "finish", "reason"),
+        [
+            pytest.param(
+                {"min_tokens": 3, "stop_token_ids": [44]},
+                [b"1,", b"2,3,"],
+                "1,2",
+                4,
+                "stop",
+                44,
+                id="first-stop-id-after-the-minimum",
+            ),
+            pytest.param(
+                {"min_tokens": 3, "stop_token_ids": [44]},
+                [b"12,", b"3,4"],
+                "12,3",
+                5,
+                "stop",
+                44,
+                id="stop-id-as-the-last-token-of-the-minimum",
+            ),
+            pytest.param(
+                {"min_tokens": 1},
+                [b"\x00", b"ab\x00cd"],
+                "\x00ab",
+                4,
+                "stop",
+                None,
+                id="eos-is-not-a-reported-reason",
+            ),
+            pytest.param(
+                {"min_tokens": 1, "stop_token_ids": [0]},
+                [b"ab\x00cd"],
+                "ab",
+                3,
+                "stop",
+                0,
+                id="requested-eos-is",
+            ),
+            pytest.param(
+                {"min_tokens": 1, "stop_token_ids": [44], "ignore_eos": True},
+                [b"ab\x00c,d"],
+                "ab\x00c,d",
+                6,
+                "length",
+                None,
+                id="ignore-eos",
+            ),
+            pytest.param(
+                {"min_tokens": 9, "stop_token_ids": [44]},
+                [b"1,2,", b"3,"],
+                "1,2,3,",
+                6,
+                "length",
+                None,
+                id="minimum-not-reached",
+            ),
+            pytest.param(
+                {"min_tokens": 0, "stop_token_ids": [44]},
+                [b"1,2"],
+                "1,2",
+                3,
+                "length",
+                None,
+                id="worker-stops-without-a-minimum",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("late_frame", [False, True])
+    def test_min_tokens_token_stop_ends_a_worker_that_ignores_it(
+        self, request_fields, frames, text, reported, finish, reason, late_frame
+    ):
+        """The worker runs to its token limit and never reports a stop."""
+        items = [
+            {
+                "token_ids": list(frame),
+                "finish_reason": None,
+                "log_probs": [-0.1] * len(frame),
+            }
+            for frame in frames
+        ]
+        if late_frame:
+            items.append({"token_ids": [], "finish_reason": "length"})
+        else:
+            items[-1]["finish_reason"] = "length"
+        routed_engine = FakeRoutedEngine(items=items)
+        processor = SglangProcessor(
+            tokenizer=self.ByteTokenizer(),
+            routed_engine=routed_engine,
+            tool_call_parser_name=None,
+            reasoning_parser_name=None,
+            eos_token_ids=[0],
+            stream_interval=20,
+        )
+        request = {"model": "test-model", "logprobs": True, **request_fields}
+        post = SglangStreamingPostProcessor(
+            tokenizer=self.ByteTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=None,
+            eos_token_ids=[0],
+            stop_token_ids=set(request_fields.get("stop_token_ids", [])),
+        )
+
+        async def collect():
+            return [
+                item
+                async for item in processor._generate_and_stream(
+                    "req-min-tokens", request, {}, post
+                )
+            ]
+
+        steps = asyncio.run(collect())
+        chunks = _delta_steps(steps)
+
+        assert "".join(c["delta"].get("content", "") for c in chunks) == text
+        assert [c["finish_reason"] for c in chunks if c.get("finish_reason")] == [
+            finish
+        ]
+        assert chunks[-1].get("stop_reason") == reason
+        assert _reported_tokens(steps) == reported
+        scored = [
+            e for c in chunks for e in (c.get("logprobs") or {"content": []})["content"]
+        ]
+        assert len(scored) == reported
+        assert routed_engine.stream_released
+        if finish == "stop" and late_frame:
+            # The rest of the worker's stream is not read.
+            assert routed_engine.yielded == len(frames)
+
+    def test_min_tokens_token_stop_waits_for_prompt_logprobs(self):
+        payload = [None, {"17": {"logprob": -0.25, "rank": 1}}]
+        routed_engine = FakeRoutedEngine(
+            items=[
+                {"token_ids": list(b"1,2"), "finish_reason": None},
+                {"token_ids": list(b"3"), "finish_reason": None},
+                {
+                    "token_ids": list(b"4"),
+                    "finish_reason": "length",
+                    "engine_data": {"prompt_logprobs": payload},
+                },
+            ]
+        )
+        processor = SglangProcessor(
+            tokenizer=self.ByteTokenizer(),
+            routed_engine=routed_engine,
+            tool_call_parser_name=None,
+            reasoning_parser_name=None,
+            eos_token_ids=[0],
+            stream_interval=20,
+        )
+        request = {
+            "model": "test-model",
+            "min_tokens": 1,
+            "stop_token_ids": [44],
+            "prompt_logprobs": 0,
+        }
+        post = SglangStreamingPostProcessor(
+            tokenizer=self.ByteTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=None,
+            eos_token_ids=[0],
+            stop_token_ids={44},
+        )
+
+        async def collect():
+            return [
+                item
+                async for item in processor._generate_and_stream(
+                    "req-min-tokens", request, {}, post
+                )
+            ]
+
+        steps = asyncio.run(collect())
+
+        assert len(steps) == 1
+        assert steps[0]["delta"]["content"] == "1"
+        assert steps[0]["finish_reason"] == "stop"
+        assert steps[0]["stop_reason"] == 44
+        assert steps[0]["engine_data"] == {"prompt_logprobs": payload}
+        assert _reported_tokens(steps) == 2
+
     @pytest.mark.parametrize("include_prompt_logprobs", [False, True])
     def test_logprob_shape_flush_finishes_without_stopping_parent_context(
         self, include_prompt_logprobs

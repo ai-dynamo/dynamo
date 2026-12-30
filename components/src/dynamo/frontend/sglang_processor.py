@@ -207,6 +207,42 @@ def _request_stop_token_ids(request: dict[str, Any]) -> list[int]:
     return _normalize_eos_token_ids(values)
 
 
+class _MinTokensStop:
+    """Find the token that ends a request with a positive ``min_tokens``.
+
+    A tokenizer-free SGLang worker cannot enforce the minimum, so it ignores EOS
+    and the requested stop IDs and leaves both to the frontend. As in Dynamo's
+    Rust decoder, a stop ID counts once ``min_tokens`` tokens precede it, and
+    ``ignore_eos`` turns token stops off.
+    """
+
+    def __init__(self, request: dict[str, Any], eos_token_ids: list[int]):
+        self._min_tokens = request.get("min_tokens") or 0
+        self._requested_ids: set[int] = set()
+        self._stop_ids: set[int] = set()
+        if self._min_tokens > 0 and not request.get("ignore_eos"):
+            self._requested_ids = set(_request_stop_token_ids(request))
+            self._stop_ids = self._requested_ids | set(eos_token_ids)
+        self._generated = 0
+
+    def find(self, token_ids: list[int]) -> tuple[int, int | None] | None:
+        """Return ``(tokens to keep, stop reason)`` if *token_ids* has the stop.
+
+        The stop token is kept. Its ID is the reason only if the request named
+        it: a model EOS is not reported.
+        """
+        if not self._stop_ids:
+            return None
+        start = max(0, self._min_tokens - self._generated)
+        self._generated += len(token_ids)
+        for index in range(start, len(token_ids)):
+            token_id = token_ids[index]
+            if token_id in self._stop_ids:
+                reason = token_id if token_id in self._requested_ids else None
+                return index + 1, reason
+        return None
+
+
 def _tokenizer_eos_token_ids(tokenizer: Any) -> list[int]:
     eos_token_ids = _normalize_eos_token_ids(getattr(tokenizer, "eos_token_ids", None))
     if eos_token_ids:
@@ -974,6 +1010,7 @@ class SglangProcessor:
         post_proc_total_ms = 0.0
         stream_interval = self.stream_interval
         prompt_logprobs = PromptLogprobsAccumulator(request)
+        min_tokens_stop = _MinTokensStop(request, self.eos_token_ids)
         logprobs_count = _request_logprobs_count(request)
         include_completion_ids = nvext_extra_field_requested(
             request, "completion_token_ids"
@@ -1203,6 +1240,17 @@ class SglangProcessor:
                     top_logprobs = [
                         entries[:logprobs_count] for entries in top_logprobs
                     ]
+                stop_reason = engine_response.get("stop_reason")
+                token_stop = None if aborted else min_tokens_stop.find(new_ids)
+                if token_stop is not None:
+                    # The worker may have generated past the stop, or ended the
+                    # same frame for another reason.
+                    kept, stop_reason = token_stop
+                    new_ids = new_ids[:kept]
+                    log_probs = log_probs[:kept] if log_probs is not None else None
+                    if top_logprobs is not None:
+                        top_logprobs = top_logprobs[:kept]
+                    finish_reason = raw_finish_reason = "stop"
 
                 if new_ids and pending_token_ids and not aborted:
                     pending_logprob_shape = (
@@ -1237,7 +1285,6 @@ class SglangProcessor:
                         if post.locally_finished:
                             break
 
-                stop_reason = engine_response.get("stop_reason")
                 stop_terminated = raw_finish_reason in {"eos", "stop"}
 
                 # The frame's report leaves with the step that carries its tokens.
@@ -1267,8 +1314,9 @@ class SglangProcessor:
                     )
                     for prefix in prefixes:
                         yield prefix
+                    locally_finished = post.locally_finished or token_stop is not None
                     if (
-                        post.locally_finished
+                        locally_finished
                         and prompt_logprobs.needs_payload
                         and not backend_finished
                     ):
@@ -1276,7 +1324,7 @@ class SglangProcessor:
                         pending_terminal = step
                         continue
                     yield step
-                    if post.locally_finished or aborted:
+                    if locally_finished or aborted:
                         break
             else:
                 if pending_terminal is not None:
