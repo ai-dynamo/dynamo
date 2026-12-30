@@ -14,8 +14,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use dynamo_backend_common::{
-    BackendError, CompletionUsage, DynamoError, ErrorType, FinishReason, LLMEngineOutput,
-    PrefillResult, PreprocessedRequest, PromptTokensDetails, StopReason, usage,
+    BackendError, CompletionUsage, DynamoError, ErrorType, FinishReason, GuidedDecodingOptions,
+    LLMEngineOutput, PrefillResult, PreprocessedRequest, PromptTokensDetails, StopReason, usage,
 };
 
 use crate::client::{
@@ -33,7 +33,9 @@ pub(crate) fn build_generate_request(
 ) -> Result<pb::GenerateRequest, DynamoError> {
     let cache_salt = cache_salt(request, engine)?;
     validate_request(request)?;
-    let guided = guided_decoding(request, engine)?;
+    // Move the guide without copying its strings. The caller still needs the
+    // request for response tracking and decode handoff cleanup.
+    let guided = guided_decoding(request.sampling_options.guided_decoding.take(), engine)?;
 
     let sampling = &request.sampling_options;
     let stop = &request.stop_conditions;
@@ -224,23 +226,26 @@ fn cache_salt(
 }
 
 fn guided_decoding(
-    request: &mut PreprocessedRequest,
+    guided: Option<GuidedDecodingOptions>,
     engine: &DiscoveredEngine,
 ) -> Result<Option<pb::GuidedDecoding>, DynamoError> {
     use pb::GuidedDecodingMode as Mode;
     use pb::guided_decoding::Guide;
 
-    let Some(guided) = request.sampling_options.guided_decoding.take() else {
+    let Some(guided) = guided else {
         return Ok(None);
     };
-    if guided.whitespace_pattern.is_some() {
+    if guided.backend.is_some() {
         return Err(invalid_argument(
-            "guided decoding whitespace_pattern has no OpenEngine field",
+            "LPX does not support a guided decoding backend override",
         ));
     }
-    if !matches!(guided.backend.as_deref(), None | Some("" | "llguidance")) {
-        return Err(invalid_argument("unsupported guided decoding backend"));
+    if guided.whitespace_pattern.is_some() || guided.ebnf_full_assistant {
+        return Err(invalid_argument(
+            "OpenEngine guided decoding does not support whitespace_pattern or ebnf_full_assistant",
+        ));
     }
+
     let advertised = |mode: Mode| engine.guided_modes.contains(&(mode as i32));
     let require = |mode: Mode| {
         if advertised(mode) {
@@ -252,55 +257,58 @@ fn guided_decoding(
             )))
         }
     };
-    let guide = match (
-        guided.choice,
-        guided.json,
-        guided.regex,
-        guided.grammar,
-        guided.structural_tag,
-    ) {
-        (None, None, None, None, None) if guided.backend.is_none() => return Ok(None),
-        (Some(choices), None, None, None, None) => {
-            require(Mode::Choice)?;
-            if choices.is_empty() || choices.iter().any(String::is_empty) {
-                return Err(invalid_argument("guided decoding choices must be nonempty"));
-            }
-            Guide::Choice(pb::ChoiceConstraint { choices })
+
+    // Skip grammar parsing if the engine cannot use the grammar.
+    if guided.grammar.is_some() {
+        require(Mode::EbnfGrammar)?;
+    }
+    guided.validate().map_err(|error| {
+        invalid_argument(
+            error
+                .downcast_ref::<DynamoError>()
+                .and_then(DynamoError::public_message)
+                .unwrap_or("invalid guided decoding options"),
+        )
+    })?;
+
+    let guide = if let Some(choices) = guided.choice {
+        require(Mode::Choice)?;
+        if choices.is_empty() || choices.iter().any(String::is_empty) {
+            return Err(invalid_argument("guided decoding choices must be nonempty"));
         }
-        (None, Some(json), None, None, None) => {
-            // Dynamo normalizes the JSON object response format to this schema.
-            if json.as_object().is_some_and(|object| {
-                object.len() == 1
-                    && object.get("type").and_then(serde_json::Value::as_str) == Some("object")
-            }) && advertised(Mode::JsonObject)
-            {
-                Guide::JsonObject(pb::JsonObjectConstraint {})
-            } else {
-                require(Mode::JsonSchema)?;
-                Guide::JsonSchema(guide_json(json)?)
-            }
+        Guide::Choice(pb::ChoiceConstraint { choices })
+    } else if let Some(json) = guided.json {
+        // Only the exact schema produced for JSON object mode can omit the schema.
+        if advertised(Mode::JsonObject)
+            && json.as_object().is_some_and(|schema| {
+                schema.len() == 1 && schema.get("type").is_some_and(|kind| kind == "object")
+            })
+        {
+            Guide::JsonObject(pb::JsonObjectConstraint {})
+        } else {
+            require(Mode::JsonSchema)?;
+            Guide::JsonSchema(guide_json(json)?)
         }
-        (None, None, Some(regex), None, None) if !regex.is_empty() => {
-            require(Mode::Regex)?;
-            Guide::Regex(regex)
+    } else if let Some(regex) = guided.regex {
+        require(Mode::Regex)?;
+        if regex.is_empty() {
+            return Err(invalid_argument("guided decoding regex must be nonempty"));
         }
-        (None, None, None, Some(grammar), None) if !grammar.is_empty() => {
-            require(Mode::EbnfGrammar)?;
-            Guide::EbnfGrammar(grammar)
+        Guide::Regex(regex)
+    } else if let Some(grammar) = guided.grammar {
+        if grammar.is_empty() {
+            return Err(invalid_argument("guided decoding grammar must be nonempty"));
         }
-        (None, None, None, None, Some(tag)) => {
-            require(Mode::StructuralTag)?;
-            Guide::StructuralTag(guide_json(tag)?)
-        }
-        _ => {
-            return Err(invalid_argument(
-                "guided decoding requires exactly one nonempty constraint",
-            ));
-        }
+        Guide::EbnfGrammar(grammar)
+    } else if let Some(tag) = guided.structural_tag {
+        require(Mode::StructuralTag)?;
+        Guide::StructuralTag(guide_json(tag)?)
+    } else {
+        return Ok(None);
     };
     Ok(Some(pb::GuidedDecoding {
         guide: Some(guide),
-        backend: guided.backend.unwrap_or_default(),
+        backend: String::new(),
     }))
 }
 

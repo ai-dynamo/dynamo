@@ -42,7 +42,10 @@ fn choices_require_explicit_engine_support_and_keep_the_output_budget() {
     ] {
         assert!(build_generate_request(&mut request.clone(), "test", &unsupported).is_err());
     }
-    let supported = engine(Some(true), choice);
+    let mut supported = engine(Some(true), choice);
+    supported
+        .guided_modes
+        .push(pb::GuidedDecodingMode::Regex as i32);
     let send = |request: &PreprocessedRequest| {
         build_generate_request(&mut request.clone(), "test", &supported)
     };
@@ -177,7 +180,7 @@ fn sent_max_tokens(len: usize, max_tokens: Option<u32>) -> Option<u32> {
     let mut request = request();
     request.token_ids = std::sync::Arc::new(vec![1; len]);
     request.stop_conditions.max_tokens = max_tokens;
-    build_generate_request(&mut request.clone(), "request-1", &engine)
+    build_generate_request(&mut request, "request-1", &engine)
         .expect("accepted")
         .stopping
         .expect("stopping")
@@ -420,7 +423,8 @@ fn a_decode_leg_carries_both_the_handoff_and_the_cache_salt() {
         for salt in [None, Some(""), namespace] {
             let (mut request, kv) = namespaced_decode_request(namespace);
             request.extra_args = Some(json!({"nvext": {"cache_salt": salt}}));
-            let sent = build_generate_request(&request, "request-1", &engine).expect("accepted");
+            let sent =
+                build_generate_request(&mut request, "request-1", &engine).expect("accepted");
             assert_eq!(sent.kv, Some(kv), "{namespace:?}, {salt:?}");
         }
     }
@@ -451,7 +455,7 @@ fn invalid_or_unsupported_cache_salts_are_rejected_even_for_cleanup() {
 fn assert_salt_error(request: &PreprocessedRequest, engine: &DiscoveredEngine, expected: &str) {
     let prefill = request.prefill_result.as_ref().unwrap();
     for result in [
-        build_generate_request(request, "request-1", engine),
+        build_generate_request(&mut request.clone(), "request-1", engine),
         build_handoff_cleanup_request(request, prefill, "request-1", engine),
     ] {
         let error = result.expect_err(expected);
@@ -888,25 +892,24 @@ fn each_guide_requires_its_own_advertised_mode() {
             Guide::StructuralTag(json!({"type":"structural_tag"}).to_string()),
         ),
     ];
-    for (mode, mut options, expected) in cases {
-        options.backend = Some("llguidance".into());
+    for (mode, options, expected) in cases {
         request.sampling_options.guided_decoding = Some(options);
         engine.guided_modes = vec![Mode::Choice as i32];
         assert!(build_generate_request(&mut request.clone(), "test", &engine).is_err());
         engine.guided_modes = vec![mode as i32];
-        let guided = build_generate_request(&mut request.clone(), "test", &engine)
+        let guided = build_generate_request(&mut request, "test", &engine)
             .expect("advertised guide")
             .guided
             .expect("advertised guide");
         assert_eq!(guided.guide, Some(expected));
-        assert_eq!(guided.backend, "llguidance");
+        assert!(guided.backend.is_empty());
     }
     engine.guided_modes = vec![Mode::JsonSchema as i32];
     request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
         json: Some(object.clone()),
         ..Default::default()
     });
-    let guided = build_generate_request(&mut request.clone(), "test", &engine)
+    let guided = build_generate_request(&mut request, "test", &engine)
         .expect("advertised guide")
         .guided
         .expect("advertised guide");
@@ -924,23 +927,51 @@ fn each_guide_requires_its_own_advertised_mode() {
         sent.guided.expect("guide").guide,
         Some(Guide::JsonSchema(required.to_string()))
     );
-    for opts in [
+}
+
+#[test]
+fn invalid_guides_fail_even_for_advertised_modes() {
+    use pb::GuidedDecodingMode as Mode;
+    let mut engine = discovered(AGG);
+    engine.guided_modes = vec![Mode::Choice as i32, Mode::EbnfGrammar as i32];
+    let reject = |options, field: &str| {
+        let mut request = request();
+        request.sampling_options.guided_decoding = Some(options);
+        let error = build_generate_request(&mut request, "test", &engine).expect_err(field);
+        assert_backend(&error, BackendError::InvalidArgument);
+        assert!(error.message().contains(field), "{error}");
+    };
+    for backend in ["", "llguidance", "xgrammar"] {
+        reject(
+            GuidedDecodingOptions {
+                choice: Some(vec!["yes".to_owned()]),
+                backend: Some(backend.into()),
+                ..Default::default()
+            },
+            "backend",
+        );
+    }
+    reject(
         GuidedDecodingOptions {
-            backend: Some("llguidance".into()),
-            ..Default::default()
-        },
-        GuidedDecodingOptions {
-            json: Some(object.clone()),
+            choice: Some(vec!["yes".to_owned()]),
             whitespace_pattern: Some(" *".into()),
             ..Default::default()
         },
+        "whitespace_pattern",
+    );
+    reject(
         GuidedDecodingOptions {
-            json: Some(object.clone()),
-            backend: Some("xgrammar".into()),
+            grammar: Some(r#"root ::= "yes""#.into()),
+            ebnf_full_assistant: true,
             ..Default::default()
         },
-    ] {
-        request.sampling_options.guided_decoding = Some(opts);
-        assert!(build_generate_request(&mut request.clone(), "test", &engine).is_err());
-    }
+        "ebnf_full_assistant",
+    );
+    reject(
+        GuidedDecodingOptions {
+            grammar: Some("root ::= root root".into()),
+            ..Default::default()
+        },
+        "guided_grammar",
+    );
 }

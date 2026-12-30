@@ -105,6 +105,7 @@ impl DiscoveredEngine {
             )));
         }
 
+        let generation = model.generation.unwrap_or_default();
         let capacity = server.capacity.unwrap_or_default();
         let kv_block_size = capacity.kv_block_size.filter(|size| *size > 0);
         Ok(Self {
@@ -120,9 +121,8 @@ impl DiscoveredEngine {
                 .filter(|alias| !alias.is_empty())
                 .collect(),
             context_length,
-            guided_modes: model
-                .generation
-                .and_then(|generation| generation.guided_decoding)
+            guided_modes: generation
+                .guided_decoding
                 .filter(|guided| guided.supported == Some(true))
                 .map(|guided| guided.modes)
                 .unwrap_or_default(),
@@ -133,10 +133,7 @@ impl DiscoveredEngine {
             max_batched_tokens: capacity.max_batched_tokens.filter(|count| *count > 0),
             tool_call_parser: non_empty(model.tool_call_parser),
             reasoning_parser: non_empty(model.reasoning_parser),
-            supports_cache_salt: model
-                .generation
-                .and_then(|generation| generation.supports_cache_salt)
-                .unwrap_or(false),
+            supports_cache_salt: generation.supports_cache_salt.unwrap_or(false),
             load: None,
         })
     }

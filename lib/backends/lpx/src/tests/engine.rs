@@ -8,8 +8,8 @@ use tonic_v14 as tonic;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use dynamo_backend_common::FinishReason;
 use dynamo_backend_common::transport::startup_deadline;
+use dynamo_backend_common::{FinishReason, GuidedDecodingOptions};
 use tracing::Instrument;
 use tracing_subscriber::{Layer, layer::SubscriberExt};
 
@@ -178,6 +178,61 @@ async fn a_cache_namespace_is_forwarded_as_the_cache_salt() {
     }
 }
 
+#[tokio::test]
+async fn a_choice_uses_the_engine_default_and_preserves_cache_isolation() {
+    let fake = FakeEngine::new(AGG);
+    let mut model = model_with_cache_salt(true);
+    model.generation.as_mut().unwrap().guided_decoding = Some(pb::GuidedDecodingCapabilities {
+        supported: Some(true),
+        modes: vec![pb::GuidedDecodingMode::Choice as i32],
+    });
+    *fake.0.model_info.lock().unwrap() = model;
+    let server = FakeServer::start(fake).await;
+    let engine = discover_and_start(&server, AGG).await;
+    let mut request = request();
+    request.routing_mut().cache_namespace = Some("tenant".into());
+    let choices = vec!["New York".to_owned(), "New York City".to_owned()];
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        choice: Some(choices.clone()),
+        backend: Some("llguidance".into()),
+        ..Default::default()
+    });
+    let send = |request| tokio::time::timeout(Duration::from_secs(5), collect(&engine, request));
+    let outputs = send(request.clone()).await.expect("rejection");
+    assert_backend(
+        outputs[0].as_ref().expect_err("backend override"),
+        BackendError::InvalidArgument,
+    );
+    assert!(server.fake.requests().is_empty());
+
+    request
+        .sampling_options
+        .guided_decoding
+        .as_mut()
+        .unwrap()
+        .backend = None;
+    let outputs = send(request).await.expect("completion");
+    assert_eq!(
+        outputs.last().unwrap().as_ref().unwrap().finish_reason,
+        Some(FinishReason::Stop)
+    );
+    let sent = server.fake.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].kv.as_ref().unwrap().cache_salt.as_deref(),
+        Some("tenant")
+    );
+    assert_eq!(
+        sent[0].guided,
+        Some(pb::GuidedDecoding {
+            guide: Some(pb::guided_decoding::Guide::Choice(pb::ChoiceConstraint {
+                choices
+            })),
+            ..Default::default()
+        })
+    );
+}
+
 /// A local rejection still dispatches the handoff, then drops the stream
 /// without waiting for tokens or for the frontend to consume the error.
 #[tokio::test]
@@ -256,13 +311,6 @@ async fn a_rejected_decode_leg_returns_its_error_when_cleanup_dispatch_times_out
     let context = dynamo_backend_common::testing::mock_context();
     let mut request = decode_request();
     request.output_options.logprobs = Some(1);
-    let expected_error = crate::convert::build_generate_request(
-        &mut request.clone(),
-        context.id(),
-        &discovered(DECODE),
-    )
-    .expect_err("logprobs are unsupported");
-
     tokio::time::pause();
     let dispatch = open(&engine, request, context);
     tokio::pin!(dispatch);
@@ -283,7 +331,10 @@ async fn a_rejected_decode_leg_returns_its_error_when_cleanup_dispatch_times_out
         .expect("cleanup dispatch stops at its deadline");
     let error = next_within(&mut stream).await.expect_err("local rejection");
     assert_backend(&error, BackendError::InvalidArgument);
-    assert_eq!(error.to_string(), expected_error.to_string());
+    assert_eq!(
+        error.message(),
+        "logprobs are not supported by the LPX sidecar"
+    );
     assert!(stream.next().await.is_none());
 }
 
