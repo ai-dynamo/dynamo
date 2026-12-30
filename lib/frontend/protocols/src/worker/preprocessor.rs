@@ -405,6 +405,12 @@ pub struct PreprocessedRequest {
     #[serde(skip)]
     pub continuation: Option<Arc<dyn RequestContinuation>>,
 
+    /// Keep a native Generate request on the WorkerSet selected for its format.
+    /// Frontend-only so the routing constraint survives retries without reaching workers.
+    #[builder(default)]
+    #[serde(skip)]
+    pub preserve_selected_worker_set: bool,
+
     /// Set when remote prefill has staged KV blocks that only this request's
     /// decode worker can release, so the decode leg must reach that worker even
     /// after the client disconnects.
@@ -1219,6 +1225,20 @@ mod tests {
 
         let decoded: PreprocessedRequest = serde_json::from_str(&json).expect("deserializes");
         assert_eq!(decoded.token_ids.as_slice(), &[11, 22, 33]);
+    }
+
+    #[test]
+    fn worker_set_preservation_is_frontend_only() {
+        let mut request = request_with_tokens(vec![1, 2, 3]);
+        let json = serde_json::to_value(&request).unwrap();
+        let packed = rmp_serde::to_vec_named(&request).unwrap();
+
+        request.preserve_selected_worker_set = true;
+        assert!(request.clone().preserve_selected_worker_set);
+        assert_eq!(serde_json::to_value(&request).unwrap(), json);
+        assert_eq!(rmp_serde::to_vec_named(&request).unwrap(), packed);
+        let decoded: PreprocessedRequest = serde_json::from_value(json).unwrap();
+        assert!(!decoded.preserve_selected_worker_set);
     }
 
     #[test]

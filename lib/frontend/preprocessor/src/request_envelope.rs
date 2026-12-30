@@ -365,6 +365,9 @@ impl RequestScope {
             media_io_kwargs: _,
             continuation: _,
 
+            // Set by the native Generate handler after capability-based selection.
+            preserve_selected_worker_set: _,
+
             // Set after this point, by the router and the operators around it.
             migration_state: _,
             staged_kv_cleanup: _,

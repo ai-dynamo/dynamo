@@ -104,6 +104,7 @@ impl PrefillGroup {
 
 fn unbound_tokens(req: &PreprocessedRequest) -> bool {
     !req.token_ids.is_empty()
+        && !req.preserve_selected_worker_set
         && req.prompt_embeds.is_none()
         && req.multi_modal_data.is_none()
         && req.multi_modal_uuids.is_none()
