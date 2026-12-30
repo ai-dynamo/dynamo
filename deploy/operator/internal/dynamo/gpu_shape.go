@@ -103,12 +103,12 @@ func ResolveGPUShape(
 	if err != nil {
 		return GPUShape{}, err
 	}
-	engineGPUs, err := dra.ResolvePodSetGPUCount(ctx, reader, namespace, enginePods)
+	engineGPUs, err := dra.ResolvePodSetAcceleratorCount(ctx, reader, namespace, enginePods)
 	if err != nil {
 		return GPUShape{}, err
 	}
 	shape := GPUShape{GPUsPerEngine: int64(engineGPUs)}
-	replicaGPUs, err := dra.ResolvePodSetGPUCount(ctx, reader, namespace, pods)
+	replicaGPUs, err := dra.ResolvePodSetAcceleratorCount(ctx, reader, namespace, pods)
 	if err != nil {
 		return GPUShape{}, err
 	}

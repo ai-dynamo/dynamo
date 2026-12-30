@@ -403,3 +403,58 @@ func groveClique(name, component string, containers []corev1.Container) *grovev1
 		},
 	}
 }
+
+func TestResolveGPUShapeAscend910(t *testing.T) {
+	const npu corev1.ResourceName = "huawei.com/Ascend910"
+	for _, tt := range []struct {
+		name    string
+		main    corev1.ResourceRequirements
+		sidecar corev1.ResourceName
+		init    string
+		want    GPUShape
+		wantErr string
+	}{
+		{name: "two nodes with a sidecar", main: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{npu: resource.MustParse("4")},
+			Limits:   corev1.ResourceList{npu: resource.MustParse("4")},
+		}, sidecar: npu, init: "2", want: GPUShape{GPUsPerEngine: 8, GPUsPerReplica: 10}},
+		{name: "request only with a larger init peak", main: corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{npu: resource.MustParse("2")},
+		}, sidecar: npu, init: "6", want: GPUShape{GPUsPerEngine: 4, GPUsPerReplica: 12}},
+		{name: "limit only", main: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{npu: resource.MustParse("4")},
+		}, sidecar: npu, init: "0", want: GPUShape{GPUsPerEngine: 8, GPUsPerReplica: 10}},
+		{name: "mixed GPU sidecar", main: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{npu: resource.MustParse("1")},
+		}, sidecar: commonconsts.KubeResourceGPUNvidia, init: "0", wantErr: "both GPUs and Ascend NPUs"},
+		{name: "fractional Ascend resource", main: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{npu: resource.MustParse("500m")},
+		}, sidecar: npu, init: "0", wantErr: "non-negative integer"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			spec := corev1.PodSpec{
+				Containers: []corev1.Container{
+					{Name: commonconsts.MainContainerName, Resources: tt.main},
+					{Name: "sidecar", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{tt.sidecar: resource.MustParse("1")}}},
+				},
+				InitContainers: []corev1.Container{
+					{Name: "init", Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{npu: resource.MustParse(tt.init)}}},
+				},
+			}
+			component := &v1beta1.DynamoComponentDeploymentSharedSpec{
+				ComponentName: "worker", ComponentType: v1beta1.ComponentTypeDecode,
+				Multinode:   &v1beta1.MultinodeSpec{NodeCount: 2},
+				PodTemplate: &corev1.PodTemplateSpec{Spec: spec},
+			}
+			original := spec.DeepCopy()
+			shape, err := ResolveGPUShape(t.Context(), nil, "default", component, []PodSpecMultiplicity{{PodSpec: &spec, Count: 2}})
+			assert.Equal(t, *original, spec)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, shape)
+		})
+	}
+}

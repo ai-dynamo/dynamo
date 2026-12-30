@@ -205,11 +205,14 @@ func AllContainers(podSpec *corev1.PodSpec) []*corev1.Container {
 // containers accumulate as native sidecars, while each one-shot init runs
 // alongside the native sidecars that precede it. The Pod footprint is the
 // maximum of every init phase and the steady-state application phase.
-func effectivePodScalarGPUCount(podSpec *corev1.PodSpec) (int, error) {
+func effectivePodScalarGPUCount(
+	podSpec *corev1.PodSpec,
+	extract func(corev1.ResourceRequirements) (int, error),
+) (int, error) {
 	applicationGPUs := 0
 	for i := range podSpec.Containers {
 		container := &podSpec.Containers[i]
-		count, err := ExtractGPUCountFromResourceRequirements(container.Resources)
+		count, err := extract(container.Resources)
 		if err != nil {
 			return 0, fmt.Errorf("container %q: %w", container.Name, err)
 		}
@@ -220,7 +223,7 @@ func effectivePodScalarGPUCount(podSpec *corev1.PodSpec) (int, error) {
 	initPeakGPUs := 0
 	for i := range podSpec.InitContainers {
 		container := &podSpec.InitContainers[i]
-		count, err := ExtractGPUCountFromResourceRequirements(container.Resources)
+		count, err := extract(container.Resources)
 		if err != nil {
 			return 0, fmt.Errorf("init container %q: %w", container.Name, err)
 		}
@@ -275,6 +278,46 @@ func ResolvePodGPUCount(
 	}})
 }
 
+// ResolvePodSetAcceleratorCount reports a homogeneous component's scheduling
+// footprint to the Planner. Keep Ascend scalar resources out of GPU-specific
+// DRA rewriting and power admission.
+func ResolvePodSetAcceleratorCount(
+	ctx context.Context,
+	cl client.Reader,
+	namespace string,
+	pods []PodSpecMultiplicity,
+) (int, error) {
+	gpus, err := ResolvePodSetGPUCount(ctx, cl, namespace, pods)
+	if err != nil {
+		return 0, err
+	}
+	npus := 0
+	for _, pod := range pods {
+		count, err := effectivePodScalarGPUCount(pod.PodSpec, ascend910Count)
+		if err != nil {
+			return 0, err
+		}
+		npus += count * int(pod.Count)
+	}
+	if npus > 0 && gpus > 0 {
+		return 0, fmt.Errorf("cannot report a single accelerator count for a component with both GPUs and Ascend NPUs")
+	}
+	return gpus + npus, nil
+}
+
+func ascend910Count(resources corev1.ResourceRequirements) (int, error) {
+	const name corev1.ResourceName = "huawei.com/Ascend910"
+	quantity, ok := resources.Limits[name]
+	if !ok {
+		quantity = resources.Requests[name]
+	}
+	value, exact := quantity.AsInt64()
+	if !exact || value < 0 {
+		return 0, fmt.Errorf("resource %q quantity %q must be a non-negative integer", name, quantity.String())
+	}
+	return int(value), nil
+}
+
 // ResolvePodSetGPUCount returns the effective scalar GPU scheduling footprint
 // plus unique DRA allocations across all rendered Pods in one component
 // replica. ResourceClaimTemplates are charged per Pod; repeated references to
@@ -300,7 +343,7 @@ func ResolvePodSetGPUCount(
 		for _, podClaim := range pod.PodSpec.ResourceClaims {
 			podClaims[podClaim.Name] = podClaim
 		}
-		scalarCount, err := effectivePodScalarGPUCount(pod.PodSpec)
+		scalarCount, err := effectivePodScalarGPUCount(pod.PodSpec, ExtractGPUCountFromResourceRequirements)
 		if err != nil {
 			return 0, err
 		}

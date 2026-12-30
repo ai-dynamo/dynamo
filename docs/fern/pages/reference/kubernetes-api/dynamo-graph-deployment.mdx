@@ -632,6 +632,8 @@ Replica information for a single component, keyed by component name in `status.c
   Per-GPU power limit from workload template annotations, when present. Minimum `1`. Runtime limits are available in the component spec and their delivery is reported by `PowerCapPropagationReady`.
 </ParamField>
 
+For Ascend workers, the operator counts scalar `huawei.com/Ascend910` resources in the two fields below. Specify the resource in the main container's limits or requests. Limits take precedence. Use separate components for GPUs and Ascend NPUs because each field reports a single device count. Ascend counting does not enable NVIDIA power management or DRA conversion.
+
 <ParamField path="gpusPerEngine" type="integer">
   GPUs assigned to one inference engine across all nodes of a component replica, excluding independent auxiliary GPU allocations. A reported `0` means the engine has no GPUs; consult `gpusPerReplica` for auxiliary allocations. Minimum `0`.
 </ParamField>
