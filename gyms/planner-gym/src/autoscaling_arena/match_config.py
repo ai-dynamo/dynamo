@@ -695,6 +695,17 @@ def parse_match_config(data: Any, *, source_path: str | Path) -> MatchConfig:
                     "replay telemetry"
                 )
             if autoscaler.type == "rl":
+                # The policy reads the TTFT and ITL targets and no other.
+                for profile in sla_profiles:
+                    if (
+                        None in (profile.ttft_ms, profile.itl_ms)
+                        or profile.e2e_ms is not None
+                    ):
+                        raise MatchConfigError(
+                            f"backend.autoscalers.{autoscaler.name}: Dynamo-RL requires "
+                            f"ttft_ms and itl_ms in SLO profile {profile.name!r} and has "
+                            "no end-to-end target"
+                        )
                 continue
             ticks_per_sample = (
                 float(autoscaler.config["poll_interval_s"])

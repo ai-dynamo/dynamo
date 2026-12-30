@@ -120,6 +120,7 @@ class RLAutoscaler(_NoopRegressionBootstrap):
         policy: Path = POLICY,
     ) -> None:
         self._disagg = mode == "disagg"
+        self._allowed = frozenset(feasible_targets)
         prefill, decode = zip(*feasible_targets)
         self._minimum = (min(prefill), min(decode))
         self._maximum = (max(prefill), max(decode))
@@ -376,11 +377,7 @@ class RLAutoscaler(_NoopRegressionBootstrap):
         return {
             place: fleet
             for place, fleet in candidates.items()
-            if all(
-                low <= size <= high
-                for low, size, high in zip(self._minimum, fleet, self._maximum)
-            )
-            and self._cost(fleet) <= self._budget
+            if fleet in self._allowed
             and self._cost(
                 (max(0, fleet[0] - requested[0]), max(0, fleet[1] - requested[1]))
             )

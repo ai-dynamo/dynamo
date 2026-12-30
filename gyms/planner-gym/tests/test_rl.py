@@ -33,28 +33,33 @@ SPEC = importlib.util.spec_from_file_location(
 )
 prepare = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(prepare)
-POLICY = yaml.safe_load((ROOT / "configs/60traces/comparison.yaml").read_text())
-CASES = [
+CASES = tuple(
     case["case_id"]
     for case in json.loads((ROOT / "configs/60traces/catalog.json").read_text())[
         "cases"
     ]
-]
+)
 AGGREGATED, DISAGGREGATED = "A-HT-S08", "D-HT-S07"
+
+
+def comparison_policy() -> dict:
+    """The benchmark's policy, read again for each use."""
+    return yaml.safe_load((ROOT / "configs/60traces/comparison.yaml").read_text())
 
 
 def benchmark_config(case: str, tmp_path: Path) -> dict:
     """The Match Config that the benchmark prepares for Dynamo-RL on one case."""
     base = yaml.safe_load((ROOT / f"configs/60traces/{case}.yaml").read_text())
+    policy = comparison_policy()
     job = {
         "id": f"{case}-rl",
         "case_id": case,
         "planner": "rl",
         "timeout_s": 60,
         "memory_gib": 8,
-        "resources": prepare.case_resources(copy.deepcopy(base), POLICY),
+        "resources": prepare.case_resources(copy.deepcopy(base), policy),
     }
-    config = prepare.make_config(base, job, POLICY, tmp_path / f"{case}.yaml", tmp_path)
+    config = prepare.make_config(base, job, policy, tmp_path / f"{case}.yaml", tmp_path)
     trace = tmp_path / "tiny.jsonl"
     trace.write_text(
         '{"timestamp":0,"input_length":16,"output_length":8,"hash_ids":[1]}\n'
@@ -148,13 +153,12 @@ def telemetry(
 
 def decide(engine, sample: dict) -> tuple[int | None, int]:
     """Deliver a sample, then tick at its instant; the fleet the planner asks for."""
-    from dynamo.planner.core.types import ScheduledTick, TickInput, WorkerCounts
-
+    types = pytest.importorskip("dynamo.planner.core.types")
     engine.on_telemetry(sample)
     now = sample["sampled_at_ms"] / 1000
     prefill = len(sample.get("active_prefill_ids", []))
     decode = len(sample["active_decode_ids"])
-    counts = WorkerCounts(
+    counts = types.WorkerCounts(
         ready_num_prefill=prefill,
         ready_num_decode=decode,
         expected_num_prefill=prefill,
@@ -162,8 +166,8 @@ def decide(engine, sample: dict) -> tuple[int | None, int]:
     )
     effects = asyncio.run(
         engine.tick(
-            ScheduledTick(at_s=now, need_worker_states=True),
-            TickInput(now_s=now, worker_counts=counts),
+            types.ScheduledTick(at_s=now, need_worker_states=True),
+            types.TickInput(now_s=now, worker_counts=counts),
         )
     )
     assert effects.next_tick.at_s == now + 5
@@ -187,30 +191,37 @@ def test_the_benchmark_prepares_dynamo_rl_without_settings(tmp_path):
     "change, message",
     [
         (
-            lambda backend: backend["autoscalers"][0].update(config={"step": 1}),
+            lambda c: c["backend"]["autoscalers"][0].update(config={"step": 1}),
             "Dynamo-RL has no settings",
         ),
         (
-            lambda backend: backend["replay"].update(telemetry_sample_interval_s=10),
+            lambda c: c["backend"]["replay"].update(telemetry_sample_interval_s=10),
             "requires 5-second replay telemetry",
+        ),
+        # A target the policy does not read, and one it reads left to a default.
+        (
+            lambda c: c["slo_profiles"][0].update(e2e_ms=30000),
+            "requires ttft_ms and itl_ms",
+        ),
+        (
+            lambda c: c["slo_profiles"][0].pop("itl_ms"),
+            "requires ttft_ms and itl_ms",
         ),
     ],
 )
-def test_match_config_rejects_settings_and_another_telemetry_interval(
-    tmp_path, change, message
-):
+def test_match_config_rejects_what_the_policy_does_not_read(tmp_path, change, message):
     config = benchmark_config(AGGREGATED, tmp_path)
-    change(config["backend"])
+    change(config)
     with pytest.raises(MatchConfigError, match=message):
         parse_match_config(config, source_path=tmp_path / "match.yaml")
 
 
 def test_every_benchmark_case_is_one_the_policy_was_trained_for(tmp_path):
     """The planner refuses other cases, so a change of a case's limits shows here."""
-    settings = set()
+    settings, policy = set(), comparison_policy()
     for case in CASES:
         base = yaml.safe_load((ROOT / f"configs/60traces/{case}.yaml").read_text())
-        resources = prepare.case_resources(base, POLICY)
+        resources = prepare.case_resources(base, policy)
         profile = base["slo_profiles"][0]
         key = json.dumps(
             [resources, profile["ttft_ms"], profile["itl_ms"]], sort_keys=True
@@ -256,37 +267,42 @@ def test_disaggregated_choices_fit_the_gpu_budget_together(tmp_path):
 
 # The inputs that the policy's training computes from the three samples below,
 # for an aggregated and a disaggregated case, and the fleet it then asks for.
-TRAINED = {
-    "A-HT-L02": (
+TRAINED = (
+    (
+        "A-HT-L02",
         # fmt: off
-        [0.67131, 0.91385, 0.82325, 0.0, 0.98983, 0.5, 0.0, 0.0, 0.0, 0.0, 0.15789,
+        (0.67131, 0.91385, 0.82325, 0.0, 0.98983, 0.5, 0.0, 0.0, 0.0, 0.0, 0.15789,
          0.15789, 0.0, 0.05263, 1.0, 1.0, 0.0, 1.0, 0.0, 0.88928, 0.0, 0.0, 0.0, 0.0,
          1.1, 0.0, 1.0, 1.09861, 0.18232, 1.0, 1.0, 0.84248, 1.04554, 1.04554, 0.0,
          0.49174, 1.0, 0.0, 1.0, 0.35245, 0.09327, 0.0, 0.69315, 0.69315, 0.0, 0.85678,
-         0.0, 1.0, 0.90654, 0.21053, 0.0, 0.0, 0.0, 0.0, 0.39648, 0.39648, 0.0, 0.19824],
+         0.0, 1.0, 0.90654, 0.21053, 0.0, 0.0, 0.0, 0.0, 0.39648, 0.39648, 0.0, 0.19824),
         # fmt: on
         None,
         (None, 7),
     ),
-    "D-HT-L02": (
+    (
+        "D-HT-L02",
         # fmt: off
-        [0.67131, 0.91385, 0.82325, 0.98983, 0.98983, 0.5, 0.22222, 0.22222, 0.0, 0.0,
+        (0.67131, 0.91385, 0.82325, 0.98983, 0.98983, 0.5, 0.22222, 0.22222, 0.0, 0.0,
          0.16667, 0.16667, 0.0, 0.05556, 1.0, 1.0, 1.0, 1.0, 0.88928, 0.88928, 0.0, 0.0,
          0.0, 0.0, 1.1, 0.0, 1.0, 1.09861, 0.18232, 1.0, 1.0, 0.84248, 1.04554, 1.04554,
          0.0, 0.49174, 1.0, 0.0, 1.0, 0.35245, 0.09327, 1.0, 0.69315, 0.69315, 0.84211,
          0.84211, 1.0, 1.0, 0.90654, 0.42105, 0.4603, 0.4603, 0.0, 0.0, 0.39648, 0.39648,
-         0.0, 0.19824],
+         0.0, 0.19824),
         # fmt: on
         4,
         (4, 3),
     ),
-}
+)
 
 
-@pytest.mark.parametrize("case", TRAINED)
-def test_inputs_and_decision_are_those_of_the_training(tmp_path, case):
+@pytest.mark.parametrize(
+    "case, inputs, prefill, fleet", TRAINED, ids=[row[0] for row in TRAINED]
+)
+def test_inputs_and_decision_are_those_of_the_training(
+    tmp_path, case, inputs, prefill, fleet
+):
     """A changed input would silently give the policy data it was not trained on."""
-    inputs, prefill, fleet = TRAINED[case]
     engine = planner(case, tmp_path)
     decide(engine, telemetry(0, prefill=prefill, decode=2))
     decide(
@@ -314,7 +330,7 @@ def test_inputs_and_decision_are_those_of_the_training(tmp_path, case):
         good=50,
     )
     assert decide(engine, overloaded) == fleet
-    assert engine._inputs.tolist() == pytest.approx(inputs, abs=1e-5)
+    assert engine._inputs.tolist() == pytest.approx(list(inputs), abs=1e-5)
 
 
 def test_reads_every_sample_in_order_and_decides_on_the_current_one(tmp_path):
@@ -322,10 +338,11 @@ def test_reads_every_sample_in_order_and_decides_on_the_current_one(tmp_path):
     decide(engine, telemetry(0, decode=2))
     with pytest.raises(ValueError, match="every five-second telemetry sample"):
         engine.on_telemetry(telemetry(15, decode=2))
-    from dynamo.planner.core.types import ScheduledTick, TickInput, WorkerCounts
-
-    late = TickInput(
-        now_s=5.0, worker_counts=WorkerCounts(ready_num_decode=2, expected_num_decode=2)
+    types = pytest.importorskip("dynamo.planner.core.types")
+    late = types.TickInput(
+        now_s=5.0,
+        worker_counts=types.WorkerCounts(ready_num_decode=2, expected_num_decode=2),
     )
+    tick = types.ScheduledTick(at_s=5.0, need_worker_states=True)
     with pytest.raises(ValueError, match="telemetry sample of the same instant"):
-        asyncio.run(engine.tick(ScheduledTick(at_s=5.0, need_worker_states=True), late))
+        asyncio.run(engine.tick(tick, late))
