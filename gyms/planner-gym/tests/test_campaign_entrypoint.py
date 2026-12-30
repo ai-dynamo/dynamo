@@ -436,7 +436,7 @@ def test_publish_needs_the_collected_exports(entrypoint, monkeypatch):
 
 @pytest.fixture
 def collected_exports(tmp_path, monkeypatch):
-    """One export file for each of the 360 jobs, holding its job and a new source."""
+    """One export file for each of the 420 jobs, holding its job and a new source."""
     monkeypatch.setattr(sys, "path", list(sys.path))
     # Keep the publication's lock file out of the machine's temporary directory.
     locks = tmp_path / "locks"
@@ -476,7 +476,7 @@ def test_publish_requires_every_saved_result_to_be_replaced(
     publisher = importlib.import_module("publish_latest")
     # A merge that reports a complete campaign and leaves the saved results.
     monkeypatch.setattr(
-        publisher, "refresh", lambda inputs, exports: {"counts": {"completed": 360}}
+        publisher, "refresh", lambda inputs, exports: {"counts": {"completed": 420}}
     )
     with pytest.raises(ValueError, match="kept an earlier result") as error:
         campaign.publish_results(collected_exports, tmp_path / "published")
@@ -505,7 +505,7 @@ def test_publish_holds_the_lock_of_its_output(collected_exports, tmp_path, monke
         return {"counts": {"completed": 0}}
 
     monkeypatch.setattr(publisher, "refresh", refresh)
-    with pytest.raises(ValueError, match="requires all 360"):
+    with pytest.raises(ValueError, match="requires all 420"):
         campaign.publish_results(collected_exports, output)
     assert seen == ["held"]
 

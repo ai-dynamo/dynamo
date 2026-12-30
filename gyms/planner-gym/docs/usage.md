@@ -504,6 +504,9 @@ Two further entry types are documented separately: `type: mpc` selects the
 [Dynamo-MPC controller](mpc.md), and `type: jev` with `provider: self_hosted`
 selects the [Dynamo-Agent](dynamo-agent.md). Both consume replay
 telemetry, so they require `backend.replay.telemetry_sample_interval_s: 5`.
+`type: rl` selects [Dynamo-RL](rl.md), the learned policy of the Autoscaling
+Gym. It takes no `config`, needs the same telemetry interval, and serves only
+the benchmark's cases.
 `metrics.rank_by` chooses the leaderboard order; `metrics.include` selects the
 reported context columns. Publication supports console, JSON, and standalone
 HTML destinations, with raw diagnostics under `publish.artifact_root`:

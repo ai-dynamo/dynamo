@@ -6,8 +6,8 @@ SPDX-License-Identifier: Apache-2.0
 # Running all 60 traces
 
 [comparison.yaml](../configs/60traces/comparison.yaml) is the common execution
-policy. Dynamo-planner, Dynamo-MPC, Dynamo-Agent, Static, KEDA and Reactive each
-cover all 60 cases.
+policy. Dynamo-planner, Dynamo-MPC, Dynamo-Agent, Dynamo-RL, Static, KEDA and
+Reactive each cover all 60 cases.
 Paid JEV is excluded.
 
 ## CPU replay
@@ -32,7 +32,7 @@ python scripts/run_campaign.py cpu --workspace runs/benchmark
 ```
 
 The entry point checks that Dynamo's replay runtime is installed, prepares the
-300 CPU jobs, and runs the rolling queue. Free CPU slots are filled as jobs finish.
+360 CPU jobs, and runs the rolling queue. Free CPU slots are filled as jobs finish.
 Reinvoking it resumes pending work and preserves completed results. A replay
 that a stopped launcher left unfinished starts again from its first request.
 Genuine failures stay explicit. A campaign lock prevents overlapping launchers.

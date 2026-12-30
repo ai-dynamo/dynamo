@@ -20,7 +20,7 @@ from pathlib import Path
 import yaml
 
 GYM = Path(__file__).resolve().parents[1]
-CPU_PLANNERS = ("mpc", "planner", "keda", "reactive", "static")
+CPU_PLANNERS = ("mpc", "planner", "keda", "reactive", "static", "rl")
 PLANNER_CONFIG_COPY = "dynamo-planner-config.json"
 # Policy keys that name a per-case file, and the name of its workspace copy.
 PER_CASE_COPIES = {
@@ -113,10 +113,10 @@ def run_cpu(workspace, policy_path, host=()):
             *host,
         )
     saved = json.loads(plan.read_text())
-    if len(saved["jobs"]) != 300 or {j["planner"] for j in saved["jobs"]} != set(
+    if len(saved["jobs"]) != 360 or {j["planner"] for j in saved["jobs"]} != set(
         CPU_PLANNERS
     ):
-        raise ValueError("Expected the complete 300-job CPU campaign")
+        raise ValueError("Expected the complete 360-job CPU campaign")
     invoke(
         "scripts/run_comparison.py",
         plan,
@@ -363,7 +363,7 @@ def published_sources(inputs):
 
 
 def publish_results(collection, output):
-    """Publish the collected exports of all 360 runs in place of the saved results."""
+    """Publish the collected exports of all 420 runs in place of the saved results."""
     code = GYM / "leaderboards/60traces"
     sys.path.insert(0, str(code))
     from build_leaderboards import stale_pages
@@ -403,8 +403,8 @@ def publish_results(collection, output):
         report = refresh(
             stage / "inputs", [collection / "cpu", collection / "knowline"]
         )
-        if report["counts"] != {"completed": 360}:
-            raise ValueError("Publication requires all 360 validated results")
+        if report["counts"] != {"completed": 420}:
+            raise ValueError("Publication requires all 420 validated results")
         published = published_sources(stage / "inputs")
         kept = sorted(job for job in exported if published[job] != exported[job])
         if kept:

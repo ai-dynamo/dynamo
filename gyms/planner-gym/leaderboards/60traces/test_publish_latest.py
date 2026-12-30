@@ -81,7 +81,7 @@ def test_a_valid_replacement_is_published(inputs, replacement):
     exports, record = replacement
     earlier = saved_record(inputs, JOB)["source_sha256"]
     report = refresh(inputs, [exports])
-    assert report["counts"] == {"completed": 360}
+    assert report["counts"] == {"completed": 420}
     assert saved_record(inputs, JOB)["source_sha256"] == record["source_sha256"]
     assert record["source_sha256"] != earlier
     # The snapshot rebuilds on its own, and its series are those of its results.
@@ -114,7 +114,7 @@ def test_a_rejected_replacement_leaves_the_snapshot_as_it_was(
     with pytest.raises(ValueError, match=error):
         refresh(inputs, [exports], diagnostics=diagnostics)
     assert snapshot(inputs) == before
-    assert make_report(inputs)["counts"] == {"completed": 360}
+    assert make_report(inputs)["counts"] == {"completed": 420}
 
 
 def test_dynamo_planner_is_replaced_only_by_a_run_with_its_per_case_configuration(
@@ -136,7 +136,7 @@ def test_dynamo_planner_is_replaced_only_by_a_run_with_its_per_case_configuratio
         )
     assert snapshot(inputs) == before
     report = refresh(inputs, [exported(tmp_path / "tuned", tuned)])
-    assert report["counts"] == {"completed": 360}
+    assert report["counts"] == {"completed": 420}
     # Without per-case settings in the policy, every Dynamo-planner run qualifies.
     refresh(inputs, [exported(tmp_path / "untuned", untuned)], settings={})
     assert (

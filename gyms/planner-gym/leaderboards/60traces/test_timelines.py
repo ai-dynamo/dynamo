@@ -326,7 +326,7 @@ def test_trace_view_covers_every_trace_and_result(report):
         sum(view["arrivals"][key]["counts"]) == case["requests"]
         for key, case in cases.items()
     )
-    assert len(view["details"]) == 360
+    assert len(view["details"]) == 420
     # Static never scales; every result reports its average GPUs.
     assert all(view["details"][key + "-static"]["scale_events"] == 0 for key in cases)
     assert sum(view["timeline_runs"].values()) == len(view["timelines"])
@@ -352,7 +352,7 @@ def test_arrivals_must_be_the_benchmark_traces(tmp_path, report, change):
 def test_every_selected_replay_names_its_telemetry(report):
     # Static included: its record keeps the fingerprint its replay recorded.
     replays = [j for j in timeline_jobs(report) if j["planner"] != "knowline31b"]
-    assert len(replays) == 300
+    assert len(replays) == 360
     assert all(len(j["telemetry"]["sha256"]) == 64 for j in replays)
 
 

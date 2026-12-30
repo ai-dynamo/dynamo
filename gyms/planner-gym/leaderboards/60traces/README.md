@@ -141,7 +141,7 @@ settings; `leaderboards.json` carries them under `engines`.
 
 ## Traces tab
 
-`traces.html` shows one trace at a time: a leaderboard of the six planners on
+`traces.html` shows one trace at a time: a leaderboard of the seven planners on
 that trace, ranked by goodput per GPU, and the behavior of each planner over
 the time of the trace. The leaderboard is a row of bars per planner: goodput
 per GPU, good rate, average GPUs, and mean TTFT and mean ITL against their
@@ -212,7 +212,7 @@ requests that produced it.
 
 ## Inputs and validation
 
-`inputs/results.json` contains one current record for each of 300 dynamic jobs.
+`inputs/results.json` contains one current record for each of 360 dynamic jobs.
 Unfinished replacements contain no previous result or score. `plan.json` defines
 the expected case/controller pairs and the resource policy.
 `publish_latest.py` does not rewrite it: its configuration hashes are not those
@@ -226,19 +226,20 @@ Static records remain pending without previous metrics. Every tab uses only
 completed, validated runs for rankings, good rates and latency measurements.
 Campaign preparation uses the current Static runtime and peak-memory measurements
 in `static-latency.json` for execution resource estimates.
-There are 360 main outcomes. Paid JEV is excluded.
+There are 420 main outcomes. Paid JEV is excluded.
 
-The leaderboard names three entries after Dynamo. `PLANNERS` in
+The leaderboard names four entries after Dynamo. `PLANNERS` in
 `build_leaderboards.py` holds the names and `PLANNER_NOTES` a note for each
 and for KEDA and Reactive, which every page with results shows in its
-Planners block, with a mark (†, ‡, §, ¶, ‖) by the planner's name, and repeats
-in the folded reading notes:
+Planners block, with a mark (†, ‡, §, ¶, ‖, #) by the planner's name, and
+repeats in the folded reading notes:
 
 | Leaderboard name | What it is | Planner key | Label in saved runs |
 | --- | --- | --- | --- |
 | Dynamo-planner † | The Planner built into Dynamo, with its load-based and throughput-based scaling policies; one planner configuration per trace, selected on that trace | `planner` | `Dynamo` |
 | Dynamo-MPC ‡ | The Gym's model predictive controller ([details](../../docs/mpc.md)) | `mpc` | `cloudAI-MPC` |
 | Dynamo-Agent § | The scaling agent in which the open KnowLine-31B decision model makes every scaling decision ([details](../../docs/dynamo-agent.md)) | `knowline31b` | `KnowLine-31B` |
+| Dynamo-RL # | The Gym's scaling policy learned offline by reinforcement learning; one set of weights for all traces ([details](../../docs/rl.md)) | `rl` | `Dynamo-RL` |
 
 Planner keys, saved run labels, result sources and identity checks keep the
 names the runs were recorded with; for Dynamo-Agent these are the model's
@@ -309,8 +310,10 @@ Dynamo-planner, KEDA, Reactive and Static are replays of 2026-12-07 (UTC);
 those of Dynamo-planner, KEDA and Reactive are runs with settings per case
 ([Dynamo-planner's row](../../docs/reproducibility.md#dynamo-planners-row),
 [the rows of KEDA, Reactive and Static](../../docs/reproducibility.md#the-rows-of-keda-reactive-and-static)).
+Dynamo-RL's 60 results are replays of 2026-12-30 (UTC)
+([Dynamo-RL's row](../../docs/reproducibility.md#dynamo-rls-row)).
 `scripts/run_campaign.py publish --collection <exports>`
-publishes a whole new campaign: it requires all 360 exports, replaces every
+publishes a whole new campaign: it requires all 420 exports, replaces every
 saved result, and like a build removes from its output the pages it does not
 write. `inputs/` is self-contained for HTML regeneration.
 

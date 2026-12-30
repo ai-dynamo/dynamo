@@ -142,7 +142,7 @@ def test_full_campaign_round_trip_keeps_scores_and_requires_new_diagnoses(
     after = make_report(inputs, include_diagnostics=False)
     assert before["experiment_setup"]["budget_mismatches"] == {}
     assert after["experiment_setup"]["budget_mismatches"] == {}
-    assert after["counts"] == {"completed": 360}
+    assert after["counts"] == {"completed": 420}
     assert after["resource_policy"] == {"gpu_budget_extra_workers": 3}
     assert any(
         "plus 3 × the largest per-worker GPU cost" in line
