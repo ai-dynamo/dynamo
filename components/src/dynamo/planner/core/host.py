@@ -102,6 +102,7 @@ class PlannerHost(Protocol):
         self, planner: NativePlannerBase
     ) -> Optional[RetuneCleanupHandle]:
         """The clean-up of a live retune whose config was removed, or ``None``
-        when none ran. Sets ``planner.retune_lease_found`` before the clean-up
-        takes the leadership Lease."""
+        when none ran or the check could not tell. Sets
+        ``planner.retune_lease_found`` before the clean-up takes the leadership
+        Lease."""
         ...
