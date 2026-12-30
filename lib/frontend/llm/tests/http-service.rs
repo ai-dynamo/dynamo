@@ -3065,6 +3065,7 @@ const BATCH_MODEL: &str = "batch-sibling-model";
 
 async fn start_batch_service(
     engine: dynamo_discovery::types::openai::completions::OpenAICompletionsStreamingEngine,
+    chat: Option<OpenAIChatCompletionsStreamingEngine>,
 ) -> (
     u16,
     Arc<Metrics>,
@@ -3074,6 +3075,7 @@ async fn start_batch_service(
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder()
         .port(port)
+        .enable_chat_endpoints(chat.is_some())
         .enable_cmpl_endpoints(true)
         .streaming_backend_error_check(BackendErrorCheck::UntilFirstEvent)
         .build()
@@ -3085,6 +3087,12 @@ async fn start_batch_service(
         .manager()
         .add_completions_model(BATCH_MODEL, card.mdcsum(), engine)
         .unwrap();
+    if let Some(chat) = chat {
+        state
+            .manager()
+            .add_chat_completions_model(BATCH_MODEL, card.mdcsum(), chat)
+            .unwrap();
+    }
     let token = CancellationToken::new();
     let task = service.spawn_with_listener(token.clone(), listener).await;
     wait_for_service_ready(port).await;
@@ -3154,7 +3162,7 @@ async fn test_batch_disconnect_during_generate(
 ) {
     let (started, mut dispatched) = tokio::sync::mpsc::channel(2);
     let engine = Arc::new(BatchDispatchEngine { started, prologue });
-    let (port, metrics, token, task) = start_batch_service(engine.clone()).await;
+    let (port, metrics, token, task) = start_batch_service(engine.clone(), None).await;
     let stream = matches!(kind, RequestType::Stream);
     let request = reqwest::Client::new()
         .post(format!("http://localhost:{port}/v1/completions"))
@@ -3196,7 +3204,7 @@ async fn test_batch_disconnect_during_generate(
 #[tokio::test]
 async fn test_batch_preflight_error_kills_sibling_prompts() {
     let engine = Arc::new(BatchSiblingEngine::new());
-    let (port, _, token, task) = start_batch_service(engine.clone()).await;
+    let (port, _, token, task) = start_batch_service(engine.clone(), None).await;
 
     let request_task = tokio::spawn(async move {
         reqwest::Client::new()
@@ -3487,20 +3495,15 @@ async fn disconnect_audio_speech(
     metrics
 }
 
-#[tokio::test]
-async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
-    // Other HTTP tests in this binary intentionally increment the process-wide counter.
-    const CHILD: &str = "DYNAMO_SPEECH_FAILURE_COUNTER_CHILD";
-    if std::env::var_os(CHILD).is_none() {
+// Isolate tests that need exclusive use of a process-wide listener or counter.
+async fn run_in_child(test: &str) -> bool {
+    const CHILD: &str = "DYNAMO_HTTP_SERVICE_TEST_CHILD";
+    if std::env::var(CHILD).as_deref() != Ok(test) {
         let output = timeout(
             std::time::Duration::from_secs(15),
             tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "test_audio_speech_disconnect_before_first_chunk_cancels_engine",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, test)
                 .kill_on_drop(true)
                 .output(),
         )
@@ -3514,6 +3517,14 @@ async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        return true;
+    }
+    false
+}
+
+#[tokio::test]
+async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
+    if run_in_child("test_audio_speech_disconnect_before_first_chunk_cancels_engine").await {
         return;
     }
     let before = request_metrics::internal_failures();

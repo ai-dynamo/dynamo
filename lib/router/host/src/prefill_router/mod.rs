@@ -606,7 +606,7 @@ impl
         }
 
         let router = self.self_weak.upgrade().ok_or(PrefillError::NotActivated)?;
-        dispatch_staged_decode(engine_ctx.as_ref(), |started| {
+        let dispatch = dispatch_staged_decode(engine_ctx.as_ref(), |started| {
             router.prefill_and_decode(
                 context.map(|_| req),
                 next,
@@ -615,8 +615,26 @@ impl
                 requires_prefill,
                 started,
             )
-        })
-        .await
+        });
+
+        // Detached HTTP handlers still own their queue and in-flight guards.
+        // Leave a dispatched handoff with PendingDecode on disconnect. An
+        // encoder export has its own consumer and release contract.
+        if handoff != EncoderHandoff::None {
+            return dispatch.await;
+        }
+        tokio::pin!(dispatch);
+        tokio::select! {
+            biased;
+            result = &mut dispatch => result,
+            _ = engine_ctx.killed() => {
+                if engine_ctx.is_client_disconnected() {
+                    Err(cancelled_error(engine_ctx.id()))
+                } else {
+                    dispatch.await
+                }
+            }
+        }
     }
 }
 

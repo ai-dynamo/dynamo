@@ -310,7 +310,10 @@ newer booking that reused the same request id and worker.
   transport setup, the first response, the remaining prefill frames and decode
   dispatch. The route keeps its original budget. Selection and admission before
   dispatch remain cancellable.
-  For staged decode, TCP and Velo defer stop and kill until the response prologue.
+  For requests without an encoder export, a client disconnect ends the caller's
+  wait and releases its HTTP queue and in-flight guards. The router finishes
+  any dispatched handoff within the same deadline.
+  For staged decode, TCP, QUIC and Velo defer stop and kill until the response prologue.
   The worker sends it after its engine takes the request. The router still owns
   the pending registration, so an earlier establishment timeout or the cleanup
   deadline can end the wait. No extra task or timeout starts at the handshake.

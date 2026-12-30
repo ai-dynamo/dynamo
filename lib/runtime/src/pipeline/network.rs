@@ -176,7 +176,8 @@ pub trait ResponseService {
 /// request stream to the TCP callback server. QUIC and Velo work this way.
 #[async_trait]
 pub(crate) trait RegisteredResponsePlane: Send + Sync {
-    /// QUIC ignores `defer_cancellation_until_prologue`.
+    /// Deferral keeps worker admission live until the prologue. Dropping
+    /// the registration still cancels a pending wait.
     fn register_stream(
         self: Arc<Self>,
         context: Arc<dyn AsyncEngineContext>,

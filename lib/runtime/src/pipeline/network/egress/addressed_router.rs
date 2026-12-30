@@ -139,9 +139,8 @@ const DEFER_CANCELLATION_KEY: &str = "dynamo.request_plane.defer_cancellation_un
 
 struct DeferCancellationUntilPrologue;
 
-/// Defer TCP and Velo stop or kill until the worker returns its prologue.
-/// The caller can still drop the pending dispatch at its deadline. QUIC
-/// handles cancellation separately.
+/// Defer stop or kill until the worker returns its response prologue.
+/// The caller can still drop the pending dispatch at its deadline.
 pub fn defer_cancellation_until_prologue<T: Data>(context: &mut context::Context<T>) {
     context.insert(DEFER_CANCELLATION_KEY, DeferCancellationUntilPrologue);
 }

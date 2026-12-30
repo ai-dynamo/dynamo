@@ -4,6 +4,9 @@
 //! Exercise HTTP cancellation through real prefill, session affinity and decode routing.
 
 use super::*;
+use dynamo_backend_common::admission_gate::{
+    AdmissionRequest, BackendAdmissionGate, WorkerAdmissionGate,
+};
 use dynamo_frontend_protocols::{
     nvext::{SESSION_AFFINITY_CONTEXT_KEY, SessionAffinityId},
     request_state::tracker::RequestPhase,
@@ -18,6 +21,7 @@ use dynamo_runtime::{
     DistributedRuntime, Runtime,
     component::Instance,
     distributed::DistributedConfig,
+    engine::Data,
     pipeline::{
         AddressedRequest, ManyIn, Operator, RouterMode, StreamingDispatch,
         network::{Ingress, ResponsePlaneMode},
@@ -38,6 +42,8 @@ enum DisconnectAt {
     TailError,
     DecodeAffinity,
     VeloDecode,
+    QuicDecode,
+    ChatPrologue,
 }
 
 impl DisconnectAt {
@@ -66,6 +72,7 @@ impl Prefill {
 struct Workers {
     prefill: Arc<Prefill>,
     decodes: AtomicUsize,
+    admission: Option<Arc<BackendAdmissionGate>>,
     released: Notify,
     worker_context: std::sync::OnceLock<Arc<dyn AsyncEngineContext>>,
 }
@@ -81,7 +88,7 @@ impl Workers {
     }
 }
 
-// Velo ingress calls the worker before sending its response prologue.
+// Ingress calls the worker before sending its response prologue.
 #[async_trait]
 impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
     for Workers
@@ -91,13 +98,24 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         request: SingleIn<PreprocessedRequest>,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
         let (input, ctx) = request.into_parts();
-        assert!(!ctx.context().is_stopped());
-        self.worker_context.set(ctx.context()).unwrap();
-        self.release(input);
-        Ok(ResponseStream::new(
-            Box::pin(futures::stream::pending()),
-            ctx.context(),
-        ))
+        let worker = ctx.context();
+        self.worker_context.set(worker.clone()).unwrap();
+        // The request was acknowledged, but generate has not returned a
+        // stream yet. The worker cannot send its prologue until we resume.
+        self.prefill.pause_at(DisconnectAt::ChatPrologue).await;
+        self.prefill.pause_at(DisconnectAt::QuicDecode).await;
+        let rank = input.dp_rank();
+        let generate = async {
+            assert!(!worker.is_stopped());
+            self.release(input);
+            let stop = ctx.context();
+            let stream = futures::stream::pending().take_until(async move { stop.killed().await });
+            Ok(ResponseStream::new(Box::pin(stream), ctx.context()) as ManyOut<_>)
+        };
+        match &self.admission {
+            Some(gate) => gate.admit(&worker, rank, generate).await,
+            None => generate.await,
+        }
     }
 }
 
@@ -139,6 +157,7 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Work
                     // The next poll proves the router has consumed the transfer frame.
                     prefill.pause_at(DisconnectAt::BeforeEof).await;
                     prefill.pause_at(DisconnectAt::VeloDecode).await;
+                    prefill.pause_at(DisconnectAt::QuicDecode).await;
                     yield Annotated::from_data(LLMEngineOutput {
                         completion_usage: Some(CompletionUsage {
                             prompt_tokens: 1,
@@ -187,20 +206,14 @@ struct BatchEngine {
     prefill: Arc<PrefillRouter>,
     decode: Arc<RoutingHost>,
     session: SessionAffinityId,
+    generate_done: CancellationToken,
 }
 
+// Both HTTP APIs use the same text prompt and disconnect before any output.
 #[async_trait]
-impl
-    AsyncEngine<
-        SingleIn<NvCreateCompletionRequest>,
-        ManyOut<Annotated<NvCreateCompletionResponse>>,
-        Error,
-    > for BatchEngine
-{
-    async fn generate(
-        &self,
-        request: SingleIn<NvCreateCompletionRequest>,
-    ) -> Result<ManyOut<Annotated<NvCreateCompletionResponse>>, Error> {
+impl<Req: Data, Resp: Data> AsyncEngine<SingleIn<Req>, ManyOut<Resp>, Error> for BatchEngine {
+    async fn generate(&self, request: SingleIn<Req>) -> Result<ManyOut<Resp>, Error> {
+        let _done = self.generate_done.clone().drop_guard();
         self.prompts.fetch_add(1, Ordering::SeqCst);
         let input = PreprocessedRequest::builder()
             .model(BATCH_MODEL.into())
@@ -258,11 +271,65 @@ async fn test_batch_disconnect_before_velo_decode_releases_staged_kv() {
     batch_disconnect(DisconnectAt::VeloDecode).await;
 }
 
+// Each real ingress needs the process-wide TCP listener on its own runtime.
+#[tokio::test]
+async fn test_batch_disconnect_before_quic_decode_releases_staged_kv() {
+    if run_in_child("batch_handoff::test_batch_disconnect_before_quic_decode_releases_staged_kv")
+        .await
+    {
+        return;
+    }
+    batch_disconnect(DisconnectAt::QuicDecode).await;
+}
+
+#[tokio::test]
+async fn test_chat_disconnect_during_velo_prologue_releases_http_guards() {
+    if run_in_child("batch_handoff::test_chat_disconnect_during_velo_prologue_releases_http_guards")
+        .await
+    {
+        return;
+    }
+    batch_disconnect(DisconnectAt::ChatPrologue).await;
+}
+
+// The same request ID selects the same ordered control lane. Wait for a
+// round trip so any early cancellation reaches the gate before admission.
+async fn drain_quic_controls(runtime: &DistributedRuntime, id: &str) {
+    let probe = SingleIn::with_id_and_metadata((), id.to_owned(), Default::default()).context();
+    let server = runtime.quic_response_server().await.unwrap();
+    let (info, provider) = server.register_response(probe.clone()).into_parts();
+    let pool = runtime.quic_response_client_pool().unwrap();
+    let mut sender = pool.sender(probe, info).await.unwrap();
+    sender.send_prologue(None).await.unwrap();
+    sender.finish().await.unwrap();
+    assert!(provider.await.unwrap().is_ok());
+}
+
+fn queued(registry: &Registry) -> f64 {
+    let name = format!(
+        "{}_{}",
+        name_prefix::FRONTEND,
+        frontend_service::QUEUED_REQUESTS
+    );
+    let family = registry
+        .gather()
+        .into_iter()
+        .find(|f| f.name() == name)
+        .unwrap();
+    assert_eq!(family.get_metric().len(), 1);
+    family.get_metric()[0].get_gauge().value()
+}
+
 async fn batch_disconnect(disconnect_at: DisconnectAt) {
     let runtime = Runtime::from_current().unwrap();
-    let velo = disconnect_at == DisconnectAt::VeloDecode;
+    let chat = disconnect_at == DisconnectAt::ChatPrologue;
+    let response_plane = match disconnect_at {
+        DisconnectAt::QuicDecode => Some(ResponsePlaneMode::Quic),
+        DisconnectAt::VeloDecode | DisconnectAt::ChatPrologue => Some(ResponsePlaneMode::Velo),
+        _ => None,
+    };
     let config = DistributedConfig {
-        response_plane: velo.then_some(ResponsePlaneMode::Velo),
+        response_plane,
         ..DistributedConfig::process_local()
     };
     let distributed = DistributedRuntime::new(runtime.clone(), config)
@@ -285,12 +352,24 @@ async fn batch_disconnect(disconnect_at: DisconnectAt) {
     });
     let workers = Arc::new(Workers {
         prefill: prefill_stream.clone(),
+        admission: (disconnect_at == DisconnectAt::QuicDecode).then(|| {
+            // Enable worker admission only in the isolated QUIC test process.
+            temp_env::with_var(
+                "DYN_BACKEND_ADMISSION_ENGINE_REQUEST_LIMIT",
+                Some("1"),
+                || {
+                    WorkerAdmissionGate::default()
+                        .get_or_create(endpoint.component())
+                        .unwrap()
+                },
+            )
+        }),
         decodes: AtomicUsize::new(0),
         released: Notify::new(),
         worker_context: Default::default(),
     });
-    let started = if velo {
-        assert_eq!(distributed.response_plane(), ResponsePlaneMode::Velo);
+    let started = if let Some(plane) = response_plane {
+        assert_eq!(distributed.response_plane(), plane);
         let ingress = Ingress::for_engine(workers.clone()).unwrap();
         Some(
             endpoint
@@ -303,8 +382,7 @@ async fn batch_disconnect(disconnect_at: DisconnectAt) {
                 .unwrap(),
         )
     } else {
-        // Mock dispatch needs discovery only. Keep the process-wide request
-        // listener on the runtime that owns the Velo worker.
+        // Mock dispatch only needs discovery and can skip the shared listener.
         let id = endpoint.id();
         distributed
             .discovery()
@@ -326,8 +404,8 @@ async fn batch_disconnect(disconnect_at: DisconnectAt) {
         .unwrap();
     let host = |source, affinity: Option<AffinityCoordinator>| {
         let client = client.clone();
-        let dispatch =
-            (!velo || source == RouterLoadSource::Prefill).then(|| workers.clone() as LlmDispatch);
+        let dispatch = (response_plane.is_none() || source == RouterLoadSource::Prefill)
+            .then(|| workers.clone() as LlmDispatch);
         let token = distributed.child_token();
         async move {
             let load = RoutingLoadContext::start(
@@ -369,12 +447,36 @@ async fn batch_disconnect(disconnect_at: DisconnectAt) {
         prefill,
         decode: host(RouterLoadSource::Decode, Some(affinity.clone())).await,
         session,
+        generate_done: CancellationToken::new(),
     });
-    let (port, metrics, token, task) = start_batch_service(engine.clone()).await;
-    let request = reqwest::Client::new()
-        .post(format!("http://localhost:{port}/v1/completions"))
-        .json(&serde_json::json!({"model": BATCH_MODEL, "prompt": ["first", "second"]}))
-        .send();
+    let (endpoint, path, body) = if chat {
+        (
+            Endpoint::ChatCompletions,
+            "chat/completions",
+            serde_json::json!({
+                "model": BATCH_MODEL, "messages": [{"role": "user", "content": "hi"}]
+            }),
+        )
+    } else {
+        (
+            Endpoint::Completions,
+            "completions",
+            serde_json::json!({"model": BATCH_MODEL, "prompt": ["first", "second"]}),
+        )
+    };
+    let (port, metrics, token, task) = start_batch_service(
+        engine.clone(),
+        chat.then(|| engine.clone() as OpenAIChatCompletionsStreamingEngine),
+    )
+    .await;
+    let registry = Registry::new();
+    metrics.register(&registry).unwrap();
+    let mut request = Box::pin(
+        reqwest::Client::new()
+            .post(format!("http://localhost:{port}/v1/{path}"))
+            .json(&body)
+            .send(),
+    );
 
     // Keep the producer blocked until the HTTP guard is gone, including the
     // last poll of generate that races the kill.
@@ -386,16 +488,18 @@ async fn batch_disconnect(disconnect_at: DisconnectAt) {
         }
     };
     tokio::select! {
-        result = request => panic!("request finished before disconnect: {result:?}"),
+        result = &mut request => panic!("request finished before disconnect: {result:?}"),
         result = timeout(limit, blocked) => result.unwrap(),
     }
-    request_metrics::assert_cancelled(
-        &metrics,
-        BATCH_MODEL,
-        Endpoint::Completions,
-        RequestType::Unary,
-    )
-    .await;
+    assert_eq!(metrics.get_inflight_count(BATCH_MODEL), 1);
+    assert_eq!(queued(&registry), 1.0);
+    drop(request);
+    request_metrics::assert_cancelled(&metrics, BATCH_MODEL, endpoint, RequestType::Unary).await;
+    assert_eq!(queued(&registry), 0.0);
+    assert!(engine.generate_done.is_cancelled());
+    if chat {
+        assert!(!workers.worker_context.get().unwrap().is_stopped());
+    }
     assert_eq!(metrics.get_client_disconnect_count(), 1);
     assert_eq!(workers.decodes.load(Ordering::SeqCst), 0);
     assert_eq!(engine.prompts.load(Ordering::SeqCst), 1);
@@ -412,6 +516,20 @@ async fn batch_disconnect(disconnect_at: DisconnectAt) {
         assert!(prefill_stream.staged.load(Ordering::SeqCst));
         drop(holder);
         prefill_stream.resume.notify_one();
+        if disconnect_at == DisconnectAt::QuicDecode {
+            timeout(limit, prefill_stream.blocked.notified())
+                .await
+                .unwrap();
+            let worker = workers.worker_context.get().unwrap();
+            timeout(limit, drain_quic_controls(&distributed, worker.id()))
+                .await
+                .unwrap();
+            assert!(
+                !worker.is_stopped(),
+                "QUIC cancelled decode before admission"
+            );
+            prefill_stream.resume.notify_one();
+        }
         timeout(limit, workers.released.notified())
             .await
             .expect("decode never received the staged KV handoff after HTTP cancellation");
@@ -423,7 +541,7 @@ async fn batch_disconnect(disconnect_at: DisconnectAt) {
         let worker = workers
             .worker_context
             .get()
-            .expect("Velo ingress skipped generate");
+            .expect("decode ingress skipped generate");
         timeout(limit, worker.killed())
             .await
             .expect("kill did not resume after the prologue");
