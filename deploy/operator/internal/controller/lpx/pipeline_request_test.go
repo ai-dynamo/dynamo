@@ -34,6 +34,7 @@ func TestRemoveReleasedAgentPods(t *testing.T) {
 		name, change                                  string
 		podOwnerVersion, cliqueOwnerVersion           string
 		reason                                        lpxv1alpha1.ReleaseReason
+		podDeletionTimestamp                          *metav1.Time
 		remove, wantError, deleteError, missingClique bool
 	}{
 		{name: "dependency changed", remove: true},
@@ -56,6 +57,7 @@ func TestRemoveReleasedAgentPods(t *testing.T) {
 		{name: "same-name successor", change: "successor"},
 		{name: "foreign graph in same namespace", change: "foreign-group", wantError: true},
 		{name: "replaced PodClique", change: "stale-clique", wantError: true},
+		{name: "terminating Pod after PodClique replacement", change: "stale-clique", podDeletionTimestamp: new(metav1.Now())},
 		{name: "replaced scaling group", change: "stale-group", wantError: true},
 		{name: "ownerless Pod", change: "pod-owner", wantError: true},
 		{name: "ownerless PodClique", change: "clique-owner", wantError: true},
@@ -107,6 +109,7 @@ func TestRemoveReleasedAgentPods(t *testing.T) {
 				pclq.OwnerReferences[0].Name = "other-graph-engines"
 			case "stale-clique":
 				pclq.UID = "replacement-clique-uid"
+				pod.DeletionTimestamp, pod.Finalizers = tc.podDeletionTimestamp, []string{"example.com/cleanup"}
 			case "stale-group":
 				pclq.OwnerReferences[0].UID = "previous-group-uid"
 			case "pod-owner":
@@ -132,6 +135,7 @@ func TestRemoveReleasedAgentPods(t *testing.T) {
 					if tc.deleteError {
 						return errors.New("delete temporarily unavailable")
 					}
+					require.True(t, tc.remove, "unexpected Pod delete")
 					return delegated.Delete(ctx, object, opts...)
 				},
 			})}
