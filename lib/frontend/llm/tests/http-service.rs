@@ -2795,7 +2795,7 @@ async fn unary_first_output_rejections_count_capacity_but_not_rate_limits() {
             ),
         ] {
             let request = client.post(format!("http://localhost:{port}/v1/{path}"));
-            let request = if endpoint == Endpoint::Transcriptions {
+            let request = if matches!(endpoint, Endpoint::Transcriptions) {
                 request.multipart(
                     reqwest::multipart::Form::new()
                         .text("model", DELAYED_ERROR_MODEL)
