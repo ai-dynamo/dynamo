@@ -7812,6 +7812,66 @@ class TestFastPlainTextPath:  # FRONTEND.6 — fast path that skips parser when 
 class TestReasoningParsing:  # FRONTEND.9 — reasoning ↔ tool-call orchestration
     """Test reasoning content extraction via post-processor."""
 
+    @pytest.mark.parametrize(
+        ("parser", "raw", "terminal", "reasoning", "content"),
+        [
+            ("muse", " to=user<|message|>a <", {"finish_reason": "length"}, "", "a <"),
+            ("muse", " to=self<|message|>r<", {"finish_reason": "stop"}, "r<", ""),
+            ("qwen3", "<think>r</thi", {"finish_reason": "length"}, "r</thi", ""),
+            (
+                "muse",
+                " to=user<|message|>a<",
+                {"finish_reason": "stop", "aborted": True},
+                "",
+                "a",
+            ),
+            (
+                "muse",
+                " to=user<|message|>a<",
+                {"finish_reason": "stop", "stop_terminated": False},
+                "",
+                "a",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("empty_finish", [False, True])
+    def test_reasoning_parser_terminal_tail(
+        self, parser, raw, terminal, reasoning, content, empty_finish
+    ):
+        _, rp = create_parsers(
+            {}, tool_call_parser_name=None, reasoning_parser_name=parser
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=_ByteTokenizer(), tool_call_parser=None, reasoning_parser=rp
+        )
+        ids = list(raw.encode())
+        choices = []
+        if empty_finish:
+            choices.append(post.process_output({"token_ids": ids}))
+            ids = []
+        choices.append(post.process_output({"token_ids": ids, **terminal}))
+        assert choices[-1]["finish_reason"] == terminal["finish_reason"]
+        # A later metadata-only stop must not release a suppressed tail.
+        choices.append(post.process_output({"token_ids": [], "finish_reason": "stop"}))
+        deltas = [choice["delta"] for choice in choices if choice]
+        assert "".join(d.get("reasoning_content", "") for d in deltas) == reasoning
+        assert "".join(d.get("content", "") for d in deltas) == content
+
+    def test_reasoning_tail_before_local_stop(self):
+        _, rp = create_parsers(
+            {}, tool_call_parser_name=None, reasoning_parser_name="muse"
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=_ByteTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=rp,
+            stop_strings={"END"},
+        )
+        ids = list(b" to=user<|message|>a<ENDhidden")
+        choice = post.process_output({"token_ids": ids})
+        assert choice["finish_reason"] == "stop"
+        assert choice["delta"]["content"] == "a<"
+
     def test_reasoning_separated(self, tokenizer):
         """<think>...</think> content goes to reasoning_content field."""
         from sglang.srt.parser.reasoning_parser import ReasoningParser

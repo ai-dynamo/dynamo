@@ -1315,6 +1315,7 @@ class SglangStreamingPostProcessor:
         # prefix; it keeps its identity when the text is released.
         self._pending_stop_markers: list[tuple[int, str]] = []
         self._locally_finished = False
+        self._reasoning_finished = False
         self._local_stop_reason: str | None = None
         # Decode context, decoded IDs, stop text and hidden stop-token count.
         self._local_stop_boundary: tuple[list[int], list[int], str, int] | None = None
@@ -1834,6 +1835,13 @@ class SglangStreamingPostProcessor:
         stop_terminated = engine_response.get(
             "stop_terminated", finish_reason == "stop"
         )
+        # Cancellation and filtering can also be projected to "stop".
+        # Never release buffered text on those frames or on later metadata.
+        if finish_reason and (
+            engine_response.get("aborted")
+            or (finish_reason != "length" and not stop_terminated)
+        ):
+            self._reasoning_finished = True
         generated_ids = token_ids
         if stop_terminated:
             token_ids = self._strip_matched_stop_token_ids(list(token_ids), stop_reason)
@@ -2268,6 +2276,18 @@ class SglangStreamingPostProcessor:
             reasoning_text, normal_text = self._parse_reasoning_delta(
                 delta_text, finish_reason
             )
+            # A possible delimiter prefix may be held until the final chunk,
+            # even when the finish arrives without tokens.
+            if (
+                finish_reason
+                and not self._reasoning_finished
+                and self.tool_call_parser is None
+                and (flush := getattr(self.reasoning_parser, "parse_stream_end", None))
+            ):
+                self._reasoning_finished = True
+                last_reasoning, last_text = flush()
+                reasoning_text = (reasoning_text or "") + (last_reasoning or "")
+                normal_text += last_text or ""
 
         # -- Tool call parsing (accumulate deltas) --
         content_text = normal_text
