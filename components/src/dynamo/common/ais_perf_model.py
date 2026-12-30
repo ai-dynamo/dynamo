@@ -54,7 +54,7 @@ def _sdk() -> Any:
 
 
 def _runtime_ais() -> Any:
-    # Operator schema validation imports Planner config without runtime bindings.
+    # Loaded on first use: importing this module needs no runtime bindings.
     return importlib.import_module("dynamo._internal.ais")
 
 
