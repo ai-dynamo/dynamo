@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use aisim_core::engine::{
-    EngineConfig, EngineFactory, FittedIterationTiming, TimingModel, TimingModelConfig, WorkerType,
+    EngineConfig, EngineFactory, FittedIterationTiming, IterationMs, RankWork, TimingModel,
+    TimingModelConfig, WorkerType,
 };
 use aisim_core::replay::{ReplayEngineConfig, ReplayEngineFactory, ReplayRoleConfig};
 use aisim_core::{
@@ -63,25 +64,33 @@ pub(crate) fn engine_components(
             };
             Some(Arc::new(DynamoPerfTimingModel {
                 inner: Arc::clone(&args.perf_model),
+                whole_passes: false,
             }) as Arc<dyn TimingModel>)
         }
     };
     Ok(EngineComponents { args, rank, timing })
 }
 
-/// Engine components for one offline Replay role. A fitted AIS estimator
-/// (`fpm_regression` or `fpm_learned`) whose stores can price every pass the
-/// role runs is priced by AISimulate's own iteration timing: one forward-pass
-/// query per pass, mixed passes and per-request detail included, as
-/// AISimulate's engine replay prices it. One that lacks a store the role
-/// needs, such as a model tuned from profiler points that never mix prefill
-/// and decode, keeps the callback, which prices a mixed pass as a prefill plus
-/// a separate decode pass.
+/// Engine components for one offline Replay role. Replay prices each pass of
+/// an AIS model with one forward-pass query, mixed passes included, as
+/// AISimulate's engine replay does.
+///
+/// A fitted estimator (`fpm_regression` or `fpm_learned`) whose stores can
+/// price every pass the role runs uses AISimulate's own iteration timing, which
+/// also reads per-request detail. One that lacks a store the role needs, such
+/// as a model tuned from profiler points that never mix prefill and decode,
+/// keeps the callback's phases, which price a mixed pass as a prefill plus a
+/// separate decode pass. Every other estimator is asked through
+/// [`predict_iteration`](crate::common::perf_model::AisCallback::predict_iteration).
 fn offline_replay_components(args: &MockerConfig) -> Result<EngineComponents> {
     let mut components = engine_components(args.clone(), false, false)?;
     let PerfModel::Ais { callback } = components.args.perf_model.as_ref() else {
         return Ok(components);
     };
+    components.timing = Some(Arc::new(DynamoPerfTimingModel {
+        inner: Arc::clone(&components.args.perf_model),
+        whole_passes: true,
+    }));
     let Some(model) = callback.forward_pass_model() else {
         return Ok(components);
     };
@@ -309,6 +318,10 @@ pub(crate) fn disaggregated_replay_setup(
 
 struct DynamoPerfTimingModel {
     inner: Arc<PerfModel>,
+    /// Ask an AIS callback for whole passes first. The phase methods then serve
+    /// the passes it has no single query for, and a `decode_speedup_ratio`
+    /// other than 1.
+    whole_passes: bool,
 }
 
 impl TimingModel for DynamoPerfTimingModel {
@@ -335,6 +348,19 @@ impl TimingModel for DynamoPerfTimingModel {
             mean_context_length,
             total_kv_tokens,
         )
+    }
+
+    fn predict_iteration_ms(&self, ranks: &[RankWork]) -> Result<Option<IterationMs>> {
+        let PerfModel::Ais { callback } = self.inner.as_ref() else {
+            return Ok(None);
+        };
+        if !self.whole_passes {
+            return Ok(None);
+        }
+        let total_ms = callback
+            .predict_iteration(ranks)
+            .context("AIS iteration prediction failed")?;
+        Ok(total_ms.map(IterationMs::new))
     }
 }
 
@@ -614,12 +640,11 @@ mod tests {
         args
     }
 
-    #[test]
-    fn offline_replay_prices_a_fitted_ais_mixed_pass_as_one_query() {
-        let dir = tempfile::tempdir().unwrap();
-        let args = fitted_ais_args(dir.path(), true);
-
-        let (config, factory) = aggregated_replay_setup(&args).unwrap();
+    /// Replay two prompts on one aggregated worker, the second arriving while
+    /// the first decodes so that one pass mixes them. Each pass's duration in
+    /// ms, with whether it computed prefill and decode.
+    fn replay_two_overlapping_prompts(args: &MockerConfig) -> Vec<((bool, bool), f64)> {
+        let (config, factory) = aggregated_replay_setup(args).unwrap();
         let mut engine = factory
             .role_factory(&config, WorkerStage::Aggregated, false)
             .unwrap()
@@ -640,37 +665,105 @@ mod tests {
                 .apply_command_effects(SchedulerCommand::new(0, Command::Submit(request)), now_ms)
                 .unwrap();
         };
-        // The second prompt arrives while the first decodes, so one pass mixes.
         submit(&mut engine, 1, 0.0);
-        let (mut now_ms, mut mixed_passes) = (0.0, 0);
-        for pass in 0.. {
-            assert!(pass < 32, "the engine never idled");
-            if pass == 1 {
-                submit(&mut engine, 2, now_ms);
-            }
-            let Some(started) = engine.execute_pass(now_ms).unwrap() else {
-                break;
-            };
+        let (mut now_ms, mut passes) = (0.0, Vec::new());
+        while let Some(started) = engine.execute_pass(now_ms).unwrap() {
+            assert!(passes.len() < 32, "the engine never idled");
             let completed = engine
                 .complete_pass(started.pass_id, started.end_ms)
                 .unwrap();
             let work = &completed.effects.by_rank[0].effects.forward_pass_metrics;
-            let expected_ms = match (work.num_prefill_requests > 0, work.num_decode_requests > 0) {
-                (true, true) => {
-                    mixed_passes += 1;
-                    7.0
-                }
+            passes.push((
+                (work.num_prefill_requests > 0, work.num_decode_requests > 0),
+                started.end_ms - now_ms,
+            ));
+            now_ms = started.end_ms;
+            if passes.len() == 1 {
+                submit(&mut engine, 2, now_ms);
+            }
+        }
+        assert_eq!(
+            passes
+                .iter()
+                .filter(|(work, _)| *work == (true, true))
+                .count(),
+            1,
+            "{passes:?}"
+        );
+        passes
+    }
+
+    #[test]
+    fn offline_replay_prices_a_fitted_ais_mixed_pass_as_one_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = fitted_ais_args(dir.path(), true);
+
+        for (work, duration_ms) in replay_two_overlapping_prompts(&args) {
+            let expected_ms = match work {
+                (true, true) => 7.0,
                 (true, false) => 10.0,
                 (false, _) => 5.0,
             };
-            assert_eq!(
-                started.end_ms - now_ms,
-                expected_ms,
-                "pass {pass}: {work:?}"
-            );
-            now_ms = started.end_ms;
+            assert_eq!(duration_ms, expected_ms, "{work:?}");
         }
-        assert_eq!(mixed_passes, 1);
+    }
+
+    /// A callback that prices every phase at 1 ms and a whole pass at 10 ms for
+    /// prefill, 5 ms for decode and `mixed_ms` for both.
+    struct IterationEcho {
+        mixed_ms: Option<f64>,
+    }
+
+    impl AisCallback for IterationEcho {
+        fn predict_prefill(&self, _: usize, _: usize, _: usize) -> Result<f64> {
+            Ok(1.0)
+        }
+
+        fn predict_decode(&self, _: usize, _: usize, _: usize) -> Result<f64> {
+            Ok(1.0)
+        }
+
+        fn predict_iteration(&self, ranks: &[RankWork]) -> Result<Option<f64>> {
+            Ok(match (&ranks[0].prefill, &ranks[0].decode) {
+                (Some(_), Some(_)) => self.mixed_ms,
+                (Some(_), None) => Some(10.0),
+                (None, _) => Some(5.0),
+            })
+        }
+    }
+
+    fn iteration_echo_args(mixed_ms: Option<f64>) -> MockerConfig {
+        let mut args = MockerConfig::from_value(serde_json::json!({})).unwrap();
+        args.perf_model = Arc::new(PerfModel::from_ais_callback(Arc::new(IterationEcho {
+            mixed_ms,
+        })));
+        args
+    }
+
+    #[test]
+    fn offline_replay_asks_the_ais_callback_for_whole_passes() {
+        // Without a query for a mixed pass, its phases add up: 1 ms + 1 ms.
+        for (mixed_ms, expected_mixed_ms) in [(Some(7.0), 7.0), (None, 2.0)] {
+            let args = iteration_echo_args(mixed_ms);
+            for (work, duration_ms) in replay_two_overlapping_prompts(&args) {
+                let expected_ms = match work {
+                    (true, true) => expected_mixed_ms,
+                    (true, false) => 10.0,
+                    (false, _) => 5.0,
+                };
+                assert_eq!(duration_ms, expected_ms, "{work:?} with {mixed_ms:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_live_mocker_keeps_the_callback_phases() {
+        let components = engine_components(iteration_echo_args(Some(7.0)), false, false).unwrap();
+        let timing = components.timing.unwrap();
+        assert_eq!(
+            timing.predict_iteration_ms(&[RankWork::idle(0)]).unwrap(),
+            None
+        );
     }
 
     #[test]

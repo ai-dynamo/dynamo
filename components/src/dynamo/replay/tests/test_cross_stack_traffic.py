@@ -7,7 +7,8 @@
 
 The Dynamo stack and AISim's engine stack build the workload with the same
 traffic builder, so per request they agree on input length, output length and
-arrival time, and on prefix reuse where one worker serves every request.
+arrival time, and on prefix reuse where one worker serves every request. With an
+AIS performance model both price a forward pass alike, so latencies agree too.
 """
 
 from __future__ import annotations
@@ -304,3 +305,62 @@ def test_both_stacks_replay_the_same_requests(tmp_path, case: str) -> None:
         assert {request[:2] for request in dynamo} == {
             (f"session-{session}", turn) for session in range(4) for turn in range(3)
         }
+
+
+@pytest.mark.parametrize(
+    ("attention_dp", "nextn"),
+    [(1, 0), (2, 0), (1, 2)],
+    ids=["plain", "attention-dp", "speculative"],
+)
+def test_both_stacks_price_ais_passes_alike(attention_dp: int, nextn: int) -> None:
+    model = {
+        "backend": "vllm",
+        "system": "h200_sxm",
+        "backend_version": "current",
+        "model": "Qwen/Qwen3-32B",
+        "tp": 1,
+        "attention_dp": attention_dp,
+        "worker_type": "aggregated",
+        "kv_block_size": 64,
+        "nextn": nextn,
+        "estimation_mode": "op_level",
+    }
+    engine_args = _engine_args(
+        block_size=64,
+        num_gpu_blocks=4096,
+        max_num_batched_tokens=1024,
+        max_num_seqs=32,
+        dp_size=attention_dp,
+        timing_model={"type": "external", "provider": "aic", "config": model},
+    )
+    if nextn:
+        engine_args.update(aic_nextn=nextn, aic_nextn_accept_rates="0.7,0.5,0,0,0")
+    spec = ReplaySpec(
+        backend_deployment=BackendDeploymentSpec(
+            deployment_mode="agg",
+            backend="vllm",
+            backend_version="current",
+            agg_engine_args=engine_args,
+            num_workers=1,
+        ),
+        # Prompts longer than the token budget arrive while earlier requests
+        # decode, so passes mix prefill chunks with decode work.
+        workload={
+            "source_type": "synthetic",
+            "isl": 2000,
+            "osl": 32,
+            "request_count": 24,
+            "load_type": "poisson",
+            "request_rate": 8.0,
+            "arrival_seed": 7,
+        },
+        goal={"target": "throughput"},
+    )
+    fields = ("arrival_time_ms", "ttft_ms", "e2e_latency_ms")
+
+    dynamo = _requests(DynamoReplayRunnerFactory, spec, fields)
+    engine = _requests(EngineReplayRunnerFactory, spec, fields)
+
+    assert len(dynamo) == len(engine) == 24
+    for request, expected in zip(dynamo, engine):
+        assert request == pytest.approx(expected, rel=1e-6)
