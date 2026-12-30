@@ -873,7 +873,9 @@ impl TcpConnection {
         let mut framed = FramedRead::new(read_half, codec);
 
         while let Some(result) = framed.next().await {
-            responses_read.fetch_add(1, Ordering::Relaxed);
+            if result.is_ok() {
+                responses_read.fetch_add(1, Ordering::Relaxed);
+            }
             // Spin briefly if response_queue is empty (writer hasn't pushed yet)
             let tx = loop {
                 if let Some(tx) = response_queue.pop() {
@@ -1239,13 +1241,8 @@ impl HostPool {
             }
         }
 
-        if !need_connect {
-            anyhow::bail!(
-                "No healthy TCP connection to {} and pool at capacity ({})",
-                self.addr,
-                self.max_connections
-            );
-        }
+        // Without need_connect, every connection above was retired or failed since the
+        // LRU was read, so there is room to dial.
 
         // --- Phase B: connect (no locks held, CAS gate prevents stampede) ---
         let dials_before = self.dial_outcome.load(Ordering::Acquire);
@@ -1883,6 +1880,7 @@ impl RequestPlaneClient for TcpRequestClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::ZeroCopyTcpDecoder;
     use dynamo_error::match_error_chain;
     use dynamo_transports::tls_utils::test_certs::{mtls_chain, self_signed_pair};
     use std::pin::Pin;
@@ -2975,20 +2973,6 @@ mod tests {
         assert_eq!(writer.written.len(), 5);
     }
 
-    /// Reads one request frame; false once the client is gone.
-    async fn read_request_frame(stream: &mut TcpStream) -> bool {
-        async fn read(stream: &mut TcpStream) -> std::io::Result<()> {
-            for _ in 0..2 {
-                let len = stream.read_u16().await? as usize;
-                stream.read_exact(&mut vec![0u8; len]).await?;
-            }
-            let len = stream.read_u32().await? as usize;
-            stream.read_exact(&mut vec![0u8; len]).await?;
-            Ok(())
-        }
-        read(stream).await.is_ok()
-    }
-
     async fn write_ack(stream: &mut TcpStream) {
         let ack = crate::codec::TcpResponseMessage::empty().encode().unwrap();
         stream.write_all(&ack).await.unwrap();
@@ -3021,7 +3005,10 @@ mod tests {
                 .send_request(Bytes::from("x"), &endpoint_headers())
                 .await
         });
-        assert!(read_request_frame(&mut silent_peer).await);
+        ZeroCopyTcpDecoder::new()
+            .read_message(&mut silent_peer)
+            .await
+            .unwrap();
 
         let err = client
             .send_request(format!("{addr}/test"), Bytes::from("x"), Headers::new())
@@ -3032,6 +3019,11 @@ mod tests {
             &[ErrorType::ConnectionTimeout],
             &[]
         ));
+        assert_eq!(
+            weak.strong_count(),
+            1,
+            "only the in-flight request should still hold the retired connection"
+        );
 
         // Only the silent connection should run into the deadline, even on a slow machine.
         client.config.request_timeout = Duration::from_secs(5);
@@ -3041,7 +3033,10 @@ mod tests {
                 .await
                 .expect("the next request should dial a new connection")
                 .unwrap();
-            assert!(read_request_frame(&mut peer).await);
+            ZeroCopyTcpDecoder::new()
+                .read_message(&mut peer)
+                .await
+                .unwrap();
             write_ack(&mut peer).await;
         });
         next.unwrap();
@@ -3059,6 +3054,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checkout_dials_when_its_connection_retires_meanwhile() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conn = Arc::new(
+            TcpConnection::connect(addr, Duration::from_secs(5), 1)
+                .await
+                .unwrap(),
+        );
+        // Nothing listens on this address, so each dial fails at once.
+        let refused = {
+            let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            closed.local_addr().unwrap()
+        };
+        let config = TcpRequestConfig {
+            pool_size: 2,
+            ..Default::default()
+        };
+        let limiter = tokio::sync::Semaphore::new(1);
+        let spin = |times| (0..times).for_each(|_| std::hint::spin_loop());
+
+        // The timed-out request frees its slot shortly before it retires the connection.
+        // The checkout has to look in between, so the rounds shift the two against each other.
+        for round in 0..2000 {
+            let pool = Arc::new(HostPool::new(refused, &config));
+            {
+                let mut lru = pool.lru.lock();
+                lru.put(0, conn.clone());
+                pool.publish_snapshot(&lru);
+            }
+            conn.retired.store(false, Ordering::Relaxed);
+            conn.inflight.fetch_add(1, Ordering::Release);
+            let slot = InflightGuard(conn.inflight.clone());
+            let ready = Arc::new(AtomicBool::new(false));
+            let go = Arc::new(AtomicBool::new(false));
+            let timed_out = std::thread::spawn({
+                let (pool, conn) = (pool.clone(), conn.clone());
+                let (ready, go) = (ready.clone(), go.clone());
+                move || {
+                    ready.store(true, Ordering::Release);
+                    while !go.load(Ordering::Acquire) {
+                        std::hint::spin_loop();
+                    }
+                    spin(round % 97);
+                    drop(slot);
+                    spin(round % 61);
+                    pool.retire(&conn);
+                }
+            });
+            while !ready.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            go.store(true, Ordering::Release);
+            if let Err(err) = pool.get_connection(&limiter).await {
+                assert!(
+                    match_error_chain(err.as_ref(), &[ErrorType::CannotConnect], &[]),
+                    "expected a dial, got: {err}"
+                );
+            }
+            timed_out.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn connection_that_answers_other_requests_survives_a_timeout() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3066,6 +3124,7 @@ mod tests {
 
         let conn = client.pool.get_connection(addr).await.unwrap();
         let (mut peer, _) = listener.accept().await.unwrap();
+        let mut decoder = ZeroCopyTcpDecoder::new();
         let earlier = {
             let conn = conn.clone();
             tokio::spawn(async move {
@@ -3073,13 +3132,12 @@ mod tests {
                     .await
             })
         };
-        assert!(read_request_frame(&mut peer).await);
+        decoder.read_message(&mut peer).await.unwrap();
 
-        // The peer answers the earlier request while the later one is waiting.
         let (later, _) = tokio::join!(
             client.send_request(format!("{addr}/test"), Bytes::from("x"), Headers::new()),
             async {
-                assert!(read_request_frame(&mut peer).await);
+                decoder.read_message(&mut peer).await.unwrap();
                 write_ack(&mut peer).await;
                 earlier.await.unwrap().unwrap();
                 // Nothing else can happen now, so the paused clock jumps to the deadline.

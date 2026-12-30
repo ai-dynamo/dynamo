@@ -53,3 +53,4 @@ dynamo-transports = { workspace = true, features = ["testing"] }
 rstest = { version = "0.23.0" }
 temp-env = { version = "0.3.6", features = ["async_closure"] }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
