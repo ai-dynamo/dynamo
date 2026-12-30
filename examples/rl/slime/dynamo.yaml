@@ -86,8 +86,7 @@ spec:
         spec:
           tolerations:
             - key: nvidia.com/gpu
-              operator: Equal
-              value: "true"
+              operator: Exists
               effect: NoSchedule
           containers:
             - name: main
@@ -146,8 +145,7 @@ spec:
         spec:
           tolerations:
             - key: nvidia.com/gpu
-              operator: Equal
-              value: "true"
+              operator: Exists
               effect: NoSchedule
           containers:
             - name: main

@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Shared volume for the Slime example. The prepare Job, both SGLang engines and
+# the Ray head mount it at /data:
+#   /data/Qwen3-0.6B             Hugging Face checkpoint (trainer and engines)
+#   /data/Qwen3-0.6B_torch_dist  Megatron torch_dist checkpoint (trainer)
+#   /data/gsm8k                  training prompts
+#   /data/weight-updates         one directory per policy version; the trainer
+#                                writes it, the engines reload from it, and
+#                                the trainer then deletes it
+#
+# Use a ReadWriteMany storage class and a volume that holds nothing else. The
+# Dynamo operator runs DynamoGraphDeployment Pods with fsGroup 1000. When the
+# CSI driver declares fsGroupPolicy File, as the Azure Managed Lustre driver
+# does, the kubelet changes the ownership of every file on the volume each
+# time an engine Pod mounts it, and a subPath does not limit that. On Azure
+# Managed Lustre, bind this claim (volumeName) to a static PersistentVolume
+# whose volumeAttributes.sub-dir names a directory for this example instead of
+# mounting the file system root.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: slime-dynamo-data
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: ${RWX_STORAGE_CLASS}
+  resources:
+    requests:
+      storage: 100Gi
