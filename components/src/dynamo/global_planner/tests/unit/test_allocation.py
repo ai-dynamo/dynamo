@@ -454,8 +454,7 @@ def test_many_donors_with_small_growth_fit_the_default_search_budget():
 
 
 def test_large_reclaim_fits_the_default_search_budget():
-    # The requester needs 112 of the 116 releasable GPUs. Each batch pool
-    # must retain a replica, and higher-priority donors are protected first.
+    # The requester needs 112 of the 116 releasable GPUs.
     costs = (1, 1, 2, 4) * 4 + (1, 1, 2)
     donors = [
         _pool(
@@ -721,7 +720,7 @@ def test_feasibility_matches_exhaustive_vectors_for_all_small_bands():
 def test_feasibility_exhaustion_is_distinct_from_infeasibility():
     with pytest.raises(AllocationSearchLimit, match="unknown"):
         bounded_feasible_total(
-            [(0, 10**30, 2)], 10**30 - 1, 10**30 - 1, max_search_steps=10
+            [(0, 10**30, 2)] * 2, 10**30 - 1, 10**30 - 1, max_search_steps=10
         )
     assert not bounded_feasible_total([(0, 2, 2)], 3, 3)
     assert bounded_feasible_total([(0, 2, 2)], 4, 4)

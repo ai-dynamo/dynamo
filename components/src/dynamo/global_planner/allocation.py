@@ -46,6 +46,11 @@ class _SearchBudget:
         self.steps += work
 
 
+def _minimum_contribution(shortfall: int, cost: int) -> int:
+    """Cover the gap left by all later pools, rounded up to whole replicas."""
+    return ((shortfall + cost - 1) // cost) * cost if shortfall > 0 else 0
+
+
 def bounded_feasible_total(
     ranges: Sequence[tuple[int, int, int]],
     minimum: int,
@@ -86,11 +91,15 @@ def bounded_feasible_total(
     # Insertion order makes the bounded search deterministic. Remaining pools
     # retain their baseline, so reaching the band is already a complete witness.
     totals = {0: None}
+    remaining = largest - baseline
     for lower, upper, cost in ranges:
+        available = (upper - lower) * cost
+        remaining -= available
         following: dict[int, None] = {}
         for total in totals:
-            largest_extra = min((upper - lower) * cost, ceiling - total)
-            for extra in range(0, largest_extra + 1, cost):
+            smallest_extra = _minimum_contribution(needed - remaining - total, cost)
+            largest_extra = min(available, ceiling - total)
+            for extra in range(smallest_extra, largest_extra + 1, cost):
                 budget.consume()
                 candidate = total + extra
                 if candidate >= needed:
@@ -360,10 +369,7 @@ def _cheapest_reclaim(
         remaining -= available
         cost = pool.gpu_per_replica
         for total, (class_totals, affected, reductions) in states.items():
-            # Even if every later pool releases all available GPUs, this
-            # donor must cover the shortfall in whole replicas.
-            shortfall = required - remaining - total
-            smallest = ((shortfall + cost - 1) // cost) * cost if shortfall > 0 else 0
+            smallest = _minimum_contribution(required - remaining - total, cost)
             largest = min(available, reclaim_ceiling - total)
             for amount in range(smallest, largest + 1, cost):
                 # Charge tuple construction and comparison by their sizes,

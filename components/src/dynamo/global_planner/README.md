@@ -474,6 +474,8 @@ Semantics:
 - The planner skips choices that leave too few GPUs available from later
   donors. For example, if 10 GPUs are needed and later pools can release at
   most 7, a donor with 2-GPU replicas must release at least 2 replicas.
+  Policy validation uses the same bound on capacity above each pool's
+  minimum when checking whether the shared GPU floor can be reached.
 - `--max-search-steps` bounds the search (default 100,000 work units); policy
   feasibility has its own fixed limit and is rejected if unproven.
 
