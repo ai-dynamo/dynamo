@@ -471,6 +471,9 @@ Semantics:
 - Among feasible plans, the search minimizes reclamation from the highest donor
   priority first, then excess reclamation, then the number of affected pools;
   pool IDs break ties.
+- The planner skips choices that leave too few GPUs available from later
+  donors. For example, if 10 GPUs are needed and later pools can release at
+  most 7, a donor with 2-GPU replicas must release at least 2 replicas.
 - `--max-search-steps` bounds the search (default 100,000 work units); policy
   feasibility has its own fixed limit and is rejected if unproven.
 

@@ -277,7 +277,8 @@ def plan_allocation(
         (pool for pool in policy.pools if available_releases.get(pool.pool_id, 0) > 0),
         key=lambda pool: pool.pool_id,
     )
-    if sum(available_releases.values()) < required:
+    available_total = sum(available_releases.values())
+    if available_total < required:
         return decision(AllocationReason.INSUFFICIENT_CAPACITY)
 
     # Above this bound, returning any reclaimed replica still meets the needed
@@ -292,6 +293,7 @@ def plan_allocation(
         reclaim = _cheapest_reclaim(
             donors,
             available_releases,
+            available_total,
             voluntary_releases,
             requester.priority,
             required,
@@ -328,6 +330,7 @@ def _voluntary_releases(
 def _cheapest_reclaim(
     donors: Sequence[PoolAllocationPolicy],
     available_releases: Mapping[str, int],
+    remaining: int,
     voluntary_releases: Mapping[str, int],
     requester_priority: int,
     required: int,
@@ -354,9 +357,15 @@ def _cheapest_reclaim(
     for index, pool in enumerate(donors):
         following: dict[int, tuple[tuple[int, ...], int, tuple[int, ...]]] = {}
         available = available_releases[pool.pool_id]
+        remaining -= available
+        cost = pool.gpu_per_replica
         for total, (class_totals, affected, reductions) in states.items():
+            # Even if every later pool releases all available GPUs, this
+            # donor must cover the shortfall in whole replicas.
+            shortfall = required - remaining - total
+            smallest = ((shortfall + cost - 1) // cost) * cost if shortfall > 0 else 0
             largest = min(available, reclaim_ceiling - total)
-            for amount in range(0, largest + 1, pool.gpu_per_replica):
+            for amount in range(smallest, largest + 1, cost):
                 # Charge tuple construction and comparison by their sizes,
                 # so a very wide policy cannot bypass the search-work bound.
                 budget.consume(1 + len(priorities) + index + 1)
