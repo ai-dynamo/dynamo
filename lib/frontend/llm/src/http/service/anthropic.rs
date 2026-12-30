@@ -7,7 +7,6 @@
 //! chat completions, processed by the existing engine, and responses/streams
 //! are converted back to Anthropic format.
 
-use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,7 +36,7 @@ use super::{
     metrics::process_chat_response_and_observe_metrics as process_response_and_observe_metrics,
     service_v2::{self, BackendErrorCheck},
 };
-use dynamo_discovery::types::Annotated;
+use dynamo_discovery::{CommittedCatalog, types::Annotated};
 use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::input_trigger::classify_anthropic_request;
 use dynamo_frontend_protocols::anthropic::stream_converter::AnthropicStreamConverter;
@@ -1118,12 +1117,10 @@ async fn handler_count_tokens(
 // ---------------------------------------------------------------------------
 
 /// Build a lookup of model display_name -> context_length from model cards.
-fn build_model_context_map(state: &service_v2::State) -> std::collections::HashMap<String, u32> {
-    state
-        .manager()
-        .get_model_cards()
-        .iter()
-        .map(|c| (c.display_name.clone(), c.effective_context_length()))
+fn build_model_context_map(catalog: &CommittedCatalog) -> std::collections::HashMap<&str, u32> {
+    catalog
+        .model_cards()
+        .map(|card| (card.display_name.as_str(), card.effective_context_length()))
         .collect()
 }
 
@@ -1156,15 +1153,15 @@ fn model_env_overrides() -> (Option<u64>, Option<u64>) {
 /// Aliases have no card of their own (the map is keyed by the primary's
 /// display_name), so fall back to the primary's context length.
 fn resolve_context_window(
-    state: &service_v2::State,
+    catalog: &CommittedCatalog,
     model_name: &str,
-    card_map: &std::collections::HashMap<String, u32>,
+    card_map: &std::collections::HashMap<&str, u32>,
     env_override: Option<u64>,
 ) -> Option<u64> {
     env_override.or_else(|| {
         card_map
             .get(model_name)
-            .or_else(|| card_map.get(&state.manager().resolve_canonical_name(model_name)))
+            .or_else(|| card_map.get(catalog.canonical_name(model_name)))
             .map(|&cl| cl as u64)
     })
 }
@@ -1184,19 +1181,16 @@ async fn list_models(
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    // Only advertise models whose worker set is complete in at least one
-    // namespace, matching the OpenAI `/v1/models` gate. A registered-but-broken
-    // deployment (e.g. decode-only with no prefill peer) stays hidden.
-    let models: HashSet<String> = state.manager().serving_ready_display_names();
-    let card_map = build_model_context_map(&state);
+    let catalog = state.manager().catalog_snapshot();
+    let card_map = build_model_context_map(&catalog);
     let (cw_override, mot_override) = model_env_overrides();
 
     let created_at = chrono::DateTime::from_timestamp(created as i64, 0)
         .unwrap_or_default()
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
-    let data: Vec<serde_json::Value> = models
-        .iter()
+    let data: Vec<serde_json::Value> = state
+        .serving_ready_models(&catalog)
         .map(|name| {
             let mut obj = serde_json::json!({
                 "id": name,
@@ -1204,7 +1198,7 @@ async fn list_models(
                 "type": "model",
                 "created_at": created_at,
             });
-            if let Some(cw) = resolve_context_window(&state, name, &card_map, cw_override) {
+            if let Some(cw) = resolve_context_window(&catalog, name, &card_map, cw_override) {
                 obj["max_input_tokens"] = serde_json::json!(cw);
             }
             if let Some(mot) = mot_override {
@@ -1242,31 +1236,25 @@ async fn get_model(
     // Strip leading slash from wildcard capture (axum `/{*key}` includes it).
     let model_id = model_id.strip_prefix('/').unwrap_or(&model_id);
 
-    if state.manager().get_committed_model(model_id).is_none()
-        && let Some(base) = model_id.strip_suffix("/ready")
-        && state.manager().get_committed_model(base).is_some()
-    {
-        return super::openai::get_model_readiness(&state, base);
+    use super::openai::{
+        ModelResource, check_model_metadata_ready, find_model_resource, get_model_readiness,
+    };
+
+    let catalog = state.manager().catalog_snapshot();
+    match find_model_resource(&catalog, model_id)? {
+        ModelResource::Metadata(model) => {
+            check_model_metadata_ready(&state, &catalog, model_id, model)?;
+        }
+        ModelResource::Readiness(model) => return Ok(get_model_readiness(&state, &catalog, model)),
     }
-
-    super::openai::check_ready(&state)?;
-
-    let models: HashSet<String> = state.manager().model_display_names();
-    if !models.contains(model_id) {
-        return Err(super::openai::ErrorMessage::model_not_found());
-    }
-
-    // Registered but incomplete worker set → 503, mirroring the OpenAI retrieve
-    // path so an incomplete deployment isn't reported as retrievable.
-    super::openai::check_model_serving_ready(&state, model_id)?;
 
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let card_map = build_model_context_map(&state);
+    let card_map = build_model_context_map(&catalog);
     let (cw_override, mot_override) = model_env_overrides();
-    let context_window = resolve_context_window(&state, model_id, &card_map, cw_override);
+    let context_window = resolve_context_window(&catalog, model_id, &card_map, cw_override);
 
     let created_at = chrono::DateTime::from_timestamp(created as i64, 0)
         .unwrap_or_default()
