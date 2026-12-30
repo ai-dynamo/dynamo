@@ -7,6 +7,7 @@ import pytest
 
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.adapters import AggPlanner
+from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.core.planner_factory import (
     construct_connector,
     construct_environment,
@@ -110,6 +111,7 @@ def test_construct_environment_binds_namespace_without_runtime():
     assert namespace_source is environment.runtime_namespace_source
     assert namespace_source.runtime_namespace() == "base-ns"
     fpm_provider_class.assert_not_called()
+    assert environment.perf_model_factory() is PlannerEnginePerfModel
 
 
 @pytest.mark.asyncio

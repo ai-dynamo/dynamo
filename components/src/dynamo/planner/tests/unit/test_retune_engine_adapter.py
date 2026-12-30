@@ -14,6 +14,7 @@ import logging
 
 import pytest
 
+from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.core.types import (
     RetuneDecision,
     RetuneParams,
@@ -51,6 +52,7 @@ def _engine(**overrides) -> OrchestratorEngineAdapter:
         caps(),
         clock=VirtualClock(),
         retune_inputs=retune_inputs(),
+        perf_model_factory=PlannerEnginePerfModel,
     )
 
 
@@ -94,7 +96,11 @@ def test_controller_receives_config_inputs_capabilities_clock_and_cadence(
     clock = VirtualClock()
 
     engine = OrchestratorEngineAdapter(
-        config, capabilities, clock=clock, retune_inputs=inputs
+        config,
+        capabilities,
+        clock=clock,
+        retune_inputs=inputs,
+        perf_model_factory=PlannerEnginePerfModel,
     )
 
     (controller,) = stub_controller.instances

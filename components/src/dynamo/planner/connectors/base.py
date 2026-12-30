@@ -18,10 +18,7 @@ from dynamo.planner.core.types import WorkerCounts
 from dynamo.planner.monitoring.worker_info import WorkerInfo
 
 if TYPE_CHECKING:
-    from dynamo.planner.monitoring.dgd_services import (
-        ComponentGPUShape,
-        ComponentPowerConfig,
-    )
+    from dynamo.planner.environment.state import ComponentGPUShape, ComponentPowerConfig
 
 
 class WorkerInfoProvider(Protocol):

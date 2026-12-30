@@ -22,6 +22,7 @@ from prometheus_api_client import PrometheusApiClientException
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core import RequestFlowObservation
 from dynamo.planner.core.base import NativePlannerBase
+from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.core.types import (
     EngineCapabilities,
     ScheduledTick,
@@ -334,7 +335,10 @@ async def test_engine_adapter_feeds_the_flow_to_the_load_gates(age_s, flow):
     )
     engine = EngineCapabilities(num_gpu=1, max_num_batched_tokens=2048)
     adapter = OrchestratorEngineAdapter(
-        config, WorkerCapabilities(prefill=engine, decode=engine), clock=VirtualClock()
+        config,
+        WorkerCapabilities(prefill=engine, decode=engine),
+        clock=VirtualClock(),
+        perf_model_factory=PlannerEnginePerfModel,
     )
     tick = adapter.initial_tick(start_s=0.0)
 

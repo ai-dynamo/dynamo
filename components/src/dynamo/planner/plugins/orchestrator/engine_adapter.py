@@ -89,6 +89,7 @@ from dynamo.planner.core.budget import (
     proportional_clamp_pair,
     proportional_clamp_single,
 )
+from dynamo.planner.core.engine_perf_model import EnginePerfModelFactory
 from dynamo.planner.core.state_machine import PlannerScalingState
 from dynamo.planner.core.types import (
     BatchDrainLimitDecision,
@@ -181,6 +182,9 @@ class OrchestratorEngineAdapter:
     5. ``await tick(scheduled_tick, tick_input)`` — repeatedly.
     6. ``await shutdown()`` — release plugin transports.
 
+    ``perf_model_factory`` builds the engine performance models. It is required
+    with ``optimization_target: sla`` and unused otherwise.
+
     When ``config.retune`` is set, the adapter also owns a
     ``RetuneController`` built from ``retune_inputs``: ``initial_tick``
     anchors its window schedule, every ``tick`` runs it after the plugin
@@ -203,6 +207,7 @@ class OrchestratorEngineAdapter:
         clock: Optional[Clock] = None,
         retune_inputs: Optional[RetuneInputs] = None,
         retune_hooks: Optional[RetuneHooks] = None,
+        perf_model_factory: Optional[EnginePerfModelFactory] = None,
     ) -> None:
         self._config = config
         self._capabilities = capabilities
@@ -361,7 +366,9 @@ class OrchestratorEngineAdapter:
             capabilities=capabilities,
             metrics=self._plugin_framework_metrics,
         )
-        self._scaling_state = PlannerScalingState(config, capabilities)
+        self._scaling_state = PlannerScalingState(
+            config, capabilities, perf_model_factory=perf_model_factory
+        )
 
         # Registration gateway lifecycle: populated lazily by
         # ``_maybe_start_gateway`` if config opts in; consumed by

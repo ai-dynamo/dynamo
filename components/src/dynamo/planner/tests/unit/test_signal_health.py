@@ -15,6 +15,7 @@ from dynamo.common.forward_pass_metrics import (
     encode,
 )
 from dynamo.planner.config.planner_config import PlannerConfig
+from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.core.state_machine import PlannerScalingState
 from dynamo.planner.core.types import (
     EngineCapabilities,
@@ -152,6 +153,7 @@ def _scaling_inputs():
         WorkerCapabilities(
             decode=EngineCapabilities(max_num_batched_tokens=1024, max_kv_tokens=1024)
         ),
+        perf_model_factory=PlannerEnginePerfModel,
     )
     counts = WorkerCounts(ready_num_decode=1)
     state.observe_worker_counts(counts)

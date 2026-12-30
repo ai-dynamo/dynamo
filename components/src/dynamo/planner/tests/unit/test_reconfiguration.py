@@ -20,6 +20,7 @@ from dynamo.planner.core.engine_protocol import (
     ReconfigurableEngineProtocol,
 )
 from dynamo.planner.core.load.predictors import ARIMAPredictor, KalmanPredictor
+from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.core.types import (
     EngineCapabilities,
     FpmObservations,
@@ -98,7 +99,10 @@ async def test_reconfiguration_preserves_complete_prediction_windows(
     )
     clock = VirtualClock()
     engine = OrchestratorEngineAdapter(
-        planner.config, planner._build_worker_capabilities(), clock=clock
+        planner.config,
+        planner._build_worker_capabilities(),
+        clock=clock,
+        perf_model_factory=PlannerEnginePerfModel,
     )
     planner._engine = engine
     tick = engine.initial_tick(0.0)

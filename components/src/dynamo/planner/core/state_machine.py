@@ -32,8 +32,11 @@ from dynamo.planner.core.budget import (
     proportional_clamp_single,
 )
 from dynamo.planner.core.burst_scaling import BurstScalingMixin
+from dynamo.planner.core.engine_perf_model import (
+    EnginePerfModel,
+    EnginePerfModelFactory,
+)
 from dynamo.planner.core.load_scaling import EmittedLoadChange, LoadScalingMixin
-from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.core.request_flow import RequestFlowTracker
 from dynamo.planner.core.throughput_scaling import (
     PoolThroughput,
@@ -95,6 +98,8 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
         self,
         config: PlannerConfig,
         capabilities: Optional[WorkerCapabilities] = None,
+        *,
+        perf_model_factory: Optional[EnginePerfModelFactory] = None,
     ) -> None:
         self._config = config
         self._capabilities = capabilities or WorkerCapabilities()
@@ -111,21 +116,23 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
 
         # Easy mode uses static thresholds -- no perf models needed.
         if not self._is_easy:
+            if perf_model_factory is None:
+                raise ValueError("optimization_target='sla' needs a perf_model_factory")
             if self._is_agg:
-                self._agg_regression = PlannerEnginePerfModel(
+                self._agg_regression = perf_model_factory(
                     worker_type="aggregated",
                     config=config,
                     capabilities=self._capabilities.decode,
                 )
             else:
                 if self._has_prefill:
-                    self._prefill_regression = PlannerEnginePerfModel(
+                    self._prefill_regression = perf_model_factory(
                         worker_type="prefill",
                         config=config,
                         capabilities=self._capabilities.prefill,
                     )
                 if self._has_decode:
-                    self._decode_regression = PlannerEnginePerfModel(
+                    self._decode_regression = perf_model_factory(
                         worker_type="decode",
                         config=config,
                         capabilities=self._capabilities.decode,
@@ -338,9 +345,9 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
     def install_regressions(
         self,
         *,
-        prefill: Optional[PlannerEnginePerfModel] = None,
-        decode: Optional[PlannerEnginePerfModel] = None,
-        agg: Optional[PlannerEnginePerfModel] = None,
+        prefill: Optional[EnginePerfModel] = None,
+        decode: Optional[EnginePerfModel] = None,
+        agg: Optional[EnginePerfModel] = None,
     ) -> None:
         if prefill is not None:
             self._prefill_regression = prefill
@@ -948,23 +955,23 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
     # ------------------------------------------------------------------
 
     @property
-    def prefill_regression(self) -> PlannerEnginePerfModel:
+    def prefill_regression(self) -> EnginePerfModel:
         if not self._has_prefill:
             raise AttributeError(f"No prefill regression in mode={self._config.mode}")
         return self._prefill_regression
 
     @property
-    def decode_regression(self) -> PlannerEnginePerfModel:
+    def decode_regression(self) -> EnginePerfModel:
         if not self._has_decode or self._is_agg:
             raise AttributeError(f"No decode regression in mode={self._config.mode}")
         return self._decode_regression
 
     @property
-    def agg_regression(self) -> PlannerEnginePerfModel:
+    def agg_regression(self) -> EnginePerfModel:
         if not self._is_agg:
             raise AttributeError(f"No agg regression in mode={self._config.mode}")
         return self._agg_regression
 
     @property
-    def regression(self) -> PlannerEnginePerfModel:
+    def regression(self) -> EnginePerfModel:
         return self.agg_regression

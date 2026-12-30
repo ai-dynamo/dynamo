@@ -356,7 +356,9 @@ Per-engine FPM queue depths from `_collect_fpm()` are exported as labeled Promet
 
 The regression from FPM observations to forward-pass time is AISimulate's `fpm_regression`
 estimator. `PlannerEnginePerfModel` in `components/src/dynamo/planner/core/perf_model/` builds one
-estimator for each worker type and tunes it with the observed FPMs. From its forward-pass
+estimator for each worker type and tunes it with the observed FPMs. The scaling code reads it through
+the `EnginePerfModel` interface in `core/engine_perf_model.py`; `PlannerEnvironment` supplies the
+factory that creates it. From its forward-pass
 estimates the Planner derives TTFT by simulating chunked prefill scheduling (chunks of
 `max_num_batched_tokens`), ITL for the total decode load, and the capacity of one engine.
 

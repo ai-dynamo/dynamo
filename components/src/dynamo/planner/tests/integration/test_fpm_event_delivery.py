@@ -21,6 +21,7 @@ from dynamo.llm import (
 )
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.base import NativePlannerBase
+from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.core.state_machine import PlannerScalingState
 from dynamo.planner.core.types import (
     EngineCapabilities,
@@ -62,6 +63,9 @@ class _PlannerEnvironment(_PlannerSources):
 
     def collect_fpm(self):
         return self._provider.collect_fpm()
+
+    def perf_model_factory(self):
+        return PlannerEnginePerfModel
 
 
 class _DecodePlanner(NativePlannerBase):

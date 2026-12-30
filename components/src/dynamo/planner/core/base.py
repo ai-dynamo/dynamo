@@ -831,6 +831,7 @@ class NativePlannerBase:
                 None if live_retune is None else live_retune.retune_inputs()
             ),
             retune_hooks=None if live_retune is None else live_retune.hooks(),
+            perf_model_factory=self.environment.perf_model_factory(),
         )
         return self._engine
 

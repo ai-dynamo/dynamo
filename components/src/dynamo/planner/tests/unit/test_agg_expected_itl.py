@@ -333,6 +333,7 @@ def test_agg_decode_scaling_asks_for_the_configured_estimate(
     state = PlannerScalingState(
         _config(**config),
         WorkerCapabilities(decode=EngineCapabilities(max_num_batched_tokens=8192)),
+        perf_model_factory=PlannerEnginePerfModel,
     )
     state.observe_worker_counts(WorkerCounts(ready_num_decode=2))
 

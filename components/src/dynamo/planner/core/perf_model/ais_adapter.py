@@ -16,7 +16,7 @@ import logging
 import math
 import os
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Optional
@@ -37,12 +37,12 @@ from dynamo.planner.config.planner_config import (
     PlannerConfig,
     ais_perf_model_role_config,
 )
+from dynamo.planner.core.engine_perf_model import PlannerEngineCapacity, WorkerType
 from dynamo.planner.core.perf_model.engine_query import (
     AggPrefillWorkload,
     AISCoreEnginePerfModel,
     EngineCapacityRequest,
     EnginePerfLimits,
-    WorkerType,
 )
 from dynamo.planner.core.types import EngineCapabilities
 
@@ -72,17 +72,6 @@ def _clamp_kv_hit_rate(kv_hit_rate: Optional[float]) -> float:
     if kv_hit_rate is None or math.isnan(kv_hit_rate):
         return 0.0
     return max(0.0, min(_MAX_KV_HIT_RATE_DISCOUNT, float(kv_hit_rate)))
-
-
-@dataclass(frozen=True)
-class PlannerEngineCapacity:
-    """Normalized capacity result consumed by planner throughput scaling."""
-
-    rps: float
-    ttft_ms: Optional[float] = None
-    itl_ms: Optional[float] = None
-    e2e_latency_ms: Optional[float] = None
-    eligible: bool = True
 
 
 class _MovingAverage:

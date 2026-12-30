@@ -20,7 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-from dynamo.planner import TargetReplica
+from dynamo.planner.config.defaults import TargetReplica
 
 
 @dataclass

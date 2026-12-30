@@ -18,11 +18,13 @@ from dynamo.planner.connectors.base import (
     is_startup_aware_connector,
 )
 from dynamo.planner.core.budget import minimum_power_footprint_fits
+from dynamo.planner.core.engine_perf_model import EnginePerfModelFactory
 from dynamo.planner.core.live_signals import LiveSignals
 from dynamo.planner.core.types import (
     BatchDrainLimitDecision,
     BatchSchedulingObservation,
     FpmObservations,
+    Metrics,
     TrafficObservation,
 )
 from dynamo.planner.environment.interface import (
@@ -34,13 +36,13 @@ from dynamo.planner.environment.metrics_provider.interface import (
     FpmMetricsProvider,
     TrafficMetricsProvider,
 )
-from dynamo.planner.environment.state import ComponentState, DeploymentState
-from dynamo.planner.errors import DeploymentValidationError
-from dynamo.planner.monitoring.dgd_services import (
+from dynamo.planner.environment.state import (
     ComponentGPUShape,
     ComponentPowerConfig,
+    ComponentState,
+    DeploymentState,
 )
-from dynamo.planner.monitoring.traffic_metrics import Metrics
+from dynamo.planner.errors import DeploymentValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +123,7 @@ class PlannerEnvironmentImpl(PlannerEnvironment):
         fpm_provider: Optional[FpmMetricsProvider] = None,
         batch_provider: Optional[BatchSchedulingProvider] = None,
         runtime_namespace_source: Optional[RuntimeNamespaceSource] = None,
+        perf_model_factory: Optional[EnginePerfModelFactory] = None,
     ) -> None:
         self.config = config
         self.require_prefill = require_prefill
@@ -130,8 +133,12 @@ class PlannerEnvironmentImpl(PlannerEnvironment):
         self.fpm_provider = fpm_provider or NoopFpmMetricsProvider()
         self.batch_provider = batch_provider or NoopBatchSchedulingProvider()
         self.runtime_namespace_source = runtime_namespace_source
+        self._perf_model_factory = perf_model_factory
         self._state = DeploymentState()
         self._metrics_state = Metrics()
+
+    def perf_model_factory(self) -> Optional[EnginePerfModelFactory]:
+        return self._perf_model_factory
 
     async def initialize(self) -> None:
         await self.controller.async_init()

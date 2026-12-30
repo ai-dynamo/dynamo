@@ -24,8 +24,12 @@ import plotly.graph_objects as go  # type: ignore[import-untyped]
 from plotly.subplots import make_subplots  # type: ignore[import-untyped]
 
 from dynamo.planner.config.planner_config import PlannerConfig
-from dynamo.planner.core.types import PlannerEffects, TickDiagnostics, TickInput
-from dynamo.planner.monitoring.traffic_metrics import Metrics
+from dynamo.planner.core.types import (
+    Metrics,
+    PlannerEffects,
+    TickDiagnostics,
+    TickInput,
+)
 
 logger = logging.getLogger(__name__)
 
