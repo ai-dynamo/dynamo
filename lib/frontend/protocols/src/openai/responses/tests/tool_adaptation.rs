@@ -77,6 +77,56 @@ fn allowed_tools_keep_declared_catalog_in_legacy_prompt() {
     );
 }
 
+/// Python processors receive the declared catalog as `chat_template_tools`
+/// while `tools` stays limited to the allowed functions.
+#[test]
+fn allowed_tools_keep_declared_catalog_for_python_processors() {
+    let mut get_time = func("get_time");
+    get_time["description"] = json!("Default city is Oslo.");
+    let tools = json!([func("get_weather"), get_time]);
+    let names = |value: &Value| -> Vec<String> {
+        value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["function"]["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    for mode in ["auto", "required"] {
+        let req: NvCreateResponse = serde_json::from_value(json!({"model":"m","input":"hi",
+            "tools":tools,
+            "tool_choice":{"type":"allowed_tools","mode":mode,"tools":[{"type":"function","name":"get_weather"}]}}))
+        .unwrap();
+        let chat: NvCreateChatCompletionRequest = req.try_into().unwrap();
+        let python = chat
+            .python_chat_processor_request_json(Default::default())
+            .unwrap();
+        assert_eq!(names(&python["tools"]), vec!["get_weather"]);
+        assert_eq!(python["tool_choice"], mode);
+        let catalog = &python["chat_template_tools"];
+        assert_eq!(names(catalog), vec!["get_weather", "get_time"]);
+        assert_eq!(
+            catalog[1]["function"]["description"],
+            "Default city is Oslo."
+        );
+        assert_eq!(
+            catalog[1]["function"]["parameters"]["properties"]["q"]["type"],
+            "string"
+        );
+        assert!(python.get("responses_native_tools").is_none());
+        let wire = serde_json::to_value(&chat).unwrap();
+        assert!(wire.get("chat_template_tools").is_none());
+    }
+
+    let unrestricted: NvCreateResponse =
+        serde_json::from_value(json!({"model":"m","input":"hi","tools":tools})).unwrap();
+    let chat: NvCreateChatCompletionRequest = unrestricted.try_into().unwrap();
+    let python = chat
+        .python_chat_processor_request_json(Default::default())
+        .unwrap();
+    assert!(python.get("chat_template_tools").is_none());
+}
+
 #[test]
 fn tool_less_responses_do_not_enable_template_tool_instructions() {
     use dynamo_renderer::OAIChatLikeRequest;
@@ -350,6 +400,12 @@ fn allowed_tools_keep_declared_native_namespace_members() {
     let req: NvCreateResponse = serde_json::from_value(json!({"model":"m","input":"hi",
         "tools":[{"type":"namespace","name":"web","description":"Web","defer_loading":true,"tools":[func("alpha"),func("beta")]}],
         "tool_choice":{"type":"allowed_tools","mode":"auto","tools":[{"type":"function","name":"alpha","namespace":"web"}]}})).unwrap();
+    let chat: NvCreateChatCompletionRequest = req.clone().try_into().unwrap();
+    let python = chat
+        .python_chat_processor_request_json(Default::default())
+        .unwrap();
+    assert!(python.get("responses_native_tools").is_some());
+    assert!(python.get("chat_template_tools").is_none());
     for template in [TEMPLATE, "{{ tools | tojson }}"] {
         let f = formatter(template);
         let mut chat: NvCreateChatCompletionRequest = req.clone().try_into().unwrap();

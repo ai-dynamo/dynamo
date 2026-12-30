@@ -40,7 +40,7 @@ Every replica in a worker set must have the same model deployment card checksum.
 
 ### Worker-Selection Policies
 
-In KV mode, a worker-selection policy picks the worker for each role. See [Built-In Policies](../../../../reference/components/frontend-configuration.mdx#built-in-policies) for the policies the frontend ships.
+In KV mode, a worker-selection policy picks the worker for each role. See [Built-in policies](../../../../reference/components/frontend-configuration.mdx#built-in-policies) for the full list. [SITA](../../../../reference/components/frontend-configuration.mdx#sita-parameters) assigns requests to worker bands by estimated work. [Prefill Buckets](#prefill-buckets) routes Prefill requests to configured worker groups.
 
 ```yaml
 worker_selection:

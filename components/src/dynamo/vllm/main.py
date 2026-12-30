@@ -68,6 +68,7 @@ from dynamo.llm import (
 )
 from dynamo.runtime import Endpoint
 from dynamo.runtime.logging import configure_dynamo_logging
+from dynamo.vllm.benchmark_additional_config import BenchmarkAdditionalConfig
 from dynamo.vllm.kv_connector_protocols import MULTI_CONNECTOR_WRAPPERS
 from dynamo.vllm.kv_hints import kvcr_host_capacity_blocks, publish_kv_hint_capabilities
 from dynamo.vllm.nixl_telemetry import allow_nixl_telemetry_capture
@@ -957,7 +958,9 @@ def setup_vllm_engine(
             os.environ[
                 ENV_FPM_BENCHMARK_OUTPUT_PATH
             ] = f"/tmp/benchmark_results_{short_id}.json"
-        vllm_config.additional_config["benchmark"] = bench
+        vllm_config.additional_config = BenchmarkAdditionalConfig(
+            vllm_config.additional_config or {}, bench
+        )
         logger.info("Benchmark config injected into additional_config")
 
     factory = []
@@ -1157,19 +1160,13 @@ async def register_vllm_model(
     )
     runtime_values = get_engine_cache_info(engine_client)
     num_gpu_blocks = runtime_values["num_gpu_blocks"]
-    # Get data_parallel_size from vllm_config (defaults to 1)
     if num_gpu_blocks is None:
-        # TODO(upstream-vllm): remove this workaround once vLLM propagates
-        # num_gpu_blocks from Ray DP workers back to the main-process vllm_config.
-        # With Ray-based data-parallel backend, num_gpu_blocks is computed inside
-        # Ray worker processes and is never written back to the main-process
-        # vllm_config.  Use 0 as a sentinel so the Rust runtime can still register
-        # the model; KV-cache capacity metrics will be unavailable in this mode.
-        logging.warning(
-            "num_gpu_blocks is None (expected when using --data-parallel-backend ray). "
-            "Setting total_kv_blocks=0 for model registration."
+        # vLLM reports num_gpu_blocks in the engine ready response for every
+        # data-parallel backend, Ray included (vllm-project/vllm#39364).
+        raise RuntimeError(
+            "vLLM did not report num_gpu_blocks; cannot register the model "
+            "without its KV cache capacity."
         )
-        num_gpu_blocks = 0
     runtime_config.total_kv_blocks = per_rank_kv_blocks(num_gpu_blocks, dp_range[1])
     runtime_config.cache_owner_capacity_blocks = kvcr_host_capacity_blocks(
         config.engine_args,
