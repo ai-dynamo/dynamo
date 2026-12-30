@@ -3046,7 +3046,6 @@ mod tests {
         });
         next.unwrap();
 
-        // The slow worker answers after all.
         write_ack(&mut silent_peer).await;
         tokio::time::timeout(Duration::from_secs(5), inflight)
             .await
@@ -3063,7 +3062,7 @@ mod tests {
     async fn connection_that_answers_other_requests_survives_a_timeout() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let client = client_with_timeout(Duration::from_millis(500));
+        let client = client_with_timeout(Duration::from_secs(60));
 
         let conn = client.pool.get_connection(addr).await.unwrap();
         let (mut peer, _) = listener.accept().await.unwrap();
@@ -3082,10 +3081,16 @@ mod tests {
             async {
                 assert!(read_request_frame(&mut peer).await);
                 write_ack(&mut peer).await;
+                earlier.await.unwrap().unwrap();
+                // Nothing else can happen now, so the paused clock jumps to the deadline.
+                tokio::time::pause();
             }
         );
-        assert!(later.is_err());
-        earlier.await.unwrap().unwrap();
+        assert!(match_error_chain(
+            later.unwrap_err().as_ref(),
+            &[ErrorType::ConnectionTimeout],
+            &[]
+        ));
         let same = client.pool.get_connection(addr).await.unwrap();
         assert!(Arc::ptr_eq(&conn, &same));
     }
