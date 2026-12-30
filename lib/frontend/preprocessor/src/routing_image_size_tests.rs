@@ -62,7 +62,7 @@ fn image_crate(
     }
 
     let exif = if format == Some(ImageFormat::WebP) {
-        media::exif_orientation(bytes, ImageFormat::WebP)
+        crate::exif_routing_parity_tests::webp_orientation(bytes)
     } else {
         decoder.orientation().map_err(Into::into)
     };
@@ -743,14 +743,17 @@ fn a_jpeg_kind_that_only_libjpeg_turbo_reads_has_a_size() {
             "{name}"
         );
         assert_eq!(inline(routed, &bytes, Encoded), size((16, 8)), "{name}");
-        // The EXIF orientation still needs the `image` crate's decoder.
-        for read in [image_crate as Read, routed] {
-            assert_eq!(
-                fetched(read, &bytes, ExifTransposed),
-                (2, Outcome::NoSize),
-                "{name}"
-            );
-        }
+        // The EXIF orientation needed the `image` crate's decoder too.
+        assert_eq!(
+            fetched(image_crate, &bytes, ExifTransposed),
+            (2, Outcome::NoSize),
+            "{name}"
+        );
+        assert_eq!(
+            fetched(routed, &bytes, ExifTransposed),
+            (1, size((16, 8))),
+            "{name}"
+        );
     }
 }
 
@@ -829,9 +832,9 @@ fn jpeg_header_len(jpeg: &[u8]) -> usize {
 /// `values`, and compares the two reads of the changed file. A difference is
 /// one of the three kinds of `Differences`:
 ///
-/// - JPEG gains a size where only libjpeg-turbo reads the header, under the
-///   `Encoded` policy alone, and loses it where libjpeg-turbo refuses the
-///   header or warns. The two never read two sizes.
+/// - JPEG gains a size where only libjpeg-turbo reads the header, and loses
+///   it where libjpeg-turbo refuses the header or warns. The two never read
+///   two sizes.
 /// - GIF loses the size where the first frame cannot be read, and the canvas
 ///   is never smaller than the screen. It never gains a size.
 fn changed_jpeg_and_gif_bytes(values: fn(u8) -> Vec<u8>) -> Vec<(&'static str, Differences)> {
@@ -881,7 +884,7 @@ fn changed_jpeg_and_gif_bytes(values: fn(u8) -> Vec<u8>) -> Vec<(&'static str, D
                     match (before, now) {
                         (before, now) if before == now => {}
                         (Outcome::NoSize, Outcome::Size(..)) => {
-                            assert!(!gif && policy == Encoded, "{name}, {policy:?}");
+                            assert!(!gif, "{name}, {policy:?}");
                             count.gained += 1;
                         }
                         (Outcome::Size(..), Outcome::NoSize) => count.lost += 1,
