@@ -4,7 +4,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -488,7 +488,7 @@ async def test_hicache_publish_failure_preserves_core_capacity(
     "child_index, worker_id, expected",
     [
         (None, None, None),  # not a gateway child
-        ("0", "11", None),  # child 0 relays the engine's FPM
+        ("0", "10", None),  # child 0 relays the engine's FPM, re-stamped with its id
         ("1", "12", False),  # sibling with its own id (etcd / file discovery)
         ("1", "11", None),  # sibling sharing child 0's id (Kubernetes discovery)
     ],
@@ -550,6 +550,30 @@ async def test_fpm_publisher_flag_only_on_siblings_with_their_own_id(
 
     flag = runtime_config.runtime_data.get(FPM_PUBLISHER_KEY)
     assert (None if flag is None else json.loads(flag)) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gateway_child, expected", [(True, "12"), (False, None)])
+async def test_registration_passes_endpoint_id_only_in_gateway_children(
+    register, monkeypatch, gateway_child, expected
+):
+    class StopRegistration(Exception):
+        pass
+
+    get_runtime_config = AsyncMock(side_effect=StopRegistration)
+    monkeypatch.setattr(register, "get_runtime_config", get_runtime_config)
+    monkeypatch.setattr(register, "is_gateway_child", lambda: gateway_child)
+
+    with pytest.raises(StopRegistration):
+        await register._register_model_with_runtime_config(
+            engine=SimpleNamespace(),
+            endpoint=SimpleNamespace(connection_id=lambda: 12),
+            server_args=SimpleNamespace(),
+            dynamo_args=SimpleNamespace(),
+            worker_type=register.WorkerType.Aggregated,
+        )
+
+    assert get_runtime_config.await_args.kwargs["worker_id"] == expected
 
 
 # Expected values follow SGLang MooncakeStore's `config_prefix`: backend tag (when

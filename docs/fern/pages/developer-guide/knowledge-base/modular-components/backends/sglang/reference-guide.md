@@ -128,12 +128,15 @@ DYN_SYSTEM_PORT=8081 python -m dynamo.sglang --model-path Qwen/Qwen3-0.6B --enab
 Both SGLang engine metrics (`sglang:*` prefix) and Dynamo runtime metrics (`dynamo_*` prefix) are served from the same endpoint.
 
 A value above 1 for `--gateway-workers` or `--tokenizer-worker-num` requests multiple gateway
-processes for one SGLang engine. Forward-pass metrics keep working in this mode: gateway child 0
-relays the shared schedulers' metrics under its own worker identity, and the other children mark
-their model cards as not publishing them. A Planner that takes the replica count from the
-DynamoGraphDeployment (`environment: kubernetes`) therefore sees one worker per engine. A Planner
-with `environment: virtual` counts every gateway child as a worker, so its worker-count check
-does not match the single forward-pass metrics worker of each engine.
+processes for one SGLang engine. On a single-node engine, forward-pass metrics work in this mode
+with etcd or file discovery. With Kubernetes discovery, which operator-managed workers use, and
+the default ZMQ event plane, the worker fails at startup instead; see the Kubernetes discovery
+paragraph below. Where the combination is supported, gateway child 0 relays the shared
+schedulers' metrics under its own worker identity, and the other children mark their model cards
+as not publishing them. A Planner that takes the replica count from the DynamoGraphDeployment
+(`environment: kubernetes`) therefore sees one worker per engine. A Planner with
+`environment: virtual` counts every gateway child as a worker, so its worker-count check does
+not match the single forward-pass metrics worker of each engine.
 
 Upgrade the Planner before you enable gateway mode with forward-pass metrics. With etcd or file
 discovery each gateway child registers its own worker id, and an older Planner, such as
