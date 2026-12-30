@@ -36,17 +36,25 @@ GMS shares weights between engines on one GPU. It does not move weights between 
 
 GMS operator deployments use the NVIDIA GPU DRA driver. They do not support nodes where the NVIDIA GPU device plugin also advertises the same GPUs to workloads. Running both allocators can assign one GPU to a DRA claim and a device-plugin pod at the same time.
 
-If the device plugin is installed cluster-wide, dedicate separate GPU nodes to GMS and prevent device-plugin pods from running there. On those nodes, install the NVIDIA GPU DRA driver with `gpuResourcesEnabledOverride=true`. Use a node label and matching toleration or affinity rules to keep device-plugin pods off the DRA nodes. Do not enable GMS on mixed-allocation nodes.
+If the device plugin is installed cluster-wide, dedicate separate GPU nodes to GMS. Label those nodes for DRA workloads, and prevent device-plugin pods from running there with node affinity that excludes the DRA label or with a taint that the device plugin does not tolerate. On those nodes, install the NVIDIA GPU DRA driver with `gpuResourcesEnabledOverride=true`. Do not enable GMS on mixed-allocation nodes.
 
 This limitation applies to both `IntraPod` and `InterPod` GMS modes. The operator does not share a device-plugin GPU between the engine and GMS containers without a DRA claim.
 
+```bash
+kubectl label nodes <dra-node> nvidia.com/gms-dra=true
+```
+
 ```yaml
-metadata:
-  labels:
-    nvidia.com/gms-dra: "true"
 spec:
-  nodeSelector:
-    nvidia.com/gms-dra: "true"
+  components:
+    - name: worker
+      type: worker
+      experimental:
+        gpuMemoryService: {}
+      podTemplate:
+        spec:
+          nodeSelector:
+            nvidia.com/gms-dra: "true"
 ```
 
 The exact device-plugin exclusion and DRA driver installation steps depend on the Kubernetes distribution. Verify that only the DRA driver advertises GPUs on selected nodes before starting a GMS workload.
