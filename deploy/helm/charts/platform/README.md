@@ -1286,7 +1286,7 @@ Kubernetes: `>=1.30.0-0`
 | file://components/operator | dynamo-operator | 1.9.0 |
 | https://charts.bitnami.com/bitnami | etcd | 12.0.18 |
 | https://nats-io.github.io/k8s/helm/charts/ | nats | 1.3.2 |
-| https://ray-project.github.io/kuberay-helm/ | kuberay-operator | 1.7.1 |
+| [KubeRay Helm index](https://ray-project.github.io/kuberay-helm/index.yaml) | kuberay-operator | 1.7.1 |
 | oci://ghcr.io/ai-dynamo/grove | grove(grove-charts) | v0.2.1-beta1 |
 | oci://ghcr.io/ai-dynamo/snapshot | snapshot | 0.3.2 |
 | oci://ghcr.io/kai-scheduler/kai-scheduler | kai-scheduler | 0.19.1 |

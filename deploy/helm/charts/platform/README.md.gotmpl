@@ -1277,6 +1277,14 @@ rejects custom `webhook.namespaceSelector` values.
 
 ## 🔧 Configuration
 
+{{/* KubeRay serves index.yaml but has no repository homepage. */}}
+{{- define "chart.requirementsTable" -}}
+| Repository | Name | Version |
+|------------|------|---------|
+{{- range .Dependencies }}
+| {{ if eq .Name "kuberay-operator" }}[KubeRay Helm index]({{ trimSuffix "/" .Repository }}/index.yaml){{ else }}{{ .Repository }}{{ end }} | {{ if .Alias }}{{ .Alias }}({{ .Name }}){{ else }}{{ .Name }}{{ end }} | {{ .Version }} |
+{{- end }}
+{{- end }}
 {{ template "chart.requirementsSection" . }}
 
 {{ template "chart.valuesSection" . }}
