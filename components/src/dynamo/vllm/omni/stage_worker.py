@@ -71,6 +71,28 @@ def _unlink_shm(name: str) -> None:
             segment.unlink()
 
 
+async def _cleanup_unpublished_output(
+    connector: Any, request_id: str, from_stage: str, to_stage: str
+) -> None:
+    # Transfer engines such as Mooncake key producer buffers by stage pair.
+    # Check the cleanup API only on disconnect, without importing optional engines.
+    cleanup = connector.cleanup
+    if {"from_stage", "to_stage"} <= inspect.signature(cleanup).parameters.keys():
+        result = cleanup(request_id, from_stage=from_stage, to_stage=to_stage)
+    else:
+        result = cleanup(request_id)
+    await ensure_awaited(result)
+
+
+async def _finish_cleanup(cleanup: asyncio.Future[Any]) -> None:
+    """Let a pending abort finish even if the caller drops the stream."""
+    try:
+        await asyncio.shield(cleanup)
+    except asyncio.CancelledError:
+        await asyncio.gather(cleanup, return_exceptions=True)
+        raise
+
+
 async def _run_stage(
     work: Coroutine[Any, Any, _T],
     context: Context | None,
@@ -92,13 +114,16 @@ async def _run_stage(
     finally:
         stopped.cancel()
         try:
-            # Abort while the engine still knows the request ID. Closing its
-            # iterator first can remove the ID from AsyncOmni's request map.
+            # Engines with an explicit abort need the reader to stay open.
             if not task.done() and abort is not None:
                 await abort()
         finally:
-            task.cancel()
-            await asyncio.gather(task, stopped, return_exceptions=True)
+            cancelling = task.cancel()
+            drain = asyncio.gather(task, stopped, return_exceptions=True)
+            if cancelling:
+                await _finish_cleanup(drain)
+            else:
+                await drain
 
 
 @dataclass
@@ -323,7 +348,9 @@ class OmniStageWorker:
                 return
             if _is_stopped(context):
                 if ok:
-                    await ensure_awaited(connector.cleanup(request_id))
+                    await _cleanup_unpublished_output(
+                        connector, request_id, from_s, to_s
+                    )
                 return
             if not ok:
                 yield {"error": "connector.put() failed", "finished": True}
@@ -377,7 +404,9 @@ class OmniStageWorker:
                 return
             if _is_stopped(context):
                 if ok:
-                    await ensure_awaited(router_connector.cleanup(request_id))
+                    await _cleanup_unpublished_output(
+                        router_connector, request_id, from_s, "router"
+                    )
                 return
             if not ok:
                 yield {"error": "router connector.put() failed", "finished": True}
@@ -396,21 +425,16 @@ class OmniStageWorker:
         yield {"shm_meta": shm_meta, "finished": True}
 
     async def _abort_generation(self, request_id: str) -> None:
-        if isinstance(self.engine, AsyncOmni):
-            # The orchestrator waits for the acknowledgement on an executor thread.
-            abort = self.engine.abort(request_id, timeout=ABORT_TIMEOUT_S)
-        elif hasattr(self.engine, "abort"):
-            abort = self.engine.abort(request_id)
-        else:
+        # AsyncOmni.generate() already performs a bounded abort on cancellation.
+        # An explicit abort here can spend a second timeout on the same request.
+        if isinstance(self.engine, AsyncOmni) or not hasattr(self.engine, "abort"):
             return
 
-        # A concurrent stream drop must not interrupt the abort or orphan it.
-        cleanup = asyncio.create_task(asyncio.wait_for(abort, ABORT_TIMEOUT_S))
+        abort = self.engine.abort(request_id)
         try:
-            await asyncio.shield(cleanup)
-        except asyncio.CancelledError:
-            await asyncio.gather(cleanup, return_exceptions=True)
-            raise
+            await _finish_cleanup(
+                asyncio.create_task(asyncio.wait_for(abort, ABORT_TIMEOUT_S))
+            )
         except (TimeoutError, RuntimeError):
             logger.warning(
                 "Stage %d failed to abort %s", self.stage_id, request_id, exc_info=True
@@ -456,18 +480,8 @@ class OmniStageWorker:
             prompt=tokens_prompt,
             params=params,
         )
-        # Pre-built EngineCoreRequests skip the output processor registration
-        # in _build_add_request_message (the isinstance(prompt, EngineCoreRequest)
-        # branch bypasses that block).  Register manually so that the engine's
-        # output processor can match the response back to this request.
+        # StagePool.submit_initial() registers the request on admission.
         prompt.external_req_id = prompt.request_id
-        self.engine.engine.output_processors[0].add_request(
-            request=prompt,
-            prompt=None,
-            parent_req=None,
-            request_index=0,
-            queue=None,
-        )
         return prompt
 
     def _process_stage_inputs(self, stage_list: list[_Proxy], original_prompt: Any):
