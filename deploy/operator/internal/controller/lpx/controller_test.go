@@ -1200,6 +1200,7 @@ func TestLPXRollingEngineHandoff(t *testing.T) {
 	initialCliques := &grovev1alpha1.PodCliqueList{}
 	require.NoError(t, r.List(t.Context(), initialCliques))
 	staleCliques, conflictNextDelete := false, false
+	var conflictedDelete string
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 		List: func(ctx context.Context, delegated client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			if cliques, ok := list.(*grovev1alpha1.PodCliqueList); ok && staleCliques {
@@ -1209,11 +1210,18 @@ func TestLPXRollingEngineHandoff(t *testing.T) {
 			return delegated.List(ctx, list, opts...)
 		},
 		Delete: func(ctx context.Context, delegated client.WithWatch, object client.Object, opts ...client.DeleteOption) error {
-			if request, ok := object.(*lpxv1alpha1.LPUPipelineRequest); ok && conflictNextDelete {
-				conflictNextDelete = false
-				live := getTestPipelineRequest(t, ctx, delegated, request.Namespace, request.Name)
-				live.Status.Phase = lpxv1alpha1.RequestPhaseUnsupported
-				require.NoError(t, delegated.Update(ctx, live))
+			if request, ok := object.(*lpxv1alpha1.LPUPipelineRequest); ok {
+				if conflictNextDelete {
+					conflictNextDelete = false
+					live := getTestPipelineRequest(t, ctx, delegated, request.Namespace, request.Name)
+					live.Status.Phase = lpxv1alpha1.RequestPhaseUnsupported
+					require.NoError(t, delegated.Update(ctx, live))
+				}
+				err := delegated.Delete(ctx, object, opts...)
+				if apierrors.IsConflict(err) {
+					conflictedDelete = request.Name
+				}
+				return err
 			}
 			return delegated.Delete(ctx, object, opts...)
 		},
@@ -1340,9 +1348,10 @@ func TestLPXRollingEngineHandoff(t *testing.T) {
 	require.NoError(t, err)
 	desired := captured.DeepCopy()
 	desired.Annotations[lpx.WorkloadDigestAnnotation] = "next-build"
+	conflictedDelete = ""
 	require.NoError(t, r.reconcilePipelineRequests(t.Context(), child, pcs, groups, cliques,
 		map[string]*lpxv1alpha1.LPUPipelineRequest{captured.Name: captured}, []*lpxv1alpha1.LPUPipelineRequest{desired}))
-	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
+	require.Equal(t, captured.Name, conflictedDelete)
 	allocations, err := r.getPipelineRequests(t.Context(), pcs)
 	require.NoError(t, err)
 	require.True(t, apiequality.Semantic.DeepEqual(retained, allocations[retained.Name]))
