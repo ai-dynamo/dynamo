@@ -1133,17 +1133,21 @@ impl PrefillRouter {
 
         let mut selected_prefill_worker = None;
         let prefill_result = async {
-            let dispatch = router.dispatch_prefill(
-                prefill_context,
-                &binding,
-                expected.is_some(),
-                handoff,
-                engine_ctx.clone(),
-                &mut selected_prefill_worker,
-            );
+            // Only the lookup path needs the task-local wrapper. Keep the second
+            // dispatch future out of the common path's stack frame.
+            let dispatch = || {
+                router.dispatch_prefill(
+                    prefill_context,
+                    &binding,
+                    expected.is_some(),
+                    handoff,
+                    engine_ctx.clone(),
+                    &mut selected_prefill_worker,
+                )
+            };
             let dispatched = match lookup.flatten() {
-                Some(lookup) => lookup.dispatch(dispatch).await?,
-                None => dispatch.await?,
+                Some(lookup) => lookup.dispatch(Box::pin(dispatch())).await?,
+                None => dispatch().await?,
             };
             // A lifecycle resumed on a binding without the classifier keeps the classified
             // attempt's worker.
