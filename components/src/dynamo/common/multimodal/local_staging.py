@@ -9,21 +9,21 @@ import torch
 def prepare_local_copy(embeddings: torch.Tensor) -> Callable[[], torch.Tensor]:
     """Return a host read to finish on the serialization thread.
 
-    NPU current streams are thread-local. Record the copy on the producer's
-    stream before handing work to the executor. Keep the contiguous source
-    alive until its copy finishes without fencing unrelated streams.
+    CUDA and NPU current streams are thread-local. Enqueue the copy on the
+    producer stream and keep the source alive until the worker sees it finish.
     """
-    if embeddings.device.type != "npu":
+    if embeddings.device.type not in ("cuda", "npu"):
         return lambda: embeddings.detach().cpu().contiguous()
 
-    with torch.npu.device(embeddings.device):
+    device_module = torch.get_device_module(embeddings.device)
+    with device_module.device(embeddings.device):
         source = embeddings.detach().contiguous()
         host = source.to("cpu", non_blocking=True)
-        ready = torch.npu.Event()
-        ready.record(torch.npu.current_stream())
+        ready = device_module.Event()
+        ready.record(device_module.current_stream())
 
     def finish() -> torch.Tensor:
-        with torch.npu.device(source.device):
+        with device_module.device(source.device):
             ready.synchronize()
         return host
 

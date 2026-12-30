@@ -146,21 +146,18 @@ class LocalEmbeddingSender(AbstractEmbeddingSender):
     def save_embeddings_to_file(
         self,
         embedding_key: str,
-        embeddings: torch.Tensor,
-        prepared: Optional[Callable[[], torch.Tensor]] = None,
+        prepared: Callable[[], torch.Tensor],
     ) -> str:
         """
         Save the embeddings to a local file and return the file path.
 
         Args:
             embedding_key: A unique key for the embeddings.
-            embeddings: A torch.Tensor of the embeddings to save.
-            prepared: Host copy scheduled on the producer stream, when available.
+            prepared: Callback that returns the host tensor once it is ready.
         Returns:
             The file path where the embeddings are saved.
         """
-        ready = prepared if prepared is not None else prepare_local_copy(embeddings)
-        tensors = {"ec_cache": ready()}
+        tensors = {"ec_cache": prepared()}
         fd, tensor_path = tempfile.mkstemp(
             prefix=f"encoder_cache.{embedding_key}.", suffix=".safetensors"
         )
@@ -193,7 +190,6 @@ class LocalEmbeddingSender(AbstractEmbeddingSender):
         tensor_path = await asyncio.to_thread(
             self.save_embeddings_to_file,
             embedding_key,
-            embeddings,
             prepare_local_copy(embeddings),
         )
         fut = asyncio.get_event_loop().create_future()
