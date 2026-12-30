@@ -4620,3 +4620,119 @@ class TestGuidedJsonFourteenthReviewRegressions:
         assert closing["delta"].get("content") == "]"
         content, _, _ = self._run(_SharedPrefixTokenizer(), [[1, 4, 5, 2, 3]])
         assert content == "[" + "1" * 400000 + "]"
+
+
+class TestGuidedJsonFifteenthReviewRegressions:
+    """Cleanup-composed overlap and learned-marker indexing."""
+
+    _run = staticmethod(TestGuidedJsonFourteenthReviewRegressions._run)
+
+    def test_cleanup_composed_marker_keeps_ordinary_digits(self):
+        # Cleanup deletes the trailing space of ``end|>tag ``
+        # before the comma, so ordinary ``1`` plus that verified
+        # special plus ``,`` spells the longer registered
+        # ``1end|>tag,`` in the batch text. The composition
+        # check compares standalone spellings (with the space),
+        # so the longer marker stayed eligible for text
+        # matching and the scanner skipped from the ordinary
+        # ``1`` across the verified span and the comma,
+        # returning ``[2]`` for ``[1,2]``. A spelling match
+        # must not cross the start of a verified marker span;
+        # the longer marker still strips at its own offset,
+        # and inside a string both spellings are data.
+        pieces = {
+            1: "[1",
+            2: "end|>tag ",  # special
+            3: ",2]",
+            4: "1end|>tag,",  # special
+            5: "[",
+            6: "2]",
+            7: '{"v":"',
+            8: '"}',
+            9: "[11",
+            10: "11end|>tag,",  # special
+        }
+        special_ids = {2, 4, 10}
+
+        class _CleanupOverlapTokenizer:
+            _pieces = pieces
+            _special_ids = special_ids
+            all_special_tokens = [pieces[token_id] for token_id in sorted(special_ids)]
+            all_special_ids = sorted(special_ids)
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text
+
+        cases = [
+            ([[1, 2, 3]], "[1,2]"),
+            ([[1, 2], [3]], "[1,2]"),
+            ([[1], [2, 3]], "[1,2]"),
+            ([[9, 2, 3]], "[11,2]"),
+            ([[5, 4, 6]], "[2]"),
+            ([[5, 10, 6]], "[2]"),
+            ([[7, 2, 8]], '{"v":"end|>tag "}'),
+            ([[7, 4, 8]], '{"v":"1end|>tag,"}'),
+        ]
+        for batches, expected in cases:
+            content, _, _ = self._run(_CleanupOverlapTokenizer(), batches)
+            assert content == expected, batches
+
+    def test_learning_distinct_unlisted_markers_is_not_quadratic(self):
+        # One distinct unlisted ``<|extra_NNNN|>`` marker per
+        # flush: each discovery used to copy and scan every
+        # previously learned candidate for a substring match,
+        # n(n-1)/2 candidate visits on the streaming path even
+        # though fixed-width spellings cannot contain one
+        # another. Candidates are indexed by the substrings
+        # they contain now, so a discovery visits only the
+        # candidates it can actually compose. Learning a
+        # shorter marker afterwards still gates the candidate
+        # it composes with an ordinary bracket.
+        count = 6000
+        pieces = {1: "[", 2: "]", 3: "<|extra_0001", 4: "[0"}
+        pieces.update({100 + i: f"<|extra_{i:04d}|>" for i in range(count)})
+        special_ids = {3} | {100 + i for i in range(count)}
+
+        class _LearnedMarkersTokenizer:
+            _pieces = pieces
+            _special_ids = special_ids
+            all_special_tokens = []
+            all_special_ids = sorted(special_ids)
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+
+        post = SglangStreamingPostProcessor(
+            tokenizer=_LearnedMarkersTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=None,
+            guided_json_is_content=True,
+        )
+        opening = post.process_output({"token_ids": [1], "finish_reason": None})
+        assert opening["delta"].get("content") == "["
+        start = time.perf_counter()
+        for i in range(count):
+            choice = post.process_output(
+                {"token_ids": [100 + i], "finish_reason": None}
+            )
+            assert not (choice and choice["delta"].get("content"))
+        elapsed = time.perf_counter() - start
+        assert elapsed < 2.0, elapsed
+        closing = post.process_output({"token_ids": [2], "finish_reason": "stop"})
+        assert closing["delta"].get("content") == "]"
+        # The shorter special learned last composes the first
+        # candidate with an ordinary bracket; that candidate
+        # must gate, so the bracket survives.
+        content, _, _ = self._run(_LearnedMarkersTokenizer(), [[100], [3], [4, 3, 2]])
+        assert content == "[0]"

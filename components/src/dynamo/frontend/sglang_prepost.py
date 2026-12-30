@@ -4984,20 +4984,20 @@ class SglangStreamingPostProcessor:
                 position = self._pending_logprobs_positions[entry_index]
                 if position > token_positions[-1]:
                     break
-                matched_index = index_by_position.get(position)
-                if matched_index is None:
+                token_index = index_by_position.get(position)
+                if token_index is None:
                     continue
                 if (
                     self._pending_logprobs_token_ids[entry_index]
-                    != token_ids[matched_index]
+                    != token_ids[token_index]
                 ):
                     continue
-                assigned_entries[matched_index] = self._pending_logprobs_content[
+                assigned_entries[token_index] = self._pending_logprobs_content[
                     entry_index
                 ]
                 if self._pending_logprobs_spans[entry_index] is None:
-                    self._pending_logprobs_spans[entry_index] = spans[matched_index]
-                    if matched_index in deferred:
+                    self._pending_logprobs_spans[entry_index] = spans[token_index]
+                    if token_index in deferred:
                         # A deferred entry is only ever recorded
                         # together with setting the span, so an unset
                         # span proves this entry has none yet and
@@ -5007,7 +5007,7 @@ class SglangStreamingPostProcessor:
                         # framing hold -- every score deferred --
                         # quadratic in a synchronous flush.
                         entry = self._pending_logprobs_content[entry_index]
-                        start, end = deferred[matched_index]
+                        start, end = deferred[token_index]
                         self._framing_pending_span_entries.append((entry, start, end))
         # Remember joint fallback groups -- runs of tokens sharing
         # one non-empty range -- so a boundary inside the region
@@ -5048,9 +5048,9 @@ class SglangStreamingPostProcessor:
                     hold_state,
                 )
                 for token_index in range(group_start, group_end):
-                    assigned_entry = assigned_entries.get(token_index)
-                    if assigned_entry is not None:
-                        self._joint_span_entries[id(assigned_entry)] = (
+                    entry = assigned_entries.get(token_index)
+                    if entry is not None:
+                        self._joint_span_entries[id(entry)] = (
                             info,
                             token_index - group_start,
                         )
@@ -6477,13 +6477,116 @@ class SglangStreamingPostProcessor:
                         reachable_with[end + 1] = True
         return reachable_with[length]
 
+    @staticmethod
+    def _candidate_index_add(index: list[Any], marker: str) -> None:
+        """Add *marker* to the candidate substring index.
+
+        The index is a suffix automaton over the candidate
+        spellings: each state records the candidate with a
+        prefix ending in that state, and suffix-link children
+        connect a state to the states whose end positions it
+        shares. Learning a shorter special then finds the
+        candidates containing it by walking its spelling and
+        collecting that state's subtree, instead of scanning
+        every candidate learned so far -- one distinct
+        unlisted marker per flush made that scan quadratic
+        in the number of discoveries, even for fixed-width
+        spellings that cannot contain one another.
+        """
+        states, candidate_states = index
+        if marker in candidate_states:
+            return
+        end_states = []
+        last = 0
+        for char in marker:
+            current = len(states)
+            states.append([0, states[last][1] + 1, {}, marker, None])
+            end_states.append(current)
+            parent = last
+            while parent != -1 and char not in states[parent][2]:
+                states[parent][2][char] = current
+                parent = states[parent][0]
+            if parent == -1:
+                link = 0
+            else:
+                target = states[parent][2][char]
+                if states[parent][1] + 1 == states[target][1]:
+                    link = target
+                else:
+                    clone = len(states)
+                    states.append(
+                        [
+                            states[target][0],
+                            states[parent][1] + 1,
+                            dict(states[target][2]),
+                            None,
+                            {target, current},
+                        ]
+                    )
+                    if states[clone][0] >= 0:
+                        clone_parent = states[states[clone][0]]
+                        if clone_parent[4] is None:
+                            clone_parent[4] = {clone}
+                        else:
+                            clone_parent[4].add(clone)
+                    while parent != -1 and states[parent][2].get(char) == target:
+                        states[parent][2][char] = clone
+                        parent = states[parent][0]
+                    old_link = states[target][0]
+                    if old_link >= 0 and states[old_link][4] is not None:
+                        states[old_link][4].discard(target)
+                    states[target][0] = clone
+                    link = clone
+            states[current][0] = link
+            link_state = states[link]
+            if link_state[4] is None:
+                link_state[4] = {current}
+            else:
+                link_state[4].add(current)
+            last = current
+        candidate_states[marker] = end_states
+
+    @staticmethod
+    def _candidates_containing(index: list[Any], spelling: str) -> set[str]:
+        """Candidate spellings that contain *spelling*."""
+        states, _candidate_states = index
+        node = 0
+        for char in spelling:
+            node = states[node][2].get(char)
+            if node is None:
+                return set()
+        found: set[str] = set()
+        stack = [node]
+        visited = set()
+        while stack:
+            state = stack.pop()
+            if state in visited:
+                continue
+            visited.add(state)
+            candidate = states[state][3]
+            if candidate is not None:
+                found.add(candidate)
+            children = states[state][4]
+            if children:
+                stack.extend(children)
+        return found
+
+    @staticmethod
+    def _candidate_index_remove(index: list[Any], marker: str) -> None:
+        """Drop a gated candidate from the substring index."""
+        states, candidate_states = index
+        for state in candidate_states.pop(marker, []):
+            if states[state][3] == marker:
+                states[state][3] = None
+
     def _guided_framing_index(self, extra_markers: Any = ()) -> list[Any]:
         """The cached framing-marker index, updated with new spellings.
 
         Layout: ``[markers, marker_trie, max_marker_len,
         prefix_hashes, match_hashes, prefix_nodes,
         prefix_children, known_trie, gated_markers,
-        candidate_markers, composability_work]``. Only markers
+        candidate_markers, composability_work,
+        candidate_index]``. Only markers
         that strip by spelling join the match trie. Every
         distinct prefix of a non-structural marker is one
         ``prefix_nodes`` entry -- ``[gated_count, total_count,
@@ -6516,6 +6619,7 @@ class SglangStreamingPostProcessor:
                 set(),
                 set(),
                 {},
+                [[[-1, 0, {}, None, None]], {}],
             ]
             self._guided_framing_marker_index = cached
         (
@@ -6530,6 +6634,7 @@ class SglangStreamingPostProcessor:
             gated_markers,
             candidate_markers,
             composability_work,
+            candidate_index,
         ) = cached
         new_markers = (
             self._guided_framing_unindexed_markers | set(extra_markers)
@@ -6543,7 +6648,8 @@ class SglangStreamingPostProcessor:
             }
         if not new_markers:
             return cached
-        existing_candidates = set(candidate_markers)
+        had_candidates = bool(candidate_markers)
+        added_candidates: set[str] = set()
         known_children, known_terminals = known_trie
         for marker in new_markers:
             markers.add(marker)
@@ -6571,6 +6677,8 @@ class SglangStreamingPostProcessor:
             else:
                 if any(char in self._JSON_SPELLABLE_CHARS for char in marker):
                     candidate_markers.add(marker)
+                    added_candidates.add(marker)
+                    self._candidate_index_add(candidate_index, marker)
                 node = marker_trie
                 for depth, char in enumerate(marker, 1):
                     node = node.setdefault(char, {})
@@ -6619,13 +6727,17 @@ class SglangStreamingPostProcessor:
                 # one leaked that marker.
                 match_hashes.setdefault((len(marker), prefix_hash), []).append(marker)
         cached[2] = max_marker_len
-        for marker in existing_candidates:
+        affected_candidates: set[str] = set()
+        if had_candidates:
+            for new_marker in new_markers:
+                affected_candidates |= self._candidates_containing(
+                    candidate_index, new_marker
+                )
+            # Candidates added in this call were already
+            # checked against every new spelling.
+            affected_candidates -= added_candidates
+        for marker in affected_candidates:
             if marker in gated_markers:
-                continue
-            if not any(
-                len(new_marker) < len(marker) and new_marker in marker
-                for new_marker in new_markers
-            ):
                 continue
             # Rechecking a candidate on every shorter special
             # learned inside it is bounded the same way as the
@@ -6638,6 +6750,7 @@ class SglangStreamingPostProcessor:
                 continue
             gated_markers.add(marker)
             candidate_markers.discard(marker)
+            self._candidate_index_remove(candidate_index, marker)
             composability_work.pop(marker, None)
             parent = 0
             for char in marker:
@@ -7106,18 +7219,14 @@ class SglangStreamingPostProcessor:
                 failures += 1
                 continue
             full_decodes += 1
-            before: str | None = self._decode_ids(context_ids + token_ids[:index])
-            through_text: str | None = self._decode_ids(
-                context_ids + token_ids[: index + 1]
-            )
+            before = self._decode_ids(context_ids + token_ids[:index])
+            through_text = self._decode_ids(context_ids + token_ids[: index + 1])
             before = (
-                before[len(context_text) :]
-                if before is not None and before.startswith(context_text)
-                else None
+                before[len(context_text) :] if before.startswith(context_text) else None
             )
             through_text = (
                 through_text[len(context_text) :]
-                if through_text is not None and through_text.startswith(context_text)
+                if through_text.startswith(context_text)
                 else None
             )
             appended = (
@@ -7354,10 +7463,25 @@ class SglangStreamingPostProcessor:
                     self._guided_framing_in_string = False
                 i += 1
                 continue
-            strip_to = offset_strips.get(i)
-            if strip_to is not None and strip_to > i:
-                i = strip_to
+            strip_end = offset_strips.get(i)
+            if strip_end is not None and strip_end > i:
+                i = strip_end
                 continue
+            # A spelling match must not cross the start of a
+            # verified marker span: punctuation cleanup can
+            # delete a verified marker's whitespace edge, so
+            # ordinary text before it plus the marker plus the
+            # following punctuation spells a longer registered
+            # marker in the batch text even though the
+            # standalone spellings do not compose, and matching
+            # across the span ate the ordinary text and the
+            # punctuation. The verified span strips on its
+            # own when the scan reaches it.
+            match_limit = len(text)
+            if offset_strip_starts:
+                next_strip = bisect_right(offset_strip_starts, i)
+                if next_strip < len(offset_strip_starts):
+                    match_limit = offset_strip_starts[next_strip]
             node = marker_trie.get(text[i])
             matched = None
             if node is not None:
@@ -7366,16 +7490,20 @@ class SglangStreamingPostProcessor:
                 cursor = i
                 while True:
                     cursor += 1
-                    if "" in node:
+                    if "" in node and cursor <= match_limit:
                         matched = node[""]
-                    if cursor >= len(text) or text[cursor] not in node:
+                    if (
+                        cursor >= len(text)
+                        or cursor >= match_limit
+                        or text[cursor] not in node
+                    ):
                         break
                     branch = node.get(None) if cursor - i >= 32 else None
                     if branch is not None:
                         if branch[1] is None:
                             branch[1] = sorted(branch[0], reverse=True)
                         long_lengths = branch[1]
-                        if text_hashes is None or inverse_powers is None:
+                        if text_hashes is None:
                             text_hashes = [0]
                             inverse_powers = [1]
                             power = 1
@@ -7392,7 +7520,7 @@ class SglangStreamingPostProcessor:
                                 )
                                 inverse_powers.append(inverse_power)
                         for length in long_lengths:
-                            if i + length > len(text):
+                            if i + length > match_limit:
                                 continue
                             substring_hash = (
                                 text_hashes[i + length] - text_hashes[i]
