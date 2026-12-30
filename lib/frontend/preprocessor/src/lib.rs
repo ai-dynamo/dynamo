@@ -3572,11 +3572,20 @@ impl OpenAIPreprocessor {
     /// Encode a rendered prompt while preserving model-specific special-token
     /// boundaries.
     pub fn tokenize_rendered_prompt(&self, prompt: &RenderedPrompt) -> anyhow::Result<Encoding> {
+        Self::encode_rendered(self.tokenizer.as_ref(), prompt)
+    }
+
+    fn encode_rendered(
+        tokenizer: &dyn Tokenizer,
+        prompt: &RenderedPrompt,
+    ) -> anyhow::Result<Encoding> {
         match prompt.encode_segments() {
             Some(segments) => encode_request_input(prompt.as_str().len(), || {
-                self.tokenizer.encode_segments(&segments)
+                tokenizer.encode_segments(&segments)
             }),
-            None => self.tokenize(prompt.as_str()),
+            None => {
+                encode_request_input(prompt.as_str().len(), || tokenizer.encode(prompt.as_str()))
+            }
         }
     }
 
@@ -3707,12 +3716,94 @@ impl OpenAIPreprocessor {
                 tracker,
                 &mut PreprocessRequestOptions::default(),
                 None,
-                None,
+                async {
+                    let (prompt, prefill) =
+                        off_runtime(|| self.apply_template_and_prefill(request))
+                            .context("Failed to apply prompt template")?;
+                    Ok(PreparedPrompt {
+                        prompt,
+                        prefill,
+                        encoding: None,
+                    })
+                },
                 None,
             )
             .await?;
         Self::capture_prompt_token_ids(request, tracker, &preprocessed.token_ids);
         Ok((preprocessed, annotations, prompt_injected_reasoning))
+    }
+
+    // The operator owns the parsed chat. Share it until this job finishes so the
+    // caller can yield even when the blocking pool has no free threads.
+    async fn prepare_chat(
+        &self,
+        request: Arc<NvCreateChatCompletionRequest>,
+        indices: Option<Arc<ToolResultIndices>>,
+        nvtx_key: Option<u64>,
+    ) -> Result<PreparedPrompt> {
+        let stage = self.prompt_stage();
+        tokio::task::spawn_blocking(move || {
+            let (prompt, prefill) = {
+                let _range = dynamo_nvtx_keyed_range!("preprocess.template", nvtx_key);
+                let (prompt, prefill) = stage
+                    .apply_template_and_prefill(request.as_ref())
+                    .context("Failed to apply prompt template")?;
+                let prompt = match (prompt, indices) {
+                    (Some(prompt), Some(indices)) => Some(indices.apply(prompt)?),
+                    (prompt, _) => prompt,
+                };
+                (prompt, prefill)
+            };
+            let encoding = if stage.chat_pipeline
+                && let Some(prompt) = &prompt
+                && request.nvext().is_none_or(|ext| ext.token_data.is_none())
+                && !prompt.as_str().contains('\0')
+            {
+                let _range = dynamo_nvtx_keyed_range!("preprocess.tokenize", nvtx_key);
+                let start = Instant::now();
+                // Return the completed render even if the tokenizer panics.
+                let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Self::encode_rendered(stage.tokenizer.as_ref(), prompt)
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("tokenizer panicked")))
+                .context("Failed to gather tokens");
+                Some((encoded, start.elapsed()))
+            } else {
+                None
+            };
+            Ok(PreparedPrompt {
+                prompt,
+                prefill,
+                encoding,
+            })
+        })
+        .await
+        .context("Failed to gather tokens")?
+    }
+
+    #[cfg(test)]
+    async fn preprocess_shared_chat(
+        &self,
+        request: Arc<NvCreateChatCompletionRequest>,
+        tracker: Option<&RequestTracker>,
+    ) -> Result<(
+        PreprocessedRequest,
+        HashMap<String, String>,
+        PromptReasoningPrefill,
+    )> {
+        let _stage_guard = StageGuard::new(STAGE_PREPROCESS, "");
+        let (processed, annotations, prefill, _) = self
+            .preprocess_request_with_options(
+                request.as_ref(),
+                tracker,
+                &mut PreprocessRequestOptions::default(),
+                None,
+                self.prepare_chat(request.clone(), None, None),
+                None,
+            )
+            .await?;
+        Self::capture_prompt_token_ids(request.as_ref(), tracker, &processed.token_ids);
+        Ok((processed, annotations, prefill))
     }
 
     async fn preprocess_request_with_options<
@@ -3730,7 +3821,7 @@ impl OpenAIPreprocessor {
         tracker: Option<&RequestTracker>,
         options: &mut PreprocessRequestOptions,
         lora_name: Option<String>,
-        tool_result_indices: Option<&ToolResultIndices>,
+        prepare: impl std::future::Future<Output = Result<PreparedPrompt>>,
         runtime_lora: Option<&RuntimeLoraSelection>,
     ) -> Result<(
         PreprocessedRequest,
@@ -3741,29 +3832,30 @@ impl OpenAIPreprocessor {
         let preprocess_start = Instant::now();
         let mut builder = self.builder_with_lora(request, lora_name, runtime_lora)?;
 
-        let template_start = Instant::now();
-        let (formatted_prompt, prompt_injected_reasoning) = {
-            let _nvtx = dynamo_nvtx_keyed_range!("preprocess.template", options.nvtx_key);
-            off_runtime(|| {
-                let (prompt, prefill) = self.apply_template_and_prefill(request)?;
-                let prompt = match (prompt, tool_result_indices) {
-                    (Some(prompt), Some(indices)) => Some(indices.apply(prompt)?),
-                    (prompt, _) => prompt,
-                };
-                Ok::<_, anyhow::Error>((prompt, prefill))
-            })
-            .with_context(|| "Failed to apply prompt template")?
-        };
-        *options.timings.template.get_or_insert_default() += template_start.elapsed();
-
+        let start = Instant::now();
+        let PreparedPrompt {
+            prompt: formatted_prompt,
+            prefill: prompt_injected_reasoning,
+            encoding,
+        } = prepare.await?;
+        let (encoding, encoded_time) = encoding.unzip();
+        let encoded_time = encoded_time.unwrap_or_default();
+        // Include queueing and resumption in the template interval. Count encoding only once.
+        let template_time = start.elapsed() - encoded_time;
+        *options.timings.template.get_or_insert_default() += template_time;
         let tokenize_start = Instant::now();
-        let (token_ids, annotations) = {
-            let _nvtx = dynamo_nvtx_keyed_range!("preprocess.tokenize", options.nvtx_key);
-            self.gather_tokens(request, formatted_prompt.as_ref(), tracker)
-                .await
-                .with_context(|| "Failed to gather tokens")?
-        };
-        *options.timings.tokenize.get_or_insert_default() += tokenize_start.elapsed();
+        let encoded = encoding.transpose()?.map(|encoding| {
+            if let Some(tracker) = tracker {
+                tracker.record_tokenize_latency(encoded_time);
+            }
+            encoding.into_token_ids()
+        });
+        let (token_ids, annotations) = self
+            .gather_tokens_with_encoding(request, formatted_prompt.as_ref(), tracker, encoded)
+            .await
+            .context("Failed to gather tokens")?;
+        let tokenize_time = encoded_time + tokenize_start.elapsed();
+        *options.timings.tokenize.get_or_insert_default() += tokenize_time;
 
         let (_mm_routing_entries, image_tokens) = self
             .gather_multi_modal_data_with_image_tokens(
@@ -4212,6 +4304,55 @@ impl OpenAIPreprocessor {
         &self,
         request: &R,
     ) -> Result<(Option<RenderedPrompt>, PromptReasoningPrefill)> {
+        self.prompt_stage().apply_template_and_prefill(request)
+    }
+
+    fn prompt_stage(&self) -> PromptStage {
+        PromptStage {
+            formatter: self.formatter.clone(),
+            tokenizer: self.tokenizer.clone(),
+            chat_pipeline: self.chat_pipeline,
+            tool_call_parser: self.tool_call_parser.clone(),
+            reasoning_parser: self.runtime_config.reasoning_parser.clone(),
+            beam_route: self.beam_route,
+            normalize_tool_call_args: self.normalize_tool_call_args,
+            exclude_tools_when_tool_choice_none: self
+                .runtime_config
+                .exclude_tools_when_tool_choice_none,
+        }
+    }
+}
+
+struct PreparedPrompt {
+    prompt: Option<RenderedPrompt>,
+    prefill: PromptReasoningPrefill,
+    encoding: Option<(Result<Encoding>, Duration)>,
+}
+
+struct PromptStage {
+    formatter: Arc<dyn OAIPromptFormatter>,
+    tokenizer: Arc<dyn Tokenizer>,
+    chat_pipeline: bool,
+    tool_call_parser: Option<String>,
+    reasoning_parser: Option<String>,
+    beam_route: bool,
+    normalize_tool_call_args: bool,
+    exclude_tools_when_tool_choice_none: bool,
+}
+
+impl PromptStage {
+    fn apply_template_and_prefill<
+        R: OAIChatLikeRequest
+            + AnnotationsProvider
+            + SamplingOptionsProvider
+            + StopConditionsProvider
+            + OutputOptionsProvider
+            + NvExtProvider
+            + CommonExtProvider,
+    >(
+        &self,
+        request: &R,
+    ) -> Result<(Option<RenderedPrompt>, PromptReasoningPrefill)> {
         let continue_final = request.get_continue_final_message() == Some(true);
         // Formatters that leave the final turn open themselves need neither the
         // continuation marker nor the truncation below.
@@ -4233,7 +4374,7 @@ impl OpenAIPreprocessor {
         }
         let named_tool = if tool_choice::uses_muse_spark_parser(
             self.tool_call_parser.as_deref(),
-            self.runtime_config.reasoning_parser.as_deref(),
+            self.reasoning_parser.as_deref(),
         ) {
             request.tool_choice().and_then(|choice| {
                 choice
@@ -4249,7 +4390,7 @@ impl OpenAIPreprocessor {
             let nonce = uuid::Uuid::new_v4().simple().to_string();
             if dynamo_model_card::parser_family::configured_family(
                 self.tool_call_parser.as_deref(),
-                self.runtime_config.reasoning_parser.as_deref(),
+                self.reasoning_parser.as_deref(),
             ) == Some("gpt_oss")
             {
                 Continuation::track_header("<|start|>", &nonce)
@@ -4261,7 +4402,7 @@ impl OpenAIPreprocessor {
         let rendering = if self.beam_route {
             dynamo_renderer::beam::builtin_tools_view(
                 request,
-                self.runtime_config.exclude_tools_when_tool_choice_none,
+                self.exclude_tools_when_tool_choice_none,
             )
             .map_err(|error| invalid_argument_error(error.to_string()))?
         } else {
@@ -4308,9 +4449,9 @@ impl OpenAIPreprocessor {
             }
             (prompt, _) => (prompt, None),
         };
-        let mut prefill = Self::prompt_reasoning_prefill_at_boundary(
+        let mut prefill = OpenAIPreprocessor::prompt_reasoning_prefill_at_boundary(
             self.tool_call_parser.as_deref(),
-            self.runtime_config.reasoning_parser.as_deref(),
+            self.reasoning_parser.as_deref(),
             formatted_prompt.as_ref().map(RenderedPrompt::as_str),
             header_search_end,
         );
@@ -4337,7 +4478,7 @@ impl OpenAIPreprocessor {
         let mut formatted_prompt = self
             .formatter
             .render_prompt(request)
-            .map_err(Self::map_prompt_render_error)?;
+            .map_err(OpenAIPreprocessor::map_prompt_render_error)?;
         if self.chat_pipeline && formatted_prompt.as_str().contains('\0') {
             // Only tool output has a printable binary-text representation. Re-render
             // from structured fields so a NUL can never join two control-token halves.
@@ -4365,14 +4506,16 @@ impl OpenAIPreprocessor {
             formatted_prompt = self
                 .formatter
                 .render_prompt(&view)
-                .map_err(Self::map_prompt_render_error)?;
+                .map_err(OpenAIPreprocessor::map_prompt_render_error)?;
             if formatted_prompt.as_str().contains('\0') {
                 return Err(reject_nul());
             }
         }
         Ok(Some(formatted_prompt))
     }
+}
 
+impl OpenAIPreprocessor {
     /// Replace inline `data:` URLs with empty strings and drop custom `fields` in
     /// message content parts. Preserves HTTP(S) URLs, text content, and overall
     /// message structure.
@@ -5551,6 +5694,19 @@ impl OpenAIPreprocessor {
         Vec<dynamo_frontend_protocols::TokenIdType>,
         HashMap<String, String>,
     )> {
+        self.gather_tokens_with_encoding(request, formatted_prompt, tracker, None)
+            .await
+    }
+
+    async fn gather_tokens_with_encoding<
+        R: OAIChatLikeRequest + AnnotationsProvider + NvExtProvider,
+    >(
+        &self,
+        request: &R,
+        formatted_prompt: Option<&RenderedPrompt>,
+        tracker: Option<&RequestTracker>,
+        encoded: Option<Vec<TokenIdType>>,
+    ) -> Result<(Vec<TokenIdType>, HashMap<String, String>)> {
         let mut annotations = HashMap::new();
         let mut tokens_out: Vec<dynamo_frontend_protocols::TokenIdType> = Vec::new();
         // match request type before any conversion/processing
@@ -5589,24 +5745,19 @@ impl OpenAIPreprocessor {
                                 );
                             }
 
-                            // If nvext.token_data is present, use the pre-computed tokens
-                            // directly and skip tokenization.  This avoids redundant
-                            // tokenization when an external component (e.g. the GAIE EPP
-                            // KV-router) has already tokenized the prompt.
-                            // When backend_instance_id is set without token_data, warn
-                            // but fall back to tokenization (backward compat for non-GAIE
-                            // routers that set the header without providing tokens).
-                            let has_backend_instance_id = request
-                                .nvext()
-                                .and_then(|ext| ext.backend_instance_id)
-                                .is_some();
-
-                            let token_data =
-                                request.nvext().and_then(|ext| ext.token_data.as_ref());
-
-                            let (tokens_vec, skip_token_annotation) = if let Some(tokens) =
-                                token_data
+                            // An external router can supply both a backend and token IDs.
+                            // If it supplies only a backend, keep the locally encoded IDs.
+                            let ext = request.nvext();
+                            let token_data = ext.and_then(|ext| ext.token_data.as_ref());
+                            if token_data.is_none()
+                                && ext.is_some_and(|ext| ext.backend_instance_id.is_some())
                             {
+                                tracing::warn!(
+                                    "backend_instance_id provided but no token_data; tokenizing prompt"
+                                );
+                            }
+
+                            tokens_out = if let Some(tokens) = token_data {
                                 // token_data skips the tokenizer, so bound its ids here.
                                 ensure_token_ids_in_vocab(
                                     "nvext.token_data",
@@ -5618,19 +5769,9 @@ impl OpenAIPreprocessor {
                                     first_tokens = ?&tokens[..std::cmp::min(5, tokens.len())],
                                     "[SIDECAR-SKIP-TOKENIZE] Found nvext.token_data — using pre-computed tokens, SKIPPING tokenization"
                                 );
-                                (tokens.clone(), true)
-                            } else if has_backend_instance_id {
-                                tracing::warn!(
-                                    "backend_instance_id provided but no token_data; tokenizing prompt"
-                                );
-                                let encoding = self
-                                    .encode_prompt_with_timing(
-                                        formatted_prompt,
-                                        raw_prompt.as_str(),
-                                        tracker,
-                                    )
-                                    .await?;
-                                (encoding.into_token_ids(), false)
+                                tokens.clone()
+                            } else if let Some(ids) = encoded {
+                                ids
                             } else {
                                 let encoding = self
                                     .encode_prompt_with_timing(
@@ -5639,19 +5780,16 @@ impl OpenAIPreprocessor {
                                         tracker,
                                     )
                                     .await?;
-                                (encoding.into_token_ids(), false)
+                                encoding.into_token_ids()
                             };
 
-                            if request.has_annotation(ANNOTATION_TOKEN_IDS)
-                                && !skip_token_annotation
+                            if token_data.is_none() && request.has_annotation(ANNOTATION_TOKEN_IDS)
                             {
                                 annotations.insert(
                                     ANNOTATION_TOKEN_IDS.to_string(),
-                                    serde_json::to_string(&tokens_vec)?,
+                                    serde_json::to_string(&tokens_out)?,
                                 );
                             }
-
-                            tokens_out = tokens_vec;
                         }
                         TextInput::Batch(texts) => {
                             if texts.len() == 1 {
@@ -9065,16 +9203,19 @@ impl
                 Ok(())
             }
         };
+        let tool_result_indices = Arc::new(tool_result_indices);
+        let mut request = Arc::new(request);
+        let nvtx_key = preprocess_options.nvtx_key;
         let mut older_turns = None;
         let (mut common_request, annotations, prompt_injected_reasoning, image_tokens) = loop {
             check_cancelled()?;
             let result = self
                 .preprocess_request_with_options(
-                    &request,
+                    request.as_ref(),
                     tracker.as_deref(),
                     &mut preprocess_options,
                     scope.lora_name(),
-                    Some(&tool_result_indices),
+                    self.prepare_chat(request.clone(), Some(tool_result_indices.clone()), nvtx_key),
                     runtime_lora.as_deref(),
                 )
                 .instrument(preprocessing.clone())
@@ -9107,11 +9248,12 @@ impl
                     let Some(range) = remaining.as_mut().and_then(Iterator::next) else {
                         return Err(error);
                     };
-                    request.inner.messages.drain(range);
+                    Arc::make_mut(&mut request).inner.messages.drain(range);
                 }
                 result => break result?,
             }
         };
+        let mut request = Arc::unwrap_or_clone(request);
         Self::capture_prompt_token_ids(&request, tracker.as_deref(), &common_request.token_ids);
         drop(preprocess_options);
         drop(preprocess_stage);
@@ -9632,7 +9774,7 @@ mod token_data_tests {
         (mdc, dir)
     }
 
-    fn user_request(content: &str) -> NvCreateChatCompletionRequest {
+    pub(super) fn user_request(content: &str) -> NvCreateChatCompletionRequest {
         serde_json::from_value(serde_json::json!({
             "model": "test-model",
             "messages": [{"role": "user", "content": content}]
@@ -10142,6 +10284,11 @@ mod token_data_tests {
                 .await
                 .unwrap();
             assert_eq!(processed.token_ids.as_slice(), expected);
+            let (shared, _, _) = chat
+                .preprocess_shared_chat(Arc::new(user_request(content)), None)
+                .await
+                .unwrap();
+            assert_eq!(shared.token_ids.as_slice(), expected);
         }
 
         for (content, segmented) in [("<\0x>", false), ("<x>a\0", true)] {
@@ -11023,6 +11170,7 @@ pub mod test_fixtures {
 #[cfg(test)]
 mod tests {
     use super::test_fixtures::preprocessed_budget_request;
+    use super::token_data_tests::user_request;
     use super::*;
     use dynamo_frontend_protocols::annotations::ANNOTATION_LLM_METRICS;
     use dynamo_frontend_protocols::worker::preprocessor::MultimodalData;
@@ -12455,11 +12603,21 @@ mod tests {
         }
     }
 
-    struct SystemOneCountingTokenizer(Arc<std::sync::atomic::AtomicUsize>);
+    #[derive(Default)]
+    struct CountingTokenizer(std::sync::Mutex<Vec<Option<tokio::task::Id>>>);
 
-    impl dynamo_tokenizers::traits::Encoder for SystemOneCountingTokenizer {
+    impl CountingTokenizer {
+        fn count(&self) -> usize {
+            self.0.lock().unwrap().len()
+        }
+    }
+
+    impl dynamo_tokenizers::traits::Encoder for CountingTokenizer {
         fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.lock().unwrap().push(tokio::task::try_id());
+            if input == "panic" {
+                panic!("unexpected tokenizer panic");
+            }
             Ok(Encoding::Sp(input.bytes().map(u32::from).collect()))
         }
 
@@ -12468,7 +12626,7 @@ mod tests {
         }
     }
 
-    impl dynamo_tokenizers::traits::Decoder for SystemOneCountingTokenizer {
+    impl dynamo_tokenizers::traits::Decoder for CountingTokenizer {
         fn decode(
             &self,
             _token_ids: &[TokenIdType],
@@ -12480,7 +12638,135 @@ mod tests {
         }
     }
 
-    impl Tokenizer for SystemOneCountingTokenizer {}
+    impl Tokenizer for CountingTokenizer {}
+
+    fn counting_chat_preprocessor() -> (OpenAIPreprocessor, Arc<CountingTokenizer>) {
+        let mut processor = Arc::into_inner(mock_llama_preprocessor()).unwrap();
+        processor.formatter = test_prompt_formatter("{{ messages[0].content }}");
+        let tokenizer = Arc::new(CountingTokenizer::default());
+        processor.tokenizer = tokenizer.clone();
+        (processor, tokenizer)
+    }
+
+    struct RenderTask(std::sync::OnceLock<tokio::task::Id>);
+
+    impl OAIPromptFormatter for RenderTask {
+        fn supports_add_generation_prompt(&self) -> bool {
+            true
+        }
+
+        fn render(&self, request: &dyn OAIChatLikeRequest) -> anyhow::Result<String> {
+            self.0.set(tokio::task::id()).unwrap();
+            test_prompt_formatter("{{ messages[0].content }}").render(request)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_tokenizes_once_in_the_render_task_at_any_length() {
+        for bytes in [512, 64 * 1024] {
+            let (mut processor, tokenizer) = counting_chat_preprocessor();
+            let renderer = Arc::new(RenderTask(std::sync::OnceLock::new()));
+            processor.formatter = renderer.clone();
+            let request = user_request(&"a".repeat(bytes));
+            let task = tokio::spawn(async move {
+                processor
+                    .preprocess_shared_chat(Arc::new(request), None)
+                    .await
+                    .unwrap()
+            });
+            let id = task.id();
+            let (result, _, _) = task.await.unwrap();
+            assert_eq!(result.token_ids.len(), bytes);
+            assert!(result.token_ids.iter().all(|&id| id == u32::from(b'a')));
+            let render_id = *renderer.0.get().unwrap();
+            assert_ne!(render_id, id);
+            assert_eq!(*tokenizer.0.lock().unwrap(), [Some(render_id)]);
+        }
+    }
+
+    #[test]
+    fn busy_blocking_pool_queues_the_chat_and_leaves_the_worker_available() {
+        use std::sync::mpsc;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut processor, tokenizer) = counting_chat_preprocessor();
+        let renderer = Arc::new(RenderTask(std::sync::OnceLock::new()));
+        processor.formatter = renderer.clone();
+
+        // Hold the only blocking thread. Check progress from outside the runtime
+        // so that a stalled worker cannot prevent the timeout from firing.
+        let wait = Duration::from_secs(5);
+        let (release, held) = mpsc::channel();
+        let blocker = runtime.spawn_blocking(move || held.recv_timeout(wait).unwrap());
+        let (progress, ready) = mpsc::channel();
+        let chat = runtime.spawn(async move {
+            let request = Arc::new(user_request("hello"));
+            let mut result = std::pin::pin!(processor.preprocess_shared_chat(request, None));
+            assert!(futures::poll!(&mut result).is_pending());
+            tokio::spawn(async move { progress.send(()).unwrap() })
+                .await
+                .unwrap();
+            result.await.unwrap()
+        });
+
+        ready.recv_timeout(wait).unwrap();
+        assert!(renderer.0.get().is_none());
+        assert_eq!(tokenizer.count(), 0);
+        release.send(()).unwrap();
+        runtime.block_on(blocker).unwrap();
+        runtime.block_on(chat).unwrap();
+        assert_eq!(tokenizer.count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_annotates_local_ids_and_skips_supplied_ids() {
+        let (processor, tokenizer) = counting_chat_preprocessor();
+        let mut request = user_request("ab");
+        request.nvext.get_or_insert_default().annotations = Some(vec![
+            ANNOTATION_FORMATTED_PROMPT.into(),
+            ANNOTATION_TOKEN_IDS.into(),
+        ]);
+        let (_, annotations, _) = processor
+            .preprocess_shared_chat(Arc::new(request.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(annotations[ANNOTATION_FORMATTED_PROMPT], "ab");
+        assert_eq!(annotations[ANNOTATION_TOKEN_IDS], "[97,98]");
+
+        request.nvext.get_or_insert_default().token_data = Some(vec![1, 2]);
+        let (result, annotations, _) = processor
+            .preprocess_shared_chat(Arc::new(request.clone()), None)
+            .await
+            .unwrap();
+        assert_eq!(result.token_ids.as_ref(), &[1, 2]);
+        assert!(!annotations.contains_key(ANNOTATION_TOKEN_IDS));
+        assert_eq!(tokenizer.count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_tokenizer_panic_returns_an_error() {
+        let (processor, _) = counting_chat_preprocessor();
+        let error = processor
+            .preprocess_shared_chat(Arc::new(user_request("panic")), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Failed to gather tokens");
+        assert!(error.downcast_ref::<DynamoError>().is_none());
+    }
+
+    #[tokio::test]
+    async fn current_thread_runtime_offloads_chat_tokenization() {
+        let (processor, tokenizer) = counting_chat_preprocessor();
+        processor
+            .preprocess_shared_chat(Arc::new(user_request("hello")), None)
+            .await
+            .unwrap();
+        assert_ne!(tokenizer.0.lock().unwrap()[0], tokio::task::try_id());
+    }
 
     const TOKENIZER_PANIC: &str =
         "called `Result::unwrap()` on an `Err` value: RuntimeError(StackOverflow)";
@@ -12532,6 +12818,40 @@ mod tests {
     impl Tokenizer for FailingTokenizer {}
 
     #[tokio::test]
+    async fn failed_chat_encode_records_only_template_time() {
+        // The histograms are shared by all tests in this process.
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::failed_chat_encode_records_only_template_time"
+            ),
+            &[],
+        ) {
+            return;
+        }
+
+        let (mut processor, tokenizer) = counting_chat_preprocessor();
+        let failures: [Arc<dyn Tokenizer>; 3] = [
+            Arc::new(FailingTokenizer { panics: false }),
+            Arc::new(FailingTokenizer { panics: true }),
+            tokenizer,
+        ];
+        let backend = Arc::new(PromptRecordingBackend::default());
+        for failure in failures {
+            processor.tokenizer = failure;
+            let template = TEMPLATE_SECONDS.get_sample_count();
+            let tokenize = TOKENIZE_SECONDS.get_sample_count();
+            let context = PipelineContext::new(user_request("panic"));
+            let result = Operator::generate(&processor, context, backend.clone()).await;
+
+            assert!(result.is_err());
+            assert!(backend.requests.lock().unwrap().is_empty());
+            assert_eq!(TEMPLATE_SECONDS.get_sample_count(), template + 1);
+            assert_eq!(TOKENIZE_SECONDS.get_sample_count(), tokenize);
+        }
+    }
+
+    #[tokio::test]
     async fn tokenizer_failure_is_invalid_argument_with_public_message() {
         for panics in [true, false] {
             let mdc = ModelDeploymentCard::load_from_disk(
@@ -12580,6 +12900,10 @@ mod tests {
                     .await
                     .unwrap_err(),
                 preprocessor
+                    .preprocess_shared_chat(Arc::new(chat), None)
+                    .await
+                    .unwrap_err(),
+                preprocessor
                     .gather_tokens(&completion, None, None)
                     .await
                     .unwrap_err(),
@@ -12616,8 +12940,8 @@ mod tests {
             Ok(preprocessor) => preprocessor,
             Err(_) => panic!("test preprocessor unexpectedly shared"),
         };
-        let encodes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        preprocessor.tokenizer = Arc::new(SystemOneCountingTokenizer(encodes.clone()));
+        let encodes = Arc::new(CountingTokenizer::default());
+        preprocessor.tokenizer = encodes.clone();
         let labels: Vec<_> = ('A'..='Z').map(|label| label.to_string()).collect();
         let error = preprocessor
             .render_systemone_question("test-model", &"x".repeat(4096), None, &labels, (65_536, 8))
@@ -12629,7 +12953,7 @@ mod tests {
                 .limit,
             8
         );
-        assert_eq!(encodes.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(encodes.count(), 0);
         let error = preprocessor
             .render_systemone_question(
                 "test-model",
@@ -12642,7 +12966,7 @@ mod tests {
         let oversized = error.downcast_ref::<SystemOnePromptTooLong>().unwrap();
         assert_eq!(oversized.limit, 8);
         assert!(oversized.tokens > oversized.limit);
-        assert_eq!(encodes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(encodes.count(), 1);
     }
 
     #[test]
@@ -12658,8 +12982,8 @@ mod tests {
                 Err(_) => panic!("test preprocessor unexpectedly shared"),
             };
             preprocessor.runtime_config.reasoning_parser = Some(parser.to_string());
-            let encodes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            preprocessor.tokenizer = Arc::new(SystemOneCountingTokenizer(encodes.clone()));
+            let encodes = Arc::new(CountingTokenizer::default());
+            preprocessor.tokenizer = encodes.clone();
             let kwargs = serde_json::Map::from_iter([
                 ("enable_thinking".to_string(), serde_json::json!(false)),
                 ("thinking_mode".to_string(), serde_json::json!("disabled")),
@@ -12674,7 +12998,7 @@ mod tests {
                 )
                 .unwrap_err();
             assert!(error.to_string().contains("reasoning disabled"), "{parser}");
-            assert_eq!(encodes.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert_eq!(encodes.count(), 0);
         }
     }
 
@@ -12770,8 +13094,8 @@ mod tests {
             let preprocessor = Arc::get_mut(&mut preprocessor).unwrap();
             preprocessor.tool_call_parser = Some(family.into());
             preprocessor.formatter = test_prompt_formatter(prefix);
-            let encodes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            preprocessor.tokenizer = Arc::new(SystemOneCountingTokenizer(encodes.clone()));
+            let encodes = Arc::new(CountingTokenizer::default());
+            preprocessor.tokenizer = encodes.clone();
             let kwargs = serde_json::Map::from_iter([
                 ("enable_thinking".into(), serde_json::json!(false)),
                 ("thinking_mode".into(), serde_json::json!("disabled")),
@@ -12789,7 +13113,7 @@ mod tests {
                 error.to_string().contains("closes or disables reasoning"),
                 "{family}: {error}"
             );
-            assert_eq!(encodes.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert_eq!(encodes.count(), 0);
         }
     }
 
