@@ -54,6 +54,16 @@ RETRYABLE = re.compile(
 ALREADY = re.compile(r"already exists|409 Conflict|already uploaded")
 # Sparse-index propagation lag after publishing a dep — retried before failing.
 DEP_NOT_INDEXED = re.compile(r"no matching package named")
+# Index lag for a version of a known crate: cargo can upload a crate, time out
+# waiting for its index entry and still exit 0, so a dependent published next
+# cannot resolve that exact version. Retried only for a crate this run staged at
+# that version, until INDEX_LAG_BUDGET seconds after it was staged; the
+# 2026-12-29 nightly saw a lag between about 1 and 13 minutes.
+VERSION_NOT_INDEXED = re.compile(
+    r'failed to select a version for the requirement `(?P<name>[A-Za-z0-9_-]+) = "[\^=~]?(?P<version>[^"]+)"`'
+)
+INDEX_LAG_BUDGET = 900
+INDEX_LAG_INTERVAL = 30
 
 
 def cargo_metadata(root: Path) -> dict:
@@ -279,10 +289,19 @@ def crate_exists(raw_base: str, name: str, version: str, token: str) -> bool:
         ) from e
 
 
-def publish(manifest: str, alias: str, env: dict) -> str:
+def publish(
+    manifest: str,
+    alias: str,
+    env: dict,
+    staged: dict[str, tuple[str, float]] | None = None,
+) -> str:
     # Returns 'published' / 'already' (both staged); raises on definitive
     # failure — the caller records it and continues (fail-soft).
-    for attempt in range(1, 4):
+    # `staged` maps each crate this run staged to (version, time.monotonic() when
+    # staged). Index-lag retries do not count toward the 3 attempts below.
+    staged = staged or {}
+    attempt = 1
+    while True:
         r = subprocess.run(
             [
                 "cargo",
@@ -307,18 +326,40 @@ def publish(manifest: str, alias: str, env: dict) -> str:
         if ALREADY.search(out):
             print(f"  -> {manifest}: skip (already present)")
             return "already"
+        lag = VERSION_NOT_INDEXED.search(out)
+        if (
+            lag
+            and "candidate versions found which didn't match" in out
+            and f"location searched: `{alias}` index" in out
+            and staged.get(lag["name"], ("", 0.0))[0] == lag["version"]
+        ):
+            dep = f"{lag['name']} {lag['version']}"
+            remaining = staged[lag["name"]][1] + INDEX_LAG_BUDGET - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(
+                    f"cargo publish failed for {manifest}: staged {dep} still not "
+                    f"in the registry index {INDEX_LAG_BUDGET}s after staging"
+                )
+            wait = min(INDEX_LAG_INTERVAL, remaining)
+            print(
+                f"  -> staged {dep} not yet indexed (registry index lag), "
+                f"retry in {wait:.0f}s ({remaining:.0f}s of index-lag budget left)"
+            )
+            time.sleep(wait)
+            continue
         if attempt < 3 and DEP_NOT_INDEXED.search(out):
             print(
                 f"  -> dep not yet indexed (sparse-index lag?), retry in 15s ({attempt}/3)"
             )
             time.sleep(15)
+            attempt += 1
             continue
         if attempt < 3 and RETRYABLE.search(out):
             print(f"  -> transient error, retry in 10s ({attempt}/3)")
             time.sleep(10)
+            attempt += 1
             continue
         raise RuntimeError(f"cargo publish failed for {manifest}")
-    raise RuntimeError(f"exhausted retries for {manifest}")
 
 
 def main() -> int:
@@ -555,6 +596,8 @@ def main() -> int:
     #   FAILED_CRATE=<name> <reason>   failed, or skipped due to a failed dep
     published = already = 0
     staged: list[str] = []
+    # name -> (version, time.monotonic() when staged), for publish()'s index-lag retry
+    staged_at: dict[str, tuple[str, float]] = {}
     failed: dict[str, str] = {}
     deps_of = {
         n: {
@@ -579,6 +622,7 @@ def main() -> int:
                 print(f"  -> {name} {version} already on the registry (skip)")
                 already += 1
                 staged.append(name)
+                staged_at[name] = (version, time.monotonic())
                 print(f"STAGED_CRATE={name}", flush=True)  # captured by the staging job
                 continue
             if (
@@ -588,7 +632,7 @@ def main() -> int:
                 != 0
             ):
                 raise RuntimeError(f"cargo check failed for {manifest}")
-            status = publish(manifest, args.registry, env)
+            status = publish(manifest, args.registry, env, staged=staged_at)
         except RuntimeError as e:
             failed[name] = str(e)
             print(f"::error::{name} {version} not staged: {e}", file=sys.stderr)
@@ -599,6 +643,7 @@ def main() -> int:
         else:
             already += 1
         staged.append(name)
+        staged_at[name] = (version, time.monotonic())
         print(f"STAGED_CRATE={name}", flush=True)  # captured by the staging job
 
     print(
