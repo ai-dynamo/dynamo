@@ -37,7 +37,7 @@ from dynamo.vllm.args import (
     update_engine_config_with_dynamo,
 )
 from dynamo.vllm.constants import DisaggregationMode
-from dynamo.vllm.handlers import _translate_vllm_client_errors
+from dynamo.vllm.handlers import _translate_vllm_client_errors, build_sampling_params
 from dynamo.vllm.headless import build_headless_namespace
 from dynamo.vllm.state_agent import StateAgentSettings, state_agent_settings
 from dynamo.vllm.tests.conftest import make_cli_args_fixture
@@ -2338,6 +2338,9 @@ def test_build_sampling_params_rejects_guided_json_reference_cycles(schema):
         (32, [[1.5]]),
         (32, [["3"]]),
         (32, [3]),
+        (32, [[]]),
+        (32, [[5], []]),
+        (None, [[]]),
         (None, [[-1]]),
         (None, [[2**31]]),
     ],
@@ -2345,8 +2348,6 @@ def test_build_sampling_params_rejects_guided_json_reference_cycles(schema):
 def test_build_sampling_params_rejects_invalid_bad_words_token_ids(
     vocab_size, bad_words_token_ids
 ):
-    from dynamo.vllm.handlers import build_sampling_params
-
     # Without a vocabulary, call as the omni handler does: no vocab_size argument.
     kwargs = {} if vocab_size is None else {"vocab_size": vocab_size}
     with pytest.raises(InvalidArgument, match="bad_words_token_ids"):
@@ -2357,16 +2358,15 @@ def test_build_sampling_params_rejects_invalid_bad_words_token_ids(
         )
 
 
-def test_build_sampling_params_keeps_in_vocab_bad_words_token_ids():
-    from dynamo.vllm.handlers import build_sampling_params
-
+@pytest.mark.parametrize("bad_words_token_ids", [[], [[0], [5, 31]]])
+def test_build_sampling_params_keeps_in_vocab_bad_words_token_ids(bad_words_token_ids):
     sp = build_sampling_params(
-        _token_request(bad_words_token_ids=[[0], [5, 31]]),
+        _token_request(bad_words_token_ids=bad_words_token_ids),
         default_sampling_params={},
         vocab_size=32,
     )
 
-    assert sp.bad_words_token_ids == [[0], [5, 31]]
+    assert sp.bad_words_token_ids == bad_words_token_ids
 
 
 @pytest.mark.parametrize(
