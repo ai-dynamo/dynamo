@@ -21,7 +21,7 @@ from dynamo.common.utils.output_modalities import (
 )
 from dynamo.llm import ModelInput, WorkerType, register_model
 from dynamo.llm.exceptions import InvalidArgument
-from dynamo.runtime import DistributedRuntime
+from dynamo.runtime import Context, DistributedRuntime
 from dynamo.vllm.main import setup_metrics_collection
 from dynamo.vllm.omni.args import OmniConfig
 from dynamo.vllm.omni.connectors import register_dynamoomni_nixl_connector
@@ -36,8 +36,10 @@ from dynamo.vllm.omni.request_validation import (
 from dynamo.vllm.omni.stage_worker import (
     _connector_key,
     _ensure_stage_connectors,
+    _is_stopped,
     _resolve_model_type,
     _restore_completion_output_attrs,
+    _run_stage,
     _uses_nixl_connector,
 )
 from dynamo.vllm.omni.types import StageOutput
@@ -50,6 +52,20 @@ from dynamo.vllm.omni.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+async def _collect_stage(
+    client: Any, stage_request: dict, context: Context | None
+) -> dict | None:
+    if _is_stopped(context):
+        return None
+    output: dict = {}
+    async for chunk in await client.round_robin(stage_request, context=context):
+        data = chunk.data()
+        if isinstance(data, (str, bytes)):
+            data = json.loads(data)
+        output.update(data)
+    return output
 
 
 class OmniStageRouter:
@@ -88,7 +104,9 @@ class OmniStageRouter:
                 raise
 
         try:
-            _, self.connectors = initialize_orchestrator_connectors(connector_configs_path)  # type: ignore[arg-type]
+            _, self.connectors = initialize_orchestrator_connectors(
+                connector_configs_path
+            )  # type: ignore[arg-type]
         except FileNotFoundError:
             logger.warning(
                 "Router: connector config %s not found; continuing without connectors",
@@ -115,9 +133,11 @@ class OmniStageRouter:
     async def generate(
         self,
         request: dict,
-        context,  # noqa: ARG002 — context unused; router generates its own request_id
+        context: Context | None,
     ) -> AsyncGenerator[dict, None]:
         """Run the request through each stage and format the final output."""
+        if _is_stopped(context):
+            return
         json_schema_stage_index(
             request,
             self.stage_configs,
@@ -166,18 +186,16 @@ class OmniStageRouter:
             else:
                 stage_request = stage_outputs[-1].to_next_stage_request(request_id)
 
-            raw_stage_output = {}
             logger.info(
                 "Router: stage %d request keys=%s",
                 stage_idx,
                 list(stage_request.keys()),
             )
-            # For now, it is just one chunk output from the stage. Keeping the loop style in mind if in future we decide to stream multiple chunks from the stage.
-            async for chunk in await client.round_robin(stage_request):
-                data = chunk.data()
-                if isinstance(data, (str, bytes)):
-                    data = json.loads(data)
-                raw_stage_output.update(data)
+            raw_stage_output = await _run_stage(
+                _collect_stage(client, stage_request, context), context
+            )
+            if raw_stage_output is None or _is_stopped(context):
+                return
             stage_outputs.append(StageOutput.model_validate(raw_stage_output))
 
             if stage_outputs[-1].error:
@@ -235,13 +253,18 @@ class OmniStageRouter:
         if output_format is not None:
             fmt_ctx["output_format"] = output_format
 
+        if _is_stopped(context):
+            return
         async for chunk in self._format_output(
             final,
             request_id,
             request_type,
             fmt_ctx,
             final_stage_id=self.stage_configs[-1].stage_id,
+            context=context,
         ):
+            if _is_stopped(context):
+                return
             yield chunk
 
     async def _format_output(
@@ -251,6 +274,7 @@ class OmniStageRouter:
         request_type: RequestType,
         ctx: dict,
         final_stage_id: int = 0,
+        context: Context | None = None,
     ) -> AsyncGenerator[dict, None]:
         """Read OmniRequestOutput from connector (multi-node) or SHM (single-node) and format."""
         # --- Connector path (multi-node: router and final stage on different machines) ---
@@ -301,6 +325,8 @@ class OmniStageRouter:
                 logger.warning("Router: no shm_meta in stage output")
                 return
             result = shm_deserialize(shm_meta)
+        if _is_stopped(context):
+            return
         chunk = await self._formatter.format(
             result, request_id, request_type=request_type, **ctx
         )

@@ -12,9 +12,11 @@ import pytest
 from dynamo.common.protocols.image_protocol import NvCreateImageRequest
 from dynamo.common.utils.output_modalities import RequestType
 from dynamo.llm.exceptions import InvalidArgument
+from dynamo.runtime import Context
 
 try:
     from dynamo.vllm.omni import stage_router
+    from dynamo.vllm.omni.stage_worker import OmniStageWorker
 except ImportError:
     pytest.skip("vLLM omni dependencies not available", allow_module_level=True)
 
@@ -41,7 +43,9 @@ class _StageClient:
     def __init__(self, handler):
         self._handler = handler
 
-    async def round_robin(self, request):
+    async def round_robin(self, request, *, context=None):
+        self.context = context
+
         async def _gen():
             payload = await self._handler(request)
             yield _Chunk(payload)
@@ -183,13 +187,16 @@ async def test_generate_passes_stage_connector_refs_opaquely():
         formatter=mock_formatter,
     )
 
+    context = Context()
     p1, p2 = _patched_generate(router, {"prompt": "x"})
     with p1, p2:
         with patch.object(
             stage_router, "shm_deserialize", return_value=SimpleNamespace()
         ):
-            [c async for c in router.generate({"prompt": "x"}, None)]
+            [c async for c in router.generate({"prompt": "x"}, context)]
 
+    assert router.stage_clients["stage0"].context is context
+    assert router.stage_clients["stage1"].context is context
     # Router must forward stage_connector_refs and original_prompt verbatim — never inspect them.
     assert stage1_received["stage_connector_refs"] == {
         "0": {"shm_name": "abc", "size": 42}
@@ -198,6 +205,124 @@ async def test_generate_passes_stage_connector_refs_opaquely():
     assert stage1_received["request_id"] == "req-1"
     # 'finished' must be stripped — it is a router signal, not a stage protocol field.
     assert "finished" not in stage1_received
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage_count", [1, 2])
+async def test_disconnect_at_stage_boundary_skips_dispatch_and_formatting(stage_count):
+    context = Context()
+
+    async def finish_stage(request):
+        context.stop_generating()
+        return {"shm_meta": {"x": 1}, "finished": True}
+
+    next_stage = AsyncMock()
+    router = _make_router(
+        [_make_stage_cfg(i) for i in range(stage_count)],
+        {"stage0": _StageClient(finish_stage), "stage1": next_stage},
+        output_modalities=["image"],
+    )
+    with patch.object(stage_router, "shm_deserialize") as read:
+        assert [c async for c in router.generate({"prompt": "x"}, context)] == []
+
+    next_stage.round_robin.assert_not_awaited()
+    read.assert_not_called()
+    router._formatter.format.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_during_formatting_drops_final_chunk():
+    context = Context()
+
+    async def format_output(*args, **kwargs):
+        context.stop_generating()
+        return {"finished": True}
+
+    stage = _StageClient(AsyncMock(return_value={"shm_meta": {"x": 1}}))
+    router = _make_router(
+        [_make_stage_cfg(0)], {"stage0": stage}, output_modalities=["image"]
+    )
+    router._formatter.format.side_effect = format_output
+    with patch.object(stage_router, "shm_deserialize"):
+        assert [c async for c in router.generate({"prompt": "x"}, context)] == []
+    router._formatter.format.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_dispatch", [False, True], ids=["stream", "dispatch"])
+async def test_disconnect_interrupts_silent_stage(during_dispatch):
+    context = Context()
+    closed = asyncio.Event()
+
+    async def stall(request, **kwargs):
+        try:
+            context.stop_generating()
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    client = (
+        SimpleNamespace(round_robin=stall) if during_dispatch else _StageClient(stall)
+    )
+    router = _make_router(
+        [_make_stage_cfg(0)], {"stage0": client}, output_modalities=["image"]
+    )
+
+    async with asyncio.timeout(2):
+        assert [c async for c in router.generate({"prompt": "x"}, context)] == []
+    assert closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_aborts_stage_zero_before_stage_one():
+    stopped = asyncio.Event()
+    context = SimpleNamespace(
+        is_stopped=stopped.is_set,
+        is_killed=lambda: False,
+        async_killed_or_stopped=stopped.wait,
+    )
+    steps = []
+    closed = asyncio.Event()
+
+    async def generate(prompt, *, request_id, sampling_params_list):
+        try:
+            for step in range(40):
+                steps.append(step)
+                if step == 3:
+                    stopped.set()
+                await asyncio.sleep(0)
+                yield {"step": step}
+        finally:
+            closed.set()
+
+    engine = SimpleNamespace(
+        generate=generate, abort=AsyncMock(), get_tokenizer=AsyncMock()
+    )
+    connector = MagicMock()
+    connector.put.return_value = (True, 0, {"ref": "x"})
+    configs = [_make_stage_cfg(0), _make_stage_cfg(1)]
+    worker = OmniStageWorker(engine, configs[0], {("0", "1"): connector}, 0, ["image"])
+
+    async def round_robin(request, *, context=None):
+        return (_Chunk(chunk) async for chunk in worker.generate(request, context))
+
+    first = SimpleNamespace(round_robin=AsyncMock(side_effect=round_robin))
+    second = AsyncMock()
+    router = _make_router(
+        configs, {"stage0": first, "stage1": second}, output_modalities=["image"]
+    )
+
+    async with asyncio.timeout(2):
+        assert [c async for c in router.generate({"prompt": "x"}, context)] == []
+
+    assert 4 <= len(steps) < 40
+    assert closed.is_set()
+    engine.abort.assert_awaited_once_with(
+        first.round_robin.call_args.args[0]["request_id"]
+    )
+    connector.put.assert_not_called()
+    second.round_robin.assert_not_awaited()
+    router._formatter.format.assert_not_awaited()
 
 
 @pytest.mark.asyncio

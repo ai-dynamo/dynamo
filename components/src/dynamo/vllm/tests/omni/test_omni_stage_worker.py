@@ -6,8 +6,9 @@
 No GPU, no vllm_omni — uses mock StageEngine matching AsyncOmni.generate() signature.
 """
 
+import asyncio
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
@@ -52,6 +53,7 @@ class _MockEngine:
     engine = None  # satisfies StageEngine.engine
 
     def __init__(self, output=None):
+        self.abort = AsyncMock()
         self.received_prompt = None
         self.received_request_id = None
         self.received_sampling_params_list = None
@@ -81,8 +83,21 @@ class _ErrorEngine:
 
 
 class _MockContext:
+    def __init__(self):
+        self.stopped = asyncio.get_running_loop().create_future()
+        self.killed = False
+
     def id(self):
         return "test-req-id"
+
+    def is_stopped(self):
+        return self.stopped.done() and not self.stopped.cancelled()
+
+    def is_killed(self):
+        return self.killed
+
+    def async_killed_or_stopped(self):
+        return self.stopped
 
 
 def _make_stage_config(**overrides):
@@ -311,14 +326,111 @@ async def test_json_schema_engine_failure_propagates_without_error_chunk():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("killed", [False, True], ids=["stopped", "killed"])
+async def test_cancelled_request_skips_preprocessing_and_generation(killed):
+    context = _MockContext()
+    if killed:
+        context.killed = True
+    else:
+        context.stopped.set_result(True)
+
+    engine = _MockEngine()
+    worker = _make_worker(engine=engine, output_modalities=["image"])
+    with patch("dynamo.vllm.omni.stage_worker.parse_omni_request") as parse:
+        request = {"request_id": "routed", "prompt": "a dog"}
+        assert [c async for c in worker.generate(request, context)] == []
+
+    parse.assert_not_called()
+    assert engine.received_prompt is None
+    engine.abort.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_during_preprocessing_skips_generation():
+    context = _MockContext()
+    engine = _MockEngine()
+    connector = MagicMock()
+
+    async def fetch(*args, **kwargs):
+        context.stopped.set_result(True)
+        return {"engine_inputs": {"prompt": "x"}}
+
+    connector.get = fetch
+    worker = _make_worker(engine=engine, stage_id=1, connectors={("0", "1"): connector})
+    request = {"request_id": "routed", "stage_connector_refs": {"0": {"ref": "x"}}}
+    assert [c async for c in worker.generate(request, context)] == []
+    assert engine.received_prompt is None
+    engine.abort.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_stream", [False, True], ids=["stop", "concurrent-drop"])
+async def test_disconnect_aborts_silent_generation(drop_stream):
+    context = _MockContext()
+    engine = _MockEngine()
+    closed = asyncio.Event()
+    aborted = asyncio.Event()
+
+    async def generate(*args, **kwargs):
+        try:
+            context.stopped.set_result(True)
+            await asyncio.Event().wait()
+            yield {}
+        finally:
+            closed.set()
+
+    async def abort(request_id):
+        if drop_stream:
+            # The router drops the stream during the abort acknowledgement.
+            consumer.cancel()
+            await asyncio.sleep(0)
+        aborted.set()
+
+    engine.generate = generate
+    engine.abort.side_effect = abort
+    connector = MagicMock()
+    worker = _make_worker(engine=engine, connectors={("0", "1"): connector})
+    async with asyncio.timeout(2):
+        consumer = asyncio.create_task(anext(worker.generate({"prompt": "x"}, context)))
+        with pytest.raises(
+            asyncio.CancelledError if drop_stream else StopAsyncIteration
+        ):
+            await consumer
+
+    engine.abort.assert_awaited_once_with(context.id())
+    assert aborted.is_set()
+    assert closed.is_set()
+    connector.put.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("destination", ["1", "router"])
+async def test_disconnect_during_put_releases_unpublished_output(destination):
+    context = _MockContext()
+    connector = MagicMock()
+
+    async def put(*args, **kwargs):
+        context.killed = True
+        return True, 0, {"ref": "x"}
+
+    connector.put = put
+    worker = _make_worker(connectors={("0", destination): connector})
+    assert [c async for c in worker.generate({"prompt": "x"}, context)] == []
+    connector.cleanup.assert_called_once_with(context.id())
+
+
+@pytest.mark.asyncio
 async def test_direct_input_path():
     """Stage 0 direct path: engine receives the full request dict as prompt."""
     engine = _MockEngine()
     worker = _make_worker(engine=engine)
     request = {"engine_inputs": {"prompt": "hello"}, "sampling_params_list": None}
 
-    chunks = [chunk async for chunk in worker.generate(request, _MockContext())]
+    context = _MockContext()
+    chunks = [chunk async for chunk in worker.generate(request, context)]
 
+    engine.abort.assert_not_awaited()
+    assert context.stopped.cancelled()
     # Direct path (no request_id, no stage_connector_refs) passes the whole request as prompt.
     assert engine.received_prompt == request
     assert any("shm_meta" in c for c in chunks)
@@ -1130,9 +1242,7 @@ def _single_stage_deploy_config(stage_config, deploy_config_path=None):
         stages=(SimpleNamespace(stage_id=0),),
         default_deploy_config_name=None,
     )
-    pipeline.get_stage = lambda stage_id: (
-        pipeline.stages[0] if stage_id == 0 else None
-    )
+    pipeline.get_stage = lambda stage_id: pipeline.stages[0] if stage_id == 0 else None
 
     factory = MagicMock()
     factory.get_pipeline_config.return_value = pipeline
