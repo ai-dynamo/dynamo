@@ -3972,7 +3972,10 @@ mod tests {
     async fn test_unknown_response_id_returns_json_404() {
         let (port, handle) = spawn_default_service().await;
 
-        let resp = reqwest::Client::new()
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .get(format!("http://localhost:{port}/v1/responses/resp_missing"))
             .send()
             .await
@@ -4001,7 +4004,10 @@ mod tests {
                 "model": "model",
                 "input": "x".repeat(2 * 1024 * 1024),
             });
-            let resp = reqwest::Client::new()
+            let resp = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
                 .post(format!("http://localhost:{port}/v1/responses"))
                 .header("content-type", "application/json")
                 .body(serde_json::to_vec(&oversized).unwrap())
@@ -4032,7 +4038,7 @@ mod tests {
         let (port, state, handle) = spawn_service(|builder| builder).await;
         state.start_draining();
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let unmatched = client
             .get(format!("http://localhost:{port}/v1/not_a_route"))
             .send()
@@ -4067,7 +4073,10 @@ mod tests {
     async fn test_unmatched_anthropic_route_returns_anthropic_envelope() {
         let (port, _state, handle) = spawn_service(|builder| builder).await;
 
-        let resp = reqwest::Client::new()
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .get(format!("http://localhost:{port}/v1/messages/missing"))
             .header("anthropic-version", "2023-06-01")
             .send()
@@ -4083,7 +4092,10 @@ mod tests {
             "Route not found: GET /v1/messages/missing"
         );
 
-        let openai_response = reqwest::Client::new()
+        let openai_response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .get(format!("http://localhost:{port}/v1/messages_beta/missing"))
             .send()
             .await
@@ -4110,7 +4122,10 @@ mod tests {
         let (port, state, handle) = spawn_service(|builder| builder).await;
         state.flags.set(&EndpointType::Chat, false);
 
-        let resp = reqwest::Client::new()
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .post(format!("http://localhost:{port}/v1/chat/completions"))
             .json(&serde_json::json!({
                 "model": "model",
@@ -4141,7 +4156,10 @@ mod tests {
         let (port, state, handle) = spawn_service(|builder| builder).await;
         state.flags.set(&EndpointType::AnthropicMessages, false);
 
-        let resp = reqwest::Client::new()
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .post(format!("http://localhost:{port}/v1/messages"))
             .header("anthropic-version", "2023-06-01")
             .json(&serde_json::json!({
@@ -4189,7 +4207,7 @@ mod tests {
         .await;
         state.flags.set(&EndpointType::Generate, false);
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         // Only the vLLM stand-in puts the status code into its `error_body`.
         for (path, code) in [("/generate", None), ("/inference/v1/generate", Some(404))] {
             let resp = client
@@ -4239,7 +4257,10 @@ mod tests {
     async fn test_registered_route_with_unsupported_method_returns_405() {
         let (port, handle) = spawn_default_service().await;
 
-        let resp = reqwest::Client::new()
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .get(format!("http://localhost:{port}/v1/responses"))
             .send()
             .await
@@ -4431,6 +4452,15 @@ mod tests {
             "http::service::service_v2::tests::test_responses_non_json_content_type_returns_json_error",
             "http::service::service_v2::tests::test_embeddings_non_json_content_type_returns_json_error",
             "http::service::service_v2::tests::test_responses_malformed_json_returns_json_error",
+            "http::service::service_v2::tests::test_unknown_response_id_returns_json_404",
+            "http::service::service_v2::tests::test_oversized_body_returns_json_413",
+            "http::service::service_v2::tests::test_unmatched_route_while_draining_returns_json_404",
+            "http::service::service_v2::tests::test_unmatched_anthropic_route_returns_anthropic_envelope",
+            "http::service::service_v2::tests::test_disabled_endpoint_returns_json_404",
+            "http::service::service_v2::tests::test_disabled_anthropic_endpoint_returns_anthropic_envelope",
+            "http::service::service_v2::tests::test_disabled_generate_endpoints_return_format_error_body",
+            "http::service::service_v2::tests::test_registered_route_with_unsupported_method_returns_405",
+            "--test-threads=1",
             "--nocapture",
         ]);
         for name in [
@@ -4453,7 +4483,7 @@ mod tests {
         .expect("failed to start frontend routes subprocess");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success() && stdout.contains("4 passed; 0 failed; 0 ignored;"),
+            output.status.success() && stdout.contains("12 passed; 0 failed; 0 ignored;"),
             "frontend routes subprocess failed: {stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
