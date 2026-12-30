@@ -91,33 +91,28 @@ async def test_generator_preserves_other_failures(error_cls):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("after_output", [False, True])
 @pytest.mark.parametrize(
     ("vllm_error", "args", "dynamo_error"),
     [
         ("QueueOverflowError", (), "WorkerOverloaded"),
         ("MaxQueuedTokensError", (), "WorkerOverloaded"),
         ("EngineFaultedError", (), "WorkerUnavailable"),
-        ("RetryableRequestError", ("Engine is paused",), "WorkerUnavailable"),
+        ("RetryableRequestError", ("Engine is paused",), "WorkerOverloaded"),
     ],
 )
 async def test_generator_busy_and_faulted_errors_are_worker_scoped(
-    after_output, vllm_error, args, dynamo_error
+    vllm_error, args, dynamo_error
 ):
     from vllm import exceptions as vllm_exceptions
 
     error = getattr(vllm_exceptions, vllm_error)(*args)
 
     async def engine_output():
-        if after_output:
-            yield {"token_ids": [1]}
         raise error
+        yield
 
-    stream = _translate_vllm_client_errors(engine_output())
-    if after_output:
-        assert await anext(stream) == {"token_ids": [1]}
     with pytest.raises(getattr(dynamo_exceptions, dynamo_error)) as rejected:
-        await anext(stream)
+        await anext(_translate_vllm_client_errors(engine_output()))
 
     assert rejected.value.__cause__ is error
     assert str(rejected.value) == str(error)

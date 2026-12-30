@@ -89,10 +89,12 @@ def _structured_output_message(exc: VLLMValidationError) -> str | None:
     return None
 
 
-# vLLM gives these 503, which Dynamo reads as the whole pool being down.
-# Only this worker is busy, faulted or paused, so the router can retry
-# elsewhere. RetryableRequestError is a GenerationError that vLLM marks safe
-# to retry, such as a request rejected while generation is paused.
+# vLLM gives the first three 503, which Dynamo reads as the whole pool being
+# down. Only this worker is busy or faulted, so the router can retry elsewhere.
+# vLLM raises RetryableRequestError for a request it rejects on arrival because
+# generation is paused. Without a mapping Dynamo reports it as backend.unknown.
+# It maps to WorkerOverloaded, not WorkerUnavailable: a paused worker is
+# healthy, and WorkerUnavailable would quarantine it after it resumes.
 WORKER_SCOPED_ERRORS = (
     QueueOverflowError,
     MaxQueuedTokensError,
@@ -109,7 +111,7 @@ def worker_scoped_error(
 ) -> WorkerOverloaded | WorkerUnavailable:
     if isinstance(exc, RetryableRequestError):
         # Unlike the GracefulHTTPError classes, it has no `message` attribute.
-        return WorkerUnavailable(str(exc))
+        return WorkerOverloaded(str(exc))
     if isinstance(exc, EngineFaultedError):
         return WorkerUnavailable(exc.message)
     return WorkerOverloaded(exc.message)
