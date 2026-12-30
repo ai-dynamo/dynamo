@@ -823,8 +823,12 @@ class MultimodalRequestProcessor:
                                         cause=str(exc),
                                     ) from exc
                                 except ValueError as exc:
-                                    # Known containers keep the generic 400.
-                                    if is_non_video(content, codec):
+                                    failed_open = str(exc) == (
+                                        f"Video '{video_file.name}' could not be opened."
+                                    )
+                                    if (
+                                        attributable_to_cv2(exc) or failed_open
+                                    ) and is_non_video(content, codec):
                                         raise unsupported_video_input(
                                             source, exc
                                         ) from exc

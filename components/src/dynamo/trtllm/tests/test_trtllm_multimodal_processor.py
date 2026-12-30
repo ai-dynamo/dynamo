@@ -1229,6 +1229,22 @@ _NOT_A_VIDEO = b"<html><body>not a real video</body></html>" * 10
             id="cv2-failed-open",
         ),
         pytest.param(
+            "http://169.254.169.254/not_video.mp4",
+            _NOT_A_VIDEO,
+            ValueError("Could not open video stream"),
+            415,
+            "Unsupported video media",
+            id="shared-cv2-failed-open",
+        ),
+        pytest.param(
+            "http://169.254.169.254/not_video.mp4",
+            _NOT_A_VIDEO,
+            ValueError("Unexpected frame dimensions"),
+            400,
+            "Failed to load video",
+            id="unrelated-value-error",
+        ),
+        pytest.param(
             "data:video/mp4;base64," + base64.b64encode(_NOT_A_VIDEO).decode(),
             _NOT_A_VIDEO,
             ImportError("OpenCV (cv2) is required for video decoding"),
@@ -1268,7 +1284,13 @@ async def test_non_video_bytes_are_unsupported_media(
         tokenizer=MagicMock(),
     )
     monkeypatch.setattr(mmp, "fetch_bytes", AsyncMock(return_value=body))
-    monkeypatch.setattr(mmp, "async_load_video", AsyncMock(side_effect=loader_error))
+
+    def fail_load_video(path, num_frames):
+        if isinstance(loader_error, ValueError):
+            raise ValueError(str(loader_error).replace("/tmp/x.mp4", path))
+        raise loader_error
+
+    monkeypatch.setattr(mmp, "async_load_video", AsyncMock(side_effect=fail_load_video))
 
     with pytest.raises(HttpStatusError) as exc_info:
         await processor.process_openai_request(
@@ -1282,6 +1304,8 @@ async def test_non_video_bytes_are_unsupported_media(
 
     assert exc_info.value.status == status
     assert exc_info.value.message.startswith(message)
+    if str(loader_error) == "Unexpected frame dimensions":
+        assert str(loader_error) in exc_info.value.message
     # The 415 names the bounded source label, never an inline payload.
     assert "base64," not in str(exc_info.value.url)
 
