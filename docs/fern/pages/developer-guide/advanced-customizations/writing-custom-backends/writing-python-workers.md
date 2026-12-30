@@ -159,7 +159,8 @@ In the P/D disaggregated setup you would have `deepseek-distill-llama8b.prefill.
 If your Python worker owns signal handling on the main thread, use
 `@dynamo_worker(register_shutdown=True)`. The first `SIGINT` or `SIGTERM`
 calls `runtime.shutdown()` so `serve_endpoint()` can drain in-flight requests.
-The decorator does not cancel unrelated waits. Enable this option for only
+The decorator does not cancel anything else the worker awaits. The worker must
+return on its own before the cleanup callbacks run. Enable this option for only
 one active worker per process. Keep the default `@dynamo_worker()` if
 your application already manages these signals.
 
