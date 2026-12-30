@@ -23,7 +23,7 @@ Use the [GB300 agentic profile](#gb300-agentic-deployment) for two ARM64 nodes w
 | **Attention backend**    | FLASH_ATTN                   | FLASH_ATTN (default)          | FLASH_ATTN                   | FLASH_ATTN (default)         | FlashInfer TRT-LLM                |
 | **AllReduce backend**    | FlashInfer TRTLLM            | FlashInfer TRTLLM (default)   | FlashInfer TRTLLM            | FlashInfer TRTLLM (default)  | FlashInfer TRT-LLM                |
 | **All2All backend**      | DeepEP high-throughput       | FlashInfer NVLink one-sided   | DeepEP low-latency           | DeepEP high-throughput       | DeepEP low-latency (configured)   |
-| **Routing**              | KV-aware                     | KV-aware                      | KV-aware                     | KV-aware                     | KV router (prefix prediction)     |
+| **Routing**              | KV-aware                     | KV-aware                      | KV-aware                     | KV-aware                     | KV-aware (worker events)          |
 | **Speculative decoding** | MTP (DL=3)                   | MTP (DL=3)                    | MTP (DL=3)                   | MTP (DL=3)                   | BF16 MTPv2 (DL=3)                 |
 
 ## Supported features
@@ -37,7 +37,7 @@ Use the [GB300 agentic profile](#gb300-agentic-deployment) for two ARM64 nodes w
 
 This [aggregated deployment](vllm/agg-gb300-agentic/deploy.yaml) runs Dynamo 1.8.0 with vLLM 0.35.0. Each of the two workers uses tensor parallelism across four GPUs (TP4) and expert parallelism. The manifest requests `deepep_low_latency` for all-to-all communication. The reference run used a single data-parallel rank per worker, so the results do not establish a DeepEP speedup. The NVFP4 target verifies up to three speculative tokens from the separate [BF16 MTPv2 head](https://huggingface.co/nvidia/Nemotron-3-Super-120B-A12B-BF16-MTPv2). Workers use FP8 KV cache and a 262,144-token context.
 
-Workers cache prefixes locally without publishing KV events. The frontend sets `DYN_ROUTER_USE_KV_EVENTS=false` so the KV router predicts prefix overlap from its routing decisions. To reproduce the [reference run](#performance-results), remove this environment variable from the frontend before deploying.
+Each GB300 worker caches prefixes locally and publishes attention KV events over ZeroMQ. The frontend consumes events from both workers with `DYN_ROUTER_MODE=kv` and `DYN_ROUTER_USE_KV_EVENTS=true` to route requests by prefix overlap and load.
 
 ### Prerequisites
 
@@ -154,9 +154,9 @@ See [`perf/README.md`](perf/README.md) for the full benchmark workflow — stagi
 | Agentic (15% subset) | B200 | 2                    | 192         | 63.16             | 1388.4                  |
 | Chat (15% subset)    | H200 | 2                    | 64          | 56.07             | 404.6                   |
 | Agentic (15% subset) | H200 | 2                    | 128         | 62.94             | 851.0                   |
-| Agentic (15% subset) | GB300 | 2                   | 192         | 69.00             | 1698.86                 |
+| Agentic (15% subset) | GB300 | 2                   | 192         | 70.72             | 1743.35                 |
 
-The GB300 run used the default frontend KV event setting. It measured 243.24 ms median time to first token across 3,411 successful requests. Another 130 requests exceeded the context limit. See [GB300 benchmark details](perf/README.md#gb300-agentic-replay) for measurement conditions and error counts.
+Agentic at concurrency 192 recorded 256.67 ms median time to first token across 3,411 successful requests, with 130 context rejections. See [GB300 benchmark details](perf/README.md#gb300-agentic-replay) for measurement conditions and error counts.
 
 ## Spec-dec toggle (B200)
 

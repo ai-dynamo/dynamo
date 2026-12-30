@@ -7,7 +7,12 @@ SPDX-License-Identifier: Apache-2.0
 
 ## GB300 Agentic Replay
 
-The results below predate the change to prefix prediction. To reproduce the measured routing configuration, leave `DYN_ROUTER_USE_KV_EVENTS` unset on the frontend. Both configurations use workers that cache prefixes locally without publishing KV events.
+The GB300 workers publish attention KV events. The frontend consumes them to track cached prefixes. To verify both sides, sample `/metrics` after warm-up and again when the measured replay ends.
+
+- On each worker (port 9090), check that `dynamo_component_kv_publisher_zmq_events_total{stage="accepted",event_type="stored"}` increases.
+- On the frontend (port 8000), check that `dynamo_component_kv_cache_events_applied{event_type="stored",status="ok"}` increases and `dynamo_component_router_kv_event_source_mismatch_workers` remains zero.
+
+The worker counts stores accepted from vLLM. The frontend counts stores applied to the routing index. To measure token reuse, divide the change in `vllm:prefix_cache_hits_total` by the change in `vllm:prefix_cache_queries_total`, summing both workers before dividing.
 
 Complete the [GB300 deployment and smoke test](../README.md#gb300-agentic-deployment) first. Use the same shell and repository root. The [GB300 Job](gb300-agentic.yaml) uses the pinned tokenizer, a headless Service for the frontend and AIPerf 0.12.0. The helper verifies the Git LFS file and compresses it for a ConfigMap. It creates a uniquely named Job, waits up to 600 seconds for the pod to become ready, then follows the logs until the benchmark finishes. After the logs end, the helper waits up to 600 seconds for the Job to report `Complete` or `Failed`. It exits with an error on failure or timeout.
 
@@ -20,13 +25,19 @@ Two five-request warm-up bursts at concurrency one precede the full 15% agentic 
 
 | Concurrency | TTFT p50 (ms) | Gen tok/s/user p50 | Output tok/s | Output tok/s/GPU | Succeeded | Context rejections | Other errors |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 192 | 243.24 | 69.00 | 13,590.85 | 1,698.86 | 3,411 | 130 | 0 |
+| 192 | 256.67 | 70.72 | 13,946.83 | 1,743.35 | 3,411 | 130 | 0 |
 
-Both targets passed on successful responses. Median time to first token (TTFT) was below 5,000 ms and median AIPerf generation throughput (`output_token_throughput_per_user.p50`) was at least 50 tok/s/user. The 130 HTTP 400 responses exceeded the 262,144-token context. Output per GPU divides `output_token_throughput.avg` by eight and includes reasoning tokens. In 1,844 responses the token budget ended during reasoning. Dividing aggregate throughput by concurrency gives 70.79 tok/s, a different statistic from the per-user median.
+The targets are median time to first token (TTFT) below 5,000 ms and median AIPerf generation throughput (`output_token_throughput_per_user.p50`) of at least 50 tok/s/user on successful requests. Output per GPU divides `output_token_throughput.avg` by eight and includes reasoning tokens.
+
+The agentic replay met both targets. The 130 HTTP 400 responses exceeded the 262,144-token context. In 1,836 responses the token budget ended during reasoning. Aggregate output divided by concurrency was 72.64 tok/s.
+
+Across 152 samples during the middle 60% of dispatches, the frontend handled a median of 192 requests in flight (range 191–192). The workers had a combined median of 191 running and 0 waiting. Client traces showed no connection-pool waits.
+
+After warm-up, the two worker relays accepted 2,707 and 2,520 store events. The frontend applied 5,227 stores during the replay. It recorded 37 duplicate-store warnings.
 
 Before warm-up, the reference run checked two 8,016-token prompts with four output tokens each. The smoke helper uses a shorter prompt to check connectivity. Neither preflight contributes to the measured results.
 
-The reference run used two nodes with local copies of the pinned snapshots and persistent compiler caches. The portable deployment uses shared storage for checkpoints and pod-local compiler caches. During the middle 60% of request dispatches, 158 samples at two-second intervals showed a median of 192 requests in flight at the frontend (range 191–192). HTTP traces showed no connection-pool waits. Across both workers the median running count was 191 and the median waiting count was zero.
+The benchmark used per-node copies of the pinned snapshots and persistent compiler caches. The portable deployment uses shared storage for checkpoints and pod-local compiler caches, which can change startup time.
 
 To release the GPUs after the Job finishes, remove only the DGD. Keep the claim for future runs. For an independent repeat, redeploy and wait for fresh workers and frontend before running the smoke test and replay again.
 

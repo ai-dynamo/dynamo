@@ -78,7 +78,7 @@ spec:
                 - name: DYN_ROUTER_MODE
                   value: kv
                 - name: DYN_ROUTER_USE_KV_EVENTS
-                  value: "false"
+                  value: "true"
                 - name: DYN_HTTP_BODY_LIMIT_MB
                   value: "200"
                 - name: HF_HOME
@@ -173,6 +173,8 @@ spec:
                 - nemotron_nano
                 - --revision
                 - ff433f5493e25d631c9f12b5d55c674229923d02
+                - --kv-events-config
+                - '{"publisher":"zmq","topic":"kv-events","endpoint":"tcp://*:5557","enable_kv_cache_events":true}'
               env:
                 - name: POD_UID
                   valueFrom:
