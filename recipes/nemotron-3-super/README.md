@@ -63,7 +63,14 @@ kubectl apply -n "$NAMESPACE" -f "$BASE/model-cache/model-cache.yaml"
 bash "$BASE/gb300.sh" download
 ```
 
-Set `PROFILE` to `chat` or `agentic`. Deploy one workload at a time. When switching, remove the previous DGD and reuse the populated claim.
+Deploy one workload at a time. If you are switching workloads, wait for the running benchmark Job to finish. Set `PREVIOUS_PROFILE` to the workload that is still deployed and delete only its DGD. Keep the populated `model-cache` claim. Skip this step on the first deployment.
+
+```bash
+PREVIOUS_PROFILE=agentic  # Use chat if the chat DGD is running.
+kubectl delete -n "$NAMESPACE" "dgd/nemotron-3-super-gb300-$PREVIOUS_PROFILE" --cascade=foreground --wait=true --timeout=15m
+```
+
+Set `PROFILE` to the workload to deploy, either `chat` or `agentic`.
 
 ```bash
 export PROFILE=chat

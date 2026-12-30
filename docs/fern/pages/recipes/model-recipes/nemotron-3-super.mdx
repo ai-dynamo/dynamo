@@ -418,7 +418,25 @@ bash "$BASE/gb300.sh" download
 
 Each GB300 worker caches prefixes locally and publishes attention KV events over ZeroMQ. The frontend consumes events from both workers with `DYN_ROUTER_MODE=kv` and `DYN_ROUTER_USE_KV_EVENTS=true` to route requests by prefix overlap and load.
 
-Start the frontend and both workers. Allow up to 110 minutes for readiness, including image pulls, compilation and CUDA graph capture. When switching workloads, first release the previous deployment and reuse the populated claim.
+If you are switching workloads, wait for the previous benchmark Job to finish, then delete only the previous DGD. Keep the populated `model-cache` claim. Skip this step on the first deployment.
+
+<div data-usecase="chat">
+
+```bash
+kubectl delete -n "$NAMESPACE" dgd/nemotron-3-super-gb300-agentic --cascade=foreground --wait=true --timeout=15m
+```
+
+</div>
+
+<div data-usecase="agentic">
+
+```bash
+kubectl delete -n "$NAMESPACE" dgd/nemotron-3-super-gb300-chat --cascade=foreground --wait=true --timeout=15m
+```
+
+</div>
+
+Start the frontend and both workers. Allow up to 110 minutes for readiness, including image pulls, compilation and CUDA graph capture.
 
 <div data-usecase="chat">
 
@@ -480,7 +498,7 @@ bash "$BASE/gb300.sh" benchmark agentic
 
 </div>
 
-AIPerf 0.12.0 runs two warm-up bursts of five requests each at concurrency one, then replays the full trace. Chat sends 1,805 requests at concurrency 128. Agentic sends 3,541 requests at concurrency 192. The HTTP connection limit is 1,024 per pool. The Job writes measured results to `/model-cache/perf/<job-name>/full` inside the benchmark pod.
+AIPerf 0.12.0 runs two warm-up bursts of five requests each at concurrency one, then replays the full trace. Chat sends 1,805 requests at concurrency 128. Agentic sends 3,541 requests at concurrency 192. The HTTP connection limit is 1,024 per pool. The Job writes measured results to `gb300-mtpv2/perf/<job-name>/full/` on the `model-cache` claim, so they remain available after the benchmark pod exits.
 
 For an independent repeat, remove only this DGD after the Job finishes. Repeat the deployment and readiness commands, smoke test and benchmark with fresh workers and frontend. Keep the model cache.
 
