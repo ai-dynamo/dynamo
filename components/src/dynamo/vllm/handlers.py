@@ -652,7 +652,9 @@ def _validate_bad_words_token_ids(value: Any, vocab_size: int | None) -> None:
     if not isinstance(value, list) or not all(isinstance(ids, list) for ids in value):
         raise InvalidArgument("bad_words_token_ids must be a list of token ID lists")
     if any(not ids for ids in value):
-        raise InvalidArgument("bad_words_token_ids must not contain empty token ID lists")
+        raise InvalidArgument(
+            "bad_words_token_ids must not contain empty token ID lists"
+        )
     upper = _MAX_INT32 if vocab_size is None else min(vocab_size - 1, _MAX_INT32)
     invalid = [
         token_id
