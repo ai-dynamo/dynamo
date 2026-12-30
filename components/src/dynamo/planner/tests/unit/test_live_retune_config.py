@@ -27,18 +27,20 @@ from aisim.config.engine import ParallelismRecommendationConfig
 from pydantic import ValidationError
 
 from dynamo.planner.config.planner_config import (
-    DGDR_MAX_SHARD_POINTS,
     LIVE_RETUNE_K8S_TIMEOUT_SECONDS,
     DgdrExecutorConfig,
     PlannerConfig,
-    balanced_shard_parts,
-    dgdr_need_seconds,
-    dgdr_rounds,
-    largest_shard_points,
     live_retune_min_lease_seconds,
 )
 from dynamo.planner.retune.domains import expand_router_domain
 from dynamo.planner.retune.live import dgdr
+from dynamo.planner.retune.validation import (
+    DGDR_MAX_SHARD_POINTS,
+    balanced_shard_parts,
+    dgdr_need_seconds,
+    dgdr_rounds,
+    largest_shard_points,
+)
 
 pytestmark = [
     pytest.mark.gpu_0,

@@ -59,15 +59,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, NoReturn, Optional
 
-from dynamo.planner.config.planner_config import (
-    DGDR_MAX_SHARD_POINTS,
-    DGDR_MAX_WARMUP_BUCKETS,
-    DgdrExecutorConfig,
-    RetuneConfig,
-    balanced_shard_parts,
-    dgdr_need_seconds,
-    largest_shard_points,
-)
+from dynamo.planner.config.planner_config import DgdrExecutorConfig, RetuneConfig
 from dynamo.planner.core.types import RetuneParams
 from dynamo.planner.retune.live.contracts import (
     DGDR_GROUP,
@@ -108,6 +100,13 @@ from dynamo.planner.retune.sweep import (
     score_summary,
     sweep_throughput_intervals,
     write_observations,
+)
+from dynamo.planner.retune.validation import (
+    DGDR_MAX_SHARD_POINTS,
+    DGDR_MAX_WARMUP_BUCKETS,
+    balanced_shard_parts,
+    dgdr_need_seconds,
+    largest_shard_points,
 )
 from dynamo.planner.simulation.config import inner_planner_config, retune_sweep_base
 

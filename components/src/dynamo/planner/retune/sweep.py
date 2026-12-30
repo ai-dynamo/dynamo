@@ -50,6 +50,7 @@ from typing import Any, Literal, NamedTuple
 
 from aisim.sweeper import OptimizationTarget, objective_value
 
+from dynamo.llm import AisPerfConfig, KvRouterConfig
 from dynamo.planner.config.planner_config import (
     PlannerConfig,
     RetuneEngineSpec,
@@ -482,6 +483,42 @@ def _finite_number(summary: Mapping[str, Any], name: str) -> float:
     return float(value)
 
 
+def replay_kwargs(
+    engine: RetuneEngineSpec, router_overrides: Mapping[str, float] | None = None
+) -> dict[str, Any]:
+    """Return ``run_trace_replay`` engine kwargs for one candidate.
+
+    ``router_config`` is ``KvRouterConfig.from_json`` of the startup
+    snapshot merged with ``router_overrides``; ``ais_perf_config`` is
+    returned as ``router_ais_perf_model``, or as the deprecated
+    ``ais_perf_config`` (the native object) when its worker type is not the
+    one the replay's router reads. Called inside sweep worker processes,
+    because the native objects cannot be pickled.
+    """
+
+    # Every field but the pinned perf config is a run_trace_replay kwarg
+    # under its own name; model_dump deep-copies.
+    kwargs = engine.model_dump()
+    perf_config = kwargs.pop("ais_perf_config")
+    disaggregated = (
+        engine.prefill_engine_args is not None or engine.decode_engine_args is not None
+    )
+    router_worker_type = "prefill" if disaggregated else "aggregated"
+    if perf_config is not None and perf_config.get("worker_type") != router_worker_type:
+        # Only the deprecated ais_perf_config= of the outer replay pins such
+        # a config: it takes any worker type, and router_ais_perf_model=
+        # would refuse this one.
+        kwargs["ais_perf_config"] = AisPerfConfig(config=perf_config)
+    else:
+        kwargs["router_ais_perf_model"] = perf_config
+    overrides = dict(router_overrides or {})
+    if engine.router_config is not None or overrides:
+        kwargs["router_config"] = KvRouterConfig.from_json(
+            json.dumps({**(engine.router_config or {}), **overrides})
+        )
+    return kwargs
+
+
 def evaluate_candidate(
     window_path: str,
     engine: RetuneEngineSpec,
@@ -509,7 +546,7 @@ def evaluate_candidate(
     Raises when the replay fails or its summary lacks the score inputs.
     """
 
-    kwargs = engine.replay_kwargs(params.router)
+    kwargs = replay_kwargs(engine, params.router)
     if engine.is_disagg:
         kwargs["num_prefill_workers"] = replicas["prefill"]
         kwargs["num_decode_workers"] = replicas["decode"]

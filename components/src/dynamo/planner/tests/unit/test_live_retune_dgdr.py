@@ -37,7 +37,6 @@ from dynamo.planner.config.planner_config import (
     PlannerConfig,
     RetuneConfig,
     RetuneEngineSpec,
-    dgdr_need_seconds,
 )
 from dynamo.planner.core.types import RetuneParams, TrafficObservation
 from dynamo.planner.retune import sweep as sweep_module
@@ -73,6 +72,7 @@ from dynamo.planner.retune.live.dgdr import (
 from dynamo.planner.retune.live.reconciler import trace_pvc_source
 from dynamo.planner.retune.live.window_cut import TraceHistory
 from dynamo.planner.retune.sweep import SweepRequest, score_summary
+from dynamo.planner.retune.validation import dgdr_need_seconds
 from dynamo.planner.tests.live_retune_fakes import (
     FakeDgdrOperator,
     FakeRetuneKube,

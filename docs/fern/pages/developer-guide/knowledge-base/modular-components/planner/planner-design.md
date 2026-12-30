@@ -888,6 +888,8 @@ Throughput-based scaling exists because real demand changes over time, so static
 | `components/src/dynamo/planner/core/live_signals.py` | Scrape-binned request counters and histograms, and the window queries the rules use. |
 | `components/src/dynamo/planner/monitoring/burst_signals.py` | Live feeder of the signal layer: one Prometheus range query per tick. |
 | `components/src/dynamo/planner/offline/replay_signals.py` | Replay feeder of the signal layer: the same series emulated from the simulator. |
+| `components/src/dynamo/planner/config/retune_extension.py` | Extension point through which `retune/` (in `retune/extension.py`) joins the Planner. |
+| `components/src/dynamo/planner/retune/validation.py` | Checks of the `retune` section against the rest of `PlannerConfig`, including the live-retune rules. |
 | `components/src/dynamo/planner/retune/controller.py` | `RetuneController`: window schedule, candidate checks, sweep launch and harvest, and scoring decisions. |
 | `components/src/dynamo/planner/retune/sweep.py` | Sweep worker processes, candidate replays, scoring, and the load-predictor pre-sweep. |
 | `components/src/dynamo/planner/retune/window.py` | Request-trace window and history reader for sweeps. |

@@ -55,7 +55,7 @@ import threading
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from dynamo.llm import KvRouterConfig
@@ -65,6 +65,7 @@ from dynamo.planner.core.types import (
     RetuneInputs,
     RetuneOutcome,
     RetuneParams,
+    RetuneTickResult,
     WorkerCapabilities,
     WorkerCounts,
 )
@@ -110,22 +111,6 @@ _GATE_RETRY_REASONS = frozenset({"not_leader", "not_ready"})
 
 # ``sweep_fn(request, *, cancel)`` in replay; live hooks add ``abort``.
 SweepFn = Callable[..., SweepResult]
-
-
-@dataclass(frozen=True)
-class RetuneTickResult:
-    """What one ``on_tick`` call hands back to the engine.
-
-    ``router_parameters`` is ``None`` iff the router domain is empty;
-    otherwise it is always the full desired map, keyed by ``aggregated`` or
-    ``prefill`` and ``decode``, each the resolved 8-key PATCH
-    ``/router_policy`` parameters. ``audit_events`` are
-    ``retune:<event> w=<k>`` strings.
-    """
-
-    decisions: list[RetuneDecision] = field(default_factory=list)
-    router_parameters: dict[str, dict[str, float]] | None = None
-    audit_events: list[str] = field(default_factory=list)
 
 
 @dataclass

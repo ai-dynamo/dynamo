@@ -27,9 +27,8 @@ config validation and the retune controller size and enumerate the same grid.
   inactive are folded to their running value, so equivalent points appear
   once (``canonical_planner_point``).
 
-The adapter schemas and providers are imported on use: they import
-``PlannerConfig``, whose validation imports this module, and the providers
-pull in the AISimulate sweeper.
+The adapter schemas and providers are imported on use: they pull in the
+AISimulate sweeper.
 """
 
 from __future__ import annotations
@@ -38,14 +37,17 @@ import itertools
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Literal, overload
+from functools import lru_cache
+from typing import TYPE_CHECKING, Annotated, Any, Literal, overload
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from dynamo.planner.config.defaults import PREDICTOR_KEYS, SCALING_POLICY_KEYS
+from dynamo.planner.config.planner_config import PlannerConfig, is_multiple_of
 from dynamo.planner.core.types import RetuneParams
 
 if TYPE_CHECKING:
-    from dynamo.planner.config.planner_config import PlannerConfig, RetuneConfig
+    from dynamo.planner.config.planner_config import RetuneConfig
     from dynamo.planner.simulation.config import PlannerRetuneConfig
     from dynamo.planner.simulation.provider import (
         LoadPredictorSearch,
@@ -66,25 +68,6 @@ ENABLE_LOAD = "enable_load_scaling"
 THROUGHPUT_INTERVAL = "throughput_adjustment_interval_seconds"
 LOAD_INTERVAL = "load_adjustment_interval_seconds"
 MAX_THROUGHPUT_REPLICAS = "max_throughput_scaling_replicas"
-# The scaling-policy fields, in the order a grid lists them
-# (``reconfiguration.SCALING_POLICY_FIELDS`` is this set).
-SCALING_POLICY_KEYS: tuple[str, ...] = (
-    ENABLE_THROUGHPUT,
-    ENABLE_LOAD,
-    THROUGHPUT_INTERVAL,
-    LOAD_INTERVAL,
-)
-# The load predictor's fields (``reconfiguration.PREDICTOR_FIELDS`` is this
-# set).
-PREDICTOR_KEYS: tuple[str, ...] = (
-    "load_predictor",
-    "load_predictor_log1p",
-    "prophet_window_size",
-    "kalman_q_level",
-    "kalman_q_trend",
-    "kalman_r",
-    "kalman_min_points",
-)
 # Fields that act only with load or only with throughput scaling. Without
 # their mode a point folds them to the running value. The load interval is
 # not among them: it is also the cadence at which live FPM observations
@@ -201,15 +184,12 @@ def scaling_point_error(point: Mapping[str, Any], config: PlannerConfig) -> str 
             f"has load_adjustment_interval_seconds {load_interval} not shorter "
             f"than throughput_adjustment_interval_seconds {throughput_interval}"
         )
-    # Imported on use: planner_config imports this module on use too.
-    from dynamo.planner.config.planner_config import _is_multiple_of
-
     scale = config.scheduling.scale_interval_seconds
     intervals = [(LOAD_INTERVAL, load_interval)]
     if throughput:
         intervals.append((THROUGHPUT_INTERVAL, throughput_interval))
     for name, interval in intervals:
-        if not _is_multiple_of(float(interval), scale):
+        if not is_multiple_of(float(interval), scale):
             return (
                 f"has {name} {interval}, not a multiple of the planner's "
                 f"scheduling.scale_interval_seconds {scale:g} (fixed at startup)"
@@ -414,7 +394,7 @@ def expand_planner_domain(config: PlannerConfig) -> PlannerDomain:
     An omitted group that does not apply is skipped; a written one raises, as
     does any written knob without load or throughput scaling. Grid values
     must affect some point and pass strict field validation
-    (``PlannerConfig._validate_retune_planner_grid``). Points are made
+    (``_validate_planner_grid``). Points are made
     canonical and deduplicated; the full ``PlannerConfig`` validation of each
     point, which can drop more, is the retune controller's
     (``RetuneController._feasible_grid``).
@@ -464,7 +444,8 @@ def expand_planner_domain(config: PlannerConfig) -> PlannerDomain:
                 f"retune.planner.{name}", getattr(public, name), None, limit=limit
             )
             public_names[live] = name
-    grid = config._validate_retune_planner_grid(
+    grid = _validate_planner_grid(
+        config,
         grid,
         public_names,
         load_scaling=any_load,
@@ -483,6 +464,79 @@ def expand_planner_domain(config: PlannerConfig) -> PlannerDomain:
             config, public, limit, any_throughput
         ),
     )
+
+
+@lru_cache(maxsize=None)
+def _strict_field_adapter(name: str) -> TypeAdapter[Any]:
+    """Validate one value exactly as strict runtime reconfiguration would."""
+
+    field = PlannerConfig.model_fields[name]
+    if not field.metadata:
+        return TypeAdapter(field.annotation)
+    return TypeAdapter(Annotated[(field.annotation, *field.metadata)])
+
+
+def _validate_planner_grid(
+    config: PlannerConfig,
+    grid: Mapping[str, Sequence[Any]],
+    public_names: Mapping[str, str],
+    *,
+    load_scaling: bool | None = None,
+    throughput_scaling: bool | None = None,
+) -> dict[str, list[Any]]:
+    """Reject planner grid fields that are inert in this configuration.
+
+    ``grid`` is keyed by ``PlannerConfig`` field; ``public_names`` gives
+    the ``retune.planner`` name to report. ``load_scaling`` and
+    ``throughput_scaling`` say whether some grid point scales that way
+    (default: this config does). Each value must pass the field's strict
+    validation, as a runtime reconfiguration would. Returns the grid with
+    validated values (``80`` becomes ``80.0`` for a float field), so
+    candidates compare equal to the live config by key.
+    """
+
+    if load_scaling is None:
+        load_scaling = config.enable_load_scaling
+    if throughput_scaling is None:
+        throughput_scaling = config.enable_throughput_scaling
+    validated: dict[str, list[Any]] = {}
+    for key, values in grid.items():
+        name = f"retune.planner.{public_names.get(key, key)}"
+        if key == "max_throughput_scaling_replicas":
+            relevant = throughput_scaling
+            requirement = "enable_throughput_scaling"
+        elif key == "load_scaling_down_sensitivity":
+            relevant = load_scaling
+            requirement = "enable_load_scaling"
+        elif key in (
+            "prefill_scale_up_queue_tokens",
+            "prefill_scale_down_queue_tokens",
+        ):
+            relevant = config.optimization_target == "load" and config.mode != "agg"
+            requirement = "optimization_target='load' with a prefill role"
+        elif key in ("decode_scale_up_kv_rate", "decode_scale_down_kv_rate"):
+            relevant = config.optimization_target == "load"
+            requirement = "optimization_target='load'"
+        else:
+            # The scaling-policy fields: expand_planner_domain keeps only
+            # the policies that apply.
+            relevant = True
+            requirement = ""
+        if not relevant:
+            raise ValueError(f"{name} has no effect here; it requires {requirement}")
+        adapter = _strict_field_adapter(key)
+        validated[key] = []
+        for value in values:
+            try:
+                validated[key].append(adapter.validate_python(value, strict=True))
+            except ValidationError as error:
+                message = "; ".join(
+                    item["msg"] for item in error.errors(include_input=False)
+                )
+                raise ValueError(
+                    f"{name} value {value!r} is invalid: {message}"
+                ) from None
+    return validated
 
 
 def _validated(values: Sequence[Any], value: Any) -> Any:

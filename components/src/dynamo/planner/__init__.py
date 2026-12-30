@@ -17,11 +17,24 @@ from dynamo.planner.config.defaults import (
     SubComponentType,
     TargetReplica,
 )
+from dynamo.planner.config.retune_extension import (
+    RetuneExtension,
+    register_retune_extension,
+)
 from dynamo.planner.connectors.base import PlannerConnector
 from dynamo.planner.connectors.global_planner import GlobalPlannerConnector
 from dynamo.planner.connectors.kubernetes import KubernetesConnector
 from dynamo.planner.connectors.virtual import VirtualConnector
 from dynamo.planner.monitoring.worker_info import WorkerInfo
+
+
+def _load_retune_extension() -> RetuneExtension:
+    from dynamo.planner.retune import extension
+
+    return extension
+
+
+register_retune_extension(_load_retune_extension)
 
 try:
     from ._version import __version__

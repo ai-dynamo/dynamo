@@ -73,13 +73,14 @@ from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 from dynamo.common.forward_pass_metrics import encode as _encode_fpm_record
 from dynamo.planner.config.planner_config import PlannerConfig, resolve_min_endpoint
+from dynamo.planner.config.retune_extension import (
+    RetuneControllerHandle,
+    retune_extension,
+)
 from dynamo.planner.monitoring.signal_health import PlannerSignalHealth
 
 if TYPE_CHECKING:
     import grpc.aio
-
-    from dynamo.planner.retune.controller import RetuneController
-    from dynamo.planner.retune.live.contracts import HarvestAllowed, LaunchGate
 
 from dynamo.planner.core.batch_policy import plan_batch_schedule
 from dynamo.planner.core.budget import (
@@ -157,8 +158,8 @@ class RetuneHooks:
     """
 
     sweep_fn: Callable[..., Any]
-    launch_gate: LaunchGate
-    harvest_allowed: HarvestAllowed
+    launch_gate: Callable[..., Any]
+    harvest_allowed: Callable[[int], bool]
     phase_s: float = 0.0
 
 
@@ -374,7 +375,7 @@ class OrchestratorEngineAdapter:
         self._in_process_plugins_loaded = False
         self._register_builtin_plugins()
         self._retune_hooks = retune_hooks
-        self._retune: Optional[RetuneController] = None
+        self._retune: Optional[RetuneControllerHandle] = None
         # Live: the one sweep thread every controller generation submits to,
         # so a rebuilt controller's sweep queues behind a dropped one and two
         # generations never sweep at once.
@@ -406,7 +407,7 @@ class OrchestratorEngineAdapter:
         retune_inputs: Optional[RetuneInputs],
         *,
         generation: int = 0,
-    ) -> Optional[RetuneController]:
+    ) -> Optional[RetuneControllerHandle]:
         """Build the retune controller iff ``config.retune`` is set.
 
         The controller validates the retune setup in its constructor, so an
@@ -421,40 +422,23 @@ class OrchestratorEngineAdapter:
                 "planner.retune requires retune inputs (the trace and pinned "
                 "engine to replay); this host did not provide them"
             )
-        # Local import keeps the retune stack (sweep workers, replay API) out
-        # of the import chain of planners that never enable retune, and avoids
-        # an import cycle through dynamo.replay, whose planner host imports
-        # this module.
-        from dynamo.planner.retune.controller import RetuneController
-
-        hooks = self._retune_hooks
-        if hooks is None:
-            return RetuneController(
-                self._config,
-                retune_inputs,
-                self._capabilities,
-                self._clock,
-                self._scale_interval,
-            )
-        if self._retune_executor is None:
+        if self._retune_hooks is not None and self._retune_executor is None:
             self._retune_executor = ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="planner-retune"
             )
-        return RetuneController(
+        return retune_extension().build_controller(
             self._config,
             retune_inputs,
             self._capabilities,
             self._clock,
             self._scale_interval,
-            sweep_fn=hooks.sweep_fn,
-            launch_gate=hooks.launch_gate,
-            harvest_allowed=hooks.harvest_allowed,
+            hooks=self._retune_hooks,
             generation=generation,
             executor=self._retune_executor,
         )
 
     @property
-    def retune_controller(self) -> Optional[RetuneController]:
+    def retune_controller(self) -> Optional[RetuneControllerHandle]:
         """The installed retune controller; ``None`` without retune or when
         a live retune is disabled."""
 
