@@ -10,8 +10,7 @@ interfaces for Dynamo and may import the core, not the other way round.
 
 A module belongs to the core unless ``INTEGRATION`` lists it. ``KNOWN_IMPORTS``
 holds the imports that still cross the boundary. Remove an entry when its import
-is gone; do not add one. ``SHARED_TYPES`` are used all over the core, so any core
-module may import them until the core has its own.
+is gone; do not add one.
 """
 
 from __future__ import annotations
@@ -66,7 +65,6 @@ INTEGRATION = {
     "dynamo.global_planner.scale_handler",
 }
 FOREIGN_PACKAGES = ("dynamo", "kubernetes")
-SHARED_TYPES = {"dynamo.common.forward_pass_metrics"}
 
 KNOWN_IMPORTS: set[tuple[str, str]] = {
     ("dynamo.planner.config.planner_config", "dynamo.common.ais_perf_model"),
@@ -133,9 +131,7 @@ def _crossing_imports() -> set[tuple[str, str]]:
             submodule = f"{source}.{name}"
             target = submodule if submodule in modules or source == "dynamo" else source
             foreign = any(_is_under(target, root) for root in FOREIGN_PACKAGES)
-            if not foreign or target in SHARED_TYPES:
-                continue
-            if target not in modules or _is_integration(target):
+            if foreign and (target not in modules or _is_integration(target)):
                 crossing.add((module, target))
     return crossing
 

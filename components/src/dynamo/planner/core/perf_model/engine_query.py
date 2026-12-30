@@ -22,7 +22,7 @@ import msgspec
 from aisim_core.sdk import RustForwardPassPerfModel as AISForwardPassPerfModel
 
 from dynamo._internal.ais import create_perf_model
-from dynamo.common.forward_pass_metrics import (
+from dynamo.planner.forward_pass_metrics import (
     FPM_VERSION,
     ForwardPassMetrics,
     QueuedRequestMetrics,

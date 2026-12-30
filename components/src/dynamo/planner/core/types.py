@@ -18,8 +18,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Optional, Union, get_args
 
 if TYPE_CHECKING:
-    from dynamo.common.forward_pass_metrics import ForwardPassMetrics
     from dynamo.planner.config.planner_config import RetuneEngineSpec
+    from dynamo.planner.forward_pass_metrics import ForwardPassMetrics
 
 
 @dataclass

@@ -15,10 +15,6 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from dynamo._internal.ais import create_session
-from dynamo.common.forward_pass_metrics import (
-    ForwardPassMetrics,
-    ScheduledRequestMetrics,
-)
 from dynamo.mocker.config import (
     engine_limit,
     normalize_mocker_config,
@@ -33,6 +29,7 @@ if TYPE_CHECKING:
         RetuneInputs,
         TrafficObservation,
     )
+    from dynamo.planner.forward_pass_metrics import ForwardPassMetrics
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +58,11 @@ def _generate_ais_prefill_fpms(
     engine_args: dict[str, Any],
     granularity: int = 8,
 ) -> list[ForwardPassMetrics]:
+    from dynamo.planner.forward_pass_metrics import (
+        ForwardPassMetrics,
+        ScheduledRequestMetrics,
+    )
+
     prefill_max = (
         engine_limit(engine_args, "max_num_batched_tokens")
         or normalize_mocker_config()["engine"]["max_num_batched_tokens"]
@@ -87,6 +89,11 @@ def _generate_ais_decode_fpms(
     engine_args: dict[str, Any],
     granularity: int = 8,
 ) -> list[ForwardPassMetrics]:
+    from dynamo.planner.forward_pass_metrics import (
+        ForwardPassMetrics,
+        ScheduledRequestMetrics,
+    )
+
     max_kv_tokens = (
         engine_args["engine"]["num_gpu_blocks"] * engine_args["engine"]["block_size"]
     )

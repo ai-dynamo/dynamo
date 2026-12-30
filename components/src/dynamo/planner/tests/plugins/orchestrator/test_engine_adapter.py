@@ -335,7 +335,7 @@ def _disagg_config_sla_no_budget() -> PlannerConfig:
 
 
 def _make_fpm(worker_id: str = "w1", dp_rank: int = 0):
-    from dynamo.common.forward_pass_metrics import (
+    from dynamo.planner.forward_pass_metrics import (
         ForwardPassMetrics,
         QueuedRequestMetrics,
         ScheduledRequestMetrics,
@@ -1188,7 +1188,7 @@ def test_tick_input_to_context_maps_observations_and_fpm():
     # The ingress glue: TickInput → PipelineContext.observations, including
     # the FPM msgpack encoding external plugins decode. Asserts field mapping
     # (traffic + worker scaling flags) and that the FPM bytes round-trip.
-    from dynamo.common.forward_pass_metrics import decode as _fpm_decode
+    from dynamo.planner.forward_pass_metrics import decode as _fpm_decode
 
     adapter = OrchestratorEngineAdapter(_agg_config_throughput_on(), _caps())
     ti = TickInput(

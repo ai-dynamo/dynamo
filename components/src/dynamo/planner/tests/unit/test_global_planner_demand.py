@@ -7,11 +7,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from dynamo.common.forward_pass_metrics import (
-    ForwardPassMetrics,
-    QueuedRequestMetrics,
-    ScheduledRequestMetrics,
-)
 from dynamo.planner.config.defaults import SubComponentType, TargetReplica
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.connectors.global_planner import GlobalPlannerConnector
@@ -26,6 +21,11 @@ from dynamo.planner.core.types import (
     TrafficObservation,
     WorkerCapabilities,
     WorkerCounts,
+)
+from dynamo.planner.forward_pass_metrics import (
+    ForwardPassMetrics,
+    QueuedRequestMetrics,
+    ScheduledRequestMetrics,
 )
 from dynamo.planner.plugins.clock import VirtualClock
 from dynamo.planner.plugins.merge.types import ComponentKey, PluginResult

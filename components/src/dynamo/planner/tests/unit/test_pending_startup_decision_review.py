@@ -7,10 +7,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from dynamo.common.forward_pass_metrics import (
-    ForwardPassMetrics,
-    ScheduledRequestMetrics,
-)
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.state_machine import PlannerScalingState
 from dynamo.planner.core.types import (
@@ -19,6 +15,10 @@ from dynamo.planner.core.types import (
     TickInput,
     WorkerCapabilities,
     WorkerCounts,
+)
+from dynamo.planner.forward_pass_metrics import (
+    ForwardPassMetrics,
+    ScheduledRequestMetrics,
 )
 from dynamo.planner.plugins.clock import VirtualClock
 from dynamo.planner.plugins.orchestrator.engine_adapter import OrchestratorEngineAdapter

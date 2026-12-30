@@ -14,10 +14,6 @@ from typing import Any, Callable, Optional
 
 import pytest
 
-from dynamo.common.forward_pass_metrics import (
-    ForwardPassMetrics,
-    ScheduledRequestMetrics,
-)
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.perf_model import ais_adapter, engine_query
 from dynamo.planner.core.perf_model.ais_adapter import PlannerEnginePerfModel
@@ -30,6 +26,10 @@ from dynamo.planner.core.types import (
     EngineCapabilities,
     WorkerCapabilities,
     WorkerCounts,
+)
+from dynamo.planner.forward_pass_metrics import (
+    ForwardPassMetrics,
+    ScheduledRequestMetrics,
 )
 
 pytestmark = [

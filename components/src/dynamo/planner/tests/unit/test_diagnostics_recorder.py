@@ -21,7 +21,7 @@ except ImportError:
     pytest.skip("msgspec required for FPM data", allow_module_level=True)
 
 try:
-    from dynamo.common.forward_pass_metrics import (
+    from dynamo.planner.forward_pass_metrics import (
         ForwardPassMetrics,
         QueuedRequestMetrics,
         ScheduledRequestMetrics,

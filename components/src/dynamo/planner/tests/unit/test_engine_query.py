@@ -9,16 +9,16 @@ from typing import Any, Callable, Optional
 
 import pytest
 
-from dynamo.common.forward_pass_metrics import (
-    ForwardPassMetrics,
-    QueuedRequestMetrics,
-    ScheduledRequestMetrics,
-)
 from dynamo.planner.core.perf_model import engine_query
 from dynamo.planner.core.perf_model.engine_query import (
     AISCoreEnginePerfModel,
     EngineCapacityRequest,
     EnginePerfLimits,
+)
+from dynamo.planner.forward_pass_metrics import (
+    ForwardPassMetrics,
+    QueuedRequestMetrics,
+    ScheduledRequestMetrics,
 )
 
 pytestmark = [

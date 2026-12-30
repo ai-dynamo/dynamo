@@ -35,15 +35,15 @@ doesn't apply to a static simulator).
 
 import logging
 
-from dynamo.common.forward_pass_metrics import (
-    ForwardPassMetrics,
-    ScheduledRequestMetrics,
-)
 from dynamo.planner.config.aic_interpolation_spec import AICInterpolationSpec
 from dynamo.planner.config.defaults import SubComponentType
 from dynamo.planner.config.parallelization import (
     PickedParallelConfig,
     picked_to_aic_model_config_kwargs,
+)
+from dynamo.planner.forward_pass_metrics import (
+    ForwardPassMetrics,
+    ScheduledRequestMetrics,
 )
 
 # aic_estimator itself lazy-imports AISimulate, so importing the wrapper

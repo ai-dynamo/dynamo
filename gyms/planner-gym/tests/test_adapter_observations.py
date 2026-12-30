@@ -10,7 +10,7 @@ import json
 import pytest
 
 planner_types = pytest.importorskip("dynamo.planner.core.types")
-metrics = importlib.import_module("dynamo.common.forward_pass_metrics")
+metrics = importlib.import_module("dynamo.planner.forward_pass_metrics")
 adapters = importlib.import_module("autoscaling_arena.adapters")
 aggregation = importlib.import_module("autoscaling_arena.adapters.aggregation")
 

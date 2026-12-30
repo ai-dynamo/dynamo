@@ -26,12 +26,6 @@ from aisim_core.sdk import ForwardPassPerfModelConfig
 
 from dynamo._internal.ais import op_data_errors
 from dynamo.common.ais_perf_model import engine_perf_config
-from dynamo.common.forward_pass_metrics import (
-    FPM_VERSION,
-    ForwardPassMetrics,
-    QueuedRequestMetrics,
-    ScheduledRequestMetrics,
-)
 from dynamo.planner.config.planner_config import (
     AISPerfModelSpec,
     PlannerConfig,
@@ -45,6 +39,12 @@ from dynamo.planner.core.perf_model.engine_query import (
     WorkerType,
 )
 from dynamo.planner.core.types import EngineCapabilities
+from dynamo.planner.forward_pass_metrics import (
+    FPM_VERSION,
+    ForwardPassMetrics,
+    QueuedRequestMetrics,
+    ScheduledRequestMetrics,
+)
 
 logger = logging.getLogger(__name__)
 

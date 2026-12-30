@@ -10,7 +10,6 @@ from unittest.mock import patch
 
 import pytest
 
-from dynamo.common.forward_pass_metrics import decode as decode_fpm
 from dynamo.llm import (
     FpmDirectPublisher,
     ModelInput,
@@ -32,6 +31,7 @@ from dynamo.planner.environment.metrics_provider.runtime_provider import (
     RuntimeFpmProvider,
 )
 from dynamo.planner.environment.state import DeploymentState
+from dynamo.planner.forward_pass_metrics import decode as decode_fpm
 from dynamo.planner.monitoring.worker_info import WorkerInfo
 from dynamo.runtime import DistributedRuntime
 

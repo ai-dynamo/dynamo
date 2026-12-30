@@ -155,7 +155,7 @@ def _tick(
     ready: int,
     expected: int,
 ):
-    fpm = pytest.importorskip("dynamo.common.forward_pass_metrics")
+    fpm = pytest.importorskip("dynamo.planner.forward_pass_metrics")
     counts = dynamo_types.WorkerCounts(
         ready_num_decode=ready,
         expected_num_decode=expected,
@@ -684,7 +684,7 @@ def _disagg_tick(
     pass_ms_d=0.0,
     prefilling_d=0,
 ):
-    fpm = pytest.importorskip("dynamo.common.forward_pass_metrics")
+    fpm = pytest.importorskip("dynamo.planner.forward_pass_metrics")
     counts = dynamo_types.WorkerCounts(
         ready_num_prefill=ready_p,
         expected_num_prefill=exp_p,

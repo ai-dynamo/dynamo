@@ -71,12 +71,12 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
-from dynamo.common.forward_pass_metrics import encode as _encode_fpm_record
 from dynamo.planner.config.planner_config import PlannerConfig, resolve_min_endpoint
 from dynamo.planner.config.retune_extension import (
     RetuneControllerHandle,
     retune_extension,
 )
+from dynamo.planner.forward_pass_metrics import encode as _encode_fpm_record
 from dynamo.planner.monitoring.signal_health import PlannerSignalHealth
 
 if TYPE_CHECKING:
@@ -1380,10 +1380,9 @@ class OrchestratorEngineAdapter:
         - per-engine map key = ``f"{worker_id}/{dp_rank}"`` (flat str
           since proto3 ``map<string, bytes>`` can't carry a tuple key)
         - per-engine map value = msgpack-encoded ``ForwardPassMetrics``
-          via the canonical ``dynamo.common.forward_pass_metrics.encode``
-          helper (shared module-level encoder) so cross-language plugins
-          decode with any standard msgpack library and the wire format
-          stays in lock-step with the rest of dynamo's FPM serialization.
+          via ``dynamo.planner.forward_pass_metrics.encode``, so
+          cross-language plugins decode with any standard msgpack library.
+          The wire format is that of the workers' own messages.
 
         Returns None when ``obs`` is None (no FPM this tick) or when
         both prefill+decode submaps are empty.

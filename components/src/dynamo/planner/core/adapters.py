@@ -11,10 +11,10 @@ Each subclass sets ``require_prefill`` / ``require_decode`` and overrides
 import logging
 from typing import Optional
 
-from dynamo.common.forward_pass_metrics import ForwardPassMetrics
 from dynamo.planner.config.defaults import SubComponentType, TargetReplica
 from dynamo.planner.core.base import NativePlannerBase
 from dynamo.planner.core.types import PlannerEffects
+from dynamo.planner.forward_pass_metrics import ForwardPassMetrics
 from dynamo.planner.monitoring.perf_metrics import (
     PreDeploymentMetricsUnavailableError,
     fetch_pre_deployment_metrics,

@@ -26,7 +26,6 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import pytest
 from prometheus_client import CollectorRegistry, Gauge
 
-from dynamo.common.forward_pass_metrics import ForwardPassMetrics
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.base import NativePlannerBase
 from dynamo.planner.core.types import (
@@ -38,6 +37,7 @@ from dynamo.planner.core.types import (
 )
 from dynamo.planner.dynamo_host import DynamoPlannerHost
 from dynamo.planner.environment.state import DeploymentState
+from dynamo.planner.forward_pass_metrics import ForwardPassMetrics
 from dynamo.planner.monitoring.planner_metrics import PREFIX, PlannerPrometheusMetrics
 from dynamo.planner.monitoring.traffic_metrics import Metrics
 

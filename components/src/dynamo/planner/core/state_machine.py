@@ -49,8 +49,8 @@ from dynamo.planner.core.types import (
 )
 
 if TYPE_CHECKING:
-    from dynamo.common.forward_pass_metrics import ForwardPassMetrics
     from dynamo.planner.core.live_signals import LiveSignals
+    from dynamo.planner.forward_pass_metrics import ForwardPassMetrics
 
 logger = logging.getLogger(__name__)
 
