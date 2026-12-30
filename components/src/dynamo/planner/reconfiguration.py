@@ -30,9 +30,9 @@ from dynamo.planner.retune.domains import PREDICTOR_KEYS, SCALING_POLICY_KEYS
 
 if TYPE_CHECKING:
     from dynamo.planner.core.base import NativePlannerBase
+    from dynamo.planner.core.host import PlannerRuntime
     from dynamo.planner.core.types import TrafficObservation, WorkerCapabilities
     from dynamo.planner.plugins.builtins.local_planner import BuiltinLoadPredict
-    from dynamo.runtime import DistributedRuntime
 
 logger = logging.getLogger(__name__)
 
@@ -419,7 +419,7 @@ class PlannerReconfiguration:
         self._task: asyncio.Task[Any] | None = None
         self._preparation: asyncio.Task[BuiltinLoadPredict] | None = None
         self._closed = False
-        self._registered_runtime: DistributedRuntime | None = None
+        self._registered_runtime: PlannerRuntime | None = None
 
     async def get_config(self) -> dict[str, Any]:
         async with self.planner._bounded_config_lock():
@@ -670,7 +670,7 @@ class PlannerReconfiguration:
         except _MinimumEndpointUnavailableError as error:
             return {"status": 503, "body": {"error": str(error)}}
 
-    def register(self, runtime: DistributedRuntime) -> None:
+    def register(self, runtime: PlannerRuntime) -> None:
         reference = weakref.ref(self)
 
         async def handler(request):

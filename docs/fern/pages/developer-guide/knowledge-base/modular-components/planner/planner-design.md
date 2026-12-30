@@ -873,6 +873,8 @@ Throughput-based scaling exists because real demand changes over time, so static
 | File / package | Purpose |
 | --------------- | ------- |
 | `components/src/dynamo/planner/core/base.py` | Runtime I/O loop: gathers observations and applies scaling effects. |
+| `components/src/dynamo/planner/core/host.py` | `PlannerHost`: the platform services around the runtime loop (metrics export, live retune). |
+| `components/src/dynamo/planner/dynamo_host.py` | Dynamo's `PlannerHost`, including the clean-up of a removed live retune. |
 | `components/src/dynamo/planner/core/state_machine.py` | Shared builtin scaling state used by local planner plugins. |
 | `components/src/dynamo/planner/core/load_scaling.py` | FPM-driven load scaling algorithm. |
 | `components/src/dynamo/planner/core/throughput_scaling.py` | Prediction-driven throughput scaling algorithm. |

@@ -10,6 +10,7 @@ from dynamo.planner.core.adapters import AggPlanner
 from dynamo.planner.core.planner_factory import (
     construct_connector,
     construct_environment,
+    construct_planner,
 )
 from dynamo.planner.core.types import (
     BatchDrainLimitDecision,
@@ -19,6 +20,7 @@ from dynamo.planner.core.types import (
     TickInput,
     WorkerCounts,
 )
+from dynamo.planner.dynamo_host import DynamoPlannerHost
 from dynamo.planner.environment.batch_runtime import NativeBatchSchedulingProvider
 from dynamo.planner.environment.runtime import RuntimeNamespaceBinding
 from dynamo.planner.monitoring.worker_info import WorkerInfo
@@ -68,6 +70,22 @@ def test_construct_environment_shares_runtime_namespace_binding():
     assert namespace_source is environment.runtime_namespace_source
     assert namespace_source is fpm_provider_class.call_args.kwargs["namespace_source"]
     assert namespace_source.runtime_namespace() == "base-ns"
+
+
+def test_construct_planner_runs_on_the_dynamo_host():
+    # A planner without a host starts too: it exports no OTLP metrics and does
+    # not clean up a removed live retune.
+    with (
+        patch("dynamo.planner.core.planner_factory.construct_environment"),
+        patch("dynamo.planner.core.base.PlannerPrometheusMetrics"),
+    ):
+        planner = construct_planner(
+            runtime=MagicMock(),
+            config=PlannerConfig(mode="agg", metric_reporting_prometheus_port=0),
+        )
+
+    assert isinstance(planner, AggPlanner)
+    assert isinstance(planner._host, DynamoPlannerHost)
 
 
 @pytest.mark.asyncio

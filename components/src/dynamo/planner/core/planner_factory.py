@@ -166,6 +166,7 @@ def construct_planner(
         DisaggPlanner,
         PrefillPlanner,
     )
+    from dynamo.planner.dynamo_host import DynamoPlannerHost
 
     planner_cls: type[NativePlannerBase]
     if config.mode == "disagg":
@@ -185,4 +186,4 @@ def construct_planner(
         require_prefill=planner_cls.require_prefill,
         require_decode=planner_cls.require_decode,
     )
-    return planner_cls(runtime, config, environment)
+    return planner_cls(runtime, config, environment, DynamoPlannerHost(runtime))

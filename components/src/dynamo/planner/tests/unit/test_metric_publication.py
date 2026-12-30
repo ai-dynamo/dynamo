@@ -36,6 +36,7 @@ from dynamo.planner.core.types import (
     TickInput,
     WorkerCounts,
 )
+from dynamo.planner.dynamo_host import DynamoPlannerHost
 from dynamo.planner.environment.state import DeploymentState
 from dynamo.planner.monitoring.planner_metrics import PREFIX, PlannerPrometheusMetrics
 from dynamo.planner.monitoring.traffic_metrics import Metrics
@@ -426,7 +427,8 @@ def _make_planner_with_port(
             load_metric_samples=10,
             load_min_observations=5,
         )
-        planner = NativePlannerBase(runtime, config, _make_environment(config))
+        host = None if runtime is None else DynamoPlannerHost(runtime)
+        planner = NativePlannerBase(runtime, config, _make_environment(config), host)
     return planner
 
 
@@ -624,7 +626,7 @@ class TestPlannerMetricsOtlpExport:
         planner.environment.initialize = AsyncMock()
         planner.environment.shutdown = AsyncMock()
         with (
-            patch("dynamo.planner.core.base.REGISTRY", registry),
+            patch("dynamo.planner.dynamo_host.REGISTRY", registry),
             patch.object(planner, "_validate_min_endpoint_budgets_at_startup"),
             patch.object(planner, "_bootstrap_engine_plugins_if_needed", AsyncMock()),
             patch.object(planner, "_start_legacy_retune_check"),
