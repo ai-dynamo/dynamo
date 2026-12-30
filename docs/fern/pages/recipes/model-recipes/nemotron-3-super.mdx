@@ -416,7 +416,7 @@ kubectl apply -n "$NAMESPACE" -f "$BASE/model-cache/model-cache.yaml"
 bash "$BASE/gb300.sh" download
 ```
 
-The workers cache prefixes locally without publishing KV events. Both frontends set `DYN_ROUTER_USE_KV_EVENTS=false` to predict prefix overlap from routing decisions. To reproduce the measured routing configuration, remove this environment variable from the selected frontend before deploying.
+Each GB300 worker caches prefixes locally and publishes attention KV events over ZeroMQ. The frontend consumes events from both workers with `DYN_ROUTER_MODE=kv` and `DYN_ROUTER_USE_KV_EVENTS=true` to route requests by prefix overlap and load.
 
 Start the frontend and both workers. Allow up to 110 minutes for readiness, including image pulls, compilation and CUDA graph capture. When switching workloads, first release the previous deployment and reuse the populated claim.
 
@@ -510,7 +510,7 @@ The agentic replay met both targets.
 
 | Concurrency | TTFT p50 | Gen tok/s/user p50 | Output tok/s | Output tok/s/GPU |
 |---:|---:|---:|---:|---:|
-| 192 | 243.24 ms | 69.00 | 13,590.85 | 1,698.86 |
+| 192 | 256.67 ms | 70.72 | 13,946.83 | 1,743.35 |
 
 Of the 3,541 requests, 3,411 succeeded and 130 exceeded the 262,144-token context limit. There were no other errors. The frontend handled a median of 192 requests in flight during steady state.
 
@@ -522,13 +522,13 @@ The chat replay met both targets.
 
 | Concurrency | TTFT p50 | Gen tok/s/user p50 | Output tok/s | Output tok/s/GPU |
 |---:|---:|---:|---:|---:|
-| 128 | 304.54 ms | 57.48 | 7,014.22 | 876.78 |
+| 128 | 308.78 ms | 60.39 | 7,208.95 | 901.12 |
 
-Of the 1,805 requests, 1,767 succeeded. The replay recorded 38 context rejections and 0 other errors. Across 72 samples during the middle 60% of chat dispatches, the frontend handled a median of 128 requests in flight (range 127–128).
+Of the 1,805 requests, 1,767 succeeded and 38 exceeded the 262,144-token context limit. There were no other errors. The frontend handled a median of 128 requests in flight during steady state.
 
 </div>
 
-Both GB300 results use the default frontend KV event setting and predate the change to prefix prediction. The measured runs used per-node model and compiler caches. The deployment above shares model weights across nodes and uses a per-pod compiler cache, which can change startup time.
+The benchmark used per-node copies of the pinned snapshots and persistent compiler caches. The portable deployment uses shared storage for checkpoints and pod-local compiler caches, which can change startup time.
 
 </div>
 

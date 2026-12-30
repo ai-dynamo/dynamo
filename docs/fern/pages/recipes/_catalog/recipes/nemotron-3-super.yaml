@@ -146,7 +146,7 @@ targets:
     asset: recipes/nemotron-3-super/perf/gb300-agentic.yaml
   expected_performance:
     available: true
-    summary: 243.24 ms TTFT p50, 69.00 tok/s/user p50, 1,698.86 output tok/s/GPU at concurrency 192 with the default frontend KV event setting, 3,411 successes and 130 context rejections
+    summary: 256.67 ms TTFT p50, 70.72 tok/s/user p50, 1,743.35 output tok/s/GPU at concurrency 192 with KV events, 3,411 successes, 130 context rejections and 0 other errors
 - id: agg-gb300-chat
   recommended: true
   hardware:
@@ -173,7 +173,7 @@ targets:
     asset: recipes/nemotron-3-super/perf/gb300-chat.yaml
   expected_performance:
     available: true
-    summary: 304.54 ms TTFT p50, 57.48 tok/s/user p50, 876.78 output tok/s/GPU at concurrency 128 with the default frontend KV event setting, 1,767 successes, 38 context rejections and 0 other errors
+    summary: 308.78 ms TTFT p50, 60.39 tok/s/user p50, 901.12 output tok/s/GPU at concurrency 128 with KV events, 1,767 successes, 38 context rejections and 0 other errors
 related_benchmarks: []
 maintainer: null
 gaps:

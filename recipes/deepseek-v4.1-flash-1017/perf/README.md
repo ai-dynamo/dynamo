@@ -47,35 +47,72 @@ a different workload and the result is not comparable to the published numbers.
 
 ## Run
 
+Set `NAMESPACE` to your deployment namespace. Deploy the target and verify a completion request before running the Job.
+This example uses the aggregated GB300 profile.
+
 ```bash
-# 1. deploy the recipe and wait until it answers a real completion, not just /v1/models
-kubectl apply -f recipes/deepseek-v4.1-flash-1017/vllm/<recipe>/deploy.yaml -n ${NAMESPACE}
-
-# 2. render and apply the Job (CACHE_SALT must be fresh for every run so earlier runs do not warm the prefix cache)
-CONCURRENCY=1350 ENDPOINT=http://dsv41-flash-gb300-agg-frontend:8000 CACHE_SALT=$(openssl rand -hex 12) \
-CLIENT_MEMORY_REQUEST=64Gi CLIENT_MEMORY_LIMIT=160Gi \
-  envsubst '$CONCURRENCY $ENDPOINT $CACHE_SALT $CLIENT_MEMORY_REQUEST $CLIENT_MEMORY_LIMIT' \
-  < recipes/deepseek-v4.1-flash-1017/perf/perf.yaml | kubectl apply -f - -n ${NAMESPACE}
-
-# 3. wait for the pod, then follow and save the log; the summary table is the last thing in it, followed by
-#    RC=<aiperf exit code> and AGENTX_DONE (printed on failure too)
-kubectl wait --for=condition=Ready pod -l job-name=dsv41-flash-agentx-perf -n ${NAMESPACE} --timeout=30m
-kubectl logs -f job/dsv41-flash-agentx-perf -n ${NAMESPACE} | tee perf-c${CONCURRENCY}.log
+kubectl apply -f recipes/deepseek-v4.1-flash-1017/vllm/agg-gb300-agentx/deploy.yaml -n "$NAMESPACE"
 ```
 
-If `kubectl logs -f` disconnects during a long run, run it again. Artifacts are written to an `emptyDir` and are gone
-when the pod is deleted, so keep the log (the metrics are in the summary table).
+Run the following block in Bash with a fresh cache salt. It waits up to 30 minutes for the pod to start, then
+follows the log until the benchmark finishes. If the pod already succeeded or failed, it saves the log immediately.
+
+```bash
+(
+  set -eo pipefail
+  export CONCURRENCY=1350
+  CACHE_SALT=$(openssl rand -hex 12)
+  export CACHE_SALT
+  ENDPOINT=http://dsv41-flash-gb300-agg-frontend:8000 \
+    CLIENT_MEMORY_REQUEST=64Gi CLIENT_MEMORY_LIMIT=160Gi \
+    envsubst '$CONCURRENCY $ENDPOINT $CACHE_SALT $CLIENT_MEMORY_REQUEST $CLIENT_MEMORY_LIMIT' \
+    < recipes/deepseek-v4.1-flash-1017/perf/perf.yaml | kubectl apply -f - -n "$NAMESPACE"
+
+  job=dsv41-flash-agentx-perf
+  log="perf-c${CONCURRENCY}.log"
+  deadline=$((SECONDS + 1800))
+  pod_status='{range .items[*]}{.status.phase}{" "}{.status.conditions[?(@.type=="Ready")].status}{end}'
+  while true; do
+    remaining=$((deadline - SECONDS))
+    if (( remaining <= 0 )); then
+      echo "Timed out waiting for $job to start" >&2
+      exit 1
+    fi
+    state=$(kubectl get pods -n "$NAMESPACE" -l "job-name=$job" \
+      -o "jsonpath=$pod_status" --request-timeout="${remaining}s")
+    case "$state" in
+      Succeeded*|Failed*) kubectl logs -n "$NAMESPACE" "job/$job" | tee "$log"; break ;;
+      "Running True") kubectl logs -n "$NAMESPACE" -f "job/$job" | tee "$log"; break ;;
+    esac
+    sleep 1
+  done
+
+  if [[ "$state" == Failed* ]] || ! grep -qx 'RC=0' "$log" || ! grep -qx AGENTX_DONE "$log"; then
+    echo "$job failed or the log is incomplete. Check $log and the Job status." >&2
+    exit 1
+  fi
+)
+```
+
+After AIPerf exits, the Job prints `RC=<exit code>` and `AGENTX_DONE` even if AIPerf fails.
+
+If the stream disconnects, reconnect to the same Job. Use the same concurrency in the filename. Keep the log
+because deleting the pod removes the artifacts in its `emptyDir` volume.
+
+```bash
+kubectl logs -n "$NAMESPACE" -f job/dsv41-flash-agentx-perf | tee perf-c1350.log
+```
 
 The run is over when the log ends with `AGENTX_DONE`, or when the Job shows `Complete` or `Failed`:
 
 ```bash
-kubectl get job dsv41-flash-agentx-perf -n ${NAMESPACE} -o jsonpath='{.status.conditions[*].type}{"\n"}'
+kubectl get job dsv41-flash-agentx-perf -n "$NAMESPACE" -o jsonpath='{.status.conditions[?(@.status=="True")].type}{"\n"}'
 ```
 
 Only then delete the Job (its name is fixed, so delete it before the next run):
 
 ```bash
-kubectl delete job dsv41-flash-agentx-perf -n ${NAMESPACE}
+kubectl delete job dsv41-flash-agentx-perf -n "$NAMESPACE"
 ```
 
 ## Notes
