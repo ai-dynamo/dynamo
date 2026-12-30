@@ -437,7 +437,7 @@ git lfs pull --include="$BASE/perf/traces/64k_400_90kv_agent_new_noschedule_shor
 bash "$BASE/gb300.sh" benchmark
 ```
 
-AIPerf 0.12.0 runs two warm-up bursts of five requests each at concurrency one, then replays all 3,541 requests at total concurrency 192. The HTTP connection limit is 1,024 per pool. The Job writes measured results to `/model-cache/perf/<job-name>/full` inside the benchmark pod.
+AIPerf 0.12.0 runs two warm-up bursts of five requests each at concurrency one, then replays all 3,541 requests at total concurrency 192. The HTTP connection limit is 1,024 per pool. The Job writes measured results to `gb300-mtpv2/perf/<job-name>/full/` on the `model-cache` claim, so they remain available after the benchmark pod exits.
 
 For an independent repeat, remove only this DGD after the Job finishes. Repeat the deployment and readiness commands, smoke test and benchmark with fresh workers and frontend. Keep the model cache.
 
