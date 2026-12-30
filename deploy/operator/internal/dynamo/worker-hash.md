@@ -105,6 +105,22 @@ Scaling-only inputs do not participate because the controller applies them to th
 without a worker rollout. For LPX, `lpx.scheduling` and conductor/engine replica counts are excluded.
 Agent-only replica count remains included because it changes the speculative-model layout.
 
+The `WorkerHashNormalization` gate requires a recorded DGD operator origin version of
+`1.9.0` or later. Upgrading the operator preserves the previous hash rules for DGDs
+with an earlier, missing, or invalid origin version.
+
+- For single-node, non-LPX workers with the `component` workload provider, the hash
+  excludes CPU, memory, and ephemeral storage requests and limits at the Pod and
+  container levels. It also excludes readiness, liveness, and startup probes on
+  containers and init containers, and Pod `readinessGates`. These settings still
+  reach the worker Deployment. GPU allocations, device claims, and topology remain
+  hash inputs. Grove, DisaggregatedSet, multinode, and LPX workers retain their
+  resource and health settings in the shared hash.
+- For all workers covered by the gate, the hash treats an omitted `sharedMemorySize`
+  and any quantity equal to the default `8Gi` (such as `8192Mi`) identically.
+  LPX applies the same normalization to its input revision. Disabling shared
+  memory with `"0"` or choosing a different size changes the hash.
+
 Hash-function changes must be conservative. Changing the value for an existing DGD causes a rollout,
 even when the rendered worker workload is unchanged. Any new hash input must therefore preserve
 results for existing release states or use an explicit compatibility boundary. Never redefine v1;

@@ -83,11 +83,13 @@ metadata:
 
 ## Single-node worker updates
 
-For DGDs created by operator 1.9.0 or later, a single-node worker backed by a Kubernetes Deployment can update its resource settings and health checks within the current worker generation. The shared worker hash excludes CPU, memory, and ephemeral storage requests and limits, container readiness, liveness, and startup probes, and Pod `readinessGates`.
+For DGDs with a recorded operator origin version of 1.9.0 or later, single-node, non-LPX workers using the `component` workload provider can update resource settings and health checks within the current worker generation. The shared worker hash excludes CPU, memory, and ephemeral storage requests and limits, container readiness, liveness, and startup probes, and Pod `readinessGates`.
 
 For example, increasing the memory limit on decode updates its Deployment. Kubernetes applies that Deployment's update strategy to the decode Pods. Prefill keeps its existing Pod template and runtime namespace. GPU requests, device claims, and topology changes still contribute to the shared worker hash.
 
-Earlier DGDs retain their original hashing behavior across operator upgrades.
+For Grove, DisaggregatedSet, multinode, and LPX workers, these settings still contribute to the shared worker hash. Increasing the decode memory limit in a Grove deployment can therefore roll both decode and prefill.
+
+DGDs with an earlier or unknown origin retain their original hash rules across operator upgrades.
 
 ## Grove update strategy
 
