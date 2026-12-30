@@ -4441,6 +4441,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn test_frontend_routes_ignore_inherited_proxy() {
         // Keep proxy variables out of the parent process, where other tests run.
         let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
