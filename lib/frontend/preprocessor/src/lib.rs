@@ -3248,7 +3248,12 @@ impl OpenAIPreprocessor {
             .as_ref()
             .is_some_and(|decoder| decoder.video.is_some());
         let media_loader = match mdc.media_decoder {
-            Some(media_decoder) => Some(MediaLoader::new(media_decoder, mdc.media_fetcher)?),
+            #[cfg_attr(not(feature = "media-ffmpeg"), allow(unused_mut))]
+            Some(mut media_decoder) => {
+                #[cfg(feature = "media-ffmpeg")]
+                media::set_video_loader(&mut media_decoder, &runtime_config);
+                Some(MediaLoader::new(media_decoder, mdc.media_fetcher)?)
+            }
             None => None,
         };
 
@@ -4716,7 +4721,7 @@ impl OpenAIPreprocessor {
                                     width,
                                     height,
                                     source_fps: metadata.source_fps,
-                                    sampled_timestamps: &metadata.sampled_timestamps,
+                                    frame_indices: &metadata.frames_indices,
                                 })?;
                             tracing::debug!(
                                 target: "mm_routing",

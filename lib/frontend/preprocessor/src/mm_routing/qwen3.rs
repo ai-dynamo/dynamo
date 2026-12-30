@@ -133,7 +133,7 @@ impl Qwen3VideoRoutingSpec {
                 width: input.width,
                 height: input.height,
                 source_fps: input.source_fps,
-                frame_indices,
+                frame_indices: frame_indices.to_vec(),
             });
         };
 
@@ -346,13 +346,13 @@ mod tests {
         spec.sglang_preprocess = Some(sglang_preprocess(sglang_preprocess_contract()).unwrap());
 
         for frame_count in [2, 3] {
-            let timestamps: Vec<_> = (0..frame_count).map(|index| index as f64 / 30.0).collect();
+            let frame_indices: Vec<u64> = (0..frame_count as u64).collect();
             let input = VideoRoutingInput {
                 frame_count,
                 width: 320,
                 height: 240,
                 source_fps: 30.0,
-                sampled_timestamps: &timestamps,
+                frame_indices: &frame_indices,
             };
 
             assert_eq!(spec.prepare_input(&input).unwrap().frame_indices.len(), 2);
@@ -361,13 +361,13 @@ mod tests {
 
     #[test]
     fn sglang_rejects_frames_below_frame_factor() {
-        let timestamps = [0.0];
+        let frame_indices = [0];
         let input = VideoRoutingInput {
             frame_count: 1,
             width: 320,
             height: 240,
             source_fps: 30.0,
-            sampled_timestamps: &timestamps,
+            frame_indices: &frame_indices,
         };
         let mut spec = production_geometry_spec();
         spec.sglang_preprocess = Some(sglang_preprocess(sglang_preprocess_contract()).unwrap());
@@ -399,13 +399,16 @@ mod tests {
 
     #[test]
     fn reproduces_sglang_frame_sampling_and_pre_resize() {
-        let timestamps: Vec<_> = (0..32).map(|index| index as f64 * 10.0 / 31.0).collect();
+        // 32 frames spread over the 301 frames of a 10 s clip at 30 fps.
+        let frame_indices: Vec<u64> = (0..32)
+            .map(|index| (index as f64 * 300.0 / 31.0).round_ties_even() as u64)
+            .collect();
         let input = VideoRoutingInput {
             frame_count: 32,
             width: 320,
             height: 240,
             source_fps: 30.0,
-            sampled_timestamps: &timestamps,
+            frame_indices: &frame_indices,
         };
         let mut spec = production_geometry_spec();
         spec.sglang_preprocess = Some(
@@ -439,15 +442,15 @@ mod tests {
 
     #[test]
     fn sglang_frame_sampling_matches_numpy_float_linspace() {
-        let timestamps: Vec<_> = (0..46)
-            .map(|index| index as f64 * 510.0 / 45.0 / 30.0)
+        let frame_indices: Vec<u64> = (0..46)
+            .map(|index| (index as f64 * 510.0 / 45.0).round_ties_even() as u64)
             .collect();
         let input = VideoRoutingInput {
             frame_count: 46,
             width: 320,
             height: 240,
             source_fps: 30.0,
-            sampled_timestamps: &timestamps,
+            frame_indices: &frame_indices,
         };
         let mut spec = production_geometry_spec();
         spec.sglang_preprocess = Some(
@@ -476,13 +479,13 @@ mod tests {
 
     #[test]
     fn sglang_long_video_applies_total_pixel_budget() {
-        let timestamps: Vec<_> = (0..400).map(|index| index as f64 / 2.0).collect();
+        let frame_indices: Vec<u64> = (0..400).collect();
         let input = VideoRoutingInput {
             frame_count: 400,
             width: 1920,
             height: 1080,
             source_fps: 2.0,
-            sampled_timestamps: &timestamps,
+            frame_indices: &frame_indices,
         };
         let mut spec = production_geometry_spec();
         spec.sglang_preprocess = Some(
@@ -507,13 +510,13 @@ mod tests {
 
     #[test]
     fn builds_timestamped_qwen_replacement_without_preprocessing_pixels() {
-        let timestamps = [0.0, 1.0, 2.0, 3.0];
+        let frame_indices = [0, 1, 2, 3];
         let input = VideoRoutingInput {
             frame_count: 4,
             width: 32,
             height: 32,
             source_fps: 1.0,
-            sampled_timestamps: &timestamps,
+            frame_indices: &frame_indices,
         };
 
         let replacement = spec().build_replacement(&input).unwrap();
@@ -537,13 +540,13 @@ mod tests {
 
     #[test]
     fn selects_worker_advertised_video_placeholder_target() {
-        let timestamps = [0.0, 1.0];
+        let frame_indices = [0, 1];
         let input = VideoRoutingInput {
             frame_count: 2,
             width: 32,
             height: 32,
             source_fps: 1.0,
-            sampled_timestamps: &timestamps,
+            frame_indices: &frame_indices,
         };
 
         let mut video_token_spec = spec();
@@ -567,15 +570,15 @@ mod tests {
     }
 
     #[test]
-    fn timestamp_frame_indices_use_ties_to_even_like_worker() {
-        // 1.25 s at 2 fps is frame 2.5, which rounds to frame 2: 1.0 s.
-        let timestamps = [1.25, 1.25];
+    fn frame_time_is_the_frame_index_over_the_source_rate() {
+        // Frame 2 at 2 fps is at 1.0 s.
+        let frame_indices = [2, 2];
         let input = VideoRoutingInput {
             frame_count: 2,
             width: 32,
             height: 32,
             source_fps: 2.0,
-            sampled_timestamps: &timestamps,
+            frame_indices: &frame_indices,
         };
 
         let replacement = spec().build_replacement(&input).unwrap();
@@ -583,14 +586,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_monotonic_timestamps() {
-        let timestamps = [0.0, 2.0, 1.0, 3.0];
+    fn rejects_decreasing_frame_indices() {
+        let frame_indices = [0, 2, 1, 3];
         let input = VideoRoutingInput {
             frame_count: 4,
             width: 32,
             height: 32,
             source_fps: 1.0,
-            sampled_timestamps: &timestamps,
+            frame_indices: &frame_indices,
         };
         assert!(spec().build_replacement(&input).is_err());
     }
@@ -610,13 +613,13 @@ mod tests {
         ];
         let spec = production_geometry_spec();
         for (frame_count, width, height, (t, h, w)) in cases {
-            let timestamps = vec![0.0; frame_count];
+            let frame_indices = vec![0; frame_count];
             let input = VideoRoutingInput {
                 frame_count,
                 width,
                 height,
                 source_fps: 24.0,
-                sampled_timestamps: &timestamps,
+                frame_indices: &frame_indices,
             };
             assert_eq!(
                 group_shape(&spec, &input).unwrap(),

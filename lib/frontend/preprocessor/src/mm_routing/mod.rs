@@ -158,47 +158,29 @@ pub(crate) struct VideoRoutingInput<'a> {
     pub width: u32,
     pub height: u32,
     pub source_fps: f64,
-    pub sampled_timestamps: &'a [f64],
+    /// The source frame of each sampled frame, in display order from 0, as
+    /// the decoder picked them and as the worker is told.
+    pub frame_indices: &'a [u64],
 }
 
-impl VideoRoutingInput<'_> {
-    /// The source frame of each sampled frame.
-    fn frame_indices(&self) -> Result<Vec<u64>> {
+impl<'a> VideoRoutingInput<'a> {
+    /// The source frame of each sampled frame: one for each frame, in order.
+    fn frame_indices(&self) -> Result<&'a [u64]> {
         anyhow::ensure!(
             self.frame_count > 0,
             "mm-routing: video requires at least one sampled frame"
         );
         anyhow::ensure!(
-            self.sampled_timestamps.len() == self.frame_count,
-            "mm-routing: sampled timestamp count {} does not match frame count {}",
-            self.sampled_timestamps.len(),
+            self.frame_indices.len() == self.frame_count,
+            "mm-routing: frame index count {} does not match frame count {}",
+            self.frame_indices.len(),
             self.frame_count
         );
         anyhow::ensure!(
-            self.source_fps.is_finite() && self.source_fps > 0.0,
-            "mm-routing: video source fps must be finite and positive"
+            self.frame_indices.is_sorted(),
+            "mm-routing: frame indices must be non-decreasing"
         );
-        anyhow::ensure!(
-            (self.sampled_timestamps.iter())
-                .all(|timestamp| timestamp.is_finite() && *timestamp >= 0.0),
-            "mm-routing: sampled timestamps must be finite and non-negative"
-        );
-        anyhow::ensure!(
-            self.sampled_timestamps
-                .windows(2)
-                .all(|pair| pair[0] <= pair[1]),
-            "mm-routing: sampled timestamps must be non-decreasing"
-        );
-        (self.sampled_timestamps.iter())
-            .map(|timestamp| {
-                let index = (timestamp * self.source_fps).round_ties_even();
-                anyhow::ensure!(
-                    index <= u64::MAX as f64,
-                    "mm-routing: sampled frame index is out of range"
-                );
-                Ok(index as u64)
-            })
-            .collect()
+        Ok(self.frame_indices)
     }
 }
 
@@ -216,7 +198,7 @@ pub(crate) struct VideoRoutingReplacement {
 enum SupportedVideoModel {
     Qwen3(qwen3::Qwen3VideoRoutingSpec),
     Nemotron(dmm::DmmNemotronVideo),
-    #[cfg(test)]
+    #[cfg(all(test, feature = "testing-nixl"))]
     TestStub,
 }
 
@@ -225,7 +207,7 @@ pub(crate) struct VideoRoutingProcessor {
 }
 
 impl VideoRoutingProcessor {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "testing-nixl"))]
     pub(crate) fn test_stub() -> Self {
         Self {
             model: SupportedVideoModel::TestStub,
@@ -264,7 +246,7 @@ impl VideoRoutingProcessor {
         match &self.model {
             SupportedVideoModel::Qwen3(spec) => spec.build_replacement(input),
             SupportedVideoModel::Nemotron(spec) => spec.build_replacement(input),
-            #[cfg(test)]
+            #[cfg(all(test, feature = "testing-nixl"))]
             SupportedVideoModel::TestStub => anyhow::bail!("test video routing processor stub"),
         }
     }
@@ -273,7 +255,7 @@ impl VideoRoutingProcessor {
         match &self.model {
             SupportedVideoModel::Qwen3(spec) => spec.kv_event_mm_identity(),
             SupportedVideoModel::Nemotron(_) => KvEventMmIdentity::MmMetadata,
-            #[cfg(test)]
+            #[cfg(all(test, feature = "testing-nixl"))]
             SupportedVideoModel::TestStub => KvEventMmIdentity::MmMetadata,
         }
     }
@@ -298,6 +280,42 @@ mod tests {
             "max_frames": 768
         }
     }"#;
+
+    /// The planners take the decoder's frame indices as they are: one for
+    /// each frame, in order. Nothing is rebuilt from timestamps.
+    #[test]
+    fn frame_indices_are_the_decoders() {
+        let input = |frame_indices, frame_count| VideoRoutingInput {
+            frame_count,
+            width: 32,
+            height: 32,
+            source_fps: 2.0,
+            frame_indices,
+        };
+        assert_eq!(
+            input(&[0, 3, 3, 9], 4).frame_indices().unwrap(),
+            [0, 3, 3, 9]
+        );
+
+        let error = |frame_indices, frame_count| {
+            input(frame_indices, frame_count)
+                .frame_indices()
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(
+            error(&[], 0),
+            "mm-routing: video requires at least one sampled frame"
+        );
+        assert_eq!(
+            error(&[0], 2),
+            "mm-routing: frame index count 1 does not match frame count 2"
+        );
+        assert_eq!(
+            error(&[2, 1], 2),
+            "mm-routing: frame indices must be non-decreasing"
+        );
+    }
 
     #[test]
     fn parses_published_sglang_qwen_contract() {
