@@ -172,6 +172,58 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   Log-only endpoint, used as-is. Falls back to `OTEL_EXPORTER_OTLP_ENDPOINT`, then `http://localhost:4317` for `grpc` or `http://localhost:4318/v1/logs` for `http/protobuf`. It does not fall back to the traces endpoint.
 </ParamField>
 
+<Note>
+  For the CA and client identity settings below, a non-empty signal-specific value overrides the generic value. Empty or whitespace-only values are treated as unset and fall back to the generic value. These settings apply only to `https://` endpoints. Without a custom CA bundle, Dynamo trusts native root certificates and falls back to the embedded webpki roots (Mozilla's CA bundle) only when the native root store is empty. A configured CA bundle adds trust alongside those roots; it does not replace them. Dynamo loads the CA bundle when initializing each exporter; restart the process after rotating it. Client certificates and private keys hot-reload from disk for subsequent TLS handshakes. Existing connections remain open, and a failed reload retains the last valid identity.
+</Note>
+
+<ParamField path="OTEL_EXPORTER_OTLP_CERTIFICATE" type="string">
+  Path to a PEM-encoded CA bundle used to verify the OTLP collector's server certificate for traces and logs.
+</ParamField>
+
+<ParamField path="OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE" type="string">
+  Trace-only CA bundle. Falls back to `OTEL_EXPORTER_OTLP_CERTIFICATE`.
+</ParamField>
+
+<ParamField path="OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE" type="string">
+  Log-only CA bundle. Falls back to `OTEL_EXPORTER_OTLP_CERTIFICATE`.
+</ParamField>
+
+<ParamField path="OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE" type="string">
+  Path to a PEM-encoded client certificate chain presented to the collector for mutual TLS. For each signal, set the resolved client certificate and private key together; a certificate without a key, or a key without a certificate, prevents exporter initialization.
+</ParamField>
+
+<ParamField path="OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE" type="string">
+  Trace-only client certificate. Falls back to `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`.
+</ParamField>
+
+<ParamField path="OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE" type="string">
+  Log-only client certificate. Falls back to `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE`.
+</ParamField>
+
+<ParamField path="OTEL_EXPORTER_OTLP_CLIENT_KEY" type="string">
+  Path to the PEM-encoded private key for the OTLP client certificate.
+</ParamField>
+
+<ParamField path="OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY" type="string">
+  Trace-only client private key. Falls back to `OTEL_EXPORTER_OTLP_CLIENT_KEY`.
+</ParamField>
+
+<ParamField path="OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY" type="string">
+  Log-only client private key. Falls back to `OTEL_EXPORTER_OTLP_CLIENT_KEY`.
+</ParamField>
+
+<ParamField path="OTEL_EXPORTER_OTLP_TIMEOUT" type="number" default="10000">
+  Export deadline in milliseconds for traces and logs. For HTTPS endpoints, this covers the TCP connection, TLS handshake, and export request. Invalid or empty values fall back to the 10-second default.
+</ParamField>
+
+<ParamField path="OTEL_EXPORTER_OTLP_TRACES_TIMEOUT" type="string">
+  Trace-only export deadline in milliseconds. A valid value overrides `OTEL_EXPORTER_OTLP_TIMEOUT`. An invalid or empty value falls back to the generic setting.
+</ParamField>
+
+<ParamField path="OTEL_EXPORTER_OTLP_LOGS_TIMEOUT" type="string">
+  Log-only export deadline in milliseconds, with the same override and fallback rules as `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`.
+</ParamField>
+
 <ParamField path="OTEL_EXPORTER_OTLP_PROTOCOL" type="string" default="grpc">
   Default OTLP transport for traces and logs.
 
