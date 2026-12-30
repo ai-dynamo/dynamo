@@ -18,7 +18,6 @@ pytest.importorskip(
 
 from dynamo.mocker.config import normalize_mocker_config
 from dynamo.planner.config.planner_config import PlannerConfig
-from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.core.types import (
     EngineCapabilities,
     ScheduledTick,
@@ -173,9 +172,7 @@ def test_install_benchmark_fpms_installs_regression_on_orchestrator_path():
     cfg = _orch_agg_config_sla()
     adapter = ReplayPlannerAdapter.__new__(ReplayPlannerAdapter)
     adapter._config = cfg
-    adapter._engine = OrchestratorEngineAdapter(
-        cfg, _agg_caps(), perf_model_factory=PlannerEnginePerfModel
-    )
+    adapter._engine = OrchestratorEngineAdapter(cfg, _agg_caps())
 
     # Before: no regression installed on the orchestrator path.
     assert adapter._engine._orchestrator.get_regression("agg") is None

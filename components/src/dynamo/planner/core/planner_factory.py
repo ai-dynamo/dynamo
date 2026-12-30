@@ -10,7 +10,6 @@ from dynamo.planner.connectors.base import PlannerConnector, WorkerInfoProvider
 from dynamo.planner.connectors.global_planner import GlobalPlannerConnector
 from dynamo.planner.connectors.kubernetes import KubernetesConnector
 from dynamo.planner.connectors.virtual import VirtualConnector
-from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.environment.base import PlannerEnvironmentImpl
 from dynamo.planner.environment.batch_runtime import NativeBatchSchedulingProvider
 from dynamo.planner.environment.interface import PlannerEnvironment
@@ -103,7 +102,6 @@ def construct_environment(
         controller=connector,
         require_prefill=require_prefill,
         require_decode=require_decode,
-        perf_model_factory=PlannerEnginePerfModel,
         batch_provider=(
             NativeBatchSchedulingProvider(
                 config.batch_scheduling,

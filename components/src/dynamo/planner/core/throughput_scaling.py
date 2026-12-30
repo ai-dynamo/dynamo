@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from typing import Literal, Optional
 
 from dynamo.planner.config.planner_config import resolve_min_endpoint
-from dynamo.planner.core.engine_perf_model import PlannerEngineCapacity
+from dynamo.planner.core.perf_model import PlannerEngineCapacity
 from dynamo.planner.core.types import ScalingDecision
 
 logger = logging.getLogger(__name__)

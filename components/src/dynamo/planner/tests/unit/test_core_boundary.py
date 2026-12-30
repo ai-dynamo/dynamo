@@ -4,8 +4,9 @@
 """The planner core must not import its Dynamo integration.
 
 The core (scaling algorithms, plugin framework, configuration, environment
-interfaces) is meant to work without Dynamo. The integration implements the
-core's interfaces for Dynamo and may import the core, not the other way round.
+interfaces) is meant to work without Dynamo. AISim is an allowed dependency: it
+owns the engine performance model. The integration implements the core's
+interfaces for Dynamo and may import the core, not the other way round.
 
 A module belongs to the core unless ``INTEGRATION`` lists it. ``KNOWN_IMPORTS``
 holds the imports that still cross the boundary. Remove an entry when its import
@@ -43,7 +44,6 @@ INTEGRATION = {
     "dynamo.planner.connectors.kubernetes",
     "dynamo.planner.connectors.mdc",
     "dynamo.planner.connectors.virtual",
-    "dynamo.planner.core.perf_model",
     "dynamo.planner.core.planner_factory",
     "dynamo.planner.environment.metrics_provider.prometheus_traffic_provider",
     "dynamo.planner.environment.metrics_provider.runtime_provider",
@@ -65,13 +65,9 @@ INTEGRATION = {
     "dynamo.global_planner.managed_kubernetes",
     "dynamo.global_planner.scale_handler",
 }
-FOREIGN_PACKAGES = ("dynamo", "aisim", "aisim_core", "kubernetes")
+FOREIGN_PACKAGES = ("dynamo", "kubernetes")
 
 KNOWN_IMPORTS: set[tuple[str, str]] = {
-    ("dynamo.planner.config.planner_config", "aisim.config.common"),
-    ("dynamo.planner.config.planner_config", "aisim_core._native"),
-    ("dynamo.planner.config.planner_config", "aisim_core.data.fetch"),
-    ("dynamo.planner.config.planner_config", "aisim_core.sdk"),
     ("dynamo.planner.config.planner_config", "dynamo.common.ais_perf_model"),
     ("dynamo.planner.config.planner_config", "dynamo.llm"),
     ("dynamo.planner.config.planner_config", "dynamo.planner.retune.domains"),
@@ -84,8 +80,18 @@ KNOWN_IMPORTS: set[tuple[str, str]] = {
     ("dynamo.planner.core.base", "dynamo.planner.retune.live.kube"),
     ("dynamo.planner.core.base", "dynamo.planner.retune.live.state"),
     ("dynamo.planner.core.base", "dynamo.runtime"),
-    ("dynamo.planner.core.engine_perf_model", "dynamo.common.forward_pass_metrics"),
     ("dynamo.planner.core.load_scaling", "dynamo.common.forward_pass_metrics"),
+    ("dynamo.planner.core.perf_model.ais_adapter", "dynamo._internal.ais"),
+    ("dynamo.planner.core.perf_model.ais_adapter", "dynamo.common.ais_perf_model"),
+    (
+        "dynamo.planner.core.perf_model.ais_adapter",
+        "dynamo.common.forward_pass_metrics",
+    ),
+    ("dynamo.planner.core.perf_model.engine_query", "dynamo._internal.ais"),
+    (
+        "dynamo.planner.core.perf_model.engine_query",
+        "dynamo.common.forward_pass_metrics",
+    ),
     ("dynamo.planner.core.state_machine", "dynamo.common.forward_pass_metrics"),
     ("dynamo.planner.core.types", "dynamo.common.forward_pass_metrics"),
     (

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.engine_protocol import EngineProtocol
-from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.core.types import WorkerCapabilities
 from dynamo.planner.plugins.clock import VirtualClock
 from dynamo.planner.plugins.orchestrator.engine_adapter import OrchestratorEngineAdapter
@@ -22,7 +21,6 @@ def planner_engine_factory(
         config,
         capabilities,
         clock=VirtualClock(),
-        perf_model_factory=PlannerEnginePerfModel,
     )
 
 

@@ -13,7 +13,6 @@ from __future__ import annotations
 from typing import Optional, Protocol
 
 from dynamo.planner.config.defaults import TargetReplica
-from dynamo.planner.core.engine_perf_model import EnginePerfModelFactory
 from dynamo.planner.core.types import (
     BatchDrainLimitDecision,
     BatchSchedulingObservation,
@@ -57,10 +56,6 @@ class BatchSchedulingProvider(Protocol):
 
 
 class PlannerEnvironment(Protocol):
-    def perf_model_factory(self) -> Optional[EnginePerfModelFactory]:
-        """Builder of the engine performance models SLA scaling needs."""
-        pass
-
     async def initialize(self) -> None:
         pass
 

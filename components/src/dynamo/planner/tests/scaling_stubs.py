@@ -20,8 +20,7 @@ from dynamo.common.forward_pass_metrics import (
     ScheduledRequestMetrics,
 )
 from dynamo.planner.config.planner_config import PlannerConfig
-from dynamo.planner.core.engine_perf_model import PlannerEngineCapacity
-from dynamo.planner.core.perf_model import PlannerEnginePerfModel
+from dynamo.planner.core.perf_model.ais_adapter import PlannerEngineCapacity
 from dynamo.planner.core.state_machine import PlannerScalingState
 from dynamo.planner.core.throughput_scaling import PoolThroughput
 from dynamo.planner.core.types import (
@@ -112,7 +111,6 @@ class StubFleet:
         self.st = st = PlannerScalingState(
             PlannerConfig.model_validate(settings),
             WorkerCapabilities(prefill=capabilities[0], decode=capabilities[1]),
-            perf_model_factory=PlannerEnginePerfModel,
         )
         self.prefill, self.decode = prefill, decode
         self.now = 0.0

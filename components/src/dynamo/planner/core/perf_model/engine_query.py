@@ -16,7 +16,7 @@ from collections import deque
 from dataclasses import dataclass
 from enum import Enum
 from itertools import pairwise
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 
 import msgspec
 from aisim_core.sdk import RustForwardPassPerfModel as AISForwardPassPerfModel
@@ -28,12 +28,13 @@ from dynamo.common.forward_pass_metrics import (
     QueuedRequestMetrics,
     ScheduledRequestMetrics,
 )
-from dynamo.planner.core.engine_perf_model import WorkerType
 
 MAX_CAPACITY_SEARCH_CANDIDATES = 128
 MAX_KV_HIT_RATE_DISCOUNT = 0.95
 _U32_MAX = (1 << 32) - 1
 _DURATION_EXCLUSIVE_MAX_SECONDS = float(1 << 64)
+
+WorkerType = Literal["prefill", "decode", "aggregated"]
 
 
 @dataclass(frozen=True)

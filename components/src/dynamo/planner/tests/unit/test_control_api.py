@@ -9,7 +9,6 @@ import pytest
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.control_api import _build_app, _MinimumEndpointUnavailableError
 from dynamo.planner.core.base import NativePlannerBase
-from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.environment.state import DeploymentState
 from dynamo.planner.errors import DeploymentValidationError
 
@@ -43,9 +42,6 @@ class _Environment:
 
     def deployment_state(self) -> DeploymentState:
         return self.state
-
-    def perf_model_factory(self):
-        return PlannerEnginePerfModel
 
     async def initialize(self) -> None:
         pass

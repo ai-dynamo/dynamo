@@ -221,9 +221,7 @@ def test_cold_ttft_does_not_authorize_scale_down(fake_engine_factory, mode):
         }
     )
     state = PlannerScalingState(
-        config,
-        WorkerCapabilities(prefill=_caps(), decode=_caps()),
-        perf_model_factory=PlannerEnginePerfModel,
+        config, WorkerCapabilities(prefill=_caps(), decode=_caps())
     )
     model = state._agg_regression if mode == "agg" else state._prefill_regression
     model.load_benchmark_fpms([_prefill_fpm(scheduled_tokens=8192)])
@@ -291,11 +289,7 @@ def test_idle_fpms_release_long_prefill_consolidation_veto(fake_engine_factory):
             "max_num_fpm_samples": 3,
         }
     )
-    state = PlannerScalingState(
-        config,
-        WorkerCapabilities(prefill=_caps()),
-        perf_model_factory=PlannerEnginePerfModel,
-    )
+    state = PlannerScalingState(config, WorkerCapabilities(prefill=_caps()))
     model = state._prefill_regression
     for _ in range(config.max_num_fpm_samples):
         model.add_observations({("w0", 0): _prefill_fpm(scheduled_tokens=25_000)})

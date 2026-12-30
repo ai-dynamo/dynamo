@@ -22,7 +22,6 @@ Covers bugs caught after K8s smoke / plugin-path review:
 
 from __future__ import annotations
 
-from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -30,7 +29,6 @@ import pytest
 import dynamo.planner.plugins.orchestrator.engine_adapter as engine_adapter_module
 from dynamo.planner.config.batch_policy_config import BatchSchedulingPolicyConfig
 from dynamo.planner.config.planner_config import PlannerConfig
-from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.core.types import (
     BatchDispatcherFeedback,
     BatchDrainLimitDecision,
@@ -51,6 +49,7 @@ from dynamo.planner.plugins.merge.types import (
     ComponentKey,
     PluginResult,
 )
+from dynamo.planner.plugins.orchestrator.engine_adapter import OrchestratorEngineAdapter
 from dynamo.planner.plugins.orchestrator.pipeline import PipelineOutcome
 from dynamo.planner.plugins.types import (
     ComponentTarget,
@@ -63,12 +62,6 @@ from dynamo.planner.tests.retune_stubs import (
     install_stub_controller,
     retune_inputs,
     retune_only_config,
-)
-
-# Every engine of this file uses the performance model Dynamo passes in production.
-OrchestratorEngineAdapter = partial(
-    engine_adapter_module.OrchestratorEngineAdapter,
-    perf_model_factory=PlannerEnginePerfModel,
 )
 
 pytestmark = [
@@ -427,7 +420,7 @@ def _build_real_regression(cfg: PlannerConfig, caps: WorkerCapabilities, kind: s
     """
     from dynamo.planner.core.state_machine import PlannerScalingState
 
-    state = PlannerScalingState(cfg, caps, perf_model_factory=PlannerEnginePerfModel)
+    state = PlannerScalingState(cfg, caps)
     return getattr(state, f"_{kind}_regression")
 
 

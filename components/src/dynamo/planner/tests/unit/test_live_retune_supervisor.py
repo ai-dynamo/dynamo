@@ -3573,9 +3573,6 @@ class PlannerEnvironment:
     def deployment_state(self):
         return self.state
 
-    def perf_model_factory(self):
-        return None
-
     async def initialize(self) -> None:
         self.calls.append("environment.initialize")
 

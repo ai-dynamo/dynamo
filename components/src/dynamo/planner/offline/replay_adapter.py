@@ -63,7 +63,6 @@ from dynamo.planner.core.engine_protocol import (
     EngineProtocol,
     ReconfigurableEngineProtocol,
 )
-from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.core.types import (
     FpmObservations,
     Metrics,
@@ -1116,7 +1115,6 @@ def create_replay_planner_adapter(
         capabilities or WorkerCapabilities(),
         clock=VirtualClock(),
         retune_inputs=retune_inputs,
-        perf_model_factory=PlannerEnginePerfModel,
     )
     adapter = ReplayPlannerAdapter(
         planner_config=planner_config,

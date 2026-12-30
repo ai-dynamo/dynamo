@@ -20,7 +20,6 @@ from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.connectors.clients.kubernetes_api import KubernetesAPI
 from dynamo.planner.connectors.global_planner import GlobalPlannerConnector
 from dynamo.planner.connectors.kubernetes import KubernetesConnector
-from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.core.state_machine import PlannerScalingState
 from dynamo.planner.core.types import (
     EngineCapabilities,
@@ -568,9 +567,7 @@ def test_sla_one_ready_worker_can_cancel_startup_without_division_by_zero(role):
         min_gpu_budget=-1,
         max_gpu_budget=-1,
     )
-    state = PlannerScalingState(
-        config, _caps(), perf_model_factory=PlannerEnginePerfModel
-    )
+    state = PlannerScalingState(config, _caps())
     counts = _counts()
     if role == "prefill":
         counts.pending_num_prefill, counts.pending_num_decode = 1, 0

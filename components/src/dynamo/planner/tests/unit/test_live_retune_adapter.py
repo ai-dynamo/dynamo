@@ -25,7 +25,6 @@ import pytest
 from dynamo.planner import __main__ as planner_main
 from dynamo.planner.config.planner_config import PlannerConfig, RetuneConfig
 from dynamo.planner.core.base import NativePlannerBase
-from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.core.types import (
     PlannerEffects,
     RetuneDecision,
@@ -90,7 +89,6 @@ def _adapter(*, inputs=None, hooks=None, clock=None, **overrides):
         clock=clock or WallClock(),
         retune_inputs=inputs,
         retune_hooks=hooks if hooks is not None else _hooks(),
-        perf_model_factory=PlannerEnginePerfModel,
     )
 
 
@@ -333,9 +331,6 @@ class _Environment:
 
     def deployment_state(self) -> DeploymentState:
         return self.state
-
-    def perf_model_factory(self):
-        return PlannerEnginePerfModel
 
     async def initialize(self) -> None:
         self.calls.append("environment.initialize")

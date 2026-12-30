@@ -16,7 +16,7 @@ from dynamo.planner.config.defaults import SubComponentType, TargetReplica
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.connectors.global_planner import GlobalPlannerConnector
 from dynamo.planner.connectors.protocol import ScaleResponse, ScaleStatus
-from dynamo.planner.core.engine_perf_model import PlannerEngineCapacity
+from dynamo.planner.core.perf_model.ais_adapter import PlannerEngineCapacity
 from dynamo.planner.core.state_machine import PlannerScalingState
 from dynamo.planner.core.types import (
     EngineCapabilities,
@@ -193,7 +193,7 @@ async def test_healthy_hold_cancels_previously_retained_growth(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["prefill", "decode", "agg", "disagg"])
-async def test_valid_sla_consolidation_hold_replaces_previous_growth(mode):
+async def test_valid_sla_consolidation_hold_replaces_previous_growth(mode, monkeypatch):
     config = _config(mode)
     config.optimization_target = "sla"
     config.ttft_ms = 50
@@ -207,12 +207,11 @@ async def test_valid_sla_consolidation_hold_replaces_previous_growth(mode):
     ]
     regression.estimate_scheduled_decode_itl.return_value = 0.08
     regression.estimate_queued_prefill_time.return_value = 0.08
-    adapter = OrchestratorEngineAdapter(
-        config,
-        _caps(),
-        clock=VirtualClock(),
-        perf_model_factory=lambda **_: regression,
+    monkeypatch.setattr(
+        "dynamo.planner.core.state_machine.PlannerEnginePerfModel",
+        lambda *args, **kwargs: regression,
     )
+    adapter = OrchestratorEngineAdapter(config, _caps(), clock=VirtualClock())
 
     growth = await _load_tick(adapter, mode)
     regression.estimate_scheduled_decode_itl.return_value = 0.04
@@ -288,7 +287,7 @@ async def test_disagg_valid_hold_does_not_manufacture_demand_for_unobserved_peer
 @pytest.mark.parametrize("environment", _ENVIRONMENTS)
 @pytest.mark.parametrize("model_ready", [True, False])
 def test_throughput_publishes_unchanged_valid_model_result(
-    mode, environment, model_ready
+    mode, environment, model_ready, monkeypatch
 ):
     config = _config(mode, environment)
     config.optimization_target = "sla"
@@ -301,9 +300,11 @@ def test_throughput_publishes_unchanged_valid_model_result(
     )
     # Exercise demand projection with controlled capacity estimates; initializing
     # an external performance model is outside this contract test.
-    state = PlannerScalingState(
-        config, _caps(), perf_model_factory=lambda **_: regression
+    monkeypatch.setattr(
+        "dynamo.planner.core.state_machine.PlannerEnginePerfModel",
+        lambda *args, **kwargs: regression,
     )
+    state = PlannerScalingState(config, _caps())
     state.observe_worker_counts(_counts(mode))
 
     decision = state.advance_throughput_from_prediction(

@@ -71,26 +71,25 @@ def _idle_stats(count):
 
 
 @pytest.fixture
-def cold_model():
+def cold_model(monkeypatch):
     model = MagicMock()
     model.has_sufficient_data.return_value = False
     model.find_engine_capacity_rps.return_value = None
+    monkeypatch.setattr(
+        "dynamo.planner.core.state_machine.PlannerEnginePerfModel", lambda **_: model
+    )
     return model
 
 
-def _state(config, model):
-    return PlannerScalingState(config, _caps(), perf_model_factory=lambda **_: model)
-
-
-def _drive_idle_pool_after_restart(config, model):
+def _drive_idle_pool_after_restart(config):
     mode = config.mode
-    state = _state(config, model)
+    state = PlannerScalingState(config, _caps())
     prefill = 4 if mode in ("prefill", "disagg") else 0
     decode = 4 if mode in ("decode", "disagg", "agg") else 0
     for tick in range(5):
         if tick == 1:
             # Restart reconstructs state from acknowledged deployment counts.
-            state = _state(config, model)
+            state = PlannerScalingState(config, _caps())
         state.observe_worker_counts(_inventory(prefill, decode))
         state.begin_tick()
         if config.enable_throughput_scaling:
@@ -124,8 +123,7 @@ def test_idle_pool_reaches_minimum_after_restart(
     mode, target, throughput, nextn, cold_model
 ):
     prefill, decode = _drive_idle_pool_after_restart(
-        _config(mode, target, throughput, nextn),
-        cold_model,
+        _config(mode, target, throughput, nextn)
     )
     assert prefill == (1 if mode in ("prefill", "disagg") else 0)
     assert decode == (1 if mode in ("decode", "disagg", "agg") else 0)
@@ -137,13 +135,13 @@ def test_model_independent_idle_scaling_retains_a_worker_with_zero_floor(
     mode, throughput, cold_model
 ):
     config = _config(mode, "sla", throughput).model_copy(update={"min_endpoint": 0})
-    prefill, decode = _drive_idle_pool_after_restart(config, cold_model)
+    prefill, decode = _drive_idle_pool_after_restart(config)
     assert prefill == (1 if mode in ("prefill", "disagg") else 0)
     assert decode == (1 if mode in ("decode", "disagg", "agg") else 0)
 
 
 def test_missing_fpm_and_busy_workers_do_not_take_idle_shortcut(cold_model):
-    state = _state(_config("decode", "sla", False), cold_model)
+    state = PlannerScalingState(_config("decode", "sla", False), _caps())
     state.observe_worker_counts(_inventory(0, 2))
     assert state.advance_load(FpmObservations()) is None
     busy = _idle_stats(2)
@@ -157,7 +155,7 @@ def test_missing_fpm_and_busy_workers_do_not_take_idle_shortcut(cold_model):
 
 
 def test_idle_rollout_waits_for_authoritative_inventory(cold_model):
-    state = _state(_config("decode", "sla", False), cold_model)
+    state = PlannerScalingState(_config("decode", "sla", False), _caps())
     counts = _inventory(0, 3)
     counts.expected_num_decode = 4
     counts.decode_scaling_in_progress = True
@@ -169,7 +167,7 @@ def test_idle_rollout_waits_for_authoritative_inventory(cold_model):
 
 
 def test_unknown_prediction_does_not_shrink_a_cold_pool(cold_model):
-    state = _state(_config("decode", "sla", True), cold_model)
+    state = PlannerScalingState(_config("decode", "sla", True), _caps())
     state.observe_worker_counts(_inventory(0, 4))
     assert (
         state.advance_throughput_from_prediction(
