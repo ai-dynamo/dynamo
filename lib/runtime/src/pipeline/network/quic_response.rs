@@ -42,7 +42,7 @@ use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_64;
 
 use super::{
-    ConnectionInfo, RegisteredStream, StreamPrologueError, StreamReceiver,
+    ConnectionInfo, RegisteredStream, ResponseSetup, StreamPrologueError, StreamReceiver,
     tombstones::InstanceTombstones,
 };
 use crate::{
@@ -713,9 +713,10 @@ impl super::RegisteredResponsePlane for QuicResponseServer {
     fn register_stream(
         self: Arc<Self>,
         context: Arc<dyn AsyncEngineContext>,
-        defer_cancellation_until_prologue: bool,
+        setup: ResponseSetup,
     ) -> anyhow::Result<RegisteredStream<StreamReceiver>> {
-        Ok(self.register_response_with_policy(context, defer_cancellation_until_prologue))
+        // QUIC can cancel a queued worker without closing its pending registration.
+        Ok(self.register_response_with_policy(context, setup == ResponseSetup::StagedDecode))
     }
 
     async fn associate_instance(&self, registration_id: Uuid, id: &EndpointInstanceId) -> bool {
@@ -2418,12 +2419,14 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::staged_kill(true, true)]
-    #[case::staged_stop(true, false)]
-    #[case::ordinary_kill(false, true)]
-    #[case::ordinary_stop(false, false)]
+    #[case::staged_kill(ResponseSetup::StagedDecode, true)]
+    #[case::staged_stop(ResponseSetup::StagedDecode, false)]
+    #[case::ordinary_kill(ResponseSetup::Ordinary, true)]
+    #[case::ordinary_stop(ResponseSetup::Ordinary, false)]
+    #[case::retained_kill(ResponseSetup::Retained, true)]
+    #[case::retained_stop(ResponseSetup::Retained, false)]
     #[tokio::test(start_paused = true)]
-    async fn cancellation_across_quic_prologue(#[case] defer: bool, #[case] kill: bool) {
+    async fn cancellation_across_quic_prologue(#[case] setup: ResponseSetup, #[case] kill: bool) {
         use crate::pipeline::network::RegisteredResponsePlane;
 
         let (shutdown, server) = test_server(4);
@@ -2435,7 +2438,7 @@ mod tests {
             context.stop_generating();
             FrameKind::Stop
         };
-        let registered = server.clone().register_stream(context, defer).unwrap();
+        let registered = server.clone().register_stream(context, setup).unwrap();
         let id = registered.registration_id().unwrap();
         let bundle = Uuid::new_v4();
         let (tx, mut rx) = mpsc::channel(1);
@@ -2456,7 +2459,7 @@ mod tests {
             .unwrap();
         assert_eq!(ack.kind, FrameKind::Registered);
 
-        let _stream = if defer {
+        let _stream = if setup == ResponseSetup::StagedDecode {
             // Paused time advances once the already-woken monitor is idle.
             assert!(
                 tokio::time::timeout(limit, rx.recv()).await.is_err(),
@@ -2494,7 +2497,7 @@ mod tests {
             let context = PipelineContext::new(()).context();
             let registered = server
                 .clone()
-                .register_stream(context.clone(), true)
+                .register_stream(context.clone(), ResponseSetup::StagedDecode)
                 .unwrap();
             let worker = PipelineContext::with_id_and_metadata(
                 (),

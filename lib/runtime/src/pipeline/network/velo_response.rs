@@ -31,8 +31,8 @@ use velo::{
 };
 
 use super::{
-    ConnectionInfo, RegisteredResponsePlane, RegisteredStream, ResponseStreamPrologue,
-    StreamPrologueError, StreamReceiver, tombstones::InstanceTombstones,
+    ConnectionInfo, RegisteredResponsePlane, RegisteredStream, ResponseSetup,
+    ResponseStreamPrologue, StreamPrologueError, StreamReceiver, tombstones::InstanceTombstones,
 };
 use crate::{
     discovery::EndpointInstanceId,
@@ -721,9 +721,9 @@ impl RegisteredResponsePlane for VeloResponseService {
     fn register_stream(
         self: Arc<Self>,
         context: Arc<dyn AsyncEngineContext>,
-        defer_cancellation_until_prologue: bool,
+        setup: ResponseSetup,
     ) -> Result<RegisteredStream<StreamReceiver>> {
-        VeloResponseService::register_response(&self, context, defer_cancellation_until_prologue)
+        VeloResponseService::register_response(&self, context, setup != ResponseSetup::Ordinary)
     }
 
     async fn associate_instance(&self, id: Uuid, instance: &EndpointInstanceId) -> bool {

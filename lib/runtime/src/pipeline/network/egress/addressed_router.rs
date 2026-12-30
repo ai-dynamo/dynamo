@@ -28,6 +28,7 @@ use crate::pipeline::network::RequestPlanePayloadCodec;
 use crate::pipeline::network::RequestType;
 use crate::pipeline::network::ResponsePlaneMode;
 use crate::pipeline::network::ResponseService;
+use crate::pipeline::network::ResponseSetup;
 use crate::pipeline::network::ResponseType;
 use crate::pipeline::network::StreamOptions;
 use crate::pipeline::network::StreamPrologueError;
@@ -299,9 +300,8 @@ enum PrologueWait {
     /// Fail with `ResponseTimeout` if the stream is not established within this
     /// long after the ACK. Expiry drops the response registration.
     Deadline(Duration),
-    /// First-response-guarded dispatch: cancellation is deferred until the
-    /// prologue and the wait is unbounded here. `acked` fires after the ACK so
-    /// the caller can bound its own wait.
+    /// The detached dispatch retains its guard until the worker settles.
+    /// `acked` lets the caller bound its own wait independently.
     Retained {
         acked: Option<tokio::sync::oneshot::Sender<()>>,
     },
@@ -831,12 +831,17 @@ impl AddressedPushRouter {
         U: Data + for<'de> Deserialize<'de> + MaybeError,
     {
         let engine_ctx = context.context();
-        let defer_cancellation_until_prologue =
-            matches!(prologue_wait, PrologueWait::Retained { .. })
-                || context
-                    .get_optional::<DeferCancellationUntilPrologue>(DEFER_CANCELLATION_KEY)
-                    .map_err(Error::msg)?
-                    .is_some();
+        let setup = if context
+            .get_optional::<DeferCancellationUntilPrologue>(DEFER_CANCELLATION_KEY)
+            .map_err(Error::msg)?
+            .is_some()
+        {
+            ResponseSetup::StagedDecode
+        } else if matches!(prologue_wait, PrologueWait::Retained { .. }) {
+            ResponseSetup::Retained
+        } else {
+            ResponseSetup::Ordinary
+        };
 
         let queue_start = Instant::now();
         REQUEST_PLANE_INFLIGHT.inc();
@@ -849,11 +854,7 @@ impl AddressedPushRouter {
         // registration also stays armed while waiting for the response prologue;
         // the request-stream registration is handed off to its forwarder below.
         let (send_registered, recv_registered) = self
-            .register_streams(
-                engine_ctx.clone(),
-                enable_request_stream,
-                defer_cancellation_until_prologue,
-            )
+            .register_streams(engine_ctx.clone(), enable_request_stream, setup)
             .await?;
 
         // Tombstone check: if discovery already removed the worker, fail fast
@@ -1033,7 +1034,7 @@ impl AddressedPushRouter {
         &self,
         engine_ctx: Arc<dyn crate::engine::AsyncEngineContext>,
         enable_request_stream: bool,
-        defer_cancellation_until_prologue: bool,
+        setup: ResponseSetup,
     ) -> Result<(
         Option<RegisteredStream<StreamSender>>,
         RegisteredStream<StreamReceiver>,
@@ -1044,7 +1045,7 @@ impl AddressedPushRouter {
                     .context(engine_ctx)
                     .enable_request_stream(enable_request_stream)
                     .enable_response_stream(true)
-                    .defer_cancellation_until_prologue(defer_cancellation_until_prologue)
+                    .defer_cancellation_until_prologue(setup != ResponseSetup::Ordinary)
                     .build()?;
                 let pending: PendingConnections = responses.register(options).await;
                 pending.into_parts()
@@ -1064,11 +1065,7 @@ impl AddressedPushRouter {
                 };
                 (
                     send_stream,
-                    Some(
-                        responses
-                            .clone()
-                            .register_stream(engine_ctx, defer_cancellation_until_prologue)?,
-                    ),
+                    Some(responses.clone().register_stream(engine_ctx, setup)?),
                 )
             }
         };
