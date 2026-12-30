@@ -151,6 +151,9 @@ def _assert_published_target(set_engine_specific, expected):
             {
                 "placeholder_target": expected,
                 "resize_mode": qwen_video_routing.QWEN_VIDEO_RESIZE_LEGACY_CEIL,
+                # The frontend predicts the frames that the processor samples
+                # only for a worker that says it lets the processor sample.
+                "frame_sampling": "complete_clips",
             }
         ),
     )

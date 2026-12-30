@@ -1635,6 +1635,7 @@ pub(crate) mod tests {
             height,
             source_fps: 30.0,
             frame_indices: &frame_indices,
+            total_frames: frame_count as u64,
         };
         video_spec(0.0)
             .unwrap()
@@ -1661,6 +1662,7 @@ pub(crate) mod tests {
             height: 512,
             source_fps: 30.0,
             frame_indices: &[0, 1, 2],
+            total_frames: 3,
         };
         let replacement = video_spec(0.5).unwrap().build_replacement(&input).unwrap();
 
@@ -1706,6 +1708,7 @@ pub(crate) mod tests {
             height: 512,
             source_fps: 30.0,
             frame_indices: &[0, 1, 2],
+            total_frames: 3,
         };
         let pruned = video_spec(0.5).unwrap().build_replacement(&input).unwrap();
         assert_eq!(
@@ -1785,6 +1788,7 @@ pub(crate) mod tests {
             height: 512,
             source_fps: 30.0,
             frame_indices: &[0, 1, 2],
+            total_frames: 3,
         };
         let label = |index: usize| CHECKPOINT_PIECES[7 + index].1;
         for (pruning_rate, second_group) in [(0.0, 256), (0.5, 0)] {
@@ -1921,6 +1925,7 @@ pub(crate) mod tests {
                 height,
                 source_fps,
                 frame_indices: &frame_indices,
+                total_frames: frame_count as u64,
             };
             let name = format!("{frame_count} frames of {width}x{height} at {source_fps}");
             let replacement = video.build_replacement(&input).unwrap();
@@ -2011,6 +2016,7 @@ pub(crate) mod tests {
             height: 512,
             source_fps: 30.0,
             frame_indices: &[0, 1],
+            total_frames: 2,
         };
         let replacement = |tokenizer: Arc<dyn Tokenizer>| {
             DmmNemotronVideo::try_new(dir.path(), tokenizer, 0.0)
