@@ -31,7 +31,26 @@ pub(super) struct DefaultScorer<const REQUEST_COST: bool, const SHARED_CREDIT: b
     shared_cache_multiplier: f64,
     decode_active_request_weight: f64,
     prefill_load_scale: f64,
+    worker_label: &'static str,
     is_decode: bool,
+}
+
+const SCORE_TARGET: &str = "dynamo_router_policies::score_breakdown";
+const MAX_TRACED_CANDIDATES: usize = 64;
+
+#[derive(Clone, Copy, Default)]
+struct ScoreBreakdown {
+    cache_decay: f64,
+    device_credit: f64,
+    host_credit: f64,
+    disk_credit: f64,
+    shared_credit: f64,
+    cache_credit: f64,
+    prefill_cost: f64,
+    decode_cost: f64,
+    request_cost: f64,
+    taint_multiplier: f64,
+    cost: f64,
 }
 
 /// Values shared by every worker score in one selection. Preparation keeps their conversions
@@ -83,6 +102,7 @@ impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool>
             shared_cache_multiplier: config.shared_cache_multiplier,
             decode_active_request_weight: config.decode_active_request_weight,
             prefill_load_scale: config.prefill_load_scale,
+            worker_label,
             is_decode: worker_label == "decode",
         }
     }
@@ -91,7 +111,7 @@ impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool>
 impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool>
     DefaultScorer<REQUEST_COST, SHARED_CREDIT>
 {
-    pub(super) fn prepare(
+    fn prepare(
         &self,
         request: &WorkerSelectionRequest<'_>,
         candidates: WorkerCandidates<'_>,
@@ -120,24 +140,30 @@ impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool>
     }
 
     /// `copyable` counts toward the shared-cache credit; the default passes zero.
-    pub(super) fn score_worker(
+    // The untraced loop needs only cost. Inline so it never materializes the full breakdown.
+    #[inline(always)]
+    fn score_worker(
         &self,
         prepared: &PreparedRequest,
         request: &WorkerSelectionRequest<'_>,
         candidate: WorkerCandidate<'_>,
         copyable: f64,
-    ) -> Result<f64, WorkerSelectionPolicyError> {
+    ) -> Result<ScoreBreakdown, WorkerSelectionPolicyError> {
         let load = candidate
             .load()
             .ok_or_else(|| WorkerSelectionPolicyError::failed("load input unavailable"))?;
-        let (cached_tokens, credit) = if let Some(cache) = candidate.cache() {
+        let mut score = ScoreBreakdown {
+            cache_decay: 1.0,
+            ..Default::default()
+        };
+        let cached_tokens = if let Some(cache) = candidate.cache() {
             let (estimated_overlap, cached_tokens) = cache.accounting_cache_estimate();
             let device = if cache.has_tier_matches() {
                 cache.device_overlap_blocks()
             } else {
                 estimated_overlap
             };
-            let shared_credit = if SHARED_CREDIT {
+            score.shared_credit = if SHARED_CREDIT {
                 // Host and disk blocks already earn their own tier credit; the
                 // shared cache extends the prefix from where the worker's ends.
                 let shared = cache.shared_hits().map_or(0, |hits| {
@@ -149,7 +175,7 @@ impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool>
                 // Preserve signed zero when the configured weight is -0.0.
                 self.shared_cache_multiplier
             };
-            let decay = if prepared.needs_decay {
+            score.cache_decay = if prepared.needs_decay {
                 let excess = prepared.block_size.divide(
                     load.active_prefill_tokens()
                         .saturating_sub(prepared.min_prefill) as f64,
@@ -159,21 +185,23 @@ impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool>
             } else {
                 1.0
             };
-            let credit = prepared.overlap_credit * decay * device
-                + self.host_cache_hit_weight * cache.host_overlap_blocks()
-                + self.disk_cache_hit_weight * cache.disk_overlap_blocks()
-                + shared_credit;
-            (cached_tokens, credit)
+            score.device_credit = prepared.overlap_credit * score.cache_decay * device;
+            score.host_credit = self.host_cache_hit_weight * cache.host_overlap_blocks();
+            score.disk_credit = self.disk_cache_hit_weight * cache.disk_overlap_blocks();
+            score.cache_credit =
+                score.device_credit + score.host_credit + score.disk_credit + score.shared_credit;
+            cached_tokens
         } else {
-            (0, 0.0)
+            0
         };
-        let request_cost = if REQUEST_COST {
+        score.request_cost = if REQUEST_COST {
             self.decode_active_request_weight * load.active_requests() as f64
         } else {
             self.decode_active_request_weight
         };
         let logit = if prepared.needs_decode_subtraction {
-            (load.decode_cost_blocks() - credit).max(0.0) + request_cost
+            score.decode_cost = (load.decode_cost_blocks() - score.cache_credit).max(0.0);
+            score.decode_cost + score.request_cost
         } else {
             let raw_tokens = if !request.tracks_prefill_tokens() {
                 0
@@ -183,11 +211,89 @@ impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool>
             } else {
                 request.info().isl_tokens()
             };
-            let prefill = (prepared.block_size.divide(raw_tokens as f64) - credit).max(0.0);
-            self.prefill_load_scale * prefill + load.decode_cost_blocks() + request_cost
+            let prefill =
+                (prepared.block_size.divide(raw_tokens as f64) - score.cache_credit).max(0.0);
+            score.prefill_cost = self.prefill_load_scale * prefill;
+            score.decode_cost = load.decode_cost_blocks();
+            score.prefill_cost + score.decode_cost + score.request_cost
         };
-        let cost = logit * candidate.preferred_taint_multiplier().unwrap_or(1.0);
-        Ok(cost)
+        score.taint_multiplier = candidate.preferred_taint_multiplier().unwrap_or(1.0);
+        score.cost = logit * score.taint_multiplier;
+        Ok(score)
+    }
+
+    pub(super) fn score_candidates(
+        &self,
+        request: &WorkerSelectionRequest<'_>,
+        candidates: WorkerCandidates<'_>,
+        costs: &mut [f64],
+        copyable: impl Fn(WorkerCandidate<'_>) -> f64,
+    ) -> Result<(), WorkerSelectionPolicyError> {
+        let prepared = self.prepare(request, candidates)?;
+        if tracing::enabled!(target: SCORE_TARGET, tracing::Level::TRACE) {
+            return self.score_traced(&prepared, request, candidates, costs, copyable);
+        }
+        for (candidate, cost) in candidates.iter().zip(costs) {
+            *cost = self
+                .score_worker(&prepared, request, candidate, copyable(candidate))?
+                .cost;
+        }
+        Ok(())
+    }
+
+    // Keep the bounded scratch buffer and subscriber calls off the normal scoring path.
+    #[cold]
+    #[inline(never)]
+    fn score_traced(
+        &self,
+        prepared: &PreparedRequest,
+        request: &WorkerSelectionRequest<'_>,
+        candidates: WorkerCandidates<'_>,
+        costs: &mut [f64],
+        copyable: impl Fn(WorkerCandidate<'_>) -> f64,
+    ) -> Result<(), WorkerSelectionPolicyError> {
+        let traced = costs.len().min(MAX_TRACED_CANDIDATES);
+        let mut details = [ScoreBreakdown::default(); MAX_TRACED_CANDIDATES];
+        for (i, (candidate, cost)) in candidates.iter().zip(costs).enumerate() {
+            let score = self.score_worker(prepared, request, candidate, copyable(candidate))?;
+            *cost = score.cost;
+            if let Some(slot) = details.get_mut(i) {
+                *slot = score;
+            }
+        }
+        for (candidate, score) in candidates.iter().zip(&details[..traced]) {
+            let worker = candidate.worker();
+            let load = candidate
+                .load()
+                .filter(|load| request.tracks_prefill_tokens() && load.is_available());
+            tracing::trace!(
+                target: SCORE_TARGET,
+                request_id = request.info().request_id().unwrap_or("-"),
+                worker_type = self.worker_label,
+                worker_id = worker.worker_id,
+                dp_rank = worker.dp_rank,
+                candidate_count = candidates.len(),
+                truncated = candidates.len() > traced,
+                active_prefill_tokens = load.map(|load| load.active_prefill_tokens()),
+                prefill_load_scale = self.prefill_load_scale,
+                decode_subtraction = prepared.needs_decode_subtraction,
+                overlap_score_credit = prepared.overlap_credit,
+                overlap_score_credit_decay = self.overlap_score_credit_decay,
+                cache_decay = score.cache_decay,
+                device_credit = score.device_credit,
+                host_credit = score.host_credit,
+                disk_credit = score.disk_credit,
+                shared_credit = score.shared_credit,
+                cache_credit = score.cache_credit,
+                prefill_cost = score.prefill_cost,
+                decode_cost = score.decode_cost,
+                request_cost = score.request_cost,
+                taint_multiplier = score.taint_multiplier,
+                cost = score.cost,
+                "Worker score breakdown"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -213,11 +319,7 @@ impl<const REQUEST_COST: bool, const SHARED_CREDIT: bool> WorkerScorer
         candidates: WorkerCandidates<'_>,
         costs: &mut [f64],
     ) -> Result<(), WorkerSelectionPolicyError> {
-        let prepared = self.prepare(request, candidates)?;
-        for (candidate, cost) in candidates.iter().zip(costs) {
-            *cost = self.score_worker(&prepared, request, candidate, 0.0)?;
-        }
-        Ok(())
+        self.score_candidates(request, candidates, costs, |_| 0.0)
     }
 }
 

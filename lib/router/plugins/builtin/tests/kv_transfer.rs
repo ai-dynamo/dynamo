@@ -4,6 +4,8 @@
 //! The `kvcr` preset credits blocks a worker can copy from a KV transfer source; the router
 //! commits the selected worker to that copy. The default policy credits no copy.
 
+#[path = "support/score_trace.rs"]
+mod score_trace;
 mod support;
 use dynamo_kv_indexer::{KvTransferCandidateSource, KvTransferCandidates};
 use dynamo_kv_router::config::KvRouterConfig;
@@ -172,7 +174,12 @@ fn idle_worker_that_can_fetch_beats_a_busy_cached_one() {
     // Without credit, A wins and fetches its missing blocks from C.
     assert_eq!(select(&workers, &request, 0.0), (0, from_c));
     // At half credit A costs 17 and B costs 15: B wins and fetches everything from C.
-    assert_eq!(select(&workers, &request, 0.5), (1, from_c));
+    let (pick, events) = score_trace::capture("trace", || select(&workers, &request, 0.5));
+    assert_eq!(pick, (1, from_c));
+    assert_eq!(events.len(), 3, "{events:?}");
+    let idle = events.iter().find(|row| row["worker_id"] == 1).unwrap();
+    assert_eq!(idle["shared_credit"], 5.0);
+    assert_eq!(idle["cost"], 15.0);
     // The default credits no fetch, so A still wins; the router still names C for it.
     assert_eq!(
         select_with(

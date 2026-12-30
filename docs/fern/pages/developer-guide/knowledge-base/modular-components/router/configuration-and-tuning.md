@@ -94,6 +94,22 @@ Start with the defaults, then change one setting at a time against representativ
 
 For per-request hints (`priority`, `osl`, `speculative_prefill`), see [NVIDIA Request Extensions (`nvext`)](../../../additional-resources/nvidia-request-extensions-nvext.md#agent-hints).
 
+### Inspect a candidate's score
+
+To see why a busy rank with a cached prefix beats an idle rank, enable the following log target on the router process for a short diagnostic run.
+
+```bash
+export DYN_LOG='info,dynamo_router_policies::score_breakdown=trace'
+```
+
+The default cost function and `kvcr` log a `Worker score breakdown` event for each of the first 64 candidates in scoring order. All candidates still compete. Logging runs synchronously on the scheduler and can increase queueing time. When `truncated` is true, the selected rank may be outside the logged set. Use [router selection records](../../../../reference/observability/request-traces.mdx#router_selection) to inspect the lowest-cost candidates.
+
+Events describe scoring before the picker runs, including probes that may have no request ID (`-`). Compare events with the same `request_id` and `worker_type` by `worker_id` and `dp_rank`. Costs and credits are in KV blocks.
+
+- `cache_decay` scales the device credit. The sum of `device_credit`, `host_credit`, `disk_credit`, and `shared_credit` gives `cache_credit`. For `kvcr`, shared credit includes eligible peer copies.
+- The scorer subtracts cache credit from the prefill or decode term and clamps the result at zero. The logged `prefill_cost` includes the prefill load scale.
+- The final `cost` is `(prefill_cost + decode_cost + request_cost) * taint_multiplier`.
+
 ### Shared Router Settings
 
 The optional `router` section of the policy file sets cache and tracking for every policy in the process and overrides the matching flags. The keys are in [Shared Router Settings](../../../../reference/components/frontend-configuration.mdx#shared-router-settings).
