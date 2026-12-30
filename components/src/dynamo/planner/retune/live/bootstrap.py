@@ -13,12 +13,12 @@ with retune disabled) and whose ``hooks()`` every controller gets.
 
 This module imports the whole live retune stack (Kubernetes client, router
 actuator, reconciler, DGDR executor, window cutter).
-``NativePlannerBase`` imports it only when the planner runs live retune or
+``DynamoPlannerHost`` imports it only when the planner runs live retune or
 must clean up after a removed one; ``build_supervisor`` takes the
 collaborators injectable for tests.
 
 ``build_legacy_cleanup(host, kube)`` is the clean-up for a planner whose
-retune was removed. ``NativePlannerBase`` calls it in the background, only
+retune was removed. ``DynamoPlannerHost`` calls it in the background, only
 after finding that a previous live retune left its Leases behind; it returns
 a supervisor in decommission mode that rolls back what that retune deployed,
 then deletes its Requests and Leases.
@@ -593,7 +593,7 @@ async def build_legacy_cleanup(
 ) -> LiveRetuneSupervisor:
     """A decommission supervisor for the Leases a removed retune left.
 
-    ``NativePlannerBase`` calls it once it found a Lease of the DGD. Run it
+    ``DynamoPlannerHost`` calls it once it found a Lease of the DGD. Run it
     like the live supervisor (``start``/``stop``): it rolls back what the
     old retune deployed, then deletes the DGD's retune Requests and both
     Leases and stops itself (``decommissioned``). Reading the DGD may raise

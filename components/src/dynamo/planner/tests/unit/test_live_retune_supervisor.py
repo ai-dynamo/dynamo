@@ -3608,8 +3608,9 @@ def planner_without_retune(monkeypatch, controller: Any, *, leases=(), build=Non
     of those for consecutive checks, and ``build(host, kube)`` builds the
     clean-up."""
 
-    from unittest.mock import patch
+    from unittest.mock import MagicMock, patch
 
+    from dynamo.planner import dynamo_host
     from dynamo.planner.core import base as base_module
 
     config = live_config(
@@ -3633,15 +3634,17 @@ def planner_without_retune(monkeypatch, controller: Any, *, leases=(), build=Non
         environment.calls.append("cleanup.build")
         return await build(host)
 
-    monkeypatch.setattr(base_module, "find_retune_leases", find_retune_leases)
+    monkeypatch.setattr(dynamo_host, "find_retune_leases", find_retune_leases)
     monkeypatch.setattr(
-        base_module.KubernetesRetuneKube,
+        dynamo_host.KubernetesRetuneKube,
         "from_kube_api",
         classmethod(lambda cls, api: kube),
     )
     monkeypatch.setattr(bootstrap, "build_legacy_cleanup", build_legacy_cleanup)
     with patch("dynamo.planner.core.base.PlannerPrometheusMetrics"):
-        planner = base_module.NativePlannerBase(None, config, environment)
+        planner = base_module.NativePlannerBase(
+            None, config, environment, dynamo_host.DynamoPlannerHost(MagicMock())
+        )
 
     async def bootstrap_engine():
         environment.calls.append("engine")
@@ -3702,7 +3705,7 @@ async def test_a_planner_without_retune_cleans_up_in_the_background(
 async def test_the_legacy_check_never_fails_the_planner(
     monkeypatch, caplog, outcome
 ) -> None:
-    from dynamo.planner.core import base as base_module
+    from dynamo.planner import dynamo_host
     from dynamo.planner.retune.live.contracts import KubeNotFound
 
     leases: Any = (LEADER_NAME,)
@@ -3718,11 +3721,11 @@ async def test_the_legacy_check_never_fails_the_planner(
 
     if outcome in ("nothing_left", "forbidden"):
         # The live retune stack is never loaded.
-        monkeypatch.setattr(base_module, "_live_retune_bootstrap", None)
+        monkeypatch.setattr(dynamo_host, "_live_retune_bootstrap", None)
     planner, environment = planner_without_retune(
         monkeypatch, kubernetes_connector(), leases=leases, build=build
     )
-    with caplog.at_level(logging.DEBUG, logger="dynamo.planner.core.base"):
+    with caplog.at_level(logging.DEBUG, logger="dynamo.planner"):
         await planner._async_init()
         try:
             await asyncio.wait([planner._legacy_retune_task])
@@ -3748,9 +3751,9 @@ async def test_the_legacy_check_never_fails_the_planner(
 
 
 async def test_the_legacy_check_retries_a_transient_error_once(monkeypatch) -> None:
-    from dynamo.planner.core import base as base_module
+    from dynamo.planner import dynamo_host
 
-    monkeypatch.setattr(base_module, "_LEGACY_RETUNE_RETRY_SECONDS", 0.0)
+    monkeypatch.setattr(dynamo_host, "_LEGACY_RETUNE_RETRY_SECONDS", 0.0)
     cleanups: list[FakeCleanup] = []
 
     async def build(host):

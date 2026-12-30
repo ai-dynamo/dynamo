@@ -14,6 +14,7 @@ import uvloop
 
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.base import NativePlannerBase
+from dynamo.planner.dynamo_host import DynamoPlannerHost
 from dynamo.planner.environment.state import DeploymentState
 from dynamo.planner.monitoring.traffic_metrics import Metrics
 from dynamo.runtime import DistributedRuntime, dynamo_worker
@@ -48,7 +49,9 @@ async def parity_planner(runtime: DistributedRuntime):
     environment.deployment_state.return_value = state
     environment.runtime_namespace.return_value = config.namespace
     environment.metrics_state.return_value = Metrics()
-    planner = NativePlannerBase(runtime, config, environment)
+    planner = NativePlannerBase(
+        runtime, config, environment, DynamoPlannerHost(runtime)
+    )
     with patch.object(planner, "_bootstrap_engine_plugins_if_needed", AsyncMock()):
         await planner._async_init()
     planner.prometheus_metrics.engine_queued_prefill_tokens.labels(

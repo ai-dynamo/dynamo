@@ -12,21 +12,17 @@ diagnostics, tick orchestration, and delegates deployment/metrics I/O to a
 from __future__ import annotations
 
 import asyncio
-import importlib
 import logging
-import threading
 import time
-from collections.abc import AsyncIterator, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, Optional, Protocol
+from typing import TYPE_CHECKING, Optional
 
 import aiohttp.web
-from prometheus_client import REGISTRY, start_http_server
+from prometheus_client import start_http_server
 
-from dynamo.common.utils.prometheus import get_prometheus_typed
 from dynamo.planner.config.defaults import SubComponentType, TargetReplica
 from dynamo.planner.config.planner_config import PlannerConfig
-from dynamo.planner.connectors.kubernetes import KubernetesConnector
 from dynamo.planner.control_api import (
     _MinimumEndpointUnavailableError,
     _MinimumEndpointValidationError,
@@ -36,6 +32,12 @@ from dynamo.planner.core import util
 from dynamo.planner.core.engine_protocol import (
     EngineProtocol,
     ReconfigurableEngineProtocol,
+)
+from dynamo.planner.core.host import (
+    LiveRetuneHandle,
+    PlannerHost,
+    PlannerRuntime,
+    RetuneCleanupHandle,
 )
 from dynamo.planner.core.types import (
     EngineCapabilities,
@@ -54,7 +56,6 @@ from dynamo.planner.environment.state import DeploymentState
 from dynamo.planner.errors import DeploymentValidationError, GPUShapeUnavailableError
 from dynamo.planner.monitoring.diagnostics_recorder import DiagnosticsRecorder
 from dynamo.planner.monitoring.live_dashboard import start_live_dashboard
-from dynamo.planner.monitoring.planner_metrics import PREFIX as PLANNER_METRICS_PREFIX
 from dynamo.planner.monitoring.planner_metrics import PlannerPrometheusMetrics
 from dynamo.planner.offline.trace_data import extract_traffic_observations_from_trace
 from dynamo.planner.reconfiguration import (
@@ -63,29 +64,13 @@ from dynamo.planner.reconfiguration import (
     runtime_candidate_errors,
     runtime_configuration_errors,
 )
-from dynamo.planner.retune.live.contracts import KubeError, KubeNotFound
-from dynamo.planner.retune.live.kube import KubernetesRetuneKube
-from dynamo.planner.retune.live.state import find_retune_leases
-from dynamo.runtime import DistributedRuntime
 
 if TYPE_CHECKING:
     from dynamo.planner.core.types import RetuneInputs
     from dynamo.planner.monitoring.worker_info import WorkerInfo
     from dynamo.planner.plugins.builtins.local_planner import BuiltinLoadPredict
-    from dynamo.planner.plugins.orchestrator.engine_adapter import RetuneHooks
 
 logger = logging.getLogger(__name__)
-
-
-def _live_retune_bootstrap() -> Any:
-    """The live retune stack, loaded only by a planner that runs it.
-
-    It pulls in the DGDR sweep executor and the replay stack behind it;
-    a planner with retune config loads it at startup, one without only
-    when a removed live retune left its Leases behind.
-    """
-
-    return importlib.import_module("dynamo.planner.retune.live.bootstrap")
 
 
 def _log_legacy_retune_failure(task: asyncio.Task[None]) -> None:
@@ -95,60 +80,7 @@ def _log_legacy_retune_failure(task: asyncio.Task[None]) -> None:
         )
 
 
-class LiveRetuneHandle(Protocol):
-    """What ``retune.live.bootstrap.build_live_retune`` returns to the base.
-
-    ``retune_inputs`` is ``None`` while the frontend's startup router config
-    does not satisfy the retune premises (the engine then starts with retune
-    disabled). ``start`` runs after the engine is bootstrapped and may call
-    back ``replace_live_retune``; ``on_effects`` sees every tick's effects
-    (it must be cheap and never block); ``stop`` runs before the engine shuts
-    down: it aborts the sweep, waits for the sweep thread and releases
-    leadership.
-    """
-
-    def retune_inputs(self) -> Optional[RetuneInputs]:
-        ...
-
-    def hooks(self) -> RetuneHooks:
-        ...
-
-    async def start(self, host: NativePlannerBase) -> None:
-        ...
-
-    async def stop(self) -> None:
-        ...
-
-    def on_effects(self, effects: PlannerEffects) -> Sequence[RetuneDecision]:
-        """Take the tick's decisions; return the ones it queued to persist.
-        The Planner fields of each apply once it is persisted
-        (``retune_decision_persisted``)."""
-        ...
-
-
-class RetuneCleanupHandle(Protocol):
-    """What ``retune.live.bootstrap.build_legacy_cleanup`` returns.
-
-    A planner without retune config whose DGD still has the Leases of a
-    removed live retune rolls back the routers that retune deployed, then
-    deletes its Requests and Leases; ``start`` begins that clean-up and
-    ``stop`` releases leadership.
-    """
-
-    async def start(self, host: NativePlannerBase) -> None:
-        ...
-
-    async def stop(self) -> None:
-        ...
-
-
 _CONFIG_LOCK_TIMEOUT_SECONDS = 10.0
-# The background check for a removed live retune reads two Leases, then,
-# only if one exists, the DGD; each Kubernetes call is bounded by this.
-_LEGACY_RETUNE_CALL_TIMEOUT_SECONDS = 10.0
-# The check runs once per start; a transient API error is retried once after
-# this long (403 and 404 are not).
-_LEGACY_RETUNE_RETRY_SECONDS = 15.0
 # A tick waits briefly for the common fast submission path, then leaves the
 # task running. It is deliberately not cancelled: a remote request may have
 # been accepted even when its response has not arrived, so retrying could
@@ -211,9 +143,10 @@ class NativePlannerBase:
 
     def __init__(
         self,
-        runtime: Optional[DistributedRuntime],
+        runtime: Optional[PlannerRuntime],
         config: PlannerConfig,
         environment: PlannerEnvironment,
+        host: Optional[PlannerHost] = None,
     ) -> None:
         if config.retune is not None and config.retune.executor == "local":
             # Local sweeps replay in this process; a live planner retunes
@@ -225,6 +158,7 @@ class NativePlannerBase:
         self.runtime = runtime
         self.config = config
         self.environment = environment
+        self._host = host
         self.namespace = config.namespace
 
         self.prometheus_port = config.metric_reporting_prometheus_port
@@ -256,9 +190,8 @@ class NativePlannerBase:
         self._effect_admission_lock = asyncio.Lock()
         self._config_generation = 0
         self.reconfiguration = PlannerReconfiguration(self)
-        # Set while the planner's metrics are attached to the runtime's OTLP
-        # export; see _attach_metrics_export.
-        self._metrics_exported: Optional[threading.Event] = None
+        # Set while the host also exports the planner's metrics.
+        self._stop_metrics_export: Optional[Callable[[], None]] = None
         self._effect_submission_task: Optional[asyncio.Task[None]] = None
         self._effect_submission_outcome_unknown: Optional[str] = None
         self._effect_submission_hold_logged = False
@@ -281,7 +214,8 @@ class NativePlannerBase:
         # required if initialize() created subscriptions before failing.
         self._environment_initialized = True
         try:
-            self._attach_metrics_export()
+            if self._host is not None and self.prometheus_port != 0:
+                self._stop_metrics_export = self._host.export_metrics(self.namespace)
             await self.environment.initialize()
             self._validate_min_endpoint_budgets_at_startup()
 
@@ -333,42 +267,6 @@ class NativePlannerBase:
             await self._shutdown_runtime()
             raise
 
-    def _attach_metrics_export(self) -> None:
-        """Add the dynamo_planner_* families to the runtime's OTLP export.
-
-        Only a live planner with metric collection on: without a runtime there
-        is no exporter, and with port 0 the gauges are never written. The
-        planner's own port keeps serving them for scrapers, so they are not
-        added to the runtime's /metrics as well.
-        """
-        if self.runtime is None or self.prometheus_port == 0:
-            return
-
-        # The binding has no unregister, so detach is a flag the callback
-        # reads. The callback holds the flag, not the planner.
-        exported = threading.Event()
-        exported.set()
-
-        def collect_typed() -> list:
-            if not exported.is_set():
-                return []
-            # The planner collectors share the global registry with the
-            # python_* and process_* defaults; export only the planner's.
-            return get_prometheus_typed(
-                REGISTRY, metric_prefix_filters=[f"{PLANNER_METRICS_PREFIX}_"]
-            )
-
-        # Reserved, never served: like Triton's {namespace}.{server_id}._metrics.
-        metrics_endpoint = self.runtime.endpoint(f"{self.namespace}.Planner._metrics")
-        metrics_endpoint.metrics.register_prometheus_typed_callback(collect_typed)
-        self._metrics_exported = exported
-
-    def _detach_metrics_export(self) -> None:
-        exported = self._metrics_exported
-        self._metrics_exported = None
-        if exported is not None:
-            exported.clear()
-
     @property
     def may_hold_retune_lease(self) -> bool:
         """Whether live retune, or the clean-up of a removed one, may hold
@@ -385,84 +283,35 @@ class NativePlannerBase:
         return self._retune_lease_found
 
     async def _build_live_retune(self) -> LiveRetuneHandle:
-        return await _live_retune_bootstrap().build_live_retune(self)
-
-    def _kubernetes_connector(self) -> Optional[KubernetesConnector]:
-        # Only some environments have a deployment controller.
-        controller = getattr(self.environment, "controller", None)
-        return controller if isinstance(controller, KubernetesConnector) else None
+        if self._host is None:
+            raise ValueError("live retune requires a planner host")
+        return await self._host.build_live_retune(self)
 
     def _start_legacy_retune_check(self) -> None:
         """Look for a removed live retune in the background.
 
-        Only a Kubernetes planner without retune config. Startup never waits
-        for it, and it never fails the planner.
+        Only a planner without retune config, on a host that can have run one.
+        Startup never waits for it, and it never fails the planner.
         """
 
-        connector = self._kubernetes_connector()
-        if self.config.retune is not None or connector is None:
+        host = self._host
+        if (
+            self.config.retune is not None
+            or host is None
+            or not host.supports_live_retune(self)
+        ):
             return
         task = asyncio.create_task(
-            self._legacy_retune_check(connector), name="planner-retune-legacy-check"
+            self._clean_up_removed_retune(host), name="planner-retune-legacy-check"
         )
         task.add_done_callback(_log_legacy_retune_failure)
         self._legacy_retune_task = task
 
-    async def _legacy_retune_check(self, connector: KubernetesConnector) -> None:
-        """Clean up after a live retune whose config was removed.
-
-        Reads the DGD's two retune Leases; only when one exists does it load
-        the live retune stack, which rolls back the routers that retune
-        deployed and then deletes its Requests and Leases. Without Lease RBAC
-        (the default chart) the read answers 403, logged at debug. Any other
-        API error but a 404 is retried once.
-        """
-
-        kube = KubernetesRetuneKube.from_kube_api(connector.kube_api)
-        cleanup: Optional[RetuneCleanupHandle] = None
-        for retry in (True, False):
-            try:
-                cleanup = await self._find_legacy_retune(
-                    kube, connector.parent_dgd_name
-                )
-                break
-            except KubeError as error:
-                # ``status`` is set by the Kubernetes client wrapper only.
-                if getattr(error, "status", None) == 403:
-                    logger.debug("Live retune legacy clean-up check skipped: %s", error)
-                    return
-                if not retry or isinstance(error, KubeNotFound):
-                    logger.info("Live retune legacy clean-up skipped: %s", error)
-                    return
-                logger.info(
-                    "Live retune legacy clean-up check failed; retrying in %.0f s: %s",
-                    _LEGACY_RETUNE_RETRY_SECONDS,
-                    error,
-                )
-                await asyncio.sleep(_LEGACY_RETUNE_RETRY_SECONDS)
-        if cleanup is None:
-            return
-        self._legacy_retune_cleanup = cleanup
-        await cleanup.start(self)
-
-    async def _find_legacy_retune(
-        self, kube: KubernetesRetuneKube, dgd_name: str
-    ) -> Optional[RetuneCleanupHandle]:
-        """The clean-up of a removed live retune; ``None`` without its Leases."""
-
-        leases = await asyncio.to_thread(
-            find_retune_leases,
-            kube,
-            dgd_name,
-            timeout_s=_LEGACY_RETUNE_CALL_TIMEOUT_SECONDS,
-        )
-        if not leases:
-            return None
-        # The clean-up takes the leadership Lease: stop cleanly on SIGTERM.
-        self._retune_lease_found.set()
-        return await _live_retune_bootstrap().build_legacy_cleanup(
-            self, kube, timeout_s=_LEGACY_RETUNE_CALL_TIMEOUT_SECONDS
-        )
+    async def _clean_up_removed_retune(self, host: PlannerHost) -> None:
+        cleanup = await host.find_removed_live_retune(self)
+        if cleanup is not None:
+            self._legacy_retune_cleanup = cleanup
+            await cleanup.start(self)
 
     async def replace_live_retune(
         self,
@@ -491,7 +340,9 @@ class NativePlannerBase:
         """Release initialized planner resources after normal or failed startup."""
 
         await self.reconfiguration.close()
-        self._detach_metrics_export()
+        if self._stop_metrics_export is not None:
+            self._stop_metrics_export()
+            self._stop_metrics_export = None
         applying = list(self._retune_apply_tasks)
         for task in applying:
             task.cancel()
