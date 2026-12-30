@@ -427,8 +427,9 @@ def _make_planner_with_port(
             load_metric_samples=10,
             load_min_observations=5,
         )
-        host = None if runtime is None else DynamoPlannerHost(runtime)
-        planner = NativePlannerBase(runtime, config, _make_environment(config), host)
+        planner = NativePlannerBase(
+            runtime, config, _make_environment(config), DynamoPlannerHost(runtime)
+        )
     return planner
 
 

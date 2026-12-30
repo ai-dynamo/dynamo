@@ -52,7 +52,7 @@ def _kubernetes_connector(planner: NativePlannerBase) -> Optional[KubernetesConn
 
 
 class DynamoPlannerHost:
-    def __init__(self, runtime: DistributedRuntime) -> None:
+    def __init__(self, runtime: Optional[DistributedRuntime]) -> None:
         self._runtime = runtime
 
     def export_metrics(self, namespace: str) -> Callable[[], None]:
@@ -62,6 +62,8 @@ class DynamoPlannerHost:
         added to the runtime's /metrics as well.
         """
 
+        if self._runtime is None:
+            return lambda: None
         # The binding has no unregister, so detach is a flag the callback
         # reads. The callback holds the flag, not the planner.
         exported = threading.Event()
