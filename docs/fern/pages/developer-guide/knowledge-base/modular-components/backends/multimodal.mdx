@@ -46,10 +46,9 @@ Video codec support depends on where decoding runs:
   This requires a GPU with a video decode engine and the container's `video`
   driver capability. See [Video Decode GPU Requirements](../../../../use-cases/video-understanding/video-decoding.md).
 - **Rust frontend decoding:** aggregated workers with `--frontend-decoding`
-  can receive VP8/VP9 frames decoded on the CPU by the in-tree FFmpeg.
-  The shipped FFmpeg build does not decode H.264, H.265, or AV1. Installing
-  Python decoder packages does not extend this path; additional codecs require
-  a different FFmpeg build.
+  can receive VP8/VP9 frames decoded on the CPU by the frontend, with libvpx.
+  The frontend decoder does not decode H.264, H.265, or AV1. Installing
+  Python decoder packages does not extend this path.
 
 **Backend software decoding** can support additional codecs without rebuilding
 Dynamo. Explicitly install the backend's Python decoder packages using
@@ -112,7 +111,7 @@ SGLang has two video-input paths with different codec and model support.
   decode before the vision encoder produces embeddings.
 
 The shipped SGLang image does not provide an AV1 input decoder. SGLang XPU
-images also omit the frontend FFmpeg decoder, so the aggregated VP8/VP9 path
+images also omit the frontend video decoder, so the aggregated VP8/VP9 path
 is CUDA-only.
 
 NVDEC requires a GPU with a video decode engine and a container granted the

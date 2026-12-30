@@ -36,7 +36,7 @@ impl MediaDecoder {
         Ok(())
     }
 
-    #[cfg(feature = "media-ffmpeg")]
+    #[cfg(feature = "media-video")]
     fn enable_video(&mut self, decoder_options: &Bound<'_, PyDict>) -> PyResult<()> {
         let decoder_options = pythonize::depythonize(decoder_options).map_err(|err| {
             PyErr::new::<PyException, _>(format!("Failed to parse video decoder config: {}", err))

@@ -49,10 +49,10 @@ pub struct ImageDecoder {
     pub apply_exif_orientation: bool,
 }
 
-#[cfg(feature = "media-ffmpeg")]
+#[cfg(feature = "media-video")]
 const DEFAULT_VIDEO_MAX_ALLOC: u64 = 512 * 1024 * 1024; // 512 MB
 
-#[cfg(feature = "media-ffmpeg")]
+#[cfg(feature = "media-video")]
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct VideoDecoderLimits {
@@ -61,7 +61,7 @@ pub struct VideoDecoderLimits {
     pub max_alloc: Option<u64>,
 }
 
-#[cfg(feature = "media-ffmpeg")]
+#[cfg(feature = "media-video")]
 impl Default for VideoDecoderLimits {
     fn default() -> Self {
         Self {
@@ -73,7 +73,7 @@ impl Default for VideoDecoderLimits {
 /// The engine whose own video loader the frontend stands in for when it
 /// decodes a video. A worker names it under
 /// [`FRONTEND_VIDEO_LOADER_RUNTIME_KEY`](crate::local_model::runtime_config::FRONTEND_VIDEO_LOADER_RUNTIME_KEY).
-#[cfg(feature = "media-ffmpeg")]
+#[cfg(feature = "media-video")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoLoader {
@@ -96,7 +96,7 @@ pub enum VideoLoader {
 /// vLLM merges them. SGLang's loader takes no options: the frontend sends the
 /// whole clip unless an option bounds it, and a request's options replace the
 /// worker's.
-#[cfg(feature = "media-ffmpeg")]
+#[cfg(feature = "media-video")]
 #[derive(Clone, Debug, Default, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct VideoDecoder {
@@ -142,7 +142,7 @@ pub struct VideoDecoder {
 pub struct MediaDecoder {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<ImageDecoder>,
-    #[cfg(feature = "media-ffmpeg")]
+    #[cfg(feature = "media-video")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video: Option<VideoDecoder>,
     // TODO: audio decoder
@@ -253,7 +253,7 @@ impl MediaFetcher {
 mod tests {
     use super::*;
 
-    // `video` exists only with media-ffmpeg, so the update is needed in one build and not the other.
+    // `video` exists only with media-video, so the update is needed in one build and not the other.
     #[allow(clippy::needless_update)]
     #[test]
     fn exif_orientation_comes_from_the_card() {

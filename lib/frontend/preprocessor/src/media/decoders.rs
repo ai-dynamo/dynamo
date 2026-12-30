@@ -8,11 +8,11 @@ use super::common::EncodedMediaData;
 use super::rdma::DecodedMediaData;
 use dynamo_model_card::media_config::MediaDecoder;
 pub(super) mod image;
-#[cfg(feature = "media-ffmpeg")]
+#[cfg(feature = "media-video")]
 pub(super) mod video;
 
 pub(super) use image::ImageMetadata;
-#[cfg(feature = "media-ffmpeg")]
+#[cfg(feature = "media-video")]
 pub(super) use video::VideoMetadata;
 
 #[async_trait::async_trait]
@@ -52,7 +52,7 @@ pub(crate) fn warn_if_unavailable_backends(decoder: &MediaDecoder) {
     if decoder.image.is_some() {
         image::warn_if_libjpeg_setting_is_ignored();
     }
-    #[cfg(feature = "media-ffmpeg")]
+    #[cfg(feature = "media-video")]
     if decoder.video.is_some() {
         video::warn_if_libvpx_unavailable();
     }
@@ -61,6 +61,6 @@ pub(crate) fn warn_if_unavailable_backends(decoder: &MediaDecoder) {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub(crate) enum DecodedMediaMetadata {
     Image(ImageMetadata),
-    #[cfg(feature = "media-ffmpeg")]
+    #[cfg(feature = "media-video")]
     Video(VideoMetadata),
 }

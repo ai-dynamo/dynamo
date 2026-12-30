@@ -12,9 +12,13 @@ homepage.workspace = true
 repository.workspace = true
 
 [features]
-# Adds the video decoder settings to MediaDecoder. dynamo-llm forwards its own
-# media-ffmpeg feature here so the card and the decoders agree on the field.
-media-ffmpeg = []
+# Adds the video decoder settings to MediaDecoder. dynamo-preprocessor turns on
+# this feature with its own media-video, so the card and the decoders agree on
+# the field.
+media-video = []
+# Deprecated name of media-video, from when the frontend decoded video with
+# FFmpeg. It turns on the same code. Use media-video.
+media-ffmpeg = ["media-video"]
 
 [dependencies]
 # repo
