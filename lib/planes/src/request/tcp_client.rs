@@ -363,6 +363,11 @@ struct TcpConnection {
     reader_handle: Arc<JoinHandle<()>>,
     /// Health status (false if tasks have failed)
     healthy: Arc<AtomicBool>,
+    /// Set once a request timed out here while the peer sent nothing. The pool stops
+    /// handing the connection out, but requests already on it can still finish.
+    retired: AtomicBool,
+    /// Response frames read so far, to tell a silent peer from a slow one.
+    responses_read: Arc<AtomicU64>,
     /// Closed for new submissions once the writer begins its terminal drain path.
     /// This closes the race where a request can enqueue after the final drain pass
     /// and then wait until the outer request timeout.
@@ -529,6 +534,7 @@ impl TcpConnection {
         let healthy = Arc::new(AtomicBool::new(true));
         let closed = Arc::new(AtomicBool::new(false));
         let inflight = Arc::new(AtomicU64::new(0));
+        let responses_read = Arc::new(AtomicU64::new(0));
         let admission = Arc::new(tokio::sync::Semaphore::new(channel_buffer));
 
         // Spawn writer task (vectored writes over header/body chunks)
@@ -567,10 +573,17 @@ impl TcpConnection {
             let response_q = response_queue.clone();
             let healthy = healthy.clone();
             let writer_notify = writer_notify.clone();
+            let responses_read = responses_read.clone();
             let admission = admission.clone();
             tokio::spawn(async move {
-                if let Err(e) =
-                    Self::reader_task(read_half, response_q, healthy.clone(), writer_notify).await
+                if let Err(e) = Self::reader_task(
+                    read_half,
+                    response_q,
+                    healthy.clone(),
+                    writer_notify,
+                    responses_read,
+                )
+                .await
                 {
                     tracing::debug!("Reader task failed for {}: {}", addr, e);
                     healthy.store(false, Ordering::Relaxed);
@@ -586,6 +599,8 @@ impl TcpConnection {
             writer_handle: Arc::new(writer_handle),
             reader_handle: Arc::new(reader_handle),
             healthy,
+            retired: AtomicBool::new(false),
+            responses_read,
             closed,
             inflight,
             channel_buffer,
@@ -849,6 +864,7 @@ impl TcpConnection {
         response_queue: Arc<SegQueue<oneshot::Sender<Result<Bytes>>>>,
         healthy: Arc<AtomicBool>,
         writer_notify: Arc<tokio::sync::Notify>,
+        responses_read: Arc<AtomicU64>,
     ) -> Result<()> {
         use crate::codec::TcpResponseCodec;
 
@@ -857,6 +873,7 @@ impl TcpConnection {
         let mut framed = FramedRead::new(read_half, codec);
 
         while let Some(result) = framed.next().await {
+            responses_read.fetch_add(1, Ordering::Relaxed);
             // Spin briefly if response_queue is empty (writer hasn't pushed yet)
             let tx = loop {
                 if let Some(tx) = response_queue.pop() {
@@ -1001,9 +1018,9 @@ impl TcpConnection {
         self.send_request_message(request).await
     }
 
-    /// Check if connection is healthy
+    /// Whether the pool may hand this connection out for new requests
     fn is_healthy(&self) -> bool {
-        self.healthy.load(Ordering::Relaxed)
+        self.healthy.load(Ordering::Relaxed) && !self.retired.load(Ordering::Relaxed)
     }
 
     /// Available capacity (advisory, for cold path growth heuristic)
@@ -1380,6 +1397,24 @@ impl HostPool {
                 .message(cause.to_string())
                 .build()
         ))
+    }
+
+    /// Take a silent connection out of the pool. It closes once its last in-flight
+    /// request is done, which also frees the frames of abandoned requests.
+    fn retire(&self, conn: &Arc<TcpConnection>) {
+        if conn.retired.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let mut lru = self.lru.lock();
+        let id = lru
+            .iter()
+            .find(|(_, c)| Arc::ptr_eq(c, conn))
+            .map(|(&id, _)| id);
+        if let Some(id) = id {
+            lru.pop(&id);
+            let snap = lru.iter().map(|(_, c)| c.clone()).collect();
+            self.snapshot.store(Arc::new(snap));
+        }
     }
 
     fn record_dial(&self, failed: bool) {
@@ -1765,6 +1800,7 @@ impl RequestPlaneClient for TcpRequestClient {
             e
         })?;
 
+        let responses_before = conn.responses_read.load(Ordering::Relaxed);
         let result = tokio::time::timeout(
             self.config.request_timeout,
             conn.send_request_message(request),
@@ -1793,6 +1829,13 @@ impl RequestPlaneClient for TcpRequestClient {
                 self.stats.errors.fetch_add(1, Ordering::Relaxed);
                 TCP_ERRORS_TOTAL.inc();
                 tracing::warn!("TCP request timeout to {}", addr);
+                // Without a single response in all that time the connection may be dead,
+                // so let the next request use another one.
+                if conn.responses_read.load(Ordering::Relaxed) == responses_before
+                    && let Some(host) = self.pool.hosts.get(&addr)
+                {
+                    host.retire(&conn);
+                }
                 Err(anyhow::anyhow!(
                     dynamo_error::DynamoError::builder()
                         .error_type(dynamo_error::ErrorType::ConnectionTimeout)
@@ -1999,6 +2042,7 @@ mod tests {
             queue,
             healthy.clone(),
             writer_notify.clone(),
+            Arc::new(AtomicU64::new(0)),
         ));
         tokio::time::timeout(Duration::from_secs(1), async {
             let drained = Bytes::from(format!("{} test", crate::ACK_REQUEST_TOO_LARGE_PREFIX));
@@ -2926,6 +2970,116 @@ mod tests {
 
         assert_eq!(err.kind(), io::ErrorKind::Other);
         assert_eq!(writer.written.len(), 5);
+    }
+
+    /// Reads one request frame; false once the client is gone.
+    async fn read_request_frame(stream: &mut TcpStream) -> bool {
+        async fn read(stream: &mut TcpStream) -> std::io::Result<()> {
+            for _ in 0..2 {
+                let len = stream.read_u16().await? as usize;
+                stream.read_exact(&mut vec![0u8; len]).await?;
+            }
+            let len = stream.read_u32().await? as usize;
+            stream.read_exact(&mut vec![0u8; len]).await?;
+            Ok(())
+        }
+        read(stream).await.is_ok()
+    }
+
+    async fn write_ack(stream: &mut TcpStream) {
+        let ack = crate::codec::TcpResponseMessage::empty().encode().unwrap();
+        stream.write_all(&ack).await.unwrap();
+    }
+
+    fn client_with_timeout(request_timeout: Duration) -> TcpRequestClient {
+        TcpRequestClient::with_config(TcpRequestConfig {
+            request_timeout,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    fn endpoint_headers() -> Headers {
+        Headers::from([("x-endpoint-path".to_string(), "test".to_string())])
+    }
+
+    #[tokio::test]
+    async fn silent_connection_is_replaced_but_its_inflight_request_finishes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = client_with_timeout(Duration::from_millis(500));
+
+        // This request has no deadline of its own, like one sent just before the timeout below.
+        let silent = client.pool.get_connection(addr).await.unwrap();
+        let (mut silent_peer, _) = listener.accept().await.unwrap();
+        let weak = Arc::downgrade(&silent);
+        let inflight = tokio::spawn(async move {
+            silent
+                .send_request(Bytes::from("x"), &endpoint_headers())
+                .await
+        });
+        assert!(read_request_frame(&mut silent_peer).await);
+
+        let send = || client.send_request(format!("{addr}/test"), Bytes::from("x"), Headers::new());
+        let err = send().await.unwrap_err();
+        assert!(match_error_chain(
+            err.as_ref(),
+            &[ErrorType::ConnectionTimeout],
+            &[]
+        ));
+
+        let (next, _) = tokio::join!(send(), async {
+            let (mut peer, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("the next request should dial a new connection")
+                .unwrap();
+            assert!(read_request_frame(&mut peer).await);
+            write_ack(&mut peer).await;
+        });
+        next.unwrap();
+
+        // The slow worker answers after all.
+        write_ack(&mut silent_peer).await;
+        tokio::time::timeout(Duration::from_secs(5), inflight)
+            .await
+            .expect("the in-flight request should get its late response")
+            .unwrap()
+            .unwrap();
+        assert!(
+            weak.upgrade().is_none(),
+            "the retired connection should close after its last request"
+        );
+    }
+
+    #[tokio::test]
+    async fn connection_that_answers_other_requests_survives_a_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = client_with_timeout(Duration::from_millis(500));
+
+        let conn = client.pool.get_connection(addr).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let earlier = {
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                conn.send_request(Bytes::from("x"), &endpoint_headers())
+                    .await
+            })
+        };
+        assert!(read_request_frame(&mut peer).await);
+
+        // The peer answers the earlier request while the later one is waiting.
+        let (later, _) = tokio::join!(
+            client.send_request(format!("{addr}/test"), Bytes::from("x"), Headers::new()),
+            async {
+                assert!(read_request_frame(&mut peer).await);
+                write_ack(&mut peer).await;
+            }
+        );
+        assert!(later.is_err());
+        earlier.await.unwrap().unwrap();
+        let same = client.pool.get_connection(addr).await.unwrap();
+        assert!(Arc::ptr_eq(&conn, &same));
     }
 
     #[tokio::test]
