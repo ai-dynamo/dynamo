@@ -85,6 +85,9 @@ pub const DEFAULT_MAX_NEW_SESSION_WAIT: Duration = Duration::from_secs(30);
 /// Default upper bound on `retry_after` returned in [`RampMeterDecision::Hold`].
 pub const DEFAULT_RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Default idle duration after which an inactive session expires without an explicit `end_session`.
+pub const DEFAULT_SESSION_EXPIRY: Duration = Duration::from_secs(3600);
+
 /// Default pseudo-count weight for per-bin return-probability priors.
 pub const DEFAULT_PRIOR_WEIGHT: f64 = 10.0;
 
@@ -177,9 +180,10 @@ pub struct RampMeterConfig {
     /// Optional idle duration after which an inactive session is expired automatically on
     /// [`ExpectedDemandEstimator::advance`] and counted as a non-return across all bins.
     ///
-    /// When `None` (default), defaults to `idle_bin_edges[4].saturating_mul(2)` so sessions
-    /// spend one full final-edge window in bin 5 before expiring and memory stays bounded even
-    /// without explicit `end_session` calls. When `Some(d)`, `d` must exceed `idle_bin_edges[4]`.
+    /// When `None` (default), defaults to `max(DEFAULT_SESSION_EXPIRY, 2 * idle_bin_edges[4])`
+    /// so returning sessions are retained across longer pauses while keeping bin 5 non-empty and
+    /// memory bounded without explicit `end_session` calls. When `Some(d)`, `d` must exceed
+    /// `idle_bin_edges[4]`.
     pub session_expiry: Option<Duration>,
 }
 
@@ -257,10 +261,13 @@ impl RampMeterConfig {
         Ok(())
     }
 
-    /// Returns the effective idle expiry duration (`session_expiry` or `2 * idle_bin_edges[4]`).
+    /// Returns the effective idle expiry duration (`session_expiry`, or
+    /// `max(DEFAULT_SESSION_EXPIRY, 2 * idle_bin_edges[4])`).
     pub fn effective_session_expiry(&self) -> Duration {
-        self.session_expiry
-            .unwrap_or_else(|| self.idle_bin_edges[RAMP_METER_NUM_BINS - 2].saturating_mul(2))
+        self.session_expiry.unwrap_or_else(|| {
+            let last_edge = self.idle_bin_edges[RAMP_METER_NUM_BINS - 2];
+            DEFAULT_SESSION_EXPIRY.max(last_edge.saturating_mul(2))
+        })
     }
 
     /// Returns the effective expected-demand limit in tokens (`capacity_tokens * threshold`).
@@ -1045,6 +1052,7 @@ mod tests {
         let cfg = RampMeterConfig::default();
         assert!(!cfg.enabled);
         assert_eq!(cfg.threshold, 1.0);
+        assert_eq!(cfg.effective_session_expiry(), DEFAULT_SESSION_EXPIRY);
         assert_eq!(cfg.validate(), Ok(()));
     }
 
@@ -1145,8 +1153,47 @@ mod tests {
     }
 
     #[test]
+    fn returning_session_after_25_minutes_is_not_gated_as_new() {
+        let mut gate = RampMeterGateCore::new(test_config(10_000)).unwrap();
+        gate.observe_call("returning", 9_000, Duration::ZERO);
+        gate.observe_call("active", 9_000, Duration::from_secs(1_499));
+
+        let now = Duration::from_secs(1_500);
+        assert!(matches!(
+            gate.check_session(Some("new"), 2_000, Duration::ZERO, now),
+            RampMeterDecision::Hold { .. }
+        ));
+        assert_eq!(
+            gate.check_session(Some("returning"), 9_000, Duration::ZERO, now),
+            RampMeterDecision::Admit
+        );
+        assert!(gate.is_known_session("returning"));
+    }
+
+    #[test]
+    fn effective_session_expiry_respects_floor_scaling_and_override() {
+        let mut cfg = test_config(10_000);
+        assert_eq!(cfg.effective_session_expiry(), DEFAULT_SESSION_EXPIRY);
+
+        cfg.idle_bin_edges = [
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+            Duration::from_secs(600),
+            Duration::from_secs(1200),
+            Duration::from_secs(2400),
+        ];
+        assert_eq!(cfg.effective_session_expiry(), Duration::from_secs(4800));
+
+        cfg.idle_bin_edges = DEFAULT_IDLE_BIN_EDGES;
+        cfg.session_expiry = Some(Duration::from_secs(1200));
+        assert_eq!(cfg.effective_session_expiry(), Duration::from_secs(1200));
+        assert_eq!(cfg.validate(), Ok(()));
+    }
+
+    #[test]
     fn bin_assignment_and_migration_across_idle_growth_and_expiry() {
-        let cfg = test_config(100_000);
+        let mut cfg = test_config(100_000);
+        cfg.session_expiry = Some(Duration::from_secs(1200));
         let mut est = ExpectedDemandEstimator::new(&cfg).unwrap();
 
         est.observe_call("s1", 4_000, Duration::ZERO);
@@ -1182,7 +1229,7 @@ mod tests {
             }
         }
 
-        // At t = 1200s (default effective expiry = 2 * 600s), s1 expires without returning.
+        // At t = 1200s (configured session_expiry), s1 expires without returning.
         let snap = est.snapshot(Duration::from_secs(1200));
         assert_eq!(snap.open_sessions, 0);
         assert!(!est.is_known_session("s1"));
