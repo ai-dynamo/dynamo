@@ -3462,11 +3462,12 @@ class SglangStreamingPostProcessor:
                     infos = [
                         self._joint_span_entries.get(id(entry)) for entry in run_entries
                     ]
-                    if all(info is not None for info in infos) and all(
-                        info[0] is infos[0][0] for info in infos if info
+                    first_info = infos[0]
+                    if first_info is not None and all(
+                        info is not None and info[0] is first_info[0]
+                        for info in infos
                     ):
-                        assert infos[0] is not None
-                        kept = self._joint_span_kept_count(infos[0][0], boundary)
+                        kept = self._joint_span_kept_count(first_info[0], boundary)
                         if kept is not None:
                             dropped = sum(
                                 info[1] >= kept for info in infos if info is not None
@@ -4970,20 +4971,20 @@ class SglangStreamingPostProcessor:
                 position = self._pending_logprobs_positions[entry_index]
                 if position > token_positions[-1]:
                     break
-                token_index = index_by_position.get(position)
-                if token_index is None:
+                matched_index = index_by_position.get(position)
+                if matched_index is None:
                     continue
                 if (
                     self._pending_logprobs_token_ids[entry_index]
-                    != token_ids[token_index]
+                    != token_ids[matched_index]
                 ):
                     continue
-                assigned_entries[token_index] = self._pending_logprobs_content[
+                assigned_entries[matched_index] = self._pending_logprobs_content[
                     entry_index
                 ]
                 if self._pending_logprobs_spans[entry_index] is None:
-                    self._pending_logprobs_spans[entry_index] = spans[token_index]
-                    if token_index in deferred:
+                    self._pending_logprobs_spans[entry_index] = spans[matched_index]
+                    if matched_index in deferred:
                         # A deferred entry is only ever recorded
                         # together with setting the span, so an unset
                         # span proves this entry has none yet and
@@ -4993,7 +4994,7 @@ class SglangStreamingPostProcessor:
                         # framing hold -- every score deferred --
                         # quadratic in a synchronous flush.
                         entry = self._pending_logprobs_content[entry_index]
-                        start, end = deferred[token_index]
+                        start, end = deferred[matched_index]
                         self._framing_pending_span_entries.append((entry, start, end))
         # Remember joint fallback groups -- runs of tokens sharing
         # one non-empty range -- so a boundary inside the region
@@ -5034,9 +5035,9 @@ class SglangStreamingPostProcessor:
                     hold_state,
                 )
                 for token_index in range(group_start, group_end):
-                    entry = assigned_entries.get(token_index)
-                    if entry is not None:
-                        self._joint_span_entries[id(entry)] = (
+                    assigned_entry = assigned_entries.get(token_index)
+                    if assigned_entry is not None:
+                        self._joint_span_entries[id(assigned_entry)] = (
                             info,
                             token_index - group_start,
                         )
@@ -6826,14 +6827,19 @@ class SglangStreamingPostProcessor:
                 failures += 1
                 continue
             full_decodes += 1
-            before = self._decode_ids(context_ids + token_ids[:index])
-            through_text = self._decode_ids(context_ids + token_ids[: index + 1])
+            before: str | None = self._decode_ids(context_ids + token_ids[:index])
+            through_text: str | None = self._decode_ids(
+                context_ids + token_ids[: index + 1]
+            )
             before = (
-                before[len(context_text) :] if before.startswith(context_text) else None
+                before[len(context_text) :]
+                if before is not None and before.startswith(context_text)
+                else None
             )
             through_text = (
                 through_text[len(context_text) :]
-                if through_text.startswith(context_text)
+                if through_text is not None
+                and through_text.startswith(context_text)
                 else None
             )
             appended = (
@@ -7116,9 +7122,9 @@ class SglangStreamingPostProcessor:
                     self._guided_framing_in_string = False
                 i += 1
                 continue
-            strip_end = offset_strips.get(i)
-            if strip_end is not None and strip_end > i:
-                i = strip_end
+            strip_to = offset_strips.get(i)
+            if strip_to is not None and strip_to > i:
+                i = strip_to
                 continue
             node = marker_trie.get(text[i])
             matched = None
@@ -7137,7 +7143,7 @@ class SglangStreamingPostProcessor:
                         if branch[1] is None:
                             branch[1] = sorted(branch[0], reverse=True)
                         long_lengths = branch[1]
-                        if text_hashes is None:
+                        if text_hashes is None or inverse_powers is None:
                             text_hashes = [0]
                             inverse_powers = [1]
                             power = 1
