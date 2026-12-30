@@ -363,6 +363,10 @@ func (r *graphReconciler) deletePipelineRequests(ctx context.Context, requests [
 		}
 
 		if err := client.IgnoreNotFound(r.Delete(ctx, request, client.Preconditions{UID: &request.UID, ResourceVersion: &request.ResourceVersion})); err != nil {
+			// The request watch supplies a fresh observation before retirement can resume.
+			if apierrors.IsConflict(err) {
+				return nil
+			}
 			return fmt.Errorf("delete LPUPipelineRequest %q: %w", request.Name, err)
 		}
 	}

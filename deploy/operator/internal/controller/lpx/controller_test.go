@@ -1199,7 +1199,7 @@ func TestLPXRollingEngineHandoff(t *testing.T) {
 	initialHash := pcs.Spec.Template.Cliques[0].Labels[consts.KubeLabelDynamoWorkerHash]
 	initialCliques := &grovev1alpha1.PodCliqueList{}
 	require.NoError(t, r.List(t.Context(), initialCliques))
-	staleCliques := false
+	staleCliques, conflictNextDelete := false, false
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 		List: func(ctx context.Context, delegated client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			if cliques, ok := list.(*grovev1alpha1.PodCliqueList); ok && staleCliques {
@@ -1207,6 +1207,15 @@ func TestLPXRollingEngineHandoff(t *testing.T) {
 				return nil
 			}
 			return delegated.List(ctx, list, opts...)
+		},
+		Delete: func(ctx context.Context, delegated client.WithWatch, object client.Object, opts ...client.DeleteOption) error {
+			if request, ok := object.(*lpxv1alpha1.LPUPipelineRequest); ok && conflictNextDelete {
+				conflictNextDelete = false
+				live := getTestPipelineRequest(t, ctx, delegated, request.Namespace, request.Name)
+				live.Status.Phase = lpxv1alpha1.RequestPhaseUnsupported
+				require.NoError(t, delegated.Update(ctx, live))
+			}
+			return delegated.Delete(ctx, object, opts...)
 		},
 	})
 	reconcile := func() {
@@ -1274,6 +1283,18 @@ func TestLPXRollingEngineHandoff(t *testing.T) {
 				released.Status.Committed = nil
 				released.Status.Phase = lpxv1alpha1.RequestPhasePending
 				require.NoError(t, r.Update(t.Context(), released))
+				if index == 1 {
+					conflictNextDelete = true
+					result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
+					require.NoError(t, err)
+					require.Zero(t, result)
+					require.False(t, conflictNextDelete)
+					require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(child), child))
+					require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
+					for _, retiring := range selected.requests[:2] {
+						require.True(t, getTestPipelineRequest(t, t.Context(), r, child.Namespace, retiring.Name).DeletionTimestamp.IsZero())
+					}
+				}
 				reconcile()
 				retiring := getTestPipelineRequest(t, t.Context(), r, child.Namespace, selected.requests[0].Name)
 				require.Equal(t, index == 1, !retiring.DeletionTimestamp.IsZero())
@@ -1319,10 +1340,12 @@ func TestLPXRollingEngineHandoff(t *testing.T) {
 	require.NoError(t, err)
 	desired := captured.DeepCopy()
 	desired.Annotations[lpx.WorkloadDigestAnnotation] = "next-build"
-	require.True(t, apierrors.IsConflict(r.reconcilePipelineRequests(t.Context(), child, pcs, groups, cliques,
-		map[string]*lpxv1alpha1.LPUPipelineRequest{captured.Name: captured}, []*lpxv1alpha1.LPUPipelineRequest{desired})))
+	require.NoError(t, r.reconcilePipelineRequests(t.Context(), child, pcs, groups, cliques,
+		map[string]*lpxv1alpha1.LPUPipelineRequest{captured.Name: captured}, []*lpxv1alpha1.LPUPipelineRequest{desired}))
+	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
 	allocations, err := r.getPipelineRequests(t.Context(), pcs)
 	require.NoError(t, err)
+	require.True(t, apiequality.Semantic.DeepEqual(retained, allocations[retained.Name]))
 	for _, role := range []string{"weights", v1beta1.ComponentRoleLPXAgent} {
 		if role == "weights" {
 			dgd.GetComponentByName("draft").LPX.BuildID = "draft-weights"
