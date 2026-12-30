@@ -305,6 +305,10 @@ class TestVllmXargs:
         )
         assert sp.extra_args == {"keep": 1}
 
+    def test_kv_cache_report_mode_is_not_forwarded(self):
+        sp = self._build({"kv_cache_report_mode": "full", "keep": 1})
+        assert sp.extra_args == {"keep": 1}
+
 
 class TestLogitBias:
     @staticmethod
