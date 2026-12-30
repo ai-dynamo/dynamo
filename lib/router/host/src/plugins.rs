@@ -21,8 +21,9 @@ static INSTALLED_PLUGINS: OnceLock<RouterPluginRegistry> = OnceLock::new();
 /// The worker-selection policy hosts run when no policy is configured, including for a
 /// `default` selection. Every host install path reads it from here, so changing the default
 /// policy is a change to this function alone.
-fn host_default_factory() -> WorkerSelectionPolicyFactory {
-    dynamo_router_policies::default_factory()
+fn host_default_factory() -> &'static WorkerSelectionPolicyFactory {
+    static FACTORY: OnceLock<WorkerSelectionPolicyFactory> = OnceLock::new();
+    FACTORY.get_or_init(dynamo_router_policies::default_factory)
 }
 
 /// Install the linked catalog once for frontend and embedded router construction, adding
@@ -32,7 +33,7 @@ pub fn install_router_plugin_registry(registry: RouterPluginRegistry) -> bool {
     INSTALLED_PLUGINS
         .set(
             dynamo_router_policies::with_defaults(registry)
-                .with_default_factory(host_default_factory()),
+                .with_default_factory(host_default_factory().clone()),
         )
         .is_ok()
 }
@@ -40,7 +41,8 @@ pub fn install_router_plugin_registry(registry: RouterPluginRegistry) -> bool {
 /// The installed catalog, or the required builtin default policy.
 pub fn router_plugin_registry() -> RouterPluginRegistry {
     INSTALLED_PLUGINS.get().cloned().unwrap_or_else(|| {
-        dynamo_router_policies::default_registry().with_default_factory(host_default_factory())
+        dynamo_router_policies::default_registry()
+            .with_default_factory(host_default_factory().clone())
     })
 }
 
@@ -156,6 +158,15 @@ impl RouterPluginBuilder {
 
     pub fn has_custom_worker_selection(&self) -> bool {
         self.plugins.has_custom_worker_selection()
+    }
+
+    pub(crate) fn uses_host_default_worker_selection(&self) -> bool {
+        // A registry supplied by an embedder can have its own implicit default.
+        !self.has_custom_worker_selection()
+            && self
+                .plugins
+                .worker_selection()
+                .is_some_and(|factory| Arc::ptr_eq(factory, host_default_factory()))
     }
 
     pub fn selection_policy(&self) -> SelectionPolicySource {

@@ -5,6 +5,7 @@
 //! with the winning binding, never with the pipeline that supplied the tokenizer.
 
 use super::*;
+use crate::plugins::RouterPluginBuilder;
 use dynamo_scheduler::host::{PrefillLookup, PromptView};
 use dynamo_worker_selection::{SelectionConfig, WorkerSelectionPolicy};
 
@@ -42,12 +43,17 @@ impl PrefillGroup {
         group: &str,
         generation: u64,
     ) -> Option<Self> {
+        // The frontend's resolved plugins carry the built-in default as a factory.
+        let builtin_policy = matches!(
+            router.selection_policy,
+            Some(SelectionPolicySource::Registry)
+        ) || router
+            .plugins
+            .as_ref()
+            .is_some_and(RouterPluginBuilder::uses_host_default_worker_selection);
         if router.cancel_token.is_cancelled()
             || router.conditional_disagg_enabled()
-            || !matches!(
-                router.selection_policy,
-                Some(SelectionPolicySource::Registry)
-            )
+            || !builtin_policy
         {
             return None;
         }
@@ -195,7 +201,7 @@ mod tests {
     use super::super::tests::inference_request;
     use super::*;
     use crate::{KvRouter, tests::make_test_component};
-    use dynamo_kv_router::config::KvRouterConfig;
+    use dynamo_kv_router::{config::KvRouterConfig, plugins::host::RouterPluginRegistryHostExt};
     use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
     use dynamo_router_protocol::{worker::WorkerWithDpRank, worker_type::WorkerType};
     use dynamo_runtime::{component::Client, prelude::DistributedRuntimeProvider};
@@ -234,6 +240,14 @@ mod tests {
     }
 
     async fn build(provider: &Arc<provider::TestEndpointProvider>, name: &str) -> Group {
+        build_with_plugins(provider, name, RouterPluginBuilder::default()).await
+    }
+
+    async fn build_with_plugins(
+        provider: &Arc<provider::TestEndpointProvider>,
+        name: &str,
+        plugins: RouterPluginBuilder,
+    ) -> Group {
         let config = KvRouterConfig {
             router_queue_threshold: Some(0.0),
             router_temperature: 0.0,
@@ -254,7 +268,7 @@ mod tests {
             workers,
             None,
             2,
-            SelectionPolicySource::Registry,
+            plugins.selection_policy(),
             Some(config),
             None,
             Some(WorkerType::Prefill),
@@ -286,12 +300,14 @@ mod tests {
                 .unwrap(),
         );
         let (_tx, rx) = tokio::sync::oneshot::channel();
-        let router = PrefillRouter::new(
-            rx,
+        let router = PrefillRouter::new_with_plugins(
+            Some(rx),
             provider.clone(),
             RouterMode::KV,
+            false,
             2,
             None,
+            plugins,
             None,
             None,
             SessionAffinityMode::Hard,
@@ -299,6 +315,7 @@ mod tests {
             name.into(),
             dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
             CancellationToken::new(),
+            None,
         );
         router.set_decode_routing_host(d.clone()).unwrap();
         router.set_test_binding(Some(Arc::new(PrefillBinding {
@@ -337,6 +354,47 @@ mod tests {
             decode,
             host: d,
         }
+    }
+
+    #[tokio::test]
+    async fn prefill_pools_only_allow_the_implicit_builtin_factory() {
+        let provider = Arc::new(provider::TestEndpointProvider::default());
+        let registry = crate::plugins::router_plugin_registry();
+        let config = KvRouterConfig::default();
+        let builtin = registry.resolve_plugins(&config).unwrap();
+        let explicit = builtin
+            .clone()
+            .with_worker_selection(builtin.worker_selection().unwrap().clone());
+        let overridden = registry
+            .with_default_factory(dynamo_router_policies::default_factory())
+            .resolve_plugins(&config)
+            .unwrap();
+        assert!(overridden.worker_selection().is_some());
+        assert!(!overridden.has_custom_worker_selection());
+
+        let builtin =
+            build_with_plugins(&provider, "pool-builtin", RouterPluginBuilder::new(builtin)).await;
+        let explicit = build_with_plugins(
+            &provider,
+            "pool-explicit",
+            RouterPluginBuilder::new(explicit),
+        )
+        .await;
+        let overridden = build_with_plugins(
+            &provider,
+            "pool-overridden",
+            RouterPluginBuilder::new(overridden),
+        )
+        .await;
+
+        assert!(builtin.router.routing_group("pool-builtin", 1).is_some());
+        assert!(explicit.router.routing_group("pool-explicit", 1).is_none());
+        assert!(
+            overridden
+                .router
+                .routing_group("pool-overridden", 1)
+                .is_none()
+        );
     }
 
     #[tokio::test]
