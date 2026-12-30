@@ -6827,7 +6827,9 @@ class SglangStreamingPostProcessor:
                 continue
             full_decodes += 1
             before: str | None = self._decode_ids(context_ids + token_ids[:index])
-            through_text: str | None = self._decode_ids(context_ids + token_ids[: index + 1])
+            through_text: str | None = self._decode_ids(
+                context_ids + token_ids[: index + 1]
+            )
             before = (
                 before[len(context_text) :]
                 if before is not None and before.startswith(context_text)
@@ -6835,8 +6837,7 @@ class SglangStreamingPostProcessor:
             )
             through_text = (
                 through_text[len(context_text) :]
-                if through_text is not None
-                and through_text.startswith(context_text)
+                if through_text is not None and through_text.startswith(context_text)
                 else None
             )
             appended = (
