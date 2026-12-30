@@ -54,11 +54,8 @@ RETRYABLE = re.compile(
 ALREADY = re.compile(r"already exists|409 Conflict|already uploaded")
 # Sparse-index propagation lag after publishing a dep — retried before failing.
 DEP_NOT_INDEXED = re.compile(r"no matching package named")
-# Index lag for a version of a known crate: cargo can upload a crate, time out
-# waiting for its index entry and still exit 0, so a dependent published next
-# cannot resolve that exact version. Retried only for a crate this run staged at
-# that version, until INDEX_LAG_BUDGET seconds after it was staged; the
-# 2026-12-29 nightly saw a lag between about 1 and 13 minutes.
+# cargo can exit 0 after timing out on a new crate's index entry; retry a dependent
+# of a version this run staged until INDEX_LAG_BUDGET s later (lag seen: 1-13 min).
 VERSION_NOT_INDEXED = re.compile(
     r'failed to select a version for the requirement `(?P<name>[A-Za-z0-9_-]+) = "[\^=~]?(?P<version>[^"]+)"`'
 )
