@@ -16,6 +16,7 @@ import uuid
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import partial
+from multiprocessing.shared_memory import SharedMemory
 from typing import Any, AsyncGenerator, Callable, Coroutine, Iterator, TypeVar
 
 import torch
@@ -60,6 +61,14 @@ _T = TypeVar("_T")
 
 def _is_stopped(context: Context | None) -> bool:
     return context is not None and (context.is_stopped() or context.is_killed())
+
+
+def _unlink_shm(name: str) -> None:
+    """Discard a final output without copying or decoding the payload."""
+    # The other end of a cancelled stream may have already unlinked it.
+    with contextlib.suppress(FileNotFoundError):
+        with contextlib.closing(SharedMemory(name=name)) as segment:
+            segment.unlink()
 
 
 async def _run_stage(
@@ -381,6 +390,9 @@ class OmniStageWorker:
 
         # SHM fallback -- only works when router and final stage are on the same node.
         shm_meta = shm_write_bytes(serialize_obj(last_result), name=request_id)
+        if _is_stopped(context):
+            _unlink_shm(shm_meta["name"])
+            return
         yield {"shm_meta": shm_meta, "finished": True}
 
     async def _abort_generation(self, request_id: str) -> None:
