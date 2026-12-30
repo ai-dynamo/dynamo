@@ -974,13 +974,16 @@ def test_engine_spec_returns_pinned_perf_config_as_router_keyword(
     # The worker type the replay's router reads.
     pinned = _pinned_router_perf_config(worker_type)
 
-    kwargs = RetuneEngineSpec(ais_perf_config=pinned, **engine_args).replay_kwargs()
+    kwargs = sweep.replay_kwargs(
+        RetuneEngineSpec(ais_perf_config=pinned, **engine_args)
+    )
 
     # The mapping as pinned, under the keyword that reads a mapping.
     assert kwargs["router_ais_perf_model"] == pinned
     assert set(kwargs) == _PINNED
     assert (
-        RetuneEngineSpec(**engine_args).replay_kwargs()["router_ais_perf_model"] is None
+        sweep.replay_kwargs(RetuneEngineSpec(**engine_args))["router_ais_perf_model"]
+        is None
     )
 
 
@@ -1003,7 +1006,9 @@ def test_engine_spec_returns_old_keyword_config_of_another_worker_type(
     # type; router_ais_perf_model= would refuse this one.
     pinned = _pinned_router_perf_config(worker_type)
 
-    kwargs = RetuneEngineSpec(ais_perf_config=pinned, **engine_args).replay_kwargs()
+    kwargs = sweep.replay_kwargs(
+        RetuneEngineSpec(ais_perf_config=pinned, **engine_args)
+    )
 
     assert isinstance(kwargs["ais_perf_config"], AisPerfConfig)
     assert kwargs["ais_perf_config"].to_dict() == pinned

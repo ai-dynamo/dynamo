@@ -70,21 +70,10 @@ SHARED_TYPES = {"dynamo.common.forward_pass_metrics"}
 
 KNOWN_IMPORTS: set[tuple[str, str]] = {
     ("dynamo.planner.config.planner_config", "dynamo.common.ais_perf_model"),
-    ("dynamo.planner.config.planner_config", "dynamo.llm"),
-    ("dynamo.planner.config.planner_config", "dynamo.planner.retune.domains"),
     ("dynamo.planner.core.adapters", "dynamo.planner.monitoring.perf_metrics"),
     ("dynamo.planner.core.perf_model.ais_adapter", "dynamo._internal.ais"),
     ("dynamo.planner.core.perf_model.ais_adapter", "dynamo.common.ais_perf_model"),
     ("dynamo.planner.core.perf_model.engine_query", "dynamo._internal.ais"),
-    (
-        "dynamo.planner.plugins.orchestrator.engine_adapter",
-        "dynamo.planner.retune.controller",
-    ),
-    (
-        "dynamo.planner.plugins.orchestrator.engine_adapter",
-        "dynamo.planner.retune.live.contracts",
-    ),
-    ("dynamo.planner.reconfiguration", "dynamo.planner.retune.domains"),
 }
 
 

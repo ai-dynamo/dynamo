@@ -22,11 +22,11 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from dynamo.planner.config.defaults import PREDICTOR_KEYS, SCALING_POLICY_KEYS
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.control_api import _MinimumEndpointUnavailableError
 from dynamo.planner.core.budget import minimum_power_footprint_fits
 from dynamo.planner.offline.trace_data import extract_traffic_observations_from_bytes
-from dynamo.planner.retune.domains import PREDICTOR_KEYS, SCALING_POLICY_KEYS
 
 if TYPE_CHECKING:
     from dynamo.planner.core.base import NativePlannerBase

@@ -151,3 +151,24 @@ class TargetReplica(BaseModel):
     sub_component_type: SubComponentType
     component_name: Optional[str] = None
     desired_replicas: int
+
+
+# The scaling-policy fields of ``PlannerConfig``, in the order a retune grid lists them
+# (``reconfiguration.SCALING_POLICY_FIELDS`` is this set).
+SCALING_POLICY_KEYS: tuple[str, ...] = (
+    "enable_throughput_scaling",
+    "enable_load_scaling",
+    "throughput_adjustment_interval_seconds",
+    "load_adjustment_interval_seconds",
+)
+# The load predictor's fields of ``PlannerConfig`` (``reconfiguration.PREDICTOR_FIELDS`` is this
+# set).
+PREDICTOR_KEYS: tuple[str, ...] = (
+    "load_predictor",
+    "load_predictor_log1p",
+    "prophet_window_size",
+    "kalman_q_level",
+    "kalman_q_trend",
+    "kalman_r",
+    "kalman_min_points",
+)

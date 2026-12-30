@@ -534,6 +534,22 @@ class RetuneDecision:
         }
 
 
+@dataclass(frozen=True)
+class RetuneTickResult:
+    """What one ``on_tick`` call hands back to the engine.
+
+    ``router_parameters`` is ``None`` iff the router domain is empty;
+    otherwise it is always the full desired map, keyed by ``aggregated`` or
+    ``prefill`` and ``decode``, each the resolved 8-key PATCH
+    ``/router_policy`` parameters. ``audit_events`` are
+    ``retune:<event> w=<k>`` strings.
+    """
+
+    decisions: list[RetuneDecision] = field(default_factory=list)
+    router_parameters: dict[str, dict[str, float]] | None = None
+    audit_events: list[str] = field(default_factory=list)
+
+
 @dataclass
 class TickInput:
     """What the adapter provides to the core on each tick.

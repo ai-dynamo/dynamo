@@ -22,13 +22,14 @@ from dynamo.planner.config.planner_config import PlannerConfig, RetuneEngineSpec
 from dynamo.planner.core.types import (
     RetuneInputs,
     RetuneParams,
+    RetuneTickResult,
     TrafficObservation,
     WorkerCapabilities,
     WorkerCounts,
 )
 from dynamo.planner.plugins.clock import VirtualClock, WallClock
 from dynamo.planner.reconfiguration import PREDICTOR_FIELDS
-from dynamo.planner.retune.controller import RetuneController, RetuneTickResult
+from dynamo.planner.retune.controller import RetuneController
 from dynamo.planner.retune.sweep import SweepResult
 from dynamo.planner.simulation.load_predictor import (
     LOAD_PREDICTOR_PRESETS,

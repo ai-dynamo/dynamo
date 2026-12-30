@@ -19,6 +19,7 @@ pytest.importorskip(
 
 from pydantic import ValidationError
 
+from dynamo.planner.config import retune_extension
 from dynamo.planner.config.planner_config import (
     PlannerConfig,
     RetuneConfig,
@@ -404,3 +405,10 @@ def test_an_invalid_knob_reports_one_error(section, raw, message):
     with pytest.raises(ValueError) as error:
         parse_retune_section(section, raw)
     assert str(error.value) == message
+
+
+def test_retune_without_its_implementation_is_rejected(monkeypatch):
+    monkeypatch.setattr(retune_extension, "_load", None)
+    PlannerConfig(mode="agg")
+    with pytest.raises(ValidationError, match="planner.retune is not available"):
+        PlannerConfig(mode="agg", retune={"interval_seconds": 60, "router": "default"})
