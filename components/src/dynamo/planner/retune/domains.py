@@ -27,9 +27,8 @@ config validation and the retune controller size and enumerate the same grid.
   inactive are folded to their running value, so equivalent points appear
   once (``canonical_planner_point``).
 
-The adapter schemas and providers are imported on use: they import
-``PlannerConfig``, whose validation imports this module, and the providers
-pull in the AISimulate sweeper.
+The adapter schemas and providers are imported on use: they pull in the
+AISimulate sweeper.
 """
 
 from __future__ import annotations
