@@ -80,11 +80,16 @@ registers the model.
 
 ## JPEG Decoder
 
-The Rust frontend uses libjpeg-turbo for JPEG inputs by default. To use
-`image::ImageReader` instead, set `DYN_MM_ENABLE_LIBJPEG=0` on the frontend
-process. Dynamo backend runtime images include `libturbojpeg`; custom images
-must provide `libturbojpeg.so.0`. If the library is unavailable, Dynamo logs a
-one-time warning and falls back to `image::ImageReader`.
+The Rust frontend decodes every JPEG input with libjpeg-turbo, which is
+compiled into the frontend. Custom images do not need a `libturbojpeg` package.
+
+The frontend has no second JPEG decoder. It rejects with HTTP 400 a JPEG that
+libjpeg-turbo refuses or warns about, such as a truncated file, and a JPEG with
+more than 500 scans.
+
+`DYN_MM_ENABLE_LIBJPEG` no longer selects a decoder. The frontend accepts the
+variable, ignores its value, and logs one warning when it is set. Remove it
+from the frontend environment.
 
 ## NIXL Progress Thread
 

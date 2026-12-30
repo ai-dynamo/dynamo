@@ -45,9 +45,12 @@ pub trait Decoder: Clone + Send + 'static {
     }
 }
 
+/// Warns about a decoder setting of this process that selects nothing. Today that is
+/// `DYN_MM_ENABLE_LIBJPEG`, when `decoder` decodes images. The media loader calls this once
+/// for each loader it builds.
 pub(crate) fn warn_if_unavailable_backends(decoder: &MediaDecoder) {
-    if let Some(image) = &decoder.image {
-        image::warn_if_libjpeg_unavailable(image);
+    if decoder.image.is_some() {
+        image::warn_if_libjpeg_setting_is_ignored();
     }
 }
 

@@ -62,8 +62,9 @@ RUN_BENCH=1 BATCH_SIZE=64 cargo bench --bench tokenizer_dataset -p dynamo-prepro
 
 ## image_decode
 
-Compares Rust `image::ImageReader` with the default libjpeg-turbo path for JPEG
-decoding. The benchmark measures a synthetic 2400x1080 RGB JPEG:
+Measures JPEG decoding in the frontend, which runs on the libjpeg-turbo that
+`dynamo-multimodal` builds from source. The benchmark needs no system library.
+It measures a synthetic 2400x1080 RGB JPEG:
 
 ```bash
 cargo bench --bench image_decode -p dynamo-preprocessor

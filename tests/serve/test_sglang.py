@@ -650,10 +650,7 @@ sglang_configs = {
         ],
         delayed_start=0,
         timeout=360,
-        env={
-            "DYN_MM_ENABLE_LIBJPEG": "1",
-            "DYNAMO_REQUIRE_LIBJPEG_TURBO_TEST": "1",
-        },
+        env={},
         frontend_port=DefaultPort.FRONTEND.value,
         request_payloads=[
             # Inline-base64 PNG: exercises strip_inline_data_urls in the
