@@ -66,6 +66,12 @@ SGLANG_ARGS: Dict[str, Any] = {
     "disable_cuda_graph": True,  # Disable CUDA graphs for faster startup & lower memory (equivalent to vLLM's enforce_eager)
 }
 
+# Per-worker readiness budget: model load plus the startup warmup that runs
+# before /health reports ready. On a cold kernel cache under parallel CI load,
+# each phase has taken up to ~80s on H100, and a worker reached ready ~130s
+# after launch. A worker that never becomes ready fails at this limit.
+SGLANG_WORKER_READY_TIMEOUT_S = 300
+
 
 class SGLangProcess(ManagedEngineProcessMixin):
     """Manages SGLang workers using dynamo.sglang (HTTP API + KV events).
@@ -297,7 +303,7 @@ class SGLangProcess(ManagedEngineProcessMixin):
             process = ManagedProcess(
                 command=command,
                 env=env,
-                timeout=120,  # Allow time for model loading
+                timeout=SGLANG_WORKER_READY_TIMEOUT_S,
                 display_output=True,
                 health_check_ports=[],
                 # Gate each worker on its own /health, which reports ready once
@@ -339,7 +345,7 @@ class SGLangProcess(ManagedEngineProcessMixin):
 @pytest.mark.profiled_vram_gib(12.0)
 @pytest.mark.requested_sglang_kv_tokens(2048)
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
-@pytest.mark.timeout(270)  # 3x ~89s (sglang gpu_1 log)
+@pytest.mark.timeout(420)  # one 300s startup budget + 120s for requests and teardown
 def test_sglang_kv_router_basic(
     request,
     runtime_services_dynamic_ports,
@@ -366,7 +372,7 @@ def test_sglang_kv_router_basic(
 @pytest.mark.gpu_1
 @pytest.mark.profiled_vram_gib(12.0)
 @pytest.mark.requested_sglang_kv_tokens(2048)
-@pytest.mark.timeout(300)
+@pytest.mark.timeout(420)  # one 300s startup budget + 120s for requests and teardown
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
 def test_router_decisions_sglang_multiple_workers(
     request,
@@ -400,7 +406,7 @@ LORA_MODEL_NAME = "Qwen/Qwen3-0.6B"
 @pytest.mark.gpu_1
 @pytest.mark.profiled_vram_gib(7.0)  # two workers, peak 6.9 GiB on H200
 @pytest.mark.requested_sglang_kv_tokens(2048)
-@pytest.mark.timeout(150)  # 3x ~50s on H200
+@pytest.mark.timeout(420)  # one 300s startup budget + 120s for requests and teardown
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
 def test_router_lora_isolation_sglang(
     request,
@@ -439,7 +445,7 @@ def test_router_lora_isolation_sglang(
 @pytest.mark.gpu_1
 @pytest.mark.profiled_vram_gib(12.0)
 @pytest.mark.requested_sglang_kv_tokens(2048)
-@pytest.mark.timeout(300)
+@pytest.mark.timeout(420)  # one 300s startup budget + 120s for requests and teardown
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
 def test_router_cache_salt_isolation_sglang(
     request,
@@ -467,7 +473,7 @@ def test_router_cache_salt_isolation_sglang(
 @pytest.mark.nightly
 @pytest.mark.requested_sglang_kv_tokens(2048)
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
-@pytest.mark.timeout(600)  # 10 min max (multi-GPU + DP startup variance)
+@pytest.mark.timeout(600)  # one 300s startup budget + request phase, with headroom
 def test_router_decisions_sglang_dp(
     request,
     runtime_services_dynamic_ports,
@@ -505,7 +511,7 @@ def test_router_decisions_sglang_dp(
 @pytest.mark.gpu_2
 @pytest.mark.nightly
 @pytest.mark.parametrize("request_plane", ["nats"], indirect=True)
-@pytest.mark.timeout(600)
+@pytest.mark.timeout(720)  # two 300s startup budgets (prefill, then decode) + 120s
 def test_router_decisions_sglang_disagg(
     request,
     runtime_services_dynamic_ports,
@@ -590,8 +596,8 @@ def _assert_decode_workers_speculated(
 @pytest.mark.nightly
 @pytest.mark.requested_sglang_kv_tokens(2048)
 @pytest.mark.parametrize("request_plane", ["nats"], indirect=True)
-# ~3x ~96s (2x H200, models pre-cached); peak ~36 GiB on the shared prefill GPU.
-@pytest.mark.timeout(300)
+# Peak ~36 GiB on the shared prefill GPU.
+@pytest.mark.timeout(720)  # two 300s startup budgets (prefill, then decode) + 120s
 def test_router_decisions_sglang_disagg_eagle(
     request,
     runtime_services_dynamic_ports,
@@ -686,7 +692,7 @@ def test_router_decisions_sglang_disagg_eagle(
 @pytest.mark.requested_sglang_kv_tokens(2048)
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
 @pytest.mark.parametrize("event_plane", ["nats"], indirect=True)
-@pytest.mark.timeout(320)  # 3x ~106s (sglang gpu_1 log)
+@pytest.mark.timeout(420)  # one 300s startup budget + 120s for requests and teardown
 def test_sglang_indexers_sync(
     request,
     runtime_services_dynamic_ports,
