@@ -5,31 +5,40 @@ SPDX-License-Identifier: Apache-2.0
 
 # Nemotron-3-Super Benchmark Recipe
 
-## GB300 Agentic Replay
+## GB300 Replays
 
-Complete the [GB300 deployment and smoke test](../README.md#gb300-agentic-deployment) first. Use the same shell and repository root. The [GB300 Job](gb300-agentic.yaml) uses the pinned tokenizer, a headless Service for the frontend and AIPerf 0.12.0. The helper verifies the Git LFS file and compresses it for a ConfigMap. It creates a uniquely named Job, waits up to 600 seconds for the pod to become ready, then follows the logs until the benchmark finishes. It checks for a failed pod and allows up to 600 seconds for the Job to report completion.
+Complete the [GB300 deployment and smoke test](../README.md#gb300-deployment) first. Use the same shell and repository root. Both the [agentic Job](gb300-agentic.yaml) and [chat Job](gb300-chat.yaml) use the pinned tokenizer, a headless Service for the frontend and AIPerf 0.12.0. The helper verifies the Git LFS file and compresses it for a ConfigMap. It creates a uniquely named Job, waits up to 600 seconds for the pod to become ready, then follows the logs until the benchmark finishes. It checks for a failed pod and allows up to 600 seconds for the Job to report completion.
 
 ```bash
-git lfs pull --include="$BASE/perf/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl"
-bash "$BASE/gb300.sh" benchmark
+case "$PROFILE" in
+    chat) trace=8k_1k_70kv_chat_new_noschedule_short_15perc.jsonl ;;
+    agentic) trace=64k_400_90kv_agent_new_noschedule_short_15perc.jsonl ;;
+esac
+git lfs pull --include="$BASE/perf/traces/$trace"
+bash "$BASE/gb300.sh" benchmark "$PROFILE"
 ```
 
-Two five-request warm-up bursts at concurrency one precede the full 15% agentic trace. AIPerf replays all 3,541 records with streaming, 512-token input blocks, seed 42, server token counts and `ignore_eos=true`. The client checks its HTTP connection limit of 1,024 per pool. Results are under `gb300-mtpv2/perf/<job-name>/full/` on the claim. Use `profile_export_aiperf.json` for aggregate metrics and `profile_export.jsonl` for request errors.
+Two five-request warm-up bursts at concurrency one precede each 15% replay. Chat sends all 1,805 trace requests at total concurrency 128. Agentic sends all 3,541 at 192. AIPerf uses streaming, 512-token input blocks, seed 42, server token counts and `ignore_eos=true`. The client checks its HTTP connection limit of 1,024 per pool. Results are under `gb300-mtpv2/perf/<job-name>/full/` on the claim. Use `profile_export_aiperf.json` for aggregate metrics and `profile_export.jsonl` for request errors.
 
-| Concurrency | TTFT p50 (ms) | Gen tok/s/user p50 | Output tok/s | Output tok/s/GPU | Succeeded | Context rejections | Other errors |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| 192 | 243.24 | 69.00 | 13,590.85 | 1,698.86 | 3,411 | 130 | 0 |
+| Workload | Concurrency | TTFT p50 (ms) | Gen tok/s/user p50 | Output tok/s | Output tok/s/GPU | Succeeded | Context rejections | Other errors |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Agentic | 192 | 243.24 | 69.00 | 13,590.85 | 1,698.86 | 3,411 | 130 | 0 |
+| Chat | 128 | 304.54 | 57.48 | 7,014.22 | 876.78 | 1,767 | 38 | 0 |
 
-Both targets passed on successful responses. Median time to first token (TTFT) was below 5,000 ms and median AIPerf generation throughput (`output_token_throughput_per_user.p50`) was at least 50 tok/s/user. The 130 HTTP 400 responses exceeded the 262,144-token context. Output per GPU divides `output_token_throughput.avg` by eight and includes reasoning tokens. In 1,844 responses the token budget ended during reasoning. Dividing aggregate throughput by concurrency gives 70.79 tok/s, a different statistic from the per-user median.
+The targets are median time to first token (TTFT) below 5,000 ms and median AIPerf generation throughput (`output_token_throughput_per_user.p50`) of at least 50 tok/s/user on successful requests. Output per GPU divides `output_token_throughput.avg` by eight and includes reasoning tokens. Dividing aggregate throughput by concurrency gives a separate diagnostic.
 
-Before warm-up, the reference run checked two 8,016-token prompts with four output tokens each. The smoke helper uses a shorter prompt to check connectivity. Neither preflight contributes to the measured results.
+The agentic replay met both targets. The 130 HTTP 400 responses exceeded the 262,144-token context. In 1,844 responses the token budget ended during reasoning. Aggregate throughput divided by concurrency was 70.79 tok/s.
 
-The reference run used two nodes with local copies of the pinned snapshots and persistent compiler caches. The portable deployment uses shared storage for checkpoints and pod-local compiler caches. During the middle 60% of request dispatches, 158 samples at two-second intervals showed a median of 192 requests in flight at the frontend (range 191–192). HTTP traces showed no connection-pool waits. Across both workers the median running count was 191 and the median waiting count was zero.
+Before warm-up, the agentic run checked two 8,016-token prompts with four output tokens each. The chat run checked model discovery and went directly to its two warm-up bursts. The smoke helper uses a shorter prompt to check connectivity. All preflight and warm-up requests are excluded from the results.
+
+Both runs used two nodes with local copies of the pinned snapshots and persistent compiler caches. The portable deployment uses shared storage for checkpoints and pod-local compiler caches. During the middle 60% of agentic request dispatches, 158 samples at two-second intervals showed a median of 192 requests in flight at the frontend (range 191–192). HTTP traces showed no connection-pool waits. Across both workers the median running count was 191 and the median waiting count was zero.
+
+The chat replay met both targets. Of 1,805 chat requests, 38 exceeded the 262,144-token context and returned HTTP 400. The token budget ended during reasoning in 499 responses. Aggregate throughput divided by concurrency was 54.80 tok/s. Across 72 samples during the middle 60% of chat dispatches, the frontend handled a median of 128 requests in flight (range 127–128). HTTP traces recorded 0 requests waiting for a connection.
 
 To release the GPUs after the Job finishes, remove only the DGD. Keep the claim for future runs. For an independent repeat, redeploy and wait for fresh workers and frontend before running the smoke test and replay again.
 
 ```bash
-kubectl delete -n "$NAMESPACE" dgd/nemotron-3-super-gb300-agentic --cascade=foreground --wait=true --timeout=15m
+kubectl delete -n "$NAMESPACE" "dgd/nemotron-3-super-gb300-$PROFILE" --cascade=foreground --wait=true --timeout=15m
 ```
 
 ## B200 and H200 Replays

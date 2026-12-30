@@ -147,6 +147,33 @@ targets:
   expected_performance:
     available: true
     summary: 243.24 ms TTFT p50, 69.00 tok/s/user p50, 1,698.86 output tok/s/GPU at concurrency 192, 3,411 successes and 130 context rejections
+- id: agg-gb300-chat
+  recommended: true
+  hardware:
+    gpu: GB300
+    count: 8
+  runtime:
+    framework: vLLM 0.35.0
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+  topology: aggregated
+  techniques:
+  - tp4
+  - expert-parallel
+  - mtpv2-spec-dec-dl3
+  - kv-aware-routing
+  - deepep-high-throughput
+  workload:
+    type: chat
+    traffic: 8K/1K chat Mooncake trace replay (15% subset, 1,805 requests at concurrency 128)
+    sla: TTFT p50 < 5,000 ms and AIPerf Gen TPS/user p50 >= 50 tok/s/user
+  deploy:
+    asset: recipes/nemotron-3-super/vllm/agg-gb300-chat/deploy.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/nemotron-3-super/perf/gb300-chat.yaml
+  expected_performance:
+    available: true
+    summary: 304.54 ms TTFT p50, 57.48 tok/s/user p50, 876.78 output tok/s/GPU at concurrency 128, 1,767 successes, 38 context rejections and 0 other errors
 related_benchmarks: []
 maintainer: null
 gaps:

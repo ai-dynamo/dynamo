@@ -18,7 +18,22 @@ set -euo pipefail
 
 : "${NAMESPACE:?Export the Nemotron 3 Super namespace first}"
 cd "$(dirname "$0")"
-dgd=nemotron-3-super-gb300-agentic
+profile=${2:-agentic}
+case "$profile" in
+    agentic)
+        trace=perf/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl
+        checksum=f20d3f2bc83dd1306cda659fbe34e7c4d85ca5497626c98bc0b1c4d2211379d0
+        ;;
+    chat)
+        trace=perf/traces/8k_1k_70kv_chat_new_noschedule_short_15perc.jsonl
+        checksum=b1221bca72b69f842897f339624306a84857f1b55ea0d866525f94d9ceb9b871
+        ;;
+    *)
+        echo "Expected chat or agentic" >&2
+        exit 2
+        ;;
+esac
+dgd=nemotron-3-super-gb300-$profile
 model=nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4
 tmp=$(mktemp -d)
 cleanup() {
@@ -109,22 +124,21 @@ if sys.argv[1] not in [row["id"] for row in json.load(sys.stdin)["data"]]:
             exit 1
         fi
         kube wait --for=condition=Ready pod -l "$workers" --timeout=10m
-        trace=perf/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl
-        python3 - "$trace" <<'PY'
+        python3 - "$trace" "$checksum" <<'PY'
 import hashlib
 import sys
 from pathlib import Path
 
-if hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest() != "f20d3f2bc83dd1306cda659fbe34e7c4d85ca5497626c98bc0b1c4d2211379d0":
-    sys.exit("Unexpected agentic trace. Fetch the 15% JSONL with git lfs pull.")
+if hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest() != sys.argv[2]:
+    sys.exit("Unexpected trace for this workload. Fetch the 15% JSONL with git lfs pull.")
 PY
         gzip -nc "$trace" >"$tmp/trace.jsonl.gz"
-        kube create configmap nemotron-super-agentic-15pct --from-file="$tmp/trace.jsonl.gz" \
+        kube create configmap "nemotron-super-$profile-15pct" --from-file="$tmp/trace.jsonl.gz" \
             --dry-run=client -o yaml | kube apply --server-side -f -
-        run_job perf/gb300-agentic.yaml
+        run_job "perf/gb300-$profile.yaml"
         ;;
     *)
-        echo "Usage: bash gb300.sh {download|smoke|benchmark}" >&2
+        echo "Usage: bash gb300.sh {download|smoke|benchmark} [agentic|chat]" >&2
         exit 2
         ;;
 esac

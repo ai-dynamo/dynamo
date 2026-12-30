@@ -1,0 +1,147 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: nemotron-3-super-gb300-chat-
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 10800
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+        - key: kubernetes.io/arch
+          operator: Exists
+          effect: NoSchedule
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  nvidia.com/dynamo-component-type: frontend
+                  nvidia.com/dynamo-graph-deployment-name: nemotron-3-super-gb300-chat
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: model-cache
+        - name: trace
+          configMap:
+            name: nemotron-super-chat-15pct
+      containers:
+        - name: perf
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          workingDir: /tmp
+          command:
+            - /bin/bash
+            - -ec
+          args:
+            - |
+              set -euo pipefail
+              ulimit -n 600000 || true
+              gzip -dc /trace/trace.jsonl.gz > /tmp/trace.jsonl
+              echo "b1221bca72b69f842897f339624306a84857f1b55ea0d866525f94d9ceb9b871  /tmp/trace.jsonl" | sha256sum -c -
+              apt-get update -qq
+              apt-get install -y --no-install-recommends build-essential procps
+              python -m pip install --no-cache-dir aiperf==0.12.0 protobuf==7.35.0 transformers==4.57.3 tiktoken==0.13.0
+              python - <<'PY'
+              import json
+              import os
+              import urllib.request
+
+              from aiperf.transports.http_defaults import AioHttpDefaults
+
+              limit = AioHttpDefaults.get_default_kwargs()["limit"]
+              if limit != 1024:
+                  raise RuntimeError(f"Unexpected HTTP connection limit {limit}")
+              print(f"HTTP connection limit per pool = {limit}")
+              with urllib.request.urlopen(f"http://{os.environ['ENDPOINT']}/v1/models", timeout=30) as response:
+                  if os.environ["TARGET_MODEL"] not in [m["id"] for m in json.load(response)["data"]]:
+                      raise RuntimeError("Wait for both workers to register before benchmarking")
+              PY
+              root="/model-cache/perf/$JOB_NAME"
+              mkdir -p "$root"
+              options=(-m "$TARGET_MODEL" --tokenizer "$TARGET_MODEL" --tokenizer-revision "$TOKENIZER_REVISION"
+                       --tokenizer-trust-remote-code --url "http://$ENDPOINT" --streaming --ui simple)
+              for burst in 1 2; do
+                  aiperf profile "${options[@]}" --isl 8000 --osl 1000 --concurrency 1 --request-count 5 \
+                      --artifact-dir "$root/warmup-$burst" --random-seed "$((41 + burst))"
+              done
+              aiperf profile "${options[@]}" \
+                  --input-file /tmp/trace.jsonl --custom-dataset-type mooncake_trace --num-requests 1805 \
+                  --prompt-input-tokens-block-size 512 --use-server-token-count --extra-inputs ignore_eos:true \
+                  --concurrency "$CONCURRENCY" --random-seed 42 --artifact-dir "$root/full" \
+                  --request-timeout-seconds 1200 --workers-max "$CONCURRENCY" --export-http-trace
+              echo "Results in $root/full"
+          env:
+            - name: ENDPOINT
+              value: nemotron-3-super-gb300-chat-bench:8000
+            - name: CONCURRENCY
+              value: "128"
+            - name: TARGET_MODEL
+              value: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4
+            - name: AIPERF_HTTP_CONNECTION_LIMIT
+              value: "1024"
+            - name: AIPERF_HTTP_SO_RCVTIMEO
+              value: "120"
+            - name: AIPERF_SERVICE_PROFILE_CONFIGURE_TIMEOUT
+              value: "3600"
+            - name: AIPERF_DATASET_CONFIGURATION_TIMEOUT
+              value: "3600"
+            - name: JOB_NAME
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.labels['job-name']
+            - name: HF_HOME
+              value: /model-cache
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            - name: TOKENIZER_REVISION
+              value: ff433f5493e25d631c9f12b5d55c674229923d02
+            - name: HF_MODULES_CACHE
+              value: /tmp/hf_modules
+          resources:
+            requests:
+              cpu: "12"
+              memory: 24Gi
+            limits:
+              cpu: "32"
+              memory: 96Gi
+          volumeMounts:
+            - name: model-cache
+              mountPath: /model-cache/hub
+              subPath: gb300-mtpv2/hub
+              readOnly: true
+            - name: model-cache
+              mountPath: /model-cache/perf
+              subPath: gb300-mtpv2/perf
+            - name: trace
+              mountPath: /trace
+              readOnly: true

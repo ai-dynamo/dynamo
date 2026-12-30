@@ -7,24 +7,24 @@ SPDX-License-Identifier: Apache-2.0
 
 Recipes for **nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4** (B200 and GB300) and **nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8** (H200) — a ~120B hybrid Mamba/Attention/MoE model (~12B active).
 
-Use the [GB300 agentic profile](#gb300-agentic-deployment) for two ARM64 nodes with four GPUs each. B200 and H200 support both chat and agentic workloads.
+Choose chat or agentic on B200, H200 or GB300. Both [GB300 profiles](#gb300-deployment) run on two ARM64 nodes with four GPUs each.
 
 ## Configurations
 
-|                          | B200 chat                    | H200 chat                     | B200 agentic                 | H200 agentic                 | GB300 agentic                     |
-|--------------------------|------------------------------|-------------------------------|------------------------------|------------------------------|-----------------------------------|
-| **GPU** (per worker)     | 4× B200                      | 4× H200                       | 4× B200                      | 4× H200                      | 4× GB300                          |
-| **Mode**                 | aggregated                   | aggregated                    | aggregated                   | aggregated                   | aggregated                        |
-| **Framework**            | vLLM 0.21.0                  | vLLM 0.21.0                   | vLLM 0.21.0                  | vLLM 0.21.0                  | vLLM 0.35.0                       |
-| **Precision**            | NVFP4 + FP8 KV               | FP8 + FP8 KV                  | NVFP4 + FP8 KV               | FP8 + FP8 KV                 | NVFP4 + FP8 KV                    |
-| **Context (tokens)**     | 131,072                      | 131,072                       | 131,072                      | 131,072                      | 262,144                           |
-| **Parallelism**          | TP4 + EP                     | TP4 + EP                      | TP4 + EP                     | TP4 + EP                     | TP4 + EP                          |
-| **MoE backend**          | FLASHINFER_TRTLLM            | FLASHINFER_CUTLASS (default)  | FLASHINFER_TRTLLM            | FLASHINFER_CUTLASS (default) | FLASHINFER_TRTLLM                 |
-| **Attention backend**    | FLASH_ATTN                   | FLASH_ATTN (default)          | FLASH_ATTN                   | FLASH_ATTN (default)         | FlashInfer TRT-LLM                |
-| **AllReduce backend**    | FlashInfer TRTLLM            | FlashInfer TRTLLM (default)   | FlashInfer TRTLLM            | FlashInfer TRTLLM (default)  | FlashInfer TRT-LLM                |
-| **All2All backend**      | DeepEP high-throughput       | FlashInfer NVLink one-sided   | DeepEP low-latency           | DeepEP high-throughput       | DeepEP low-latency (configured)   |
-| **Routing**              | KV-aware                     | KV-aware                      | KV-aware                     | KV-aware                     | KV router (events off)            |
-| **Speculative decoding** | MTP (DL=3)                   | MTP (DL=3)                    | MTP (DL=3)                   | MTP (DL=3)                   | BF16 MTPv2 (DL=3)                 |
+|                          | B200 chat                    | H200 chat                     | B200 agentic                 | H200 agentic                 | GB300 agentic                     | GB300 chat                            |
+|--------------------------|------------------------------|-------------------------------|------------------------------|------------------------------|-----------------------------------|---------------------------------------|
+| **GPU** (per worker)     | 4× B200                      | 4× H200                       | 4× B200                      | 4× H200                      | 4× GB300                          | 4× GB300                              |
+| **Mode**                 | aggregated                   | aggregated                    | aggregated                   | aggregated                   | aggregated                        | aggregated                            |
+| **Framework**            | vLLM 0.21.0                  | vLLM 0.21.0                   | vLLM 0.21.0                  | vLLM 0.21.0                  | vLLM 0.35.0                       | vLLM 0.35.0                           |
+| **Precision**            | NVFP4 + FP8 KV               | FP8 + FP8 KV                  | NVFP4 + FP8 KV               | FP8 + FP8 KV                 | NVFP4 + FP8 KV                    | NVFP4 + FP8 KV                        |
+| **Context (tokens)**     | 131,072                      | 131,072                       | 131,072                      | 131,072                      | 262,144                           | 262,144                               |
+| **Parallelism**          | TP4 + EP                     | TP4 + EP                      | TP4 + EP                     | TP4 + EP                     | TP4 + EP                          | TP4 + EP                              |
+| **MoE backend**          | FLASHINFER_TRTLLM            | FLASHINFER_CUTLASS (default)  | FLASHINFER_TRTLLM            | FLASHINFER_CUTLASS (default) | FLASHINFER_TRTLLM                 | FLASHINFER_TRTLLM                     |
+| **Attention backend**    | FLASH_ATTN                   | FLASH_ATTN (default)          | FLASH_ATTN                   | FLASH_ATTN (default)         | FlashInfer TRT-LLM                | FlashInfer TRT-LLM                    |
+| **AllReduce backend**    | FlashInfer TRTLLM            | FlashInfer TRTLLM (default)   | FlashInfer TRTLLM            | FlashInfer TRTLLM (default)  | FlashInfer TRT-LLM                | FlashInfer TRT-LLM                    |
+| **All2All backend**      | DeepEP high-throughput       | FlashInfer NVLink one-sided   | DeepEP low-latency           | DeepEP high-throughput       | DeepEP low-latency (configured)   | DeepEP high-throughput (configured)   |
+| **Routing**              | KV-aware                     | KV-aware                      | KV-aware                     | KV-aware                     | KV router (events off)            | KV router (events off)                |
+| **Speculative decoding** | MTP (DL=3)                   | MTP (DL=3)                    | MTP (DL=3)                   | MTP (DL=3)                   | BF16 MTPv2 (DL=3)                 | BF16 MTPv2 (DL=3)                     |
 
 ## Supported features
 
@@ -33,9 +33,9 @@ Use the [GB300 agentic profile](#gb300-agentic-deployment) for two ARM64 nodes w
 - Tool calling
 - Function calling with JSON arguments
 
-## GB300 Agentic Deployment
+## GB300 Deployment
 
-This [aggregated deployment](vllm/agg-gb300-agentic/deploy.yaml) runs Dynamo 1.8.0 with vLLM 0.35.0. Each of the two workers uses tensor parallelism across four GPUs (TP4) and expert parallelism. The manifest requests `deepep_low_latency` for all-to-all communication. The reference run used a single data-parallel rank per worker, so the results do not establish a DeepEP speedup. The NVFP4 target verifies up to three speculative tokens from the separate [BF16 MTPv2 head](https://huggingface.co/nvidia/Nemotron-3-Super-120B-A12B-BF16-MTPv2). Workers use FP8 KV cache and a 262,144-token context. The frontend uses the KV router. Workers cache prefixes locally with KV event publication off.
+The [chat](vllm/agg-gb300-chat/deploy.yaml) and [agentic](vllm/agg-gb300-agentic/deploy.yaml) deployments run Dynamo 1.8.0 with vLLM 0.35.0. Each of the two workers uses tensor parallelism across four GPUs (TP4) and expert parallelism. Chat requests `deepep_high_throughput` for all-to-all communication and agentic requests `deepep_low_latency`. With one data-parallel rank per worker, the engine can use a local path. These runs do not establish a DeepEP speedup. The NVFP4 target verifies up to three speculative tokens from the separate [BF16 MTPv2 head](https://huggingface.co/nvidia/Nemotron-3-Super-120B-A12B-BF16-MTPv2). Workers use FP8 KV cache and a 262,144-token context. The frontend uses the KV router. Workers cache prefixes locally with KV event publication off.
 
 ### Prerequisites
 
@@ -59,12 +59,18 @@ Set `storageClassName` in [model-cache.yaml](model-cache/model-cache.yaml) to a 
 ```bash
 kubectl apply -n "$NAMESPACE" -f "$BASE/model-cache/model-cache.yaml"
 bash "$BASE/gb300.sh" download
-kubectl apply -n "$NAMESPACE" -f "$BASE/vllm/agg-gb300-agentic/deploy.yaml"
-kubectl wait -n "$NAMESPACE" --for=condition=Ready dgd/nemotron-3-super-gb300-agentic --timeout=110m
-bash "$BASE/gb300.sh" smoke
 ```
 
-The smoke test forwards the operator's frontend Service to a free local port, checks model discovery and requests a chat completion. Confirm the response contains an answer before running the [agentic replay](perf/README.md#gb300-agentic-replay). Allow time for cold compilation and graph capture on both workers. The deployment disables the vLLM Omni Quack FP8 override to avoid tuning each new prompt shape during requests.
+Set `PROFILE` to `chat` or `agentic`. Deploy one workload at a time. When switching, remove the previous DGD and reuse the populated claim.
+
+```bash
+export PROFILE=chat
+kubectl apply -n "$NAMESPACE" -f "$BASE/vllm/agg-gb300-$PROFILE/deploy.yaml"
+kubectl wait -n "$NAMESPACE" --for=condition=Ready "dgd/nemotron-3-super-gb300-$PROFILE" --timeout=110m
+bash "$BASE/gb300.sh" smoke "$PROFILE"
+```
+
+The smoke test forwards the operator's frontend Service to a free local port, checks model discovery and requests a chat completion. Confirm the response contains an answer before running the [selected replay](perf/README.md#gb300-replays). Allow time for cold compilation and graph capture on both workers. The deployment disables the vLLM Omni Quack FP8 override to avoid tuning each new prompt shape during requests.
 
 ## B200 and H200 Prerequisites
 
@@ -153,8 +159,9 @@ See [`perf/README.md`](perf/README.md) for the full benchmark workflow — stagi
 | Chat (15% subset)    | H200 | 2                    | 64          | 56.07             | 404.6                   |
 | Agentic (15% subset) | H200 | 2                    | 128         | 62.94             | 851.0                   |
 | Agentic (15% subset) | GB300 | 2                   | 192         | 69.00             | 1698.86                 |
+| Chat (15% subset)    | GB300 | 2                   | 128         | 57.48             | 876.78                  |
 
-On GB300, median time to first token was 243.24 ms across 3,411 successful requests. Another 130 requests exceeded the context limit. See [GB300 benchmark details](perf/README.md#gb300-agentic-replay) for measurement conditions and error counts.
+For the GB300 agentic replay, median time to first token was 243.24 ms across 3,411 successful requests. Another 130 requests exceeded the context limit. The GB300 chat replay met both targets with median time to first token of 304.54 ms across 1,767 successful requests. See [GB300 benchmark details](perf/README.md#gb300-replays) for measurement conditions and error counts.
 
 ## Spec-dec toggle (B200)
 
@@ -178,7 +185,8 @@ recipes/nemotron-3-super/
     model-download-fp8.yaml   # Job: hf download FP8 checkpoint (H200)
     model-download-gb300.yaml  # NVFP4 target and BF16 MTPv2 head
   vllm/
-    agg-gb300-agentic/deploy.yaml  # Two TP4 workers and benchmark Service
+    agg-gb300-agentic/deploy.yaml  # Agentic TP4 workers and benchmark Service
+    agg-gb300-chat/deploy.yaml     # Chat TP4 workers and benchmark Service
     agg-b200-chat/deploy.yaml      # DGD: B200×4, NVFP4, DeepEP high-throughput
     agg-b200-agentic/deploy.yaml   # DGD: B200×4, NVFP4, DeepEP low-latency
     agg-h200-chat/deploy.yaml      # DGD: H200×4, FP8, FlashInfer NVLink one-sided, MTP spec-dec
@@ -187,4 +195,5 @@ recipes/nemotron-3-super/
     README.md                 # benchmark workflow
     perf.yaml                 # B200 and H200 replay
     gb300-agentic.yaml        # GB300 agentic replay
+    gb300-chat.yaml           # GB300 chat replay
 ```
