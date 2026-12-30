@@ -55,9 +55,12 @@ ALREADY = re.compile(r"already exists|409 Conflict|already uploaded")
 # Sparse-index propagation lag after publishing a dep — retried before failing.
 DEP_NOT_INDEXED = re.compile(r"no matching package named")
 # cargo can exit 0 after timing out on a new crate's index entry; retry a dependent
-# of a version this run staged until INDEX_LAG_BUDGET s later (lag seen: 1-13 min).
+# of a crate this run staged until INDEX_LAG_BUDGET s later (lag seen: 1-13 min).
 VERSION_NOT_INDEXED = re.compile(
     r'failed to select a version for the requirement `(?P<name>[A-Za-z0-9_-]+) = "[\^=~]?(?P<version>[^"]+)"`'
+)
+PACKAGE_NOT_INDEXED = re.compile(
+    r"no matching package named `(?P<name>[A-Za-z0-9_-]+)` found"
 )
 INDEX_LAG_BUDGET = 900
 INDEX_LAG_INTERVAL = 30
@@ -286,6 +289,27 @@ def crate_exists(raw_base: str, name: str, version: str, token: str) -> bool:
         ) from e
 
 
+def staged_dep_not_indexed(
+    out: str, alias: str, staged: dict[str, tuple[str, float]]
+) -> str | None:
+    # Name of the crate this run staged that cargo could not yet find in the
+    # `alias` index, or None if the failure is about anything else.
+    if f"location searched: `{alias}` index" not in out:
+        return None
+    lag = VERSION_NOT_INDEXED.search(out)
+    if (
+        lag
+        and "candidate versions found which didn't match" in out
+        and staged.get(lag["name"], ("", 0.0))[0] == lag["version"]
+    ):
+        return lag["name"]
+    # A crate's first-ever version: the index has no entry for the name at all.
+    missing = PACKAGE_NOT_INDEXED.search(out)
+    if missing and missing["name"] in staged:
+        return missing["name"]
+    return None
+
+
 def publish(
     manifest: str,
     alias: str,
@@ -323,15 +347,10 @@ def publish(
         if ALREADY.search(out):
             print(f"  -> {manifest}: skip (already present)")
             return "already"
-        lag = VERSION_NOT_INDEXED.search(out)
-        if (
-            lag
-            and "candidate versions found which didn't match" in out
-            and f"location searched: `{alias}` index" in out
-            and staged.get(lag["name"], ("", 0.0))[0] == lag["version"]
-        ):
-            dep = f"{lag['name']} {lag['version']}"
-            remaining = staged[lag["name"]][1] + INDEX_LAG_BUDGET - time.monotonic()
+        name = staged_dep_not_indexed(out, alias, staged)
+        if name:
+            dep = f"{name} {staged[name][0]}"
+            remaining = staged[name][1] + INDEX_LAG_BUDGET - time.monotonic()
             if remaining <= 0:
                 raise RuntimeError(
                     f"cargo publish failed for {manifest}: staged {dep} still not "

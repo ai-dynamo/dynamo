@@ -45,6 +45,25 @@ CLIENT_UNRESOLVED = unresolved(
 )
 
 
+def package_missing(dep, required_by):
+    # cargo's diagnostic when the index has no entry at all for `dep`.
+    return f"""    Updating `artifactory` index
+   Packaging {required_by} v{VERSION} (/work/lib/global/x)
+    Updating `artifactory` index
+error: failed to prepare local package for uploading
+
+Caused by:
+  no matching package named `{dep}` found
+  location searched: `artifactory` index
+  required by package `{required_by} v{VERSION} (/work/lib/global/x)`
+"""
+
+
+NEW_CRATE_MISSING = package_missing(
+    "dynamo-global-common", "dynamo-global-discovery-client"
+)
+
+
 def auth_failure(code):
     return f"""    Updating `artifactory` index
    Uploading dynamo-global-discovery-client v{VERSION} (/work/lib/global/discovery-client)
@@ -114,7 +133,6 @@ class PublishIndexLagTest(unittest.TestCase):
         self.assertEqual(calls, BUDGET // INTERVAL + 1)
 
     def test_closed_window_fails_at_once(self):
-        # A later dependent of a crate whose budget already ran out.
         staged = {"dynamo-global-common": (VERSION, 0.0)}
         result, calls, sleeps = self.run_publish(
             [COMMON_UNRESOLVED], staged, now=BUDGET + 1
@@ -135,6 +153,22 @@ class PublishIndexLagTest(unittest.TestCase):
                 self.assertIsInstance(result, RuntimeError)
                 self.assertEqual(calls, 1)
                 self.assertEqual(sleeps, [])
+
+    def test_first_staged_version_retried_until_indexed(self):
+        # The crate's first-ever version: cargo reports the package as missing.
+        staged = {"dynamo-global-common": (VERSION, 0.0)}
+        outputs = [NEW_CRATE_MISSING] * 4 + [None]
+        result, calls, sleeps = self.run_publish(outputs, staged)
+        self.assertEqual(result, "published")
+        self.assertEqual(calls, 5)
+        self.assertEqual(sleeps, [INTERVAL] * 4)
+
+    def test_missing_package_not_staged_keeps_three_attempts(self):
+        staged = {"dynamo-global-discovery-client": (VERSION, 0.0)}
+        result, calls, sleeps = self.run_publish([NEW_CRATE_MISSING], staged)
+        self.assertIsInstance(result, RuntimeError)
+        self.assertEqual(calls, 3)
+        self.assertEqual(sleeps, [15, 15])
 
     def test_auth_failure_not_retried(self):
         staged = {"dynamo-global-common": (VERSION, 0.0)}
