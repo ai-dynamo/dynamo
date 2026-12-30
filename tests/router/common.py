@@ -2403,14 +2403,21 @@ def _test_router_indexers_sync(
         # Wait for internal synchronization and ZMQ event propagation
         logger.info("Waiting for final synchronization")
         deadline = time.monotonic() + 10.0
+        prev_matched_state = None
         while True:
             state1 = json.loads(await kv_router1.dump_events())
             state2 = json.loads(await kv_router2.dump_events())
             sorted_state1 = sorted(state1, key=sort_key)
             sorted_state2 = sorted(state2, key=sort_key)
-            if sorted_state1 == sorted_state2 or time.monotonic() >= deadline:
+            if sorted_state1 == sorted_state2:
+                if prev_matched_state == sorted_state1:
+                    break
+                prev_matched_state = sorted_state1
+            else:
+                prev_matched_state = None
+            if time.monotonic() >= deadline:
                 break
-            await asyncio.sleep(0.2)
+            await asyncio.sleep(0.5)
 
         logger.info(f"Router 1 has {len(sorted_state1)} events")
         logger.info(f"Router 2 has {len(sorted_state2)} events")
@@ -3258,8 +3265,13 @@ def _test_router_decisions(
                                     and score_a > score_b
                                 ):
                                     logger.info(
-                                        f"Standalone indexer /query: {id_a}[{dp_a}]={score_a}, "
-                                        f"{id_b}[{dp_b}]={score_b}"
+                                        "Standalone indexer /query: %s[%s]=%s, %s[%s]=%s",
+                                        id_a,
+                                        dp_a,
+                                        score_a,
+                                        id_b,
+                                        dp_b,
+                                        score_b,
                                     )
                                     return
                         await asyncio.sleep(0.1)
