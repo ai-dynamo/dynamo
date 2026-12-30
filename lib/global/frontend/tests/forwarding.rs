@@ -10,16 +10,20 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::http::HeaderMap;
 use dynamo_discovery::engines::{StreamingEngineAdapter, make_echo_engine};
+use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
 use dynamo_global_common::{PoolId, PoolKey};
-use dynamo_global_frontend::{Failover, Metrics, PoolSnapshot};
+use dynamo_global_frontend::{Failover, Metrics, PoolSnapshot, Tokenizers};
 use dynamo_global_router::{
     InFlightTracker, Pool, PoolSelector, PoolTarget, RoundRobinSelector, RoutingRequest,
     SelectionCorePolicy, SelectionCoreSelector,
 };
 use dynamo_llm::http::service::service_v2::HttpService;
 use dynamo_model_card::endpoint_type::EndpointType;
+use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_preprocessor::OpenAIPreprocessor;
 use futures::StreamExt;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -27,6 +31,11 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use tracing::Level;
+use tracing_subscriber::Layer;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::LookupSpan;
 use url::Url;
 
 const MODEL: &str = "echo-model";
@@ -217,10 +226,42 @@ async fn global_frontend_failing_over(
     in_flight: Arc<InFlightTracker>,
     failover: Failover,
 ) -> GlobalFrontend {
+    global_frontend_full(pools, selector, in_flight, failover, None).await
+}
+
+/// A Global Frontend that routes round robin over `pools` and tokenizes
+/// text chat requests with `tokenizers`.
+async fn global_frontend_tokenizing(pools: Vec<Pool>, tokenizers: Tokenizers) -> GlobalFrontend {
+    let selector = Arc::new(RoundRobinSelector::new());
+    let in_flight = Arc::new(InFlightTracker::new());
+    global_frontend_full(
+        pools,
+        selector,
+        in_flight,
+        Failover::default(),
+        Some(tokenizers),
+    )
+    .await
+}
+
+async fn global_frontend_full(
+    pools: Vec<Pool>,
+    selector: Arc<dyn PoolSelector>,
+    in_flight: Arc<InFlightTracker>,
+    failover: Failover,
+    tokenizers: Option<Tokenizers>,
+) -> GlobalFrontend {
     let (sender, receiver) = watch::channel(Arc::new(PoolSnapshot::new(pools)));
     let metrics = Metrics::new(Some(REGION.to_owned()), in_flight.clone());
-    let app =
-        dynamo_global_frontend::app(receiver, selector, in_flight, client(), metrics, failover);
+    let app = dynamo_global_frontend::app(
+        receiver,
+        selector,
+        in_flight,
+        client(),
+        metrics,
+        failover,
+        tokenizers,
+    );
     serve_app(app, sender).await
 }
 
@@ -245,6 +286,7 @@ async fn frontend_with_selection_core(pools: Vec<Pool>) -> GlobalFrontend {
         client(),
         metrics,
         Failover::default(),
+        None,
     );
     serve_app(app, sender).await
 }
@@ -418,11 +460,13 @@ async fn forwards_each_route(global: &GlobalFrontend) {
     }
     let selections = "dynamo_global_frontend_overhead_selection_ms_count";
     let in_flight = "dynamo_global_frontend_inflight_requests";
-    metrics_when(&global.server.url, |metrics| {
+    let metrics = metrics_when(&global.server.url, |metrics| {
         sample(metrics, selections, &[]) == Some(4.0)
             && sample(metrics, in_flight, &[("pool", "ohio/dynamo/blue")]) == Some(0.0)
     })
     .await;
+    // Without --tokenize-model, nothing is tokenized.
+    assert!(!metrics.contains("tokenize"), "{metrics}");
 }
 
 #[tokio::test]
@@ -893,6 +937,7 @@ async fn shutdown_lets_an_open_stream_finish_then_returns() {
         client(),
         metrics,
         Failover::default(),
+        None,
     );
     let shutdown = CancellationToken::new();
     let serving = tokio::spawn(dynamo_global_frontend::serve(
@@ -1464,4 +1509,172 @@ async fn a_failure_passes_through_when_no_other_pool_is_chosen() {
         let rejected = "dynamo_global_frontend_rejected_requests_total";
         assert_eq!(sample(&metrics, rejected, &[]), None, "{blue}");
     }
+}
+
+/// The TinyLlama files of the pool frontend tests.
+const TOKENIZER_DIR: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../frontend/llm/tests/data/sample-models/TinyLlama_v1.1"
+);
+
+/// A pool frontend that records the body of each chat and completion
+/// request and answers 200.
+async fn recording_pool_frontend() -> (Server, Arc<Mutex<Vec<Bytes>>>) {
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let recorder = bodies.clone();
+    let record = axum::routing::post(move |body: Bytes| {
+        recorder.lock().unwrap().push(body);
+        async { "{}" }
+    });
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", record.clone())
+        .route("/v1/completions", record);
+    (pool_frontend(app).await, bodies)
+}
+
+#[tokio::test]
+async fn tokenizes_text_chat_like_the_pool_and_forwards_it_as_received() {
+    let (pool_frontend, bodies) = recording_pool_frontend().await;
+    let tokenizers = Tokenizers::load(&[(MODEL.to_owned(), TOKENIZER_DIR.into())], 4).unwrap();
+    let pools = vec![pool("blue", MODEL, &pool_frontend.url)];
+    let global = global_frontend_tokenizing(pools, tokenizers).await;
+
+    let text = chat(MODEL, "Explain prefix caching, <s> and 世界.", true);
+    let image = json!({"model": MODEL, "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "http://images.invalid/cat.png"}}
+    ]}]});
+    let completion = json!({"model": MODEL, "prompt": "hello"});
+    let requests = [
+        ("v1/chat/completions", &text),
+        ("v1/chat/completions", &image),
+        ("v1/completions", &completion),
+    ];
+    for (route, request) in requests {
+        let response = post(&global.server.url, route, request).await;
+        assert_eq!(response.status(), StatusCode::OK, "{route}");
+    }
+    let sent = requests.map(|(_, request)| Bytes::from(serde_json::to_vec(request).unwrap()));
+    assert_eq!(*bodies.lock().unwrap(), sent);
+
+    // The pool frontend's own preprocessing of the same text request.
+    let card = ModelDeploymentCard::load_from_disk(TOKENIZER_DIR, None).unwrap();
+    let mut request: NvCreateChatCompletionRequest = serde_json::from_value(text).unwrap();
+    request.normalize_reasoning_template_args().unwrap();
+    let (pool_request, ..) = OpenAIPreprocessor::new(card)
+        .unwrap()
+        .preprocess_request(&request, None)
+        .await
+        .unwrap();
+
+    let metrics = metrics_now(&global).await;
+    let outcomes = "dynamo_global_frontend_tokenize_requests_total";
+    let outcome = |outcome| sample(&metrics, outcomes, &[("outcome", outcome)]);
+    assert_eq!(outcome("tokenized"), Some(1.0), "{metrics}");
+    assert_eq!(outcome("media"), Some(1.0), "{metrics}");
+    for skip in ["no_tokenizer", "busy", "invalid", "token_data", "failed"] {
+        assert_eq!(outcome(skip), Some(0.0), "{skip}");
+    }
+    let tokens = "dynamo_global_frontend_input_sequence_tokens";
+    assert_eq!(
+        sample(&metrics, &format!("{tokens}_sum"), &[]),
+        Some(pool_request.token_ids.len() as f64)
+    );
+    let timed = "dynamo_global_frontend_tokenize_duration_seconds_count";
+    assert_eq!(sample(&metrics, timed, &[]), Some(1.0));
+}
+
+/// The log text that one test captures.
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LogBuffer {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+/// The DEBUG events of `target` and its modules, written to `buffer`.
+fn debug_log<S>(target: &str, buffer: &LogBuffer) -> impl Layer<S>
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+{
+    let buffer = buffer.clone();
+    tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(move || buffer.clone())
+        .with_filter(Targets::new().with_target(target, Level::DEBUG))
+}
+
+/// A copy of the TinyLlama files whose chat template rejects user content
+/// that contains `reject:`. The error text holds the content.
+fn rejecting_model_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("gfe-rejecting-model-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for entry in std::fs::read_dir(TOKENIZER_DIR).unwrap() {
+        let path = entry.unwrap().path();
+        std::fs::copy(&path, dir.join(path.file_name().unwrap())).unwrap();
+    }
+    let config = dir.join("tokenizer_config.json");
+    let mut tokenizer_config: Value =
+        serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    tokenizer_config["chat_template"] = json!(
+        "{% for message in messages %}\
+         {% if message['content'] is string and 'reject:' in message['content'] %}\
+         {{ raise_exception('rejected content: ' + message['content']) }}{% endif %}\
+         {{ '<|' + message['role'] + '|>\n' + message['content'] + '<|end|>\n' }}\
+         {% endfor %}"
+    );
+    std::fs::write(&config, serde_json::to_vec(&tokenizer_config).unwrap()).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn a_failed_tokenization_keeps_the_error_text_out_of_the_log() {
+    // The marker reaches the preprocessor error through the template.
+    const MARKER: &str = "zq-marker-7731";
+    let global_logs = LogBuffer::default();
+    let preprocessor_logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::registry()
+        .with(debug_log("dynamo_global_frontend", &global_logs))
+        .with(debug_log("dynamo_preprocessor", &preprocessor_logs));
+    // The test runtime has one thread, so the server tasks log here too.
+    let _logs = tracing::subscriber::set_default(subscriber);
+
+    let dir = rejecting_model_dir();
+    let tokenizers = Tokenizers::load(&[(MODEL.to_owned(), dir.clone())], 4).unwrap();
+    let (pool_frontend, bodies) = recording_pool_frontend().await;
+    let pools = vec![pool("blue", MODEL, &pool_frontend.url)];
+    let global = global_frontend_tokenizing(pools, tokenizers).await;
+
+    let request = chat(MODEL, &format!("reject: {MARKER}"), false);
+    let response = post(&global.server.url, "v1/chat/completions", &request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let sent = Bytes::from(serde_json::to_vec(&request).unwrap());
+    assert_eq!(*bodies.lock().unwrap(), [sent]);
+
+    let metrics = metrics_now(&global).await;
+    let outcomes = "dynamo_global_frontend_tokenize_requests_total";
+    let outcome = |outcome| sample(&metrics, outcomes, &[("outcome", outcome)]);
+    assert_eq!(outcome("failed"), Some(1.0), "{metrics}");
+    assert_eq!(outcome("tokenized"), Some(0.0), "{metrics}");
+
+    let global_logs = global_logs.text();
+    assert!(!global_logs.contains(MARKER), "{global_logs}");
+    // Not a pass condition: the pool's preprocessor logs its own render error.
+    eprintln!(
+        "dynamo_preprocessor DEBUG log holds the marker: {}",
+        preprocessor_logs.text().contains(MARKER)
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }

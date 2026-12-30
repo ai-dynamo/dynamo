@@ -8,7 +8,8 @@ SPDX-License-Identifier: Apache-2.0
 An HTTP entry point that forwards requests to configured or discovered Dynamo pool
 frontends. It reads only each request's `model` and passes the request and the
 pool's response through as they are; the pool frontend owns validation,
-preprocessing, generation, and the response format. Pool identity types live
+preprocessing, generation, and the response format. An opt-in step tokenizes
+text chat requests to measure the cost (see [Tokenization](#tokenization)). Pool identity types live
 in `dynamo-global-common`, and pool selection in `dynamo-global-router`.
 
 ```bash
@@ -327,6 +328,9 @@ leaves before the pool's response headers arrive; requests answered without a
 pool; failovers, by why the pool before could not take the request
 (`no_response`, `unavailable` or `overloaded`); time to first byte and duration
 per pool; requests in flight per pool; and the time to select a pool. With
+`--tokenize-model` it also serves `tokenize_requests_total` by `outcome`,
+`tokenize_duration_seconds`, and `input_sequence_tokens` (see
+[Tokenization](#tokenization)). With
 `--router-policy affinity` it also serves:
 
 - `overhead_affinity_store_ms`, the time each session request spent in affinity
@@ -349,6 +353,36 @@ body. Inter-token latency and token counts need the stream parsed, so they come
 from the pool frontends' own metrics. See the
 [Metrics Catalog](../../../docs/fern/pages/reference/observability/metrics-catalog.mdx#global-frontend-metrics)
 for each family.
+
+## Tokenization
+
+With `--tokenize-model <model>=<directory>`, the Global Frontend tokenizes each
+text chat request for the model with the preprocessor of the pool frontend. It
+records the outcome, the time, and the token count in `/metrics`, and forwards
+the original body. The pool tokenizes the request again. This step measures the
+cost of tokenization in the Global Frontend. Pool selection does not use the
+token IDs yet.
+
+```bash
+cargo run -p dynamo-global-frontend -- --port 8000 \
+  --pool ohio/dynamo/blue=Qwen/Qwen3-0.6B@http://127.0.0.1:8001 \
+  --tokenize-model Qwen/Qwen3-0.6B=/models/Qwen3-0.6B
+```
+
+- The directory must hold the same model files as the pool: `config.json`, the
+  tokenizer, and the chat template. The Global Frontend loads them at start,
+  and does not start if a load fails.
+- The Global Frontend tokenizes only requests to `/v1/chat/completions`. It
+  does not tokenize a request with media content or with `nvext.token_data`.
+- At most `--max-concurrent-tokenize` requests (default 32) preprocess at one
+  time. A request above the limit goes to its pool without tokenization.
+- A request that the Global Frontend cannot tokenize goes to its pool as
+  usual. The Global Frontend does not return an error for it.
+- The time to tokenize is part of the latency of each request.
+- The card comes from the local files, not from the pool. Settings that the
+  worker adds to its card, such as a custom chat template or a reasoning
+  parser, are not known to the Global Frontend. For these models the token IDs
+  can differ from the pool.
 
 ## Deployment notes
 

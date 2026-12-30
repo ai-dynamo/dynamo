@@ -5,8 +5,10 @@
 //! each request, as received, to a pool frontend chosen by its pool
 //! selector, and streams the pool's response back as sent (see [`app`]).
 //!
-//! The Global Frontend does not tokenize or validate. The pool frontend
-//! handles a forwarded request exactly as it would one sent to it directly.
+//! The Global Frontend does not validate. The pool frontend handles a
+//! forwarded request exactly as it would one sent to it directly. With
+//! [`Tokenizers`], the Global Frontend also tokenizes text chat requests to
+//! measure the cost, and forwards the original body.
 //! Selectors that weigh pool load read it from `PoolSignals`, which
 //! [`follow_relays`] or [`serve_relay_views`] fills from each pool's PoolRelay and
 //! [`measure_round_trips`] from the round trip to each region.
@@ -20,6 +22,7 @@ mod relay_receiver;
 mod relay_state;
 mod relay_views;
 mod round_trip;
+mod tokenize;
 
 pub use catalog::PoolSnapshot;
 pub use discovery::discover_pools;
@@ -31,3 +34,4 @@ pub(crate) use relay_state::RelayPoolState;
 pub use relay_views::RelayGatedPoolCatalog;
 pub(crate) use relay_views::{RelaySourceKey, RelayStreamGuard};
 pub use round_trip::measure_round_trips;
+pub use tokenize::Tokenizers;

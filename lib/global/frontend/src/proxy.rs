@@ -5,7 +5,9 @@
 //! received, to the same route on the pool frontend its selector picks, and
 //! the pool's response comes back as sent. Only the request's `model` is
 //! read; the pool frontend validates, preprocesses, and formats everything
-//! else exactly as for a request sent to it directly.
+//! else exactly as for a request sent to it directly. With
+//! `--tokenize-model`, the Global Frontend also tokenizes text chat requests
+//! to measure the cost, and forwards the original body.
 
 use std::io;
 use std::pin::pin;
@@ -39,7 +41,10 @@ use url::Url;
 
 use crate::PoolSnapshot;
 use crate::metrics::{FailoverReason, Metrics};
+use crate::tokenize::Tokenizers;
 
+/// The route whose requests `--tokenize-model` tokenizes.
+const CHAT_ROUTE: &str = "/v1/chat/completions";
 /// How long open requests may run after shutdown starts.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
@@ -50,6 +55,7 @@ struct Proxy {
     http: reqwest::Client,
     metrics: Metrics,
     failover: Failover,
+    tokenizers: Option<Tokenizers>,
 }
 
 /// How many other pools a request may try, and which status besides 503
@@ -87,6 +93,8 @@ enum Selector {
 /// timeout, because a response streams for as long as the pool generates.
 /// `/metrics` serves `metrics`. A request whose pool cannot take it goes to
 /// other pools as `failover` says, as long as nothing has reached the client.
+/// With `tokenizers`, each text chat request for one of their models is
+/// tokenized before its pool is selected.
 pub fn app(
     pools: watch::Receiver<Arc<PoolSnapshot>>,
     selector: Arc<dyn PoolSelector>,
@@ -94,6 +102,7 @@ pub fn app(
     http: reqwest::Client,
     metrics: Metrics,
     failover: Failover,
+    tokenizers: Option<Tokenizers>,
 ) -> Router {
     build_router(Proxy {
         pools,
@@ -102,6 +111,7 @@ pub fn app(
         http,
         metrics,
         failover,
+        tokenizers,
     })
 }
 
@@ -114,6 +124,7 @@ pub fn app_with_selection_core(
     http: reqwest::Client,
     metrics: Metrics,
     failover: Failover,
+    tokenizers: Option<Tokenizers>,
 ) -> Router {
     build_router(Proxy {
         pools,
@@ -122,10 +133,14 @@ pub fn app_with_selection_core(
         http,
         metrics,
         failover,
+        tokenizers,
     })
 }
 
-fn build_router(proxy: Proxy) -> Router {
+fn build_router(mut proxy: Proxy) -> Router {
+    if proxy.tokenizers.is_some() {
+        proxy.metrics = proxy.metrics.with_tokenize();
+    }
     let proxy = Arc::new(proxy);
     Router::new()
         .route("/v1/models", get(models))
@@ -236,6 +251,15 @@ async fn forward(
             StatusCode::NOT_FOUND,
             format!("model {model} is not served"),
         );
+    }
+    if let Some(tokenizers) = &proxy.tokenizers
+        && uri.path() == CHAT_ROUTE
+    {
+        let started = Instant::now();
+        match tokenizers.tokenize(&model, body.clone()).await {
+            Ok(tokens) => metrics.tokenized(started, tokens.len()),
+            Err(skip) => metrics.tokenize_skipped(skip),
+        }
     }
     remove_hop_headers(&mut headers);
     headers.remove(header::HOST);
