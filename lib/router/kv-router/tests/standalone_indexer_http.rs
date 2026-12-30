@@ -93,7 +93,7 @@ async fn bind_localhost() -> (TcpListener, std::net::SocketAddr) {
 
 /// Poll `/health` until the service responds 200 or the timeout elapses.
 async fn wait_for_health(base_url: &str) {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let url = format!("{base_url}/health");
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
     loop {
@@ -206,7 +206,7 @@ async fn query_by_hash_returns_per_instance_tier_breakdown() {
     let state = make_app_state(registry);
     let (base_url, cancel, task) = spawn_indexer_http(state).await;
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let resp = client
         .post(format!("{base_url}/query_by_hash"))
         .json(&json!({
@@ -303,7 +303,7 @@ async fn query_by_hash_isolates_routing_groups_and_ignores_legacy_tenant_id() {
     )
     .await;
     let (base_url, cancel, task) = spawn_indexer_http(make_app_state(registry)).await;
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     let legacy_only: serde_json::Value = client
         .post(format!("{base_url}/query_by_hash"))
@@ -388,7 +388,7 @@ async fn query_isolates_cache_salts() {
     let registry = registry_with_events(MODEL, ROUTING_GROUP, BLOCK_SIZE, events).await;
     let state = make_app_state(registry);
     let (base_url, cancel, task) = spawn_indexer_http(state).await;
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     for (salt, expected_worker, other_worker) in [("tenant-a", "7", "8"), ("tenant-b", "8", "7")] {
         let resp = client
@@ -441,7 +441,7 @@ async fn query_leaves_the_final_tokens_block_out_for_a_hybrid_worker() {
     let registry = registry_with_events(MODEL, ROUTING_GROUP, BLOCK_SIZE, events).await;
     let state = make_app_state(registry);
     let (base_url, cancel, task) = spawn_indexer_http(state).await;
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     let by_tokens = json!({
         "token_ids": tokens.clone(),
@@ -488,7 +488,7 @@ async fn query_by_hash_rejects_cache_salt() {
     let registry = registry_with_events(MODEL, ROUTING_GROUP, 4, Vec::new()).await;
     let state = make_app_state(registry);
     let (base_url, cancel, task) = spawn_indexer_http(state).await;
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     for cache_salt in ["tenant-a", ""] {
         let resp = client
@@ -524,7 +524,7 @@ async fn query_returns_404_for_unknown_model() {
     let state = make_app_state(registry);
     let (base_url, cancel, task) = spawn_indexer_http(state).await;
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let resp = client
         .post(format!("{base_url}/query"))
         .json(&json!({
@@ -580,7 +580,10 @@ async fn duplicate_store_warning_is_exported() {
     drop(entry);
 
     let (base_url, cancel, task) = spawn_indexer_http(state).await;
-    let body = reqwest::Client::new()
+    let body = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
         .get(format!("{base_url}/metrics"))
         .send()
         .await
@@ -677,7 +680,7 @@ async fn await_instance_cpu(
     token_ids: Vec<u32>,
     expected_cpu_tokens: u64,
 ) -> serde_json::Value {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let url = format!("{base_url}/query");
     let body = json!({
         "token_ids": token_ids,
@@ -734,7 +737,7 @@ async fn zmq_published_tiered_events_appear_in_http_query() {
     registry.signal_ready();
     let state = make_app_state(registry);
     let (base_url, server_cancel, server_task) = spawn_indexer_http(state).await;
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // Bind a PUB socket BEFORE /register so the listener finds someone to
     // subscribe to once it spawns. ZMQ's slow-joiner problem still means a

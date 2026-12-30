@@ -306,7 +306,12 @@ async fn test_metrics_prefix_default() {
             );
         }
 
-        let body = reqwest::get(format!("http://localhost:{}/metrics", port))
+        let body = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://localhost:{}/metrics", port))
+            .send()
             .await
             .unwrap()
             .text()
@@ -347,7 +352,12 @@ async fn test_metrics_prefix_custom() {
             );
         }
 
-        let body = reqwest::get(format!("http://localhost:{}/metrics", port))
+        let body = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://localhost:{}/metrics", port))
+            .send()
             .await
             .unwrap()
             .text()
@@ -383,7 +393,12 @@ async fn test_metrics_prefix_sanitized() {
             );
         }
 
-        let body = reqwest::get(format!("http://localhost:{}/metrics", port))
+        let body = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://localhost:{}/metrics", port))
+            .send()
             .await
             .unwrap()
             .text()
@@ -403,11 +418,12 @@ async fn wait_for_metrics_ready(port: u16) {
     let url = format!("http://localhost:{}/metrics", port);
     let start = tokio::time::Instant::now();
     let timeout = Duration::from_secs(5);
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
     loop {
         if start.elapsed() > timeout {
             panic!("Timed out waiting for metrics endpoint at {}", url);
         }
-        match reqwest::get(&url).await {
+        match client.get(&url).send().await {
             Ok(resp) if resp.status().is_success() => break,
             _ => tokio::time::sleep(Duration::from_millis(50)).await,
         }
@@ -445,7 +461,7 @@ async fn test_metrics_with_mock_model() {
         // Wait for service to be ready
         wait_for_metrics_ready(port).await;
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         // Create a chat completion request
         let message = dynamo_protocols::types::ChatCompletionRequestMessage::User(
@@ -549,7 +565,7 @@ async fn test_multimodal_count_metrics_exposed() {
 
         wait_for_metrics_ready(port).await;
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         // Real mixed-media request (2 images, 1 video); the mock derives the counts
         // from these inputs, so the assertions below reflect the actual request.
         let request = serde_json::json!({
@@ -656,7 +672,7 @@ async fn test_unknown_model_uses_sentinel_label() {
 
         wait_for_metrics_ready(port).await;
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let message = dynamo_protocols::types::ChatCompletionRequestMessage::User(
             dynamo_protocols::types::ChatCompletionRequestUserMessage {
                 content: dynamo_protocols::types::ChatCompletionRequestUserMessageContent::Text(
@@ -790,7 +806,7 @@ async fn assert_non_streaming_observes_metrics_before_preflight(
 
         wait_for_metrics_ready(port).await;
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let metrics_url = format!("http://localhost:{port}/metrics");
         let request_task = {
             let client = client.clone();
@@ -997,7 +1013,10 @@ fn spawn_service(
 }
 
 async fn chat_once(port: u16, model: &str) {
-    let response = reqwest::Client::new()
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
         .post(format!("http://localhost:{port}/v1/chat/completions"))
         .json(&serde_json::json!({
             "model": model,
@@ -1013,7 +1032,12 @@ async fn chat_once(port: u16, model: &str) {
 }
 
 async fn scrape(port: u16) -> String {
-    reqwest::get(format!("http://localhost:{port}/metrics"))
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("http://localhost:{port}/metrics"))
+        .send()
         .await
         .unwrap()
         .text()
@@ -1316,7 +1340,7 @@ mod integration_tests {
         // Give a bit more time for background metrics collection
         tokio::time::sleep(Duration::from_secs(5)).await;
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         // Create a chat completion request
         let message = dynamo_protocols::types::ChatCompletionRequestMessage::User(
