@@ -47,7 +47,7 @@ use a log event instead.
 **A1. Reader.** Name the alert, SLO, dashboard panel, or component that reads the metric.
 "It might be useful" is not a reader. In-repo readers include the Grafana dashboards under
 `dev/observability/grafana_dashboards/` and `deploy/observability/`, and the planner's
-queries in `components/src/dynamo/planner/monitoring/`.
+queries in `planner/src/dynamo/planner/monitoring/`.
 
 **A2. Not a query.** If PromQL over existing metrics gives the same answer, do not add the
 metric. Name the PromQL in the pull request when you rule it out.

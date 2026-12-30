@@ -200,15 +200,15 @@ areas:
   github_team: '@ai-dynamo/dynamo-planner-codeowners'
   path_globs:
   - components/src/dynamo/aisimulate/
-  - components/src/dynamo/global_planner/
-  - components/src/dynamo/global_planner/tests/
-  - components/src/dynamo/planner/
-  - components/src/dynamo/planner/config/
-  - components/src/dynamo/planner/connectors/
-  - components/src/dynamo/planner/core/
-  - components/src/dynamo/planner/monitoring/
-  - components/src/dynamo/planner/offline/
-  - components/src/dynamo/planner/tests/
+  - planner/src/dynamo/global_planner/
+  - planner/src/dynamo/global_planner/tests/
+  - planner/src/dynamo/planner/
+  - planner/src/dynamo/planner/config/
+  - planner/src/dynamo/planner/connectors/
+  - planner/src/dynamo/planner/core/
+  - planner/src/dynamo/planner/monitoring/
+  - planner/src/dynamo/planner/offline/
+  - planner/src/dynamo/planner/tests/
   - components/src/dynamo/profiler/
   - components/src/dynamo/profiler/tests/
   - components/src/dynamo/profiler/utils/
@@ -558,7 +558,7 @@ areas:
   - tests/serve/multimodal_profiles/vllm_xpu.py
   - tests/serve/test_vllm_xpu.py
 required_owners:
-- glob: components/src/dynamo/planner/connectors/clients/kubernetes_api.py
+- glob: planner/src/dynamo/planner/connectors/clients/kubernetes_api.py
   owners:
   - operator
 - glob: deploy/operator/
@@ -805,11 +805,11 @@ shared:
   owners:
   - runtime
   - diffusion
-- glob: components/src/dynamo/planner/monitoring/planner_metrics.py
+- glob: planner/src/dynamo/planner/monitoring/planner_metrics.py
   owners:
   - planner
   - observability
-- glob: components/src/dynamo/planner/monitoring/traffic_metrics.py
+- glob: planner/src/dynamo/planner/monitoring/traffic_metrics.py
   owners:
   - planner
   - observability
@@ -931,11 +931,11 @@ shared:
   owners:
   - planner
   - operator
-- glob: components/src/dynamo/planner/connectors/kubernetes.py
+- glob: planner/src/dynamo/planner/connectors/kubernetes.py
   owners:
   - planner
   - operator
-- glob: components/src/dynamo/planner/connectors/clients/kubernetes_api.py
+- glob: planner/src/dynamo/planner/connectors/clients/kubernetes_api.py
   owners:
   - planner
   - operator
@@ -1641,11 +1641,11 @@ shared:
   owners:
   - backend-trtllm
   - gms
-- glob: components/src/dynamo/planner/environment/metrics_provider/
+- glob: planner/src/dynamo/planner/environment/metrics_provider/
   owners:
   - planner
   - observability
-- glob: components/src/dynamo/planner/tests/unit/test_prometheus_traffic_provider.py
+- glob: planner/src/dynamo/planner/tests/unit/test_prometheus_traffic_provider.py
   owners:
   - planner
   - observability

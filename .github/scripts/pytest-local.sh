@@ -167,12 +167,12 @@ pytest_args+=(
 
 if [[ "${ENABLE_COVERAGE:-}" == "true" ]]; then
   echo "📊 Coverage collection enabled"
-  pytest_args+=(--cov=components/src/dynamo --cov=lib/bindings/python/src/dynamo --cov-report=)
+  pytest_args+=(--cov=components/src/dynamo --cov=planner/src/dynamo --cov=lib/bindings/python/src/dynamo --cov-report=)
   # Suffix the data file per stage: the job uploads test-results/ once
   # at the end, so stages must not overwrite each other. The nightly
   # merge globs `.coverage*` and combines whatever it finds.
   export COVERAGE_FILE="${TEST_RESULTS_DIR}/.coverage.${TEST_TYPE}"
-  export PYTHONPATH="${CONTAINER_WORKSPACE}/components/src:${CONTAINER_WORKSPACE}/lib/bindings/python/src${PYTHONPATH:+:${PYTHONPATH}}"
+  export PYTHONPATH="${CONTAINER_WORKSPACE}/components/src:${CONTAINER_WORKSPACE}/planner/src:${CONTAINER_WORKSPACE}/lib/bindings/python/src${PYTHONPATH:+:${PYTHONPATH}}"
 fi
 
 pytest_args+=(-m "${PYTEST_MARKS}")

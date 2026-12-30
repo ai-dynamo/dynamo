@@ -594,6 +594,7 @@ def test_pre_merge_gates_every_api_generator_input() -> None:
     for source_path in (
         "lib/bindings/python/src/**",
         "components/src/dynamo/**",
+        "planner/src/dynamo/**",
         "**/Cargo.toml",
         "docs/fern/pages/reference/kubernetes-api/additional-resources/api-reference-k8s.md",
         # Navigation and the operator footer are read by the tests this job

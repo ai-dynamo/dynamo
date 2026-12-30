@@ -173,7 +173,7 @@ while True:
 ```
 
 See the
-[VirtualConnector integration test](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/tests/integration/test_virtual_connector.py)
+[VirtualConnector integration test](https://github.com/ai-dynamo/dynamo/blob/main/planner/src/dynamo/planner/tests/integration/test_virtual_connector.py)
 for a complete example.
 
 ## Related Documentation

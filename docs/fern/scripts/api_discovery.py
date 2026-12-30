@@ -35,6 +35,7 @@ REPO_ROOT = SCRIPT_DIR.parent.parent.parent
 SEARCH_PATH_PARTS: tuple[tuple[str, ...], ...] = (
     ("lib", "bindings", "python", "src"),
     ("components", "src"),
+    ("planner", "src"),
 )
 
 MODULES: tuple[tuple[str, str, str], ...] = (

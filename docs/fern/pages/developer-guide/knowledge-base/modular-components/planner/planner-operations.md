@@ -104,7 +104,7 @@ Reports aggregate per-tick snapshots and use `TickInput.now_s` for timestamps, s
 `dynamo_planner_signal_unavailable{component,signal}` reports missing inputs on
 their most recent scheduled observation. After the consecutive-observation
 threshold defined by `SIGNAL_DEGRADATION_OBSERVATIONS` in
-[planner_metrics.py](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/planner/monitoring/planner_metrics.py)
+[planner_metrics.py](https://github.com/ai-dynamo/dynamo/blob/main/planner/src/dynamo/planner/monitoring/planner_metrics.py)
 is reached, the Planner logs `Planner degraded signal` and increments
 `dynamo_planner_degraded_signals_total{component,signal}` once for that episode.
 A successful observation clears the gauge and allows a later outage to produce

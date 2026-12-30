@@ -1,8 +1,10 @@
 [paths]
 dynamo =
     components/src/dynamo
+    planner/src/dynamo
     /workspace/components/src/dynamo
     $GITHUB_WORKSPACE/components/src/dynamo
+    $GITHUB_WORKSPACE/planner/src/dynamo
 dynamo_bindings =
     lib/bindings/python/src/dynamo
     /workspace/lib/bindings/python/src/dynamo

@@ -51,9 +51,9 @@ CMakeCache.txt
 *_pb2.pyi
 # Planner plugin framework: stubs are checked in so test/build environments
 # don't need grpcio-tools or a protoc step just to import the module.
-!components/src/dynamo/planner/plugins/proto/v1/plugin_pb2.py
-!components/src/dynamo/planner/plugins/proto/v1/plugin_pb2_grpc.py
-!components/src/dynamo/planner/plugins/proto/v1/plugin_pb2.pyi
+!planner/src/dynamo/planner/plugins/proto/v1/plugin_pb2.py
+!planner/src/dynamo/planner/plugins/proto/v1/plugin_pb2_grpc.py
+!planner/src/dynamo/planner/plugins/proto/v1/plugin_pb2.pyi
 *.svg
 !docs/assets/**/*.svg
 !examples/deployments/batch-gateway/batch-architecture.svg
@@ -113,6 +113,7 @@ __pycache__/
 
 # Hatch build artifact
 components/**/_version.py
+planner/**/_version.py
 
 ### Helm ###
 *.tgz

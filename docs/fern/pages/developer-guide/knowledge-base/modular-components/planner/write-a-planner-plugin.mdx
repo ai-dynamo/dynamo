@@ -22,7 +22,7 @@ Every tick runs four stages in order. A plugin serves one stage. The Planner's o
 
 Within a stage, a smaller `priority` number is more authoritative. After `constrain`, the Planner still applies the replica floors and the GPU budget to every target.
 
-The contract is `components/src/dynamo/planner/plugins/proto/v1/plugin.proto`. Any language with gRPC can serve it. The Python reference implementation is `components/src/dynamo/planner/examples/external_plugin/reference_runner.py`, which ships in the `dynamo-planner` image.
+The contract is `planner/src/dynamo/planner/plugins/proto/v1/plugin.proto`. Any language with gRPC can serve it. The Python reference implementation is `planner/src/dynamo/planner/examples/external_plugin/reference_runner.py`, which ships in the `dynamo-planner` image.
 
 ## Run the Reference Plugin
 

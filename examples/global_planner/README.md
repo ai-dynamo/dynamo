@@ -205,6 +205,6 @@ This is why planner configs and router endpoints use the full `${K8S_NAMESPACE}-
 ## Further Reading
 
 - [Global Planner Deployment Guide](../../docs/fern/pages/developer-guide/knowledge-base/modular-components/planner/global-planner-guide.md)
-- [Global Planner README](../../components/src/dynamo/global_planner/README.md)
+- [Global Planner README](../../planner/src/dynamo/global_planner/README.md)
 - [Planner Configuration Guide](../../docs/fern/pages/developer-guide/knowledge-base/modular-components/planner/planner-guide.md)
 - [Global Router README](../../components/src/dynamo/global_router/README.md)

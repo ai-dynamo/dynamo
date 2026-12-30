@@ -26,6 +26,12 @@ pytestmark = [
 nvtx_colors = pytest.importorskip("nvtx.colors")
 
 DYNAMO_SRC = Path(__file__).resolve().parents[2]
+# The planner packages have their own source root in a checkout. An installed
+# package has them under DYNAMO_SRC, and the second path does not exist there.
+DYNAMO_SOURCES = (
+    DYNAMO_SRC,
+    DYNAMO_SRC.parents[2] / "planner" / "src" / "dynamo",
+)
 COLOR_LITERAL = re.compile(
     r'_nvtx\.(?:annotate|start_range|range_decorator)\([^)]*color="([a-z_]+)"'
 )
@@ -62,7 +68,8 @@ def enabled_nvtx_utils(monkeypatch):
 def test_every_color_used_in_dynamo_resolves_without_matplotlib(enabled_nvtx_utils):
     used = {
         match.group(1)
-        for path in DYNAMO_SRC.rglob("*.py")
+        for source in DYNAMO_SOURCES
+        for path in source.rglob("*.py")
         for match in COLOR_LITERAL.finditer(path.read_text(encoding="utf-8"))
     }
     assert used, "expected NVTX color literals in the Dynamo source tree"

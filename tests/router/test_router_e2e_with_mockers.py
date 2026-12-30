@@ -92,7 +92,7 @@ ROUTER_OVERLOAD_DEBUG_DYN_LOG = (
 )
 PLANNER_PROFILE_DATA_DIR = (
     Path(__file__).resolve().parents[2]
-    / "components/src/dynamo/planner/tests/data/profiling_results/H200_TP1P_TP1D"
+    / "planner/src/dynamo/planner/tests/data/profiling_results/H200_TP1P_TP1D"
 )
 ROUTER_AIS_CONFIG = {
     "backend": "vllm",

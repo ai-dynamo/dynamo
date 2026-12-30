@@ -400,6 +400,6 @@ This keeps profiling and pool selection simple while still giving you one public
 - [Configure Planner](planner-guide.md) — Where each setting is documented, performance models, and retune
 - [DGDR Templates](../../../../recipes/kubernetes-templates/dgdr.mdx) — DGDR examples for generating per-pool configs
 - [Profiler Guide](../profiler/profiler-guide.md) — Pre-deployment profiling workflow
-- [Global Planner README](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/global_planner/README.md) — Centralized scale execution
+- [Global Planner README](https://github.com/ai-dynamo/dynamo/blob/main/planner/src/dynamo/global_planner/README.md) — Centralized scale execution
 - [Global Router README](https://github.com/ai-dynamo/dynamo/blob/main/components/src/dynamo/global_router/README.md) — Cross-pool request routing
 - [vLLM global planner example](https://github.com/ai-dynamo/dynamo/blob/main/examples/global_planner/global-planner-vllm-test.yaml) — End-to-end reference manifest

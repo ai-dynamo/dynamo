@@ -183,9 +183,15 @@ build-backend = "hatchling.build"
 [tool.hatch.build.hooks.custom]
 path = "hatch_build.py"
 
+[tool.hatch.build]
+# Both source roots hold part of the dynamo namespace package. Without this list an
+# editable install keeps only one root, because hatch keys the roots by package name.
+dev-mode-dirs = ["components/src", "planner/src"]
+
 [tool.hatch.build.targets.wheel]
 packages = [
     "components/src/dynamo",
+    "planner/src/dynamo",
 ]
 
 [tool.hatch.metadata]
@@ -438,7 +444,7 @@ select = ["E4", "E7", "E9", "F", "W605", "PLW0602"]
 # Configure it so that developers can use "go-to-definition", "hover types" and other
 # features.
 [tool.basedpyright]
-extraPaths = ["components/src", "lib/bindings/python/src"]
+extraPaths = ["components/src", "planner/src", "lib/bindings/python/src"]
 # This is for external dependencies.
 venvPath = "."
 venv = ".venv"

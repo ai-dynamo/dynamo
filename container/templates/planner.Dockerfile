@@ -77,9 +77,9 @@ RUN --mount=type=bind,source=./container/deps/requirements.planner.txt,target=/t
 # adapter, replay bridge, and unified CLI E2E tests also run here because this
 # image installs that wheel.
 COPY --chmod=664 --chown=dynamo:0 pyproject.toml /workspace/pyproject.toml
-COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/planner /workspace/components/src/dynamo/planner
+COPY --chmod=775 --chown=dynamo:0 planner/src/dynamo/planner /workspace/components/src/dynamo/planner
 COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/profiler /workspace/components/src/dynamo/profiler
-COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/global_planner /workspace/components/src/dynamo/global_planner
+COPY --chmod=775 --chown=dynamo:0 planner/src/dynamo/global_planner /workspace/components/src/dynamo/global_planner
 COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/replay/tests/test_simulation.py /workspace/components/src/dynamo/replay/tests/test_simulation.py
 COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/replay/tests/test_cross_stack_traffic.py /workspace/components/src/dynamo/replay/tests/test_cross_stack_traffic.py
 COPY --chmod=775 --chown=dynamo:0 components/src/dynamo/replay/tests/test_simulation_integration.py /workspace/components/src/dynamo/replay/tests/test_simulation_integration.py

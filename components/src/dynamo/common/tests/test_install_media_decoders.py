@@ -462,6 +462,21 @@ def test_cli_pip_args_reach_pip(sandboxed):
 # the sweep then walks every third-party package -- including files with
 # Python 2 syntax that ast.parse cannot read.
 _PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+# The planner packages have their own source root in a checkout. An installed
+# package has them under _PACKAGE_ROOT, and the second path does not exist there.
+_PACKAGE_ROOTS = (
+    _PACKAGE_ROOT,
+    _PACKAGE_ROOT.parents[2] / "planner" / "src" / "dynamo",
+)
+
+
+def _dynamo_files(pattern: str) -> list[tuple[Path, Path]]:
+    """Return (path, path relative to its dynamo package root) for each match."""
+    return [
+        (path, path.relative_to(root))
+        for root in _PACKAGE_ROOTS
+        for path in sorted(root.rglob(pattern))
+    ]
 
 
 def test_no_entrypoint_references_the_installer():
@@ -479,10 +494,10 @@ def test_no_entrypoint_references_the_installer():
     retired env switch must not come back anywhere.
     """
     offenders: list[str] = []
-    for path in sorted(_PACKAGE_ROOT.rglob("__main__.py")):
+    for path, rel in _dynamo_files("__main__.py"):
         text = path.read_text(encoding="utf-8")
         if "install_media_decoders" in text or "DYN_ENABLE_MEDIA_DECODERS" in text:
-            offenders.append(str(path.relative_to(_PACKAGE_ROOT)))
+            offenders.append(str(rel))
     assert not offenders, (
         f"{offenders} reference the media-decoder installer from an entrypoint; "
         "it must stay an explicit operator command, never wired into startup"
@@ -554,8 +569,7 @@ def test_no_production_code_calls_the_installer():
         Path("common/tests/test_install_media_decoders.py"),  # this test
     }
     offenders: list[str] = []
-    for path in sorted(_PACKAGE_ROOT.rglob("*.py")):
-        rel = path.relative_to(_PACKAGE_ROOT)
+    for path, rel in _dynamo_files("*.py"):
         if rel in allowed:
             continue
         text = path.read_text(encoding="utf-8")

@@ -71,7 +71,7 @@ sys.path.insert(0, str(_components_src))
 # __init__.py, while still allowing dynamo.planner.config.* to load normally.
 # ---------------------------------------------------------------------------
 _dynamo_path = str(_components_src / "dynamo")
-_planner_path = str(_components_src / "dynamo" / "planner")
+_planner_path = str(_repo_root() / "planner" / "src" / "dynamo" / "planner")
 
 if "dynamo" not in sys.modules:
     _dynamo_mod = types.ModuleType("dynamo")

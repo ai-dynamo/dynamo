@@ -3709,16 +3709,18 @@ class DynamoFrameworkInfo(NodeInfo):
             List of framework component module names
             Example: ['dynamo.frontend', 'dynamo.planner', 'dynamo.vllm', 'dynamo.sglang']
 
-        Note: Scans components/src/dynamo/... directory for modules with __init__.py files.
+        Note: Scans components/src/dynamo/... and planner/src/dynamo/... for modules with __init__.py files.
         """
         components: List[str] = []
 
         if not workspace_dir:
             return components
 
-        # Scan the components/src/dynamo/... Python directory for __init__.py files
-        components_path = os.path.join(workspace_dir, "components", "src", "dynamo")
-        if os.path.exists(components_path):
+        # Scan the dynamo/... Python source roots for __init__.py files
+        for source_root in ("components", "planner"):
+            components_path = os.path.join(workspace_dir, source_root, "src", "dynamo")
+            if not os.path.exists(components_path):
+                continue
             for item in os.listdir(components_path):
                 item_path = os.path.join(components_path, item)
                 if os.path.isdir(item_path):
