@@ -22,14 +22,17 @@ dgd=nemotron-3-super-gb300-agentic
 model=nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4
 tmp=$(mktemp -d)
 cleanup() {
-    if [[ -n "${forward_pid:-}" ]]; then
-        kill "$forward_pid" 2>/dev/null || true
-        wait "$forward_pid" 2>/dev/null || true
-    fi
+    local pid
+    for pid in "${forward_pid:-}" "${ready_pid:-}"; do
+        [[ -n "$pid" ]] || continue
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
     rm -rf "$tmp"
 }
 trap cleanup EXIT
 kube() { kubectl -n "$NAMESPACE" "$@"; }
+job_phase() { kube get pods -l "job-name=${1##*/}" -o jsonpath='{.items[*].status.phase}'; }
 
 run_job() {
     local JOB phase attempt
@@ -37,17 +40,35 @@ run_job() {
     echo "Created $JOB"
     # kubectl 1.30 can return "no matching resources" before the controller creates a pod.
     for ((attempt=0; attempt<60; attempt++)); do
-        phase=$(kube get pods -l "job-name=${JOB##*/}" -o jsonpath='{.items[*].status.phase}')
+        phase=$(job_phase "$JOB")
         [[ -n "$phase" ]] && break
         sleep 1
     done
     [[ -n "$phase" ]] || { echo "No pod for $JOB" >&2; return 1; }
     if [[ "$phase" != Succeeded && "$phase" != Failed ]]; then
-        kubectl wait -n "${NAMESPACE}" --for=condition=Ready pod -l "job-name=${JOB##*/}" --timeout=600s
+        # A short Job can finish before the watch sees Ready. Terminal pods never become ready again.
+        kubectl wait -n "${NAMESPACE}" --for=condition=Ready pod -l "job-name=${JOB##*/}" --timeout=600s &
+        ready_pid=$!
+        while kill -0 "$ready_pid" 2>/dev/null; do
+            phase=$(job_phase "$JOB")
+            if [[ "$phase" == Succeeded || "$phase" == Failed ]]; then
+                kill "$ready_pid" 2>/dev/null || true
+                break
+            fi
+            sleep 2
+        done
+        if ! wait "$ready_pid"; then
+            phase=$(job_phase "$JOB")
+            if [[ "$phase" != Succeeded && "$phase" != Failed ]]; then
+                echo "Readiness check failed for $JOB" >&2
+                return 1
+            fi
+        fi
+        unset ready_pid
     fi
     kubectl logs -n "${NAMESPACE}" -f "${JOB}"
     # A failed Job never sets Complete. Check the pod exit before waiting.
-    phase=$(kube get pods -l "job-name=${JOB##*/}" -o jsonpath='{.items[*].status.phase}')
+    phase=$(job_phase "$JOB")
     if [[ "$phase" == Failed ]]; then
         echo "$JOB failed" >&2
         return 1
