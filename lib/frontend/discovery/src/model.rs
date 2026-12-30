@@ -6,7 +6,7 @@
 //!
 //! Requests are routed to a WorkerSet selected by weighted random (proportional to worker count).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -24,6 +24,7 @@ use dynamo_model_card::local_model::runtime_config::{
 };
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_model_card::model_type::ModelType;
+use dynamo_model_card::readiness::{ReadinessEval, ReadinessUnit, evaluate_readiness};
 use dynamo_model_card::router_config::LoadThresholdConfig;
 use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 
@@ -73,6 +74,11 @@ pub struct ModelReadiness {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub namespaces: std::collections::BTreeMap<String, NamespaceReadiness>,
+}
+
+struct NamespaceEvaluation {
+    topology: ReadinessEval,
+    serving_ready: bool,
 }
 
 /// A generate engine and the routing metadata advertised by the same WorkerSet.
@@ -170,18 +176,35 @@ pub enum SystemOneSelectionError {
     Unavailable,
 }
 
-/// Readiness facts for one namespace, from [`Model::evaluate_namespace`].
-/// Shared by the serving gate and the `/ready` endpoint so they can't diverge.
-struct NamespaceReadinessEval {
-    ready: bool,
-    has_untyped: bool,
-    untyped_live_workers: usize,
-    present: std::collections::HashSet<dynamo_router_protocol::worker_type::WorkerType>,
-    missing: std::collections::HashSet<dynamo_router_protocol::worker_type::WorkerType>,
-    ambiguous: std::collections::HashSet<dynamo_router_protocol::worker_type::WorkerType>,
+type WorkerSetMap = HashMap<String, Arc<WorkerSet>>;
+
+/// The WorkerSet membership used for engine registration and readiness checks.
+pub struct WorkerSetReadiness<'a> {
+    model: &'a Model,
+    worker_sets: arc_swap::Guard<Arc<WorkerSetMap>>,
 }
 
-type WorkerSetMap = HashMap<String, Arc<WorkerSet>>;
+impl WorkerSetReadiness<'_> {
+    /// Check engine registration before evaluating worker availability.
+    pub fn has_registered_engine(&self, matches: fn(&WorkerSet) -> bool) -> bool {
+        self.worker_sets.values().any(|ws| matches(ws))
+    }
+
+    /// Whether a live set in a complete topology matches the serving policy.
+    pub fn is_ready(&self, matches: impl Fn(&WorkerSet) -> bool) -> bool {
+        Model::has_ready_worker_set_in(&self.worker_sets, matches, WorkerSet::live_worker_count)
+    }
+
+    /// Describe readiness for the serving policy in this membership snapshot.
+    pub fn describe(
+        &self,
+        matches: impl Fn(&WorkerSet) -> bool,
+        unservable_reason: &str,
+    ) -> ModelReadiness {
+        self.model
+            .readiness_from_snapshot(&self.worker_sets, matches, unservable_reason)
+    }
+}
 
 /// A named model backed by one or more WorkerSets.
 pub struct Model {
@@ -316,37 +339,14 @@ impl Model {
             .any(|worker_set| worker_set.is_prefill_set())
     }
 
-    /// The model types some WorkerSet has an engine for, from one load of the
-    /// WorkerSets. A type is set exactly when its `has_*_engine` check is true. This
-    /// is the one table from [`ModelType`] to engines: the catalog's per-type and
-    /// all-types questions both read it.
+    /// The model types with a registered engine across one WorkerSet snapshot.
     pub(crate) fn engine_model_types(&self) -> ModelType {
-        let mut types = ModelType::empty();
-        for worker_set in self.worker_sets.load().values() {
-            for (has_engine, model_type) in [
-                (worker_set.has_chat_engine(), ModelType::Chat),
-                (worker_set.has_completions_engine(), ModelType::Completions),
-                (worker_set.has_embeddings_engine(), ModelType::Embedding),
-                (worker_set.has_images_engine(), ModelType::Images),
-                (worker_set.has_audios_engine(), ModelType::Audios),
-                (
-                    worker_set.has_transcriptions_engine(),
-                    ModelType::Transcriptions,
-                ),
-                (worker_set.has_videos_engine(), ModelType::Videos),
-                (worker_set.has_tensor_engine(), ModelType::TensorBased),
-                (worker_set.has_realtime_engine(), ModelType::Realtime),
-                (worker_set.has_action_engine(), ModelType::Actions),
-                (worker_set.has_classify_engine(), ModelType::Classify),
-                (worker_set.has_pooling_engine(), ModelType::Pooling),
-                (worker_set.has_rerank_engine(), ModelType::Rerank),
-            ] {
-                if has_engine {
-                    types |= model_type;
-                }
-            }
-        }
-        types
+        self.worker_sets
+            .load()
+            .values()
+            .fold(ModelType::empty(), |types, worker_set| {
+                types | worker_set.engine_model_types()
+            })
     }
 
     /// Check if any WorkerSet has a chat engine.
@@ -490,7 +490,7 @@ impl Model {
     // `needs` is in DNF: a list of alternative AND-sets of required peer
     // worker types. The namespace is ready when, for every WorkerSet in it,
     // at least one alternative is fully covered by the worker types
-    // currently present (workers with worker_count > 0).
+    // currently present (WorkerSets with a positive live count).
     //
 
     /// Distinct namespaces represented by this model's WorkerSets, sorted.
@@ -509,113 +509,136 @@ impl Model {
         namespaces
     }
 
-    fn sets_in_namespace<'a>(worker_sets: &'a WorkerSetMap, namespace: &str) -> Vec<&'a WorkerSet> {
-        worker_sets
-            .values()
-            .map(Arc::as_ref)
-            .filter(|ws| ws.namespace() == namespace)
-            .collect()
+    fn worker_sets_by_namespace(worker_sets: &WorkerSetMap) -> BTreeMap<&str, Vec<&WorkerSet>> {
+        let mut namespaces = BTreeMap::<_, Vec<_>>::new();
+        for ws in worker_sets.values() {
+            namespaces
+                .entry(ws.namespace())
+                .or_default()
+                .push(ws.as_ref());
+        }
+        namespaces
     }
 
-    /// Return `(worker_type, needs)` for this WorkerSet, or `None` if the
-    /// card has no declared `worker_type`. The readiness path keeps such a
-    /// namespace not ready.
-    fn ws_type_and_needs(
-        ws: &WorkerSet,
-    ) -> Option<(
-        dynamo_router_protocol::worker_type::WorkerType,
-        Vec<Vec<dynamo_router_protocol::worker_type::WorkerType>>,
-    )> {
-        let card = ws.card();
-        card.worker_type.map(|wt| (wt, card.needs.clone()))
+    fn sample_workers<'a>(
+        wsets: &[&'a WorkerSet],
+        count_workers: impl Fn(&WorkerSet) -> usize,
+    ) -> Vec<(&'a WorkerSet, usize)> {
+        wsets.iter().map(|&ws| (ws, count_workers(ws))).collect()
     }
 
-    /// Whether the workers in the given namespace are ready to serve traffic.
-    ///
-    /// Iterates the WorkerSets sharing this namespace and checks that every
-    /// WorkerSet's `needs` (DNF) has at least one alternative fully covered
-    /// by the present worker types. Returns false for an unknown namespace or
-    /// one with no WorkerSets.
-    pub fn is_workers_ready(&self, namespace: &str) -> bool {
-        self.namespace_ready(&self.worker_sets.load(), namespace)
-    }
-
-    fn namespace_ready(&self, worker_sets: &WorkerSetMap, namespace: &str) -> bool {
-        self.evaluate_namespace(&Self::sets_in_namespace(worker_sets, namespace))
-            .ready
-    }
-
-    /// Evaluate readiness for one namespace's WorkerSets — the shared check
-    /// behind both the serving gate and the `/ready` endpoint.
-    ///
-    /// Ready when a worker is live, every registered worker type has a live
-    /// worker, and every *live* WorkerSet's `needs` DNF is satisfied; anything
-    /// absent goes in `missing`. A dead WorkerSet's needs are ignored (a live
-    /// sibling of the same type carries the same `needs`). A card without a
-    /// `worker_type` keeps the namespace not ready. Empty `wsets` is not ready.
-    fn evaluate_namespace(&self, wsets: &[&WorkerSet]) -> NamespaceReadinessEval {
-        let units = wsets
-            .iter()
-            .map(|ws| match Self::ws_type_and_needs(ws) {
-                Some((worker_type, needs)) => dynamo_model_card::readiness::ReadinessUnit {
-                    worker_type: Some(worker_type),
-                    live_count: ws.worker_count(),
-                    needs,
-                },
-                None => dynamo_model_card::readiness::ReadinessUnit {
-                    worker_type: None,
-                    live_count: ws.worker_count(),
-                    needs: Vec::new(),
-                },
+    fn evaluate_namespace<'a>(
+        workers: impl IntoIterator<Item = (&'a WorkerSet, usize)>,
+    ) -> ReadinessEval {
+        let units = workers
+            .into_iter()
+            .map(|(ws, live_count)| {
+                let card = ws.card();
+                ReadinessUnit {
+                    worker_type: card.worker_type,
+                    live_count,
+                    needs: if card.worker_type.is_some() && live_count > 0 {
+                        card.needs.clone()
+                    } else {
+                        Vec::new()
+                    },
+                }
             })
             .collect::<Vec<_>>();
-        let eval = dynamo_model_card::readiness::evaluate_readiness(&units);
-        NamespaceReadinessEval {
-            ready: eval.ready,
-            has_untyped: eval.has_untyped,
-            untyped_live_workers: eval.untyped_live_workers,
-            present: eval.present,
-            missing: eval.missing,
-            ambiguous: eval.ambiguous,
+        evaluate_readiness(&units)
+    }
+
+    fn evaluate_namespace_readiness(
+        workers: &[(&WorkerSet, usize)],
+        matches: &impl Fn(&WorkerSet) -> bool,
+    ) -> NamespaceEvaluation {
+        let topology = Self::evaluate_namespace(workers.iter().copied());
+        let serving_ready =
+            topology.ready && workers.iter().any(|&(ws, count)| count > 0 && matches(ws));
+        NamespaceEvaluation {
+            topology,
+            serving_ready,
         }
     }
 
-    /// Return the namespace identifier of the first ready set of workers (in
-    /// sorted order), or `None` if none are ready.
+    /// Whether the committed sets in this namespace form a live topology.
+    pub fn is_workers_ready(&self, namespace: &str) -> bool {
+        let worker_sets = self.worker_sets.load();
+        Self::evaluate_namespace(
+            worker_sets
+                .values()
+                .map(Arc::as_ref)
+                .filter(|ws| ws.namespace() == namespace)
+                .map(|ws| (ws, ws.live_worker_count())),
+        )
+        .ready
+    }
+
+    /// Return the namespace identifier of the first live topology in sorted order.
     pub fn first_ready_workers(&self) -> Option<String> {
         let worker_sets = self.worker_sets.load();
-        Self::sorted_namespaces(&worker_sets)
+        Self::worker_sets_by_namespace(&worker_sets)
             .into_iter()
-            .find(|ns| self.namespace_ready(&worker_sets, ns))
-            .map(str::to_string)
+            .find(|(_, wsets)| {
+                let workers = Self::sample_workers(wsets, WorkerSet::live_worker_count);
+                Self::evaluate_namespace_readiness(&workers, &|_| true).serving_ready
+            })
+            .map(|(ns, _)| ns.to_string())
     }
 
-    /// Whether at least one namespace's worker set in this model is ready to
-    /// serve traffic.
+    /// Whether any namespace has a complete live topology.
     pub fn has_ready_workers(&self) -> bool {
-        self.first_ready_workers().is_some()
+        self.has_ready_worker_set(|_| true)
     }
 
-    /// Structured per-namespace worker readiness for this model — the data
-    /// behind the `GET /v1/models/{model}/ready` observability endpoint.
-    ///
-    /// Built on the same `Self::evaluate_namespace` facts the serving gate
-    /// uses, so the reported `ready`/`missing` can never disagree with routing;
-    /// this method only layers display data (per-type counts, reason strings).
+    /// Whether the discovery counts form a complete topology for request selection.
+    pub fn has_request_ready_workers(&self) -> bool {
+        Self::has_ready_worker_set_in(&self.worker_sets.load(), |_| true, WorkerSet::worker_count)
+    }
+
+    /// Describe topology readiness independently of the inference transport.
     pub fn namespace_readiness(&self) -> ModelReadiness {
-        let mut namespaces = std::collections::BTreeMap::new();
-        let worker_sets = self.worker_sets.load();
+        self.readiness(|_| true, "no namespace has all required worker types live")
+    }
 
-        for ns in Self::sorted_namespaces(&worker_sets) {
-            let wsets = Self::sets_in_namespace(&worker_sets, ns);
+    /// Describe whether a routable set matches the serving policy, with diagnostics.
+    pub fn readiness(
+        &self,
+        matches: impl Fn(&WorkerSet) -> bool,
+        unservable_reason: &str,
+    ) -> ModelReadiness {
+        self.worker_set_readiness()
+            .describe(matches, unservable_reason)
+    }
 
-            // Authoritative readiness facts (shared with the serving gate).
-            let eval = self.evaluate_namespace(&wsets);
+    /// Pin membership across engine registration and readiness checks.
+    pub fn worker_set_readiness(&self) -> WorkerSetReadiness<'_> {
+        WorkerSetReadiness {
+            model: self,
+            worker_sets: self.worker_sets.load(),
+        }
+    }
 
-            // Display layer: per-type live-worker counts and declared `needs`.
-            let mut worker_types: std::collections::BTreeMap<String, WorkerTypeReadiness> =
-                std::collections::BTreeMap::new();
-            for ws in &wsets {
+    fn readiness_from_snapshot(
+        &self,
+        worker_sets: &WorkerSetMap,
+        matches: impl Fn(&WorkerSet) -> bool,
+        unservable_reason: &str,
+    ) -> ModelReadiness {
+        let mut namespaces = BTreeMap::new();
+        let mut has_ready_topology = false;
+        let mut ready = false;
+        for (ns, wsets) in Self::worker_sets_by_namespace(worker_sets) {
+            let workers = Self::sample_workers(&wsets, WorkerSet::live_worker_count);
+            let NamespaceEvaluation {
+                topology: eval,
+                serving_ready,
+            } = Self::evaluate_namespace_readiness(&workers, &matches);
+            has_ready_topology |= eval.ready;
+            ready |= serving_ready;
+
+            let mut worker_types = BTreeMap::<_, WorkerTypeReadiness>::new();
+            for (ws, count) in workers {
                 let card = ws.card();
                 if let Some(wt) = card.worker_type {
                     let entry = worker_types
@@ -628,7 +651,7 @@ impl Model {
                                 .map(|alt| alt.iter().map(|t| t.as_str().to_string()).collect())
                                 .collect(),
                         });
-                    entry.workers += ws.worker_count();
+                    entry.workers += count;
                 }
             }
 
@@ -677,12 +700,13 @@ impl Model {
             );
         }
 
-        let ready = namespaces.values().any(|n| n.ready);
         ModelReadiness {
             model: self.name.clone(),
             ready,
             reason: if ready {
                 None
+            } else if has_ready_topology {
+                Some(unservable_reason.to_string())
             } else {
                 Some("no namespace has all required worker types live".to_string())
             },
@@ -690,26 +714,37 @@ impl Model {
         }
     }
 
-    /// Whether this model can serve at least one inference request right now.
-    ///
-    /// Differs from [`Self::is_displayable`] in that it does **not** fall back
-    /// to prefill-only WorkerSets: requires a WorkerSet that has a serving
-    /// engine attached and workers connected.
-    /// Used by KServe gRPC `model_ready` / `server_ready` to avoid the race
-    /// where a `ModelDeploymentCard` is registered before its WorkerSet has
-    /// been wired up.
-    ///
-    /// Delegates to `Self::select_worker_set_with` so readiness reports
-    /// exactly what request routing would accept — including the namespace
-    /// completeness gate. Without that, a live decode-only WorkerSet with a
-    /// chat engine but no prefill peer would report ready while every request
-    /// was rejected.
+    /// Whether this catalog model has a live serving engine in a complete topology.
     pub fn is_ready_to_serve(&self) -> bool {
-        self.select_worker_set_with(|ws| ws.has_any_serving_engine().then_some(()))
-            .is_some()
+        self.has_ready_worker_set(WorkerSet::has_any_serving_engine)
     }
 
-    /// Whether this model should be visible in /v1/models.
+    /// Whether a live set in a complete topology matches the serving policy.
+    pub fn has_ready_worker_set(&self, matches: impl Fn(&WorkerSet) -> bool) -> bool {
+        self.worker_set_readiness().is_ready(matches)
+    }
+
+    fn has_ready_worker_set_in(
+        worker_sets: &WorkerSetMap,
+        matches: impl Fn(&WorkerSet) -> bool,
+        count_workers: impl Fn(&WorkerSet) -> usize + Copy,
+    ) -> bool {
+        match worker_sets.len() {
+            0 => false,
+            1 => worker_sets.values().next().is_some_and(|ws| {
+                Self::evaluate_namespace_readiness(&[(ws, count_workers(ws))], &matches)
+                    .serving_ready
+            }),
+            _ => Self::worker_sets_by_namespace(worker_sets)
+                .values()
+                .any(|wsets| {
+                    let workers = Self::sample_workers(wsets, count_workers);
+                    Self::evaluate_namespace_readiness(&workers, &matches).serving_ready
+                }),
+        }
+    }
+
+    /// Whether this model has workers visible in the catalog.
     pub fn is_displayable(&self) -> bool {
         let worker_sets = self.worker_sets.load();
         let any_set_has_engine = worker_sets
@@ -905,7 +940,7 @@ impl Model {
                 (ws.has_decision_engine() && (!require_compatible || supports(capabilities)))
                     .then_some(())
             },
-            WorkerSet::decision_worker_count,
+            WorkerSet::live_worker_count,
             |(), ws| self.systemone_execution_inputs(ws),
         )
         .flatten()
@@ -1160,26 +1195,32 @@ impl Model {
     {
         if worker_sets.len() == 1 {
             let ws = worker_sets.values().next()?.as_ref();
-            if !self.evaluate_namespace(&[ws]).ready || count_workers(ws) == 0 {
+            let count = count_workers(ws);
+            if count == 0 || !Self::evaluate_namespace([(ws, count)]).ready {
                 return None;
             }
             return extract(ws).map(|value| project(value, ws));
         }
-        let snapshot: Vec<&WorkerSet> = worker_sets.values().map(Arc::as_ref).collect();
+        let snapshot: Vec<_> = worker_sets
+            .values()
+            .map(Arc::as_ref)
+            .map(|ws| (ws, count_workers(ws)))
+            .collect();
 
-        // Namespaces whose worker set is complete, evaluated against the snapshot.
-        let mut namespaces: Vec<&str> = snapshot.iter().map(|ws| ws.namespace()).collect();
+        // Use the same worker counts for topology completeness and selection weights.
+        let mut namespaces: Vec<&str> = snapshot.iter().map(|(ws, _)| ws.namespace()).collect();
         namespaces.sort_unstable();
         namespaces.dedup();
         let ready_namespaces: std::collections::HashSet<&str> = namespaces
             .into_iter()
             .filter(|ns| {
-                let in_ns: Vec<&WorkerSet> = snapshot
-                    .iter()
-                    .filter(|ws| ws.namespace() == *ns)
-                    .copied()
-                    .collect();
-                self.evaluate_namespace(&in_ns).ready
+                Self::evaluate_namespace(
+                    snapshot
+                        .iter()
+                        .copied()
+                        .filter(|(ws, _)| ws.namespace() == *ns),
+                )
+                .ready
             })
             .collect();
 
@@ -1189,8 +1230,7 @@ impl Model {
         // Discovery models with count=0 have no available workers and are skipped.
         let eligible: Vec<(T, usize, &WorkerSet)> = snapshot
             .iter()
-            .filter_map(|&ws| {
-                let count = count_workers(ws);
+            .filter_map(|&(ws, count)| {
                 if count == 0 || !ready_namespaces.contains(ws.namespace()) {
                     return None;
                 }
@@ -2049,7 +2089,7 @@ mod tests {
         local.systemone_preprocessor = registered.systemone_preprocessor.clone();
         let cancellation = tokio_util::sync::CancellationToken::new();
         local.set_lifecycle_cancellation(cancellation.clone());
-        assert_eq!(local.decision_worker_count(), 1);
+        assert_eq!(local.live_worker_count(), 1);
         model.add_worker_set("local".to_string(), Arc::new(local));
         let selection = model
             .get_systemone_execution_selection(|caps| caps.max_candidates >= 2)
@@ -2108,18 +2148,18 @@ mod tests {
         admitted_tx.send(vec![1, 2]).unwrap();
         let workers = model.get_worker_set("ns-a").unwrap();
         assert_eq!(workers.worker_count(), 1);
-        assert_eq!(workers.decision_worker_count(), 1);
+        assert_eq!(workers.live_worker_count(), 1);
         admitted_tx.send(vec![2]).unwrap();
-        assert_eq!(workers.decision_worker_count(), 0);
+        assert_eq!(workers.live_worker_count(), 0);
         admitted_tx.send(vec![1]).unwrap();
-        assert_eq!(workers.decision_worker_count(), 1);
+        assert_eq!(workers.live_worker_count(), 1);
         discovered.send(vec![1, 3, 6, 9]).unwrap();
         admitted_tx.send(vec![1, 2, 6, 10]).unwrap();
-        assert_eq!(workers.decision_worker_count(), 2);
+        assert_eq!(workers.live_worker_count(), 2);
         drop(discovered);
-        assert_eq!(workers.decision_worker_count(), 0);
+        assert_eq!(workers.live_worker_count(), 0);
         drop(admitted_tx);
-        assert_eq!(workers.decision_worker_count(), 0);
+        assert_eq!(workers.live_worker_count(), 0);
         let selection = model
             .get_systemone_execution_selection(|caps| caps.max_candidates >= 2)
             .unwrap();
@@ -2505,6 +2545,47 @@ mod tests {
 
         model.remove_worker_set("dynamo:untyped");
         assert!(model.is_workers_ready("dynamo"));
+    }
+
+    #[test]
+    fn serving_readiness_uses_live_topology_and_matches_the_serving_policy() {
+        let model = Model::new("llama".to_string());
+        let (prefill, prefill_workers) = ws_with_type(
+            "pd",
+            "prefill",
+            WorkerType::Prefill,
+            vec![vec![WorkerType::Decode]],
+            vec![1],
+        );
+        let (decode, _decode_workers) = ws_serving_role(
+            "pd",
+            "decode",
+            WorkerType::Decode,
+            vec![vec![WorkerType::Prefill]],
+            vec![2],
+        );
+        model.add_worker_set("pd:prefill".to_string(), prefill.clone());
+        model.add_worker_set("pd:decode".to_string(), decode);
+
+        let chat = model.readiness(WorkerSet::has_chat_engine, "no chat engine");
+        assert!(chat.ready && model.has_ready_worker_set(WorkerSet::has_chat_engine));
+        let tensor = model.readiness(WorkerSet::has_tensor_engine, "no tensor engine");
+        assert!(!tensor.ready && !model.has_ready_worker_set(WorkerSet::has_tensor_engine));
+        assert!(tensor.namespaces["pd"].ready);
+        assert_eq!(tensor.reason.as_deref(), Some("no tensor engine"));
+
+        drop(prefill_workers);
+        assert_eq!(prefill.worker_count(), 1);
+        let unavailable = model.readiness(WorkerSet::has_chat_engine, "no chat engine");
+        assert!(!unavailable.ready && !model.has_ready_worker_set(WorkerSet::has_chat_engine));
+        assert!(model.has_request_ready_workers());
+        let namespace = &unavailable.namespaces["pd"];
+        assert!(!namespace.ready);
+        assert_eq!(namespace.worker_types["prefill"].workers, 0);
+        assert!(
+            model.get_chat_engine().is_ok(),
+            "ordinary routing still uses the discovery count"
+        );
     }
 
     // -- namespace_readiness() (GET /v1/models/{model}/ready) --

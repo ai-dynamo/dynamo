@@ -85,6 +85,10 @@ Upgrading? Pick the version you run today to see the dependency migration and th
 
   > **Migrate (Rust):** For engine aliases such as `OpenAIChatCompletionsStreamingEngine` and `OpenAICompletionsUnaryEngine`, depend on `dynamo-discovery` and import from `dynamo_discovery::types`, for example `dynamo_discovery::types::openai::chat_completions::OpenAIChatCompletionsStreamingEngine`.
 
+<span className="dynref-badge dynref-badge--red">Removed</span> **The Anthropic Messages API enablement options** ([#21298](https://github.com/ai-dynamo/dynamo/pull/21298)), deprecated since v1.8.0. The frontend no longer accepts `--enable-anthropic-api` or `--no-enable-anthropic-api`; a frontend started with either flag stops at startup with an unknown-argument error. The `DYN_ENABLE_ANTHROPIC_API` environment variable is no longer read, and `EntrypointArgs` no longer takes the `enable_anthropic_api` keyword. The Anthropic Messages API stays on by default for chat models.
+
+  > **Migrate:** Remove the flags from launch commands and the keyword from Python callers, and unset `DYN_ENABLE_ANTHROPIC_API`. No replacement setting is needed.
+
 <span className="dynref-badge dynref-badge--blue">Behavioral</span> **SGLang embedding workers apply `dimensions` on `/v1/embeddings` and require a Matryoshka model** ([#20768](https://github.com/ai-dynamo/dynamo/pull/20768)). SGLang now cuts the vector before it normalizes, so a model whose pooler normalizes returns a unit vector. A model whose config does not declare Matryoshka support now gets HTTP 400 for any `dimensions` value, including its native size.
 
   > **Migrate:** If clients send `dimensions`, check that the model declares Matryoshka support. For a model trained for Matryoshka that doesn't declare it in its config, such as Qwen3-Embedding, launch the SGLang embedding worker with `--json-model-override-args '{"is_matryoshka": true}'`. For any other model, stop sending `dimensions`.

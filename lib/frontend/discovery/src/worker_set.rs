@@ -33,7 +33,9 @@ use crate::types::{
     },
 };
 use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
-use dynamo_model_card::{decision::DecisionExecution, model_card::ModelDeploymentCard};
+use dynamo_model_card::{
+    decision::DecisionExecution, model_card::ModelDeploymentCard, model_type::ModelType,
+};
 use dynamo_preprocessor::{GenerateImageRouting, OpenAIPreprocessor};
 use dynamo_router_host::{
     EncoderRouter,
@@ -371,6 +373,31 @@ impl WorkerSet {
         &self.card
     }
 
+    /// Model types with a serving engine in this worker set.
+    pub fn engine_model_types(&self) -> ModelType {
+        let mut types = ModelType::empty();
+        for (has_engine, model_type) in [
+            (self.has_chat_engine(), ModelType::Chat),
+            (self.has_completions_engine(), ModelType::Completions),
+            (self.has_embeddings_engine(), ModelType::Embedding),
+            (self.has_images_engine(), ModelType::Images),
+            (self.has_audios_engine(), ModelType::Audios),
+            (self.has_transcriptions_engine(), ModelType::Transcriptions),
+            (self.has_videos_engine(), ModelType::Videos),
+            (self.has_tensor_engine(), ModelType::TensorBased),
+            (self.has_realtime_engine(), ModelType::Realtime),
+            (self.has_action_engine(), ModelType::Actions),
+            (self.has_classify_engine(), ModelType::Classify),
+            (self.has_pooling_engine(), ModelType::Pooling),
+            (self.has_rerank_engine(), ModelType::Rerank),
+        ] {
+            if has_engine {
+                types |= model_type;
+            }
+        }
+        types
+    }
+
     pub fn has_chat_engine(&self) -> bool {
         self.chat_engine.is_some()
     }
@@ -459,24 +486,9 @@ impl WorkerSet {
         }
     }
 
-    /// Whether this set has any engine capable of producing output for an
-    /// inference request. Single source of truth for the "is something attached
-    /// that can serve a request?" question — keep the engine-kind list here so
-    /// new modalities don't need to be added in multiple readiness predicates.
+    /// Whether this set has an engine capable of serving an inference request.
     pub fn has_any_serving_engine(&self) -> bool {
-        self.has_chat_engine()
-            || self.has_completions_engine()
-            || self.has_embeddings_engine()
-            || self.has_classify_engine()
-            || self.has_pooling_engine()
-            || self.has_rerank_engine()
-            || self.has_images_engine()
-            || self.has_tensor_engine()
-            || self.has_videos_engine()
-            || self.has_audios_engine()
-            || self.has_transcriptions_engine()
-            || self.has_realtime_engine()
-            || self.has_action_engine()
+        !self.engine_model_types().is_empty()
             || self.has_generate_engine()
             || self.has_canonical_decision_engine()
     }
@@ -566,8 +578,8 @@ impl WorkerSet {
         Some(rx.borrow().iter().copied().collect())
     }
 
-    /// Number of active workers in this set, derived from the Client's discovery watcher.
-    /// Returns 1 for in-process models (no watcher) since they always have one local worker.
+    /// Reported discovery count used for request selection weights and accounting.
+    /// An in-process set has no watcher and counts as one worker.
     pub fn worker_count(&self) -> usize {
         match &self.instance_count_rx {
             Some(rx) => rx.borrow().len(),
@@ -584,6 +596,11 @@ impl WorkerSet {
     #[cfg(any(test, feature = "testing"))]
     pub fn set_completions_engine(&mut self, engine: OpenAICompletionsStreamingEngine) {
         self.completions_engine = Some(engine);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_tensor_engine(&mut self, engine: TensorStreamingEngine) {
+        self.tensor_engine = Some(engine);
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -652,7 +669,7 @@ impl WorkerSet {
         self.decision_profile.as_ref()
     }
 
-    pub(crate) fn has_decision_engine(&self) -> bool {
+    pub fn has_decision_engine(&self) -> bool {
         match self.decision_profile() {
             Some((DecisionExecution::WorkerCanonicalV1, _)) => self.has_canonical_decision_engine(),
             Some((DecisionExecution::DynamoFrontend(_), _)) => {
@@ -662,7 +679,9 @@ impl WorkerSet {
         }
     }
 
-    pub(crate) fn decision_worker_count(&self) -> usize {
+    /// Live workers still admitted to this set. A stopped set or closed watcher
+    /// can retain its last reported discovery count.
+    pub fn live_worker_count(&self) -> usize {
         if self
             .lifecycle_cancellation
             .as_ref()
