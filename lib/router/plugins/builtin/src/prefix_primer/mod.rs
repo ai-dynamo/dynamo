@@ -9,23 +9,26 @@
 //! prefill forces redundant uncached prefill compute across workers.
 //!
 //! `prefix_primer` fingerprints each eligible request's leading [`SequenceHash`] blocks:
-//! - The first request for a cold prefix dispatches immediately as the **primer**.
-//! - Concurrent siblings sharing that prefix are queued in a prefix-keyed lane and held by
+//! - The first request for a cold prefix dispatches immediately as the **primer** in its
+//!   normal queue lane (unblocked by any held siblings).
+//! - Concurrent siblings sharing that prefix are placed in their own keyed lanes and held by
 //!   the classifier's [`DispatchGate`] until the primer finishes prefill
 //!   ([`ClassifyEvent::Responding`] or [`ClassifyEvent::Completed`]) or `max_hold_ms` elapses.
-//! - If the primer aborts before completing prefill, the next waiting sibling is promoted
-//!   immediately so the lane never stalls waiting for a timeout.
+//! - If the primer aborts before completing prefill, the gate wakes waiting siblings and
+//!   promotes whichever waiter the queue's configured policy (FCFS, LCFS, WSPT, EDF, priority,
+//!   or DRR) dispatches next, so the prefix never stalls waiting for a timeout.
 //! - Once primed, siblings wake immediately and (when `guide_to_primed_worker` is enabled)
 //!   receive a soft worker selection hint pointing to the worker that warmed the prefix.
 
 mod config;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use dynamo_kv_router::plugins::experimental::dispatch_gate::{
-    DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck,
+    DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck, LaneKey,
 };
 use dynamo_kv_router::plugins::request_classifier::*;
 use parking_lot::Mutex;
@@ -49,7 +52,6 @@ fn classifier_provider(
     }))
 }
 
-/// Register the `"prefix_primer"` request classifier.
 pub(super) fn register(
     registry: &mut RouterPluginRegistry,
 ) -> Result<(), RequestClassifierRegistryError> {
@@ -57,29 +59,47 @@ pub(super) fn register(
         .register_request_classifier(PREFIX_PRIMER_CLASSIFIER_TYPE, Arc::new(classifier_provider))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct PrefixKey(u64);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct PrefixKey {
+    scope: u64,
+    hash: u64,
+    /// Scope pinned requests to their own target worker so a primer pinned to worker A
+    /// never holds unpinned requests or requests pinned to worker B.
+    pinned_worker: Option<WorkerWithDpRank>,
+}
 
 impl PrefixKey {
-    fn from_hashes(hashes: &[SequenceHash]) -> Self {
+    fn from_hashes(
+        hashes: &[SequenceHash],
+        pinned_worker: Option<WorkerWithDpRank>,
+        scope: u64,
+    ) -> Self {
         let mut hasher = Xxh3::new();
         for &hash in hashes {
             hasher.update(&hash.to_le_bytes());
         }
-        Self(hasher.digest())
+        Self {
+            scope,
+            hash: hasher.digest(),
+            pinned_worker,
+        }
     }
+}
 
-    fn lane_name(self) -> String {
-        format!("pp:{:016x}", self.0)
-    }
+fn add_hold(now: Instant, max_hold: Duration) -> Instant {
+    now.checked_add(max_hold).unwrap_or(now)
 }
 
 #[derive(Debug)]
 enum PrefixState {
     Priming {
-        primer_request_id: String,
+        generation: u64,
+        /// `Some(id)` while a primer is running; `None` after the active primer aborts
+        /// with waiters still queued, allowing the queue's highest-priority waiter to
+        /// claim the primer slot on dispatch regardless of queue ordering (FCFS/LCFS/WSPT).
+        primer_request_id: Option<String>,
         hold_until: Instant,
-        waiters: VecDeque<String>,
+        waiters: HashSet<String>,
     },
     Warm {
         worker: WorkerWithDpRank,
@@ -87,7 +107,25 @@ enum PrefixState {
     },
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestRole {
+    WarmHit,
+    Primer {
+        generation: u64,
+    },
+    Waiter {
+        generation: u64,
+        hold_until: Instant,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TrackedRequest {
+    key: PrefixKey,
+    role: RequestRole,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
 struct PrimerStats {
     primers_started: u64,
     siblings_held: u64,
@@ -99,7 +137,11 @@ struct PrimerStats {
 
 struct State {
     prefixes: HashMap<PrefixKey, PrefixState>,
-    request_to_prefix: HashMap<String, PrefixKey>,
+    // Each prefix has exactly one index entry. Never scan the table under the gate lock.
+    priming: BTreeSet<(Instant, PrefixKey)>,
+    warm: BTreeSet<(Instant, PrefixKey)>,
+    requests: HashMap<String, TrackedRequest>,
+    next_generation: u64,
     stats: PrimerStats,
 }
 
@@ -107,41 +149,54 @@ impl State {
     fn new() -> Self {
         Self {
             prefixes: HashMap::new(),
-            request_to_prefix: HashMap::new(),
+            priming: BTreeSet::new(),
+            warm: BTreeSet::new(),
+            requests: HashMap::new(),
+            next_generation: 0,
             stats: PrimerStats::default(),
         }
     }
 
-    fn evict_if_full(&mut self, max_tracked: usize, warm_ttl: std::time::Duration, now: Instant) {
-        if self.prefixes.len() < max_tracked {
-            return;
-        }
-        // First pass: drop expired warm entries and timed-out empty priming entries.
-        self.prefixes.retain(|_, entry| match entry {
-            PrefixState::Warm { warmed_at, .. } => {
-                now.saturating_duration_since(*warmed_at) < warm_ttl
-            }
-            PrefixState::Priming {
-                hold_until,
-                waiters,
-                ..
-            } => *hold_until > now || !waiters.is_empty(),
-        });
-        if self.prefixes.len() < max_tracked {
-            return;
-        }
-        // Second pass: evict the oldest warm entry to keep memory strictly bounded.
-        let oldest_warm = self
-            .prefixes
-            .iter()
-            .filter_map(|(&key, entry)| match entry {
-                PrefixState::Warm { warmed_at, .. } => Some((key, *warmed_at)),
-                PrefixState::Priming { .. } => None,
-            })
-            .min_by_key(|&(_, warmed_at)| warmed_at)
-            .map(|(key, _)| key);
-        if let Some(key) = oldest_warm {
-            self.prefixes.remove(&key);
+    fn alloc_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.next_generation
+    }
+
+    fn remove(&mut self, key: PrefixKey) -> Option<PrefixState> {
+        let entry = self.prefixes.remove(&key)?;
+        match &entry {
+            PrefixState::Priming { hold_until, .. } => self.priming.remove(&(*hold_until, key)),
+            PrefixState::Warm { warmed_at, .. } => self.warm.remove(&(*warmed_at, key)),
+        };
+        Some(entry)
+    }
+
+    fn replace(&mut self, key: PrefixKey, entry: PrefixState) -> Option<PrefixState> {
+        let old = self.remove(key);
+        match &entry {
+            PrefixState::Priming { hold_until, .. } => self.priming.insert((*hold_until, key)),
+            PrefixState::Warm { warmed_at, .. } => self.warm.insert((*warmed_at, key)),
+        };
+        self.prefixes.insert(key, entry);
+        old
+    }
+
+    fn make_room(&mut self, now: Instant, ttl: Duration) -> bool {
+        let oldest = self.warm.first().copied();
+        let expired = oldest
+            .filter(|(at, _)| now.saturating_duration_since(*at) >= ttl)
+            .or_else(|| {
+                self.priming
+                    .first()
+                    .copied()
+                    .filter(|(until, _)| *until <= now)
+            });
+        // Evict only one entry. Expired waiters have independent deadlines and generations.
+        if let Some((_, key)) = expired.or(oldest) {
+            self.remove(key);
+            true
+        } else {
+            false
         }
     }
 }
@@ -155,19 +210,17 @@ struct Shared {
 }
 
 impl Shared {
-    fn notify(&self) {
-        if let Some(recheck) = self.recheck.get() {
-            recheck.notify();
-        }
+    fn is_bypassed_class(&self, class: &str) -> bool {
+        !self.bypass_classes.is_empty() && self.bypass_classes.contains(class)
     }
 
     fn classify_at(&self, mut request: ClassifyRequest, now: Instant) -> ClassifyRequest {
         if let Some(class) = request.policy_class()
-            && self.bypass_classes.contains(class)
+            && self.is_bypassed_class(class)
         {
             return request;
         }
-        let Some(request_id) = request.info().request_id().map(str::to_owned) else {
+        let Some(request_id) = request.info().request_id() else {
             return request;
         };
         let Some(hashes) = request.sequence_hashes() else {
@@ -178,6 +231,9 @@ impl Shared {
         }
 
         let isl_tokens = request.info().isl_tokens();
+        if isl_tokens < self.config.min_uncached_tokens {
+            return request;
+        }
         let uncached_tokens = request.scheduling_cost_tokens();
         let cached_tokens = isl_tokens.saturating_sub(uncached_tokens);
         let prefix_tokens = self
@@ -185,202 +241,238 @@ impl Shared {
             .prefix_blocks
             .saturating_mul(self.context.block_size() as usize);
 
-        // Skip short or already-cached prompts: if the radix tree already covers the prefix
-        // window, there is no cold-prefix herd to coalesce.
-        if uncached_tokens < self.config.min_uncached_tokens || cached_tokens >= prefix_tokens {
-            return request;
-        }
-
-        let key = PrefixKey::from_hashes(&hashes[..self.config.prefix_blocks]);
+        let pinned_worker = request.info().pinned_worker();
+        let key = PrefixKey::from_hashes(
+            &hashes[..self.config.prefix_blocks],
+            pinned_worker,
+            request.prefix_scope(),
+        );
         let warm_ttl = self.config.warm_ttl();
         let max_hold = self.config.max_hold();
 
         let mut state = self.state.lock();
-        state.evict_if_full(self.config.max_tracked_prefixes, warm_ttl, now);
 
-        match state.prefixes.get_mut(&key) {
-            Some(PrefixState::Warm { worker, warmed_at })
-                if now.saturating_duration_since(*warmed_at) < warm_ttl =>
-            {
-                let target = *worker;
-                state.stats.warm_hits += 1;
-                drop(state);
-                if self.config.guide_to_primed_worker && request.info().pinned_worker().is_none() {
-                    request.set_worker_selection_target(target);
-                }
+        // Predicted KV can include the active primer before it produces a token.
+        // Only an in-flight primer can override the cached-prompt bypass.
+        if let Some(PrefixState::Priming {
+            generation,
+            hold_until,
+            waiters,
+            ..
+        }) = state.prefixes.get_mut(&key)
+            && now < *hold_until
+        {
+            if waiters.len() >= self.config.max_waiters_per_prefix {
                 return request;
             }
-            Some(PrefixState::Priming {
-                hold_until,
-                waiters,
-                ..
-            }) if now < *hold_until => {
-                if waiters.len() >= self.config.max_waiters_per_prefix {
-                    return request;
-                }
-                waiters.push_back(request_id.clone());
-                state.request_to_prefix.insert(request_id, key);
-                state.stats.siblings_held += 1;
-                drop(state);
-                request.set_lane_key(&key.lane_name());
-                return request;
-            }
-            _ => {}
+            let role = RequestRole::Waiter {
+                generation: *generation,
+                hold_until: (*hold_until).min(add_hold(now, max_hold)),
+            };
+            let id = request_id.to_owned();
+            waiters.insert(id.clone());
+            state
+                .requests
+                .insert(id.clone(), TrackedRequest { key, role });
+            state.stats.siblings_held += 1;
+            drop(state);
+            request.set_lane_key(&id);
+            return request;
         }
 
-        // Cold prefix (or expired warm/timed-out priming state): elect this request as primer.
-        if state.prefixes.len() >= self.config.max_tracked_prefixes
-            && !state.prefixes.contains_key(&key)
+        // Skip already-cached prompts (or prompts with too few uncached tokens) when no
+        // primer is currently in flight: if the radix tree already covers the prefix window,
+        // there is no cold-prefix herd to coalesce. `QueueSnapshot` floors
+        // `scheduling_cost_tokens` at 1 for fully cached prompts, so treat `uncached_tokens <= 1`
+        // on a prefix-sized prompt as already cached even when `min_uncached_tokens == 0`.
+        if uncached_tokens < self.config.min_uncached_tokens
+            || cached_tokens >= prefix_tokens
+            || (uncached_tokens <= 1 && isl_tokens >= prefix_tokens)
         {
             return request;
         }
-        state.prefixes.insert(
+
+        if let Some(PrefixState::Warm { warmed_at, .. }) = state.prefixes.get(&key)
+            && now.saturating_duration_since(*warmed_at) < warm_ttl
+        {
+            state.stats.warm_hits += 1;
+            if self.config.guide_to_primed_worker && pinned_worker.is_none() {
+                // Choose the worker at dispatch so a queued request cannot keep an expired hint.
+                let id = request_id.to_owned();
+                state.requests.insert(
+                    id.clone(),
+                    TrackedRequest {
+                        key,
+                        role: RequestRole::WarmHit,
+                    },
+                );
+                drop(state);
+                request.set_lane_key(&id);
+            }
+            return request;
+        }
+
+        if state.prefixes.len() >= self.config.max_tracked_prefixes
+            && !state.prefixes.contains_key(&key)
+            && !state.make_room(now, warm_ttl)
+        {
+            return request;
+        }
+
+        // Cold prefix (or expired warm/timed-out priming state): elect this request as primer
+        // in a fresh generation. Any still-running earlier primer keeps its `Primer` role so
+        // its `Responding`/`Completed` can still warm the prefix, while earlier waiters keep
+        // their old generation + deadline and are never re-held behind the new primer.
+        let generation = state.alloc_generation();
+        state.replace(
             key,
             PrefixState::Priming {
-                primer_request_id: request_id.clone(),
-                hold_until: now + max_hold,
-                waiters: VecDeque::new(),
+                generation,
+                primer_request_id: Some(request_id.to_owned()),
+                hold_until: add_hold(now, max_hold),
+                waiters: HashSet::new(),
             },
         );
-        state.request_to_prefix.insert(request_id, key);
+        state.requests.insert(
+            request_id.to_owned(),
+            TrackedRequest {
+                key,
+                role: RequestRole::Primer { generation },
+            },
+        );
         state.stats.primers_started += 1;
         drop(state);
 
-        // Place the primer in the prefix's lane ahead of subsequent siblings so held siblings
-        // wait behind it in one lane without blocking unrelated requests.
-        request.set_lane_key(&key.lane_name());
+        // Leave the primer in its normal queue lane (no keyed lane) so held siblings can
+        // never sort ahead of an undispatched primer under LCFS, WSPT, or priority queues.
         request
     }
 
     fn on_event_at(&self, event: ClassifyEvent, now: Instant) {
-        let should_notify = match event {
+        let lanes = match event {
             ClassifyEvent::Responding { request_id, worker }
             | ClassifyEvent::Completed {
                 request_id, worker, ..
             } => self.mark_warm(&request_id, worker, now),
-            ClassifyEvent::Aborted { request_id, .. } => self.handle_abort(&request_id, now),
-            ClassifyEvent::Sent { .. } => false,
-            _ => false,
+            ClassifyEvent::Aborted { request_id, .. } => self.handle_abort(&request_id),
+            _ => return,
         };
-        if should_notify {
-            self.notify();
+        if let Some(recheck) = self.recheck.get() {
+            recheck.notify_lanes(&lanes);
         }
     }
 
-    fn mark_warm(&self, request_id: &str, worker: WorkerWithDpRank, now: Instant) -> bool {
-        let state = &mut *self.state.lock();
-        let Some(key) = state.request_to_prefix.remove(request_id) else {
-            return false;
+    fn mark_warm(&self, request_id: &str, worker: WorkerWithDpRank, now: Instant) -> Vec<LaneKey> {
+        let mut state = self.state.lock();
+        let Some(tracked) = state.requests.remove(request_id) else {
+            return Vec::new();
         };
-        let Some(entry) = state.prefixes.get_mut(&key) else {
-            return false;
-        };
-        match entry {
-            PrefixState::Priming {
-                primer_request_id,
-                waiters,
-                ..
-            } if primer_request_id == request_id => {
-                let had_waiters = !waiters.is_empty();
-                *entry = PrefixState::Warm {
-                    worker,
-                    warmed_at: now,
-                };
-                state.stats.prefixes_warmed += 1;
-                tracing::debug!(
-                    target: "prefix_primer",
-                    primers_started = state.stats.primers_started,
-                    siblings_held = state.stats.siblings_held,
-                    prefixes_warmed = state.stats.prefixes_warmed,
-                    primers_aborted = state.stats.primers_aborted,
-                    hold_timeouts = state.stats.hold_timeouts,
-                    warm_hits = state.stats.warm_hits,
-                    "prefix primed"
-                );
-                had_waiters
-            }
-            PrefixState::Priming { waiters, .. } => {
-                waiters.retain(|id| id != request_id);
-                false
-            }
-            PrefixState::Warm { warmed_at, .. } => {
-                *warmed_at = now;
-                false
-            }
+        if !matches!(tracked.role, RequestRole::Primer { .. })
+            || !state.prefixes.contains_key(&tracked.key)
+        {
+            return Vec::new();
         }
+        // Any generation can finish first. Renew the worker and timestamp together.
+        let old = state.replace(
+            tracked.key,
+            PrefixState::Warm {
+                worker,
+                warmed_at: now,
+            },
+        );
+        let Some(PrefixState::Priming { waiters, .. }) = old else {
+            return Vec::new();
+        };
+        state.stats.prefixes_warmed += 1;
+        let stats = state.stats;
+        drop(state);
+        tracing::debug!(target: "prefix_primer", ?stats, "prefix primed");
+        waiters.iter().map(|id| LaneKey::new(id)).collect()
     }
 
-    fn handle_abort(&self, request_id: &str, now: Instant) -> bool {
+    fn handle_abort(&self, request_id: &str) -> Vec<LaneKey> {
         let state = &mut *self.state.lock();
-        let Some(key) = state.request_to_prefix.remove(request_id) else {
-            return false;
+        let Some(tracked) = state.requests.remove(request_id) else {
+            return Vec::new();
         };
         let mut remove_entry = false;
-        let mut wake = false;
-        if let Some(entry) = state.prefixes.get_mut(&key) {
-            match entry {
-                PrefixState::Priming {
-                    primer_request_id,
-                    hold_until,
-                    waiters,
-                } if primer_request_id == request_id => {
+        let mut wake = Vec::new();
+        if let Some(PrefixState::Priming {
+            generation,
+            primer_request_id,
+            waiters,
+            ..
+        }) = state.prefixes.get_mut(&tracked.key)
+        {
+            match tracked.role {
+                RequestRole::Primer {
+                    generation: req_gen,
+                } if *generation == req_gen && primer_request_id.as_deref() == Some(request_id) => {
                     state.stats.primers_aborted += 1;
-                    if let Some(next_primer) = waiters.pop_front() {
-                        *primer_request_id = next_primer;
-                        *hold_until = now + self.config.max_hold();
-                        wake = true;
+                    if waiters.is_empty() {
+                        remove_entry = true;
                     } else {
+                        // Defer choosing the replacement primer to `dispatched_at` so the
+                        // queue's own ordering (FCFS/LCFS/WSPT/EDF/priority/DRR) picks the
+                        // next primer without head-of-line blocking.
+                        *primer_request_id = None;
+                        wake = waiters.iter().map(|id| LaneKey::new(id)).collect();
+                    }
+                }
+                RequestRole::Waiter {
+                    generation: req_gen,
+                    ..
+                } if *generation == req_gen => {
+                    waiters.remove(request_id);
+                    if primer_request_id.is_none() && waiters.is_empty() {
                         remove_entry = true;
                     }
                 }
-                PrefixState::Priming { waiters, .. } => {
-                    waiters.retain(|id| id != request_id);
-                }
-                PrefixState::Warm { .. } => {}
+                _ => {}
             }
         }
         if remove_entry {
-            state.prefixes.remove(&key);
+            state.remove(tracked.key);
         }
         wake
     }
 
     fn check_at(&self, head: &DispatchHead<'_>, now: Instant) -> DispatchDecision {
+        if self.is_bypassed_class(head.policy_class()) {
+            return DispatchDecision::go(None);
+        }
         let Some(request_id) = head.info().request_id() else {
             return DispatchDecision::go(None);
         };
         let state = self.state.lock();
-        let Some(&key) = state.request_to_prefix.get(request_id) else {
+        let Some(&tracked) = state.requests.get(request_id) else {
             return DispatchDecision::go(None);
         };
-        match state.prefixes.get(&key) {
-            Some(PrefixState::Priming {
-                primer_request_id,
-                hold_until,
-                ..
-            }) => {
-                if primer_request_id == request_id {
-                    return DispatchDecision::go(None);
-                }
-                if now < *hold_until {
-                    return DispatchDecision::Hold {
-                        until: Some(*hold_until),
-                    };
-                }
-                // Hold deadline elapsed: allow the sibling to proceed rather than starving.
-                DispatchDecision::go(None)
+        let entry = state.prefixes.get(&tracked.key);
+        match (tracked.role, entry) {
+            (
+                RequestRole::Waiter {
+                    generation,
+                    hold_until,
+                },
+                Some(PrefixState::Priming {
+                    generation: current,
+                    primer_request_id: Some(_),
+                    ..
+                }),
+            ) if *current == generation && now < hold_until => DispatchDecision::Hold {
+                until: Some(hold_until),
+            },
+            (
+                RequestRole::Waiter { .. } | RequestRole::WarmHit,
+                Some(PrefixState::Warm { worker, warmed_at }),
+            ) if self.config.guide_to_primed_worker
+                && head.info().pinned_worker().is_none()
+                && now.saturating_duration_since(*warmed_at) < self.config.warm_ttl() =>
+            {
+                DispatchDecision::go(Some(*worker))
             }
-            Some(PrefixState::Warm { worker, .. }) => {
-                let target = if self.config.guide_to_primed_worker
-                    && head.info().pinned_worker().is_none()
-                {
-                    Some(*worker)
-                } else {
-                    None
-                };
-                DispatchDecision::go(target)
-            }
-            None => DispatchDecision::go(None),
+            _ => DispatchDecision::go(None),
         }
     }
 
@@ -388,37 +480,75 @@ impl Shared {
         let Some(request_id) = head.info().request_id() else {
             return;
         };
+        let bypassed = self.is_bypassed_class(head.policy_class());
         let state = &mut *self.state.lock();
-        let Some(&key) = state.request_to_prefix.get(request_id) else {
+        let Some(&tracked) = state.requests.get(request_id) else {
             return;
         };
-        let mut remove_request = false;
+        if matches!(tracked.role, RequestRole::WarmHit) {
+            state.requests.remove(request_id);
+            return;
+        }
+        let RequestRole::Waiter {
+            generation,
+            hold_until: waiter_hold_until,
+        } = tracked.role
+        else {
+            // Active primers remain tracked until Responding/Completed/Aborted.
+            return;
+        };
+
+        let mut promoted = false;
         let mut timed_out = false;
-        if let Some(entry) = state.prefixes.get_mut(&key) {
+        let mut remove_entry = false;
+
+        if let Some(entry) = state.prefixes.get_mut(&tracked.key) {
             match entry {
                 PrefixState::Priming {
+                    generation: cur_gen,
                     primer_request_id,
                     hold_until,
                     waiters,
-                } => {
-                    if primer_request_id != request_id {
-                        waiters.retain(|id| id != request_id);
-                        remove_request = true;
-                        if now >= *hold_until {
+                } if *cur_gen == generation => {
+                    waiters.remove(request_id);
+                    if !bypassed && primer_request_id.is_none() && now < *hold_until {
+                        *primer_request_id = Some(request_id.to_owned());
+                        state.priming.remove(&(*hold_until, tracked.key));
+                        *hold_until = add_hold(now, self.config.max_hold());
+                        state.priming.insert((*hold_until, tracked.key));
+                        promoted = true;
+                    } else {
+                        if !bypassed && now >= waiter_hold_until {
                             timed_out = true;
+                        }
+                        if primer_request_id.is_none() && waiters.is_empty() {
+                            remove_entry = true;
                         }
                     }
                 }
-                PrefixState::Warm { .. } => {
-                    remove_request = true;
+                PrefixState::Priming { .. } => {
+                    if !bypassed && now >= waiter_hold_until {
+                        timed_out = true;
+                    }
                 }
+                PrefixState::Warm { .. } => {}
             }
+        } else if !bypassed && now >= waiter_hold_until {
+            timed_out = true;
+        }
+
+        if remove_entry {
+            state.remove(tracked.key);
         }
         if timed_out {
             state.stats.hold_timeouts += 1;
         }
-        if remove_request {
-            state.request_to_prefix.remove(request_id);
+        if promoted {
+            if let Some(record) = state.requests.get_mut(request_id) {
+                record.role = RequestRole::Primer { generation };
+            }
+        } else {
+            state.requests.remove(request_id);
         }
     }
 }
@@ -430,6 +560,25 @@ struct PrefixPrimerGate {
 impl DispatchGate for PrefixPrimerGate {
     fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
         self.shared.check_at(head, Instant::now())
+    }
+
+    fn target_expires_at(
+        &self,
+        head: &DispatchHead<'_>,
+        target: WorkerWithDpRank,
+    ) -> Option<Instant> {
+        let state = self.shared.state.lock();
+        let entry = state
+            .requests
+            .get(head.info().request_id()?)
+            .and_then(|tracked| state.prefixes.get(&tracked.key));
+        match entry {
+            Some(PrefixState::Warm { worker, warmed_at }) if *worker == target => {
+                warmed_at.checked_add(self.shared.config.warm_ttl())
+            }
+            // The target changed between checking the gate and finding it busy.
+            _ => Some(Instant::now()),
+        }
     }
 
     fn dispatched(&self, head: &DispatchHead<'_>, _target: Option<WorkerWithDpRank>) {
@@ -463,6 +612,10 @@ impl PrefixPrimerClassifier {
 
 #[async_trait]
 impl RequestClassifier for PrefixPrimerClassifier {
+    fn required_request_inputs(&self) -> RequestInputs {
+        RequestInputs::REUSABLE_PREFIX
+    }
+
     fn classify(
         &mut self,
         request: ClassifyRequest,
@@ -495,6 +648,10 @@ mod tests {
         worker_id: 1,
         dp_rank: 0,
     };
+    const WORKER_B: WorkerWithDpRank = WorkerWithDpRank {
+        worker_id: 2,
+        dp_rank: 0,
+    };
 
     fn hashes(seed: u64, len: usize) -> Vec<SequenceHash> {
         (0..len as u64).map(|i| seed * 1_000 + i).collect()
@@ -502,6 +659,15 @@ mod tests {
 
     fn head<'a>(request_id: &'a str, isl: usize, now: Instant) -> DispatchHead<'a> {
         DispatchHead::new(Some(request_id), None, isl, None, "default", now)
+    }
+
+    fn head_in_class<'a>(
+        request_id: &'a str,
+        class: &'a str,
+        isl: usize,
+        now: Instant,
+    ) -> DispatchHead<'a> {
+        DispatchHead::new(Some(request_id), None, isl, None, class, now)
     }
 
     #[test]
@@ -562,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn primer_abort_promotes_next_waiter_immediately() {
+    fn primer_abort_promotes_dispatched_waiter_and_keeps_remaining_waiters_held() {
         let now = Instant::now();
         let config = PrefixPrimerConfig {
             prefix_blocks: 4,
@@ -598,7 +764,8 @@ mod tests {
             DispatchDecision::Hold { .. }
         ));
 
-        // Abort primer r1 -> r2 promoted to primer immediately, r3 stays held behind r2.
+        // Abort primer r1 -> gate wakes; whichever waiter the queue dispatches next (for
+        // example r3 under LCFS) claims the primer slot in `dispatched_at`, and r2 stays held.
         let t1 = now + Duration::from_millis(20);
         classifier.shared.on_event_at(
             ClassifyEvent::Aborted {
@@ -610,17 +777,18 @@ mod tests {
         );
         assert_eq!(wakes.load(Ordering::SeqCst), 1);
         assert_eq!(
-            classifier.shared.check_at(&head("r2", 1_024, now), t1),
+            classifier.shared.check_at(&head("r3", 1_024, now), t1),
             DispatchDecision::go(None)
         );
+        classifier.shared.dispatched_at(&head("r3", 1_024, now), t1);
         assert!(matches!(
-            classifier.shared.check_at(&head("r3", 1_024, now), t1),
+            classifier.shared.check_at(&head("r2", 1_024, now), t1),
             DispatchDecision::Hold { .. }
         ));
     }
 
     #[test]
-    fn bypasses_already_cached_prompts_and_bypass_classes() {
+    fn bypasses_already_cached_prompts_and_bypass_classes_including_default_class() {
         let now = Instant::now();
         let config = PrefixPrimerConfig {
             prefix_blocks: 4,
@@ -638,7 +806,7 @@ mod tests {
             now,
         );
 
-        // Request with interactive class bypasses holding.
+        // Request with explicit interactive class bypasses in classify_at.
         let mut inter =
             classify_request_with_hashes(1_024, 0, Some("r_inter"), None, None, Some(&h));
         inter.set_policy_class("interactive");
@@ -646,20 +814,72 @@ mod tests {
         assert_eq!(
             classifier
                 .shared
-                .check_at(&head("r_inter", 1_024, now), now),
+                .check_at(&head_in_class("r_inter", "interactive", 1_024, now), now),
             DispatchDecision::go(None)
         );
 
-        // Request whose radix-tree initial_cached_tokens already covers prefix_blocks * block_size bypasses.
-        let cached =
-            classify_request_with_hashes(1_024, 512, Some("r_cached"), None, None, Some(&h));
-        let _cached = classifier.shared.classify_at(cached, now);
+        // Request without a class header that lands in default_policy_class="interactive"
+        // must still bypass holding in check_at and clean up in dispatched_at.
+        let unheadered =
+            classify_request_with_hashes(1_024, 0, Some("r_default_inter"), None, None, Some(&h));
+        let _unheadered = classifier.shared.classify_at(unheadered, now);
+        let default_head = head_in_class("r_default_inter", "interactive", 1_024, now);
+        assert_eq!(
+            classifier.shared.check_at(&default_head, now),
+            DispatchDecision::go(None)
+        );
+        classifier.shared.dispatched_at(&default_head, now);
+        {
+            let state = classifier.shared.state.lock();
+            assert!(!state.requests.contains_key("r_default_inter"));
+            assert_eq!(state.stats.hold_timeouts, 0);
+        }
+
+        // Already-cached prefix (not currently priming) neither starts a primer nor holds
+        // subsequent arrivals.
+        let h_cached = hashes(4, 8);
+        let _cached_first = classifier.shared.classify_at(
+            classify_request_with_hashes(
+                1_024,
+                512,
+                Some("r_cached_1"),
+                None,
+                None,
+                Some(&h_cached),
+            ),
+            now,
+        );
+        let _cached_second = classifier.shared.classify_at(
+            classify_request_with_hashes(
+                1_024,
+                512,
+                Some("r_cached_2"),
+                None,
+                None,
+                Some(&h_cached),
+            ),
+            now,
+        );
         assert_eq!(
             classifier
                 .shared
-                .check_at(&head("r_cached", 1_024, now), now),
+                .check_at(&head("r_cached_2", 1_024, now), now),
             DispatchDecision::go(None)
         );
+
+        // Conversely, while a cold primer IS actively in flight, a sibling that reports
+        // speculative/predicted cached tokens (e.g., approximate indexer or predicted TTL)
+        // still coalesces behind the active primer until Responding.
+        let _speculative_sib = classifier.shared.classify_at(
+            classify_request_with_hashes(1_024, 1_024, Some("r_spec_sib"), None, None, Some(&h)),
+            now,
+        );
+        assert!(matches!(
+            classifier
+                .shared
+                .check_at(&head("r_spec_sib", 1_024, now), now),
+            DispatchDecision::Hold { .. }
+        ));
     }
 
     #[test]
@@ -700,7 +920,8 @@ mod tests {
             DispatchDecision::go(None)
         );
 
-        // Warm prefix 1 and fill prefix 2; after warm_ttl expires, prefix 3 evicts prefix 1.
+        // Warm prefix 1 and fill prefix 2; after warm_ttl expires and p2's hold elapses
+        // with no waiters, prefix 3 must evict the expired entries and be tracked itself.
         classifier.shared.on_event_at(
             ClassifyEvent::Responding {
                 request_id: "p1".to_owned(),
@@ -719,7 +940,303 @@ mod tests {
             classify_request_with_hashes(1_024, 0, Some("p3"), None, None, Some(&h3)),
             t_later,
         );
-        assert!(classifier.shared.state.lock().prefixes.len() <= 2);
+        let state = classifier.shared.state.lock();
+        let k1 = PrefixKey::from_hashes(&h1[..4], None, 0);
+        let k3 = PrefixKey::from_hashes(&h3[..4], None, 0);
+        assert!(!state.prefixes.contains_key(&k1));
+        assert!(state.prefixes.contains_key(&k3));
+        assert_eq!(state.prefixes.len(), 2);
+        assert_eq!(state.priming.len() + state.warm.len(), state.prefixes.len());
+    }
+
+    #[test]
+    fn warm_hit_at_max_tracked_prefixes_one_does_not_self_evict() {
+        let now = Instant::now();
+        let config = PrefixPrimerConfig {
+            prefix_blocks: 4,
+            min_uncached_tokens: 256,
+            warm_ttl_secs: 30.0,
+            max_tracked_prefixes: 1,
+            guide_to_primed_worker: true,
+            ..Default::default()
+        };
+        let classifier =
+            PrefixPrimerClassifier::new(config, RequestClassifierContext::new(64, Vec::new));
+
+        let h1 = hashes(10, 8);
+        let _p1 = classifier.shared.classify_at(
+            classify_request_with_hashes(1_024, 0, Some("p1"), None, None, Some(&h1)),
+            now,
+        );
+        classifier.shared.on_event_at(
+            ClassifyEvent::Responding {
+                request_id: "p1".to_owned(),
+                worker: WORKER_A,
+            },
+            now + Duration::from_millis(100),
+        );
+
+        let t2 = now + Duration::from_secs(1);
+        let _r2 = classifier.shared.classify_at(
+            classify_request_with_hashes(1_024, 0, Some("r2"), None, None, Some(&h1)),
+            t2,
+        );
+        let _r3 = classifier.shared.classify_at(
+            classify_request_with_hashes(1_024, 0, Some("r3"), None, None, Some(&h1)),
+            t2,
+        );
+        // Both r2 and r3 hit the existing warm entry rather than evicting it and re-priming.
+        assert_eq!(
+            classifier.shared.check_at(&head("r2", 1_024, t2), t2),
+            DispatchDecision::go(Some(WORKER_A))
+        );
+        assert_eq!(
+            classifier
+                .shared
+                .check_at(&head("r3", 1_024, t2), t2 + Duration::from_secs(31)),
+            DispatchDecision::go(None)
+        );
+        assert_eq!(classifier.shared.state.lock().stats.warm_hits, 2);
+        assert_eq!(classifier.shared.state.lock().stats.primers_started, 1);
+        let _cached = classifier.shared.classify_at(
+            classify_request_with_hashes(16_384, 15_360, Some("cached"), None, None, Some(&h1)),
+            t2,
+        );
+        assert!(
+            !classifier
+                .shared
+                .state
+                .lock()
+                .requests
+                .contains_key("cached")
+        );
+        assert_eq!(
+            classifier.shared.check_at(&head("cached", 16_384, t2), t2),
+            DispatchDecision::go(None)
+        );
+    }
+
+    #[test]
+    fn expired_primer_reelection_keeps_old_waiters_released_and_preserves_old_primer_warm_signal() {
+        let now = Instant::now();
+        let config = PrefixPrimerConfig {
+            prefix_blocks: 4,
+            min_uncached_tokens: 256,
+            max_hold_ms: 2_500,
+            warm_ttl_secs: 30.0,
+            guide_to_primed_worker: true,
+            ..Default::default()
+        };
+        let classifier =
+            PrefixPrimerClassifier::new(config, RequestClassifierContext::new(64, Vec::new));
+        let gate = classifier.dispatch_gate().unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        gate.attach(DispatchRecheck::new(Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        let h = hashes(55, 8);
+        let _p1 = classifier.shared.classify_at(
+            classify_request_with_hashes(1_024, 0, Some("p1"), None, None, Some(&h)),
+            now,
+        );
+        let _w1 = classifier.shared.classify_at(
+            classify_request_with_hashes(1_024, 0, Some("w1"), None, None, Some(&h)),
+            now,
+        );
+
+        // After p1's hold_until elapses, s2 re-elects as generation-2 primer and s3 waits on s2.
+        let t_reelect = now + Duration::from_secs(3);
+        let _s2 = classifier.shared.classify_at(
+            classify_request_with_hashes(1_024, 0, Some("s2"), None, None, Some(&h)),
+            t_reelect,
+        );
+        let _s3 = classifier.shared.classify_at(
+            classify_request_with_hashes(1_024, 0, Some("s3"), None, None, Some(&h)),
+            t_reelect,
+        );
+
+        // Generation-1 waiter w1 must NOT be re-held behind generation-2 primer s2.
+        assert_eq!(
+            classifier
+                .shared
+                .check_at(&head("w1", 1_024, now), t_reelect),
+            DispatchDecision::go(None)
+        );
+        classifier
+            .shared
+            .dispatched_at(&head("w1", 1_024, now), t_reelect);
+        assert!(!classifier.shared.state.lock().requests.contains_key("w1"));
+
+        // Generation-2 waiter s3 IS held behind s2.
+        assert!(matches!(
+            classifier
+                .shared
+                .check_at(&head("s3", 1_024, t_reelect), t_reelect),
+            DispatchDecision::Hold { .. }
+        ));
+
+        // When original primer p1 finally responds, it still warms the prefix and wakes s3!
+        let t_warm = now + Duration::from_secs(4);
+        classifier.shared.on_event_at(
+            ClassifyEvent::Responding {
+                request_id: "p1".to_owned(),
+                worker: WORKER_A,
+            },
+            t_warm,
+        );
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            classifier
+                .shared
+                .check_at(&head("s3", 1_024, t_reelect), t_warm),
+            DispatchDecision::go(Some(WORKER_A))
+        );
+
+        // A late completion after A's TTL must renew B, never revive A's affinity.
+        let later = t_warm + Duration::from_secs(31);
+        classifier.shared.on_event_at(
+            ClassifyEvent::Completed {
+                request_id: "s2".to_owned(),
+                worker: WORKER_B,
+                context_tokens: None,
+            },
+            later,
+        );
+        let _next = classifier.shared.classify_at(
+            classify_request_with_hashes(1_024, 0, Some("next"), None, None, Some(&h)),
+            later,
+        );
+        assert_eq!(
+            classifier
+                .shared
+                .check_at(&head("next", 1_024, later), later),
+            DispatchDecision::go(Some(WORKER_B))
+        );
+        let state = classifier.shared.state.lock();
+        assert_eq!(state.warm.len(), 1);
+        assert!(state.priming.is_empty());
+    }
+
+    #[test]
+    fn expired_primer_abort_does_not_disturb_newer_generation_and_evicted_waiter_clears_on_dispatch()
+     {
+        let now = Instant::now();
+        let config = PrefixPrimerConfig {
+            prefix_blocks: 4,
+            min_uncached_tokens: 256,
+            max_hold_ms: 1_000,
+            warm_ttl_secs: 5.0,
+            max_tracked_prefixes: 1,
+            ..Default::default()
+        };
+        let classifier =
+            PrefixPrimerClassifier::new(config, RequestClassifierContext::new(64, Vec::new));
+
+        let h1 = hashes(71, 8);
+        let _p1 = classifier.shared.classify_at(
+            classify_request_with_hashes(1_024, 0, Some("p1"), None, None, Some(&h1)),
+            now,
+        );
+        let t_reelect = now + Duration::from_secs(2);
+        let _p2 = classifier.shared.classify_at(
+            classify_request_with_hashes(1_024, 0, Some("p2"), None, None, Some(&h1)),
+            t_reelect,
+        );
+        let _w2 = classifier.shared.classify_at(
+            classify_request_with_hashes(1_024, 0, Some("w2"), None, None, Some(&h1)),
+            t_reelect,
+        );
+
+        // Old primer p1 aborting must NOT cancel or promote inside p2's generation.
+        classifier.shared.on_event_at(
+            ClassifyEvent::Aborted {
+                request_id: "p1".to_owned(),
+                worker: None,
+                error: None,
+            },
+            t_reelect,
+        );
+        assert!(matches!(
+            classifier
+                .shared
+                .check_at(&head("w2", 1_024, t_reelect), t_reelect),
+            DispatchDecision::Hold { .. }
+        ));
+
+        // Warm h1, then expire & evict h1 via h2 while w2 is still queued; dispatching w2
+        // must remove its stale tracking record even though h1 is absent from `prefixes`.
+        classifier.shared.on_event_at(
+            ClassifyEvent::Responding {
+                request_id: "p2".to_owned(),
+                worker: WORKER_A,
+            },
+            t_reelect + Duration::from_millis(100),
+        );
+        let t_expired = t_reelect + Duration::from_secs(10);
+        // Past warm_ttl, check_at must not hint the stale worker.
+        assert_eq!(
+            classifier
+                .shared
+                .check_at(&head("w2", 1_024, t_reelect), t_expired),
+            DispatchDecision::go(None)
+        );
+        let h2 = hashes(72, 8);
+        let _other = classifier.shared.classify_at(
+            classify_request_with_hashes(1_024, 0, Some("other"), None, None, Some(&h2)),
+            t_expired,
+        );
+        classifier
+            .shared
+            .dispatched_at(&head("w2", 1_024, t_reelect), t_expired);
+        assert!(!classifier.shared.state.lock().requests.contains_key("w2"));
+    }
+
+    #[test]
+    fn pinned_workers_coalesce_separately_and_never_hold_other_workers() {
+        let now = Instant::now();
+        let config = PrefixPrimerConfig {
+            prefix_blocks: 4,
+            min_uncached_tokens: 256,
+            max_hold_ms: 5_000,
+            ..Default::default()
+        };
+        let classifier =
+            PrefixPrimerClassifier::new(config, RequestClassifierContext::new(64, Vec::new));
+
+        let h = hashes(88, 8);
+        let _p_a = classifier.shared.classify_at(
+            classify_request_with_hashes(1_024, 0, Some("p_a"), None, Some(WORKER_A), Some(&h)),
+            now,
+        );
+        // Different pinned worker and unpinned requests must NOT wait behind WORKER_A's primer.
+        let _p_b = classifier.shared.classify_at(
+            classify_request_with_hashes(1_024, 0, Some("p_b"), None, Some(WORKER_B), Some(&h)),
+            now,
+        );
+        let _p_unpinned = classifier.shared.classify_at(
+            classify_request_with_hashes(1_024, 0, Some("p_u"), None, None, Some(&h)),
+            now,
+        );
+        // A second request pinned to WORKER_A DOES coalesce behind p_a.
+        let _s_a = classifier.shared.classify_at(
+            classify_request_with_hashes(1_024, 0, Some("s_a"), None, Some(WORKER_A), Some(&h)),
+            now,
+        );
+
+        assert_eq!(
+            classifier.shared.check_at(&head("p_b", 1_024, now), now),
+            DispatchDecision::go(None)
+        );
+        assert_eq!(
+            classifier.shared.check_at(&head("p_u", 1_024, now), now),
+            DispatchDecision::go(None)
+        );
+        assert!(matches!(
+            classifier.shared.check_at(&head("s_a", 1_024, now), now),
+            DispatchDecision::Hold { .. }
+        ));
     }
 
     #[test]

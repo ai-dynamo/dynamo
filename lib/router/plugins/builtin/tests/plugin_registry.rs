@@ -213,6 +213,36 @@ fn duru_rejects_profiles_that_bypass_the_gate() {
 }
 
 #[test]
+fn prefix_primer_registers_classifier_and_rejects_unknown_keys() {
+    let mut registry = dynamo_router_policies::default_registry();
+    dynamo_router_policies::register(&mut registry).unwrap();
+
+    let (_file, valid) = config(
+        r#"
+request_classifier:
+  type: prefix_primer
+  parameters:
+    prefix_blocks: 8
+    max_hold_ms: 2000
+    bypass_classes: [interactive]
+"#,
+    );
+    let plugins = registry.resolve_plugins(&valid).unwrap();
+    assert!(plugins.request_classifier().is_some());
+    assert!(plugins.has_custom_plugins());
+
+    let (_bad_file, invalid) = config(
+        r#"
+request_classifier:
+  type: prefix_primer
+  parameters:
+    not_a_real_key: true
+"#,
+    );
+    assert!(registry.resolve_plugins(&invalid).is_err());
+}
+
+#[test]
 fn registering_named_policies_does_not_replace_the_hosts_default() {
     let fallback = dynamo_router_policies::default_factory();
     let mut registry = dynamo_kv_router::plugins::RouterPluginRegistry::default()

@@ -91,6 +91,9 @@ pub trait ClassifyRequestHostExt: sealed::Sealed + Sized {
     /// Copy tracking hashes into storage owned by this classification attempt.
     fn with_sequence_hashes(self, hashes: Option<&[SequenceHash]>) -> Self;
 
+    /// Group reusable prefixes by the request's worker restrictions.
+    fn with_prefix_scope(self, scope: u64) -> Self;
+
     /// The router-wide busy thresholds read when classification started.
     fn with_busy_thresholds(self, reject: BusyThresholds) -> Self;
 

@@ -999,10 +999,6 @@ async fn terminal_one_token_prefill_that_reports_failure_aborts_lifecycle() {
                 request_id: "req-term-fail".to_string(),
                 worker: prefill_worker,
             },
-            ObservedEvent::Responding {
-                request_id: "req-term-fail".to_string(),
-                worker: prefill_worker,
-            },
             ObservedEvent::Aborted {
                 request_id: "req-term-fail".to_string(),
                 worker: Some(prefill_worker),
@@ -1585,4 +1581,94 @@ async fn kv_prefill_classifier_with_round_robin_decode_completes_on_decode_eof()
             context_tokens: Some(5),
         }
     );
+}
+
+#[tokio::test]
+async fn disaggregated_prefill_supplies_sequence_hashes_and_coalesces_with_prefix_primer() {
+    use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
+    use dynamo_kv_router::plugins::request_classifier::RequestClassifierContext;
+
+    let policy = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(
+        policy.path(),
+        r#"
+request_classifier:
+  type: prefix_primer
+  parameters:
+    prefix_blocks: 4
+    min_uncached_tokens: 64
+    max_hold_ms: 5000
+"#,
+    )
+    .unwrap();
+    let mut registry = dynamo_router_policies::default_registry();
+    dynamo_router_policies::register(&mut registry).unwrap();
+    let plugins = registry
+        .resolve_plugins(&KvRouterConfig {
+            router_policy_config: Some(policy.path().display().to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    let classifier =
+        plugins.request_classifier().unwrap()(RequestClassifierContext::new(16, Vec::new));
+
+    let decode_release = Arc::new(Notify::new());
+    let prefill_dispatch =
+        ScriptedDispatch::new(vec![prefill_handoff_response(), prefill_handoff_response()]);
+    let decode_dispatch = ScriptedDispatch::new(vec![
+        decode_gated_response(decode_release.clone(), vec![101]),
+        decode_immediate_response(vec![102]),
+    ]);
+
+    // `DisaggFixture` configures the prefill router with `router_track_active_blocks = false`.
+    let fixture = DisaggFixture::new(
+        "test-disagg-prefix-primer",
+        RouterMode::RoundRobin,
+        classifier,
+        prefill_dispatch.clone(),
+        decode_dispatch.clone(),
+    )
+    .await;
+
+    let shared_prompt: Vec<u32> = (0..128).collect();
+    let mut primer_stream = fixture
+        .run("disagg-p1", test_request(shared_prompt.clone()))
+        .await
+        .unwrap();
+    assert_eq!(prefill_dispatch.calls(), 1);
+
+    // Submit sibling sharing the same cold prompt while primer is still before first decode
+    // token (`Responding`): sibling must be held at the prefill router instead of dispatching.
+    let sibling_task = tokio::spawn({
+        let prefill_router = fixture.prefill_router.clone();
+        let decode_host = fixture.decode_host.clone();
+        async move {
+            let ctx = Context::with_id_and_metadata(
+                test_request(shared_prompt),
+                "disagg-s1".to_string(),
+                Default::default(),
+            );
+            prefill_router.generate(ctx, decode_host).await
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        prefill_dispatch.calls(),
+        1,
+        "sibling must remain held while disaggregated primer has not yet responded"
+    );
+
+    // Release primer's first decode token -> emits Responding -> wakes held sibling immediately.
+    decode_release.notify_one();
+    assert!(primer_stream.next().await.is_some());
+    let mut sibling_stream = tokio::time::timeout(Duration::from_secs(2), sibling_task)
+        .await
+        .expect("sibling did not wake after disaggregated primer responded")
+        .unwrap()
+        .unwrap();
+    assert_eq!(prefill_dispatch.calls(), 2);
+    assert!(sibling_stream.next().await.is_some());
+    while primer_stream.next().await.is_some() {}
+    while sibling_stream.next().await.is_some() {}
 }

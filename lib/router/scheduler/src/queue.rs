@@ -606,8 +606,7 @@ impl<
     RF: OverlapScoresRefresh + Send + Sync + 'static,
 > SchedulerQueue<P, C, Sel, RF>
 {
-    /// The policy profile this queue admits under, for tests.
-    #[cfg(any(test, feature = "testing"))]
+    /// The policy profile this queue admits under.
     pub fn profile(&self) -> &PolicyProfile {
         &self.profile
     }
@@ -839,7 +838,7 @@ impl<
 
     /// Install the request classifier's dispatch gate. Returns `None` when one is already
     /// installed. The gate is asked about every queued head. The returned recheck handle wakes
-    /// the actor to re-ask every blocked lane, the ones the gate holds included; the caller
+    /// the actor to re-ask named lanes or every blocked lane. The caller
     /// connects it to the gate. A class with a zero queue limit never queues, so its requests
     /// are admitted without asking the gate; the classifier sees them at `Sent`.
     pub(crate) fn install_dispatch_gate(
@@ -852,7 +851,7 @@ impl<
         let wake = Arc::clone(&self.actor_wake);
         Some(
             self.dispatch_recheck
-                .get_or_init(|| DispatchRecheck::new(Arc::new(move || wake.record_gate()))),
+                .get_or_init(|| DispatchRecheck::with_lanes(move |lanes| wake.record_gate(lanes))),
         )
     }
 
@@ -3486,6 +3485,21 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(gate.checks.load(Ordering::SeqCst), held);
 
+        // A selective wake must not walk the other held lane.
+        gate.recheck
+            .get()
+            .unwrap()
+            .notify_lanes(&[LaneKey::new("a")]);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while gate.checks.load(Ordering::SeqCst) == held {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(gate.checks.load(Ordering::SeqCst), held + 1);
+        let held = held + 1;
+
         // The gate's own wake re-asks both held lanes.
         gate.recheck.get().expect("gate attached").notify();
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -3626,6 +3640,42 @@ mod tests {
                 until: *self.0.lock(),
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_crossed_during_dispatch_gets_one_immediate_retry() {
+        let (queue, slots) = make_queue(1, 16, 256, Some(0.5));
+        let mut actor = actor_for_test(&queue, &slots);
+        let (request, _rx) = make_request("held", 64);
+        let start = Instant::now();
+        let mut metadata = queue
+            .default_queue_metadata_with_refresh(&request, start, None)
+            .unwrap();
+        let key = LaneKey::new("held");
+        metadata.lane_key = Some(key);
+        actor.handle_enqueue(request, None, None, None, None, None, metadata, None);
+        let (class, queued) = actor.pending.keyed_head(0, key).unwrap();
+        let deadline = start + Duration::from_millis(1);
+        let gate = DeadlineGate(parking_lot::Mutex::new(Some(deadline)));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let next = Cell::new(None);
+        assert!(!dispatch::gate_allows(
+            &gate,
+            &class.name,
+            queued,
+            &next,
+            start
+        ));
+        assert_eq!(next.take(), Some(deadline));
+        // A repeated stale deadline cannot continuously re-arm the timer.
+        assert!(!dispatch::gate_allows(
+            &gate,
+            &class.name,
+            queued,
+            &next,
+            Instant::now()
+        ));
+        assert_eq!(next.get(), None);
     }
 
     #[tokio::test(start_paused = true)]

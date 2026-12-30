@@ -834,11 +834,15 @@ impl RequestGuard {
     /// One response item arrived. Each concern is one step, in the order the
     /// accounting depends on: liveness, the classifier, the prefill boundary,
     /// output-block hashes, observability, then output-block load.
-    pub(super) async fn on_item(&mut self, item: &Annotated<LLMEngineOutput>) {
+    pub(super) async fn on_item(
+        &mut self,
+        item: &Annotated<LLMEngineOutput>,
+    ) -> super::ResponseItemOutcome {
+        let outcome = super::classify_response_item(item);
         self.observability.observe_response();
         let new_tokens = item.data.as_ref().map_or(0, |data| data.token_ids.len());
         self.touch_request_lease(new_tokens);
-        self.observe_classifier(item, new_tokens);
+        self.observe_classifier(item, new_tokens, &outcome);
         self.mark_prefill_on_first_tokens(item).await;
         self.materialize_output_hashes(item);
         self.observability.observe_tokens(new_tokens);
@@ -849,6 +853,7 @@ impl RequestGuard {
             self.output_blocks.invalidate_decode_progress();
         }
         self.observe_output_blocks().await;
+        outcome
     }
 
     /// Output tokens prove the request is alive; the request-lease reaper reads this.
@@ -860,11 +865,18 @@ impl RequestGuard {
         }
     }
 
-    fn observe_classifier(&mut self, item: &Annotated<LLMEngineOutput>, new_tokens: usize) {
+    fn observe_classifier(
+        &mut self,
+        item: &Annotated<LLMEngineOutput>,
+        new_tokens: usize,
+        outcome: &super::ResponseItemOutcome,
+    ) {
         let Some(lifecycle) = self.cleanup.request_lifecycle_mut() else {
             return;
         };
-        lifecycle.responding();
+        if outcome.starts_response(item) {
+            lifecycle.responding();
+        }
         lifecycle.observe_output_tokens(new_tokens);
         if let Some(data) = item.data.as_ref()
             && data.index.unwrap_or(0) == 0

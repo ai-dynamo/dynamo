@@ -58,6 +58,8 @@ impl Default for PrefixPrimerConfig {
     }
 }
 
+const MAX_HOLD_MS: u64 = 86_400_000;
+
 impl PrefixPrimerConfig {
     pub fn validate(&self) -> Result<(), PrefixPrimerConfigError> {
         if self.prefix_blocks == 0 {
@@ -65,9 +67,9 @@ impl PrefixPrimerConfig {
                 "prefix_blocks must be positive",
             ));
         }
-        if self.max_hold_ms == 0 {
+        if self.max_hold_ms == 0 || self.max_hold_ms > MAX_HOLD_MS {
             return Err(PrefixPrimerConfigError::Invalid(
-                "max_hold_ms must be positive",
+                "max_hold_ms must be positive and at most 86400000 (24h)",
             ));
         }
         match Duration::try_from_secs_f64(self.warm_ttl_secs) {
@@ -88,9 +90,13 @@ impl PrefixPrimerConfig {
                 "max_tracked_prefixes must be positive",
             ));
         }
-        if self.bypass_classes.iter().any(|c| c.trim().is_empty()) {
+        if self
+            .bypass_classes
+            .iter()
+            .any(|c| c.is_empty() || c.trim() != c)
+        {
             return Err(PrefixPrimerConfigError::Invalid(
-                "bypass_classes entries must not be empty",
+                "bypass_classes entries must be non-empty and must not have leading or trailing whitespace",
             ));
         }
         Ok(())
@@ -101,11 +107,14 @@ impl PrefixPrimerConfig {
     }
 
     pub(crate) fn warm_ttl(&self) -> Duration {
-        Duration::from_secs_f64(self.warm_ttl_secs)
+        Duration::try_from_secs_f64(self.warm_ttl_secs).unwrap_or(Duration::ZERO)
     }
 
     pub(crate) fn bypass_class_set(&self) -> HashSet<String> {
-        self.bypass_classes.iter().cloned().collect()
+        self.bypass_classes
+            .iter()
+            .map(|c| c.trim().to_owned())
+            .collect()
     }
 }
 
@@ -130,6 +139,10 @@ mod tests {
                 ..Default::default()
             },
             PrefixPrimerConfig {
+                max_hold_ms: u64::MAX,
+                ..Default::default()
+            },
+            PrefixPrimerConfig {
                 warm_ttl_secs: 0.0,
                 ..Default::default()
             },
@@ -147,6 +160,14 @@ mod tests {
             },
             PrefixPrimerConfig {
                 bypass_classes: vec![" ".to_owned()],
+                ..Default::default()
+            },
+            PrefixPrimerConfig {
+                bypass_classes: vec![" interactive".to_owned()],
+                ..Default::default()
+            },
+            PrefixPrimerConfig {
+                bypass_classes: vec!["interactive ".to_owned()],
                 ..Default::default()
             },
         ] {

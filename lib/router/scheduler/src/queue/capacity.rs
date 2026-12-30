@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use dynamo_admission::LaneKey;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_queue::ArrayQueue;
@@ -19,6 +21,7 @@ pub(super) struct CapacityUpdates {
     workers: ArrayQueue<WorkerWithDpRank>,
     full_recheck: AtomicBool,
     gate_recheck: AtomicBool,
+    gate_lanes: OnceLock<ArrayQueue<Box<[LaneKey]>>>,
     refresh_ended: AtomicBool,
     notify: Notify,
 }
@@ -40,6 +43,7 @@ impl CapacityUpdates {
             workers: ArrayQueue::new(CAPACITY_UPDATE_LIMIT),
             full_recheck: AtomicBool::new(false),
             gate_recheck: AtomicBool::new(false),
+            gate_lanes: OnceLock::new(),
             refresh_ended: AtomicBool::new(false),
             notify: Notify::new(),
         }
@@ -55,9 +59,37 @@ impl CapacityUpdates {
     }
 
     /// Record that the dispatch gate may now let a held head go.
-    pub(super) fn record_gate(&self) {
-        self.gate_recheck.store(true, Ordering::Release);
+    pub(super) fn record_gate(&self, lanes: Option<&[LaneKey]>) {
+        // Publish the group atomically. A partial abort wake could let an arbitrary
+        // sibling claim the primer before the policy sees a higher-priority sibling.
+        if lanes.is_none_or(|keys| {
+            keys.len() > CAPACITY_UPDATE_LIMIT
+                || self
+                    .gate_lanes
+                    .get_or_init(|| ArrayQueue::new(CAPACITY_UPDATE_LIMIT))
+                    .push(keys.into())
+                    .is_err()
+        }) {
+            self.gate_recheck.store(true, Ordering::Release);
+        }
         self.notify.notify_one();
+    }
+
+    pub(super) fn drain_gate_lanes(&self, mut wake: impl FnMut(LaneKey)) {
+        let Some(queue) = self.gate_lanes.get() else {
+            return;
+        };
+        let mut remaining = CAPACITY_UPDATE_LIMIT;
+        while remaining > 0 {
+            let Some(batch) = queue.pop() else { break };
+            remaining = remaining.saturating_sub(batch.len());
+            for &key in &batch {
+                wake(key);
+            }
+        }
+        if !queue.is_empty() {
+            self.notify.notify_one();
+        }
     }
 
     /// Record that the running overlap refresh ended. It is no capacity change, so no lane
@@ -141,7 +173,20 @@ mod tests {
         assert_eq!(updates.drain_into(&mut workers), Drained::default());
 
         // The gate's wake is told apart from a capacity change.
-        updates.record_gate();
+        let lane = LaneKey::new("held");
+        updates.record_gate(Some(&[lane]));
+        updates.notified().await;
+        assert_eq!(updates.drain_into(&mut workers), Drained::default());
+        let mut seen = Vec::new();
+        updates.drain_gate_lanes(|key| seen.push(key));
+        assert_eq!(seen, [lane]);
+
+        updates.record_gate(Some(&[lane; CAPACITY_UPDATE_LIMIT + 1]));
+        updates.notified().await;
+        assert!(updates.drain_into(&mut workers).gate_recheck);
+        updates.drain_gate_lanes(|_| {});
+
+        updates.record_gate(None);
         updates.notified().await;
         assert_eq!(
             updates.drain_into(&mut workers),

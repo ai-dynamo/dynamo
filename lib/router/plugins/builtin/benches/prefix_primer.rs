@@ -74,7 +74,7 @@ fn bench_prefix_primer(c: &mut Criterion) {
         });
     }
 
-    // 2) Classify a warm-prefix hit (no hold, soft worker target attached).
+    // 2) Classify and dispatch a warm hit, including the TTL check and cleanup.
     {
         let mut clf = build_classifier("prefix_blocks: 8\nwarm_ttl_secs: 300\n");
         let h = make_hashes(42, 16);
@@ -84,12 +84,51 @@ fn bench_prefix_primer(c: &mut Criterion) {
             request_id: "primer".to_owned(),
             worker: WorkerWithDpRank::new(1, 0),
         }));
-        group.bench_function("classify_warm_hit", |b| {
+        let gate = clf.dispatch_gate().unwrap();
+        let head = DispatchHead::new(Some("warm-req"), None, ISL, None, "default", Instant::now());
+        group.bench_function("warm_hit_and_dispatch", |b| {
             b.iter_batched(
                 || classify_request_with_hashes(ISL, 0, Some("warm-req"), None, None, Some(&h)),
-                |req| std::hint::black_box(classify(clf.as_mut(), req).unwrap()),
+                |req| {
+                    std::hint::black_box(classify(clf.as_mut(), req).unwrap());
+                    std::hint::black_box(gate.check(&head));
+                    gate.dispatched(&head, None);
+                },
                 BatchSize::SmallInput,
             );
+        });
+    }
+
+    // Compare steady churn with the table full at two cardinalities. Each completed
+    // primer replaces a different warm prefix, keeping the number of live entries fixed.
+    for capacity in [256, 16_384] {
+        let mut clf = build_classifier(&format!(
+            "max_tracked_prefixes: {capacity}\nwarm_ttl_secs: 300\n"
+        ));
+        let mut seed = 0;
+        let mut next = || {
+            seed += 1;
+            classify_request_with_hashes(
+                ISL,
+                0,
+                Some("churn"),
+                None,
+                None,
+                Some(&make_hashes(seed, 8)),
+            )
+        };
+        let mut prime = |request| {
+            classify(clf.as_mut(), request).unwrap();
+            rt.block_on(clf.on_event(ClassifyEvent::Responding {
+                request_id: "churn".into(),
+                worker: WorkerWithDpRank::new(1, 0),
+            }));
+        };
+        for _ in 0..capacity {
+            prime(next());
+        }
+        group.bench_function(format!("evict_and_warm_{capacity}"), |b| {
+            b.iter_batched(&mut next, &mut prime, BatchSize::SmallInput);
         });
     }
 

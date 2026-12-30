@@ -20,8 +20,8 @@ use dynamo_kv_router::plugins::{WorkerCapacity, WorkerInfo};
 use dynamo_kv_router::protocols::WorkerWithDpRank;
 use dynamo_kv_router::scheduling::config::RouterQueuePolicy;
 use dynamo_kv_router::scheduling::{
-    AdmittedSchedulingResponse, KvSchedulerError, PolicyProfile, RequestLifecycle, ScheduleMode,
-    ScheduleRequest,
+    AdmittedSchedulingResponse, KvSchedulerError, PolicyClassConfig, PolicyProfile,
+    RequestLifecycle, ScheduleMode, ScheduleRequest,
 };
 use dynamo_kv_router::test_utils::{
     SimpleWorkerConfig, TestScheduler as Scheduler, local_test_scheduler, test_schedule_request,
@@ -41,12 +41,26 @@ fn scheduler_with_prefix_primer(
     worker_count: u64,
     parameters_yaml: &str,
 ) -> (Arc<Scheduler>, CancellationToken) {
+    scheduler_with_profile_and_prefix_primer(
+        worker_count,
+        16_384,
+        PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs),
+        parameters_yaml,
+    )
+}
+
+fn scheduler_with_profile_and_prefix_primer(
+    worker_count: u64,
+    max_num_batched_tokens: u64,
+    profile: PolicyProfile,
+    parameters_yaml: &str,
+) -> (Arc<Scheduler>, CancellationToken) {
     let configs_map = (0..worker_count)
         .map(|id| {
             (
                 id,
                 SimpleWorkerConfig {
-                    max_num_batched_tokens: Some(16_384),
+                    max_num_batched_tokens: Some(max_num_batched_tokens),
                     total_kv_blocks: Some(10_000),
                     ..Default::default()
                 },
@@ -54,12 +68,8 @@ fn scheduler_with_prefix_primer(
         })
         .collect();
     let cancel = CancellationToken::new();
-    let (scheduler, configs) = local_test_scheduler(
-        configs_map,
-        PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs),
-        BLOCK_SIZE,
-        cancel.clone(),
-    );
+    let (scheduler, configs) =
+        local_test_scheduler(configs_map, profile, BLOCK_SIZE, cancel.clone());
     std::mem::forget(configs);
 
     let policy = tempfile::NamedTempFile::new().unwrap();
@@ -84,7 +94,12 @@ request_classifier:
         .unwrap();
     let context = RequestClassifierContext::new(BLOCK_SIZE, move || {
         (0..worker_count)
-            .map(|id| WorkerInfo::new(worker(id), WorkerCapacity::new(Some(16_384), Some(10_000))))
+            .map(|id| {
+                WorkerInfo::new(
+                    worker(id),
+                    WorkerCapacity::new(Some(max_num_batched_tokens), Some(10_000)),
+                )
+            })
             .collect()
     });
     let classifier = plugins.request_classifier().unwrap()(context);
@@ -140,22 +155,14 @@ impl Harness {
         admission
     }
 
-    async fn settle(&self) {
-        for _ in 0..16 {
-            tokio::task::yield_now().await;
-        }
-        self.scheduler.admission_barrier().await.unwrap();
-    }
-
     async fn admitted(&self, admission: &mut Admission) -> WorkerWithDpRank {
-        for _ in 0..32 {
-            if let Poll::Ready(w) = poll_once(admission) {
-                return w;
-            }
-            tokio::task::yield_now().await;
-            self.scheduler.admission_barrier().await.unwrap();
-        }
-        panic!("expected request to be admitted");
+        // A barrier forces a full recheck and would hide a missing wake or hold timer.
+        tokio::time::timeout(Duration::from_secs(2), admission)
+            .await
+            .expect("admission did not wake")
+            .unwrap()
+            .response
+            .best_worker
     }
 }
 
@@ -194,7 +201,6 @@ async fn holds_cold_siblings_until_primer_responds_without_blocking_other_prefix
         lc.sent(primed_worker);
         lc.responding();
     }
-    h.settle().await;
     assert_eq!(h.admitted(&mut s1).await, primed_worker);
     assert_eq!(h.admitted(&mut s2).await, primed_worker);
 
@@ -223,13 +229,60 @@ async fn primer_abort_immediately_promotes_waiting_sibling() {
 
     // Drop/abort p1 before Responding -> s1 must be promoted without waiting 30s!
     h.lifecycles.remove("p1");
-    h.settle().await;
     let _w_s1 = h.admitted(&mut s1).await;
 
     cancel.cancel();
 }
 
 #[tokio::test]
+async fn retry_without_a_new_worker_does_not_warm_the_failed_worker() {
+    let (scheduler, cancel) = scheduler_with_prefix_primer(2, " { max_hold_ms: 30000 }");
+    let mut h = Harness {
+        scheduler,
+        lifecycles: HashMap::new(),
+    };
+    let mut first = h.submit(req_with_prefix("p", 42, 1024)).await;
+    let failed = h.admitted(&mut first).await;
+    let mut next = h.submit(req_with_prefix("next", 42, 1024)).await;
+    let mut last = h.submit(req_with_prefix("last", 42, 1024)).await;
+    let lc = h.lifecycles.get_mut("p").unwrap();
+    lc.sent(failed);
+    lc.prepare_retry();
+    // A retry that skips the classified prefill hop reports no worker of its own.
+    lc.complete();
+
+    let replacement = h.admitted(&mut next).await;
+    assert!(poll_once(&mut last).is_pending());
+    let lc = h.lifecycles.get_mut("next").unwrap();
+    lc.sent(replacement);
+    // Clean tokenless completion on a known worker still warms the prefix.
+    lc.complete();
+    assert_eq!(h.admitted(&mut last).await, replacement);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn disabled_reuse_does_not_join_an_active_primer() {
+    let (scheduler, cancel) = scheduler_with_prefix_primer(2, " { max_hold_ms: 30000 }");
+    let mut h = Harness {
+        scheduler,
+        lifecycles: HashMap::new(),
+    };
+    let mut first = h.submit(req_with_prefix("p", 23, 1024)).await;
+    h.admitted(&mut first).await;
+    let mut normal = h.submit(req_with_prefix("normal", 23, 1024)).await;
+    let mut bypass = req_with_prefix("bypass", 23, 1024);
+    bypass
+        .router_config_override
+        .get_or_insert_default()
+        .assume_kv_reuse = Some(false);
+    let mut uncached = h.submit(bypass).await;
+    h.admitted(&mut uncached).await;
+    assert!(poll_once(&mut normal).is_pending());
+    cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
 async fn hold_timeout_releases_sibling_even_if_primer_never_responds() {
     let (scheduler, cancel) = scheduler_with_prefix_primer(
         2,
@@ -249,10 +302,213 @@ async fn hold_timeout_releases_sibling_even_if_primer_never_responds() {
     let mut s1 = h.submit(req_with_prefix("s1", 99, 1024)).await;
     assert!(poll_once(&mut s1).is_pending());
 
-    tokio::time::sleep(Duration::from_millis(120)).await;
-    h.settle().await;
+    tokio::time::advance(Duration::from_millis(79)).await;
+    assert!(poll_once(&mut s1).is_pending());
+    tokio::time::advance(Duration::from_millis(1)).await;
     let _w_s1 = h.admitted(&mut s1).await;
 
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn lcfs_sibling_never_blocks_capacity_queued_primer_and_abort_promotes_lcfs_head() {
+    // One worker with room for one 1024-token prefill at a time (strictly > 0.5 * 1024),
+    // under LCFS ordering.
+    let (scheduler, cancel) = scheduler_with_profile_and_prefix_primer(
+        1,
+        1_024,
+        PolicyProfile::synthetic(Some(0.5), RouterQueuePolicy::Lcfs),
+        r#"
+    prefix_blocks: 4
+    min_uncached_tokens: 256
+    max_hold_ms: 30000"#,
+    );
+    let mut h = Harness {
+        scheduler,
+        lifecycles: HashMap::new(),
+    };
+
+    // Saturate the single worker's prefill budget with an unrelated request.
+    let mut blocker = h.submit(req_with_prefix("blocker", 1, 1024)).await;
+    let _w = h.admitted(&mut blocker).await;
+
+    // Submit cold primer p1 (queued on capacity), then siblings s1 and s2 (held by gate).
+    // Under LCFS, s1/s2 have newer enqueue_seq than p1; they MUST NOT block p1.
+    let mut p1 = h.submit(req_with_prefix("p1", 50, 1024)).await;
+    let mut s1 = h.submit(req_with_prefix("s1", 50, 1024)).await;
+    let mut s2 = h.submit(req_with_prefix("s2", 50, 1024)).await;
+    assert!(poll_once(&mut p1).is_pending());
+    assert!(poll_once(&mut s1).is_pending());
+    assert!(poll_once(&mut s2).is_pending());
+
+    // Free worker capacity -> p1 must dispatch immediately while s1 and s2 stay held.
+    h.scheduler.mark_prefill_completed("blocker").await.unwrap();
+    let _w_p1 = h.admitted(&mut p1).await;
+    assert!(poll_once(&mut s1).is_pending());
+    assert!(poll_once(&mut s2).is_pending());
+
+    // Abort p1 before Responding and free its prefill slot -> under LCFS, newest sibling s2
+    // must be promoted immediately while s1 remains held behind s2!
+    h.scheduler.mark_prefill_completed("p1").await.unwrap();
+    h.lifecycles.remove("p1");
+    let _w_s2 = h.admitted(&mut s2).await;
+    assert!(poll_once(&mut s1).is_pending());
+
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn default_policy_class_in_bypass_classes_never_waits_behind_primer() {
+    let profile = PolicyProfile::from_classes(
+        vec![
+            PolicyClassConfig {
+                name: "interactive".to_string(),
+                queue_policy: RouterQueuePolicy::Fcfs,
+                quantum: 600,
+                slo_ttft_ms: None,
+                controlled_delay: false,
+                busy_thresholds: PolicyProfile::synthetic(Some(0.01), RouterQueuePolicy::Fcfs)
+                    .default_class()
+                    .busy_thresholds,
+                request_queue_limit_per_worker: None,
+                raw_isl_token_queue_limit_per_worker: None,
+                cached_token_queue_limit_per_worker: None,
+            },
+            PolicyClassConfig {
+                name: "background".to_string(),
+                queue_policy: RouterQueuePolicy::Fcfs,
+                quantum: 200,
+                slo_ttft_ms: None,
+                controlled_delay: false,
+                busy_thresholds: Default::default(),
+                request_queue_limit_per_worker: None,
+                raw_isl_token_queue_limit_per_worker: None,
+                cached_token_queue_limit_per_worker: None,
+            },
+        ],
+        Some("interactive"),
+    )
+    .unwrap();
+    let (scheduler, cancel) = scheduler_with_profile_and_prefix_primer(
+        2,
+        16_384,
+        profile,
+        r#"
+    prefix_blocks: 4
+    min_uncached_tokens: 256
+    max_hold_ms: 30000
+    bypass_classes: [interactive]"#,
+    );
+    let mut h = Harness {
+        scheduler,
+        lifecycles: HashMap::new(),
+    };
+
+    // A default-class first arrival must not become a primer for background requests.
+    let mut first = h.submit(req_with_prefix("first", 76, 1024)).await;
+    h.admitted(&mut first).await;
+    let mut bg = req_with_prefix("other", 76, 1024);
+    bg.policy_class = Some("background".into());
+    let mut other = h.submit(bg).await;
+    h.admitted(&mut other).await;
+    for id in ["first", "other"] {
+        h.scheduler.mark_prefill_completed(id).await.unwrap();
+    }
+
+    // Background primer starts priming prefix 77.
+    let mut bg_primer = req_with_prefix("bg-primer", 77, 1024);
+    bg_primer.policy_class = Some("background".to_string());
+    let mut p1 = h.submit(bg_primer).await;
+    let primed = h.admitted(&mut p1).await;
+
+    // Background sibling IS held behind bg-primer.
+    let mut bg_sib = req_with_prefix("bg-sib", 77, 1024);
+    bg_sib.policy_class = Some("background".to_string());
+    let mut s_bg = h.submit(bg_sib).await;
+    assert!(poll_once(&mut s_bg).is_pending());
+
+    // Unheadered request (policy_class = None) resolves to default_policy_class = "interactive"
+    // and MUST dispatch immediately instead of waiting behind bg-primer.
+    let mut unheadered = h.submit(req_with_prefix("inter-default", 77, 1024)).await;
+    let inter = h.admitted(&mut unheadered).await;
+    assert_ne!(inter, primed);
+    assert!(poll_once(&mut s_bg).is_pending());
+    h.scheduler
+        .mark_prefill_completed("inter-default")
+        .await
+        .unwrap();
+
+    let lc = h.lifecycles.get_mut("bg-primer").unwrap();
+    lc.sent(primed);
+    lc.responding();
+    assert_eq!(h.admitted(&mut s_bg).await, primed);
+    // The primed worker is still above the interactive threshold. Both forms
+    // of the bypass class must go to the idle worker, even on a warm hit.
+    for (id, class) in [("implicit", None), ("explicit", Some("interactive"))] {
+        let mut req = req_with_prefix(id, 77, 1024);
+        req.policy_class = class.map(str::to_owned);
+        let mut admitted = h.submit(req).await;
+        assert_eq!(h.admitted(&mut admitted).await, inter);
+        h.scheduler.mark_prefill_completed(id).await.unwrap();
+    }
+
+    cancel.cancel();
+}
+
+#[tokio::test(start_paused = true)]
+async fn warm_target_expires_while_waiting_for_worker_capacity() {
+    let (scheduler, cancel) = scheduler_with_profile_and_prefix_primer(
+        2,
+        1_024,
+        PolicyProfile::synthetic(Some(0.5), RouterQueuePolicy::Fcfs),
+        " { warm_ttl_secs: 1, max_hold_ms: 30000 }",
+    );
+    let mut h = Harness {
+        scheduler,
+        lifecycles: HashMap::new(),
+    };
+    let mut first = h.submit(req_with_prefix("p", 91, 1024)).await;
+    let a = h.admitted(&mut first).await;
+    let mut witness = h.submit(req_with_prefix("witness", 91, 1024)).await;
+    let mut sibling = h.submit(req_with_prefix("s", 91, 1024)).await;
+    h.scheduler.mark_prefill_completed("p").await.unwrap();
+    let lc = h.lifecycles.get_mut("p").unwrap();
+    lc.sent(a);
+    lc.responding();
+    // The first sibling proves the warm event arrived and keeps A above the threshold.
+    assert_eq!(h.admitted(&mut witness).await, a);
+    let mut warm = h.submit(req_with_prefix("warm", 91, 1024)).await;
+    assert!(poll_once(&mut sibling).is_pending());
+    assert!(poll_once(&mut warm).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_ne!(h.admitted(&mut sibling).await, a);
+    h.scheduler.mark_prefill_completed("s").await.unwrap();
+    assert_ne!(h.admitted(&mut warm).await, a);
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn only_identical_worker_pools_share_a_primer() {
+    let (scheduler, cancel) = scheduler_with_prefix_primer(3, " { max_hold_ms: 30000 }");
+    let mut h = Harness {
+        scheduler,
+        lifecycles: HashMap::new(),
+    };
+    let scoped = |id: &str, pool: &[u64]| {
+        let mut request = req_with_prefix(id, 7, 1024);
+        request.allowed_worker_ids = Some(pool.iter().copied().collect());
+        request
+    };
+    let mut first = h.submit(scoped("first", &[0, 1])).await;
+    let worker_a = h.admitted(&mut first).await;
+    let mut same = h.submit(scoped("same", &[1, 0])).await;
+    assert!(poll_once(&mut same).is_pending());
+    let mut other = h.submit(scoped("other", &[2])).await;
+    assert_eq!(h.admitted(&mut other).await, worker(2));
+    let lc = h.lifecycles.get_mut("first").unwrap();
+    lc.sent(worker_a);
+    lc.responding();
+    assert_eq!(h.admitted(&mut same).await, worker_a);
     cancel.cancel();
 }
 
@@ -275,7 +531,7 @@ async fn cold_herd_four_worker_ab_coalesces_siblings_onto_primed_worker() {
             (
                 id,
                 SimpleWorkerConfig {
-                    max_num_batched_tokens: Some(32_768),
+                    max_num_batched_tokens: Some(16_384),
                     total_kv_blocks: Some(10_000),
                     ..Default::default()
                 },
@@ -342,7 +598,6 @@ async fn cold_herd_four_worker_ab_coalesces_siblings_onto_primed_worker() {
         lc.sent(primed_worker);
         lc.responding();
     }
-    h.settle().await;
 
     let mut primed_workers = vec![primed_worker];
     for sib in &mut admissions[1..] {

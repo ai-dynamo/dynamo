@@ -133,10 +133,8 @@ Successful consumption adds no cleanup wait.
 - `PrefillRouter` starts the lifecycle, or resumes the one a failed attempt parked in
   `migration_state`, before prefill selection. The prefill scheduler classifies, queues and
   gates the request. `PrefillRouter` then emits `Sent(prefill_worker)` and judges the decode
-  response stream as decode's own monitor does: `Responding` on the first item, `Completed` at
-  a clean end, and `Aborted` on a client stop, a failed terminal frame, or an error item. One
-  difference: an error item does not report `Responding`, where decode's monitor reports it
-  for any first item. An error that migration can retry parks the lifecycle instead. A
+  response stream as decode's own monitor does: `Responding` on the first successful output token, `Completed` at
+  a clean end, and `Aborted` on a client stop, a failed terminal frame, or an error item. An error that migration can retry parks the lifecycle instead. A
   prefill that finishes the whole request completes the lifecycle directly.
 - No event names a decode worker. `Sent`, `Responding` and `Completed` name the prefill
   worker, also while a decode worker streams the response, and `Aborted` names it when one
@@ -147,8 +145,9 @@ Successful consumption adds no cleanup wait.
   a binding without the classifier it runs that binding's prefill hop, which is not
   KV-routed: every KV-routed binding of a router that parked a lifecycle has the classifier.
   Either retry reports no `Sent` or `Responding`, and its `Completed` or `Aborted` names the
-  worker of the classified attempt. If that attempt failed before it selected a worker, there
-  is no worker to name and a completed retry reports `Aborted` with no cause.
+  worker of the classified attempt by default. Classifiers requesting `REUSABLE_PREFIX`
+  discard that worker on retry so a success elsewhere cannot warm it. With no worker to
+  name, a completed retry reports `Aborted` with no cause.
 - Two states classify and queue nothing: no prefill target (the request passes through to
   decode), and a prefill target that is not KV-routed. A third state loses only the
   frontend's queue thresholds: a KV-routed prefill target whose card advertises a

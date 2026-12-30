@@ -30,7 +30,7 @@ use dynamo_admission::PolicyProfile;
 #[cfg(test)]
 use dynamo_admission::RouterQueuePolicy;
 use dynamo_admission::host::ClassifyRequestHostExt;
-use dynamo_admission::{ClassifyRequest, RequestClassifier};
+use dynamo_admission::{ClassifyRequest, RequestClassifier, RequestInputs};
 use dynamo_admission::{RequestClassifierRuntime, RequestLifecycle};
 use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_indexer::ResidentBlockCountsHandle;
@@ -45,6 +45,29 @@ use dynamo_worker_selection::SelectionTraceSpec;
 use dynamo_worker_selection::WorkerCapacity;
 use dynamo_worker_selection::WorkerInputs;
 use dynamo_worker_selection::host::CallerHints;
+
+// Hash only stable caller restrictions. Transient load and availability should not
+// split otherwise identical prefixes, and unconstrained requests need no allocation.
+fn prefix_scope(request: &SchedulingRequest) -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+
+    if request.allowed_worker_ids.is_none()
+        && !request.routing_constraints.has_hard_constraints()
+        && request.affinity_target.is_none()
+    {
+        return 0;
+    }
+    let allowed = request.allowed_worker_ids.as_ref().map(|ids| {
+        let mut ids: Vec<_> = ids.iter().copied().collect();
+        ids.sort_unstable();
+        ids
+    });
+    let mut required: Vec<_> = request.routing_constraints.required_taints.iter().collect();
+    required.sort_unstable();
+    static KEYS: OnceLock<RandomState> = OnceLock::new();
+    KEYS.get_or_init(RandomState::new)
+        .hash_one((allowed, required, request.affinity_target))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerConfigReconcileOutcome {
@@ -387,8 +410,21 @@ where
         request: ScheduleRequest,
         ingress_at: Instant,
     ) -> Result<(AdmittedSchedulingResponse, Option<BookingHandle>), KvSchedulerError> {
-        self.schedule_request_with_booking_and_refresh(request, ingress_at, None)
+        let allow_reuse = request
+            .router_config_override
+            .as_ref()
+            .and_then(|cfg| cfg.assume_kv_reuse)
+            .unwrap_or(true);
+        self.schedule_request_with_booking_and_refresh(request, ingress_at, None, None, allow_reuse)
             .await
+    }
+
+    pub(crate) fn requires_prefix_hashes(&self) -> bool {
+        self.request_classifier.get().is_some_and(|classifier| {
+            classifier
+                .request_inputs()
+                .contains(RequestInputs::REUSABLE_PREFIX)
+        })
     }
 
     /// Schedule with a host-owned eligibility refresh, without extending request DTOs.
@@ -397,12 +433,20 @@ where
         request: ScheduleRequest,
         ingress_at: Instant,
         eligibility_refresh: Option<crate::types::RequestEligibilityRefresh>,
+        classifier_sequence_hashes: Option<&[SequenceHash]>,
+        allow_prefix_reuse: bool,
     ) -> Result<(AdmittedSchedulingResponse, Option<BookingHandle>), KvSchedulerError> {
         let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
         let (mut request, block_hashes) = self.make_scheduling_request(request, Some(resp_tx));
         let request_id = request.mode.request_id().map(str::to_owned);
         let classified_request = self
-            .classify_request(&mut request, ingress_at, eligibility_refresh.as_ref())
+            .classify_request(
+                &mut request,
+                ingress_at,
+                eligibility_refresh.as_ref(),
+                classifier_sequence_hashes,
+                allow_prefix_reuse,
+            )
             .await?;
         let policy_class = classified_request
             .as_ref()
@@ -443,6 +487,8 @@ where
         request: &mut SchedulingRequest,
         ingress_at: Instant,
         eligibility_refresh: Option<&crate::types::RequestEligibilityRefresh>,
+        classifier_sequence_hashes: Option<&[SequenceHash]>,
+        allow_prefix_reuse: bool,
     ) -> Result<Option<ClassifyRequest>, KvSchedulerError> {
         let Some(classifier) = self.request_classifier.get() else {
             return Ok(None);
@@ -472,12 +518,33 @@ where
                 None,
             );
         }
-        let (classification, workers) = self.queue.build_classify_request_with_refresh(
+        let (mut classification, workers) = self.queue.build_classify_request_with_refresh(
             request,
             ingress_at,
             worker_inputs,
             eligibility_refresh,
         );
+        if !overrides_cached
+            && classifier
+                .request_inputs()
+                .contains(RequestInputs::REUSABLE_PREFIX)
+        {
+            let profile = self.queue.profile();
+            let class =
+                profile.class(profile.resolve_class_index(request.policy_class.as_deref())?);
+            if request.policy_class.is_none() {
+                // Initial metadata only: do not create a class override on retries.
+                classification = classification.with_initial_policy_class(&class.name);
+            }
+            if !allow_prefix_reuse || class.never_queues() {
+                classification = classification.with_sequence_hashes(None);
+            } else {
+                if let Some(hashes) = classifier_sequence_hashes {
+                    classification = classification.with_sequence_hashes(Some(hashes));
+                }
+                classification = classification.with_prefix_scope(prefix_scope(request));
+            }
+        }
         // The rows own their copy. Free the projection so a queued request does not retain
         // one entry per worker; the actor projects load again before selection.
         request.worker_loads = FxHashMap::default();
@@ -1790,6 +1857,51 @@ mod tests {
             .unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         cancel_token.cancel();
+    }
+
+    #[tokio::test]
+    async fn prefix_hashes_respect_cache_credit_without_changing_tracking() {
+        struct Probe;
+        impl RequestClassifier for Probe {
+            fn required_request_inputs(&self) -> RequestInputs {
+                RequestInputs::REUSABLE_PREFIX
+            }
+
+            fn classify(
+                &mut self,
+                req: ClassifyRequest,
+                _: WorkerCandidates<'_>,
+            ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+                if req.info().request_id() == Some("uncached") {
+                    assert_eq!(req.sequence_hashes(), None);
+                } else {
+                    assert_eq!(req.sequence_hashes(), Some([17_u64].as_slice()));
+                }
+                assert!(req.policy_class().is_some());
+                Ok(req)
+            }
+        }
+        let (scheduler, _slots, _cfg, cancel) = make_scheduler(
+            HashMap::from([(0, SimpleWorkerConfig::default())]),
+            None,
+            false,
+            None,
+        );
+        assert!(scheduler.install_request_classifier(Box::new(Probe), cancel.clone()));
+        for (id, reuse) in [("uncached", false), ("normal", true)] {
+            let _lc = scheduler.begin_request_lifecycle(id).unwrap().unwrap();
+            let mut req = session_request(id, "s");
+            req.token_seq = Some(vec![17]);
+            let (admitted, _booking) = scheduler
+                .schedule_request_with_booking_and_refresh(req, Instant::now(), None, None, reuse)
+                .await
+                .unwrap();
+            assert!(
+                admitted.policy_class.is_none(),
+                "inheriting a default is not an override"
+            );
+        }
+        cancel.cancel();
     }
 
     #[tokio::test]

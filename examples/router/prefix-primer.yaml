@@ -4,10 +4,14 @@
 # Cold-prefix single-flight coalescing for concurrent agent swarms and parallel batches.
 #
 # The first request for a cold prefix (matching the leading `prefix_blocks` KV blocks)
-# dispatches immediately as the primer. Concurrent siblings sharing that prefix wait in a
-# prefix-keyed lane until the primer completes prefill (`Responding`) or `max_hold_ms`
+# dispatches immediately as the primer. Concurrent siblings sharing that prefix wait in
+# their own keyed lanes until the primer completes prefill (`Responding`) or `max_hold_ms`
 # elapses, then wake with a soft hint pointing to the worker that warmed the KV prefix.
-# Interactive traffic listed in `bypass_classes` is never held behind a cold-prefix primer.
+# Bypass applies to both named and default classes. Requests that require uncached
+# prefill, or whose class has a zero queue limit, also skip coalescing.
+# Only requests with matching hard pins, worker allowlists, required taints, and
+# affinity targets share a primer. An eligible target can restrict worker selection
+# under the default policy. Disable guide_to_primed_worker to leave selection unchanged.
 default_policy_class: background
 policy_classes:
   - name: interactive
