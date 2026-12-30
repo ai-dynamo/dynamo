@@ -4316,3 +4316,307 @@ class TestGuidedJsonThirteenthReviewRegressions:
         assert elapsed < 5.0, elapsed
         content = self._run(_LengthsTokenizer(), [[1, 4, 2, 3]])
         assert content == "[" + "1" * 30000 + "]"
+
+
+class TestGuidedJsonFourteenthReviewRegressions:
+    """Composed spellings, single-score joint span, shared prefixes."""
+
+    @staticmethod
+    def _run(tokenizer, batches, scored_batches=(), **kwargs):
+        kwargs.setdefault("guided_json_is_content", True)
+        kwargs.setdefault("reasoning_parser", None)
+        post = SglangStreamingPostProcessor(
+            tokenizer=tokenizer,
+            tool_call_parser=None,
+            **kwargs,
+        )
+        parts = []
+        tokens = []
+        for index, batch in enumerate(batches):
+            payload = {
+                "token_ids": batch,
+                "finish_reason": "stop" if index == len(batches) - 1 else None,
+            }
+            if index in scored_batches:
+                payload["log_probs"] = [-0.1] * len(batch)
+            choice = post.process_output(payload)
+            for item in choice if isinstance(choice, list) else [choice]:
+                if item:
+                    parts.append(item["delta"].get("content") or "")
+                    logprobs = item.get("logprobs") or {}
+                    tokens.extend(
+                        entry["token"] for entry in logprobs.get("content") or []
+                    )
+        return "".join(parts), tokens, post.post_stop_token_count()
+
+    def test_composed_marker_spelling_keeps_ordinary_text(self):
+        # ``<|end`` followed by an ordinary ``]`` spells the
+        # registered ``<|end]`` across the token boundary, and
+        # stripping that longer spelling by text removed the
+        # bracket. The ordinary piece can sit at either edge
+        # or between two specials, and it need not be a whole
+        # segment between distinctive characters: it merges
+        # with the neighbouring special's spelling (``true``
+        # after ``<|end``, ``1`` before ``end|>``). A marker
+        # whose spelling partitions into registered specials
+        # plus ordinary JSON text strips only at its own
+        # generating offset; each longer marker below still
+        # strips there, and inside a string it is data.
+        pieces = {
+            1: "[0",
+            2: "<|end",
+            3: "<|end]",
+            4: "end|>",
+            5: "]end|>",
+            6: "<|a",
+            7: "b|>",
+            8: "<|a]b|>",
+            9: "true",
+            10: "<|endtrue",
+            11: "1end|>",
+            12: "[",
+            13: "]",
+            14: "1",
+            15: "<|end1",
+            16: ",end|>",
+            17: "[1",
+            18: ",",
+            19: "2]",
+            20: "]]",
+            21: "a|>",
+            22: "]]]a|>",
+            23: "[0]",
+            24: '{"v":"',
+            25: '"}',
+        }
+        special_ids = {2, 3, 4, 5, 6, 7, 8, 10, 11, 15, 16, 20, 21, 22}
+        spellings = [pieces[token_id] for token_id in sorted(special_ids)]
+
+        def tokenizer(listed=True):
+            class _ComposedTokenizer:
+                _pieces = pieces
+                _special_ids = special_ids
+                all_special_tokens = spellings if listed else []
+                all_special_ids = sorted(special_ids) if listed else []
+
+                def decode(self, token_ids, skip_special_tokens=True):
+                    return "".join(
+                        self._pieces[token_id]
+                        for token_id in token_ids
+                        if not skip_special_tokens or token_id not in self._special_ids
+                    )
+
+            return _ComposedTokenizer()
+
+        cases = [
+            ([[1, 2, 13]], "[0]"),
+            ([[1], [2], [13]], "[0]"),
+            ([[1, 2], [13]], "[0]"),
+            ([[23, 3]], "[0]"),
+            ([[3, 23]], "[0]"),
+            ([[1, 13, 4]], "[0]"),
+            ([[5, 23]], "[0]"),
+            ([[1, 6, 13, 7]], "[0]"),
+            ([[1, 8]], "[0"),
+            ([[12, 2, 9, 13]], "[true]"),
+            ([[12, 10, 13]], "[]"),
+            ([[12, 14, 4, 13]], "[1]"),
+            ([[12, 11, 13]], "[]"),
+            ([[12, 2, 14, 13]], "[1]"),
+            ([[12, 15, 13]], "[]"),
+            ([[17, 18, 4, 19]], "[1,2]"),
+            ([[17, 16, 19]], "[12]"),
+            ([[1, 20, 13, 21]], "[0]"),
+            ([[1, 22]], "[0"),
+            ([[24, 3, 25]], '{"v":"<|end]"}'),
+            # A gated special inside a held suffix: ``]`` plus
+            # the ``]]`` special is a prefix of ``]]]a|>``, and
+            # holding it carried the special spelling into the
+            # next batch without its offset, where it leaked.
+            ([[13, 20], [17]], "][1"),
+            ([[20, 13], [17]], "][1"),
+        ]
+        for batches, expected in cases:
+            content, _, _ = self._run(tokenizer(), batches)
+            assert content == expected, batches
+        # Unlisted specials are learned from the ids that
+        # generate them: the longer marker can be indexed
+        # before the shorter one is ever seen, and learning
+        # the shorter one afterwards must still protect the
+        # ordinary bracket it composes with.
+        content, _, _ = self._run(tokenizer(listed=False), [[3], [1, 2, 13]])
+        assert content == "[0]"
+        content, _, _ = self._run(tokenizer(listed=False), [[2], [1, 2, 13]])
+        assert content == "[0]"
+
+    def test_composed_spellings_match_oracle(self):
+        # Random sequences of ordinary JSON fragments and
+        # registered specials, batched at random: the oracle
+        # keeps every ordinary fragment and strips every
+        # special, whichever longer spellings the pieces
+        # compose across their boundaries. Equality checks
+        # both directions -- ordinary text eaten as part of
+        # a composed marker, and a marker leaked as content.
+        import random
+
+        ordinary = ["[", "]", "{", "}", "1", "0", ",", ":", "true", " "]
+        specials = [
+            "<|end",
+            "<|end]",
+            "end|>",
+            "]end|>",
+            "<|a",
+            "b|>",
+            "<|a]b|>",
+            "<|endtrue",
+            "]]",
+            "a|>",
+            "]]]a|>",
+            "<|im_end|>",
+        ]
+        pieces = {}
+        special_ids = set()
+        for index, spelling in enumerate(ordinary):
+            pieces[index] = spelling
+        for index, spelling in enumerate(specials):
+            pieces[len(ordinary) + index] = spelling
+            special_ids.add(len(ordinary) + index)
+
+        class _OracleTokenizer:
+            _pieces = pieces
+            _special_ids = special_ids
+            all_special_tokens = specials
+            all_special_ids = sorted(special_ids)
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+
+        rng = random.Random(20261225)
+        for trial in range(300):
+            ids = [rng.randrange(len(pieces)) for _ in range(rng.randrange(13))]
+            batches = []
+            index = 0
+            while index < len(ids):
+                size = rng.randrange(1, 5)
+                batches.append(ids[index : index + size])
+                index += size
+            if not batches:
+                batches = [[]]
+            expected = "".join(
+                pieces[token_id] for token_id in ids if token_id not in special_ids
+            )
+            content, _, _ = self._run(_OracleTokenizer(), batches)
+            assert content == expected, (trial, ids, batches)
+
+    def test_single_scored_joint_span_entry_keeps_visible_score(self):
+        # Punctuation cleanup with ``stop="hi"``: one scored
+        # byte of a U+FFFD is held by incremental decoding,
+        # then the rest of that character, another U+FFFD,
+        # twenty two-space/period pairs and ``hi`` arrive
+        # unscored and share one joint fallback span. The
+        # single scored entry carried the group's metadata,
+        # but the boundary resolution only ran for a run of
+        # two or more scored entries, so stop trimming
+        # dropped its score even though the client receives
+        # both replacement characters. The scored byte can
+        # also sit inside the group, behind an unscored held
+        # byte; either way its visible score is retained.
+        class _CleanupByteTokenizer:
+            _pieces = {1: b"  ", 2: b".", 3: b"hi"}
+            all_special_tokens = []
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                raw = b"".join(
+                    bytes([token_id - 100])
+                    if token_id >= 100
+                    else self._pieces[token_id]
+                    for token_id in token_ids
+                )
+                for cut in range(len(raw), -1, -1):
+                    try:
+                        head = raw[:cut].decode("utf-8")
+                        break
+                    except UnicodeDecodeError:
+                        continue
+                tail = raw[cut:]
+                if tail:
+                    ascii_head = "".join(char for char in head if ord(char) < 128)
+                    text = ascii_head + "\ufffd" * len(tail)
+                else:
+                    text = head
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text
+
+        replacement = [100 + byte for byte in "\ufffd".encode()]
+        rest = replacement + [1, 2] * 20 + [3]
+        content, tokens, _ = self._run(
+            _CleanupByteTokenizer(),
+            [[replacement[0]], replacement[1:] + rest],
+            scored_batches={0},
+            guided_json_is_content=False,
+            stop_strings={"hi"},
+        )
+        assert content == "\ufffd\ufffd" + " ." * 20
+        assert len(tokens) == 1
+        content, tokens, _ = self._run(
+            _CleanupByteTokenizer(),
+            [[replacement[0]], [replacement[1]], [replacement[2]] + rest],
+            scored_batches={1},
+            guided_json_is_content=False,
+            stop_strings={"hi"},
+        )
+        assert content == "\ufffd\ufffd" + " ." * 20
+        assert len(tokens) == 1
+
+    def test_shared_marker_prefixes_do_not_rescan_digit_run(self):
+        # Two gated markers share a prefix of n ``1`` digits.
+        # Every suffix of an ordinary digit run then had a
+        # prefix bucket containing both markers, and the
+        # hold check sliced and compared both spellings at
+        # every suffix length before the ordinary-tail check
+        # could release the digits: O(n^2) character work in
+        # one flush, with neither special id present.
+        # Markers sharing an exact prefix share one prefix
+        # entry now, with their gating flags aggregated, so
+        # the run is one pass and both markers still strip
+        # at their generating offsets.
+        prefix = "1" * 200000
+        markers = [prefix + "<|a|>", prefix + "<|b|>"]
+
+        class _SharedPrefixTokenizer:
+            _pieces = {1: "[", 2: "1" * 400000, 3: "]", 4: markers[0], 5: markers[1]}
+            _special_ids = {4, 5}
+            all_special_tokens = markers
+            all_special_ids = [4, 5]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+
+        # Index the markers first so the timing below is the
+        # digit-run flush alone, not one-time index building.
+        post = SglangStreamingPostProcessor(
+            tokenizer=_SharedPrefixTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=None,
+            guided_json_is_content=True,
+        )
+        opening = post.process_output({"token_ids": [1], "finish_reason": None})
+        assert opening["delta"].get("content") == "["
+        start = time.perf_counter()
+        digits = post.process_output({"token_ids": [2], "finish_reason": None})
+        elapsed = time.perf_counter() - start
+        assert digits["delta"].get("content") == "1" * 400000
+        assert elapsed < 2.0, elapsed
+        closing = post.process_output({"token_ids": [3], "finish_reason": "stop"})
+        assert closing["delta"].get("content") == "]"
+        content, _, _ = self._run(_SharedPrefixTokenizer(), [[1, 4, 5, 2, 3]])
+        assert content == "[" + "1" * 400000 + "]"

@@ -1239,6 +1239,11 @@ class SglangStreamingPostProcessor:
     # that its standalone spelling hides (see _contextual_leading_prefix).
     _skipped_spelling_caches: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
     _skipped_spelling_caches_lock = threading.Lock()
+    # Characters guided JSON can spell outside a string: structural
+    # characters, number characters, and the letters of the three
+    # literals. Ordinary text composed with a shorter special can
+    # spell a longer marker only through these characters.
+    _JSON_SPELLABLE_CHARS = frozenset(' \t\r\n[]{},:"0123456789-+.eEtruefalsn')
 
     def __init__(
         self,
@@ -3448,30 +3453,39 @@ class SglangStreamingPostProcessor:
                 # the score boundary within the group; entries
                 # before it end at or before the boundary (the
                 # group is the first crossing), and entries after
-                # it follow the boundary in stream order.
+                # it follow the boundary in stream order. A
+                # single scored entry resolves the same way --
+                # the rest of its group arrived unscored -- and
+                # an entry without group metadata, or whose
+                # group cannot resolve, is dropped from its
+                # position onward without discarding the
+                # resolved scores before it.
                 run_start = crossing_index
                 while run_start > 0 and spans[run_start - 1] == span:
                     run_start -= 1
                 run_end = crossing_index
                 while run_end + 1 < len(spans) and spans[run_end + 1] == span:
                     run_end += 1
-                if run_end > run_start:
-                    run_entries = self._pending_logprobs_content[
-                        run_start : run_end + 1
-                    ]
-                    infos = [
-                        self._joint_span_entries.get(id(entry)) for entry in run_entries
-                    ]
-                    first_info = infos[0]
-                    if first_info is not None and all(
-                        info is not None and info[0] is first_info[0] for info in infos
-                    ):
-                        kept = self._joint_span_kept_count(first_info[0], boundary)
-                        if kept is not None:
-                            dropped = sum(
-                                info[1] >= kept for info in infos if info is not None
-                            )
-                            return dropped + (len(spans) - run_end - 1)
+                run_entries = self._pending_logprobs_content[run_start : run_end + 1]
+                infos = [
+                    self._joint_span_entries.get(id(entry)) for entry in run_entries
+                ]
+                if any(info is not None for info in infos):
+                    kept_by_group: dict[int, int | None] = {}
+                    for offset, info in enumerate(infos):
+                        if info is not None:
+                            group_key = id(info[0])
+                            if group_key not in kept_by_group:
+                                kept_by_group[group_key] = self._joint_span_kept_count(
+                                    info[0], boundary
+                                )
+                            kept = kept_by_group[group_key]
+                            if kept is not None and info[1] < kept:
+                                continue
+                        return (run_end - run_start - offset + 1) + (
+                            len(spans) - run_end - 1
+                        )
+                    return len(spans) - run_end - 1
         count = 0
         index = len(spans) - 1
         while index >= 0:
@@ -5880,6 +5894,12 @@ class SglangStreamingPostProcessor:
             # by ordinary tokens in a segment without one is never
             # stripped.
             marker_offsets: frozenset[tuple[int, int, str]] = frozenset()
+            # Update the marker index with this segment's
+            # spellings first: whether a marker needs a verified
+            # offset can depend on the other registered specials
+            # it composes with, including a shorter one learned
+            # in this very segment.
+            gated_marker_spellings = self._guided_framing_index()[8]
             # Registered or not: an unlisted skipped token with an
             # ordinary spelling is identified by the same offset
             # check, where spelling alone could not be trusted.
@@ -5889,6 +5909,7 @@ class SglangStreamingPostProcessor:
                 if (spelling := self._skipped_token_spelling(token_id)) is not None
                 and (
                     not spelling
+                    or spelling in gated_marker_spellings
                     or self._needs_verified_marker_offset(spelling)
                     or self._has_contextual_contribution(token_id, spelling)
                 )
@@ -6371,10 +6392,7 @@ class SglangStreamingPostProcessor:
         at its generating offset too.
         """
         json_segment = any(
-            segment
-            and all(
-                char in ' \t\r\n[]{},:"0123456789-+.eEtruefalsn' for char in segment
-            )
+            segment and all(char in cls._JSON_SPELLABLE_CHARS for char in segment)
             for segment in re.split(r"[<>|]", spelling)
         )
         return (
@@ -6389,6 +6407,268 @@ class SglangStreamingPostProcessor:
             # occurrence of the trimmed spelling is then safe too.
             or (bool(spelling.strip()) and spelling != spelling.strip())
         )
+
+    @classmethod
+    def _marker_spelling_is_composable(cls, marker: str, known_trie: list[Any]) -> bool:
+        """Whether *marker* can be composed across a token boundary.
+
+        The segment check in :meth:`_needs_verified_marker_offset`
+        only sees an ordinary piece that is a whole segment
+        between distinctive characters. ``<|end]`` has no such
+        segment -- ``end]`` mixes the shorter special's letters
+        with the bracket -- yet ``<|end`` followed by an ordinary
+        ``]`` spells it, and stripping by text ate the bracket.
+        The general question is whether the spelling partitions
+        into registered specials and ordinary JSON text (at
+        either edge, or between specials, with the ordinary
+        piece merging into a neighbour's segment): then a text
+        match may be that composition rather than this marker's
+        own token, so it strips only at its generating offset.
+        *known_trie* holds every registered or discovered
+        special spelling. The partition search walks that trie
+        from each reachable position; a search that exhausts
+        its step budget answers yes, gating the marker, rather
+        than spending unbounded time in a synchronous flush --
+        preserving ordinary text is the safe direction, and the
+        marker still strips at its verified offset.
+        """
+        if not any(char in cls._JSON_SPELLABLE_CHARS for char in marker):
+            return False
+        children, terminals = known_trie
+        length = len(marker)
+        # End of the JSON-spellable run containing each position,
+        # so an ordinary piece starting there can end anywhere
+        # up to it in one interval step.
+        run_ends = [0] * (length + 1)
+        for index in range(length - 1, -1, -1):
+            run_ends[index] = (
+                run_ends[index + 1] + 1
+                if marker[index] in cls._JSON_SPELLABLE_CHARS
+                else 0
+            )
+        reachable_without = [False] * (length + 1)
+        reachable_with = [False] * (length + 1)
+        reachable_without[0] = True
+        ordinary_covered_until = 0
+        steps = 0
+        budget = 4096 + 16 * length
+        for index in range(length):
+            if not (reachable_without[index] or reachable_with[index]):
+                continue
+            run_end = index + run_ends[index]
+            if run_end > index and ordinary_covered_until < run_end:
+                for end in range(
+                    max(index + 1, ordinary_covered_until + 1), run_end + 1
+                ):
+                    reachable_with[end] = True
+                ordinary_covered_until = run_end
+            node = 0
+            for end in range(index, length):
+                steps += 1
+                if steps > budget:
+                    return True
+                node = children.get((node, marker[end]))
+                if node is None:
+                    break
+                if node in terminals:
+                    if reachable_without[index]:
+                        reachable_without[end + 1] = True
+                    if reachable_with[index]:
+                        reachable_with[end + 1] = True
+        return reachable_with[length]
+
+    def _guided_framing_index(self, extra_markers: Any = ()) -> list[Any]:
+        """The cached framing-marker index, updated with new spellings.
+
+        Layout: ``[markers, marker_trie, max_marker_len,
+        prefix_hashes, match_hashes, prefix_nodes,
+        prefix_children, known_trie, gated_markers,
+        candidate_markers, composability_work]``. Only markers
+        that strip by spelling join the match trie. Every
+        distinct prefix of a non-structural marker is one
+        ``prefix_nodes`` entry -- ``[gated_count, total_count,
+        representative, second_hash]`` -- shared by every marker
+        with that exact prefix, so a hash bucket holds distinct
+        prefixes rather than one entry per marker: two gated
+        markers sharing a long digit prefix put both spellings
+        in every suffix bucket of an ordinary digit run, and
+        verifying both at every suffix length was quadratic
+        character work in one flush. ``known_trie`` holds every
+        marker spelling for the composition check, and
+        ``candidate_markers`` are the spelling-stripped markers
+        a newly learned shorter special could still compose:
+        learning one rechecks the candidates containing it and
+        gates any that become composable, removing them from
+        the match indexes, because an unlisted longer marker
+        can be indexed before the shorter one is ever seen.
+        """
+        cached = self._guided_framing_marker_index
+        if cached is None:
+            cached = [
+                set(),
+                {},
+                0,
+                {},
+                {},
+                [[0, 0, "", 0]],
+                {},
+                [{}, set()],
+                set(),
+                set(),
+                {},
+            ]
+            self._guided_framing_marker_index = cached
+        (
+            markers,
+            marker_trie,
+            max_marker_len,
+            prefix_hashes,
+            match_hashes,
+            prefix_nodes,
+            prefix_children,
+            known_trie,
+            gated_markers,
+            candidate_markers,
+            composability_work,
+        ) = cached
+        new_markers = (
+            self._guided_framing_unindexed_markers | set(extra_markers)
+        ) - markers
+        self._guided_framing_unindexed_markers.clear()
+        if not markers and not marker_trie and not prefix_hashes:
+            new_markers |= {
+                marker
+                for marker in getattr(self.tokenizer, "all_special_tokens", []) or []
+                if isinstance(marker, str) and marker
+            }
+        if not new_markers:
+            return cached
+        existing_candidates = set(candidate_markers)
+        known_children, known_terminals = known_trie
+        for marker in new_markers:
+            markers.add(marker)
+            node = 0
+            for char in marker:
+                child = known_children.get((node, char))
+                if child is None:
+                    child = len(known_children) + 1
+                    known_children[(node, char)] = child
+                node = child
+            known_terminals.add(node)
+        for marker in new_markers:
+            if self._is_structural_spelling(marker):
+                # Structural-only spellings join neither match
+                # index (see _strip_guided_framing_mapped); they
+                # strip only through a verified offset.
+                gated_markers.add(marker)
+                continue
+            gated = self._needs_verified_marker_offset(
+                marker
+            ) or self._marker_spelling_is_composable(marker, known_trie)
+            max_marker_len = max(max_marker_len, len(marker))
+            if gated:
+                gated_markers.add(marker)
+            else:
+                if any(char in self._JSON_SPELLABLE_CHARS for char in marker):
+                    candidate_markers.add(marker)
+                node = marker_trie
+                for depth, char in enumerate(marker, 1):
+                    node = node.setdefault(char, {})
+                    if depth == 32 and len(marker) > 32:
+                        # Long lengths reachable from this
+                        # branch, recorded at the bounded-walk
+                        # depth: the scan tries only these, not
+                        # every registered long length from
+                        # unrelated branches.
+                        branch = node.setdefault(None, [set(), None])
+                        if len(marker) not in branch[0]:
+                            branch[0].add(len(marker))
+                            branch[1] = None
+                node[""] = marker
+            # Every distinct prefix, hashed incrementally. A
+            # shared prefix updates its one node's counts; the
+            # second hash lets the hold check tell a hash
+            # collision from a shared prefix without slicing
+            # and comparing the suffix at every position.
+            prefix_hash = 0
+            power = 1
+            prefix_hash2 = 0
+            power2 = 1
+            parent = 0
+            for prefix_len, char in enumerate(marker, 1):
+                prefix_hash = (prefix_hash + ord(char) * power) & 0xFFFFFFFFFFFFFFFF
+                power = power * 131 & 0xFFFFFFFFFFFFFFFF
+                prefix_hash2 = (prefix_hash2 + ord(char) * power2) & 0xFFFFFFFFFFFFFFFF
+                power2 = power2 * 137 & 0xFFFFFFFFFFFFFFFF
+                node_id = prefix_children.get((parent, char))
+                if node_id is None:
+                    node_id = len(prefix_nodes)
+                    prefix_children[(parent, char)] = node_id
+                    prefix_nodes.append([0, 0, marker, prefix_hash2])
+                    prefix_hashes.setdefault((prefix_len, prefix_hash), []).append(
+                        node_id
+                    )
+                prefix_node = prefix_nodes[node_id]
+                prefix_node[0] += gated
+                prefix_node[1] += 1
+                parent = node_id
+            if not gated:
+                # The whole-marker hash, for the long-prefix
+                # match check in the scan. A list, because two
+                # spellings can share a hash key and overwriting
+                # one leaked that marker.
+                match_hashes.setdefault((len(marker), prefix_hash), []).append(marker)
+        cached[2] = max_marker_len
+        for marker in existing_candidates:
+            if marker in gated_markers:
+                continue
+            if not any(
+                len(new_marker) < len(marker) and new_marker in marker
+                for new_marker in new_markers
+            ):
+                continue
+            # Rechecking a candidate on every shorter special
+            # learned inside it is bounded the same way as the
+            # search itself: past the budget the marker gates.
+            work = composability_work.get(marker, 0) + len(marker)
+            composability_work[marker] = work
+            if work <= 65536 + 16 * len(marker) and not (
+                self._marker_spelling_is_composable(marker, known_trie)
+            ):
+                continue
+            gated_markers.add(marker)
+            candidate_markers.discard(marker)
+            composability_work.pop(marker, None)
+            parent = 0
+            for char in marker:
+                parent = prefix_children[(parent, char)]
+                prefix_nodes[parent][0] += 1
+            marker_hash = 0
+            power = 1
+            for char in marker:
+                marker_hash = (marker_hash + ord(char) * power) & 0xFFFFFFFFFFFFFFFF
+                power = power * 131 & 0xFFFFFFFFFFFFFFFF
+            bucket = match_hashes.get((len(marker), marker_hash))
+            if bucket is not None and marker in bucket:
+                bucket.remove(marker)
+                if not bucket:
+                    del match_hashes[(len(marker), marker_hash)]
+            path = []
+            node = marker_trie
+            for char in marker:
+                child = node.get(char)
+                if child is None:
+                    path = None
+                    break
+                path.append((node, char, child))
+                node = child
+            if path is not None:
+                node.pop("", None)
+                for parent_node, char, child in reversed(path):
+                    if child:
+                        break
+                    del parent_node[char]
+        return cached
 
     @staticmethod
     def _piece_is_framing_marker(piece: str, spelling: str) -> bool:
@@ -6922,108 +7202,48 @@ class SglangStreamingPostProcessor:
         # prefix hashes instead of a second trie walk, for
         # the reason below.
         offset_spellings = {spelling for _, _, spelling in marker_offsets if spelling}
-        cached = self._guided_framing_marker_index
-        if cached is None:
-            # A marker ordinary text could spell (a special token
-            # spelled "]]", "1" or "true", say) cannot be told apart
-            # from the same characters spelled by ordinary tokens, and
-            # stripping by spelling silently rewrites valid JSON -- a
-            # registered "1" turned an ordinary 12 into 2. Such a
-            # marker is framing only at an offset its special token
-            # actually generated (*marker_offsets*, in coordinates
-            # including any held text prepended below). A marker using
-            # a character guided JSON cannot contain outside a string
-            # ("<|im_end|>") cannot collide there, so it still strips
-            # by spelling -- unless it also contains a quote, which
-            # lets it cross into a string value where those characters
-            # are ordinary data ('"<tag>"'). A structural-only marker
-            # also never holds a partial tail back, since a lone
-            # ordinary bracket is JSON, not half a marker, so it
-            # joins neither index below: an all-space special of
-            # length m in the trie restarted its walk at every one
-            # of n ordinary spaces between JSON elements, an
-            # O(n * min(n, m)) flush even when the special id
-            # never appeared, for a spelling that only ever
-            # strips through a verified offset.
-            cached = [set(), {}, 0, {}, {}]
-            self._guided_framing_marker_index = cached
+        # A marker ordinary text could spell (a special token
+        # spelled "]]", "1" or "true", say) cannot be told apart
+        # from the same characters spelled by ordinary tokens, and
+        # stripping by spelling silently rewrites valid JSON -- a
+        # registered "1" turned an ordinary 12 into 2. Such a
+        # marker is framing only at an offset its special token
+        # actually generated (*marker_offsets*, in coordinates
+        # including any held text prepended below). A marker using
+        # a character guided JSON cannot contain outside a string
+        # ("<|im_end|>") cannot collide there, so it still strips
+        # by spelling -- unless it also contains a quote, which
+        # lets it cross into a string value where those characters
+        # are ordinary data ('"<tag>"'), or its spelling composes
+        # from a shorter special plus ordinary JSON text. A
+        # structural-only marker also never holds a partial tail
+        # back, since a lone ordinary bracket is JSON, not half a
+        # marker, so it joins neither match index: an all-space
+        # special of length m in the trie restarted its walk at
+        # every one of n ordinary spaces between JSON elements,
+        # an O(n * min(n, m)) flush even when the special id
+        # never appeared, for a spelling that only ever strips
+        # through a verified offset. Newly discovered spellings
+        # join the cached index in place; rebuilding it whenever
+        # one marker is learned made a stream of distinct
+        # one-marker batches quadratic.
+        cached = self._guided_framing_index(offset_spellings)
         (
-            markers,
+            _markers,
             marker_trie,
             max_marker_len,
             prefix_hashes,
             match_hashes,
+            prefix_nodes,
+            *_index_rest,
         ) = cached
-        # Newly discovered spellings join the index in place:
-        # rebuilding it whenever one marker is learned made a
-        # stream of distinct one-marker batches quadratic.
-        new_markers = (
-            self._guided_framing_unindexed_markers | offset_spellings
-        ) - markers
-        self._guided_framing_unindexed_markers.clear()
-        if len(markers) == 0 and marker_trie == {} and not prefix_hashes:
-            new_markers |= {
-                marker
-                for marker in getattr(self.tokenizer, "all_special_tokens", []) or []
-                if isinstance(marker, str) and marker
-            }
-        for marker in new_markers:
-            markers.add(marker)
-            if self._is_structural_spelling(marker):
-                continue
-            gated = self._needs_verified_marker_offset(marker)
-            max_marker_len = max(max_marker_len, len(marker))
-            if not gated:
-                node = marker_trie
-                for depth, char in enumerate(marker, 1):
-                    node = node.setdefault(char, {})
-                    if depth == 32 and len(marker) > 32:
-                        # Long lengths reachable from this
-                        # branch, recorded at the bounded-walk
-                        # depth: the scan below tries only
-                        # these, not every registered long
-                        # length from unrelated branches.
-                        branch = node.setdefault(None, [set(), None])
-                        if len(marker) not in branch[0]:
-                            branch[0].add(len(marker))
-                            branch[1] = None
-                node[""] = marker
-            # Every prefix of a non-structural marker, hashed
-            # incrementally, with whether every marker sharing
-            # that prefix is gated. The partial-tail check
-            # below hashes the text's suffixes once, backwards,
-            # instead of walking a trie from every position in
-            # the tail window: a gated marker spelled with a
-            # long run of one ordinary character (digits, say)
-            # made each of those walks rescan the run, the
-            # same quadratic the structural spelling caused
-            # through the match trie. Every marker for a key
-            # is kept -- two spellings can share a hash, and
-            # keeping one representative lost the other --
-            # so a hash hit is verified exactly before
-            # anything is held.
-            prefix_hash = 0
-            power = 1
-            for prefix_len, char in enumerate(marker, 1):
-                prefix_hash = (prefix_hash + ord(char) * power) & 0xFFFFFFFFFFFFFFFF
-                power = power * 131 & 0xFFFFFFFFFFFFFFFF
-                prefix_hashes.setdefault((prefix_len, prefix_hash), []).append(
-                    (gated, marker)
-                )
-            if not gated:
-                # The whole-marker hash, for the long-prefix
-                # match check in the scan below. A list, for
-                # the collision reason above: overwriting
-                # one spelling leaked that marker.
-                match_hashes.setdefault((len(marker), prefix_hash), []).append(marker)
-        if new_markers:
-            cached[2] = max_marker_len
         # Proven marker spans strip whole, contextual whitespace
         # included, at exactly the offset their token generated.
         offset_strips: dict[int, int] = {}
         for strip_start, strip_end, _ in marker_offsets:
             if strip_end > offset_strips.get(strip_start, strip_start):
                 offset_strips[strip_start] = strip_end
+        offset_strip_starts = sorted(offset_strips)
         # No early return when the marker set is still empty: an early
         # chunk can open a JSON string before the first unlisted
         # special token is learned, and the quote/escape state must be
@@ -7050,29 +7270,43 @@ class SglangStreamingPostProcessor:
         if not flush and max_marker_len > 1 and prefix_hashes:
             window_start = max(0, len(text) - max_marker_len + 1)
             suffix_hash = 0
+            suffix_hash2 = 0
             for pos in range(len(text) - 1, window_start - 1, -1):
                 suffix_hash = (ord(text[pos]) + 131 * suffix_hash) & 0xFFFFFFFFFFFFFFFF
+                suffix_hash2 = (
+                    ord(text[pos]) + 137 * suffix_hash2
+                ) & 0xFFFFFFFFFFFFFFFF
                 suffix_len = len(text) - pos
                 if suffix_len < max_marker_len:
                     entry = prefix_hashes.get((suffix_len, suffix_hash))
                     if entry is not None:
-                        if len(entry) == 1:
-                            gated, representative = entry[0]
-                            hold_candidates[pos] = (gated, representative, suffix_hash)
-                        else:
-                            # A shared key: only spellings whose
-                            # prefix is exactly this suffix can
-                            # be split here, and only their
-                            # gated state counts.
+                        # One entry per distinct prefix, however
+                        # many markers share it; the second hash
+                        # separates a collision from a shared
+                        # prefix, so only a genuine double
+                        # collision reaches the exact comparison.
+                        nodes = [
+                            prefix_nodes[node_id]
+                            for node_id in entry
+                            if prefix_nodes[node_id][3] == suffix_hash2
+                        ]
+                        if len(nodes) == 1:
+                            node = nodes[0]
+                            hold_candidates[pos] = (
+                                node[0] == node[1],
+                                node[2],
+                                suffix_hash,
+                            )
+                        elif nodes:
                             exact = [
-                                (gated, marker)
-                                for gated, marker in entry
-                                if text[pos:] == marker[:suffix_len]
+                                node
+                                for node in nodes
+                                if text[pos:] == node[2][:suffix_len]
                             ]
                             if exact:
                                 hold_candidates[pos] = (
-                                    all(gated for gated, _ in exact),
-                                    exact[0][1],
+                                    all(node[0] == node[1] for node in exact),
+                                    exact[0][2],
                                     suffix_hash,
                                 )
             if hold_candidates and ordinary_tail:
@@ -7183,7 +7417,22 @@ class SglangStreamingPostProcessor:
                 ordinary_exception = ordinary_tail_hashes.get(
                     suffix_len
                 ) == suffix_hash and (suffix_len <= bracket_suffix_len or all_gated)
-                if not ordinary_exception and text[i:] == representative[:suffix_len]:
+                # A suffix containing a proven gated special is
+                # not held: any longer marker it could complete
+                # in a later delta is composed from that special
+                # and the text around it, so it strips only at
+                # its own offset and the ordinary text here is
+                # content. Holding the suffix instead carried
+                # the gated spelling into the next delta without
+                # its offset, where it leaked as content.
+                strip_inside = bisect_right(offset_strip_starts, i) < len(
+                    offset_strip_starts
+                )
+                if (
+                    not ordinary_exception
+                    and not strip_inside
+                    and text[i:] == representative[:suffix_len]
+                ):
                     # Possible marker split across deltas; wait
                     # for the rest. The hash hit is verified
                     # against a marker sharing the prefix, so a
