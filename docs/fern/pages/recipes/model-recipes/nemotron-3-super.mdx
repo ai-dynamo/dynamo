@@ -465,9 +465,10 @@ All five targets use two TP4 workers, three speculative tokens and the KV router
 |---|---|---|---|---|---|
 | **GPUs** | 8x B200 (2x TP4) | 8x H200 (2x TP4) | 8x B200 (2x TP4) | 8x H200 (2x TP4) | 8x GB300 (2x TP4) |
 | **Precision** | NVFP4 + FP8 KV | FP8 + FP8 KV | NVFP4 + FP8 KV | FP8 + FP8 KV | NVFP4 + FP8 KV |
+| **Context (tokens)** | 131,072 | 131,072 | 131,072 | 131,072 | 262,144 |
 | **MoE backend** | FLASHINFER_TRTLLM | FLASHINFER_CUTLASS | FLASHINFER_TRTLLM | FLASHINFER_CUTLASS | FLASHINFER_TRTLLM |
 | **Attention backend** | FLASH_ATTN | FLASH_ATTN | FLASH_ATTN | FLASH_ATTN | FlashInfer TRT-LLM |
-| **All2All backend** | DeepEP high-throughput | FlashInfer NVLink one-sided | DeepEP low-latency | DeepEP high-throughput | DeepEP low-latency |
+| **All2All backend** | DeepEP high-throughput | FlashInfer NVLink one-sided | DeepEP low-latency | DeepEP high-throughput | DeepEP low-latency (configured) |
 | **Speculative decoding** | MTP | MTP | MTP | MTP | Separate BF16 MTPv2 head |
 
 <div data-sku="b200 h200">

@@ -9,21 +9,22 @@ Recipes for **nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4** (B200 and GB300) 
 
 Use the [GB300 agentic profile](#gb300-agentic-deployment) for two ARM64 nodes with four GPUs each. B200 and H200 support both chat and agentic workloads.
 
-## B200 and H200 Configurations
+## Configurations
 
-|                          | B200 chat                    | H200 chat                     | B200 agentic                 | H200 agentic                 |
-|--------------------------|------------------------------|-------------------------------|------------------------------|------------------------------|
-| **GPU** (per worker)     | 4× B200                      | 4× H200                       | 4× B200                      | 4× H200                      |
-| **Mode**                 | aggregated                   | aggregated                    | aggregated                   | aggregated                   |
-| **Framework**            | vLLM 0.21.0                  | vLLM 0.21.0                   | vLLM 0.21.0                  | vLLM 0.21.0                  |
-| **Precision**            | NVFP4 + FP8 KV               | FP8 + FP8 KV                  | NVFP4 + FP8 KV               | FP8 + FP8 KV                 |
-| **Parallelism**          | TP4 + EP                     | TP4 + EP                      | TP4 + EP                     | TP4 + EP                     |
-| **MoE backend**          | FLASHINFER_TRTLLM            | FLASHINFER_CUTLASS (default)  | FLASHINFER_TRTLLM            | FLASHINFER_CUTLASS (default) |
-| **Attention backend**    | FLASH_ATTN                   | FLASH_ATTN (default)          | FLASH_ATTN                   | FLASH_ATTN (default)         |
-| **AllReduce backend**    | FlashInfer TRTLLM            | FlashInfer TRTLLM (default)   | FlashInfer TRTLLM            | FlashInfer TRTLLM (default)  |
-| **All2All backend**      | DeepEP high-throughput       | FlashInfer NVLink one-sided   | DeepEP low-latency           | DeepEP high-throughput       |
-| **Routing**              | KV-aware                     | KV-aware                      | KV-aware                     | KV-aware                     |
-| **Speculative decoding** | MTP (DL=3)                   | MTP (DL=3)                    | MTP (DL=3)                   | MTP (DL=3)                   |
+|                          | B200 chat                    | H200 chat                     | B200 agentic                 | H200 agentic                 | GB300 agentic                     |
+|--------------------------|------------------------------|-------------------------------|------------------------------|------------------------------|-----------------------------------|
+| **GPU** (per worker)     | 4× B200                      | 4× H200                       | 4× B200                      | 4× H200                      | 4× GB300                          |
+| **Mode**                 | aggregated                   | aggregated                    | aggregated                   | aggregated                   | aggregated                        |
+| **Framework**            | vLLM 0.21.0                  | vLLM 0.21.0                   | vLLM 0.21.0                  | vLLM 0.21.0                  | vLLM 0.35.0                       |
+| **Precision**            | NVFP4 + FP8 KV               | FP8 + FP8 KV                  | NVFP4 + FP8 KV               | FP8 + FP8 KV                 | NVFP4 + FP8 KV                    |
+| **Context (tokens)**     | 131,072                      | 131,072                       | 131,072                      | 131,072                      | 262,144                           |
+| **Parallelism**          | TP4 + EP                     | TP4 + EP                      | TP4 + EP                     | TP4 + EP                     | TP4 + EP                          |
+| **MoE backend**          | FLASHINFER_TRTLLM            | FLASHINFER_CUTLASS (default)  | FLASHINFER_TRTLLM            | FLASHINFER_CUTLASS (default) | FLASHINFER_TRTLLM                 |
+| **Attention backend**    | FLASH_ATTN                   | FLASH_ATTN (default)          | FLASH_ATTN                   | FLASH_ATTN (default)         | FlashInfer TRT-LLM                |
+| **AllReduce backend**    | FlashInfer TRTLLM            | FlashInfer TRTLLM (default)   | FlashInfer TRTLLM            | FlashInfer TRTLLM (default)  | FlashInfer TRT-LLM                |
+| **All2All backend**      | DeepEP high-throughput       | FlashInfer NVLink one-sided   | DeepEP low-latency           | DeepEP high-throughput       | DeepEP low-latency (configured)   |
+| **Routing**              | KV-aware                     | KV-aware                      | KV-aware                     | KV-aware                     | KV router (events off)            |
+| **Speculative decoding** | MTP (DL=3)                   | MTP (DL=3)                    | MTP (DL=3)                   | MTP (DL=3)                   | BF16 MTPv2 (DL=3)                 |
 
 ## Supported features
 
@@ -34,7 +35,7 @@ Use the [GB300 agentic profile](#gb300-agentic-deployment) for two ARM64 nodes w
 
 ## GB300 Agentic Deployment
 
-This [aggregated deployment](vllm/agg-gb300-agentic/deploy.yaml) runs Dynamo 1.8.0 with vLLM 0.35.0. Each of the two workers uses tensor parallelism across four GPUs (TP4), expert parallelism and DeepEP low-latency communication. The NVFP4 target verifies up to three speculative tokens from the separate [BF16 MTPv2 head](https://huggingface.co/nvidia/Nemotron-3-Super-120B-A12B-BF16-MTPv2). Workers use FP8 KV cache and a 262,144-token context. The frontend uses the KV router. Workers cache prefixes locally with KV event publication off.
+This [aggregated deployment](vllm/agg-gb300-agentic/deploy.yaml) runs Dynamo 1.8.0 with vLLM 0.35.0. Each of the two workers uses tensor parallelism across four GPUs (TP4) and expert parallelism. The manifest requests `deepep_low_latency` for all-to-all communication. The reference run used a single data-parallel rank per worker, so the results do not establish a DeepEP speedup. The NVFP4 target verifies up to three speculative tokens from the separate [BF16 MTPv2 head](https://huggingface.co/nvidia/Nemotron-3-Super-120B-A12B-BF16-MTPv2). Workers use FP8 KV cache and a 262,144-token context. The frontend uses the KV router. Workers cache prefixes locally with KV event publication off.
 
 ### Prerequisites
 
