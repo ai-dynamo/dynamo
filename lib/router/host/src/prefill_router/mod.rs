@@ -28,9 +28,9 @@ use crate::{
     RoutingHost, SelectionPolicySource,
     encoder_router::EncoderResultReleaseSupported,
     routing_host::{
-        PrefillDispatch, ResponseItemOutcome, cancelled_error, classification_failure,
-        classifier_abort_error, classifier_failure_response, classify_response_item,
-        dispatch_staged_decode,
+        PrefillDispatch, PrefillDispatchStart, ResponseItemOutcome, cancelled_error,
+        classification_failure, classifier_abort_error, classifier_failure_response,
+        classify_response_item, dispatch_staged_decode,
     },
     session_affinity::{AffinityTarget, SessionAffinityMode},
     worker_set_target::{RouterTargetState, WorkerSetTarget, WorkerSetTargetId},
@@ -287,6 +287,8 @@ type SharedClassifierRuntime = Arc<
 /// which is an engine-owned KV handoff contract rather than a public response
 /// channel.
 pub struct PrefillRouter {
+    // Operator borrows the router, but an in-progress worker handoff can outlive that borrow.
+    self_weak: std::sync::Weak<Self>,
     binding: ArcSwapOption<PrefillBinding>,
     handoff_needs_prefill: AtomicBool,
     target: Mutex<Option<WorkerSetTargetId>>,
@@ -526,7 +528,6 @@ impl
             .get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
             .map_err(|message| anyhow::anyhow!("invalid session affinity context: {message}"))?;
 
-        let passthrough_phase = req.phase();
         if self.conditional_disagg_policy.is_enabled()
             && handoff != EncoderHandoff::MustConsume
             && !requires_prefill
@@ -603,14 +604,17 @@ impl
             }
         }
 
-        self.prefill_and_decode(
-            context.map(|_| req),
-            next,
-            handoff,
-            session_affinity,
-            passthrough_phase,
-            requires_prefill,
-        )
+        let router = self.self_weak.upgrade().ok_or(PrefillError::NotActivated)?;
+        dispatch_staged_decode(engine_ctx.as_ref(), |started| {
+            router.prefill_and_decode(
+                context.map(|_| req),
+                next,
+                handoff,
+                session_affinity,
+                requires_prefill,
+                started,
+            )
+        })
         .await
     }
 }
@@ -994,16 +998,17 @@ impl PrefillRouter {
         )
     }
 
-    pub(super) async fn prefill_and_decode(
-        &self,
+    async fn prefill_and_decode(
+        self: Arc<Self>,
         request: SingleIn<PreprocessedRequest>,
         next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
         handoff: EncoderHandoff,
         session_affinity: Option<Arc<SessionAffinityId>>,
-        passthrough_phase: RequestPhase,
         requires_prefill: bool,
+        started: PrefillDispatchStart,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
         let (mut req, mut context) = request.into_parts();
+        let passthrough_phase = req.phase();
         let engine_ctx = context.context();
         let original_max_tokens = req.stop_conditions.max_tokens;
         let tracker = req.ensure_tracker().clone();
@@ -1081,6 +1086,7 @@ impl PrefillRouter {
                     &binding,
                     handoff,
                     engine_ctx.clone(),
+                    &started,
                     &mut selected_prefill_worker,
                 )
                 .await?;
@@ -1200,9 +1206,7 @@ impl PrefillRouter {
             (true, true) => PrefillNeed::BeforeFirst,
         };
         let migration_state = decode_req.migration_state.clone();
-        let decode_result = dispatch_staged_decode(engine_ctx.as_ref(), async move {
-            // The same guard covers the remaining prefill frames, the phase
-            // barrier and decode routing. No additional cleanup window starts at EOF.
+        let decode_result = async {
             let completion = match tail {
                 Some(tail) => tail.finish(decode_req.prefill_result.as_mut()).await,
                 None => Ok(None),
@@ -1243,7 +1247,7 @@ impl PrefillRouter {
                     Err(error)
                 }
             }
-        })
+        }
         .await;
         drive_lifecycle(decode_result, request_lifecycle, lifecycle_retry_state)
     }
@@ -1254,12 +1258,13 @@ impl PrefillRouter {
         binding: &Arc<PrefillBinding>,
         handoff: EncoderHandoff,
         client: Arc<dyn AsyncEngineContext>,
+        started: &PrefillDispatchStart,
         selected_worker: &mut Option<dynamo_router_protocol::worker::WorkerWithDpRank>,
     ) -> Result<PrefillDispatch<PreparedPrefill>> {
         let prefill_ctx = prefill_context.context();
         binding
             .router
-            .select_and_dispatch_prefill(prefill_context, |request, target| {
+            .select_and_dispatch_prefill(prefill_context, started, |request, target| {
                 *selected_worker = Some(dynamo_router_protocol::worker::WorkerWithDpRank::new(
                     target.worker_id,
                     target.dp_rank.unwrap_or(0),

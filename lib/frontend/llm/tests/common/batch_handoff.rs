@@ -26,10 +26,20 @@ use tokio::sync::Notify;
 
 #[derive(Clone, Copy, PartialEq)]
 enum DisconnectAt {
-    BeforeTransfer,
+    PrefillError,
+    Empty,
+    Terminal,
+    Dispatch,
+    FirstFrame,
     BeforeEof,
     TailError,
     DecodeAffinity,
+}
+
+impl DisconnectAt {
+    fn has_staged_kv(self) -> bool {
+        !matches!(self, Self::PrefillError | Self::Empty | Self::Terminal)
+    }
 }
 
 struct Prefill {
@@ -67,11 +77,27 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Work
         match input.phase() {
             RequestPhase::Prefill => {
                 let prefill = self.prefill.clone();
+                let point = prefill.disconnect_at;
+                if !point.has_staged_kv() {
+                    let frames = stream! {
+                        let _dropped = prefill.dropped.clone().drop_guard();
+                        prefill.pause_at(point).await;
+                        if point == DisconnectAt::PrefillError {
+                            yield Annotated::from_error("prefill failed before staging");
+                        } else if point == DisconnectAt::Terminal {
+                            yield Annotated::from_data(LLMEngineOutput::stop());
+                        }
+                    };
+                    return Ok(ResponseStream::new(Box::pin(frames), ctx.context()));
+                }
+                // A worker can stage KV before the transport even returns a stream.
+                assert!(!prefill.staged.swap(true, Ordering::SeqCst));
+                output.disaggregated_params =
+                    Some(Box::new(serde_json::json!({"ctx_request_id": 7})));
+                prefill.pause_at(DisconnectAt::Dispatch).await;
                 let frames = stream! {
-                    let _dropped = prefill.dropped.clone().drop_guard();
-                    prefill.pause_at(DisconnectAt::BeforeTransfer).await;
-                    assert!(!prefill.staged.swap(true, Ordering::SeqCst));
-                    output.disaggregated_params = Some(Box::new(serde_json::json!({"ctx_request_id": 7})));
+                    // The transfer exists, but the router is still polling for its first frame.
+                    prefill.pause_at(DisconnectAt::FirstFrame).await;
                     yield Annotated::from_data(output);
 
                     // The next poll proves the router has consumed the transfer frame.
@@ -177,8 +203,22 @@ async fn test_batch_disconnect_before_prefill_error_releases_staged_kv() {
 }
 
 #[tokio::test]
-async fn test_batch_disconnect_before_prefill_transfer_skips_decode() {
-    batch_disconnect(DisconnectAt::BeforeTransfer).await;
+async fn test_batch_disconnect_with_prefill_response_in_transit_releases_staged_kv() {
+    batch_disconnect(DisconnectAt::FirstFrame).await;
+}
+
+#[tokio::test]
+async fn test_batch_disconnect_during_prefill_dispatch_releases_staged_kv() {
+    batch_disconnect(DisconnectAt::Dispatch).await;
+}
+
+#[rstest::rstest]
+#[case::failed(DisconnectAt::PrefillError)]
+#[case::empty(DisconnectAt::Empty)]
+#[case::terminal(DisconnectAt::Terminal)]
+#[tokio::test]
+async fn test_batch_disconnect_before_prefill_transfer_skips_decode(#[case] point: DisconnectAt) {
+    batch_disconnect(point).await;
 }
 
 async fn batch_disconnect(disconnect_at: DisconnectAt) {
@@ -284,8 +324,12 @@ async fn batch_disconnect(disconnect_at: DisconnectAt) {
     .await;
     assert_eq!(metrics.get_client_disconnect_count(), 1);
     assert_eq!(workers.decodes.load(Ordering::SeqCst), 0);
-    if disconnect_at == DisconnectAt::BeforeTransfer {
-        // Nothing to release. The caller must drop the blocked source immediately.
+    assert_eq!(engine.prompts.load(Ordering::SeqCst), 1);
+    if !disconnect_at.has_staged_kv() {
+        // A worker that did not stage a transfer must never start decode.
+        assert!(!prefill_stream.staged.load(Ordering::SeqCst));
+        assert!(!prefill_stream.dropped.is_cancelled());
+        prefill_stream.resume.notify_one();
         timeout(limit, prefill_stream.dropped.cancelled())
             .await
             .unwrap();

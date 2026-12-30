@@ -1,7 +1,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{future::Future, pin::Pin, sync::Mutex, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 // `tokio::time::Instant` rather than the std type so the budget is measured on
 // the same clock as the `tokio::time::timeout` that consumes it.
@@ -45,17 +53,34 @@ impl CleanupBudget {
     }
 }
 
-/// Keep polling the same handoff if a disconnected caller drops its generate
-/// future. Only remote prefill creates this obligation. A live caller awaits
-/// inline, and a completed handoff leaves nothing to dispatch in Drop.
+/// Per attempt: selection and admission can be abandoned, but once the
+/// transport starts, the worker may stage KV before the stream is returned.
+#[derive(Clone, Default)]
+pub(crate) struct PrefillDispatchStart(Arc<AtomicBool>);
+
+impl PrefillDispatchStart {
+    pub(super) fn mark(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn is_started(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Poll inline until a disconnected caller drops a dispatched prefill.
+/// Keep the same future through the first frame, the drain and decode so
+/// crossing a phase boundary never restarts the background timeout.
 pub(crate) fn dispatch_staged_decode<F: Future + Send + 'static>(
     context: &dyn AsyncEngineContext,
-    dispatch: F,
+    run: impl FnOnce(PrefillDispatchStart) -> F,
 ) -> impl Future<Output = F::Output> {
-    let dispatch = Box::pin(dispatch);
+    let started = PrefillDispatchStart::default();
+    let dispatch = Box::pin(run(started.clone()));
     async move {
         let mut pending = PendingDecode {
             context,
+            started,
             dispatch: None,
         };
         let result = pending.dispatch.insert(dispatch).await;
@@ -66,6 +91,7 @@ pub(crate) fn dispatch_staged_decode<F: Future + Send + 'static>(
 
 struct PendingDecode<'a, F: Future + Send + 'static> {
     context: &'a dyn AsyncEngineContext,
+    started: PrefillDispatchStart,
     dispatch: Option<Pin<Box<F>>>,
 }
 
@@ -74,7 +100,8 @@ impl<F: Future + Send + 'static> Drop for PendingDecode<'_, F> {
         let Some(dispatch) = self.dispatch.take() else {
             return;
         };
-        if std::thread::panicking()
+        if !self.started.is_started()
+            || std::thread::panicking()
             || !(self.context.is_stopped() || self.context.is_client_disconnected())
         {
             return;
@@ -83,7 +110,7 @@ impl<F: Future + Send + 'static> Drop for PendingDecode<'_, F> {
             return;
         };
         // The in-progress route retains its original CleanupBudget. Also bound
-        // waits outside those stages, including the prefill phase barrier.
+        // the transport, first response and any remaining prefill frames.
         let deadline = Instant::now() + CLEANUP_DISPATCH_TIMEOUT;
         let id = self.context.id().to_owned();
         runtime.spawn(
@@ -300,11 +327,25 @@ mod tests {
         assert_eq!(budget.remaining(), Duration::ZERO);
     }
 
+    #[tokio::test]
+    async fn disconnect_before_prefill_dispatch_drops_the_pending_selection() {
+        let context = Controller::new("pending-prefill".to_string());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut handoff = Box::pin(dispatch_staged_decode(&context, |_| {
+            PendingUntilDropped(dropped.clone())
+        }));
+        assert!(futures::poll!(&mut handoff).is_pending());
+        context.kill();
+        drop(handoff);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn abandoned_staged_handoff_is_bounded_outside_routing_stages() {
         let context = Controller::new("pending-decode".to_string());
         let (tx, dropped) = tokio::sync::oneshot::channel::<()>();
-        let mut handoff = Box::pin(dispatch_staged_decode(&context, async move {
+        let mut handoff = Box::pin(dispatch_staged_decode(&context, |started| async move {
+            started.mark();
             let _guard = tx;
             std::future::pending::<()>().await;
         }));

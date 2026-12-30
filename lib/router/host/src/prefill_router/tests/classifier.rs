@@ -590,6 +590,78 @@ async fn next_event(rx: &mut mpsc::UnboundedReceiver<ObservedEvent>) -> Observed
         .expect("classifier event channel closed")
 }
 
+#[rstest::rstest]
+#[case::missing_first_frame(false)]
+#[case::missing_eof(true)]
+#[tokio::test]
+async fn first_prefill_frame_and_tail_share_the_cleanup_deadline(#[case] deliver_frame: bool) {
+    #[derive(Default)]
+    struct Gates {
+        waiting: Notify,
+        deliver: Notify,
+        draining: Notify,
+        dropped: CancellationToken,
+    }
+    let gates = Arc::new(Gates::default());
+    let worker = gates.clone();
+    let response: MockResponseFn = Box::new(move |_, ctx| {
+        let worker = worker.clone();
+        let frames = async_stream::stream! {
+            let _guard = worker.dropped.clone().drop_guard();
+            worker.waiting.notify_one();
+            worker.deliver.notified().await;
+            yield prefill_handoff();
+            worker.draining.notify_one();
+            std::future::pending::<()>().await;
+        };
+        Ok(ResponseStream::new(Box::pin(frames), ctx))
+    });
+    let prefill = ScriptedDispatch::new(vec![response]);
+    let decode = ScriptedDispatch::new(vec![]);
+    let fixture = DisaggFixture::with_wiring(
+        "test-prefill-first-frame",
+        RouterMode::RoundRobin,
+        PrefillWiring::default(),
+        prefill.clone(),
+        decode.clone(),
+    )
+    .await;
+    let request = Context::new(test_request(vec![1, 2]));
+    let client = request.context();
+    let mut generate = Box::pin(
+        fixture
+            .prefill_router
+            .generate(request, fixture.decode_host.clone()),
+    );
+    tokio::select! {
+        _ = &mut generate => panic!("prefill returned before the first frame"),
+        result = tokio::time::timeout(Duration::from_secs(5), gates.waiting.notified()) => result.unwrap(),
+    }
+
+    // Only the cancelled handoff runs on a paused clock. Discovery uses real time.
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    client.kill();
+    drop(generate);
+    assert!(
+        !gates.dropped.is_cancelled(),
+        "dropped the first response wait"
+    );
+    if deliver_frame {
+        tokio::time::advance(Duration::from_secs(90)).await;
+        gates.deliver.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), gates.draining.notified())
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout_at(start + Duration::from_secs(121), gates.dropped.cancelled())
+        .await
+        .expect("handoff outlived its original deadline");
+    assert!(start.elapsed() >= Duration::from_secs(120));
+    assert_eq!(prefill.calls(), 1);
+    assert_eq!(decode.calls(), 0);
+}
+
 #[tokio::test]
 async fn prefill_classifier_lifecycle_completes_on_decode_eof_not_prefill_eof() {
     use dynamo_kv_router::plugins::request_classifier::{RequestInputs, RequestProgress};

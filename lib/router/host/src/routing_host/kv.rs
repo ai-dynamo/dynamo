@@ -680,6 +680,7 @@ impl RoutingHost {
     pub(super) async fn select_and_dispatch_kv_prefill<M, F>(
         &self,
         mut request: SingleIn<PreprocessedRequest>,
+        started: &PrefillDispatchStart,
         prepare: F,
     ) -> Result<PrefillDispatch<M>, Error>
     where
@@ -703,7 +704,13 @@ impl RoutingHost {
             }
         };
         let booking = plan.attempt_release();
-        let stream = self.dispatch_kv_plan(request, plan).await?;
+        // Preparation precedes tracking, which may still block in admission.
+        let stream = self
+            .dispatch_kv_plan_with_validation(request, plan, || async {
+                started.mark();
+                Ok(())
+            })
+            .await?;
         Ok(PrefillDispatch {
             metadata,
             stream,

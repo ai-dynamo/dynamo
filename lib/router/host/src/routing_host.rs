@@ -62,7 +62,7 @@ pub(crate) use builder::hosted_picker;
 pub use builder::{EVERY_ROLE, check_hint_policies_route_on_kv_path};
 pub use builder::{LlmDispatch, MultimodalCache, RoutingHostBuilder};
 use cancellation::{CleanupBudget, DispatchCancellation, StagedKv, await_with_cleanup_policy};
-pub(super) use cancellation::{cancelled_error, dispatch_staged_decode};
+pub(super) use cancellation::{PrefillDispatchStart, cancelled_error, dispatch_staged_decode};
 pub(crate) use hosted::hosted_request;
 pub(crate) use kv::observe_request_inputs;
 use kv_selection::{RoutingRequestParts, SelectionOptions, WorkerSelection};
@@ -689,16 +689,28 @@ impl RoutingHost {
     pub(crate) async fn select_and_dispatch_prefill<M, F>(
         &self,
         request: SingleIn<PreprocessedRequest>,
+        started: &PrefillDispatchStart,
         prepare: F,
     ) -> Result<PrefillDispatch<M>, Error>
     where
         F: FnOnce(&mut PreprocessedRequest, AffinityTarget) -> Result<M, Error>,
     {
         match &self.policy {
-            RoutingPolicy::Kv(_) => self.select_and_dispatch_kv_prefill(request, prepare).await,
+            RoutingPolicy::Kv(_) => {
+                self.select_and_dispatch_kv_prefill(request, started, prepare)
+                    .await
+            }
             RoutingPolicy::Hosted(_) | RoutingPolicy::Direct => {
                 let (metadata, stream) = self
-                    .select_and_dispatch_builtin(request, RequestPhase::Prefill, prepare)
+                    .select_and_dispatch_builtin(
+                        request,
+                        RequestPhase::Prefill,
+                        |request, target| {
+                            let metadata = prepare(request, target)?;
+                            started.mark();
+                            Ok(metadata)
+                        },
+                    )
                     .await?;
                 Ok(PrefillDispatch {
                     metadata,

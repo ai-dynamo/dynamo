@@ -169,7 +169,8 @@ impl PrefillRouter {
         session_affinity_ttl_secs: Option<u64>,
         session_affinity_mode: SessionAffinityMode,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|self_weak| Self {
+            self_weak: self_weak.clone(),
             binding: arc_swap::ArcSwapOption::empty(),
             handoff_needs_prefill: std::sync::atomic::AtomicBool::new(false),
             target: parking_lot::Mutex::new(None),
@@ -317,7 +318,8 @@ impl PrefillRouter {
                 .as_ref()
                 .is_some_and(crate::plugins::RouterPluginBuilder::has_request_classifier);
 
-        let router = Arc::new(Self {
+        let router = Arc::new_cyclic(|self_weak| Self {
+            self_weak: self_weak.clone(),
             binding: arc_swap::ArcSwapOption::empty(),
             handoff_needs_prefill: std::sync::atomic::AtomicBool::new(false),
             target: parking_lot::Mutex::new(None),
