@@ -1288,7 +1288,9 @@ impl PrefillRouter {
         drive_lifecycle(decode_result, request_lifecycle, lifecycle_retry_state)
     }
 
-    async fn dispatch_prefill(
+    // Return the routing future directly so the prefill path does not retain a
+    // second copy of the request and the nested dispatch state across an await.
+    fn dispatch_prefill(
         &self,
         prefill_context: SingleIn<PreprocessedRequest>,
         binding: &Arc<PrefillBinding>,
@@ -1296,11 +1298,11 @@ impl PrefillRouter {
         handoff: EncoderHandoff,
         client: Arc<dyn AsyncEngineContext>,
         selected_worker: &mut Option<dynamo_router_protocol::worker::WorkerWithDpRank>,
-    ) -> Result<PrefillDispatch<PreparedPrefill>> {
+    ) -> impl Future<Output = Result<PrefillDispatch<PreparedPrefill>>> {
         let prefill_ctx = prefill_context.context();
         binding
             .router
-            .select_and_dispatch_prefill(prefill_context, |request, target| {
+            .select_and_dispatch_prefill(prefill_context, move |request, target| {
                 *selected_worker = Some(dynamo_router_protocol::worker::WorkerWithDpRank::new(
                     target.worker_id,
                     target.dp_rank.unwrap_or(0),
@@ -1334,7 +1336,6 @@ impl PrefillRouter {
                 }
                 Ok(prepared)
             })
-            .await
     }
 
     async fn finish_prefill_dispatch(
