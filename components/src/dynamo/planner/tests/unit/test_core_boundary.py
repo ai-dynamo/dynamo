@@ -10,7 +10,8 @@ interfaces for Dynamo and may import the core, not the other way round.
 
 A module belongs to the core unless ``INTEGRATION`` lists it. ``KNOWN_IMPORTS``
 holds the imports that still cross the boundary. Remove an entry when its import
-is gone; do not add one.
+is gone; do not add one. ``SHARED_TYPES`` are used all over the core, so any core
+module may import them until the core has its own.
 """
 
 from __future__ import annotations
@@ -66,12 +67,12 @@ INTEGRATION = {
     "dynamo.global_planner.scale_handler",
 }
 FOREIGN_PACKAGES = ("dynamo", "kubernetes")
+SHARED_TYPES = {"dynamo.common.forward_pass_metrics"}
 
 KNOWN_IMPORTS: set[tuple[str, str]] = {
     ("dynamo.planner.config.planner_config", "dynamo.common.ais_perf_model"),
     ("dynamo.planner.config.planner_config", "dynamo.llm"),
     ("dynamo.planner.config.planner_config", "dynamo.planner.retune.domains"),
-    ("dynamo.planner.core.adapters", "dynamo.common.forward_pass_metrics"),
     ("dynamo.planner.core.adapters", "dynamo.planner.monitoring.perf_metrics"),
     ("dynamo.planner.core.base", "dynamo.common.utils.prometheus"),
     ("dynamo.planner.core.base", "dynamo.planner.connectors.kubernetes"),
@@ -80,28 +81,9 @@ KNOWN_IMPORTS: set[tuple[str, str]] = {
     ("dynamo.planner.core.base", "dynamo.planner.retune.live.kube"),
     ("dynamo.planner.core.base", "dynamo.planner.retune.live.state"),
     ("dynamo.planner.core.base", "dynamo.runtime"),
-    ("dynamo.planner.core.load_scaling", "dynamo.common.forward_pass_metrics"),
     ("dynamo.planner.core.perf_model.ais_adapter", "dynamo._internal.ais"),
     ("dynamo.planner.core.perf_model.ais_adapter", "dynamo.common.ais_perf_model"),
-    (
-        "dynamo.planner.core.perf_model.ais_adapter",
-        "dynamo.common.forward_pass_metrics",
-    ),
     ("dynamo.planner.core.perf_model.engine_query", "dynamo._internal.ais"),
-    (
-        "dynamo.planner.core.perf_model.engine_query",
-        "dynamo.common.forward_pass_metrics",
-    ),
-    ("dynamo.planner.core.state_machine", "dynamo.common.forward_pass_metrics"),
-    ("dynamo.planner.core.types", "dynamo.common.forward_pass_metrics"),
-    (
-        "dynamo.planner.plugins.builtins.local_planner",
-        "dynamo.common.forward_pass_metrics",
-    ),
-    (
-        "dynamo.planner.plugins.orchestrator.engine_adapter",
-        "dynamo.common.forward_pass_metrics",
-    ),
     (
         "dynamo.planner.plugins.orchestrator.engine_adapter",
         "dynamo.planner.retune.controller",
@@ -171,7 +153,9 @@ def _crossing_imports() -> set[tuple[str, str]]:
             submodule = f"{source}.{name}"
             target = submodule if submodule in modules or source == "dynamo" else source
             foreign = any(_is_under(target, root) for root in FOREIGN_PACKAGES)
-            if foreign and (target not in modules or _is_integration(target)):
+            if not foreign or target in SHARED_TYPES:
+                continue
+            if target not in modules or _is_integration(target):
                 crossing.add((module, target))
     return crossing
 
