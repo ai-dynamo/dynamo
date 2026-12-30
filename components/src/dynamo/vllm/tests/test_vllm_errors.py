@@ -6,6 +6,7 @@
 import asyncio
 
 import pytest
+from vllm.exceptions import GenerationError
 from vllm.v1.engine.exceptions import EngineGenerateError
 
 from dynamo.llm import exceptions as dynamo_exceptions
@@ -70,7 +71,9 @@ async def test_generator_grammar_error_has_safe_public_message(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error_cls", [RuntimeError, asyncio.CancelledError])
+@pytest.mark.parametrize(
+    "error_cls", [RuntimeError, asyncio.CancelledError, GenerationError]
+)
 async def test_generator_preserves_other_failures(error_cls):
     from dynamo.vllm.errors import _translate_vllm_client_errors
 
@@ -88,30 +91,36 @@ async def test_generator_preserves_other_failures(error_cls):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("after_output", [False, True])
 @pytest.mark.parametrize(
-    ("vllm_error", "dynamo_error"),
+    ("vllm_error", "args", "dynamo_error"),
     [
-        ("QueueOverflowError", "WorkerOverloaded"),
-        ("MaxQueuedTokensError", "WorkerOverloaded"),
-        ("EngineFaultedError", "WorkerUnavailable"),
+        ("QueueOverflowError", (), "WorkerOverloaded"),
+        ("MaxQueuedTokensError", (), "WorkerOverloaded"),
+        ("EngineFaultedError", (), "WorkerUnavailable"),
+        ("RetryableRequestError", ("Engine is paused",), "WorkerUnavailable"),
     ],
 )
 async def test_generator_busy_and_faulted_errors_are_worker_scoped(
-    vllm_error, dynamo_error
+    after_output, vllm_error, args, dynamo_error
 ):
     from vllm import exceptions as vllm_exceptions
 
-    error = getattr(vllm_exceptions, vllm_error)()
+    error = getattr(vllm_exceptions, vllm_error)(*args)
 
     async def engine_output():
+        if after_output:
+            yield {"token_ids": [1]}
         raise error
-        yield
 
+    stream = _translate_vllm_client_errors(engine_output())
+    if after_output:
+        assert await anext(stream) == {"token_ids": [1]}
     with pytest.raises(getattr(dynamo_exceptions, dynamo_error)) as rejected:
-        await anext(_translate_vllm_client_errors(engine_output()))
+        await anext(stream)
 
     assert rejected.value.__cause__ is error
-    assert str(rejected.value) == error.message
+    assert str(rejected.value) == str(error)
 
 
 @pytest.mark.asyncio
