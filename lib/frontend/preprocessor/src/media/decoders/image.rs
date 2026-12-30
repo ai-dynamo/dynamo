@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::super::common::EncodedMediaData;
 use super::super::rdma::DecodedMediaData;
 use super::{DecodedMediaMetadata, Decoder};
-use dynamo_model_card::media_config::ImageDecoder;
+use dynamo_model_card::media_config::{ExifSources as CardExifSources, ImageDecoder};
 
 /// Chose the JPEG decoder while the frontend had two: the system's libturbojpeg (the
 /// default) or the `image` crate (`0`). Every JPEG now decodes with the libjpeg-turbo that
@@ -45,6 +45,7 @@ impl Decoder for ImageDecoder {
                 let mut d = r.clone();
                 d.limits.clone_from(&self.limits);
                 d.apply_exif_orientation = self.apply_exif_orientation;
+                d.exif_sources = self.exif_sources;
                 d
             }
             None => self.clone(),
@@ -85,10 +86,14 @@ fn decode_options(decoder: &ImageDecoder) -> DecodeOptions {
     // `options.jpeg_scan_limit` keeps its default, the 500 scans of libjpeg-turbo.
     if decoder.apply_exif_orientation {
         let mut exif = ExifOptions::default();
-        // What vllm-rs reads, as the model card documents the option. The card has no field
-        // to ask for `ExifSources::Pillow`, which is what vLLM's Python loader reads.
-        exif.sources = ExifSources::VllmRs;
-        // EXIF that cannot be read turns nothing.
+        // The EXIF data that the worker's image loader reads, as its model card names it.
+        exif.sources = match decoder.exif_sources {
+            CardExifSources::VllmRs => ExifSources::VllmRs,
+            CardExifSources::Pillow => ExifSources::Pillow,
+        };
+        // EXIF that cannot be read turns nothing. Both loaders ignore such EXIF: vLLM
+        // suppresses an exception of Pillow's `exif_transpose`, and vllm-rs takes an
+        // orientation that it cannot read as none.
         exif.ignore_unreadable = true;
         options.exif = Some(exif);
     }
@@ -293,6 +298,7 @@ mod tests {
                 ..Default::default()
             },
             apply_exif_orientation: true,
+            ..Default::default()
         };
         let error = decoder
             .decode(create_encoded_media_data(bytes))
@@ -315,6 +321,7 @@ mod tests {
                 ..Default::default()
             },
             apply_exif_orientation,
+            ..Default::default()
         };
         // Stored 3 wide and 2 tall; turned 2 wide and 3 tall.
         let turned = decoder(2, true)
@@ -373,6 +380,133 @@ mod tests {
             // SAFETY: nothing else holds the storage.
             let pixels = unsafe { decoded.data.as_slice() }.unwrap();
             assert_eq!(pixels, [10, 20]);
+        }
+    }
+
+    /// One case of `exif_sources.json`: an image whose orientation is in a place where
+    /// image loaders disagree about reading it. `make_exif_sources_fixture.py`, beside that
+    /// file, wrote the cases with Pillow 13.0.0 and checked them against the image loader of
+    /// vLLM 0.35.0.
+    #[derive(Deserialize)]
+    struct ExifSourcesCase {
+        name: String,
+        /// The encoded image, as base64.
+        file: String,
+        /// `ImageOps.exif_transpose(Image.open(file))`, which vLLM's image loader gives too.
+        pillow: RecordedRgb,
+        sets: ExifSourcesImages,
+    }
+
+    /// The stored image of a case, turned by the orientation that a set of EXIF data reads.
+    #[derive(Deserialize)]
+    struct ExifSourcesImages {
+        vllm_rs: RecordedRgb,
+        /// `None` for a file that the `pillow` set refuses.
+        pillow: Option<RecordedRgb>,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct RecordedRgb {
+        width: usize,
+        height: usize,
+        /// The pixels, as base64.
+        rgb: String,
+    }
+
+    fn exif_sources_cases() -> Vec<ExifSourcesCase> {
+        #[derive(Deserialize)]
+        struct Fixture {
+            cases: Vec<ExifSourcesCase>,
+        }
+        let fixture: Fixture = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../llm/tests/data/media/exif_sources.json"
+        )))
+        .unwrap();
+        assert_eq!(fixture.cases.len(), 13);
+        fixture.cases
+    }
+
+    /// Decodes the file of `case` and compares the result with `expected`.
+    fn assert_decodes_to(decoder: &ImageDecoder, case: &ExifSourcesCase, expected: &RecordedRgb) {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use dynamo_memory::actions::Slice as _;
+
+        let file = STANDARD.decode(&case.file).unwrap();
+        let decoded = decoder.decode(create_encoded_media_data(file)).unwrap();
+        let name = &case.name;
+        assert_eq!(
+            decoded.tensor_info.shape,
+            vec![expected.height, expected.width, 3],
+            "{name}"
+        );
+        // SAFETY: nothing else holds the storage.
+        let pixels = unsafe { decoded.data.as_slice() }.unwrap();
+        assert_eq!(pixels, STANDARD.decode(&expected.rgb).unwrap(), "{name}");
+    }
+
+    /// The EXIF turn reads the orientation from the EXIF data that vllm-rs reads. Where that
+    /// differs from what Pillow reads, the image is the one recorded for vllm-rs: a PNG
+    /// `eXIf` chunk after the pixel data, a legacy PNG text profile, a PNG or WebP block with
+    /// the prefix of a JPEG segment and an XMP packet turn nothing, and of two JPEG EXIF
+    /// segments the last decides.
+    #[test]
+    fn test_exif_turn_reads_the_exif_data_of_vllm_rs() {
+        let decoder = ImageDecoder {
+            apply_exif_orientation: true,
+            ..Default::default()
+        };
+        for case in &exif_sources_cases() {
+            assert_decodes_to(&decoder, case, &case.sets.vllm_rs);
+        }
+    }
+
+    /// A model card names the EXIF data of the turn. With `pillow`, the image is the one that
+    /// Pillow shows, and so the one that vLLM's Python image loader gives, also where the
+    /// orientation is only in an XMP packet. One case has no image: a PNG whose XMP packet is
+    /// compressed. Pillow turns it, and `dynamo-multimodal` does not read a compressed
+    /// packet, so the decoder refuses the file. A wrong turn is not sent.
+    #[test]
+    fn test_exif_turn_reads_the_exif_data_that_the_card_names() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+        let decoder = |apply_exif_orientation, exif_sources| ImageDecoder {
+            apply_exif_orientation,
+            exif_sources,
+            ..Default::default()
+        };
+        let cases = exif_sources_cases();
+        let (mut differ, mut refused) = (0, Vec::new());
+        for case in &cases {
+            let name = &case.name;
+            let vllm_rs = decoder(true, CardExifSources::VllmRs);
+            assert_decodes_to(&vllm_rs, case, &case.sets.vllm_rs);
+            let pillow = decoder(true, CardExifSources::Pillow);
+            let Some(expected) = &case.sets.pillow else {
+                let file = STANDARD.decode(&case.file).unwrap();
+                let error = pillow.decode(create_encoded_media_data(file)).unwrap_err();
+                let unsupported = matches!(
+                    error.downcast_ref::<MmError>(),
+                    Some(MmError::Unsupported { .. })
+                );
+                assert!(unsupported, "{name}: {error:#}");
+                refused.push(name.as_str());
+                continue;
+            };
+            assert_decodes_to(&pillow, case, expected);
+            assert_eq!(expected, &case.pillow, "{name}");
+            differ += usize::from(expected != &case.sets.vllm_rs);
+        }
+        // The sets give another image for ten of the thirteen cases, and one is refused.
+        assert_eq!(differ, 10);
+        assert_eq!(refused, ["xmp_png_compressed_6"]);
+
+        // A set alone turns nothing and refuses nothing: these images are stored 3 wide and
+        // 2 high, which is what vllm-rs reads them as.
+        let off = decoder(false, CardExifSources::Pillow);
+        for name in ["png_exif_after_pixels_6", "xmp_png_compressed_6"] {
+            let stored = cases.iter().find(|case| case.name == name).unwrap();
+            assert_decodes_to(&off, stored, &stored.sets.vllm_rs);
         }
     }
 
@@ -531,6 +665,7 @@ mod tests {
         let server_config = ImageDecoder {
             limits: server_limits.clone(),
             apply_exif_orientation: true,
+            exif_sources: CardExifSources::Pillow,
         };
 
         // Runtime config tries to override limits (should be ignored)
@@ -551,6 +686,7 @@ mod tests {
         assert_eq!(merged.limits.max_image_height, Some(100));
         assert_eq!(merged.limits.max_alloc, Some(1024));
         assert!(merged.apply_exif_orientation);
+        assert_eq!(merged.exif_sources, CardExifSources::Pillow);
     }
 
     #[test]
