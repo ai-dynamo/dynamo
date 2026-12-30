@@ -3464,8 +3464,7 @@ class SglangStreamingPostProcessor:
                     ]
                     first_info = infos[0]
                     if first_info is not None and all(
-                        info is not None and info[0] is first_info[0]
-                        for info in infos
+                        info is not None and info[0] is first_info[0] for info in infos
                     ):
                         kept = self._joint_span_kept_count(first_info[0], boundary)
                         if kept is not None:
@@ -6828,9 +6827,7 @@ class SglangStreamingPostProcessor:
                 continue
             full_decodes += 1
             before: str | None = self._decode_ids(context_ids + token_ids[:index])
-            through_text: str | None = self._decode_ids(
-                context_ids + token_ids[: index + 1]
-            )
+            through_text: str | None = self._decode_ids(context_ids + token_ids[: index + 1])
             before = (
                 before[len(context_text) :]
                 if before is not None and before.startswith(context_text)
