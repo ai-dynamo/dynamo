@@ -100,6 +100,17 @@ class SLAPlannerDefaults(BasePlannerDefaults):
     )
     load_scaling_down_sensitivity = 80  # 0-100
     load_min_observations = 5  # cold start threshold
+    # Load-scaling gates (0 / None = off) and the aggregated ITL estimate.
+    load_agg_itl_estimate: Literal["worst_case", "expected"] = "worst_case"
+    load_scale_cooldown_seconds = 0.0
+    load_scale_down_min_completion_ratio = None
+    load_scale_down_spacing_request_factor = 0.0
+    load_scale_down_hold_share_ticks = 0.0
+    # Throughput scaling: capacity used for sizing, and how the sized count
+    # acts next to load scaling.
+    throughput_require_eligible_capacity = False
+    throughput_target_utilization = 1.0
+    throughput_mode: Literal["floor", "feedforward"] = "floor"
     prefill_scale_up_queue_tokens = None
     prefill_scale_down_queue_tokens = None
     decode_scale_up_kv_rate = None

@@ -26,9 +26,12 @@ import requests
 
 from tests.mm_router.utils import (
     COMMON_PROCESS_KWARGS,
+    MM_KV_CACHE_BYTES,
+    MM_PROFILED_VRAM_GIB,
     build_vllm_gpu_mem_args,
     make_png_bytes,
 )
+from tests.utils.device import get_default_vllm_block_size
 from tests.utils.managed_process import ManagedProcess, check_health_ready
 from tests.utils.payloads import check_models_api
 from tests.utils.port_utils import reserved_ports
@@ -38,15 +41,15 @@ from tests.utils.router_logs import (
 )
 
 VLLM_MM_MODEL = os.getenv("DYN_TEST_VLLM_MM_MODEL", "Qwen/Qwen3-VL-2B-Instruct")
-BLOCK_SIZE = 16
+BLOCK_SIZE = get_default_vllm_block_size()
 NAMESPACE = "dynamo"
 
 pytestmark = [
     pytest.mark.e2e,
     pytest.mark.vllm,
     pytest.mark.multimodal,
-    # Restore xpu_1 after the paged decode kernel is available; see #15417.
     pytest.mark.gpu_1,
+    pytest.mark.xpu_1,
     pytest.mark.model(VLLM_MM_MODEL),
 ]
 
@@ -264,10 +267,8 @@ def _assert_nearly_full_repeat_overlap(
 
 
 @pytest.mark.pre_merge
-@pytest.mark.profiled_vram_gib(7.6)
-@pytest.mark.requested_vllm_kv_cache_bytes(
-    1_719_075_000
-)  # KV cache cap (2x safety over min=859_537_408)
+@pytest.mark.profiled_vram_gib(MM_PROFILED_VRAM_GIB)
+@pytest.mark.requested_vllm_kv_cache_bytes(MM_KV_CACHE_BYTES)
 @pytest.mark.timeout(1800)
 def test_vllm_mm_overlap_all(
     start_vllm_mm_services, predownload_models, http_image_server

@@ -19,8 +19,6 @@ import (
 	"time"
 
 	modelpb "github.com/ai-dynamo/modelexpress/modelexpress_client/go/gen/modelexpress/model"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 var (
@@ -40,16 +38,18 @@ type defaultModelRegistry struct {
 	mxClient    modelpb.ModelServiceClient
 }
 
-// ModelRegistry resolves build references and acquires their compiler metadata.
+// ModelRegistry resolves build references, acquires their compiler metadata,
+// and ensures builds and checkpoints are downloaded.
 type ModelRegistry interface {
 	BuildURL(id string) (*url.URL, error)
 	EnsureDownloaded(ctx context.Context, buildURL url.URL) (bool, error)
+	EnsureCheckpointDownloaded(ctx context.Context, checkpoint *Checkpoint) (bool, error)
 	AcquireBuild(ctx context.Context, id string) (*Build, error)
 }
 
 // NewModelRegistry constructs a registry rooted at modelRegistryURL. An empty
 // URL is supported for absolute build references. mxClient may be nil when GCS
-// downloads are not required.
+// build and checkpoint downloads are not required.
 func NewModelRegistry(modelRegistryURL string, mxClient modelpb.ModelServiceClient) (ModelRegistry, error) {
 	var registryURL *url.URL
 
@@ -83,45 +83,90 @@ func (r *defaultModelRegistry) EnsureDownloaded(ctx context.Context, buildURL ur
 		if r.mxClient == nil {
 			return false, fmt.Errorf("Model Express client is required for GCS model downloads")
 		}
-
-		// Request the GCS build through the current Model Express client and classify its first status.
-		rpcCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-
-		modelName := buildURL.String()
-
-		stream, err := r.mxClient.EnsureModelDownloaded(rpcCtx, &modelpb.ModelDownloadRequest{
-			ModelName: modelName,
+		downloaded, _, err := r.ensureModelExpressDownload(ctx, &modelpb.ModelDownloadRequest{
+			ModelName: buildURL.String(),
 			Provider:  modelpb.ModelProvider_GCS,
 		})
-		if err != nil {
-			return false, fmt.Errorf("ensure model express download for %q: %w", modelName, err)
-		}
-
-		update, err := stream.Recv()
-		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return false, fmt.Errorf("model express returned no status for %q", modelName)
-			}
-			return false, fmt.Errorf("receive model express download status for %q: %w", modelName, err)
-		}
-
-		switch update.GetStatus() {
-		case modelpb.ModelStatus_DOWNLOADED:
-			return true, nil
-		case modelpb.ModelStatus_DOWNLOADING:
-			return false, nil
-		case modelpb.ModelStatus_ERROR:
-			message := update.GetMessage()
-			if message == "" {
-				message = "model express reported download error"
-			}
-			return false, fmt.Errorf("model express download failed for %q: %s", modelName, message)
-		default:
-			return false, fmt.Errorf("model express returned unexpected status %s for %q", update.GetStatus(), modelName)
-		}
+		return downloaded, err
 	default:
 		return false, fmt.Errorf("unsupported build download scheme %q", buildURL.Scheme)
+	}
+}
+
+// EnsureCheckpointDownloaded ensures the non-nil validated checkpoint is in model
+// storage and reports whether the download is complete. It may initiate or
+// advance a Model Express download pinned to the checkpoint revision, and fails
+// unless Model Express confirms that exact revision. The receiver must be
+// non-nil and is not mutated.
+func (r *defaultModelRegistry) EnsureCheckpointDownloaded(
+	ctx context.Context,
+	checkpoint *Checkpoint,
+) (bool, error) {
+	if r.mxClient == nil {
+		return false, fmt.Errorf("checkpoint %q requires Model Express; configure infrastructure.modelExpressURL", checkpoint.Key())
+	}
+
+	// Request the pinned revision; Model Express resolves it before claiming a download.
+	downloaded, update, err := r.ensureModelExpressDownload(ctx, &modelpb.ModelDownloadRequest{
+		ModelName: checkpoint.Model,
+		Provider:  modelpb.ModelProvider_HUGGING_FACE,
+		Revision:  &checkpoint.Revision,
+	})
+	if err != nil {
+		return false, err
+	}
+
+	// Servers before Model Express 0.6.0 ignore the revision and report none.
+	if update.ResolvedRevision == nil {
+		return false, fmt.Errorf(
+			"model express did not report a resolved revision for %q; checkpoint downloads require Model Express 0.6.0 or later",
+			checkpoint.Key(),
+		)
+	}
+	if resolved := update.GetResolvedRevision(); resolved != checkpoint.Revision {
+		return false, fmt.Errorf("model express resolved %q to revision %q, want %q", checkpoint.Model, resolved, checkpoint.Revision)
+	}
+	return downloaded, nil
+}
+
+// ensureModelExpressDownload sends one download request and classifies the first
+// status update. It returns the update when the status is DOWNLOADED or
+// DOWNLOADING. The receiver must have a non-nil Model Express client.
+func (r *defaultModelRegistry) ensureModelExpressDownload(
+	ctx context.Context,
+	request *modelpb.ModelDownloadRequest,
+) (bool, *modelpb.ModelStatusUpdate, error) {
+	rpcCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	modelName := request.GetModelName()
+
+	stream, err := r.mxClient.EnsureModelDownloaded(rpcCtx, request)
+	if err != nil {
+		return false, nil, fmt.Errorf("ensure model express download for %q: %w", modelName, err)
+	}
+
+	update, err := stream.Recv()
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return false, nil, fmt.Errorf("model express returned no status for %q", modelName)
+		}
+		return false, nil, fmt.Errorf("receive model express download status for %q: %w", modelName, err)
+	}
+
+	switch update.GetStatus() {
+	case modelpb.ModelStatus_DOWNLOADED:
+		return true, update, nil
+	case modelpb.ModelStatus_DOWNLOADING:
+		return false, update, nil
+	case modelpb.ModelStatus_ERROR:
+		message := update.GetMessage()
+		if message == "" {
+			message = "model express reported download error"
+		}
+		return false, nil, fmt.Errorf("model express download failed for %q: %s", modelName, message)
+	default:
+		return false, nil, fmt.Errorf("model express returned unexpected status %s for %q", update.GetStatus(), modelName)
 	}
 }
 
@@ -197,13 +242,15 @@ func parseBuildRef(ref string) (*url.URL, error) {
 
 // readBuildFileBounded reads one relative file. The receiver and buildURL must
 // be non-nil, and maxBytes must be non-negative.
-// A missing remote file wraps os.ErrNotExist only before any chunks arrive.
 func (r *defaultModelRegistry) readBuildFileBounded(
 	ctx context.Context,
 	buildURL *url.URL,
 	relativePath string,
 	maxBytes int,
 ) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	switch buildURL.Scheme {
 	case BuildSchemeFile:
 		// Open nonblocking so a FIFO cannot stall before file-type validation.
@@ -264,9 +311,6 @@ func (r *defaultModelRegistry) readBuildFileBounded(
 			},
 		})
 		if err != nil {
-			if status.Code(err) == codes.NotFound {
-				err = fmt.Errorf("%w: %w", os.ErrNotExist, err)
-			}
 			return nil, fmt.Errorf("streaming %s from %q with Model Express: %w", relativePath, modelName, err)
 		}
 
@@ -280,9 +324,6 @@ func (r *defaultModelRegistry) readBuildFileBounded(
 				break
 			}
 			if err != nil {
-				if !receivedChunk && status.Code(err) == codes.NotFound {
-					err = fmt.Errorf("%w: %w", os.ErrNotExist, err)
-				}
 				return nil, fmt.Errorf("receiving %s from %q with Model Express: %w", relativePath, modelName, err)
 			}
 			if completedFile {
@@ -349,33 +390,15 @@ func (r *defaultModelRegistry) AcquireBuild(ctx context.Context, id string) (*Bu
 		return nil, err
 	}
 
-	format, manifestData, err := r.readBuildContract(ctx, refURL)
+	manifestData, err := r.readBuildFileBounded(ctx, refURL, gbuildDeploymentV1CapnpFile, maxBuildSnapshotMetadataBytes)
 	if err != nil {
 		return nil, err
 	}
-	manifestPath, err := format.filename()
+	deployment, err := decodeGbuildDeploymentV1(manifestData)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w for %q: %w", errInvalidBuildManifest, refURL.String(), err)
 	}
-
-	// Validate the selected contract exactly once, without fallback on invalid split bytes.
-	var build *Build
-	switch format {
-	case buildContractManifestV2:
-		manifest, decodeErr := decodeGbuildManifestV2(manifestData)
-		if decodeErr != nil {
-			err = decodeErr
-		} else {
-			build, err = buildFromGbuildManifestV2(refURL.String(), manifest)
-		}
-	case buildContractDeploymentV1:
-		deployment, decodeErr := decodeGbuildDeploymentV1(manifestData)
-		if decodeErr != nil {
-			err = decodeErr
-		} else {
-			build, err = buildFromGbuildDeploymentV1(refURL.String(), deployment)
-		}
-	}
+	build, err := buildFromGbuildDeploymentV1(refURL.String(), deployment)
 	if err != nil {
 		return nil, fmt.Errorf("%w for %q: %w", errInvalidBuildManifest, refURL.String(), err)
 	}
@@ -383,58 +406,8 @@ func (r *defaultModelRegistry) AcquireBuild(ctx context.Context, id string) (*Bu
 	// Hash the exact manifest bytes in their own domain, bound to the schema filename and independent of the locator.
 	hash := sha256.New()
 	_, _ = hash.Write([]byte(buildSnapshotIdentityVersion + "\x00"))
-	_, _ = hash.Write([]byte(manifestPath + "\x00"))
+	_, _ = hash.Write([]byte(gbuildDeploymentV1CapnpFile + "\x00"))
 	_, _ = hash.Write(manifestData)
 	build.contentID = fmt.Sprintf("sha256:%x", hash.Sum(nil))
-	build.contractFormat = format
 	return build, nil
-}
-
-// readBuildContract selects one supported entry point and returns its bounded bytes.
-// The receiver and buildURL must be non-nil.
-func (r *defaultModelRegistry) readBuildContract(ctx context.Context, buildURL *url.URL) (buildContractFormat, []byte, error) {
-	candidates := []string{gbuildManifestV2CapnpFile, gbuildDeploymentV1CapnpFile}
-	paths := make([]string, 0, len(candidates))
-	var manifestData []byte
-	for _, name := range candidates {
-		if buildURL.Scheme == BuildSchemeFile {
-			// Inspect local entries first so broken symlinks still count as published contracts.
-			if err := ctx.Err(); err != nil {
-				return buildContractUnknown, nil, err
-			}
-			_, err := os.Lstat(buildURL.JoinPath(name).Path)
-			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
-				continue
-			}
-			if err != nil {
-				return buildContractUnknown, nil, err
-			}
-		} else {
-			// Read alternatives separately because Model Express requires every selected path to exist.
-			data, err := r.readBuildFileBounded(ctx, buildURL, name, maxBuildSnapshotMetadataBytes)
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			if err != nil {
-				return buildContractUnknown, nil, err
-			}
-			manifestData = data
-		}
-		paths = append(paths, name)
-	}
-
-	if len(paths) == 0 {
-		return buildContractUnknown, nil, fmt.Errorf("%w: missing build contract: require %s or %s", os.ErrNotExist, gbuildManifestV2CapnpFile, gbuildDeploymentV1CapnpFile)
-	}
-	format, err := selectBuildContract(paths)
-	if err != nil {
-		return buildContractUnknown, nil, fmt.Errorf("%w: %w", errInvalidBuildManifest, err)
-	}
-	if buildURL.Scheme == BuildSchemeFile {
-		manifestData, err = r.readBuildFileBounded(ctx, buildURL, paths[0], maxBuildSnapshotMetadataBytes)
-		if err != nil {
-			return buildContractUnknown, nil, err
-		}
-	}
-	return format, manifestData, nil
 }

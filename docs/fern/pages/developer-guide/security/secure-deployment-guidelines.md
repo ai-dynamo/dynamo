@@ -198,10 +198,19 @@ reachable.
   target individual
   workers. This drops `request.nvext` at handler entry and ignores the
   routing-override headers.
-- **Admin API.** The frontend's HTTP admin API (for example,
-  `GET`/`POST /busy_threshold`) is enabled by default. If the deployer does not need to
-  change runtime tunables through it, set `DYN_DISABLE_FRONTEND_ADMIN_API=1`.
-  Inference, metrics, models, health, and liveness routes are unaffected.
+- **Admin API.** The frontend's HTTP admin API (`/router_policy` and `/busy_threshold`),
+  which changes routing for every client, is disabled by default.
+  `DYN_ENABLE_FRONTEND_ADMIN_API=1` starts it on its own listener, bound to `127.0.0.1:8002`
+  and never served on the inference port. It uses the frontend's TLS settings but has no
+  authentication. If you widen the bind with
+  `DYN_FRONTEND_ADMIN_HOST`, restrict the admin port to trusted operators with a network
+  policy or firewall.
+- **Python route extensions.** Routes added with `--frontend-route-extension` or
+  `DYN_FRONTEND_ROUTE_EXTENSIONS` are off unless you select a provider. The frontend serves
+  them on the inference port and does not authenticate them, and the provider's code runs
+  inside the frontend process. Load only providers you trust, and make any route that
+  changes state check credentials itself. See
+  [Python Route Extensions](../knowledge-base/modular-components/frontend/python-route-extensions.md).
 - **Metrics endpoint.** The `/metrics` endpoint is intended for scraping by
   trusted monitoring systems; scope it to your observability stack rather than
   exposing it to untrusted networks.
@@ -250,6 +259,51 @@ privileges.
   validate values taken from a request before using them in security-sensitive
   operations such as outbound network requests, file paths, or deserialization.
 
+### Hugging Face credentials
+
+For gated or private models, create or update the Kubernetes Secret `hf-token-secret`
+with key `HF_TOKEN` in the workload namespace. Use a read-only token scoped to the
+repositories the workload needs. Set `NAMESPACE` to the workload namespace and
+prepare a file containing the token without a trailing newline.
+
+```bash
+kubectl create secret generic hf-token-secret \
+  --namespace "$NAMESPACE" \
+  --from-file=HF_TOKEN=/path/to/token \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+For a hand-authored deployment, set `HF_TOKEN` on each container that downloads
+models, tokenizers, or simulation data. Reference the single Secret key so other
+keys stay out of the container environment. Set `optional: true` for workloads
+that can also run without credentials.
+
+```yaml
+env:
+  - name: HF_TOKEN
+    valueFrom:
+      secretKeyRef:
+        name: hf-token-secret
+        key: HF_TOKEN
+        optional: true
+```
+
+New [DGDR v1beta2 searches](../../kubernetes/auto-deployment/dgdr-v1beta2.md#authenticate-to-hugging-face)
+use this optional key reference in the AISimulate container and in generated
+Candidate containers whose templates use the conventional Secret by default.
+`spec.aisim.huggingFaceToken` selects a required Secret key for the AISimulate
+container. An explicit `HF_TOKEN` binding or container `envFrom` override takes
+precedence in the Candidate DGD. The Run publisher only needs its Kubernetes
+identity. Older profiling Jobs and some deployment templates require the Secret
+to exist even when the model is public.
+
+Treat permission to create or update a DynamoGraphDeployment (DGD) or
+DynamoGraphDeploymentRequest (DGDR) as workload-creation authority in its namespace.
+As with Deployments and Jobs, a principal with that authority can cause Pods to
+use namespace Secrets. Use namespaces to separate workloads with different trust
+levels, and enforce Pod policies on the resulting Pods. See
+[Kubernetes RBAC good practices](https://kubernetes.io/docs/concepts/security/rbac-good-practices/#workload-creation).
+
 ## Running with Least Privilege
 
 ### Kubernetes deployments
@@ -292,6 +346,31 @@ leak, delete and recreate the DGD; the new DGD gets a new UID and so a new Secre
 key and certificate. Node-side software should accept the certificate only for the
 hardware the DGD currently holds, so a leaked key stops working when the DGD ends,
 whatever the certificate's validity period.
+
+## TensorRT-LLM Multinode MPI SSH Key
+
+For DGDs recorded as created by operator `1.9.0` or newer, operator-generated
+TensorRT-LLM leader and worker volumes use `mpi-ssh-<DGD UID>` in the DGD's
+namespace. Each eligible DGD owns an immutable Secret with its own
+`private.key` and `private.key.pub`. The volume name, `/ssh-pk` mount path, and
+`0644` mode stay unchanged; launch scripts copy the keys into `$HOME/.ssh`
+and set their permissions before use.
+
+Authored native sidecar volumes, selected keys, modes, and mounts remain as
+written. Pods that mount the configured shared MPI SSH Secret share its key
+pair with every other workload that mounts it; they do not get per-DGD key
+isolation. To give each DGD its own key, use operator-generated TensorRT-LLM
+multinode volumes. SnapshotJob Pods also retain their authored references.
+
+The recorded version comes from the operator chart's `appVersion`. DGDs
+recorded before `1.9.0`, including `1.8.0`, and standalone DCDs retain shared-key
+behavior. Legacy multinode graphs still receive the namespace copy,
+including when their containers reference it through environment variables.
+
+To rotate or recover a deleted key, delete and recreate the DGD. Its new UID
+gives it a new Secret name and key, and garbage collection removes the old
+owned Secret. The operator records initial key creation before rendering
+workloads and refuses to replace a lost key under the same name.
 
 ## Reporting a Vulnerability
 

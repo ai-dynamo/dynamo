@@ -52,8 +52,8 @@ DEFAULT_VLLM_KV_TRANSFER_CONFIG = {
 def _get_valued_arg(args: list[str], key: str) -> str | None:
     value = None
     for i, arg in enumerate(args):
-        if arg == key and i + 1 < len(args):
-            value = args[i + 1]
+        if arg == key:
+            value = args[i + 1] if i + 1 < len(args) else None
         if isinstance(arg, str) and arg.startswith(f"{key}="):
             value = arg.split("=", 1)[1]
     return value
@@ -89,28 +89,6 @@ def _parse_human_readable_int(value: str) -> int:
     return int(number) * multiplier
 
 
-def _finalize_disagg_cli_args(args: list[str], role: SubComponentType) -> list[str]:
-    """Restore the Dynamo runtime arguments omitted by AIC engine tuning."""
-    tokens = break_arguments(args)
-    # AIC may still emit the removed vLLM role flags. Normalize them at this
-    # ingestion boundary so they never reach the backend CLI.
-    cleaned_args = [
-        arg
-        for arg in tokens
-        if arg not in ("--is-prefill-worker", "--is-decode-worker")
-    ]
-    finalized = set_unique_argument_value(
-        cleaned_args, "--disaggregation-mode", role.value
-    )
-    if _get_valued_arg(finalized, "--kv-transfer-config") is None:
-        finalized = set_unique_argument_value(
-            finalized,
-            "--kv-transfer-config",
-            DEFAULT_VLLM_KV_TRANSFER_CONFIG[role],
-        )
-    return finalized
-
-
 def _remove_disaggregation_mode_args(args: list[str]) -> list[str]:
     filtered_args: list[str] = []
     index = 0
@@ -129,6 +107,8 @@ def _remove_disaggregation_mode_args(args: list[str]) -> list[str]:
 
 class VllmV1ConfigModifier(BaseConfigModifier):
     BACKEND = "vllm"
+    # vLLM DP ranks share one physical worker group rather than DGD replicas.
+    DATA_PARALLEL_USES_WORKER_GPU_COUNT = True
     # vllm uses a different arg for model path
     WORKER_MODEL_PATH_ARG = "--model"
     # vllm reads the context window cap from --max-model-len
@@ -144,31 +124,27 @@ class VllmV1ConfigModifier(BaseConfigModifier):
         return update_image(config, image)
 
     @classmethod
-    def _apply_disagg_workers(
-        cls,
-        cfg: Config,
-        prefill_cli_args: list[str],
-        prefill_replicas: int,
-        prefill_gpus: int,
-        decode_cli_args: list[str],
-        decode_replicas: int,
-        decode_gpus: int,
-        num_gpus_per_node: int | None = None,
-    ) -> None:
-        super()._apply_disagg_workers(
-            cfg,
-            prefill_cli_args=_finalize_disagg_cli_args(
-                prefill_cli_args, SubComponentType.PREFILL
-            ),
-            prefill_replicas=prefill_replicas,
-            prefill_gpus=prefill_gpus,
-            decode_cli_args=_finalize_disagg_cli_args(
-                decode_cli_args, SubComponentType.DECODE
-            ),
-            decode_replicas=decode_replicas,
-            decode_gpus=decode_gpus,
-            num_gpus_per_node=num_gpus_per_node,
+    def _finalize_disagg_cli_args(
+        cls, args: list[str], role: SubComponentType
+    ) -> list[str]:
+        tokens = break_arguments(args)
+        # AIC may still emit the removed vLLM role flags. Normalize them at this
+        # ingestion boundary so they never reach the backend CLI.
+        cleaned_args = [
+            arg
+            for arg in tokens
+            if arg not in ("--is-prefill-worker", "--is-decode-worker")
+        ]
+        finalized = set_unique_argument_value(
+            cleaned_args, "--disaggregation-mode", role.value
         )
+        if _get_valued_arg(finalized, "--kv-transfer-config") is None:
+            finalized = set_unique_argument_value(
+                finalized,
+                "--kv-transfer-config",
+                DEFAULT_VLLM_KV_TRANSFER_CONFIG[role],
+            )
+        return finalized
 
     @classmethod
     def convert_config(
@@ -430,9 +406,6 @@ class VllmV1ConfigModifier(BaseConfigModifier):
             cfg, backend="vllm", sub_component_type=component_type
         )
 
-        # Set up resources
-        setup_worker_component_resources(worker_service, tp_size, num_gpus_per_node)
-
         # Get and validate args
         args = validate_and_get_worker_args(worker_service, backend="vllm")
         args = break_arguments(args)
@@ -442,6 +415,14 @@ class VllmV1ConfigModifier(BaseConfigModifier):
         args = set_argument_value(args, "--tensor-parallel-size", str(tp_size))
 
         get_main_container(worker_service).args = args
+        setup_worker_component_resources(
+            worker_service,
+            tp_size,
+            num_gpus_per_node,
+            data_parallel_uses_worker_gpu_count=(
+                cls.DATA_PARALLEL_USES_WORKER_GPU_COUNT
+            ),
+        )
 
         return cfg.model_dump()
 
@@ -527,9 +508,6 @@ class VllmV1ConfigModifier(BaseConfigModifier):
             cfg, backend="vllm", sub_component_type=component_type
         )
 
-        # Set up resources with multinode configuration
-        setup_worker_component_resources(worker_service, tep_size, num_gpus_per_node)
-
         # Get and validate args
         args = validate_and_get_worker_args(worker_service, backend="vllm")
         args = break_arguments(args)
@@ -550,6 +528,14 @@ class VllmV1ConfigModifier(BaseConfigModifier):
             args = append_argument(args, "--enable-expert-parallel")
 
         get_main_container(worker_service).args = args
+        setup_worker_component_resources(
+            worker_service,
+            tep_size,
+            num_gpus_per_node,
+            data_parallel_uses_worker_gpu_count=(
+                cls.DATA_PARALLEL_USES_WORKER_GPU_COUNT
+            ),
+        )
         return cfg.model_dump()
 
     @classmethod
@@ -572,9 +558,6 @@ class VllmV1ConfigModifier(BaseConfigModifier):
         worker_service = get_worker_component_from_config(
             cfg, backend="vllm", sub_component_type=component_type
         )
-
-        # Set up resources with multinode configuration
-        setup_worker_component_resources(worker_service, dep_size, num_gpus_per_node)
 
         # Get and validate args
         args = validate_and_get_worker_args(worker_service, backend="vllm")
@@ -604,6 +587,14 @@ class VllmV1ConfigModifier(BaseConfigModifier):
             args = append_argument(args, "--enable-expert-parallel")
 
         get_main_container(worker_service).args = args
+        setup_worker_component_resources(
+            worker_service,
+            dep_size,
+            num_gpus_per_node,
+            data_parallel_uses_worker_gpu_count=(
+                cls.DATA_PARALLEL_USES_WORKER_GPU_COUNT
+            ),
+        )
         return cfg.model_dump()
 
     @classmethod
@@ -643,9 +634,8 @@ class VllmV1ConfigModifier(BaseConfigModifier):
 
         args = break_arguments(args)
         try:
-            idx = args.index("--http-port")
-            return int(args[idx + 1])
-        except (ValueError, IndexError):
+            return int(_get_valued_arg(args, "--http-port") or "")
+        except ValueError:
             logger.warning(
                 "Port not found in configuration args, using default port: %s",
                 DYNAMO_RUN_DEFAULT_PORT,

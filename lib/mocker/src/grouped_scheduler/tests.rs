@@ -6,7 +6,7 @@ use std::time::Duration;
 use parking_lot::Mutex as ParkingLotMutex;
 use std::sync::Mutex as StdMutex;
 
-use dynamo_kv_router::protocols::StorageTier;
+use dynamo_kv_events::residency::StorageTier;
 
 use crate::common::handoff::HandoffId;
 use crate::common::perf_model::{AisCallback, PerfModel};
@@ -16,6 +16,43 @@ use crate::common::protocols::{
 use crate::live::{LiveEngine, LiveEngineOptions};
 
 use super::*;
+
+#[test]
+fn host_loop_is_rejected_before_live_tasks_start() {
+    let args = MockerConfig::from_value(serde_json::json!({
+        "engine": {"backend": "sglang", "sglang": {"host_loop": true}}
+    }))
+    .unwrap();
+    let grouped = create_grouped_scheduler(
+        args.clone(),
+        vec![GroupedSchedulerRankSinks::default()],
+        None,
+    );
+    assert!(
+        grouped
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("sglang.host_loop")
+    );
+    let single = create_single_rank_scheduler_with_rank_sink(
+        args,
+        0,
+        RankSinks {
+            output: RankOutputSink::None,
+            kv_event_publishers: KvEventPublishers::default(),
+            fpm_publisher: FpmPublisher::default(),
+        },
+        None,
+    );
+    assert!(
+        single
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("sglang.host_loop")
+    );
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CapturedEffect {
@@ -29,7 +66,7 @@ enum CapturedEffect {
 struct CapturedEffects {
     kv: StdMutex<Vec<KvCacheEvent>>,
     kv_tiers: StdMutex<Vec<StorageTier>>,
-    fpm: StdMutex<Vec<ForwardPassSnapshot>>,
+    fpm: StdMutex<Vec<(ForwardPassSnapshot, Option<u64>)>>,
     publication_log: StdMutex<Vec<CapturedEffect>>,
 }
 
@@ -52,11 +89,19 @@ impl KvCacheEventSink for CapturedEffects {
 
 impl FpmSink for CapturedEffects {
     fn publish(&self, snapshot: ForwardPassSnapshot) -> Result<()> {
+        self.publish_with_iteration_id(snapshot, None)
+    }
+
+    fn publish_with_iteration_id(
+        &self,
+        snapshot: ForwardPassSnapshot,
+        iteration_id: Option<u64>,
+    ) -> Result<()> {
         self.publication_log
             .lock()
             .unwrap()
             .push(CapturedEffect::Fpm);
-        self.fpm.lock().unwrap().push(snapshot);
+        self.fpm.lock().unwrap().push((snapshot, iteration_id));
         Ok(())
     }
 }
@@ -119,6 +164,148 @@ fn cancellation_translation_preserves_explicit_discard() {
     }
 }
 
+#[test]
+fn cache_usage_retains_admission_measurement_without_inventing_missing_counts() {
+    let compatibility = CompatibilityState::new(args(1));
+    let request_id = Uuid::from_u128(29);
+    compatibility.native_request(request(29, 0)).unwrap();
+    let output = |completed| aisim_core::engine::Output {
+        request_id,
+        token_id: None,
+        completed,
+        rejected: false,
+        cached_tokens: None,
+    };
+    assert_eq!(
+        compatibility.output_signal(output(false)).cached_tokens,
+        None
+    );
+    for reused_input_tokens in [2, 4] {
+        compatibility.record_admissions(&[Admission {
+            request_id,
+            reused_input_tokens,
+            cache_tier_attribution: None,
+        }]);
+    }
+    assert_eq!(
+        compatibility.output_signal(output(false)).cached_tokens,
+        Some(2)
+    );
+    assert_eq!(
+        compatibility.output_signal(output(false)).cached_tokens,
+        None
+    );
+    assert_eq!(
+        compatibility.output_signal(output(true)).cached_tokens,
+        None
+    );
+    compatibility.native_request(request(29, 0)).unwrap();
+    assert_eq!(
+        compatibility.output_signal(output(false)).cached_tokens,
+        None
+    );
+    for reused_input_tokens in [0, 4] {
+        compatibility.record_admissions(&[Admission {
+            request_id,
+            reused_input_tokens,
+            cache_tier_attribution: None,
+        }]);
+    }
+    assert_eq!(
+        compatibility.output_signal(output(false)).cached_tokens,
+        Some(0)
+    );
+    assert_eq!(
+        compatibility
+            .output_signal(aisim_core::engine::Output {
+                cached_tokens: Some(3),
+                ..output(false)
+            })
+            .cached_tokens,
+        Some(3)
+    );
+    compatibility.apply_cleanup(Cleanup::Request(request_id));
+    assert_eq!(
+        compatibility.output_signal(output(true)).cached_tokens,
+        None
+    );
+}
+
+#[test]
+fn terminal_cache_usage_preserves_explicit_counts_and_cleans_up() {
+    for (explicit, expected) in [(None, Some(2)), (Some(0), Some(0)), (Some(3), Some(3))] {
+        let compatibility = CompatibilityState::new(args(1));
+        let request_id = Uuid::from_u128(30);
+        compatibility.native_request(request(30, 0)).unwrap();
+        compatibility.record_admissions(&[Admission {
+            request_id,
+            reused_input_tokens: 2,
+            cache_tier_attribution: None,
+        }]);
+        let output = aisim_core::engine::Output {
+            request_id,
+            token_id: None,
+            completed: true,
+            rejected: false,
+            cached_tokens: explicit,
+        };
+        assert_eq!(compatibility.output_signal(output).cached_tokens, expected);
+        compatibility.native_request(request(30, 0)).unwrap();
+        assert_eq!(
+            compatibility
+                .output_signal(aisim_core::engine::Output {
+                    request_id,
+                    token_id: None,
+                    completed: true,
+                    rejected: false,
+                    cached_tokens: None,
+                })
+                .cached_tokens,
+            None
+        );
+    }
+}
+
+#[tokio::test]
+async fn sglang_zero_output_reports_cold_and_warm_admission_cache_usage() {
+    let mut config = args(1);
+    config.backend = crate::common::protocols::EngineType::Sglang;
+    let (output_tx, mut output_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let GroupedSchedulers {
+        schedulers, actor, ..
+    } = create_grouped_scheduler(
+        config,
+        vec![GroupedSchedulerRankSinks {
+            output_tx: Some(output_tx),
+            ..Default::default()
+        }],
+        Some(cancel.clone()),
+    )
+    .unwrap();
+    for (id, expected_cached) in [(40, 0), (41, 4)] {
+        schedulers[0]
+            .request_sender()
+            .send(DirectRequest {
+                tokens: vec![1, 2, 3, 4],
+                max_output_tokens: 0,
+                uuid: Some(Uuid::from_u128(id)),
+                ..Default::default()
+            })
+            .unwrap();
+        let outputs = tokio::time::timeout(Duration::from_secs(2), output_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let output = outputs.last().unwrap();
+        assert!(output.completed);
+        assert!(!output.rejected);
+        assert_eq!(output.cached_tokens, Some(expected_cached));
+    }
+    cancel.cancel();
+    actor.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn noop_cancellation_only_cleans_metadata_when_output_is_discarded() {
     for (suppressed_pending_output, expect_handoff_delay) in [(false, true), (true, false)] {
@@ -128,7 +315,9 @@ async fn noop_cancellation_only_cleans_metadata_when_output_is_discarded() {
         engine_args.kv_transfer_bytes_per_token = Some(1_000_000);
         let compatibility = CompatibilityState::new(engine_args);
         let request_id = Uuid::from_u128(10 + u128::from(suppressed_pending_output));
-        compatibility.native_request(request(request_id.as_u128(), 0));
+        compatibility
+            .native_request(request(request_id.as_u128(), 0))
+            .unwrap();
 
         let (lifecycle_tx, _lifecycle_rx) = mpsc::channel(1);
         let (metrics_tx, _metrics_rx) = watch::channel(MockerMetrics::new(0, 0, 128));
@@ -153,7 +342,7 @@ async fn noop_cancellation_only_cleans_metadata_when_output_is_discarded() {
         dispatch_command_effects(
             23,
             EngineEffects {
-                by_rank: vec![aisimulate_core::engine::generalized::RankEffects {
+                by_rank: vec![aisim_core::engine::generalized::RankEffects {
                     dp_rank: 0,
                     effects: CommandEffects {
                         result: CommandResult::Noop,
@@ -187,7 +376,7 @@ async fn noop_cancellation_only_cleans_metadata_when_output_is_discarded() {
             }
         );
 
-        let output = compatibility.output_signal(aisimulate_core::engine::Output {
+        let output = compatibility.output_signal(aisim_core::engine::Output {
             request_id,
             token_id: Some(9),
             completed: true,
@@ -221,18 +410,32 @@ async fn two_rank_handles_share_one_group_boundary_and_publish_rank_effects() {
     } = create_grouped_scheduler(args(2), sinks, Some(cancel.clone())).unwrap();
 
     schedulers[0].request_sender().send(request(1, 0)).unwrap();
-    schedulers[1].request_sender().send(request(2, 1)).unwrap();
     let rank0 = tokio::time::timeout(Duration::from_secs(2), rank0_rx.recv())
         .await
         .unwrap()
         .unwrap();
+    // Submit to rank 1 after rank 0 finishes so each pass includes an idle sibling.
+    schedulers[1].request_sender().send(request(2, 1)).unwrap();
     let rank1 = tokio::time::timeout(Duration::from_secs(2), rank1_rx.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(rank0.last().unwrap().uuid, Uuid::from_u128(1));
     assert_eq!(rank1.last().unwrap().uuid, Uuid::from_u128(2));
-    assert!(!effects.fpm.lock().unwrap().is_empty());
+    {
+        let frames = effects.fpm.lock().unwrap();
+        let ids = |rank| {
+            frames
+                .iter()
+                .filter(|(frame, _)| frame.dp_rank == rank && frame.wall_time_secs > 0.0)
+                .map(|(_, id)| id.expect("grouped passes have an iteration ID"))
+                .collect::<Vec<_>>()
+        };
+        let ids0 = ids(0);
+        assert!(ids0.len() >= 2);
+        assert!(ids0.windows(2).all(|ids| ids[0] < ids[1]));
+        assert_eq!(ids0, ids(1));
+    }
 
     cancel.cancel();
     actor.await.unwrap().unwrap();
@@ -787,7 +990,7 @@ async fn applied_midpass_cancellation_publishes_empty_occupancy_immediately() {
     dispatch_command_effects(
         24,
         EngineEffects {
-            by_rank: vec![aisimulate_core::engine::generalized::RankEffects {
+            by_rank: vec![aisim_core::engine::generalized::RankEffects {
                 dp_rank: 0,
                 effects: CommandEffects {
                     result: CommandResult::Applied,
@@ -852,13 +1055,14 @@ async fn synthetic_midpass_kv_is_deferred_until_completion_before_fpm() {
     )]));
     let mut deferred = vec![DeferredCommandPublication::default()];
     let command_effects = EngineEffects {
-        by_rank: vec![aisimulate_core::engine::generalized::RankEffects {
+        by_rank: vec![aisim_core::engine::generalized::RankEffects {
             dp_rank: 0,
             effects: CommandEffects {
                 result: CommandResult::Applied,
                 lifecycle_events: Vec::new(),
                 kv_events: vec![KvEvent {
-                    tier: aisimulate_core::engine::KvEventTier::Device,
+                    tier: aisim_core::engine::KvEventTier::Device,
+                    domain: aisim_core::engine::KvEventDomain::Worker,
                     event_id: 1,
                     dp_rank: 0,
                     data: KvEventData::Removed {
@@ -909,6 +1113,7 @@ async fn synthetic_midpass_kv_is_deferred_until_completion_before_fpm() {
         Vec::new(),
         &mut deferred[0].kv,
         ForwardPassMetrics::default(),
+        Some(17),
     );
     dispatch.publish_metrics(
         deferred[0]
@@ -925,6 +1130,7 @@ async fn synthetic_midpass_kv_is_deferred_until_completion_before_fpm() {
         ]
     );
     assert_eq!(metrics_rx.borrow().active_decode_blocks, 0);
+    assert_eq!(effects.fpm.lock().unwrap()[0].1, None);
 }
 
 #[test]
@@ -1003,10 +1209,9 @@ async fn closed_output_receiver_cancels_request_and_releases_native_kv() {
         )
     });
     assert_eq!(drained.gpu_cache_usage_perc, 0.0);
-    assert_eq!(
-        effects.fpm.lock().unwrap().len(),
-        1,
-        "output delivery failure must cancel at the same boundary before a decode pass starts"
+    assert!(
+        matches!(effects.fpm.lock().unwrap().as_slice(), [(frame, None)] if frame.wall_time_secs > 0.0),
+        "the single-rank prefill must publish one unnumbered pass before cancellation"
     );
 
     cancel.cancel();

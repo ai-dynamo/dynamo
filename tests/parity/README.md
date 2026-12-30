@@ -28,4 +28,4 @@ cargo test --locked -p dynamo-conformance-fixtures-v2 --test parity_toolcalling_
 cargo test --workspace
 ```
 
-These run pure-Rust against the fixtures (no vLLM/SGLang engine launch). The dynamo-side parser tests that consume the crate still live in dynamo at `lib/llm/tests/` (`test_jail.rs`, `test_reasoning_parser.rs`, `test_streaming_tool_parsers.rs`, etc.).
+These run pure-Rust against the fixtures (no vLLM/SGLang engine launch). The dynamo-side parser tests that consume the crate live in dynamo at `lib/frontend/preprocessor/tests/` (`test_reasoning_parser.rs`, `test_streaming_tool_parsers.rs`, etc.).

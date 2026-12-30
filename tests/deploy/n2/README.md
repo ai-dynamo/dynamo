@@ -12,9 +12,11 @@ fails setup instead of silently shrinking coverage.
 
 ## Shared coverage
 
-`test_dgd.py` owns current/current coverage. PR and nightly workflows require the
+`test_dgd.py` owns current/current coverage. The nightly workflow requires the
 ordinary SGLang deployment job to succeed before running this suite; skipped
-controls do not satisfy the dependency. Manual dispatch invokes the same ordinary
+controls do not satisfy the dependency. Pull request CI does not run this suite.
+To test a pull request, dispatch `cross-version-compatibility.yml` from the
+PR branch with its CI image tags. Manual dispatch invokes the same ordinary
 chat and embedding tests first. Both suites call the shared `check_chat_api` and
 `check_embedding_api` helpers for unary, streaming, token limits, stop behavior,
 and embedding formats, dimensions, batch contents and usage.
@@ -58,13 +60,21 @@ model IDs and request checks, but do not enforce these snapshot revisions, so
 they are functional prerequisites rather than a strict experimental control.
 
 The default compatibility baseline is `DEFAULT_RELEASE_LINE` in
-`tests/deploy/n2_utils.py`, independently of the development version in
-`Cargo.toml`. It is currently `1.6`, which tests candidate images against the
-published 1.5 and 1.4 lines. `N2_RELEASE_LINE` overrides this default for one
-run. When the candidate moves to a new minor, first add the preceding published
-release images to `releases.json`, then advance `DEFAULT_RELEASE_LINE`. The
-current matrix selects predecessors within the same major version; crossing a
-major-version boundary requires explicit release ordering. Image tags supply
+`tests/deploy/n2_matrix.py`, independently of the development version in
+`Cargo.toml`. The default `1.9` window tests development images from `main`
+against published 1.8.0 and 1.7.1 components. The CI log records the effective
+window and each frontend and worker image pair.
+To qualify a release, pass candidate image tags from that release branch and
+set the workflow's `release_line` input, or `N2_RELEASE_LINE` for a local run.
+For example, `release_line=1.8` selects the published 1.7.1 and 1.6.2 components.
+Before starting GPU deployments, CI checks that the default
+window is one minor ahead of the latest published stable GitHub release and that
+all four historical image manifests are available. An explicit window checks
+its own image pins and skips the nightly default-window check. After a new
+stable minor ships, add the published image pins to `releases.json` and advance
+`DEFAULT_RELEASE_LINE` together. The matrix selects predecessors within one major
+version. Crossing a major-version boundary requires explicit release ordering.
+Image tags supply
 `runtimeVersionOverride` separately for each component, keeping operator health
 defaults appropriate for historical runtimes. Kubernetes discovery and TCP
 requests are used across the supported window.

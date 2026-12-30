@@ -36,11 +36,13 @@ outages are treated as unverified-but-present so that an upstream outage never
 fails anyone's PR (fail open).
 """
 
+import http.client
 import json
 import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 # An owner or repository name is ASCII, starts alphanumeric, and runs to at
@@ -188,9 +190,68 @@ def repo_visible(repo: str, token: str) -> tuple[bool, bool]:
     return False, False
 
 
-def verify_linear_issue(identifier: str, api_key: str) -> tuple[bool, bool]:
+def has_repo_write_permission(repo: str, username: str, token: str) -> bool:
+    """Trust a fork author only when GitHub confirms write access to this repo."""
+    status, body = http_json(
+        f"https://api.github.com/repos/{repo}/collaborators/{username}/permission",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+        },
+    )
+    # Fail closed on missing permissions or API errors: an outside contributor
+    # must not be able to probe which private Linear issue IDs exist.
+    return status == 200 and body.get("permission") in {"write", "maintain", "admin"}
+
+
+def fetch_linear_token(client_id: str, client_secret: str) -> str:
+    """Exchange OAuth2 client credentials for a short-lived Linear token."""
+    data = urllib.parse.urlencode(
+        {
+            "grant_type": "client_credentials",
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "scope": "read",
+        }
+    ).encode()
+    req = urllib.request.Request(
+        "https://api.linear.app/oauth/token",
+        data=data,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            body = json.loads(resp.read().decode() or "{}")
+    except (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        OSError,
+        ValueError,
+    ):
+        return ""
+    token = body.get("access_token") if isinstance(body, dict) else None
+    return token if isinstance(token, str) else ""
+
+
+def resolve_linear_auth(client_id: str, client_secret: str, api_key: str) -> str:
+    """Return the Linear Authorization header value, or empty on failure."""
+    if client_id and client_secret:
+        token = fetch_linear_token(client_id, client_secret)
+        if token:
+            return f"Bearer {token}"
+        print(
+            "::warning::Linear OAuth2 token exchange failed; "
+            "falling back to LINEAR_API_KEY if set."
+        )
+    if api_key:
+        return api_key
+    return ""
+
+
+def verify_linear_issue(identifier: str, auth_header: str) -> tuple[bool, bool]:
     """Return (exists, api_ok)."""
-    if not api_key:
+    if not auth_header:
         return False, False
     status, body = http_json(
         "https://api.linear.app/graphql",
@@ -198,7 +259,7 @@ def verify_linear_issue(identifier: str, api_key: str) -> tuple[bool, bool]:
             "query": "query($id: String!) { issue(id: $id) { identifier } }",
             "variables": {"id": identifier},
         },
-        headers={"Authorization": api_key, "Content-Type": "application/json"},
+        headers={"Authorization": auth_header, "Content-Type": "application/json"},
     )
     if status == 200:
         issue = (body.get("data") or {}).get("issue")
@@ -219,6 +280,49 @@ def verify_linear_issue(identifier: str, api_key: str) -> tuple[bool, bool]:
     return False, False
 
 
+def linear_issue_has_project(identifier: str, auth_header: str) -> tuple[bool, bool]:
+    """Return (has_project, api_ok) for a Linear issue that already verified."""
+    if not auth_header:
+        return False, False
+    status, body = http_json(
+        "https://api.linear.app/graphql",
+        payload={
+            "query": "query($id: String!) { issue(id: $id) { project { id } } }",
+            "variables": {"id": identifier},
+        },
+        headers={"Authorization": auth_header, "Content-Type": "application/json"},
+    )
+    issue = (body.get("data") or {}).get("issue") if status == 200 else None
+    if not issue:
+        return False, False
+    return bool(issue.get("project")), True
+
+
+def project_warning(identifier: str, auth_header: str) -> list[str]:
+    """Warn, never block, when the linked Linear issue sits in no project.
+
+    Release tracking reads feature progress from Linear projects, so an issue
+    outside one never reaches its feature. An outage stays silent: the warning
+    is advisory and must not depend on the API being up.
+    """
+    has_project, api_ok = linear_issue_has_project(identifier, auth_header)
+    if has_project or not api_ok:
+        return []
+    print(
+        f"::warning title=Linear issue has no project::{identifier} is in no Linear "
+        "project. If it is feature work, put it in its feature project; if it is "
+        "a bug, test or other work in a workstream, put it in that workstream "
+        "project. Leave it out of a project only when neither fits."
+    )
+    return [
+        "",
+        f"Warning: Linear issue {identifier} is in no project. If it is feature work,",
+        "put it in its feature project; if it is a bug, test or other work in a",
+        "workstream, put it in that workstream project. Leave it out of a project",
+        "only when neither fits. This warning does not block the merge.",
+    ]
+
+
 def main() -> int:
     title = os.environ.get("PR_TITLE", "")
     body = os.environ.get("PR_BODY", "") or ""
@@ -230,13 +334,15 @@ def main() -> int:
     repo = os.environ.get("REPO", "").lower()
     head_repo = os.environ.get("PR_HEAD_REPO", repo)
     association = os.environ.get("PR_AUTHOR_ASSOCIATION", "").upper()
-    # Org authors keep Linear verification from forks; the fork gating
-    # below applies only to authors outside the org.
+    # author_association can say CONTRIBUTOR for a repository writer. GitHub's
+    # repository permission is authoritative for whether a fork author may
+    # submit a Linear reference for verification.
     trusted_author = association in {"OWNER", "MEMBER", "COLLABORATOR"}
-    is_untrusted_fork = head_repo.lower() != repo.lower() and not trusted_author
+    needs_permission_check = head_repo.lower() != repo.lower() and not trusted_author
     gh_token = os.environ.get("GITHUB_TOKEN", "")
+    linear_client_id = os.environ.get("LINEAR_CLIENT_ID", "")
+    linear_client_secret = os.environ.get("LINEAR_CLIENT_SECRET", "")
     linear_key = os.environ.get("LINEAR_API_KEY", "")
-    blocking_date = os.environ.get("BLOCKING_DATE", "2026-10-21")
 
     if author in BOT_AUTHORS:
         print(f"Author {author} is a bot; skipping the issue-link check.")
@@ -354,7 +460,19 @@ def main() -> int:
         )
 
     all_linear_ids = sorted(linear_ids, key=lambda i: (i not in intent_linear, i))
+    is_untrusted_fork = needs_permission_check and not (
+        all_linear_ids
+        and not verified
+        and has_repo_write_permission(repo, author, gh_token)
+    )
+    linear_auth = (
+        resolve_linear_auth(linear_client_id, linear_client_secret, linear_key)
+        if all_linear_ids and not verified and not is_untrusted_fork
+        else ""
+    )
     fork_linear_ids: list[str] = []
+    verified_linear = ""
+    verified_linear_auth = ""
     decided_linear = False
     for identifier in all_linear_ids[:MAX_CANDIDATES]:
         if verified:
@@ -370,9 +488,22 @@ def main() -> int:
             # pass, having made no API call at all.
             decided_linear = True
             continue
-        exists, api_ok = verify_linear_issue(identifier, linear_key)
+        used_auth = linear_auth
+        exists, api_ok = verify_linear_issue(identifier, linear_auth)
+        if not exists and api_ok and linear_auth.startswith("Bearer ") and linear_key:
+            fb_exists, fb_api_ok = verify_linear_issue(identifier, linear_key)
+            if fb_exists:
+                exists, api_ok = True, True
+                used_auth = linear_key
+            elif not fb_api_ok:
+                print(
+                    "::warning::LINEAR_API_KEY fallback lookup failed; "
+                    "keeping OAuth not-found result."
+                )
         if exists:
             verified.append(f"Linear issue {identifier}")
+            verified_linear = identifier
+            verified_linear_auth = used_auth
         elif not api_ok:
             unverified.append(f"Linear reference {identifier} (not verified)")
         else:
@@ -394,7 +525,14 @@ def main() -> int:
                 f.write(text_out + "\n")
 
     if verified:
-        summarize(["### PR issue link: found", ""] + [f"- {v}" for v in verified])
+        warning = (
+            project_warning(verified_linear, verified_linear_auth)
+            if verified_linear
+            else []
+        )
+        summarize(
+            ["### PR issue link: found", ""] + [f"- {v}" for v in verified] + warning
+        )
         return 0
 
     if unverified:
@@ -465,13 +603,12 @@ def main() -> int:
             "  `ai-dynamo/enhancements#12`.",
             "",
             "If no issue exists yet, create one first and start the work from it.",
-            f"This check is advisory today and becomes required on {blocking_date}.",
         ]
         + (
             [
                 "",
                 f"Linear references found ({', '.join(fork_linear_ids)}) cannot be",
-                "verified for fork PRs from outside the org; reference a GitHub",
+                "verified for fork PRs without repository write access; reference a GitHub",
                 "issue instead.",
             ]
             if fork_linear_ids

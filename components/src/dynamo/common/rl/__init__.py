@@ -4,6 +4,7 @@
 """Shared RL admin utilities."""
 
 from .admin import (
+    LoRALoadRequest,
     RLAdminValidationError,
     RLRouteHandler,
     RLRouteRegistry,
@@ -15,6 +16,7 @@ from .admin import (
 )
 
 __all__ = [
+    "LoRALoadRequest",
     "RLAdminValidationError",
     "RLRouteHandler",
     "RLRouteRegistry",

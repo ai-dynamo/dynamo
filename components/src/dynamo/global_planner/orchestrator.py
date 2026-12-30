@@ -26,13 +26,18 @@ import logging
 import math
 import time
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Iterator, Optional
 
 from dynamo.global_planner.capacity_manager import (
     CapacityManager,
     PoolSnapshot,
     PoolSpec,
+)
+from dynamo.global_planner.priority import (
+    PriorityContext,
+    PriorityResolver,
+    ResolvedPriority,
 )
 from dynamo.planner import SubComponentType, TargetReplica
 from dynamo.planner.connectors.protocol import ScaleStatus
@@ -125,8 +130,20 @@ class Orchestrator:
         intent_cache_ttl_seconds: float = 360.0,
         now: Callable[[], float] = time.time,
         use_lock: bool = True,
+        priority_resolver: Optional[PriorityResolver] = None,
+        capacity_release_timeout_s: float = 180.0,
     ):
         self.capacity_manager = capacity_manager
+        # How long scale-ups wait for scale-down capacity to be released. The
+        # default is above the operator's 60 s worker termination grace period.
+        self.capacity_release_timeout_s = capacity_release_timeout_s
+
+        # Pool priorities order partner selection under contention. Defaulting
+        # to an empty resolver gives every pool the same priority, which makes
+        # the priority term constant and collapses the sort back to exactly the
+        # pre-priority ordering -- an unconfigured GlobalPlanner arbitrates
+        # identically to one built before priorities existed.
+        self.priority_resolver = priority_resolver or PriorityResolver()
 
         # TODO(global-planner): Validate configuration and requests at the
         # boundary: reject min > max and invalid TTLs, preserve an explicit empty
@@ -331,13 +348,13 @@ class Orchestrator:
             )
 
         # TODO(global-planner): Make an approved plan equivalent to execution:
-        # apply same-DGD targets atomically and confirm downscale capacity is
-        # released before dependent upscales (especially with blocking=False),
-        # so intermediate or partial state cannot exceed the hard ceiling.
+        # apply same-DGD targets transactionally. An intra-DGD pair is one
+        # patch, so its scale-up does not wait for its own scale-down Pods.
         # Apply: request + selected partners (may be empty), grouped by
         # participant with at most one scale call per participant.
         # Direction-aware order: scale-down participants first (most negative net
-        # delta), so GPUs are freed before scale-up participants submit new pods.
+        # delta). Under a ceiling, scale-ups wait while held GPUs (terminating
+        # Pods included) plus the scale-up would exceed it.
         grouped_targets: dict[str, list[TargetReplica]] = defaultdict(list)
         grouped_targets[participant_id].extend(targets)
         for partner in result.selected_partners:
@@ -372,8 +389,41 @@ class Orchestrator:
         # patches, report a non-success outcome, and persist enough state to
         # repair or roll back the partially applied transfer.
         applied: list[str] = []
+        held_back: list[str] = []
+        release_checked = False
+        capacity_released = True
         for i, pid in enumerate(ordered_participants):
             tgts = grouped_targets[pid]
+            if self.max_total_gpus >= 0 and net_deltas[pid] > 0:
+                # The snapshot counts spec replicas, so an earlier scale-down may
+                # still hold GPUs. Wait under the scale lock so no request spends them.
+                if not release_checked:
+                    release_checked = True
+                    # Applied scale-downs count at their new targets; skipped ones
+                    # and scale-ups at current ones. The scale-up increase comes
+                    # off the ceiling instead.
+                    planned_pools = {p: dict(pools) for p, pools in all_pools.items()}
+                    for down_pid, down_net in net_deltas.items():
+                        if down_net > 0 or down_pid not in applied:
+                            continue
+                        for t in grouped_targets[down_pid]:
+                            sub_type = t.sub_component_type.value
+                            spec = planned_pools.get(down_pid, {}).get(sub_type)
+                            if spec is not None:
+                                planned_pools[down_pid][sub_type] = replace(
+                                    spec, current_replicas=t.desired_replicas
+                                )
+                    scale_up_gpus = sum(d for d in net_deltas.values() if d > 0)
+                    capacity_released = (
+                        await self.capacity_manager.wait_for_capacity_release(
+                            planned_pools,
+                            self.max_total_gpus - scale_up_gpus,
+                            self.capacity_release_timeout_s,
+                        )
+                    )
+                if not capacity_released:
+                    held_back.append(pid)
+                    continue
             if not self.capacity_manager.participant_exists(pid):
                 if i == 0:
                     # First patch: missing participant is unrecoverable since
@@ -417,6 +467,23 @@ class Orchestrator:
                     f"{patch_err}; will self-correct on next tick"
                 )
 
+        if held_back:
+            logger.warning(
+                "Scale-up held back for %s after applying %s: scale-down "
+                "capacity was not released within %.1fs; will retry on next tick",
+                held_back,
+                applied,
+                self.capacity_release_timeout_s,
+            )
+        if participant_id in held_back:
+            return ScaleOutcome(
+                status=ScaleStatus.REJECTED,
+                message=(
+                    f"Scale-up of {deployment_name} held back: scale-down capacity "
+                    f"was not released within {self.capacity_release_timeout_s:.1f}s"
+                ),
+                current_replicas={},
+            )
         return None
 
     # ------------------------------------------------------------------ #
@@ -450,6 +517,7 @@ class Orchestrator:
         ``log_*`` values are used only for parity-identical log lines.
         """
         pools = all_pools.get(participant_id, {})
+        ctx = PriorityContext()
 
         # Always update the intent cache with this request's targets, regardless
         # of decision. A later request from a complementary pool may need to pair
@@ -491,9 +559,8 @@ class Orchestrator:
 
         # TODO(global-planner): Rework boundary and partner selection to allow
         # monotonic recovery from an already-out-of-bounds state, compute
-        # tolerance only from selected pools, continue after an unpartializable
-        # candidate, prefer an already-valid standalone request, and preserve
-        # same-participant priority during sorting.
+        # tolerance only from selected pools, and prefer an already-valid
+        # standalone request.
         # Multi-partner packing: pack as many opposite-direction cached intents
         # as fit within the band, partially consuming one over-sized candidate if
         # needed.
@@ -522,6 +589,8 @@ class Orchestrator:
             )
             partners_desc = ", ".join(
                 f"{p.participant_id}/{p.sub_type}={p.applied_desired}"
+                f" (priority "
+                f"{self.priority_resolver.resolve(p.participant_id, p.sub_type, ctx).priority})"
                 for p in selected_partners
             )
             logger.info(
@@ -545,8 +614,12 @@ class Orchestrator:
         else:
             # Budget breach: standalone out-of-bounds and no feasible partner set
             # found.
+            requester = self._summarize_request_priority(
+                participant_id, targets, pools, net_delta, ctx
+            )
             logger.warning(
-                f"Rejecting scale request from {log_caller_name}: "
+                f"Rejecting scale request from {log_caller_name} "
+                f"(priority {requester.priority} via {requester.selector}): "
                 f"{standalone_reason}; no feasible pair packing"
             )
             # Soft denial: budget breach is an expected operational outcome in
@@ -559,6 +632,30 @@ class Orchestrator:
                     f"GPU budget breach: {standalone_reason}; no feasible pair packing"
                 ),
             )
+
+    def _summarize_request_priority(
+        self,
+        participant_id: str,
+        targets: list[TargetReplica],
+        pools: dict[str, PoolSpec],
+        net_delta: int,
+        ctx: PriorityContext,
+    ) -> ResolvedPriority:
+        """Report a priority from a target driving the net budget breach."""
+        resolved = [
+            self.priority_resolver.resolve(
+                participant_id, target.sub_component_type.value, ctx
+            )
+            for target in targets
+            if (spec := pools.get(target.sub_component_type.value)) is not None
+            and (target.desired_replicas - spec.current_replicas)
+            * spec.gpu_per_replica
+            * net_delta
+            > 0
+        ]
+        if not resolved:
+            return self.priority_resolver.resolve(participant_id, "", ctx)
+        return max(resolved, key=lambda r: r.priority)
 
     def _total_gpus_from_snapshot(
         self,
@@ -649,27 +746,26 @@ class Orchestrator:
 
     def _iter_pair_partners(
         self,
-        request_participant_id: str,
         request_pool_keys: set[tuple[str, str]],
         all_pools: PoolSnapshot,
         request_net_delta_gpu: int,
     ) -> Iterator[PartnerTransfer]:
-        """Yield qualifying pair-partner candidates, same-participant first.
+        """Yield qualifying pair-partner candidates in unspecified order.
 
         A candidate qualifies when it (a) is not in the requesting pool set, (b)
         has a fresh cached intent (within TTL) whose desired differs from current
         replicas, and (c) the partner delta points opposite to the request's net
         delta.
 
-        Yields in two passes: same-participant candidates first (atomic-patch
-        preference), then cross-participant candidates. The caller picks the first
-        one whose pair total actually lands in the budget band.
+        Ordering belongs to :meth:`_find_pair_partner_set`, which sorts these
+        candidates before packing them. This used to yield same-participant
+        candidates ahead of cross-participant ones, but that grouping was
+        discarded by the caller's sort, so the preference now lives in the sort
+        key where it actually takes effect.
         """
         if request_net_delta_gpu == 0:
             return
         now = self._now()
-        same: list[PartnerTransfer] = []
-        cross: list[PartnerTransfer] = []
         for pid, pools in all_pools.items():
             for sub_type, spec in pools.items():
                 if (pid, sub_type) in request_pool_keys:
@@ -692,13 +788,7 @@ class Orchestrator:
                     request_net_delta_gpu < 0 and partner_delta_gpu <= 0
                 ):
                     continue
-                candidate = PartnerTransfer(pid, sub_type, intent.last_desired, spec)
-                if pid == request_participant_id:
-                    same.append(candidate)
-                else:
-                    cross.append(candidate)
-        yield from same
-        yield from cross
+                yield PartnerTransfer(pid, sub_type, intent.last_desired, spec)
 
     def _partial_partner(
         self,
@@ -785,7 +875,6 @@ class Orchestrator:
 
         all_candidates = list(
             self._iter_pair_partners(
-                request_participant_id,
                 request_pool_keys,
                 all_pools,
                 request_net_delta_gpu,
@@ -801,13 +890,43 @@ class Orchestrator:
             + [s.gpu_per_replica for s in candidate_specs]
         )
 
-        # Sort ascending by |delta_gpu| — smaller pieces overshoot less.
         def cand_delta(c: PartnerTransfer) -> int:
             return (
                 c.applied_desired - c.spec.current_replicas
             ) * c.spec.gpu_per_replica
 
-        all_candidates.sort(key=lambda c: abs(cand_delta(c)))
+        # Resolve each candidate's priority once; the sort would otherwise
+        # re-resolve on every comparison.
+        ctx = PriorityContext()
+        priorities = {
+            (c.participant_id, c.sub_type): self.priority_resolver.resolve(
+                c.participant_id, c.sub_type, ctx
+            )
+            for c in all_candidates
+        }
+
+        # Priority leads, and its sign depends on which way capacity is moving.
+        # A scale-up request is served by donors giving GPUs up, so take from
+        # the LEAST important pool first. A scale-down request below the floor
+        # is paired with recipients taking GPUs on, so give to the MOST
+        # important pool first. Priorities are higher-is-more-important, so
+        # ascending order serves donors and descending serves recipients.
+        # Getting this backwards still produces in-band totals, so it would not
+        # fail loudly -- the two ordering tests cover both directions.
+        direction = 1 if request_net_delta_gpu > 0 else -1
+
+        # Then same-participant, which shares the request's connector call,
+        # and ascending |delta_gpu| since smaller pieces overshoot less.
+        # The connector patches components separately, so locality is not an
+        # atomicity guarantee. With no priority config this is the previous
+        # ordering.
+        all_candidates.sort(
+            key=lambda c: (
+                direction * priorities[(c.participant_id, c.sub_type)].priority,
+                c.participant_id != request_participant_id,
+                abs(cand_delta(c)),
+            )
+        )
 
         selected: list[PartnerTransfer] = []
         overrides = dict(standalone_overrides)
@@ -863,13 +982,14 @@ class Orchestrator:
                 continue
 
             # Full inclusion crossed the band. Try partial consumption that lands
-            # at the appropriate band edge, then stop.
+            # at the appropriate band edge. If even one replica cannot fit,
+            # skip this candidate and try a finer-grained partner.
             partial_k = self._partial_partner(cand, all_pools, overrides, tolerance)
             if partial_k is not None and partial_k != cand_spec.current_replicas:
                 partial_cand = PartnerTransfer(cand_pid, cand_sub, partial_k, cand_spec)
                 selected.append(partial_cand)
                 overrides[(cand_pid, cand_sub)] = partial_k
-            break
+                break
 
         # Loop ended with the running total possibly still on the wrong side (no
         # candidate fully reached the band, none of them crossed). Try partial of
@@ -949,13 +1069,13 @@ class Orchestrator:
         targets: list[TargetReplica],
         pools: dict[str, PoolSpec],
     ) -> bool:
-        """True if the request contains both up and down directions across pools."""
+        """True if pools in the request have both positive and negative GPU deltas."""
         has_up = False
         has_down = False
         for target in targets:
             sub_type = target.sub_component_type.value
             spec = pools.get(sub_type)
-            if spec is None:
+            if spec is None or spec.gpu_per_replica == 0:
                 continue
             direction = self._direction(target.desired_replicas, spec.current_replicas)
             if direction == "up":
