@@ -3596,6 +3596,7 @@ dependencies = [
  "dynamo-kv-hashing",
  "dynamo-model-card",
  "dynamo-protocols 12.0.0",
+ "dynamo-router-protocol",
  "dynamo-runtime",
  "dynamo-tokens",
  "dynamo-worker-selection",

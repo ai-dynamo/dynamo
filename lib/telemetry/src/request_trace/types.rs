@@ -79,11 +79,10 @@ pub struct RequestTracePayload {
 }
 
 /// Per-candidate costs for one router worker selection, emitted when the
-/// scheduler chose a worker. Each candidate is a `[worker_id, dp_rank, cost]`
-/// triple; candidates are sorted by ascending cost. `candidate_count` is the
-/// number of eligible workers scored before top-k truncation; the dispatched
-/// worker is always among the candidates and is identified by the matching
-/// `request_end` row's worker id. Costs are in the policy's units
+/// scheduler chose a worker. Candidates are `[worker_id, dp_rank, cost]`
+/// triples sorted by ascending cost. `candidate_count` is the number of
+/// eligible workers scored before top-k truncation. The selected worker is
+/// always among the candidates. Costs are in the policy's units
 /// (scheduler-tracked KV blocks for the builtin policy) at full precision.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RequestTraceRouterSelection {
@@ -91,6 +90,9 @@ pub struct RequestTraceRouterSelection {
     pub worker_type: String,
     pub pinned: bool,
     pub candidate_count: u64,
+    /// The `[worker_id, dp_rank]` chosen for this selection. Older records omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<(u64, u32)>,
     pub candidates: Vec<(u64, u32, f64)>,
     /// Effective cached prefix the router credited to each candidate, in blocks, aligned
     /// with `candidates`. Empty and omitted when the policy's scorers read no cache input;
@@ -510,6 +512,7 @@ mod tests {
             worker_type: "prefill".to_string(),
             pinned: false,
             candidate_count: 2,
+            selected: Some((3, 0)),
             candidates: vec![(7, 0, 1.5), (3, 0, 2.25)],
             candidate_overlap_blocks: vec![Some(0.0), Some(30.0)],
             candidate_active_prefill_tokens: vec![Some(512), None],
@@ -537,6 +540,7 @@ mod tests {
         .unwrap();
         assert!(older.candidate_overlap_blocks.is_empty());
         assert!(older.candidate_active_prefill_tokens.is_empty());
+        assert_eq!(older.selected, None);
     }
 
     #[test]
@@ -555,6 +559,7 @@ mod tests {
                 worker_type: "decode".to_string(),
                 pinned: false,
                 candidate_count: 40,
+                selected: Some((9, 1)),
                 candidates: vec![(7, 0, 1.5), (9, 1, 1.5), (3, 0, 2.25)],
                 candidate_overlap_blocks: Vec::new(),
                 candidate_active_prefill_tokens: Vec::new(),
@@ -572,6 +577,7 @@ mod tests {
         assert!(value.get("request").is_none());
         assert_eq!(value["selection"]["request_id"], "req-1");
         assert_eq!(value["selection"]["candidate_count"], 40);
+        assert_eq!(value["selection"]["selected"], serde_json::json!([9, 1]));
         assert_eq!(
             value["selection"]["candidates"],
             serde_json::json!([[7, 0, 1.5], [9, 1, 1.5], [3, 0, 2.25]])

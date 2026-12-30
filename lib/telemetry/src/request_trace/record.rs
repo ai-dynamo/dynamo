@@ -17,6 +17,7 @@ use super::RequestTraceRouterSelection;
 use super::RequestTraceSchema;
 use super::RequestTraceWorkerInfo;
 use super::publish;
+use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_worker_selection::host::SelectionTrace;
 
 fn unix_time_ms() -> u64 {
@@ -143,7 +144,12 @@ pub(crate) fn emit_request_payload(payload: RequestTracePayload, event_time_unix
 
 /// Publish one `router_selection` row. Runs on the routing task, never on the
 /// scheduler actor; building the candidate list is O(retained rows).
-pub fn emit_router_selection(request_id: &str, worker_type: &'static str, trace: SelectionTrace) {
+pub fn emit_router_selection(
+    request_id: &str,
+    worker_type: &'static str,
+    selected: WorkerWithDpRank,
+    trace: SelectionTrace,
+) {
     let SelectionTrace {
         candidate_count,
         pinned,
@@ -181,6 +187,7 @@ pub fn emit_router_selection(request_id: &str, worker_type: &'static str, trace:
             worker_type: worker_type.to_string(),
             pinned,
             candidate_count: candidate_count as u64,
+            selected: Some((selected.worker_id, selected.dp_rank)),
             candidates,
             candidate_overlap_blocks,
             candidate_active_prefill_tokens,
@@ -241,6 +248,52 @@ mod tests {
     use super::*;
     use crate::request_trace::BUS;
     use crate::request_trace::RequestTraceToolEvent;
+
+    #[test]
+    fn router_selection_preserves_each_pick_across_retries() {
+        use dynamo_worker_selection::SelectionTraceRow;
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        BUS.init(16);
+        let mut rx = BUS.subscribe();
+        let row = |rank, cost| SelectionTraceRow {
+            worker: WorkerWithDpRank::new(7, rank),
+            cost,
+            overlap_blocks: None,
+            active_prefill_tokens: None,
+        };
+        // The first pick costs more than the rank chosen on retry.
+        for rank in [1, 0] {
+            emit_router_selection(
+                "retry-selection",
+                "decode",
+                WorkerWithDpRank::new(7, rank),
+                SelectionTrace {
+                    candidate_count: 2,
+                    pinned: false,
+                    rows: vec![row(1, 2.0), row(0, 1.0)],
+                },
+            );
+        }
+
+        let mut picks = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(record) => {
+                    if let Some(selection) = record
+                        .selection
+                        .filter(|s| s.request_id == "retry-selection")
+                    {
+                        assert_eq!(selection.candidates, [(7, 0, 1.0), (7, 1, 2.0)]);
+                        picks.push(selection.selected);
+                    }
+                }
+                Err(TryRecvError::Lagged(_)) => continue,
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+        assert_eq!(picks, [Some((7, 1)), Some((7, 0))]);
+    }
 
     #[tokio::test]
     async fn emits_tracker_timing_lengths_and_hashes() {
