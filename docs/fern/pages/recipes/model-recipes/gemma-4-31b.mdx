@@ -406,11 +406,12 @@ JOB=$(kubectl create -n "${NAMESPACE}" -f recipes/gemma4-31b/perf/perf.yaml -o n
 
 </div>
 
-Wait for the Job to finish before reading its logs.
+Follow the logs until the benchmark finishes, then confirm that the Job completed.
 
 ```bash
-kubectl wait -n "${NAMESPACE}" --for=condition=Complete "${JOB}" --timeout=10800s
-kubectl logs -n "${NAMESPACE}" "${JOB}"
+kubectl wait -n "${NAMESPACE}" --for=condition=Ready pod -l "job-name=${JOB##*/}" --timeout=600s
+kubectl logs -n "${NAMESPACE}" -f "${JOB}"
+kubectl wait -n "${NAMESPACE}" --for=condition=Complete "${JOB}" --timeout=600s
 ```
 
 For concurrency sweeps, artifact collection and cleanup, see the [benchmark README](https://github.com/ai-dynamo/dynamo/blob/main/recipes/gemma4-31b/perf/README.md).
