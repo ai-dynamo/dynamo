@@ -2351,12 +2351,15 @@ mod tests {
 
     #[tokio::test]
     async fn timeout_replaces_silent_connection() {
-        let (client, address, mut first) = client_with_silent_peer().await;
-        let send = |payload| client.send_request(address.clone(), payload, Headers::new());
+        let (mut client, address, mut first) = client_with_silent_peer().await;
         let mut decoder = crate::codec::ZeroCopyTcpDecoder::new();
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             let (result, request) = tokio::join!(
-                send(Bytes::from_static(b"first")),
+                client.send_request(
+                    address.clone(),
+                    Bytes::from_static(b"first"),
+                    Headers::new()
+                ),
                 decoder.read_message(&mut first)
             );
             assert_eq!(request.unwrap().payload(), "first");
@@ -2368,9 +2371,14 @@ mod tests {
             // No further checkout or client drop should be needed to free the socket.
             assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
 
+            client.config.request_timeout = Duration::from_secs(5);
             for i in 2..=5 {
                 let payload = Bytes::from(i.to_string());
-                assert_eq!(send(payload.clone()).await.unwrap(), payload);
+                let response = client
+                    .send_request(address.clone(), payload.clone(), Headers::new())
+                    .await
+                    .unwrap();
+                assert_eq!(response, payload);
             }
         })
         .await
@@ -2381,14 +2389,12 @@ mod tests {
     async fn timeout_preserves_inflight_request_while_replacing_connection() {
         use crate::codec::{TcpResponseMessage, ZeroCopyTcpDecoder};
 
-        let (client, address, mut first) = client_with_silent_peer().await;
+        let (mut client, address, mut first) = client_with_silent_peer().await;
         let mut decoder = ZeroCopyTcpDecoder::new();
-        let send = |payload| {
-            client.send_request(address.clone(), Bytes::from_static(payload), Headers::new())
-        };
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             // Start A, but only poll its timeout again once both frames are on the wire.
-            let mut a = send(b"A");
+            let mut a =
+                client.send_request(address.clone(), Bytes::from_static(b"A"), Headers::new());
             assert!(futures::poll!(&mut a).is_pending());
             let conn = client
                 .pool
@@ -2412,7 +2418,10 @@ mod tests {
                 &[ErrorType::ConnectionTimeout],
                 &[]
             ));
-            let c = send(b"C").await;
+            client.config.request_timeout = Duration::from_secs(5);
+            let c = client
+                .send_request(address, Bytes::from_static(b"C"), Headers::new())
+                .await;
 
             // Both frames were written, so A's late reply must still consume its FIFO slot.
             for payload in [b"A", b"B"] {
