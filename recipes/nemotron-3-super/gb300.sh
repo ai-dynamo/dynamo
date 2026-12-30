@@ -50,7 +50,7 @@ kube() { kubectl -n "$NAMESPACE" "$@"; }
 job_phase() { kube get pods -l "job-name=${1##*/}" -o jsonpath='{.items[*].status.phase}'; }
 
 run_job() {
-    local JOB phase attempt
+    local JOB phase attempt deadline remaining conditions
     JOB=$(kube create -f "$1" -o name)
     echo "Created $JOB"
     # kubectl 1.30 can return "no matching resources" before the controller creates a pod.
@@ -82,13 +82,42 @@ run_job() {
         unset ready_pid
     fi
     kubectl logs -n "${NAMESPACE}" -f "${JOB}"
-    # A failed Job never sets Complete. Check the pod exit before waiting.
-    phase=$(job_phase "$JOB")
-    if [[ "$phase" == Failed ]]; then
-        echo "$JOB failed" >&2
-        return 1
-    fi
-    kubectl wait -n "${NAMESPACE}" --for=condition=Complete "${JOB}" --timeout=600s
+    # The log stream can close before the controller publishes either terminal condition.
+    deadline=$((SECONDS + 600))
+    while (( (remaining = deadline - SECONDS) > 0 )); do
+        conditions=$(kube get "$JOB" --request-timeout="${remaining}s" \
+            -o 'jsonpath={.status.conditions[?(@.status=="True")].type}')
+        case " $conditions " in
+            *" Failed "*) echo "$JOB failed" >&2; return 1 ;;
+            *" Complete "*) echo "$JOB completed"; return 0 ;;
+        esac
+        sleep 2
+    done
+    echo "Timed out waiting for $JOB to complete or fail" >&2
+    return 1
+}
+
+wait_for_model() {
+    local deadline=$((SECONDS + 600)) remaining
+    # The frontend can pass its health check before it registers the model.
+    while (( (remaining = deadline - SECONDS) > 0 )); do
+        if curl -fsS --max-time "$((remaining < 10 ? remaining : 10))" "$url/models" |
+            python3 -c '
+import json, sys
+try:
+    models = json.load(sys.stdin)["data"]
+    found = any(row["id"] == sys.argv[1] for row in models)
+except (ValueError, KeyError, TypeError):
+    sys.exit(1)
+sys.exit(0 if found else 1)
+' "$model"; then
+            return 0
+        fi
+        kill -0 "$forward_pid" 2>/dev/null || { cat "$tmp/forward.log" >&2; return 1; }
+        sleep 2
+    done
+    echo "Timed out waiting for $model in $url/models" >&2
+    return 1
 }
 
 case "${1:-}" in
@@ -107,11 +136,7 @@ case "${1:-}" in
         done
         [[ -n "$port" ]] || { cat "$tmp/forward.log" >&2; exit 1; }
         url="http://127.0.0.1:$port/v1"
-        curl -fsS --max-time 30 "$url/models" | python3 -c '
-import json, sys
-if sys.argv[1] not in [row["id"] for row in json.load(sys.stdin)["data"]]:
-    sys.exit("Expected model was not registered")
-' "$model"
+        wait_for_model
         curl -fsS --max-time 240 "$url/chat/completions" \
             -H 'Content-Type: application/json' \
             -d "{\"model\":\"$model\",\"messages\":[{\"role\":\"user\",\"content\":\"What is two plus two?\"}],

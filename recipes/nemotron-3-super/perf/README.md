@@ -7,7 +7,9 @@ SPDX-License-Identifier: Apache-2.0
 
 ## GB300 Replays
 
-Complete the [GB300 deployment and smoke test](../README.md#gb300-deployment) first. Use the same shell and repository root. Both the [agentic Job](gb300-agentic.yaml) and [chat Job](gb300-chat.yaml) use the pinned tokenizer, a headless Service for the frontend and AIPerf 0.12.0. The helper verifies the Git LFS file and compresses it for a ConfigMap. It creates a uniquely named Job, waits up to 600 seconds for the pod to become ready, then follows the logs until the benchmark finishes. It checks for a failed pod and allows up to 600 seconds for the Job to report completion.
+The results below predate the change to prefix prediction. To reproduce the measured routing configuration, leave `DYN_ROUTER_USE_KV_EVENTS` unset on the frontend. Both configurations use workers that cache prefixes locally without publishing KV events.
+
+Complete the [GB300 deployment and smoke test](../README.md#gb300-deployment) first. Use the same shell and repository root. Both the [agentic Job](gb300-agentic.yaml) and [chat Job](gb300-chat.yaml) use the pinned tokenizer, a headless Service for the frontend and AIPerf 0.12.0. The helper verifies the Git LFS file and compresses it for a ConfigMap. It creates a uniquely named Job, waits up to 600 seconds for the pod to become ready, then follows the logs until the benchmark finishes. After the logs end, the helper waits up to 600 seconds for the Job to report `Complete` or `Failed`. It exits with an error on failure or timeout.
 
 ```bash
 case "$PROFILE" in

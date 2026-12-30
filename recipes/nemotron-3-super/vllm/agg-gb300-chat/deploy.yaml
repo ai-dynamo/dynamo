@@ -77,6 +77,8 @@ spec:
                       fieldPath: metadata.uid
                 - name: DYN_ROUTER_MODE
                   value: kv
+                - name: DYN_ROUTER_USE_KV_EVENTS
+                  value: "false"
                 - name: DYN_HTTP_BODY_LIMIT_MB
                   value: "200"
                 - name: HF_HOME

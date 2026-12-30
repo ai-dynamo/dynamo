@@ -416,6 +416,8 @@ kubectl apply -n "$NAMESPACE" -f "$BASE/model-cache/model-cache.yaml"
 bash "$BASE/gb300.sh" download
 ```
 
+The workers cache prefixes locally without publishing KV events. Both frontends set `DYN_ROUTER_USE_KV_EVENTS=false` to predict prefix overlap from routing decisions. To reproduce the measured routing configuration, remove this environment variable from the selected frontend before deploying.
+
 Start the frontend and both workers. Allow up to 110 minutes for readiness, including image pulls, compilation and CUDA graph capture. When switching workloads, first release the previous deployment and reuse the populated claim.
 
 <div data-usecase="chat">
@@ -438,7 +440,7 @@ kubectl wait -n "$NAMESPACE" --for=condition=Ready dgd/nemotron-3-super-gb300-ag
 
 ## GB300 Smoke Test
 
-The helper forwards the frontend Service to a free local port, checks the served model ID and requests a chat completion. Verify that the request returns a completion before benchmarking.
+The helper forwards the frontend Service to a free local port, waits up to 600 seconds for the expected model ID in `/v1/models` and requests a chat completion. Verify that the request returns a completion before benchmarking.
 
 <div data-usecase="chat">
 
@@ -458,7 +460,7 @@ bash "$BASE/gb300.sh" smoke agentic
 
 ## GB300 Benchmark
 
-Fetch the 15% trace for the selected workload. The helper verifies its checksum, stores the compressed trace in a ConfigMap and creates a uniquely named AIPerf Job. It waits up to 600 seconds for pod readiness, follows the logs until the benchmark finishes, then confirms Job completion with a 600-second timeout.
+Fetch the 15% trace for the selected workload. The helper verifies its checksum, stores the compressed trace in a ConfigMap and creates a uniquely named AIPerf Job. It waits up to 600 seconds for pod readiness, follows the logs until the benchmark finishes, then waits up to 600 seconds for the Job to report `Complete` or `Failed`. The helper exits with an error on failure or timeout.
 
 <div data-usecase="chat">
 
@@ -526,7 +528,7 @@ Of the 1,805 requests, 1,767 succeeded. The replay recorded 38 context rejection
 
 </div>
 
-Workers cached prefixes locally with KV event publication off, so the KV router estimated prefix overlap. The measured runs used per-node model and compiler caches. The deployment above shares model weights across nodes and uses a per-pod compiler cache, which can change startup time.
+Both GB300 results use the default frontend KV event setting and predate the change to prefix prediction. The measured runs used per-node model and compiler caches. The deployment above shares model weights across nodes and uses a per-pod compiler cache, which can change startup time.
 
 </div>
 
