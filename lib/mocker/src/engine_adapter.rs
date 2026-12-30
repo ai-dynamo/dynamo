@@ -708,8 +708,6 @@ mod tests {
         }
     }
 
-    /// A callback that prices every phase at 1 ms and a whole pass at 10 ms for
-    /// prefill, 5 ms for decode and `mixed_ms` for both.
     struct IterationEcho {
         mixed_ms: Option<f64>,
     }
