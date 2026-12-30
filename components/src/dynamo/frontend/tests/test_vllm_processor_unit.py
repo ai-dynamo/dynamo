@@ -2290,7 +2290,6 @@ async def test_generator_sends_the_sampling_values_vllm_resolved(
     [
         (_NEUTRAL, {}, _WORKER_DEFAULTS),
         ({**_NEUTRAL, "top_k": 40}, {}, _WORKER_DEFAULTS),
-        (_WORKER_DEFAULTS, {}, _WORKER_DEFAULTS),
         ({}, _NEUTRAL, _NEUTRAL),
         ({}, {"top_p": 0.5}, {**_WORKER_DEFAULTS, "top_p": 0.5}),
         ({}, {"temperature": 0.0}, {**_WORKER_DEFAULTS, **_GREEDY}),
@@ -2299,7 +2298,6 @@ async def test_generator_sends_the_sampling_values_vllm_resolved(
     ids=[
         "omitted",
         "omitted-frontend-config-enables-top-k",
-        "omitted-same-config-on-both-sides",
         "client-sends-neutral-values",
         "client-sends-one-value",
         "client-greedy",

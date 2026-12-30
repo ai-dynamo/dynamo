@@ -2533,6 +2533,25 @@ def test_build_sampling_params_completion_defaults(stop_conditions, defaults, ex
     assert build_sampling_params(request, defaults, 100).max_tokens == expected
 
 
+@pytest.mark.parametrize(
+    "requested, expected",
+    [
+        ({"temperature": 0.7}, (0.7, 0.8, 20, 0.05)),
+        ({"temperature": 0.7, "top_p": 0.5}, (0.7, 0.5, 20, 0.05)),
+        ({}, (0.0, 1.0, 0, 0.0)),
+    ],
+    ids=["client-temperature", "client-temperature-and-top-p", "omitted"],
+)
+def test_build_sampling_params_greedy_default_keeps_other_defaults(requested, expected):
+    from dynamo.vllm.handlers import build_sampling_params
+
+    defaults = {"temperature": 0.0, "top_p": 0.8, "top_k": 20, "min_p": 0.05}
+    params = build_sampling_params({"sampling_options": requested}, defaults)
+
+    assert (params.temperature, params.top_p, params.top_k, params.min_p) == expected
+    assert defaults["temperature"] == 0.0
+
+
 @pytest.mark.parametrize("stop_conditions", [{}, {"max_tokens": None}])
 def test_build_sampling_params_chat_and_responses_use_remaining_context(
     stop_conditions,

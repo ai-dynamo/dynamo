@@ -1083,7 +1083,6 @@ class VllmProcessor:
         # generation_config.json
         # Skip eos_token_id: vLLM 0.17.0 made SamplingParams.eos_token_id a
         # read-only property; eos tokens are handled via eos_token_ids below.
-        # Skip what the worker fills from its own generation config.
         for k, v in self.input_processor.generation_config_fields.items():
             if k == "eos_token_id" or k in _WORKER_DEFAULT_SAMPLING_FIELDS:
                 continue

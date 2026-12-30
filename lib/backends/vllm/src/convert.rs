@@ -254,7 +254,8 @@ pub(crate) fn build_generate_request(
         prompt: Some(pb::generate_request::Prompt::TokenIds(pb::TokenIds {
             ids: token_ids,
         })),
-        temperature: sampling.temperature.or(Some(1.0)),
+        // Unset stays unset: vLLM then applies the model's default temperature.
+        temperature: sampling.temperature,
         sampling: Some(pb::RandomSampling {
             num_sequences: 1,
             top_k: normalize_top_k(sampling.top_k)?,
