@@ -2354,17 +2354,17 @@ mod tests {
         let (mut client, address, mut first) = client_with_silent_peer().await;
         let mut decoder = crate::codec::ZeroCopyTcpDecoder::new();
         tokio::time::timeout(Duration::from_secs(10), async {
-            let (result, request) = tokio::join!(
-                client.send_request(
-                    address.clone(),
-                    Bytes::from_static(b"first"),
-                    Headers::new()
-                ),
-                decoder.read_message(&mut first)
+            // Submit once, then leave the timeout unpolled until the peer has the frame.
+            let mut pending = client.send_request(
+                address.clone(),
+                Bytes::from_static(b"first"),
+                Headers::new(),
             );
-            assert_eq!(request.unwrap().payload(), "first");
+            assert!(futures::poll!(&mut pending).is_pending());
+            let request = decoder.read_message(&mut first).await.unwrap();
+            assert_eq!(request.payload(), "first");
             assert!(match_error_chain(
-                result.unwrap_err().as_ref(),
+                pending.await.unwrap_err().as_ref(),
                 &[ErrorType::ConnectionTimeout],
                 &[]
             ));
