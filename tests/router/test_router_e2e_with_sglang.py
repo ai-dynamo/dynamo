@@ -66,10 +66,8 @@ SGLANG_ARGS: Dict[str, Any] = {
     "disable_cuda_graph": True,  # Disable CUDA graphs for faster startup & lower memory (equivalent to vLLM's enforce_eager)
 }
 
-# Per-worker readiness budget: model load plus the startup warmup that runs
-# before /health reports ready. On a cold kernel cache under parallel CI load,
-# each phase has taken up to ~80s on H100, and a worker reached ready ~130s
-# after launch. A worker that never becomes ready fails at this limit.
+# Per-worker /health readiness budget (model load plus startup warmup). With a
+# cold kernel cache under parallel CI load, a worker took ~130s on H100.
 SGLANG_WORKER_READY_TIMEOUT_S = 300
 
 
