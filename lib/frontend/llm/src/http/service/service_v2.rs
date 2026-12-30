@@ -4321,7 +4321,10 @@ mod tests {
     }
 
     async fn get_status(port: u16, path: &str) -> reqwest::StatusCode {
-        reqwest::Client::new()
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .get(format!("http://localhost:{}{}", port, path))
             .send()
             .await
@@ -4390,7 +4393,10 @@ mod tests {
             reqwest::StatusCode::OK
         );
 
-        let openapi = reqwest::Client::new()
+        let openapi = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .get(format!("http://localhost:{}/openapi.json", port))
             .send()
             .await
@@ -4402,6 +4408,43 @@ mod tests {
 
         cancel_token.cancel();
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_frontend_route_extension_ignores_inherited_proxy() {
+        // Keep proxy variables out of the parent process, where other tests run.
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "http::service::service_v2::tests::test_frontend_route_extension_uses_live_frontend_state",
+            "--nocapture",
+        ]);
+        for name in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            command.env(name, &proxy_url);
+        }
+        command.env_remove("NO_PROXY").env_remove("no_proxy");
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            command.kill_on_drop(true).output(),
+        )
+        .await
+        .expect("route extension subprocess timed out")
+        .expect("failed to start route extension subprocess");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed; 0 ignored;"),
+            "route extension subprocess failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
