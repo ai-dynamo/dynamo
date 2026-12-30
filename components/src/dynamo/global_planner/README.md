@@ -324,8 +324,12 @@ budget and pairing behavior above is unchanged.
   prefill-only or decode-only worker component (CPU-only frontends and planners
   are allowed). Workers use the component workload provider, ordinary
   single-node Deployments, and `scalingAdapter: {}`.
-- **Fixed GPU shape.** Every replica requests exactly the pool's scalar
-  `nvidia.com/gpu` cost. Aggregated/composite workers, Grove, multinode, DRA,
+- **Fixed accelerator shape.** Every replica requests the pool's scalar
+  `gpu_per_replica` cost. The default resource is `nvidia.com/gpu`. For an
+  Ascend-only budget set `managed_allocation.accelerator_resource` to
+  `huawei.com/Ascend910`. The operator must report the corresponding NPU
+  count in `gpusPerReplica`. The existing GPU budget fields then count NPUs
+  across all pools. Mixed GPU and NPU budgets are unsupported. Aggregated/composite workers, Grove, multinode, DRA,
   GPU-free mockers and changing shapes are unsupported.
 - **Positive minimum.** Every pool keeps at least one replica: existing
   Planner permissions cannot prove that a zero-target Deployment released its

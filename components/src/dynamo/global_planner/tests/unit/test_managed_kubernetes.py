@@ -652,3 +652,66 @@ async def test_growth_rechecks_fresh_settlement_and_headroom(backend, changed):
             "interactive", 3, expected_identity=initial.identity, expected_target=2
         )
     api.custom_api.patch_namespaced_custom_object_scale.assert_not_called()
+
+
+@pytest.fixture
+def ascend_backend(backend):
+    capacity, api = backend
+    resource = "huawei.com/Ascend910"
+    for name, graph in api.deployments.items():
+        spec = graph["spec"]["components"][0]["podTemplate"]["spec"]
+        spec["containers"][0]["resources"] = {"limits": {resource: "4"}}
+        for pod in api.pods[name]:
+            pod.spec.containers[0].resources = client.V1ResourceRequirements(
+                requests={resource: "4"}, limits={resource: "4"}
+            )
+    return (
+        ManagedKubernetesCapacity(
+            capacity._policy, "prod", kube_api=api, accelerator_resource=resource
+        ),
+        api,
+    )
+
+
+@pytest.mark.asyncio
+async def test_managed_ascend_charges_live_pods_until_deletion(ascend_backend):
+    capacity, api = ascend_backend
+    await capacity.acquire("writer")
+    batch = (await capacity.observe())["batch"]
+    assert batch.observed_replicas == 2
+    await capacity.scale(
+        "batch", 1, expected_identity=batch.identity, expected_target=2
+    )
+    assert (await capacity.observe())["batch"].observed_replicas == 2
+    api.reconcile("batch", 1)
+    api.pods["batch"].pop()
+    assert (await capacity.observe())["batch"].observed_replicas == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case", ["mixed", "template", "drift", "fraction", "init", "projection"]
+)
+async def test_managed_ascend_rejects_invalid_capacity(ascend_backend, case):
+    capacity, api = ascend_backend
+    await capacity.acquire("writer")
+    graph = api.deployments["batch"]
+    spec = graph["spec"]["components"][0]["podTemplate"]["spec"]
+    pod = api.pods["batch"][0]
+    resources = pod.spec.containers[0].resources
+    if case == "mixed":
+        resources.limits["nvidia.com/gpu"] = "1"
+    elif case == "template":
+        spec["containers"][0]["resources"]["limits"] = {"nvidia.com/gpu": "4"}
+    elif case == "drift":
+        resources.requests["huawei.com/Ascend910"] = "2"
+    elif case == "fraction":
+        resources.requests["huawei.com/Ascend910"] = "500m"
+    elif case == "init":
+        pod.spec.init_containers = [
+            client.V1Container(name="init", resources=resources)
+        ]
+    else:
+        graph["status"]["components"]["Worker"]["gpusPerReplica"] = 0
+    with pytest.raises(ManagedCapacityError):
+        await capacity.observe()

@@ -33,6 +33,7 @@ from dynamo.global_planner.managed_capacity import (
     ManagedCapacityError,
     ManagedPoolSnapshot,
 )
+from dynamo.global_planner.managed_config import AcceleratorResource
 from dynamo.planner.connectors.clients.kubernetes_api import (
     DGD_PLURAL,
     DGDSA_PLURAL,
@@ -52,7 +53,6 @@ _CURRENT_HASHES = (
     "nvidia.com/current-worker-hash-v2",
 )
 _PROVIDER = "nvidia.com/workload-provider"
-_GPU_RESOURCE = "nvidia.com/gpu"
 _IDLE_PHASES = (None, "", "Completed")
 _Result = TypeVar("_Result")
 
@@ -69,7 +69,7 @@ def _text(value: object, label: str) -> str:
     return value
 
 
-def _gpu_cost(spec: dict) -> int:
+def _gpu_cost(spec: dict, resource: AcceleratorResource) -> int:
     """Conservative supported shape: scalar GPUs in application containers only."""
     if spec.get("resourceClaims") or spec.get("resource_claims"):
         raise ManagedCapacityError("DRA resource claims are unsupported")
@@ -82,19 +82,23 @@ def _gpu_cost(spec: dict) -> int:
         limits = resources.get("limits") or {}
         for name in requests.keys() | limits.keys():
             vendor, _, _ = name.partition("/")
-            if vendor == "nvidia.com" and name != _GPU_RESOURCE:
-                raise ManagedCapacityError("only scalar nvidia.com/gpu is supported")
-        raw = requests.get(_GPU_RESOURCE, limits.get(_GPU_RESOURCE, 0))
+            if (
+                vendor == "nvidia.com" or name.startswith("huawei.com/Ascend")
+            ) and name != resource:
+                raise ManagedCapacityError(
+                    f"unexpected accelerator {name}, managed allocation requires {resource}"
+                )
+        raw = requests.get(resource, limits.get(resource, 0))
         if isinstance(raw, bool) or not str(raw).isdigit():
             raise ManagedCapacityError("GPU requests must be whole numbers")
         count = int(raw)
-        if _GPU_RESOURCE in limits and str(limits[_GPU_RESOURCE]) != str(count):
+        if resource in limits and str(limits[resource]) != str(count):
             raise ManagedCapacityError("GPU requests and limits must agree")
         total += count
     # Reject GPU init containers (including native sidecars) instead of trying
     # to approximate Kubernetes' effective scheduling footprint here.
     for container in spec.get("initContainers", spec.get("init_containers")) or []:
-        if _gpu_cost({"containers": [container]}):
+        if _gpu_cost({"containers": [container]}, resource):
             raise ManagedCapacityError("GPU init containers are unsupported")
     if spec.get("ephemeralContainers") or spec.get("ephemeral_containers"):
         raise ManagedCapacityError("ephemeral containers are unsupported")
@@ -116,8 +120,10 @@ class ManagedKubernetesCapacity:
         namespace: str,
         *,
         kube_api: KubernetesAPI | None = None,
+        accelerator_resource: AcceleratorResource = "nvidia.com/gpu",
     ) -> None:
         self._policy = policy
+        self._accelerator_resource = accelerator_resource
         self._namespace = _text(namespace, "namespace")
         self._api = kube_api
         self._pools = {pool.pool_id: pool for pool in policy.pools}
@@ -349,7 +355,12 @@ class ManagedKubernetesCapacity:
         if component.get("type") != pool.role:
             raise ManagedCapacityError("worker role does not match pool policy")
         for candidate in components:
-            _check_component_shape(pool, candidate, is_worker=candidate is component)
+            _check_component_shape(
+                pool,
+                candidate,
+                self._accelerator_resource,
+                is_worker=candidate is component,
+            )
         if not isinstance(component.get("scalingAdapter"), dict):
             raise ManagedCapacityError("worker must declare scalingAdapter")
 
@@ -500,7 +511,7 @@ class ManagedKubernetesCapacity:
             pod_component = labels.get(DYNAMO_COMPONENT_LABEL)
             if pod_component not in graph.component_names:
                 raise ManagedCapacityError("Pod has unknown component ownership")
-            cost = _gpu_cost(pod["spec"])
+            cost = _gpu_cost(pod["spec"], self._accelerator_resource)
             if pod_component != pool.component_name:
                 if cost:
                     raise ManagedCapacityError("unmanaged component has GPU holdings")
@@ -545,7 +556,11 @@ class _Graph:
 
 
 def _check_component_shape(
-    pool: PoolAllocationPolicy, component: dict, *, is_worker: bool
+    pool: PoolAllocationPolicy,
+    component: dict,
+    resource: AcceleratorResource,
+    *,
+    is_worker: bool,
 ) -> None:
     if not is_worker and component.get("type") not in ("frontend", "planner"):
         raise ManagedCapacityError("only one worker component per DGD is supported")
@@ -556,7 +571,7 @@ def _check_component_shape(
         raise ManagedCapacityError(
             "multinode, multi-role and experimental providers are unsupported"
         )
-    cost = _gpu_cost((component.get("podTemplate") or {}).get("spec") or {})
+    cost = _gpu_cost((component.get("podTemplate") or {}).get("spec") or {}, resource)
     if cost != (pool.gpu_per_replica if is_worker else 0):
         raise ManagedCapacityError(
             "declared worker GPU cost does not match pool policy"

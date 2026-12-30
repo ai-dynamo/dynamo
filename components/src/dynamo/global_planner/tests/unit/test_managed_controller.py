@@ -607,7 +607,7 @@ def start_entrypoint(monkeypatch, policy, capacity, controller, managed=True):
     monkeypatch.setenv("POD_NAMESPACE", "prod")
     if managed:
         monkeypatch.setattr(
-            gp_main, "ManagedKubernetesCapacity", lambda *args: capacity
+            gp_main, "ManagedKubernetesCapacity", lambda *args, **kwargs: capacity
         )
         monkeypatch.setattr(
             gp_main, "ManagedAllocationController", lambda *args, **kwargs: controller
@@ -818,3 +818,17 @@ async def test_managed_entrypoint_reports_error_when_both_tasks_finish(
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+def test_managed_budget_uses_one_supported_resource(policy):
+    settings = {
+        "policy": policy,
+        "caller_namespaces": {"interactive": "chat", "batch": "jobs"},
+    }
+    assert ManagedAllocationConfig(**settings).accelerator_resource == "nvidia.com/gpu"
+    ascend = ManagedAllocationConfig(
+        **settings, accelerator_resource="huawei.com/Ascend910"
+    )
+    assert ascend.accelerator_resource == "huawei.com/Ascend910"
+    with pytest.raises(ValueError, match="accelerator_resource"):
+        ManagedAllocationConfig(**settings, accelerator_resource="example.com/device")

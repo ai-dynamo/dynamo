@@ -88,7 +88,11 @@ async def main(runtime: DistributedRuntime, config: GlobalPlannerConfig):
     if managed is not None:
         controller = ManagedAllocationController(
             managed.policy,
-            ManagedKubernetesCapacity(managed.policy, k8s_namespace),
+            ManagedKubernetesCapacity(
+                managed.policy,
+                k8s_namespace,
+                accelerator_resource=managed.accelerator_resource,
+            ),
             poll_interval_seconds=managed.poll_interval_seconds,
             operation_timeout_seconds=managed.operation_timeout_seconds,
         )
