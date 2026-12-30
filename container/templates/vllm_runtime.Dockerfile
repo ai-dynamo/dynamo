@@ -572,7 +572,8 @@ RUN rm -rf /workspace/vllm
 # H.264/H.265/AAC; PyAV and decord additionally ship GPL libx264/libx265. Dynamo's
 # vLLM component keeps OpenCV for mistral_common's cv2.resize: when no other cv2
 # remains (a base may ship a codec-free one in a venv ahead of system Python), it
-# is rebuilt at the removed version with video backends disabled.
+# is rebuilt at the removed version, or the next one with a source package, with
+# video backends disabled.
 # (PyNvVideoCodec is KEPT for NVDEC hardware decode -- see the note below.) The in-tree
 # LGPL ffmpeg + imageio-ffmpeg installed above are intentionally KEPT for the
 # omni video-encode path, which uses the royalty-free VP9 (libvpx_vp9) encoder —
@@ -585,6 +586,8 @@ RUN --mount=type=bind,source=./container/deps/constraints.opencv-build.txt,targe
     if [ -z "${OPENCV_VERSION}" ]; then \
         OPENCV_VERSION="$("${SYS_PYTHON}" -m pip show opencv-python 2>/dev/null | awk '/^Version:/{print $2}')"; \
     fi; \
+    # PyPI has no source package of OpenCV 4.13, which vllm-openai:v0.36.0 ships.
+    case "${OPENCV_VERSION}" in 4.13.*) OPENCV_VERSION=4.14.0.94 ;; esac; \
     "${SYS_PYTHON}" -m pip uninstall --yes \
         av decord decord2 opencv-python opencv-python-headless torchcodec \
         || true; \

@@ -110,6 +110,8 @@ vllm:
       cuda13.2:
         runtime_image: nvcr.io/nvidia/vllm-base-enterprise-nightly
         runtime_image_tag: 20261214-cdba56a
+        # This base has vLLM 0.35. vLLM-Omni #11936 (includes #11874 vLLM 0.35 rebase + Python 3.14 / dep alignment); drop once the base moves to vLLM 0.36.
+        vllm_omni_ref: "1f5a4c31fbbc1b83397f7463212e0a735ddfb968"
         baseline_sbom: vllm-base-enterprise-nightly@2f26a099
   xpu:
     base_image: vllm/vllm-openai-xpu
