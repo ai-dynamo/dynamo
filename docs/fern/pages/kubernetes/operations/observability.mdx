@@ -389,9 +389,11 @@ values and those over 512 bytes while keeping a valid `traceparent`.
 Engine spans depend on the server running in the `main` container.
 
 - For **TensorRT-LLM** with OpenEngine, set `return_perf_metrics: true` in the YAML file passed to
-  `--extra_llm_api_options`. The engine uses these timings to create its `llm_request` span. For an
-  HTTP/protobuf collector, set `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf` and pass
-  `--otlp_traces_endpoint http://otel-collector.observability.svc.cluster.local:4318/v1/traces`.
+  `--extra_llm_api_options`. The engine uses these timings to create its `llm_request` span. Also pass
+  `--otlp_traces_endpoint http://otel-collector.observability.svc.cluster.local:4317`. Without this
+  flag, the engine exports no spans. For an HTTP/protobuf collector, set
+  `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf` on the `main` container and use
+  `http://otel-collector.observability.svc.cluster.local:4318/v1/traces` as the endpoint.
 - The **vLLM** Rust gRPC frontend does not yet consume trace metadata. Traces end at
   `engine.generate` until the engine supports
   [request tracing](https://github.com/vllm-project/vllm/issues/44757).
