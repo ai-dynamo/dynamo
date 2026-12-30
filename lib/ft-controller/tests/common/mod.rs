@@ -1195,7 +1195,7 @@ impl Escalator for RecordingEscalator {
 
 /// A controller running against a fake world.
 pub struct Running {
-    pub events: mpsc::UnboundedReceiver<Event>,
+    pub events: mpsc::UnboundedReceiver<(tokio::time::Instant, Event)>,
     pub escalator: Arc<RecordingEscalator>,
     stop: Option<oneshot::Sender<()>>,
     task: JoinHandle<Result<Outcome>>,
@@ -1232,7 +1232,7 @@ impl Running {
         let (stop, stopped) = oneshot::channel::<()>();
         let controller = Controller::new(settings, ranks, rounds, escalator.clone())
             .unwrap()
-            .with_events(events_tx);
+            .with_timed_events(events_tx);
         let task = tokio::spawn(controller.run(async move {
             // Dropping the sender stops the controller too.
             let _ = stopped.await;
@@ -1249,14 +1249,15 @@ impl Running {
         self.next_matching(Some).await
     }
 
-    fn event_deadline() -> tokio::time::Instant {
-        tokio::time::Instant::now() + Duration::from_secs(10)
-    }
+    const EVENT_TIMEOUT: Duration = Duration::from_secs(10);
 
-    async fn next_event_until(&mut self, deadline: tokio::time::Instant) -> Event {
-        // timeout_at polls the receiver first, even when the deadline has passed.
+    async fn next_event_until(
+        &mut self,
+        deadline: tokio::time::Instant,
+    ) -> (tokio::time::Instant, Event) {
+        // A busy test can resume after the deadline with an on-time event queued.
         match tokio::time::timeout_at(deadline, self.events.recv()).await {
-            Ok(Some(event)) if tokio::time::Instant::now() < deadline => event,
+            Ok(Some((sent, event))) if sent < deadline => (sent, event),
             Ok(None) => panic!("the controller ended: {:?}", (&mut self.task).await),
             _ => panic!("timed out waiting for a controller event"),
         }
@@ -1264,9 +1265,10 @@ impl Running {
 
     /// Waits for the first event `pick` returns something for.
     pub async fn next_matching<T>(&mut self, mut pick: impl FnMut(Event) -> Option<T>) -> T {
-        let deadline = Self::event_deadline();
+        let deadline = tokio::time::Instant::now() + Self::EVENT_TIMEOUT;
         loop {
-            if let Some(found) = pick(self.next_event_until(deadline).await) {
+            let (_, event) = self.next_event_until(deadline).await;
+            if let Some(found) = pick(event) {
                 return found;
             }
         }
@@ -1281,13 +1283,14 @@ impl Running {
     /// Waits for the next recovery; returns the rounds sent on the way.
     pub async fn recovered(&mut self) -> (Vec<RoundRecord>, Recovery) {
         let mut rounds = Vec::new();
-        let mut deadline = Self::event_deadline();
+        let mut deadline = tokio::time::Instant::now() + Self::EVENT_TIMEOUT;
         loop {
-            match self.next_event_until(deadline).await {
+            let (sent, event) = self.next_event_until(deadline).await;
+            match event {
                 Event::RoundSent(record) => {
-                    // Only a new round starts a fresh wait for recovery progress.
+                    // Saving the round and its result can take longer than one wait.
                     rounds.push(record);
-                    deadline = Self::event_deadline();
+                    deadline = deadline.max(sent + Self::EVENT_TIMEOUT);
                 }
                 Event::Recovered(recovery) => return (rounds, recovery),
                 Event::WouldEscalate(reason) => panic!("would escalate: {reason}"),
