@@ -619,10 +619,11 @@ mod tests {
             command.env(name, &proxy_url);
         }
         command.env_remove("NO_PROXY").env_remove("no_proxy");
-        let output = tokio::time::timeout(Duration::from_secs(30), command.kill_on_drop(true).output())
-            .await
-            .expect("discovery service subprocess timed out")
-            .expect("failed to start discovery service subprocess");
+        let output =
+            tokio::time::timeout(Duration::from_secs(30), command.kill_on_drop(true).output())
+                .await
+                .expect("discovery service subprocess timed out")
+                .expect("failed to start discovery service subprocess");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             output.status.success() && stdout.contains("10 passed; 0 failed; 0 ignored;"),
