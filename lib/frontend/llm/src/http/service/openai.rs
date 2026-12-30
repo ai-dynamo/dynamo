@@ -6886,6 +6886,12 @@ async fn images_with_request(
             // expected 400s would show up at error level.
             let err_response =
                 ErrorMessage::from_anyhow(anyhow::Error::new(e), "Failed to generate images");
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &metric_model,
+                Endpoint::Images,
+                &err_response,
+            );
             inflight.mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;
@@ -7073,6 +7079,12 @@ async fn videos(
             .map_err(|e| {
                 let err_response =
                     non_streaming_aggregation_error_response(e, "Failed to fold videos stream");
+                record_stream_rejection(
+                    &state.metrics_clone(),
+                    &metric_model,
+                    Endpoint::Videos,
+                    &err_response,
+                );
                 inflight.mark_error(extract_error_type_from_response(&err_response));
                 err_response
             })?;

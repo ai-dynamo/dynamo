@@ -2639,7 +2639,10 @@ async fn test_anthropic_pre_commit_backend_error_keeps_its_classification() {
     .await
     .expect("response headers did not arrive")
     .unwrap();
-    assert_eq!(response.status().as_u16(), 529);
+    assert_eq!(
+        response.status().as_u16(),
+        dynamo_error::http::overload_status_code().as_u16()
+    );
 
     wait_for_counter(
         &metrics,
@@ -2698,7 +2701,14 @@ async fn first_output_rejections_count_capacity_but_not_rate_limits() {
                 .expect("response headers did not arrive")
                 .unwrap();
                 let capacity = error_type == DynamoErrorType::WorkerOverloaded;
-                assert_eq!(response.status().as_u16(), if capacity { 529 } else { 429 });
+                assert_eq!(
+                    response.status().as_u16(),
+                    if capacity {
+                        dynamo_error::http::overload_status_code().as_u16()
+                    } else {
+                        429
+                    }
+                );
                 assert_eq!(
                     metrics.get_rejection_count(DELAYED_ERROR_MODEL, endpoint),
                     if capacity { index as u64 + 1 } else { 0 },
@@ -2725,6 +2735,8 @@ async fn unary_first_output_rejections_count_capacity_but_not_rate_limits() {
             EndpointType::Pooling,
             EndpointType::Audios,
             EndpointType::Transcriptions,
+            EndpointType::Images,
+            EndpointType::Videos,
         ] {
             service.enable_model_endpoint(endpoint, true).unwrap();
         }
@@ -2749,6 +2761,12 @@ async fn unary_first_output_rejections_count_capacity_but_not_rate_limits() {
             .unwrap();
         manager
             .add_audios_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine.clone())
+            .unwrap();
+        manager
+            .add_images_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine.clone())
+            .unwrap();
+        manager
+            .add_videos_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine.clone())
             .unwrap();
         manager
             .add_transcriptions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine)
@@ -2789,6 +2807,16 @@ async fn unary_first_output_rejections_count_capacity_but_not_rate_limits() {
                 serde_json::json!({"input": "hi", "voice": "alloy"}),
             ),
             (
+                "images/generations",
+                Endpoint::Images,
+                serde_json::json!({"prompt": "hi"}),
+            ),
+            (
+                "videos",
+                Endpoint::Videos,
+                serde_json::json!({"prompt": "hi", "stream": false}),
+            ),
+            (
                 "audio/transcriptions",
                 Endpoint::Transcriptions,
                 serde_json::json!({}),
@@ -2816,7 +2844,11 @@ async fn unary_first_output_rejections_count_capacity_but_not_rate_limits() {
             let capacity = error_type == DynamoErrorType::WorkerOverloaded;
             assert_eq!(
                 response.status().as_u16(),
-                if capacity { 529 } else { 429 },
+                if capacity {
+                    dynamo_error::http::overload_status_code().as_u16()
+                } else {
+                    429
+                },
                 "{path}"
             );
             assert_eq!(

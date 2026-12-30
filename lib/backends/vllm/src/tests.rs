@@ -43,7 +43,10 @@ use pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams;
 fn paused_generation_is_overloaded_but_connection_failure_is_not() {
     let paused = "Generation is paused. Please retry after it resumes.";
     for (status, expected) in [
-        (Status::unavailable(paused), ErrorType::WorkerOverloaded),
+        (
+            Status::unavailable(paused),
+            ErrorType::Backend(BackendError::WorkerOverloaded),
+        ),
         (
             Status::unavailable("connection refused"),
             ErrorType::Backend(BackendError::CannotConnect),
