@@ -2484,6 +2484,7 @@ fn anthropic_stream_body() -> serde_json::Value {
 /// an unclassified guard already reports.
 struct OverloadedEngine {
     delay: std::time::Duration,
+    error_type: DynamoErrorType,
 }
 
 const OVERLOADED_MESSAGE: &str = "every eligible worker is at capacity";
@@ -2503,6 +2504,7 @@ impl
         let (_request, context) = request.transfer(());
         let ctx = context.context();
         let delay = self.delay;
+        let error_type = self.error_type;
         let stream = stream! {
             tokio::time::sleep(delay).await;
             yield Annotated {
@@ -2512,7 +2514,7 @@ impl
                 comment: None,
                 error: Some(
                     DynamoError::builder()
-                        .error_type(DynamoErrorType::ResourceExhausted)
+                        .error_type(error_type)
                         .message(OVERLOADED_MESSAGE)
                         .build(),
                 ),
@@ -2630,6 +2632,7 @@ async fn test_anthropic_pre_commit_backend_error_keeps_its_classification() {
     let (port, metrics, cancel_token, task) =
         start_anthropic_first_event_service(Arc::new(OverloadedEngine {
             delay: BACKEND_ERROR_DELAY,
+            error_type: DynamoErrorType::ResourceExhausted,
         }))
         .await;
 
@@ -2656,6 +2659,45 @@ async fn test_anthropic_pre_commit_backend_error_keeps_its_classification() {
     )
     .await;
 
+    cancel_token.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn worker_overload_before_output_counts_one_http_rejection() {
+    let (port, metrics, cancel_token, task) =
+        start_anthropic_first_event_service(Arc::new(OverloadedEngine {
+            delay: std::time::Duration::ZERO,
+            error_type: DynamoErrorType::WorkerOverloaded,
+        }))
+        .await;
+    for (path, endpoint) in [
+        ("chat/completions", Endpoint::ChatCompletions),
+        ("responses", Endpoint::Responses),
+    ] {
+        for (index, streaming) in [false, true].into_iter().enumerate() {
+            let body = if path == "responses" {
+                serde_json::json!({"model": DELAYED_ERROR_MODEL, "input": "hi", "stream": streaming})
+            } else {
+                serde_json::json!({"model": DELAYED_ERROR_MODEL, "messages": [{"role": "user", "content": "hi"}], "stream": streaming})
+            };
+            let response = timeout(
+                std::time::Duration::from_secs(5),
+                reqwest::Client::new()
+                    .post(format!("http://localhost:{port}/v1/{path}"))
+                    .json(&body)
+                    .send(),
+            )
+            .await
+            .expect("response headers did not arrive")
+            .unwrap();
+            assert_eq!(response.status().as_u16(), 529);
+            assert_eq!(
+                metrics.get_rejection_count(DELAYED_ERROR_MODEL, endpoint),
+                index as u64 + 1
+            );
+        }
+    }
     cancel_token.cancel();
     task.await.unwrap();
 }

@@ -21,7 +21,7 @@ pub(crate) use dynamo_backend_common::error::{
     engine_shutdown, invalid_argument, stream_incomplete,
 };
 pub(crate) use dynamo_backend_common::transport::startup_deadline;
-pub(crate) use dynamo_backend_common::transport::v14::{status_to_dynamo, stream_status_to_dynamo};
+pub(crate) use dynamo_backend_common::transport::v14::status_to_dynamo;
 
 use crate::convert::TokenIdsPrompt;
 use crate::proto as pb;
@@ -33,6 +33,19 @@ pub(crate) const INFERENCE_SERVICE: &str = "vllm.Inference";
 /// for a checkpoint, and until a weight update finishes successfully.
 const READINESS_SERVICE: &str = "readiness";
 const DATA_PARALLEL_RANK_METADATA_KEY: &str = "x-data-parallel-rank";
+
+pub(crate) fn stream_status_to_dynamo(rpc: &str, status: tonic::Status) -> DynamoError {
+    // vLLM 0.35 reports paused admission with this exact response.
+    if status.code() == tonic::Code::Unavailable
+        && status.message() == "Generation is paused. Please retry after it resumes."
+    {
+        return DynamoError::builder()
+            .error_type(dynamo_backend_common::ErrorType::WorkerOverloaded)
+            .message(format!("{rpc}: {} (Unavailable)", status.message()))
+            .build();
+    }
+    dynamo_backend_common::transport::v14::stream_status_to_dynamo(rpc, status)
+}
 
 pub(crate) struct VllmClient {
     pool: GrpcChannelPool,

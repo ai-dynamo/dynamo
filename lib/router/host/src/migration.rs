@@ -677,11 +677,18 @@ where
             tracing::warn!(class = %err.class(), reason = %err.reason(), "Migration eligibility had no semantic error");
             return None;
         };
+        let migration_type = if self.completed_tokens == 0
+            && migration_error.error_type() == ErrorType::WorkerOverloaded
+        {
+            frontend_service::migration_type::NEW_REQUEST
+        } else {
+            frontend_service::migration_type::ONGOING_REQUEST
+        };
         if !self.attempts.has_remaining() {
             let route_trace = self.active_route_trace.clone();
             self.record_migration_exhausted(MigrationCause {
                 reason: migration_error.error_type(),
-                migration_type: frontend_service::migration_type::ONGOING_REQUEST,
+                migration_type,
                 from_worker_id: route_trace
                     .as_deref()
                     .and_then(RouteTraceContext::selected_worker_id),
@@ -696,13 +703,12 @@ where
         } else {
             self.queue_migration(
                 migration_error.error_type(),
-                frontend_service::migration_type::ONGOING_REQUEST,
+                migration_type,
                 self.active_route_trace.clone(),
             );
         }
-        tracing::warn!(class = %err.class(), reason = %err.reason(), "Stream disconnected, recreating stream");
-        let migration_event =
-            MigrationEvent::new(frontend_service::migration_type::ONGOING_REQUEST);
+        tracing::warn!(class = %err.class(), reason = %err.reason(), migration_type, "Worker request failed, retrying on another worker");
+        let migration_event = MigrationEvent::new(migration_type);
         // NOTE: Delegate exhaustion to new_stream so retry accounting has one owner.
         // When no replacement is established, preserve the triggering stream error.
         if let Err(err) = self.new_stream(Some(migration_event)).await {
@@ -1276,7 +1282,7 @@ mod tests {
             })
         });
         let warnings = captured.lock().unwrap().join("\n");
-        assert!(warnings.contains("Stream disconnected, recreating stream"));
+        assert!(warnings.contains("Worker request failed, retrying on another worker"));
         assert!(warnings.contains("Creating new stream, retrying"));
         assert!(!warnings.contains(SECRET), "{warnings}");
     }
@@ -1767,6 +1773,7 @@ mod tests {
         /// One addressed worker rejects admission, then a replacement succeeds.
         WorkerOverloadSequence {
             worker_ids: Vec<u64>,
+            stream_tokens: Option<usize>,
         },
         /// Succeeds initially, fails mid-stream with specific error, then succeeds on retry
         MidStreamFail {
@@ -1964,7 +1971,10 @@ mod tests {
                         Arc::new(Controller::new(self.context_id.clone())),
                     ))
                 }
-                MockBehavior::WorkerOverloadSequence { worker_ids } => {
+                MockBehavior::WorkerOverloadSequence {
+                    worker_ids,
+                    stream_tokens,
+                } => {
                     let excluded = preprocessed_request
                         .migration_state
                         .as_ref()
@@ -1985,6 +1995,16 @@ mod tests {
                             .as_ref()
                             .unwrap()
                             .record_failure(worker_id, Some(error.clone()));
+                        if let Some(count) = stream_tokens {
+                            let items = (0..*count)
+                                .map(|i| create_mock_output(self.token_offset + 1 + i as u32))
+                                .chain(std::iter::once(Annotated::from_err(error)))
+                                .collect::<Vec<_>>();
+                            return Ok(dynamo_runtime::pipeline::ResponseStream::new(
+                                Box::pin(stream::iter(items)),
+                                Arc::new(Controller::new(self.context_id.clone())),
+                            ));
+                        }
                         return Err(anyhow::anyhow!(error));
                     }
                     self.send_responses(responses_already_generated, self.num_responses)
@@ -2911,26 +2931,38 @@ mod tests {
 
     #[tokio::test]
     async fn worker_overload_excludes_the_rejected_worker_on_retry() {
-        let context_id = uuid::Uuid::new_v4().to_string();
-        let mock_engine = Arc::new(MockEngine::new(
-            MockBehavior::WorkerOverloadSequence {
-                worker_ids: vec![7, 8],
-            },
-            1,
-            100,
-            context_id.clone(),
-        ));
-        let calls = mock_engine.call_count.clone();
-        let request =
-            Context::with_id_and_metadata(create_mock_request(1), context_id, BTreeMap::new());
+        for stream_tokens in [None, Some(0), Some(1)] {
+            let context_id = uuid::Uuid::new_v4().to_string();
+            let mock_engine = Arc::new(MockEngine::new(
+                MockBehavior::WorkerOverloadSequence {
+                    worker_ids: vec![7, 8],
+                    stream_tokens,
+                },
+                3,
+                100,
+                context_id.clone(),
+            ));
+            let calls = mock_engine.call_count.clone();
+            let request =
+                Context::with_id_and_metadata(create_mock_request(3), context_id, BTreeMap::new());
+            let metrics = Arc::new(Metrics::new());
+            let migration = Migration::new(2, None, TEST_MODEL.to_string(), metrics.clone());
+            let mut stream = migration.generate(request, mock_engine).await.unwrap();
+            let responses = stream.by_ref().collect::<Vec<_>>().await;
 
-        let migration = Migration::new(2, None, TEST_MODEL.to_string(), Arc::new(Metrics::new()));
-        let mut stream = migration.generate(request, mock_engine).await.unwrap();
-        let responses = stream.by_ref().collect::<Vec<_>>().await;
-
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-        assert_eq!(responses.len(), 1);
-        assert!(responses[0].error.is_none());
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            assert_eq!(responses.len(), 3);
+            assert!(responses.iter().all(|response| response.error.is_none()));
+            let mid_stream = stream_tokens == Some(1);
+            assert_eq!(
+                metrics.get_migration_new_request_count(TEST_MODEL),
+                if mid_stream { 0 } else { 2 }
+            );
+            assert_eq!(
+                metrics.get_migration_ongoing_request_count(TEST_MODEL),
+                if mid_stream { 2 } else { 0 }
+            );
+        }
     }
 
     /// Test case 2: New request migration

@@ -29,6 +29,7 @@ pytest.importorskip(
 )
 pytest.importorskip("tensorrt_llm")
 
+from dynamo.llm.exceptions import WorkerOverloaded  # noqa: E402
 from dynamo.trtllm.request_handlers.handler_base import (  # noqa: E402
     HandlerBase,
     TRTLLMEnginePauseController,
@@ -304,10 +305,8 @@ async def test_generate_locally_rejected_when_sleeping():
     handler = _make_handler()
     handler._reject_new_requests = True
 
-    chunks = []
     ctx = MagicMock()
-    async for chunk in handler.generate_locally({"token_ids": []}, ctx):
-        chunks.append(chunk)
-
-    assert len(chunks) == 1
-    assert "error" in str(chunks[0].get("finish_reason", ""))
+    with pytest.raises(WorkerOverloaded, match="temporarily rejecting new requests"):
+        await anext(handler.generate_locally({"token_ids": []}, ctx))
+    assert handler._inflight_requests == 0
+    assert handler._no_inflight_requests.is_set()

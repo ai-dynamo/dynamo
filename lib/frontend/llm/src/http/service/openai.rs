@@ -547,6 +547,17 @@ pub(super) fn extract_error_type_from_response(response: &ErrorResponse) -> Erro
         .unwrap_or_else(|| classify_error_for_metrics(response.0))
 }
 
+fn record_stream_rejection(
+    metrics: &dynamo_metrics::request::Metrics,
+    model: &str,
+    endpoint: Endpoint,
+    response: &ErrorResponse,
+) {
+    if response.1.metric_error_type == Some(ErrorType::Overload) {
+        metrics.inc_rejection(model, endpoint);
+    }
+}
+
 fn responses_conversion_error_response(error: anyhow::Error) -> ErrorResponse {
     const CONTEXT: &str = "Failed to convert responses request";
 
@@ -1825,6 +1836,12 @@ async fn completions_single(
                 .await
                 .inspect_err(|error_response| {
                     log_pre_commit_error(&request_id, error_response);
+                    record_stream_rejection(
+                        &state.metrics_clone(),
+                        &model,
+                        Endpoint::Completions,
+                        error_response,
+                    );
                     inflight_guard.mark_error(extract_error_type_from_response(error_response));
                 })?;
 
@@ -1913,6 +1930,12 @@ async fn completions_single(
             .await
             .map_err(|error_response| {
                 tracing::error!(request_id, "Backend error detected: {:?}", error_response);
+                record_stream_rejection(
+                    &state.metrics_clone(),
+                    &model,
+                    Endpoint::Completions,
+                    &error_response,
+                );
                 inflight_guard.mark_error(extract_error_type_from_response(&error_response));
                 error_response
             })?;
@@ -2198,6 +2221,12 @@ async fn completions_batch(
     .await
     .inspect_err(|error_response| {
         log_pre_commit_error(&request_id, error_response);
+        record_stream_rejection(
+            &state.metrics_clone(),
+            &model,
+            Endpoint::Completions,
+            error_response,
+        );
         inflight_guard.mark_error(extract_error_type_from_response(error_response));
         // One prompt's error abandons the whole batch, so stop the siblings
         // still running behind it instead of leaving them to generate for a
@@ -4981,6 +5010,12 @@ async fn chat_completions(
         .await
         .inspect_err(|err_response| {
             log_pre_commit_error(&request_id, err_response);
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &model,
+                Endpoint::ChatCompletions,
+                err_response,
+            );
             inflight_guard.mark_error(extract_error_type_from_response(err_response));
         })?;
 
@@ -5186,6 +5221,12 @@ async fn chat_completions(
             .await
             .map_err(|error_response| {
                 tracing::error!(request_id, "Backend error detected: {:?}", error_response);
+                record_stream_rejection(
+                    &state.metrics_clone(),
+                    &model,
+                    Endpoint::ChatCompletions,
+                    &error_response,
+                );
                 inflight_guard.mark_error(extract_error_type_from_response(&error_response));
                 error_response
             })?;
@@ -5902,6 +5943,12 @@ async fn responses(
         .await
         .inspect_err(|err_response| {
             log_pre_commit_error(&request_id, err_response);
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &model,
+                Endpoint::Responses,
+                err_response,
+            );
             inflight_guard.mark_error(extract_error_type_from_response(err_response));
         })?;
 
@@ -6047,6 +6094,12 @@ async fn responses(
             .await
             .map_err(|error_response| {
                 tracing::error!(request_id, "Backend error detected: {:?}", error_response);
+                record_stream_rejection(
+                    &state.metrics_clone(),
+                    &model,
+                    Endpoint::Responses,
+                    &error_response,
+                );
                 inflight_guard.mark_error(extract_error_type_from_response(&error_response));
                 error_response
             })?;

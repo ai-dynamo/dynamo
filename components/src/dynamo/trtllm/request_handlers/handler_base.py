@@ -53,7 +53,12 @@ from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.structural_tag import serialize_structural_tag
 from dynamo.common.utils.token_ids import token_ids_to_list
 from dynamo.health_check import HEALTH_CHECK_KEY
-from dynamo.llm.exceptions import EngineShutdown, HttpError, InvalidArgument
+from dynamo.llm.exceptions import (
+    EngineShutdown,
+    HttpError,
+    InvalidArgument,
+    WorkerOverloaded,
+)
 from dynamo.logits_processing.examples import HelloWorldLogitsProcessor
 from dynamo.nixl_connect import Connector
 from dynamo.runtime import DistributedRuntime
@@ -1062,13 +1067,7 @@ class HandlerBase(BaseGenerativeHandler):
             self.first_token_source.bind(context, routing.get("dp_rank"))
         started = await self._mark_request_started()
         if not started:
-            yield {
-                "finish_reason": {
-                    "error": "Worker is temporarily rejecting new requests"
-                },
-                "token_ids": [],
-            }
-            return
+            raise WorkerOverloaded("Worker is temporarily rejecting new requests")
         # prefill / decode / aggregated all run through here, so one pair of
         # request-scoped NVTX ranges covers every role. Built inside the try so a
         # failure cannot skip _mark_request_finished(); arguments only when enabled.
