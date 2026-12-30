@@ -5,7 +5,6 @@
 test touches a registry or waits in real time."""
 
 import importlib.util
-import inspect
 import subprocess
 import unittest
 from pathlib import Path
@@ -16,10 +15,8 @@ _spec = importlib.util.spec_from_file_location("stage_crates", SCRIPT)
 stage = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(stage)
 
-# getattr defaults let these tests run against a stage_crates.py that predates
-# the index-lag retry, so they fail there on behavior rather than on import.
-BUDGET = getattr(stage, "INDEX_LAG_BUDGET", 900)
-INTERVAL = getattr(stage, "INDEX_LAG_INTERVAL", 30)
+BUDGET = stage.INDEX_LAG_BUDGET
+INTERVAL = stage.INDEX_LAG_INTERVAL
 
 MANIFEST = "/work/lib/global/discovery-client/Cargo.toml"
 VERSION = "1.9.0-dev.20261229"
@@ -83,9 +80,6 @@ class PublishIndexLagTest(unittest.TestCase):
             sleeps.append(seconds)
             clock["now"] += seconds
 
-        kwargs = {}
-        if "staged" in inspect.signature(stage.publish).parameters:
-            kwargs["staged"] = staged
         with mock.patch.object(
             stage.subprocess, "run", side_effect=fake_run
         ), mock.patch.object(
@@ -98,7 +92,7 @@ class PublishIndexLagTest(unittest.TestCase):
             stage.sys, "stderr"
         ):
             try:
-                result = stage.publish(MANIFEST, "artifactory", {}, **kwargs)
+                result = stage.publish(MANIFEST, "artifactory", {}, staged=staged)
             except RuntimeError as e:
                 result = e
         return result, len(calls), sleeps
