@@ -83,7 +83,7 @@ pub(crate) fn build_generate_request(
         // Logprobs are rejected in `validate_request`.
         response: None,
         kv,
-        guided: None,
+        guided: guided_decoding(request, engine)?,
         media: Vec::new(),
         lora_name: request
             .routing
@@ -226,6 +226,97 @@ fn cache_salt(
     Ok(namespace.map(str::to_owned))
 }
 
+fn guided_decoding(
+    request: &PreprocessedRequest,
+    engine: &DiscoveredEngine,
+) -> Result<Option<pb::GuidedDecoding>, DynamoError> {
+    let Some(guided) = &request.sampling_options.guided_decoding else {
+        return Ok(None);
+    };
+    use pb::GuidedDecodingMode as Mode;
+    use pb::guided_decoding::Guide;
+
+    if guided.whitespace_pattern.is_some() {
+        return Err(invalid_argument(
+            "guided decoding whitespace_pattern has no OpenEngine field",
+        ));
+    }
+    let backend = guided.backend.as_deref().unwrap_or_default();
+    if !matches!(backend, "" | "llguidance") {
+        return Err(invalid_argument("unsupported guided decoding backend"));
+    }
+    let advertised = |mode: Mode| engine.guided_modes.contains(&(mode as i32));
+    let (mode, guide) = match (
+        &guided.choice,
+        &guided.json,
+        &guided.regex,
+        &guided.grammar,
+        &guided.structural_tag,
+    ) {
+        (None, None, None, None, None) if guided.backend.is_none() => return Ok(None),
+        (Some(choices), None, None, None, None) => {
+            if choices.is_empty() || choices.iter().any(String::is_empty) {
+                return Err(invalid_argument("guided decoding choices must be nonempty"));
+            }
+            (
+                Mode::Choice,
+                Guide::Choice(pb::ChoiceConstraint {
+                    choices: choices.clone(),
+                }),
+            )
+        }
+        (None, Some(json), None, None, None) => {
+            // Dynamo normalizes the JSON object response format to this schema.
+            if json.as_object().is_some_and(|object| {
+                object.len() == 1
+                    && object.get("type").and_then(serde_json::Value::as_str) == Some("object")
+            }) && advertised(Mode::JsonObject)
+            {
+                (
+                    Mode::JsonObject,
+                    Guide::JsonObject(pb::JsonObjectConstraint {}),
+                )
+            } else {
+                (Mode::JsonSchema, Guide::JsonSchema(guide_json(json)?))
+            }
+        }
+        (None, None, Some(regex), None, None) if !regex.is_empty() => {
+            (Mode::Regex, Guide::Regex(regex.clone()))
+        }
+        (None, None, None, Some(grammar), None) if !grammar.is_empty() => {
+            (Mode::EbnfGrammar, Guide::EbnfGrammar(grammar.clone()))
+        }
+        (None, None, None, None, Some(tag)) => {
+            (Mode::StructuralTag, Guide::StructuralTag(guide_json(tag)?))
+        }
+        _ => {
+            return Err(invalid_argument(
+                "guided decoding requires exactly one nonempty constraint",
+            ));
+        }
+    };
+    if !advertised(mode) {
+        return Err(invalid_argument(format!(
+            "engine does not advertise guided decoding mode {}",
+            mode.as_str_name()
+        )));
+    }
+    Ok(Some(pb::GuidedDecoding {
+        guide: Some(guide),
+        backend: backend.to_owned(),
+    }))
+}
+
+fn guide_json(value: &serde_json::Value) -> Result<String, DynamoError> {
+    match value {
+        serde_json::Value::String(text) if !text.is_empty() => Ok(text.clone()),
+        serde_json::Value::Object(_) => Ok(value.to_string()),
+        _ => Err(invalid_argument(
+            "guided decoding requires an object or serialized JSON",
+        )),
+    }
+}
+
 fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
     if request.token_ids.is_empty() {
         return Err(invalid_argument("token_ids must not be empty"));
@@ -281,19 +372,6 @@ fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
     if request.output_options.logprobs.is_some() {
         return Err(invalid_argument(
             "logprobs are not supported by the LPX sidecar",
-        ));
-    }
-    if sampling.guided_decoding.as_ref().is_some_and(|guided| {
-        guided.json.is_some()
-            || guided.regex.is_some()
-            || guided.choice.is_some()
-            || guided.grammar.is_some()
-            || guided.structural_tag.is_some()
-            || guided.backend.is_some()
-            || guided.whitespace_pattern.is_some()
-    }) {
-        return Err(invalid_argument(
-            "guided decoding is not supported by the LPX sidecar",
         ));
     }
     if let Some(extra_sampling) = request

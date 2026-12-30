@@ -44,6 +44,7 @@ pub(crate) struct DiscoveredEngine {
     pub(crate) served_model_name: String,
     pub(crate) served_model_aliases: Vec<String>,
     pub(crate) context_length: u32,
+    pub(crate) guided_modes: Vec<i32>,
     pub(crate) kv_block_size: Option<u32>,
     pub(crate) total_kv_blocks: Option<u64>,
     pub(crate) max_running_requests: Option<u64>,
@@ -119,6 +120,12 @@ impl DiscoveredEngine {
                 .filter(|alias| !alias.is_empty())
                 .collect(),
             context_length,
+            guided_modes: model
+                .generation
+                .and_then(|generation| generation.guided_decoding)
+                .filter(|guided| guided.supported == Some(true))
+                .map(|guided| guided.modes)
+                .unwrap_or_default(),
             kv_block_size,
             // Counted in `kv_block_size` blocks, so meaningless without one.
             total_kv_blocks: kv_block_size.and(capacity.total_kv_blocks.filter(|count| *count > 0)),

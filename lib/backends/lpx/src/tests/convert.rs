@@ -14,6 +14,83 @@ fn build(request: &PreprocessedRequest) -> Result<pb::GenerateRequest, DynamoErr
     build_generate_request(request, "request-1", &discovered(AGG))
 }
 
+#[test]
+fn choices_require_explicit_engine_support_and_keep_the_output_budget() {
+    let mut request = request();
+    request.stop_conditions.max_tokens = Some(1);
+    let choices = vec!["B".to_owned(), "D".to_owned()];
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        choice: Some(choices.clone()),
+        ..Default::default()
+    });
+    let engine = |supported, mode| {
+        let mut model = fake::model_info();
+        model.generation = Some(pb::GenerationCapabilities {
+            guided_decoding: Some(pb::GuidedDecodingCapabilities {
+                supported,
+                modes: vec![mode as i32],
+            }),
+            ..Default::default()
+        });
+        DiscoveredEngine::check(fake::server_info(AGG), model, AGG).expect("valid model")
+    };
+    let choice = pb::GuidedDecodingMode::Choice;
+    for unsupported in [
+        discovered(AGG),
+        engine(None, choice),
+        engine(Some(false), choice),
+        engine(Some(true), pb::GuidedDecodingMode::Regex),
+    ] {
+        assert!(build_generate_request(&request, "test", &unsupported).is_err());
+    }
+    let supported = engine(Some(true), choice);
+    let send = |request: &PreprocessedRequest| build_generate_request(request, "test", &supported);
+    assert_eq!(
+        send(&request).expect("supported choice").guided,
+        Some(pb::GuidedDecoding {
+            guide: Some(pb::guided_decoding::Guide::Choice(pb::ChoiceConstraint {
+                choices
+            })),
+            ..Default::default()
+        })
+    );
+    let strings = vec!["New York".into(), "New York City".into(), " 東京".into()];
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        choice: Some(strings.clone()),
+        ..Default::default()
+    });
+    for budget in [Some(8), None] {
+        request.stop_conditions.max_tokens = budget;
+        let sent = send(&request).expect("multiple tokens");
+        assert_eq!(
+            sent.stopping.expect("stopping").max_tokens,
+            Some(budget.unwrap_or(supported.context_length - request.token_ids.len() as u32))
+        );
+        assert_eq!(
+            sent.guided.expect("guided").guide,
+            Some(pb::guided_decoding::Guide::Choice(pb::ChoiceConstraint {
+                choices: strings.clone(),
+            }))
+        );
+    }
+    let guided = request
+        .sampling_options
+        .guided_decoding
+        .as_mut()
+        .expect("choice");
+    guided.regex = Some(".*".to_string());
+    assert!(send(&request).is_err());
+    for invalid in [vec![], vec![String::new()]] {
+        request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+            choice: Some(invalid),
+            ..Default::default()
+        });
+        assert!(send(&request).is_err());
+    }
+    request.sampling_options.guided_decoding = None;
+    assert!(send(&request).expect("unconstrained").guided.is_none());
+}
+
 fn stop_id(id: u32) -> pb::StopCondition {
     pb::StopCondition {
         condition: Some(pb::stop_condition::Condition::StopTokenId(id)),
@@ -741,5 +818,107 @@ fn in_band_errors_map_by_code_and_retryability() {
             error.to_string().contains("lpx-test engine error: boom"),
             "{error}"
         );
+    }
+}
+
+#[test]
+fn each_guide_requires_its_own_advertised_mode() {
+    use pb::GuidedDecodingMode as Mode;
+    use pb::guided_decoding::Guide;
+    let mut request = request();
+    let mut engine = discovered(AGG);
+    let object = json!({"type":"object"});
+    let schema = json!({"type":"string","enum":["yes","no"]});
+    let cases = [
+        (
+            Mode::JsonObject,
+            GuidedDecodingOptions {
+                json: Some(object.clone()),
+                ..Default::default()
+            },
+            Guide::JsonObject(pb::JsonObjectConstraint {}),
+        ),
+        (
+            Mode::JsonSchema,
+            GuidedDecodingOptions {
+                json: Some(schema.clone()),
+                ..Default::default()
+            },
+            Guide::JsonSchema(schema.to_string()),
+        ),
+        (
+            Mode::JsonSchema,
+            GuidedDecodingOptions {
+                json: Some(json!(schema.to_string())),
+                ..Default::default()
+            },
+            Guide::JsonSchema(schema.to_string()),
+        ),
+        (
+            Mode::Regex,
+            GuidedDecodingOptions {
+                regex: Some("[a-z]+".into()),
+                ..Default::default()
+            },
+            Guide::Regex("[a-z]+".into()),
+        ),
+        (
+            Mode::EbnfGrammar,
+            GuidedDecodingOptions {
+                grammar: Some("root ::= \"a\"".into()),
+                ..Default::default()
+            },
+            Guide::EbnfGrammar("root ::= \"a\"".into()),
+        ),
+        (
+            Mode::StructuralTag,
+            GuidedDecodingOptions {
+                structural_tag: Some(json!({"type":"structural_tag"})),
+                ..Default::default()
+            },
+            Guide::StructuralTag(json!({"type":"structural_tag"}).to_string()),
+        ),
+    ];
+    for (mode, mut options, expected) in cases {
+        options.backend = Some("llguidance".into());
+        request.sampling_options.guided_decoding = Some(options);
+        engine.guided_modes = vec![Mode::Choice as i32];
+        assert!(build_generate_request(&request, "test", &engine).is_err());
+        engine.guided_modes = vec![mode as i32];
+        let guided = build_generate_request(&request, "test", &engine)
+            .expect("advertised guide")
+            .guided
+            .expect("advertised guide");
+        assert_eq!(guided.guide, Some(expected));
+        assert_eq!(guided.backend, "llguidance");
+    }
+    engine.guided_modes = vec![Mode::JsonSchema as i32];
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(object.clone()),
+        ..Default::default()
+    });
+    let guided = build_generate_request(&request, "test", &engine)
+        .expect("advertised guide")
+        .guided
+        .expect("advertised guide");
+    assert_eq!(guided.guide, Some(Guide::JsonSchema(object.to_string())));
+    for opts in [
+        GuidedDecodingOptions {
+            backend: Some("llguidance".into()),
+            ..Default::default()
+        },
+        GuidedDecodingOptions {
+            json: Some(object.clone()),
+            whitespace_pattern: Some(" *".into()),
+            ..Default::default()
+        },
+        GuidedDecodingOptions {
+            json: Some(object.clone()),
+            backend: Some("xgrammar".into()),
+            ..Default::default()
+        },
+    ] {
+        request.sampling_options.guided_decoding = Some(opts);
+        assert!(build_generate_request(&request, "test", &engine).is_err());
     }
 }
