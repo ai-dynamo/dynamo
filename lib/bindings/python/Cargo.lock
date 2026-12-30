@@ -2858,9 +2858,8 @@ dependencies = [
 
 [[package]]
 name = "dynamo-multimodal"
-version = "0.2.51"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "881f690e62822589accb7a294bf31807a9151b6ea994bebbd115f6e9d1d6fe36"
+version = "0.2.55"
+source = "git+https://github.com/ai-dynamo/frontend-crates.git?rev=61669678e6d430aef53d7a430fa77d2bc8de8630#61669678e6d430aef53d7a430fa77d2bc8de8630"
 dependencies = [
  "blake3",
  "gif",
