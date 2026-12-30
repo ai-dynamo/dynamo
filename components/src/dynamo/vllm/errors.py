@@ -89,12 +89,8 @@ def _structured_output_message(exc: VLLMValidationError) -> str | None:
     return None
 
 
-# vLLM gives the first three 503, which Dynamo reads as the whole pool being
-# down. Only this worker is busy or faulted, so the router can retry elsewhere.
-# vLLM raises RetryableRequestError for a request it rejects on arrival because
-# generation is paused. Without a mapping Dynamo reports it as backend.unknown.
-# It maps to WorkerOverloaded, not WorkerUnavailable: a paused worker is
-# healthy, and WorkerUnavailable would quarantine it after it resumes.
+# Only this worker is busy, faulted or paused, so the router can retry elsewhere.
+# Paused is WorkerOverloaded: WorkerUnavailable would quarantine a healthy worker.
 WORKER_SCOPED_ERRORS = (
     QueueOverflowError,
     MaxQueuedTokensError,
