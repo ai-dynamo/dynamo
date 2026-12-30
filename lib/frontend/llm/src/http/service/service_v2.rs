@@ -3941,7 +3941,10 @@ mod tests {
     async fn test_responses_malformed_json_returns_json_error() {
         let (port, handle) = spawn_default_service().await;
 
-        let resp = reqwest::Client::new()
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .post(format!("http://localhost:{port}/v1/responses"))
             .header("content-type", "application/json")
             .body(r#"{"model":"model","input":"#)
@@ -4427,6 +4430,7 @@ mod tests {
             "http::service::service_v2::tests::test_frontend_route_extension_uses_live_frontend_state",
             "http::service::service_v2::tests::test_responses_non_json_content_type_returns_json_error",
             "http::service::service_v2::tests::test_embeddings_non_json_content_type_returns_json_error",
+            "http::service::service_v2::tests::test_responses_malformed_json_returns_json_error",
             "--nocapture",
         ]);
         for name in [
@@ -4449,7 +4453,7 @@ mod tests {
         .expect("failed to start frontend routes subprocess");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success() && stdout.contains("3 passed; 0 failed; 0 ignored;"),
+            output.status.success() && stdout.contains("4 passed; 0 failed; 0 ignored;"),
             "frontend routes subprocess failed: {stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
