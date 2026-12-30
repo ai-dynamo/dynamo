@@ -592,6 +592,11 @@ pub enum KvEventSource {
         heartbeat_timeout: Option<std::time::Duration>,
         /// Skip store refcounting; see [`crate::kv_publisher::KvEventSourceConfig::Zmq`].
         idempotent_stores: bool,
+        /// Cache groups whose recurrent-state checkpoints the engine has
+        /// validated for publication; `None` publishes attention only. Every
+        /// ZMQ source of a worker declares the same list or none, and the
+        /// worker advertises it as `kv_cache_group_layout_v1`.
+        recurrent_groups: Option<Vec<u32>>,
     },
     Push {
         on_ready: OnPublisherReady,

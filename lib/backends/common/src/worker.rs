@@ -1248,11 +1248,16 @@ impl Worker {
         } else {
             None
         };
+        // `setup_publishing` ran first, so a layout is advertised only for KV
+        // publishers that were built.
         let mut local_model = build_local_model(
             &self.config,
             engine_config,
             self.engine.is_raw(),
             self.engine.tensor_model_config(),
+            self.publishers
+                .as_ref()
+                .and_then(PublisherHandles::recurrent_groups),
         )
         .await?;
         tracing::debug!("local model built");
@@ -2736,6 +2741,7 @@ pub(crate) async fn build_local_model(
     engine_config: &EngineConfig,
     name_only: bool,
     tensor_model_config: Option<dynamo_model_card::tensor_model::TensorModelConfig>,
+    recurrent_groups: Option<&[u32]>,
 ) -> Result<LocalModel, DynamoError> {
     let served_name = resolve_served_name(config, engine_config)
         .or_else(|| Some(engine_config.model.clone()))
@@ -2779,6 +2785,13 @@ pub(crate) async fn build_local_model(
         runtime_data.insert(
             "default_thinking_mode".to_string(),
             serde_json::json!(default_thinking_mode),
+        );
+    }
+    // The router reads this key to treat the worker as hybrid.
+    if let Some(recurrent_groups) = recurrent_groups {
+        runtime_data.insert(
+            "kv_cache_group_layout_v1".to_string(),
+            serde_json::json!({ "recurrent_groups": recurrent_groups }),
         );
     }
 
@@ -3199,11 +3212,15 @@ mod tests {
             ..EngineConfig::default()
         };
 
-        let local_model = build_local_model(&config, &engine_config, false, None)
+        let local_model = build_local_model(&config, &engine_config, false, None, Some(&[1, 2]))
             .await
             .unwrap();
         let runtime_config = local_model.runtime_config();
 
+        assert_eq!(
+            runtime_config.runtime_data.get("kv_cache_group_layout_v1"),
+            Some(&serde_json::json!({ "recurrent_groups": [1, 2] }))
+        );
         assert_eq!(runtime_config.context_length, Some(32_768));
         assert_eq!(runtime_config.total_kv_blocks, Some(100));
         assert_eq!(runtime_config.max_num_seqs, Some(16));
@@ -3258,7 +3275,7 @@ mod tests {
             ..EngineConfig::default()
         };
         // name_only=true must succeed offline; name_only=false would fetch.
-        build_local_model(&config, &engine_config, true, None)
+        build_local_model(&config, &engine_config, true, None, None)
             .await
             .expect("name-only build must not fetch");
     }
@@ -3280,6 +3297,7 @@ mod tests {
             &engine_config,
             true,
             Some(tensor_model_config.clone()),
+            None,
         )
         .await
         .expect("tensor model card");
@@ -3303,7 +3321,7 @@ mod tests {
             ..EngineConfig::default()
         };
 
-        let local_model = build_local_model(&config, &engine_config, true, None)
+        let local_model = build_local_model(&config, &engine_config, true, None, None)
             .await
             .expect("name-only model with media config must build");
 
@@ -3344,7 +3362,7 @@ mod tests {
                 (huggingface::HF_HUB_OFFLINE, None),
                 (huggingface::HF_ENDPOINT, Some("http://127.0.0.1:9")),
             ],
-            build_local_model(&config, &EngineConfig::default(), false, None),
+            build_local_model(&config, &EngineConfig::default(), false, None, None),
         )
         .await
         .expect("a weights-free cache must be enough to register");
@@ -3598,7 +3616,7 @@ mod tests {
             ..EngineConfig::default()
         };
 
-        let local_model = build_local_model(&config, &engine_config, false, None)
+        let local_model = build_local_model(&config, &engine_config, false, None, None)
             .await
             .unwrap();
         assert!(local_model.runtime_config().enable_local_indexer);
@@ -3616,10 +3634,16 @@ mod tests {
             ..EngineConfig::default()
         };
 
-        let local_model = build_local_model(&config, &engine_config, false, None)
+        let local_model = build_local_model(&config, &engine_config, false, None, None)
             .await
             .unwrap();
         assert!(local_model.runtime_config().enable_local_indexer);
+        assert!(
+            !local_model
+                .runtime_config()
+                .runtime_data
+                .contains_key("kv_cache_group_layout_v1")
+        );
     }
 
     #[tokio::test]
@@ -3642,7 +3666,7 @@ mod tests {
             ..EngineConfig::default()
         };
 
-        let local_model = build_local_model(&config, &engine_config, false, None)
+        let local_model = build_local_model(&config, &engine_config, false, None, None)
             .await
             .unwrap();
         let endpoint = local_model
@@ -3666,7 +3690,7 @@ mod tests {
             ..EngineConfig::default()
         };
 
-        let local_model = build_local_model(&config, &engine_config, false, None)
+        let local_model = build_local_model(&config, &engine_config, false, None, None)
             .await
             .unwrap();
         assert!(

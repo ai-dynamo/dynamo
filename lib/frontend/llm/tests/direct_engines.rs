@@ -165,6 +165,7 @@ impl LLMEngine for FakeEngine {
                 image_token_id: None,
                 heartbeat_timeout: None,
                 idempotent_stores: false,
+                recurrent_groups: None,
             })
             .collect())
     }
