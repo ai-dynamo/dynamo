@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The failure counter is process-wide, so this binary holds a single test.
+//! The failure counter is process-wide, so only one test per process records failures.
 
 #[path = "common/ports.rs"]
 mod ports;
@@ -107,9 +107,18 @@ async fn zstd_wire_overrun_renders_route_protocol_and_records_once() {
         let token = CancellationToken::new();
         let task = service.spawn_with_listener(token.clone(), listener).await;
         let health = format!("http://127.0.0.1:{port}/health");
-        while reqwest::get(&health).await.is_err() {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(1))
+            .build()
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while client.get(&health).send().await.is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("HTTP service did not become ready");
 
         let encoded = oversized_zstd();
         for path in [
@@ -151,4 +160,40 @@ async fn zstd_wire_overrun_renders_route_protocol_and_records_once() {
         task.await.unwrap().unwrap();
     })
     .await;
+}
+
+#[tokio::test]
+async fn zstd_wire_overrun_ignores_inherited_proxy() {
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command.args([
+        "--exact",
+        "zstd_wire_overrun_renders_route_protocol_and_records_once",
+        "--nocapture",
+    ]);
+    for name in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        command.env(name, &proxy_url);
+    }
+    command.env_remove("NO_PROXY").env_remove("no_proxy");
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        command.kill_on_drop(true).output(),
+    )
+    .await
+    .expect("zstd wire limit subprocess timed out")
+    .expect("failed to start zstd wire limit subprocess");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed; 0 failed; 0 ignored;"),
+        "zstd wire limit subprocess failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

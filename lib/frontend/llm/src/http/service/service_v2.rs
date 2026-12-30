@@ -3879,7 +3879,10 @@ mod tests {
     async fn test_responses_non_json_content_type_returns_json_error() {
         let (port, handle) = spawn_default_service().await;
 
-        let resp = reqwest::Client::new()
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .post(format!("http://localhost:{port}/v1/responses"))
             .header("content-type", "text/plain")
             .body(r#"{"model":"model","input":"hi"}"#)
@@ -3902,7 +3905,10 @@ mod tests {
     async fn test_embeddings_non_json_content_type_returns_json_error() {
         let (port, handle) = spawn_default_service().await;
 
-        let resp = reqwest::Client::new()
+        let resp = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
             .post(format!("http://localhost:{port}/v1/embeddings"))
             .header("content-type", "text/plain")
             .body(r#"{"model":"model","input":"hi"}"#)
@@ -4411,7 +4417,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_frontend_route_extension_ignores_inherited_proxy() {
+    async fn test_frontend_routes_ignore_inherited_proxy() {
         // Keep proxy variables out of the parent process, where other tests run.
         let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
@@ -4419,6 +4425,8 @@ mod tests {
         command.args([
             "--exact",
             "http::service::service_v2::tests::test_frontend_route_extension_uses_live_frontend_state",
+            "http::service::service_v2::tests::test_responses_non_json_content_type_returns_json_error",
+            "http::service::service_v2::tests::test_embeddings_non_json_content_type_returns_json_error",
             "--nocapture",
         ]);
         for name in [
@@ -4437,12 +4445,12 @@ mod tests {
             command.kill_on_drop(true).output(),
         )
         .await
-        .expect("route extension subprocess timed out")
-        .expect("failed to start route extension subprocess");
+        .expect("frontend routes subprocess timed out")
+        .expect("failed to start frontend routes subprocess");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success() && stdout.contains("1 passed; 0 failed; 0 ignored;"),
-            "route extension subprocess failed: {stdout}\n{}",
+            output.status.success() && stdout.contains("3 passed; 0 failed; 0 ignored;"),
+            "frontend routes subprocess failed: {stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
