@@ -1959,6 +1959,9 @@ class WorkerFactory:
             )
         handler = RealtimeHandler(handlers)
         self.setup_metrics_collection(config, generate_endpoint, logger)
+        fpm_relays = self.setup_fpm_relay(
+            config, generate_endpoint, vllm_config, factory
+        )
 
         await self.register_vllm_model(
             ModelInput.Text,
@@ -2012,6 +2015,8 @@ class WorkerFactory:
             logger.error("Realtime worker failed: %s", exc)
             raise
         finally:
+            for fpm_relay in fpm_relays or ():
+                fpm_relay.shutdown()
             if prometheus_temp_dir is not None:
                 prometheus_temp_dir.cleanup()
 

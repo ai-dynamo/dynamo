@@ -13,6 +13,7 @@ cannot give them, ``InstrumentedScheduler`` produces the metrics instead.
 from __future__ import annotations
 
 import logging
+import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
@@ -33,6 +34,11 @@ if TYPE_CHECKING:
     from vllm.v1.metrics.stats import SchedulerIterationDetails
 
 logger = logging.getLogger(__name__)
+
+# A step that takes this long ran a forward pass. One without a batch, such as
+# one that waits for remote KV, is faster, and the record of a shorter pass comes
+# soon enough.
+_MIN_PASS_SECS = 0.1
 
 # A dummy batch, which a rank without work runs while its peers step.
 _NO_WORKLOAD = SimpleNamespace(
@@ -61,6 +67,7 @@ class EngineFpm:
             and not parallel_config.enable_elastic_ep
         )
         self._idle: dict[int, dict[str, Any]] = {}
+        self._last_stats: dict[int, float] = {}
         self._publisher: FpmDirectPublisher | None = None
         self._failed = False
 
@@ -94,6 +101,19 @@ class EngineFpm:
             )
 
     def _record(self, dp_rank: int, stats: SchedulerStats) -> None:
+        # vLLM sends stats at the end of each step, but the record of a pass
+        # often one or two steps later. During long passes, a canary that waits
+        # behind them would time out before the record comes.
+        now = time.monotonic()
+        step_secs = now - self._last_stats.get(dp_rank, now)
+        self._last_stats[dp_rank] = now
+        if (
+            self._publisher is not None
+            and stats.engine_idle is None
+            and step_secs >= _MIN_PASS_SECS
+        ):
+            self._publisher.note_progress()
+
         if self._publisher is not None and stats.iteration_records:
             queued = _queued_fields(stats.queued_workload)
             for iteration in stats.iteration_records:

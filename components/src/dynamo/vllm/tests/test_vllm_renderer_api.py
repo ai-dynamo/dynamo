@@ -450,7 +450,8 @@ class TestVllmRendererApi:
                 "segment_generation",
             )
             if omni_version >= Version("0.36.0.dev0"):
-                expected_output_fields += ("skip_generation",)
+                # vLLM 0.36 dropped new_logprobs; Omni adds it back at the end.
+                expected_output_fields += ("skip_generation", "new_logprobs")
 
         actual_request_fields = EngineCoreRequest.__struct_fields__
         assert actual_request_fields == expected_request_fields, (

@@ -54,7 +54,7 @@ A vLLM worker takes its forward-pass metrics from one of two sources:
 | `wall_time` | GPU time from the start of the forward pass to the end of sampling, measured with CUDA events | Time between the outputs of two passes, or from scheduling to output after an empty step |
 | `scheduled_requests.var_prefill_length` | Variance of each request's cached context plus half of the tokens scheduled for it | Variance of the prompt lengths |
 | Heartbeats | Only while the engine has no work | Also during a long pass, when requests wait |
-| `iteration_id` | Set for the ranks of a mixture-of-experts model | Not set |
+| `iteration_id` | Set for a mixture-of-experts model with several data-parallel ranks, unless elastic expert parallelism is enabled | Not set |
 | Raw ZMQ socket | None | `DYN_FORWARDPASS_METRIC_PORT + dp_rank`, base port `20380` by default |
 
 vLLM reports an iteration with a later one, so the last passes before the engine goes idle are
@@ -154,15 +154,20 @@ reports. A publisher sets it only when the data-parallel ranks of a worker step 
 with the same `iteration_id` from the ranks of one worker belong to the same iteration, and the id
 rises with each iteration and never repeats, so a counter that starts again cannot be used as it
 is. TensorRT-LLM workers set it on completed passes, and so do vLLM workers that publish vLLM's own
-stats for a mixture-of-experts model with several data-parallel ranks. Heartbeats omit it or set it to `null`. So do
-publishers whose ranks step on their own, even when each rank counts its steps, because a consumer
-reads equal ids as one iteration.
+stats for a mixture-of-experts model with several data-parallel ranks, unless elastic expert
+parallelism is enabled: a rank that it adds counts its iterations from zero. Heartbeats omit it or
+set it to `null`. So do publishers whose ranks step on their own, even when each rank counts its
+steps, because a consumer reads equal ids as one iteration.
 
 ## Consuming the Raw FPM Stream
 
 A vLLM worker has a raw stream only when it uses [`InstrumentedScheduler`](#vllm-sources). To receive
-the metrics of any worker, run `python -m dynamo.common.recv_forward_pass_metrics`, which subscribes
-to the event plane.
+metrics from the event plane instead, run
+`python -m dynamo.common.recv_forward_pass_metrics --namespace <namespace> --component <component> --endpoint <endpoint>`.
+The defaults are `dynamo`, `backend`, and `generate`; use `--component prefill` for prefill workers. To
+receive every pass, set
+[`DYN_FPM_PUBLISH_MODE=full`](environment-variables.mdx#forward-pass-metrics-publication) on each
+worker before it starts.
 
 `_FpmPublisherThread` publishes each `ForwardPassMetrics` message on a ZMQ `PUB` socket as a three-frame multipart (`self._pub.send_multipart((topic, seq_bytes, payload), flags=zmq.NOBLOCK)`) with an empty topic frame (`topic = b""`), an 8-byte big-endian sequence number (`seq_bytes = seq.to_bytes(8, "big")`), and the payload last. The payload is MessagePack, not the JSON used by the trace schema above: `msgspec.msgpack.Encoder().encode(...)` on the same `ForwardPassMetrics` struct from `dynamo.common.forward_pass_metrics`. Subscribe with an empty topic filter to receive every message: ZMQ `SUB` topic matching is a byte-prefix match against the first frame, and an empty filter matches unconditionally.
 

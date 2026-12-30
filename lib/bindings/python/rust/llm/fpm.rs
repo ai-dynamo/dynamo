@@ -580,6 +580,12 @@ impl FpmDirectPublisher {
         self.inner.set_idle(dp_rank, None).map_err(to_pyerr)
     }
 
+    /// Report that the engine completed a forward pass before `publish` can
+    /// give its metrics, so that a waiting canary is not timed out.
+    fn note_progress(&self) {
+        self.inner.note_progress();
+    }
+
     /// Shut down the publisher and its per-rank serialization tasks.
     fn shutdown(&self) {
         self.inner.shutdown();

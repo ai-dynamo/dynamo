@@ -1682,6 +1682,13 @@ class FpmDirectPublisher:
         """Stop the heartbeats of a DP rank that the engine steps again."""
         ...
 
+    def note_progress(self) -> None:
+        """
+        Report that the engine completed a forward pass before ``publish`` can
+        give its metrics, so that a waiting canary is not timed out.
+        """
+        ...
+
     def shutdown(self) -> None:
         """Shut down the publisher and its per-rank serialization tasks."""
         ...

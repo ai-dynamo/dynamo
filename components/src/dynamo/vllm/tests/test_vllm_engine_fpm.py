@@ -95,7 +95,14 @@ def _iteration(index=0, **fields):
 
 
 @pytest.fixture
-def publisher(monkeypatch):
+def clock(monkeypatch):
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(engine_fpm, "time", SimpleNamespace(monotonic=clock))
+    return clock
+
+
+@pytest.fixture
+def publisher(monkeypatch, clock):
     publisher = Mock()
     monkeypatch.setattr(
         engine_fpm,
@@ -194,6 +201,41 @@ def test_iteration_id_is_set_only_for_ranks_that_step_together(
     assert publisher.publish.call_args.kwargs["iteration_id"] == iteration_id
 
 
+def test_long_pass_reports_progress_before_its_record_arrives(publisher, clock):
+    fpm = EngineFpm(_vllm_config())
+    fpm.start("endpoint", "worker")
+
+    # The engine resumes and runs two 2 s passes. The record of the first one
+    # comes with the stats of the second.
+    fpm.record(0, _stats(idle=False, running=1))
+    clock.return_value += 2.0
+    fpm.record(0, _stats(running=1))
+    assert publisher.mock_calls == [call.note_progress()]
+
+    clock.return_value += 2.0
+    fpm.record(0, _stats(_iteration(), running=1))
+    assert [c[0] for c in publisher.mock_calls] == [
+        "note_progress",
+        "note_progress",
+        "publish",
+    ]
+
+
+def test_steps_without_a_pass_and_idle_reports_are_no_progress(publisher, clock):
+    fpm = EngineFpm(_vllm_config())
+    fpm.start("endpoint", "worker")
+
+    # The engine steps without a batch while requests wait for remote KV.
+    for _ in range(200):
+        fpm.record(0, _stats(running=1))
+        clock.return_value += 0.002
+    fpm.record(0, _stats(idle=True))
+    clock.return_value += 60.0
+    fpm.record(0, _stats(idle=False, running=1))
+
+    publisher.note_progress.assert_not_called()
+
+
 def test_idle_state_reported_before_start_is_kept(publisher):
     fpm = EngineFpm(_vllm_config(dp_size=3))
     fpm.record(0, _stats(idle=True))
@@ -278,6 +320,8 @@ def test_stat_logger_passes_scheduler_stats_to_the_metrics():
 def iteration_log(caplog):
     """Log one iteration as vLLM does, and return whether the line came out."""
     logger = logging.getLogger(LoggingStatLogger.__module__)
+    # VLLM_LOGGING_LEVEL can be above INFO.
+    caplog.set_level(logging.INFO, logger=logger.name)
     filters = list(logger.filters)
 
     def log_iteration():

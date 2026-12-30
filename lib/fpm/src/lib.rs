@@ -20,8 +20,9 @@ use std::time::Duration;
 
 use anyhow::Result;
 use futures::StreamExt;
+use parking_lot::Mutex;
 use serde::Serialize;
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_util::sync::CancellationToken;
 
 use dynamo_mocker::common::protocols::{ForwardPassSnapshot, FpmPublisher, FpmSink};
@@ -39,6 +40,9 @@ const FPM_TOPIC: &str = "forward-pass-metrics";
 const FPM_VERSION: i32 = 1;
 /// Matches Python `_FpmPublisherThread.HEARTBEAT_INTERVAL`.
 const IDLE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
+/// Frames per rank that [`FpmDirectPublisher`] holds for a slow event plane.
+/// Matches the queue of Python `_FpmPublisherThread`.
+const MAX_PENDING_FRAMES_PER_RANK: usize = 10_000;
 
 /// After [`FpmDirectPublisher::disable_idle_heartbeat`], a rank counts as left
 /// out by the engine when a peer's newest frame is this much later than its own.
@@ -282,7 +286,7 @@ async fn connect_pending(
 /// While it waits, each completed pass restarts its timeout, so a busy engine is
 /// not mistaken for a stalled one. A pass never changes health status.
 struct EngineProgress {
-    system_health: Arc<parking_lot::Mutex<SystemHealth>>,
+    system_health: Arc<Mutex<SystemHealth>>,
     endpoint_name: String,
     /// Whether canary health checks are on. Fixed for the life of the process.
     enabled: bool,
@@ -486,6 +490,21 @@ impl PendingFpm {
     }
 }
 
+/// Hand a frame to the publisher task, or drop it when the event plane has
+/// fallen a full queue behind. Never waits, so the queue of a rank stays short
+/// and its idle state current. `dropping` keeps the warning to one per episode.
+fn offer(tx: &mpsc::Sender<PendingFpm>, pending: PendingFpm, dropping: &mut bool) {
+    let dp_rank = pending.dp_rank;
+    let full = matches!(tx.try_send(pending), Err(TrySendError::Full(_)));
+    if full && !*dropping {
+        tracing::warn!(
+            dp_rank,
+            "FPM direct publisher: the event plane is behind; dropping frames"
+        );
+    }
+    *dropping = full;
+}
+
 #[derive(Clone)]
 enum DirectPayload {
     Traced(bytes::Bytes),
@@ -525,6 +544,7 @@ pub struct FpmDirectPublisher {
     first_rank: u32,
     /// Weak, so that a rank still ends with its [`FpmPublisher`].
     ranks: Vec<mpsc::WeakUnboundedSender<RankInput>>,
+    progress: Arc<Mutex<EngineProgress>>,
 }
 
 impl FpmDirectPublisher {
@@ -572,15 +592,17 @@ impl FpmDirectPublisher {
 
         let publisher = EventPublisher::for_endpoint(&endpoint, FPM_TOPIC).await?;
         let trace = init_fpm_trace(component).await;
-        let mut progress = EngineProgress::new(&endpoint);
+        let progress = Arc::new(Mutex::new(EngineProgress::new(&endpoint)));
 
         // Shared channel: per-dp_rank tasks send snapshots here. A single publisher task
         // serializes them into a reusable buffer and preserves event-plane publish ordering.
-        let (pub_tx, mut pub_rx) = mpsc::unbounded_channel::<PendingFpm>();
+        let (pub_tx, mut pub_rx) =
+            mpsc::channel::<PendingFpm>(MAX_PENDING_FRAMES_PER_RANK * dp_size.max(1) as usize);
 
         // Publisher task
         let cancel_pub = cancel.clone();
         let publisher_worker_id = worker_id.clone();
+        let publisher_progress = progress.clone();
         rt.spawn(async move {
             let mut payload = Vec::new();
             let mut ready = Vec::new();
@@ -592,7 +614,7 @@ impl FpmDirectPublisher {
                         match result {
                             Some(pending) => {
                                 if pending.snapshot.wall_time_secs > 0.0 {
-                                    progress.note();
+                                    publisher_progress.lock().note();
                                 }
                                 let frame = sampler.policy.is_on_change().then(|| Frame::from_direct(&pending));
                                 let input = if let Some(trace) = &trace {
@@ -656,6 +678,7 @@ impl FpmDirectPublisher {
 
             rt.spawn(async move {
                 let mut counter: i64 = 0;
+                let mut dropping = false;
                 let mut own_frame = Duration::ZERO;
                 let mut idle: Option<ForwardPassSnapshot> = None;
                 let heartbeat_sleep = tokio::time::sleep(IDLE_HEARTBEAT_INTERVAL);
@@ -708,12 +731,13 @@ impl FpmDirectPublisher {
                     };
 
                     counter += 1;
-                    let _ = pub_tx.send(PendingFpm {
+                    let pending = PendingFpm {
                         snapshot,
                         iteration_id,
                         dp_rank,
                         counter_id: counter,
-                    });
+                    };
+                    offer(&pub_tx, pending, &mut dropping);
                 }
             });
         }
@@ -729,6 +753,7 @@ impl FpmDirectPublisher {
                 idle_heartbeat_enabled,
                 first_rank,
                 ranks,
+                progress,
             },
             fpm_publishers,
         ))
@@ -755,6 +780,12 @@ impl FpmDirectPublisher {
             .upgrade()
             .and_then(|rank| rank.send(RankInput::Idle(heartbeat)).ok())
             .ok_or_else(|| anyhow::anyhow!("FPM publisher channel closed"))
+    }
+
+    /// Report that the engine completed a forward pass, for an engine whose
+    /// report of the pass arrives later. A waiting canary needs it now.
+    pub fn note_progress(&self) {
+        self.progress.lock().note();
     }
 
     pub fn shutdown(&self) {
@@ -822,6 +853,29 @@ mod tests {
         assert!(futures::poll!(&mut relay).is_ready());
         drt.shutdown();
         Ok(())
+    }
+
+    #[test]
+    fn a_full_queue_drops_frames_and_keeps_the_ones_it_holds() {
+        let frame = |counter_id| PendingFpm {
+            snapshot: ForwardPassSnapshot::default(),
+            iteration_id: None,
+            dp_rank: 0,
+            counter_id,
+        };
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut dropping = false;
+
+        offer(&tx, frame(1), &mut dropping);
+        assert!(!dropping);
+        offer(&tx, frame(2), &mut dropping);
+        assert!(dropping);
+        assert_eq!(rx.try_recv().unwrap().counter_id, 1);
+
+        // The counter shows subscribers the gap.
+        offer(&tx, frame(3), &mut dropping);
+        assert!(!dropping);
+        assert_eq!(rx.try_recv().unwrap().counter_id, 3);
     }
 
     #[test]

@@ -21,6 +21,7 @@ import torch
 import yaml
 from vllm.exceptions import VLLMClientError, VLLMValidationError
 from vllm_omni.config import register_pipeline
+from vllm_omni.config import stage_config as omni_stage_config
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 from vllm_omni.distributed.omni_connectors import initialize_orchestrator_connectors
@@ -1001,7 +1002,6 @@ def _stage_config_to_dict(stage_config: Any, stage_type: str) -> dict:
     engine_args = _to_plain(stage_config.engine_args)
     execution_type = getattr(stage_config, "execution_type", None)
     if execution_type is not None:
-        from vllm_omni.config import stage_config as omni_stage_config
         from vllm_omni.config.omni_config import _STAGE_ENGINE_FIELDS_BY_EXECUTION_TYPE
 
         # The one-stage pipeline carries the stage's runner fields, and vLLM-Omni

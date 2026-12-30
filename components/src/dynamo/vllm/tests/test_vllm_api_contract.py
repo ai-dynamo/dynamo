@@ -136,10 +136,12 @@ def test_stats_have_the_fields_forward_pass_metrics_read():
     """``dynamo.vllm.engine_fpm`` builds FPMs from these stats, and a missing
     field stops the metrics at runtime."""
     from vllm.config import VllmConfig
-    from vllm.v1.metrics import iteration_workload, loggers, stats
+    from vllm.v1.metrics import loggers, stats
 
     if "engine_idle" not in stats.SchedulerStats.__dataclass_fields__:
         pytest.skip("this vLLM uses InstrumentedScheduler for FPMs")
+    # vLLM 0.34 (CPU and XPU images) has no such module.
+    from vllm.v1.metrics import iteration_workload
 
     needed = {
         stats.SchedulerStats: {

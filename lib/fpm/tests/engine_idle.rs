@@ -72,13 +72,11 @@ async fn heartbeats_follow_the_idle_state_the_engine_reports() -> Result<()> {
                     break;
                 }
             }
-            while timeout(Duration::from_millis(100), next_frame(&mut subscriber))
-                .await
-                .is_ok()
-            {}
-
-            // Rank 4 never reported anything and rank 5 is in a long pass.
-            assert_silent(&mut subscriber).await?;
+            // Rank 4 never reported anything and rank 5 is in a long pass, so
+            // only the passes from above can still arrive.
+            while let Ok(frame) = timeout(QUIET, next_frame(&mut subscriber)).await {
+                assert!(frame?["wall_time"].as_f64() > Some(0.0));
+            }
 
             // An idle rank repeats its waiting queue, and its peer stays silent.
             ranks[0].publish(pass())?;
@@ -101,14 +99,18 @@ async fn heartbeats_follow_the_idle_state_the_engine_reports() -> Result<()> {
                 assert!(published.elapsed() >= Duration::from_millis(900));
             }
 
-            // Resuming ends the heartbeats before the first pass finishes.
+            // Resuming ends the heartbeats before the first pass finishes. Some
+            // can still be on their way; the test times out if they never stop.
             publisher.set_idle(4, None)?;
-            assert_silent(&mut subscriber).await?;
+            while let Ok(frame) = timeout(QUIET, next_frame(&mut subscriber)).await {
+                frame?;
+            }
 
             // So does a pass, should the resume report be missing.
             publisher.set_idle(4, Some(ForwardPassSnapshot::default()))?;
             ranks[0].publish(pass())?;
-            assert!(next_frame(&mut subscriber).await?["wall_time"].as_f64() > Some(0.0));
+            // A heartbeat that was due can come before the pass.
+            while next_frame(&mut subscriber).await?["wall_time"] == 0.0 {}
             assert_silent(&mut subscriber).await?;
             drt.shutdown();
             Ok(())

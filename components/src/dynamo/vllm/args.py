@@ -436,7 +436,8 @@ def fpm_scheduler_cls(existing_cls: Any) -> Any:
     if existing_cls is None:
         logger.info(
             "Forward pass metrics enabled: scheduler_cls set to InstrumentedScheduler "
-            f"(port={envs.DYN_FORWARDPASS_METRIC_PORT})"
+            "(port=%s)",
+            envs.DYN_FORWARDPASS_METRIC_PORT,
         )
         return "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
     fpm_source = (
@@ -445,10 +446,11 @@ def fpm_scheduler_cls(existing_cls: Any) -> Any:
         else "--fpm-trace/DYN_FPM_TRACE is enabled"
     )
     logger.warning(
-        f"{fpm_source} but scheduler_cls "
-        f"is already '{existing_cls}'. InstrumentedScheduler will NOT "
-        f"be injected. To use forward pass metrics, either remove "
-        f"--scheduler-cls or subclass InstrumentedScheduler."
+        "%s but scheduler_cls is already '%s'. InstrumentedScheduler will NOT "
+        "be injected. To use forward pass metrics, either remove "
+        "--scheduler-cls or subclass InstrumentedScheduler.",
+        fpm_source,
+        existing_cls,
     )
     return existing_cls
 

@@ -524,7 +524,7 @@ SGLang emits **per-iteration scheduler telemetry** over local ZMQ, including bat
 
 ![Inside the backend worker, the SGLang scheduler child process publishes one Forward Pass Metrics message per iteration on a ZMQ PUB IPC socket per DP rank. The FPM event relay, written in Rust, subscribes and republishes the messages on the event plane (ZMQ or NATS). The Planner's FPM event subscriber receives them and feeds its regression models.](../../../../../assets/img/sglang-fpm-pipeline.svg)
 
-The transport is backend-agnostic: the same `FpmEventRelay` and `FpmEventSubscriber` are used by both SGLang and vLLM backends.
+The event plane and `FpmEventSubscriber` are the same for every backend. The relay is not: a vLLM worker uses `FpmEventRelay` only with `InstrumentedScheduler`, and otherwise publishes vLLM's own stats from the worker process. See [vLLM Sources](../../../../reference/observability/forward-pass-metrics-traces.mdx#vllm-sources).
 
 #### Enabling FPM
 
