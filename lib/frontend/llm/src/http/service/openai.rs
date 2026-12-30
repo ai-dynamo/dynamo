@@ -547,13 +547,13 @@ pub(super) fn extract_error_type_from_response(response: &ErrorResponse) -> Erro
         .unwrap_or_else(|| classify_error_for_metrics(response.0))
 }
 
-fn record_stream_rejection(
+pub(super) fn record_stream_rejection(
     metrics: &dynamo_metrics::request::Metrics,
     model: &str,
     endpoint: Endpoint,
     response: &ErrorResponse,
 ) {
-    if response.1.metric_error_type == Some(ErrorType::Overload) {
+    if response.1.is_overload() {
         metrics.inc_rejection(model, endpoint);
     }
 }

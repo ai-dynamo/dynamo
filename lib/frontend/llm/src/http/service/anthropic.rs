@@ -881,6 +881,12 @@ async fn anthropic_messages(
             // response carries rather than letting `into_marked_response`
             // re-derive it from the status.
             super::openai::log_pre_commit_error(&request_id, &error_response);
+            super::openai::record_stream_rejection(
+                &state.metrics_clone(),
+                &metric_model,
+                Endpoint::AnthropicMessages,
+                &error_response,
+            );
             inflight_guard.mark_error(super::openai::extract_error_type_from_response(
                 &error_response,
             ));
@@ -1023,6 +1029,12 @@ async fn anthropic_messages(
         let stream_with_check = super::openai::check_for_backend_error(engine_stream, check)
             .await
             .map_err(|error_response| {
+                super::openai::record_stream_rejection(
+                    &state.metrics_clone(),
+                    &metric_model,
+                    Endpoint::AnthropicMessages,
+                    &error_response,
+                );
                 inflight_guard.mark_error(super::openai::extract_error_type_from_response(
                     &error_response,
                 ));

@@ -2664,42 +2664,57 @@ async fn test_anthropic_pre_commit_backend_error_keeps_its_classification() {
 }
 
 #[tokio::test]
-async fn worker_overload_before_output_counts_one_http_rejection() {
-    let (port, metrics, cancel_token, task) =
-        start_anthropic_first_event_service(Arc::new(OverloadedEngine {
-            delay: std::time::Duration::ZERO,
-            error_type: DynamoErrorType::WorkerOverloaded,
-        }))
-        .await;
-    for (path, endpoint) in [
-        ("chat/completions", Endpoint::ChatCompletions),
-        ("responses", Endpoint::Responses),
+async fn first_output_rejections_count_capacity_but_not_rate_limits() {
+    for error_type in [
+        DynamoErrorType::WorkerOverloaded,
+        DynamoErrorType::RateLimited,
     ] {
-        for (index, streaming) in [false, true].into_iter().enumerate() {
-            let body = if path == "responses" {
-                serde_json::json!({"model": DELAYED_ERROR_MODEL, "input": "hi", "stream": streaming})
-            } else {
-                serde_json::json!({"model": DELAYED_ERROR_MODEL, "messages": [{"role": "user", "content": "hi"}], "stream": streaming})
-            };
-            let response = timeout(
-                std::time::Duration::from_secs(5),
-                reqwest::Client::new()
-                    .post(format!("http://localhost:{port}/v1/{path}"))
-                    .json(&body)
-                    .send(),
-            )
-            .await
-            .expect("response headers did not arrive")
-            .unwrap();
-            assert_eq!(response.status().as_u16(), 529);
-            assert_eq!(
-                metrics.get_rejection_count(DELAYED_ERROR_MODEL, endpoint),
-                index as u64 + 1
-            );
+        let (port, metrics, cancel_token, task) =
+            start_anthropic_first_event_service(Arc::new(OverloadedEngine {
+                delay: std::time::Duration::ZERO,
+                error_type,
+            }))
+            .await;
+        for (path, endpoint) in [
+            ("chat/completions", Endpoint::ChatCompletions),
+            ("responses", Endpoint::Responses),
+            ("messages", Endpoint::AnthropicMessages),
+        ] {
+            for (index, streaming) in [false, true].into_iter().enumerate() {
+                let body = match path {
+                    "responses" => {
+                        serde_json::json!({"model": DELAYED_ERROR_MODEL, "input": "hi", "stream": streaming})
+                    }
+                    "messages" => {
+                        let mut body = anthropic_stream_body();
+                        body["stream"] = serde_json::json!(streaming);
+                        body
+                    }
+                    _ => {
+                        serde_json::json!({"model": DELAYED_ERROR_MODEL, "messages": [{"role": "user", "content": "hi"}], "stream": streaming})
+                    }
+                };
+                let response = timeout(
+                    std::time::Duration::from_secs(5),
+                    reqwest::Client::new()
+                        .post(format!("http://localhost:{port}/v1/{path}"))
+                        .json(&body)
+                        .send(),
+                )
+                .await
+                .expect("response headers did not arrive")
+                .unwrap();
+                let capacity = error_type == DynamoErrorType::WorkerOverloaded;
+                assert_eq!(response.status().as_u16(), if capacity { 529 } else { 429 });
+                assert_eq!(
+                    metrics.get_rejection_count(DELAYED_ERROR_MODEL, endpoint),
+                    if capacity { index as u64 + 1 } else { 0 },
+                );
+            }
         }
+        cancel_token.cancel();
+        task.await.unwrap();
     }
-    cancel_token.cancel();
-    task.await.unwrap();
 }
 
 /// A client that hangs up during the pre-commit wait is a cancellation, not an
