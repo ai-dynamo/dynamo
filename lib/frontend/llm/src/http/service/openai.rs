@@ -2465,6 +2465,12 @@ async fn embeddings(
         .map_err(|e| {
             let err_response =
                 non_streaming_aggregation_error_response(e, "Failed to fold embeddings stream");
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &metric_model,
+                Endpoint::Embeddings,
+                &err_response,
+            );
             inflight.mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;
@@ -2609,6 +2615,12 @@ async fn classify(
                 anyhow::Error::new(e),
                 "Failed to fold classification stream",
             );
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &metric_model,
+                Endpoint::Classify,
+                &err_response,
+            );
             inflight.mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;
@@ -2691,6 +2703,12 @@ async fn rerank(
             let response = ErrorMessage::from_anyhow(
                 anyhow::Error::new(error),
                 "Failed to fold rerank stream",
+            );
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &metric_model,
+                Endpoint::Rerank,
+                &response,
             );
             inflight.mark_error(extract_error_type_from_response(&response));
             response
@@ -2975,6 +2993,12 @@ async fn pooling(
         .map_err(|e| {
             let err_response =
                 ErrorMessage::from_anyhow(anyhow::Error::new(e), "Failed to fold pooling stream");
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &metric_model,
+                Endpoint::Pooling,
+                &err_response,
+            );
             inflight.mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;
@@ -7407,6 +7431,12 @@ async fn audio_speech(
     let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
         .await
         .inspect_err(|error_response| {
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &metric_model,
+                Endpoint::Audios,
+                error_response,
+            );
             inflight.mark_error(extract_error_type_from_response(error_response));
         })?;
 
@@ -7546,6 +7576,12 @@ async fn audio_speech(
         .map_err(|e| {
             let err_response =
                 ErrorMessage::from_anyhow(anyhow::Error::new(e), "Failed to fold audio stream");
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &metric_model,
+                Endpoint::Audios,
+                &err_response,
+            );
             inflight.mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;

@@ -29,7 +29,7 @@ use super::{
     openai::{
         ErrorMessage, ErrorResponse, check_model_serving_ready, check_ready, context_from_headers,
         error_is_invalid_argument, extract_error_type_from_response, get_or_create_request_id,
-        payload_too_large_error,
+        payload_too_large_error, record_stream_rejection,
     },
     service_v2,
 };
@@ -329,6 +329,12 @@ async fn dispatch_audio_transcription(
             let response = ErrorMessage::from_anyhow(
                 anyhow::Error::new(error),
                 "Failed to fold transcription response",
+            );
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &metric_model,
+                Endpoint::Transcriptions,
+                &response,
             );
             inflight.mark_error(if request_context.is_stopped() {
                 ErrorType::Cancelled

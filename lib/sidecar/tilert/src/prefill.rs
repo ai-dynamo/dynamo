@@ -10,9 +10,7 @@
 use std::time::Duration;
 
 use dynamo_backend_common::error::{cannot_connect, connection_timeout, stream_incomplete};
-use dynamo_backend_common::transport::v14::{
-    GrpcChannelPool, response_status, status_to_dynamo, stream_status_to_dynamo,
-};
+use dynamo_backend_common::transport::v14::{GrpcChannelPool, response_status, status_to_dynamo};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, json_to_struct_v14};
 use dynamo_backend_common::{BackendError, DynamoError};
 use tokio::time::{Instant, sleep_until, timeout_at};
@@ -29,6 +27,18 @@ const INFERENCE_SERVICE: &str = "vllm.Inference";
 const ABORT_RPC_DEADLINE: Duration = Duration::from_secs(5);
 // Must match DYNAMO_CACHE_SALT_PREFIX in lib/router/kv-events/src/zmq_wire/extra_keys.rs.
 const DYNAMO_CACHE_SALT_PREFIX: &str = "dynamo-cache-salt:";
+
+fn stream_status_to_dynamo(rpc: &str, status: tonic_v14::Status) -> DynamoError {
+    if status.code() == Code::Unavailable
+        && status.message() == "Generation is paused. Please retry after it resumes."
+    {
+        return DynamoError::builder()
+            .error_type(dynamo_backend_common::ErrorType::WorkerOverloaded)
+            .message(format!("{rpc}: {} (Unavailable)", status.message()))
+            .build();
+    }
+    dynamo_backend_common::transport::v14::stream_status_to_dynamo(rpc, status)
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct PrefillRequest {
@@ -304,6 +314,28 @@ pub(crate) async fn watch_health(channel: Channel, open_timeout: Duration) -> St
 mod tests {
     use super::*;
     use crate::error::is_kind;
+
+    #[test]
+    fn paused_prefill_is_overloaded_but_connection_failure_is_not() {
+        use dynamo_backend_common::ErrorType;
+        use tonic_v14::Status;
+
+        let paused = "Generation is paused. Please retry after it resumes.";
+        for (status, expected) in [
+            (Status::unavailable(paused), ErrorType::WorkerOverloaded),
+            (
+                Status::unavailable("connection refused"),
+                ErrorType::Backend(BackendError::CannotConnect),
+            ),
+            (
+                Status::internal(paused),
+                ErrorType::Backend(BackendError::Unknown),
+            ),
+        ] {
+            let error = stream_status_to_dynamo("GenerateStream", status);
+            assert_eq!(error.error_type(), expected);
+        }
+    }
 
     fn response(
         token_ids: Vec<u32>,
