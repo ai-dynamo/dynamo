@@ -59,6 +59,12 @@ pub struct PrefillKvRouterArgs {
 /// the model manager and reaches it only through here.
 #[async_trait]
 pub trait PrefillEndpointProvider: Send + Sync {
+    /// Current compatible P/D pairs for an ordinary token request, from one
+    /// committed discovery snapshot. Explicit endpoint providers stay isolated.
+    fn prefill_groups(&self, _model: &str) -> Vec<super::PrefillGroup> {
+        Vec::new()
+    }
+
     /// Start, or reuse, the watch of the endpoint's per-worker runtime configs. The per-worker
     /// lookup below answers only for endpoints that have one.
     async fn get_or_create_runtime_config_watcher(
@@ -86,12 +92,25 @@ pub trait PrefillEndpointProvider: Send + Sync {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct TestEndpointProvider {
+    pub groups: parking_lot::Mutex<Vec<std::sync::Weak<super::PrefillRouter>>>,
     configs: parking_lot::Mutex<std::collections::HashMap<EndpointId, RuntimeConfigWatch>>,
 }
 
 #[cfg(test)]
 #[async_trait]
 impl PrefillEndpointProvider for TestEndpointProvider {
+    fn prefill_groups(&self, _: &str) -> Vec<super::PrefillGroup> {
+        self.groups
+            .lock()
+            .iter()
+            .map(|weak| {
+                let router = weak.upgrade()?;
+                super::PrefillGroup::snapshot(router.clone(), &router.namespace, 1)
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
+    }
+
     async fn get_or_create_runtime_config_watcher(
         &self,
         endpoint: &Endpoint,

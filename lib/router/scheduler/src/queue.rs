@@ -559,6 +559,7 @@ pub struct SchedulerQueue<
 > {
     admission_tx: mpsc::Sender<AdmissionCommand>,
     runtime_policy: Arc<RuntimePolicyControl>,
+    initial_preparer: Option<Arc<CandidatePreparer>>,
     cleanup: Arc<AdmissionCleanup>,
     capacity_updates: Option<Arc<CapacityUpdates>>,
     direct_release: DirectBookingRelease,
@@ -798,6 +799,7 @@ impl<
         Self {
             admission_tx,
             runtime_policy,
+            initial_preparer: candidate_preparer.load_full(),
             cleanup,
             capacity_updates,
             direct_release,

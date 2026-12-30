@@ -54,10 +54,12 @@ mod admission;
 mod cancellation;
 mod conditional_bypass;
 mod handoff;
+mod pools;
 mod provider;
 mod query;
 use activation::ActivationSnapshot;
 use handoff::PrefillTask;
+pub use pools::PrefillGroup;
 pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo};
 pub use query::PrefillReservation;
 
@@ -290,8 +292,7 @@ pub struct PrefillRouter {
     handoff_needs_prefill: AtomicBool,
     target: Mutex<Option<WorkerSetTargetId>>,
     target_tx: Option<watch::Sender<Option<WorkerSetTarget>>>,
-    /// Decode routing owns conditional-disagg planning and dispatch. This is
-    /// installed after the frontend constructs its one decode `RoutingHost`.
+    /// The matching decode leg for conditional planning or cross-group routing.
     decode_routing_host: OnceLock<Arc<RoutingHost>>,
     selection_policy: Option<SelectionPolicySource>,
     plugins: Option<crate::plugins::RouterPluginBuilder>,
@@ -375,6 +376,10 @@ struct PrefillBuildContext {
 }
 
 pub trait PrefillRouterLifecycle: Send + Sync {
+    fn routing_group(self: Arc<Self>, _group: &str, _generation: u64) -> Option<PrefillGroup> {
+        None
+    }
+
     fn set_target(&self, target: Option<WorkerSetTarget>);
     fn inspect_target(&self, inspect: &dyn Fn(RouterTargetState<'_>) -> bool) -> bool {
         inspect(RouterTargetState::Pending)
@@ -390,6 +395,10 @@ pub trait PrefillRouterLifecycle: Send + Sync {
 }
 
 impl PrefillRouterLifecycle for PrefillRouter {
+    fn routing_group(self: Arc<Self>, group: &str, generation: u64) -> Option<PrefillGroup> {
+        PrefillGroup::snapshot(self, group, generation)
+    }
+
     fn set_target(&self, target: Option<WorkerSetTarget>) {
         self.set_target(target);
     }
@@ -618,7 +627,7 @@ impl
 fn prefill_changed_error() -> anyhow::Error {
     DynamoError::builder()
         .class(ErrorClass::WorkerUnavailable)
-        .message("Prefill target changed during conditional decode planning")
+        .message("Prefill target changed during route planning")
         .build()
         .into()
 }
@@ -1034,6 +1043,7 @@ impl PrefillRouter {
         let mut prefill_req = req.clone();
         prefill_req.stop_conditions.max_tokens = Some(1);
         let mut prefill_context = independent_prefill_context(prefill_req, &context)?;
+        let compare = session_affinity.is_none() && !requires_prefill && self.compare_groups(&req);
         if let Some(session_affinity) = session_affinity {
             prefill_context.insert(
                 SESSION_AFFINITY_CONTEXT_KEY,
@@ -1042,15 +1052,42 @@ impl PrefillRouter {
         }
         let prefill_engine_ctx = prefill_context.context();
 
+        // Comparison is optional. Bound the total wait for all groups together.
+        const COMPARISON_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+        let choice = if compare {
+            tokio::select! {
+                biased;
+                _ = engine_ctx.stopped() => return Err(cancelled_error(engine_ctx.id())),
+                choice = tokio::time::timeout(COMPARISON_BUDGET,
+                    Box::pin(self.choose_pair(&req, engine_ctx.id()))) => choice.ok().flatten(),
+            }
+        } else {
+            None
+        };
+        let (pair, lookup) = choice.unzip();
+        let (router, next, expected) = match &pair {
+            Some(pair) => (
+                pair.router.as_ref(),
+                pair.decode.clone() as ServerStreamingEngine<_, _>,
+                Some(&pair.binding),
+            ),
+            None => (self, next, None),
+        };
         // A tracker barrier may have outlived the target or its serving generation.
-        let Some(binding) = self.binding_for_request(&req)? else {
-            self.validate_passthrough(&req, requires_prefill)?;
+        let Some(binding) = router.binding_for_request(&req)? else {
+            router.validate_passthrough(&req, requires_prefill)?;
             drop(prefill_phase_barrier);
             {
                 let _permit = tracker.set_phase(passthrough_phase).await;
             }
+            if expected.is_some() {
+                return Err(prefill_changed_error());
+            }
             return self.pass_through(next, context.map(|_| req)).await;
         };
+        if expected.is_some_and(|expected| !Arc::ptr_eq(&binding, expected)) {
+            return Err(prefill_changed_error());
+        }
         if binding.prefill_router_mode.is_direct_routing()
             && req
                 .routing
@@ -1096,15 +1133,18 @@ impl PrefillRouter {
 
         let mut selected_prefill_worker = None;
         let prefill_result = async {
-            let dispatched = self
-                .dispatch_prefill(
-                    prefill_context,
-                    &binding,
-                    handoff,
-                    engine_ctx.clone(),
-                    &mut selected_prefill_worker,
-                )
-                .await?;
+            let dispatch = router.dispatch_prefill(
+                prefill_context,
+                &binding,
+                expected.is_some(),
+                handoff,
+                engine_ctx.clone(),
+                &mut selected_prefill_worker,
+            );
+            let dispatched = match lookup.flatten() {
+                Some(lookup) => lookup.dispatch(dispatch).await?,
+                None => dispatch.await?,
+            };
             // A lifecycle resumed on a binding without the classifier keeps the classified
             // attempt's worker.
             if binding.owns_request_classifier
@@ -1113,7 +1153,8 @@ impl PrefillRouter {
             {
                 lc.sent(worker);
             }
-            self.finish_prefill_dispatch(&req, dispatched, prefill_phase_barrier)
+            router
+                .finish_prefill_dispatch(&req, dispatched, prefill_phase_barrier)
                 .await
         }
         .await;
@@ -1247,6 +1288,7 @@ impl PrefillRouter {
         &self,
         prefill_context: SingleIn<PreprocessedRequest>,
         binding: &Arc<PrefillBinding>,
+        selected_group: bool,
         handoff: EncoderHandoff,
         client: Arc<dyn AsyncEngineContext>,
         selected_worker: &mut Option<dynamo_router_protocol::worker::WorkerWithDpRank>,
@@ -1259,11 +1301,15 @@ impl PrefillRouter {
                     target.worker_id,
                     target.dp_rank.unwrap_or(0),
                 ));
-                if handoff != EncoderHandoff::None {
+                // Admission may have queued this request across a target replacement.
+                if selected_group || handoff != EncoderHandoff::None {
                     handoff.check_cancellation(client.as_ref())?;
                     if !matches!(self.activation_snapshot(), ActivationSnapshot::Active(current)
                         if Arc::ptr_eq(&current, binding))
                     {
+                        if selected_group {
+                            return Err(prefill_changed_error());
+                        }
                         return Err(prefill_activation_pending_error(
                             &self.model_name,
                             &self.namespace,
@@ -1499,7 +1545,7 @@ mod tests {
         }
     }
 
-    fn inference_request() -> PreprocessedRequest {
+    pub(super) fn inference_request() -> PreprocessedRequest {
         PreprocessedRequest::builder()
             .model("test".to_string())
             .token_ids(vec![1, 2, 3])

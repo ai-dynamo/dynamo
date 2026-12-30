@@ -794,6 +794,16 @@ impl SelectionCore {
                 assume_kv_reuse,
             }),
         )?;
+        if allow_cache_credit
+            && query_shared_cache
+            && !retain_kv_transfer_chain
+            && let Some((mut inputs, timing)) =
+                PrefillLookup::take(entry, &normalized.block_hashes, normalized.isl_tokens)
+        {
+            *lookup = Some(timing);
+            inputs.sequence_hashes = normalized.sequence_hashes;
+            return Ok(inputs);
+        }
         let indexer_lookup = async {
             let started = Instant::now();
             let tiered = if !allow_cache_credit || normalized.block_hashes.is_empty() {

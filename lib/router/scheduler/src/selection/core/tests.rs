@@ -2183,6 +2183,44 @@ async fn lease_admission_keeps_a_selection_whose_worker_drained_while_queued() {
     wait_until("booking release", || !entry.scheduler.has_request("queued")).await;
 }
 
+#[tokio::test]
+async fn prefill_lookup_is_consumed_once_by_the_matching_partition_and_prompt() {
+    let a = local_core(test_config(false));
+    let b = local_core(test_config(false));
+    a.upsert_worker(worker(7)).await.unwrap();
+    b.upsert_worker(worker(7)).await.unwrap();
+    let key = default_key();
+    let left = a.entry(&key).unwrap();
+    let right = b.entry(&key).unwrap();
+    let request = prompt();
+    let hashes = request
+        .view()
+        .normalize_for_selection(4, 0, None)
+        .unwrap()
+        .block_hashes;
+    let mut lookup = a.prefill_pool(&key, request.view(), true).await.unwrap();
+    lookup.timing.indexer = Duration::from_secs(123);
+    Box::new(lookup)
+        .dispatch(async {
+            assert!(PrefillLookup::take(&right, &hashes, 4).is_none());
+            assert!(PrefillLookup::take(&left, &[], 4).is_none());
+            assert!(PrefillLookup::take(&left, &hashes, 5).is_none());
+            let run = a
+                .run_selection(lease_operation(request.view(), "winner", true))
+                .await;
+            assert_eq!(run.lookup.unwrap().indexer, Duration::from_secs(123));
+            assert!(PrefillLookup::take(&left, &hashes, 4).is_none());
+            let Ok(SelectionOutcome::Selected(selected)) = run.result else {
+                panic!("winner should pass normal lease admission")
+            };
+            assert!(left.scheduler.has_request("winner"));
+            assert!(!right.scheduler.has_request("winner"));
+            drop(selected);
+        })
+        .await;
+    wait_until("booking released", || !left.scheduler.has_request("winner")).await;
+}
+
 /// A `Lease` admission hands the booking to the host: no index row, no
 /// booked hashes, and nothing recorded into the approximate primary that
 /// `Book` feeds.

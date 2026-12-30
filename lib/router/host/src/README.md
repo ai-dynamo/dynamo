@@ -25,10 +25,35 @@ flowchart LR
 `RoutingHost` is the pipeline's terminal engine. `EncoderRouter` and `PrefillRouter` are
 operators in front of it, not `RoutingHost`s. `PrefillRouter` holds a separate `RoutingHost` for
 the prefill worker set (built in `prefill_router/activation.rs`) and sends the prefill hop
-through it. It also keeps a handle to the decode `RoutingHost`, which it uses only to preview
-decode for conditional disaggregation. `EncoderRouter` sends the encode hop through its own
+through it. It keeps the paired decode `RoutingHost` for conditional disaggregation and
+for optional selection across compatible WorkerSets. `EncoderRouter` sends the encode hop through its own
 round-robin `PushRouter`. `prefill_router/conditional_bypass.rs` plans conditional admission;
 `prefill_router/mod.rs` handles the Prefill hop and Decode continuation.
+
+### KV-aware WorkerSet selection
+
+Set `DYN_ROUTER_KV_AWARE_WORKERSET_SELECTION=1` on the frontend to compare prefill
+workers across compatible Dynamo namespaces serving the same model. Only enable this
+when these namespaces are intended to share traffic and use the same weights. Discovery
+checks the committed cards and processing settings but cannot verify weight contents.
+
+The initially selected pipeline still supplies preprocessing. For an unbound token
+request, `prefill_router/pools.rs` asks discovery for complete P/D pairs and checks
+each binding against the committed prefill group and build generation. It also
+checks decode availability. The built-in policy scores the groups'
+prefill ranks together using local KV event indexes and active prefill tokens. The
+winning group reuses the matching lookup once and enters ordinary queue admission.
+Its scheduler may choose a different rank. If the selected binding changes during
+admission, the route plan aborts before dispatch and releases the booking. Decode
+uses that group's host, keeping KV transfer within the group. No decode capacity
+is reserved in advance.
+
+The original route remains the fallback for a single group, incompatible settings,
+pins, session affinity, migration retries with excluded workers, custom policies,
+conditional disaggregation, multimodal and adapter requests. Comparison uses a
+shared 50 ms timeout, then falls back to the original route. The timeout cannot
+preempt synchronous hashing or scoring. Request cancellation still stops routing.
+The feature is off by default.
 
 A `RoutingHost` serves one worker set. What it holds (composition, not call order):
 

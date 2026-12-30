@@ -55,8 +55,10 @@ use dynamo_worker_selection::WorkerInputs;
 
 mod hint;
 mod operation;
+mod pools;
 mod queries;
 mod reservations;
+pub use pools::PrefillLookup;
 mod run;
 #[cfg(test)]
 mod tests;
