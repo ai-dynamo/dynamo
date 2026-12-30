@@ -411,6 +411,8 @@ kubectl apply -n "$NAMESPACE" -f "$BASE/model-cache/model-cache.yaml"
 bash "$BASE/gb300.sh" download
 ```
 
+The workers cache prefixes locally without publishing KV events. The frontend sets `DYN_ROUTER_USE_KV_EVENTS=false` to predict prefix overlap from routing decisions. To reproduce the measured routing configuration, remove this environment variable from the frontend before deploying.
+
 Start the frontend and both workers. Allow up to 110 minutes for readiness, including image pulls, compilation and CUDA graph capture.
 
 ```bash
@@ -420,7 +422,7 @@ kubectl wait -n "$NAMESPACE" --for=condition=Ready dgd/nemotron-3-super-gb300-ag
 
 ## GB300 Smoke Test
 
-The helper forwards the frontend Service to a free local port, checks the served model ID and requests a chat completion. Verify that the request returns a completion before benchmarking.
+The helper forwards the frontend Service to a free local port, waits up to 600 seconds for the expected model ID in `/v1/models` and requests a chat completion. Verify that the request returns a completion before benchmarking.
 
 ```bash
 bash "$BASE/gb300.sh" smoke
@@ -428,7 +430,7 @@ bash "$BASE/gb300.sh" smoke
 
 ## GB300 Benchmark
 
-Fetch the 15% agentic trace. The helper verifies its checksum, stores the compressed trace in a ConfigMap and creates a uniquely named AIPerf Job. It waits up to 600 seconds for pod readiness, follows the logs until the benchmark finishes, then confirms Job completion with a 600-second timeout.
+Fetch the 15% agentic trace. The helper verifies its checksum, stores the compressed trace in a ConfigMap and creates a uniquely named AIPerf Job. It waits up to 600 seconds for pod readiness, follows the logs until the benchmark finishes, then waits up to 600 seconds for the Job to report `Complete` or `Failed`. The helper exits with an error on failure or timeout.
 
 ```bash
 git lfs pull --include="$BASE/perf/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl"
@@ -453,7 +455,7 @@ The replay met both targets for successful requests. Median time to first token 
 
 Of the 3,541 requests, 3,411 succeeded and 130 exceeded the 262,144-token context limit. There were no other errors. The frontend handled a median of 192 requests in flight during steady state. Output throughput includes reasoning tokens.
 
-Workers cached prefixes locally with KV event publication off, so the KV router estimated prefix overlap. The measured run used per-node model and compiler caches. The deployment above shares model weights across nodes and uses a per-pod compiler cache, which can change startup time.
+The table reports the run with the default frontend KV event setting, before the change to prefix prediction. It used per-node model and compiler caches. The deployment above shares model weights across nodes and uses a per-pod compiler cache, which can change startup time.
 
 </div>
 

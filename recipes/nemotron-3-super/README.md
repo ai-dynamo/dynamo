@@ -23,7 +23,7 @@ Use the [GB300 agentic profile](#gb300-agentic-deployment) for two ARM64 nodes w
 | **Attention backend**    | FLASH_ATTN                   | FLASH_ATTN (default)          | FLASH_ATTN                   | FLASH_ATTN (default)         | FlashInfer TRT-LLM                |
 | **AllReduce backend**    | FlashInfer TRTLLM            | FlashInfer TRTLLM (default)   | FlashInfer TRTLLM            | FlashInfer TRTLLM (default)  | FlashInfer TRT-LLM                |
 | **All2All backend**      | DeepEP high-throughput       | FlashInfer NVLink one-sided   | DeepEP low-latency           | DeepEP high-throughput       | DeepEP low-latency (configured)   |
-| **Routing**              | KV-aware                     | KV-aware                      | KV-aware                     | KV-aware                     | KV router (events off)            |
+| **Routing**              | KV-aware                     | KV-aware                      | KV-aware                     | KV-aware                     | KV router (prefix prediction)     |
 | **Speculative decoding** | MTP (DL=3)                   | MTP (DL=3)                    | MTP (DL=3)                   | MTP (DL=3)                   | BF16 MTPv2 (DL=3)                 |
 
 ## Supported features
@@ -35,7 +35,9 @@ Use the [GB300 agentic profile](#gb300-agentic-deployment) for two ARM64 nodes w
 
 ## GB300 Agentic Deployment
 
-This [aggregated deployment](vllm/agg-gb300-agentic/deploy.yaml) runs Dynamo 1.8.0 with vLLM 0.35.0. Each of the two workers uses tensor parallelism across four GPUs (TP4) and expert parallelism. The manifest requests `deepep_low_latency` for all-to-all communication. The reference run used a single data-parallel rank per worker, so the results do not establish a DeepEP speedup. The NVFP4 target verifies up to three speculative tokens from the separate [BF16 MTPv2 head](https://huggingface.co/nvidia/Nemotron-3-Super-120B-A12B-BF16-MTPv2). Workers use FP8 KV cache and a 262,144-token context. The frontend uses the KV router. Workers cache prefixes locally with KV event publication off.
+This [aggregated deployment](vllm/agg-gb300-agentic/deploy.yaml) runs Dynamo 1.8.0 with vLLM 0.35.0. Each of the two workers uses tensor parallelism across four GPUs (TP4) and expert parallelism. The manifest requests `deepep_low_latency` for all-to-all communication. The reference run used a single data-parallel rank per worker, so the results do not establish a DeepEP speedup. The NVFP4 target verifies up to three speculative tokens from the separate [BF16 MTPv2 head](https://huggingface.co/nvidia/Nemotron-3-Super-120B-A12B-BF16-MTPv2). Workers use FP8 KV cache and a 262,144-token context.
+
+Workers cache prefixes locally without publishing KV events. The frontend sets `DYN_ROUTER_USE_KV_EVENTS=false` so the KV router predicts prefix overlap from its routing decisions. To reproduce the [reference run](#performance-results), remove this environment variable from the frontend before deploying.
 
 ### Prerequisites
 
@@ -64,7 +66,7 @@ kubectl wait -n "$NAMESPACE" --for=condition=Ready dgd/nemotron-3-super-gb300-ag
 bash "$BASE/gb300.sh" smoke
 ```
 
-The smoke test forwards the operator's frontend Service to a free local port, checks model discovery and requests a chat completion. Confirm the response contains an answer before running the [agentic replay](perf/README.md#gb300-agentic-replay). Allow time for cold compilation and graph capture on both workers. The deployment disables the vLLM Omni Quack FP8 override to avoid tuning each new prompt shape during requests.
+The smoke test forwards the operator's frontend Service to a free local port, waits up to 600 seconds for the expected model ID in `/v1/models` and requests a chat completion. Confirm the response contains an answer before running the [agentic replay](perf/README.md#gb300-agentic-replay). Allow time for cold compilation and graph capture on both workers. The deployment disables the vLLM Omni Quack FP8 override to avoid tuning each new prompt shape during requests.
 
 ## B200 and H200 Prerequisites
 
@@ -154,7 +156,7 @@ See [`perf/README.md`](perf/README.md) for the full benchmark workflow — stagi
 | Agentic (15% subset) | H200 | 2                    | 128         | 62.94             | 851.0                   |
 | Agentic (15% subset) | GB300 | 2                   | 192         | 69.00             | 1698.86                 |
 
-On GB300, median time to first token was 243.24 ms across 3,411 successful requests. Another 130 requests exceeded the context limit. See [GB300 benchmark details](perf/README.md#gb300-agentic-replay) for measurement conditions and error counts.
+The GB300 run used the default frontend KV event setting. It measured 243.24 ms median time to first token across 3,411 successful requests. Another 130 requests exceeded the context limit. See [GB300 benchmark details](perf/README.md#gb300-agentic-replay) for measurement conditions and error counts.
 
 ## Spec-dec toggle (B200)
 

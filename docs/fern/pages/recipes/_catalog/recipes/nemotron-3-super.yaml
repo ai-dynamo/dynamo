@@ -146,7 +146,7 @@ targets:
     asset: recipes/nemotron-3-super/perf/gb300-agentic.yaml
   expected_performance:
     available: true
-    summary: 243.24 ms TTFT p50, 69.00 tok/s/user p50, 1,698.86 output tok/s/GPU at concurrency 192, 3,411 successes and 130 context rejections
+    summary: 243.24 ms TTFT p50, 69.00 tok/s/user p50, 1,698.86 output tok/s/GPU at concurrency 192 with the default frontend KV event setting, 3,411 successes and 130 context rejections
 related_benchmarks: []
 maintainer: null
 gaps:

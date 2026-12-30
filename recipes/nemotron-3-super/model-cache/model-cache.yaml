@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Shared model cache for the Nemotron-3-Super checkpoints
-# (NVFP4 for B200, FP8 for H200).
-# Weights are stored in the default HF cache layout (HF_HOME=/model-cache);
-# workers keep --model as the HF ID and resolve weights from this cache.
+# Shared Hugging Face cache for Nemotron-3-Super (HF_HOME=/model-cache).
+# B200 (NVFP4) and H200 (FP8) mount the root of the claim.
+# GB300 mounts the gb300-mtpv2/ subdirectory at the same path for both
+# the NVFP4 target and the separate BF16 MTPv2 head.
 #
 # Edit storageClassName to match your cluster:
 #   kubectl get storageclass
