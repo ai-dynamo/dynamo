@@ -179,9 +179,11 @@ async def worker(runtime: DistributedRuntime, engine, *, register_shutdown):
 ```
 
 Call `await worker(engine)`. When the worker returns, raises, or is cancelled,
-the decorator requests runtime shutdown if no signal has done so. It then
-runs callbacks in reverse order, awaiting `flush()` before calling `close()`.
-If a callback fails, the decorator logs the exception and runs the rest.
+the decorator requests runtime shutdown if no signal has done so. It waits for
+graceful endpoints to drain or for the [runtime shutdown deadline](../../knowledge-base/concepts/fault-tolerance/graceful-shutdown-architecture.md#endpoint-draining)
+to expire. It then runs callbacks in reverse order, awaiting `flush()` before
+calling `close()`. If a callback fails, the decorator logs the exception and
+runs the rest.
 
 ## Migrate Ongoing Requests
 

@@ -5,6 +5,7 @@
 
 import asyncio
 import inspect
+import logging
 import signal
 from collections.abc import Callable
 from types import SimpleNamespace
@@ -63,11 +64,10 @@ def test_register_shutdown_is_opt_in():
     assert option.default is False
 
 
-@pytest.mark.parametrize("options", [{}, {"register_shutdown": False}])
-async def test_default_preserves_caller_arguments(worker_runtime, options):
+async def test_default_preserves_caller_arguments(worker_runtime):
     runtime, handlers = worker_runtime
 
-    @dynamo_worker(**options)
+    @dynamo_worker()
     async def worker(rt, config, **kwargs):
         assert not handlers
         assert rt is runtime
@@ -104,6 +104,7 @@ async def test_signal_requests_shutdown_once(worker_runtime, first):
     "failure", [None, ValueError("worker"), asyncio.CancelledError()]
 )
 async def test_hooks_unwind_on_worker_exit(worker_runtime, failure, caplog):
+    caplog.set_level(logging.ERROR, logger="dynamo.runtime")
     runtime, handlers = worker_runtime
     events: list[str] = []
     runtime.shutdown.side_effect = lambda: events.append("shutdown")
@@ -140,6 +141,44 @@ async def test_hooks_unwind_on_worker_exit(worker_runtime, failure, caplog):
     assert "failed async hook" in caplog.text
     assert not handlers
     runtime.shutdown.assert_called_once_with()
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize(
+    "failure", [None, ValueError("worker"), asyncio.CancelledError("first")]
+)
+async def test_cancellation_during_drain(worker_runtime, failure):
+    runtime, _ = worker_runtime
+    draining = asyncio.Event()
+    release = asyncio.Event()
+    events: list[str] = []
+
+    async def drain():
+        draining.set()
+        await release.wait()
+        events.append("drained")
+
+    runtime._wait_for_endpoint_drain = drain
+
+    @dynamo_worker(register_shutdown=True)
+    async def worker(rt, *, register_shutdown):
+        register_shutdown(lambda: events.append("close"))
+        if failure is not None:
+            raise failure
+
+    task = asyncio.create_task(worker())
+    await draining.wait()
+    runtime.shutdown.assert_called_once_with()
+    task.cancel("during drain")
+    release.set()
+
+    with pytest.raises(type(failure) if failure else asyncio.CancelledError) as raised:
+        await task
+    if failure is None:
+        assert raised.value.args == ("during drain",)
+    else:
+        assert raised.value is failure
+    assert events == ["drained", "close"]
 
 
 async def test_hooks_are_scoped_to_one_invocation(worker_runtime):

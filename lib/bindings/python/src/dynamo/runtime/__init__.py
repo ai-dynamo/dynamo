@@ -55,6 +55,21 @@ async def _worker_shutdown(
     def register(callback: _ShutdownHook) -> None:
         stack.push_async_callback(_run_shutdown_hook, callback)
 
+    async def drain(exc_type, _exc, _tb) -> None:
+        # Cancelling serve_endpoint() drops the Python waiter, not the endpoint.
+        # A further cancellation must not release resources while it drains.
+        pending = asyncio.create_task(
+            _run_shutdown_hook(runtime._wait_for_endpoint_drain)
+        )
+        cancelled = None
+        while not pending.done():
+            try:
+                await asyncio.shield(pending)
+            except asyncio.CancelledError as error:
+                cancelled = error
+        if cancelled is not None and exc_type is None:
+            raise cancelled
+
     async with AsyncExitStack() as stack:
         try:
             for sig in (signal.SIGINT, signal.SIGTERM):
@@ -67,6 +82,9 @@ async def _worker_shutdown(
             yield register
         finally:
             shutdown()
+            # Older extensions lack this method. Push last so it runs before hooks.
+            if hasattr(runtime, "_wait_for_endpoint_drain"):
+                stack.push_async_exit(drain)
 
 
 def dynamo_worker(
@@ -78,7 +96,8 @@ def dynamo_worker(
     With ``register_shutdown=True``, a worker can add ``*, register_shutdown``
     to its signature and call ``register_shutdown(callback)`` for each
     zero-argument cleanup function. When the worker exits, the decorator
-    requests runtime shutdown, then runs callbacks in reverse order.
+    requests runtime shutdown and waits for graceful endpoints to drain or
+    the runtime deadline to expire. It then runs callbacks in reverse order.
     It awaits awaitable results and logs callback exceptions.
 
     Args:

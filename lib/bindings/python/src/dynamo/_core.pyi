@@ -146,9 +146,11 @@ class DistributedRuntime:
         ...
 
     def shutdown(self) -> None:
-        """
-        Shutdown the runtime by triggering the cancellation token
-        """
+        """Request shutdown without waiting for graceful endpoints to drain."""
+        ...
+
+    def _wait_for_endpoint_drain(self) -> asyncio.Future[None]:
+        """Wait for shutdown's endpoint drain to finish or reach its deadline."""
         ...
 
     @property
