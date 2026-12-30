@@ -1202,7 +1202,7 @@ impl HostPool {
         connect_limiter: &tokio::sync::Semaphore,
     ) -> Result<Arc<TcpConnection>> {
         // --- Phase A: lock LRU, prune, decide, build snapshot, unlock ---
-        let (need_connect, new_snap) = {
+        let need_connect = {
             let mut lru = self.lru.lock();
 
             // Prune unhealthy (evicted Arcs stay alive for in-flight holders)
@@ -1215,14 +1215,10 @@ impl HostPool {
                 lru.pop(&k);
             }
 
-            let snap: Vec<Arc<TcpConnection>> = lru.iter().map(|(_, c)| c.clone()).collect();
-            let grow = Self::should_grow(&snap, self.max_connections);
-            (grow, snap)
+            let snap = self.publish_snapshot(&lru);
+            Self::should_grow(&snap, self.max_connections)
         };
         // LRU lock released here
-
-        // Atomic snapshot update (no RwLock!)
-        self.snapshot.store(Arc::new(new_snap.clone()));
 
         // Re-check the snapshot for a usable connection. When need_connect
         // is true, require available_capacity() > 0 to avoid returning a
@@ -1313,10 +1309,7 @@ impl HostPool {
                             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
                             lru.put(id, new_conn.clone());
 
-                            let snap: Vec<Arc<TcpConnection>> =
-                                lru.iter().map(|(_, c)| c.clone()).collect();
-                            drop(lru);
-                            self.snapshot.store(Arc::new(snap));
+                            self.publish_snapshot(&lru);
                         }
 
                         self.connect_notify.notify_waiters();
@@ -1412,9 +1405,19 @@ impl HostPool {
             .map(|(&id, _)| id);
         if let Some(id) = id {
             lru.pop(&id);
-            let snap = lru.iter().map(|(_, c)| c.clone()).collect();
-            self.snapshot.store(Arc::new(snap));
+            self.publish_snapshot(&lru);
         }
+    }
+
+    /// Called with the LRU locked, so that an older snapshot cannot replace a newer one
+    /// and keep a retired connection open.
+    fn publish_snapshot(
+        &self,
+        lru: &LruCache<u64, Arc<TcpConnection>>,
+    ) -> Arc<Vec<Arc<TcpConnection>>> {
+        let snap = Arc::new(lru.iter().map(|(_, c)| c.clone()).collect());
+        self.snapshot.store(Arc::clone(&snap));
+        snap
     }
 
     fn record_dial(&self, failed: bool) {
@@ -3007,7 +3010,7 @@ mod tests {
     async fn silent_connection_is_replaced_but_its_inflight_request_finishes() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let client = client_with_timeout(Duration::from_millis(500));
+        let mut client = client_with_timeout(Duration::from_millis(500));
 
         // This request has no deadline of its own, like one sent just before the timeout below.
         let silent = client.pool.get_connection(addr).await.unwrap();
@@ -3020,15 +3023,20 @@ mod tests {
         });
         assert!(read_request_frame(&mut silent_peer).await);
 
-        let send = || client.send_request(format!("{addr}/test"), Bytes::from("x"), Headers::new());
-        let err = send().await.unwrap_err();
+        let err = client
+            .send_request(format!("{addr}/test"), Bytes::from("x"), Headers::new())
+            .await
+            .unwrap_err();
         assert!(match_error_chain(
             err.as_ref(),
             &[ErrorType::ConnectionTimeout],
             &[]
         ));
 
-        let (next, _) = tokio::join!(send(), async {
+        // Only the silent connection should run into the deadline, even on a slow machine.
+        client.config.request_timeout = Duration::from_secs(5);
+        let send = client.send_request(format!("{addr}/test"), Bytes::from("x"), Headers::new());
+        let (next, _) = tokio::join!(send, async {
             let (mut peer, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
                 .await
                 .expect("the next request should dial a new connection")
