@@ -1,0 +1,97 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Fills the shared volume: downloads Qwen2.5-7B-Instruct at a pinned revision
+# and writes GSM8K in verl's parquet format with the preprocessing script of the
+# verl checkout in the trainer image. No GPU needed. Each step writes a
+# .complete marker, so a rerun skips finished work. Set the model and dataset paths in the
+# environment. Limit envsubst to the trainer image and storage class.
+#
+# The first Pod that mounts a zonal ReadWriteOnce volume fixes its zone. Run
+# this Job in the zone of the GPU nodes, for example with their node selector
+# and tolerations, so that the RayJob can mount the volume afterwards.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: verl-dynamo-prepare
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      enableServiceLinks: false
+      # The trainer image is linux/amd64 only.
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      securityContext:
+        runAsUser: 1000
+        runAsNonRoot: true
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      containers:
+        - name: prepare
+          image: ${VERL_TRAINER_IMAGE}
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              if [ ! -f "${MODEL_DIR}/.complete" ]; then
+                python3 -c 'import sys; from huggingface_hub import snapshot_download; snapshot_download(sys.argv[1], revision=sys.argv[3], local_dir=sys.argv[2], allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model"])' \
+                  "${MODEL_ID}" "${MODEL_DIR}" "${MODEL_REVISION}"
+                touch "${MODEL_DIR}/.complete"
+              fi
+              if [ ! -f "${DATASET_DIR}/.complete" ]; then
+                mkdir -p "${DATASET_DIR}"
+                python3 /opt/verl/examples/data_preprocess/gsm8k.py --local_save_dir "${DATASET_DIR}"
+                touch "${DATASET_DIR}/.complete"
+              fi
+              mkdir -p /data/runs
+              ls -l "${MODEL_DIR}" "${DATASET_DIR}"
+          env:
+            - name: MODEL_ID
+              value: Qwen/Qwen2.5-7B-Instruct
+            - name: MODEL_REVISION
+              value: a09a35458c702b33eeacc393d103063234e8bc28
+            - name: MODEL_DIR
+              value: /data/models/Qwen2.5-7B-Instruct
+            - name: DATASET_DIR
+              value: /data/gsm8k
+            # Keep Arrow's temporary files off shared volumes such as Azure Files.
+            - name: HF_DATASETS_CACHE
+              value: /tmp/hf-datasets-cache
+            - name: HF_HOME
+              value: /data/hf-home
+            # gsm8k.py imports verl; this Job does not need the Dynamo rollout backend.
+            - name: VERL_USE_EXTERNAL_MODULES
+              value: ""
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token-secret
+                  key: HF_TOKEN
+                  optional: true
+          resources:
+            requests:
+              cpu: "4"
+              memory: 16Gi
+            limits:
+              memory: 16Gi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: verl-dynamo-data

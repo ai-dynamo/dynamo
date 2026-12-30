@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Shared volume for the verl example. Layout after prepare-job.yaml and a run:
+#   /data/models/Qwen2.5-7B-Instruct  model
+#   /data/gsm8k                       train.parquet and test.parquet in verl's format
+#   /data/hf-home                     Hugging Face cache
+#   /data/runs/verl-grpo              Hydra run directory, checkpoints, Dynamo logs,
+#                                     rollout and validation dumps
+#
+# The example runs on one node, so ReadWriteOnce is enough. A run with Ray
+# worker Pods on more nodes needs a ReadWriteMany volume that every Pod mounts.
+# Saved checkpoints of the 7B actor with optimizer state need much more space.
+# Where the disk size sets its throughput, as with Azure Premium SSD, a larger
+# request loads the model faster: the validated run used 512Gi (P20, 150 MB/s)
+# for about 20 GiB of data.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: verl-dynamo-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: ${STORAGE_CLASS}
+  resources:
+    requests:
+      storage: 100Gi
