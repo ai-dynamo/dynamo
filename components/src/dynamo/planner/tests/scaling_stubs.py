@@ -15,10 +15,6 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Collection, Optional, Union
 
-from dynamo.common.forward_pass_metrics import (
-    ForwardPassMetrics,
-    ScheduledRequestMetrics,
-)
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.perf_model.ais_adapter import PlannerEngineCapacity
 from dynamo.planner.core.state_machine import PlannerScalingState
@@ -30,6 +26,10 @@ from dynamo.planner.core.types import (
     TrafficObservation,
     WorkerCapabilities,
     WorkerCounts,
+)
+from dynamo.planner.forward_pass_metrics import (
+    ForwardPassMetrics,
+    ScheduledRequestMetrics,
 )
 
 UP = "up"

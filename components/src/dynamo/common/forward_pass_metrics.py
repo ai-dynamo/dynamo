@@ -30,6 +30,9 @@ registration automatically.
 See ``dynamo.common.recv_forward_pass_metrics`` for a standalone
 consumer example.
 
+The planner decodes with its own copy of these structs,
+``dynamo.planner.forward_pass_metrics``. Change the two together.
+
 TODO: add metrics for TrtLLM/SGLang
 TODO: planner consuming these metrics instead of frontend/router metrics
 """

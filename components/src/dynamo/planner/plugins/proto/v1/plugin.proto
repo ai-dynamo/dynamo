@@ -324,7 +324,7 @@ message TrafficMetrics
 // Mirrors FpmObservations (types.py).
 //
 // Wire format: each map value is a msgspec/msgpack-encoded
-// ForwardPassMetrics record (see ``dynamo.common.forward_pass_metrics``).
+// ForwardPassMetrics record (see ``dynamo.planner.forward_pass_metrics``).
 // Cross-language plugins decode via any standard msgpack library (Go's
 // vmihailenco/msgpack, Rust's rmp-serde, JS @msgpack/msgpack, etc.) plus
 // knowledge of the ForwardPassMetrics struct layout.

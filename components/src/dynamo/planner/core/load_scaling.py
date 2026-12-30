@@ -19,7 +19,7 @@ from dynamo.planner.core.request_flow import RequestFlowTracker
 from dynamo.planner.core.types import FpmObservations, ScalingDecision
 
 if TYPE_CHECKING:
-    from dynamo.common.forward_pass_metrics import ForwardPassMetrics
+    from dynamo.planner.forward_pass_metrics import ForwardPassMetrics
 
 logger = logging.getLogger(__name__)
 

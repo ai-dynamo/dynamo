@@ -22,13 +22,16 @@ import logging
 import secrets
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 import numpy as np
 
 from dynamo.common.ais_perf_model import save_tuned_state_snapshot
-from dynamo.common.forward_pass_metrics import FPM_VERSION, ForwardPassMetrics
+from dynamo.common.forward_pass_metrics import FPM_VERSION
+
+if TYPE_CHECKING:
+    from dynamo.planner.forward_pass_metrics import ForwardPassMetrics
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +40,7 @@ DOCUMENT_NAME = "ais_perf_model.json"
 _UNKNOWN = "unknown"
 
 
-def _iterations(fpms: list[ForwardPassMetrics]) -> list[list[dict[str, Any]]]:
+def _iterations(fpms: "list[ForwardPassMetrics]") -> list[list[dict[str, Any]]]:
     """Return one single-rank forward pass per measured point."""
     iterations = []
     for fpm in fpms:

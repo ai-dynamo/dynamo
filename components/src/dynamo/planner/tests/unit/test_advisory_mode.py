@@ -42,10 +42,6 @@ def _stub_heavy_deps():
             "FpmEventSubscriber": MagicMock,
             "FpmEventRelay": MagicMock,
         },
-        "dynamo.common.forward_pass_metrics": {
-            "ForwardPassMetrics": MagicMock,
-            "ScheduledRequestMetrics": MagicMock,
-        },
     }
     mp = pytest.MonkeyPatch()
     for name, attrs in stubs.items():

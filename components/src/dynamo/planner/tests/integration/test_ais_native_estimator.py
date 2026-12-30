@@ -8,14 +8,14 @@ from __future__ import annotations
 import pytest
 from aisim_core.sdk.engine import compile_engine
 
-from dynamo.common.forward_pass_metrics import (
+from dynamo.planner.config.planner_config import AISPerfModelSpec, PlannerConfig
+from dynamo.planner.core.perf_model.ais_adapter import PlannerEnginePerfModel
+from dynamo.planner.core.types import EngineCapabilities
+from dynamo.planner.forward_pass_metrics import (
     ForwardPassMetrics,
     QueuedRequestMetrics,
     ScheduledRequestMetrics,
 )
-from dynamo.planner.config.planner_config import AISPerfModelSpec, PlannerConfig
-from dynamo.planner.core.perf_model.ais_adapter import PlannerEnginePerfModel
-from dynamo.planner.core.types import EngineCapabilities
 
 pytestmark = [
     pytest.mark.aiconfigurator,

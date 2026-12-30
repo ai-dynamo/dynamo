@@ -53,11 +53,6 @@ from typing import Any, Literal, Optional
 
 import msgspec
 
-from dynamo.common.forward_pass_metrics import (
-    ForwardPassMetrics,
-    QueuedRequestMetrics,
-    ScheduledRequestMetrics,
-)
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.engine_protocol import (
     EngineProtocol,
@@ -75,6 +70,11 @@ from dynamo.planner.core.types import (
     TrafficObservation,
     WorkerCapabilities,
     WorkerCounts,
+)
+from dynamo.planner.forward_pass_metrics import (
+    ForwardPassMetrics,
+    QueuedRequestMetrics,
+    ScheduledRequestMetrics,
 )
 from dynamo.planner.monitoring.diagnostics_recorder import DiagnosticsRecorder
 from dynamo.planner.offline.replay_signals import ReplaySignalFeeder

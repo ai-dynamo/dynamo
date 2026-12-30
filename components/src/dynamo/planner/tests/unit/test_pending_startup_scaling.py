@@ -11,10 +11,6 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from kubernetes import client
 
-from dynamo.common.forward_pass_metrics import (
-    ForwardPassMetrics,
-    ScheduledRequestMetrics,
-)
 from dynamo.planner.config.defaults import SubComponentType, TargetReplica
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.connectors.clients.kubernetes_api import KubernetesAPI
@@ -29,6 +25,10 @@ from dynamo.planner.core.types import (
     WorkerCounts,
 )
 from dynamo.planner.environment.base import PlannerEnvironmentImpl
+from dynamo.planner.forward_pass_metrics import (
+    ForwardPassMetrics,
+    ScheduledRequestMetrics,
+)
 from dynamo.planner.plugins.builtins.observe import EnvironmentObservePlugin
 from dynamo.planner.plugins.clock import VirtualClock
 from dynamo.planner.plugins.merge.types import ComponentKey

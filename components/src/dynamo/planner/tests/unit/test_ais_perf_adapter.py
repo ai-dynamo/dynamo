@@ -10,7 +10,7 @@ import pytest
 from aisim_core.data.fetch import HfTransport
 
 try:
-    from dynamo.common.forward_pass_metrics import (
+    from dynamo.planner.forward_pass_metrics import (
         ForwardPassMetrics,
         QueuedRequestMetrics,
         ScheduledRequestMetrics,

@@ -7,8 +7,6 @@ import json
 import logging
 from typing import Optional
 
-from dynamo.common.forward_pass_metrics import ForwardPassMetrics
-from dynamo.common.forward_pass_metrics import decode as decode_fpm
 from dynamo.planner.config.defaults import SubComponentType
 from dynamo.planner.connectors.base import WorkerInfoProvider
 from dynamo.planner.connectors.mdc import MdcEntry, select_entry, worker_info_from_mdc
@@ -19,6 +17,8 @@ from dynamo.planner.environment.interface import (
 )
 from dynamo.planner.environment.metrics_provider.interface import FpmMetricsProvider
 from dynamo.planner.environment.state import DeploymentState
+from dynamo.planner.forward_pass_metrics import ForwardPassMetrics
+from dynamo.planner.forward_pass_metrics import decode as decode_fpm
 from dynamo.planner.monitoring.worker_info import (
     WorkerInfo,
     build_worker_info_from_defaults,

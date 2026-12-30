@@ -19,12 +19,12 @@ from typing import Optional
 
 import numpy as np
 
-from dynamo.common.forward_pass_metrics import (
+from dynamo.planner.config.aic_interpolation_spec import AICInterpolationSpec
+from dynamo.planner.config.defaults import SubComponentType
+from dynamo.planner.forward_pass_metrics import (
     ForwardPassMetrics,
     ScheduledRequestMetrics,
 )
-from dynamo.planner.config.aic_interpolation_spec import AICInterpolationSpec
-from dynamo.planner.config.defaults import SubComponentType
 from dynamo.planner.monitoring.worker_info import WorkerInfo
 
 logger = logging.getLogger(__name__)

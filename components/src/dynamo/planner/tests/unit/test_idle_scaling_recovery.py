@@ -5,10 +5,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from dynamo.common.forward_pass_metrics import (
-    ForwardPassMetrics,
-    ScheduledRequestMetrics,
-)
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.state_machine import PlannerScalingState
 from dynamo.planner.core.types import (
@@ -17,6 +13,10 @@ from dynamo.planner.core.types import (
     TrafficObservation,
     WorkerCapabilities,
     WorkerCounts,
+)
+from dynamo.planner.forward_pass_metrics import (
+    ForwardPassMetrics,
+    ScheduledRequestMetrics,
 )
 
 pytestmark = [

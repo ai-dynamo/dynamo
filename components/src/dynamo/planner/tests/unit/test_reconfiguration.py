@@ -12,7 +12,6 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from dynamo.common.forward_pass_metrics import ForwardPassMetrics, QueuedRequestMetrics
 from dynamo.planner import reconfiguration
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.engine_protocol import (
@@ -34,6 +33,7 @@ from dynamo.planner.core.types import (
 from dynamo.planner.environment.metrics_provider.runtime_provider import (
     RuntimeFpmProvider,
 )
+from dynamo.planner.forward_pass_metrics import ForwardPassMetrics, QueuedRequestMetrics
 from dynamo.planner.plugins.builtins.local_planner import BuiltinLoadPredict
 from dynamo.planner.plugins.clock import VirtualClock
 from dynamo.planner.plugins.orchestrator.engine_adapter import OrchestratorEngineAdapter

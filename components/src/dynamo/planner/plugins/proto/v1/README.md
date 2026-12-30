@@ -230,7 +230,7 @@ is higher priority than authority override.
 
 `FpmData.prefill_engines` / `decode_engines` are `map<string, bytes>`. Each
 value is a **msgspec/msgpack-encoded** `ForwardPassMetrics` record (see
-`dynamo.common.forward_pass_metrics`). Wire format is standard msgpack, so
+`dynamo.planner.forward_pass_metrics`). Wire format is standard msgpack, so
 cross-language plugins decode with any msgpack library (Go's
 vmihailenco/msgpack, Rust's rmp-serde, JS @msgpack/msgpack, etc.) plus
 knowledge of the `ForwardPassMetrics` struct layout.

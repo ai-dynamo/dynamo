@@ -8,8 +8,6 @@ from __future__ import annotations
 import logging
 import math
 
-from dynamo.common.forward_pass_metrics import ForwardPassMetrics
-from dynamo.common.forward_pass_metrics import decode as decode_fpm
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.load.predictors import LOAD_PREDICTORS
 from dynamo.planner.core.state_machine import (
@@ -22,6 +20,8 @@ from dynamo.planner.core.types import (
     TrafficObservation,
     WorkerCapabilities,
 )
+from dynamo.planner.forward_pass_metrics import ForwardPassMetrics
+from dynamo.planner.forward_pass_metrics import decode as decode_fpm
 from dynamo.planner.plugins.types import (
     AcceptResult,
     ComponentTarget,

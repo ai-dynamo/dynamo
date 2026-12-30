@@ -33,12 +33,12 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Iterable, Literal, Optional
 
 if TYPE_CHECKING:
-    from dynamo.common.forward_pass_metrics import ForwardPassMetrics
     from dynamo.planner.core.types import (
         FpmObservations,
         WorkerCapabilities,
         WorkerCounts,
     )
+    from dynamo.planner.forward_pass_metrics import ForwardPassMetrics
 
 Pool = Literal["prefill", "decode", "all"]
 Role = Literal["prefill", "decode"]
