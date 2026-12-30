@@ -90,8 +90,8 @@ Gateway topology.
 </ParamField>
 
 <ParamField path="DYN_USE_KV_EVENTS" type="boolean" default="true">
-  Enables worker-published KV event consumption in the EPP router. When `false`, the router relies on
-  predicted local state instead of precise worker cache events.
+  Enables worker-published KV event consumption in the EPP router. When `false`, repeated prompts get
+  no cache credit, because the EPP does not record its own routing decisions to predict cache state.
 </ParamField>
 
 <ParamField path="DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT" type="number" default="1.0">
