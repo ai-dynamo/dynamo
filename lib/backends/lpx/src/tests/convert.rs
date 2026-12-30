@@ -11,7 +11,7 @@ use crate::convert::{ResponseState, build_generate_request, build_handoff_cleanu
 use crate::pb;
 
 fn build(request: &PreprocessedRequest) -> Result<pb::GenerateRequest, DynamoError> {
-    build_generate_request(request, "request-1", &discovered(AGG))
+    build_generate_request(&mut request.clone(), "request-1", &discovered(AGG))
 }
 
 #[test]
@@ -36,17 +36,26 @@ fn choices_require_explicit_engine_support_and_keep_the_output_budget() {
     };
     let choice = pb::GuidedDecodingMode::Choice;
     for unsupported in [
-        discovered(AGG),
         engine(None, choice),
         engine(Some(false), choice),
         engine(Some(true), pb::GuidedDecodingMode::Regex),
     ] {
-        assert!(build_generate_request(&request, "test", &unsupported).is_err());
+        assert!(build_generate_request(&mut request.clone(), "test", &unsupported).is_err());
     }
     let supported = engine(Some(true), choice);
-    let send = |request: &PreprocessedRequest| build_generate_request(request, "test", &supported);
+    let send = |request: &PreprocessedRequest| {
+        build_generate_request(&mut request.clone(), "test", &supported)
+    };
+    let sent = send(&request).expect("supported choice");
     assert_eq!(
-        send(&request).expect("supported choice").guided,
+        sent.input,
+        Some(pb::generate_request::Input::TokenIds(pb::TokenIds {
+            ids: request.token_ids.as_ref().clone()
+        }))
+    );
+    assert_eq!(sent.stopping.expect("stopping").max_tokens, Some(1));
+    assert_eq!(
+        sent.guided,
         Some(pb::GuidedDecoding {
             guide: Some(pb::guided_decoding::Guide::Choice(pb::ChoiceConstraint {
                 choices
@@ -168,7 +177,7 @@ fn sent_max_tokens(len: usize, max_tokens: Option<u32>) -> Option<u32> {
     let mut request = request();
     request.token_ids = std::sync::Arc::new(vec![1; len]);
     request.stop_conditions.max_tokens = max_tokens;
-    build_generate_request(&request, "request-1", &engine)
+    build_generate_request(&mut request.clone(), "request-1", &engine)
         .expect("accepted")
         .stopping
         .expect("stopping")
@@ -883,9 +892,9 @@ fn each_guide_requires_its_own_advertised_mode() {
         options.backend = Some("llguidance".into());
         request.sampling_options.guided_decoding = Some(options);
         engine.guided_modes = vec![Mode::Choice as i32];
-        assert!(build_generate_request(&request, "test", &engine).is_err());
+        assert!(build_generate_request(&mut request.clone(), "test", &engine).is_err());
         engine.guided_modes = vec![mode as i32];
-        let guided = build_generate_request(&request, "test", &engine)
+        let guided = build_generate_request(&mut request.clone(), "test", &engine)
             .expect("advertised guide")
             .guided
             .expect("advertised guide");
@@ -897,11 +906,24 @@ fn each_guide_requires_its_own_advertised_mode() {
         json: Some(object.clone()),
         ..Default::default()
     });
-    let guided = build_generate_request(&request, "test", &engine)
+    let guided = build_generate_request(&mut request.clone(), "test", &engine)
         .expect("advertised guide")
         .guided
         .expect("advertised guide");
     assert_eq!(guided.guide, Some(Guide::JsonSchema(object.to_string())));
+    let required = json!({"type":"object","required":["answer"]});
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(required.clone()),
+        ..Default::default()
+    });
+    engine.guided_modes = vec![Mode::JsonObject as i32];
+    assert!(build_generate_request(&mut request.clone(), "test", &engine).is_err());
+    engine.guided_modes.push(Mode::JsonSchema as i32);
+    let sent = build_generate_request(&mut request, "test", &engine).expect("full schema");
+    assert_eq!(
+        sent.guided.expect("guide").guide,
+        Some(Guide::JsonSchema(required.to_string()))
+    );
     for opts in [
         GuidedDecodingOptions {
             backend: Some("llguidance".into()),
@@ -919,6 +941,6 @@ fn each_guide_requires_its_own_advertised_mode() {
         },
     ] {
         request.sampling_options.guided_decoding = Some(opts);
-        assert!(build_generate_request(&request, "test", &engine).is_err());
+        assert!(build_generate_request(&mut request.clone(), "test", &engine).is_err());
     }
 }

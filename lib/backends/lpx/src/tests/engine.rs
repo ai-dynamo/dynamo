@@ -256,9 +256,12 @@ async fn a_rejected_decode_leg_returns_its_error_when_cleanup_dispatch_times_out
     let context = dynamo_backend_common::testing::mock_context();
     let mut request = decode_request();
     request.output_options.logprobs = Some(1);
-    let expected_error =
-        crate::convert::build_generate_request(&request, context.id(), &discovered(DECODE))
-            .expect_err("logprobs are unsupported");
+    let expected_error = crate::convert::build_generate_request(
+        &mut request.clone(),
+        context.id(),
+        &discovered(DECODE),
+    )
+    .expect_err("logprobs are unsupported");
 
     tokio::time::pause();
     let dispatch = open(&engine, request, context);

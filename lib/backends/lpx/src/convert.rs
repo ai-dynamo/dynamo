@@ -4,13 +4,9 @@
 //! Conversion between Dynamo's `PreprocessedRequest` / `LLMEngineOutput` and
 //! the LPX engines' OpenEngine (`openengine.v1`) messages.
 //!
-//! The sidecar forwards every field a client set that OpenEngine can express
-//! and lets the engine decide what it supports; the engine's rejection
-//! reaches the client as a 4xx. The LPU-only engine accepts and ignores
-//! sampling penalties rather than rejecting them. The sidecar rejects a field
-//! itself only when OpenEngine has no place for it, when dropping it would
-//! silently change the request's meaning, or when the response could not
-//! carry the result back.
+//! Check the advertised mode before sending a guide. Reject options that
+//! cannot be represented or returned to the caller. For other options the
+//! engine reports its own errors through OpenEngine.
 
 use tonic_v14 as tonic;
 
@@ -31,12 +27,13 @@ use crate::model::{DiscoveredEngine, engine_label};
 use crate::pb;
 
 pub(crate) fn build_generate_request(
-    request: &PreprocessedRequest,
+    request: &mut PreprocessedRequest,
     request_id: &str,
     engine: &DiscoveredEngine,
 ) -> Result<pb::GenerateRequest, DynamoError> {
     let cache_salt = cache_salt(request, engine)?;
     validate_request(request)?;
+    let guided = guided_decoding(request, engine)?;
 
     let sampling = &request.sampling_options;
     let stop = &request.stop_conditions;
@@ -83,7 +80,7 @@ pub(crate) fn build_generate_request(
         // Logprobs are rejected in `validate_request`.
         response: None,
         kv,
-        guided: guided_decoding(request, engine)?,
+        guided,
         media: Vec::new(),
         lora_name: request
             .routing
@@ -227,43 +224,48 @@ fn cache_salt(
 }
 
 fn guided_decoding(
-    request: &PreprocessedRequest,
+    request: &mut PreprocessedRequest,
     engine: &DiscoveredEngine,
 ) -> Result<Option<pb::GuidedDecoding>, DynamoError> {
-    let Some(guided) = &request.sampling_options.guided_decoding else {
-        return Ok(None);
-    };
     use pb::GuidedDecodingMode as Mode;
     use pb::guided_decoding::Guide;
 
+    let Some(guided) = request.sampling_options.guided_decoding.take() else {
+        return Ok(None);
+    };
     if guided.whitespace_pattern.is_some() {
         return Err(invalid_argument(
             "guided decoding whitespace_pattern has no OpenEngine field",
         ));
     }
-    let backend = guided.backend.as_deref().unwrap_or_default();
-    if !matches!(backend, "" | "llguidance") {
+    if !matches!(guided.backend.as_deref(), None | Some("" | "llguidance")) {
         return Err(invalid_argument("unsupported guided decoding backend"));
     }
     let advertised = |mode: Mode| engine.guided_modes.contains(&(mode as i32));
-    let (mode, guide) = match (
-        &guided.choice,
-        &guided.json,
-        &guided.regex,
-        &guided.grammar,
-        &guided.structural_tag,
+    let require = |mode: Mode| {
+        if advertised(mode) {
+            Ok(())
+        } else {
+            Err(invalid_argument(format!(
+                "engine does not advertise guided decoding mode {}",
+                mode.as_str_name()
+            )))
+        }
+    };
+    let guide = match (
+        guided.choice,
+        guided.json,
+        guided.regex,
+        guided.grammar,
+        guided.structural_tag,
     ) {
         (None, None, None, None, None) if guided.backend.is_none() => return Ok(None),
         (Some(choices), None, None, None, None) => {
+            require(Mode::Choice)?;
             if choices.is_empty() || choices.iter().any(String::is_empty) {
                 return Err(invalid_argument("guided decoding choices must be nonempty"));
             }
-            (
-                Mode::Choice,
-                Guide::Choice(pb::ChoiceConstraint {
-                    choices: choices.clone(),
-                }),
-            )
+            Guide::Choice(pb::ChoiceConstraint { choices })
         }
         (None, Some(json), None, None, None) => {
             // Dynamo normalizes the JSON object response format to this schema.
@@ -272,22 +274,23 @@ fn guided_decoding(
                     && object.get("type").and_then(serde_json::Value::as_str) == Some("object")
             }) && advertised(Mode::JsonObject)
             {
-                (
-                    Mode::JsonObject,
-                    Guide::JsonObject(pb::JsonObjectConstraint {}),
-                )
+                Guide::JsonObject(pb::JsonObjectConstraint {})
             } else {
-                (Mode::JsonSchema, Guide::JsonSchema(guide_json(json)?))
+                require(Mode::JsonSchema)?;
+                Guide::JsonSchema(guide_json(json)?)
             }
         }
         (None, None, Some(regex), None, None) if !regex.is_empty() => {
-            (Mode::Regex, Guide::Regex(regex.clone()))
+            require(Mode::Regex)?;
+            Guide::Regex(regex)
         }
         (None, None, None, Some(grammar), None) if !grammar.is_empty() => {
-            (Mode::EbnfGrammar, Guide::EbnfGrammar(grammar.clone()))
+            require(Mode::EbnfGrammar)?;
+            Guide::EbnfGrammar(grammar)
         }
         (None, None, None, None, Some(tag)) => {
-            (Mode::StructuralTag, Guide::StructuralTag(guide_json(tag)?))
+            require(Mode::StructuralTag)?;
+            Guide::StructuralTag(guide_json(tag)?)
         }
         _ => {
             return Err(invalid_argument(
@@ -295,21 +298,15 @@ fn guided_decoding(
             ));
         }
     };
-    if !advertised(mode) {
-        return Err(invalid_argument(format!(
-            "engine does not advertise guided decoding mode {}",
-            mode.as_str_name()
-        )));
-    }
     Ok(Some(pb::GuidedDecoding {
         guide: Some(guide),
-        backend: backend.to_owned(),
+        backend: guided.backend.unwrap_or_default(),
     }))
 }
 
-fn guide_json(value: &serde_json::Value) -> Result<String, DynamoError> {
+fn guide_json(value: serde_json::Value) -> Result<String, DynamoError> {
     match value {
-        serde_json::Value::String(text) if !text.is_empty() => Ok(text.clone()),
+        serde_json::Value::String(text) if !text.is_empty() => Ok(text),
         serde_json::Value::Object(_) => Ok(value.to_string()),
         _ => Err(invalid_argument(
             "guided decoding requires an object or serialized JSON",
