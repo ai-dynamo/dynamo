@@ -26,6 +26,8 @@ home: https://nvidia.com
 annotations:
   # One scalar drives both the bundled dependency and the external-Grove preflight.
   dynamo.nvidia.com/grove-version: &groveVersion v0.2.1-beta1
+  dynamo.nvidia.com/kuberay-version: &kuberayVersion 1.7.1
+  dynamo.nvidia.com/kuberay-min-version: 1.7.0
 dependencies:
   - name: dynamo-operator
     version: 1.9.0
@@ -54,3 +56,7 @@ dependencies:
     version: 0.3.2
     repository: oci://ghcr.io/ai-dynamo/snapshot
     condition: global.snapshot.install
+  - name: kuberay-operator
+    version: *kuberayVersion
+    repository: https://ray-project.github.io/kuberay-helm/
+    condition: global.kuberay.install

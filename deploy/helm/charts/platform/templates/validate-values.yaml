@@ -153,3 +153,42 @@ kai-scheduler:
   the parent chart sees merged values (subchart defaults + user overrides),
   making it impossible to distinguish user-set values from subchart defaults.
 */}}
+
+{{/* ---- Bundled dependencies added after earlier releases ---- */}}
+
+{{- /*
+  The KubeRay switches must be booleans: a string such as "false" (from --set-string or a quoted
+  value) is truthy in templates, and Helm treats a non-boolean dependency condition as enabled.
+*/ -}}
+{{- $global := .Values.global | default dict }}
+{{- $kubeRaySwitches := dict
+  "global.kuberay.install" (dig "kuberay" "install" nil $global)
+  "global.kuberay.enabled" (dig "kuberay" "enabled" nil $global)
+}}
+{{- range $path, $value := $kubeRaySwitches }}
+  {{- if not (or (kindIs "bool" $value) (kindIs "invalid" $value)) }}
+    {{- fail (printf `
+CONFIGURATION ERROR: %s must be true or false, not the %s %s.
+Set it with --set rather than --set-string, and do not quote it in a values file.
+` $path (kindOf $value) (toJson $value)) }}
+  {{- end }}
+{{- end }}
+
+{{- /*
+  Helm enables a dependency whose condition path is absent. `helm upgrade --reuse-values` from a
+  release that predates global.kuberay reuses values without that key and would install KubeRay.
+*/ -}}
+{{- if and (hasKey .Subcharts "kuberay-operator") (not (dig "kuberay" "install" false $global)) }}
+  {{- fail `
+CONFIGURATION ERROR: the bundled KubeRay subchart is enabled, but global.kuberay.install is not true.
+Helm installs a dependency whose condition value is missing, and 'helm upgrade --reuse-values'
+from a release that predates global.kuberay reuses values without it.
+
+Replace --reuse-values with --reset-then-reuse-values (Helm 3.14 or later), or keep
+--reuse-values and set both global.kuberay flags explicitly, for example:
+
+  --set global.kuberay.install=false --set global.kuberay.enabled=false
+` }}
+{{- end }}
+
+{{- include "dynamo-platform.kuberay.validateUpgrade" . }}

@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+{{ $kuberay := dig "kuberay" dict (.Values.global | default dict) -}}
+{{- $operator := index .Values "dynamo-operator" | default dict -}}
+{{- /* Template defaults keep the check on for `helm upgrade --reuse-values` from releases whose values predate it. */ -}}
+{{- $config := dig "upgradePreflight" "checks" "kuberayCompatibility" dict $operator -}}
+{{- if and $operator.enabled ($kuberay.enabled | default false) (not ($kuberay.install | default false)) -}}
+{{- $state := include "dynamo-platform.kuberay.upgradeState" . | fromJson -}}
+{{- $migration := and $state.live $state.bundled (not $state.uncertain) -}}
+{{- if $migration -}}
+{{- /* A hook rejection would persist a manifest that omits the still-running dependency. */ -}}
+{{- include "dynamo-platform.kuberay.validateMigration" . -}}
+{{- else -}}
+{{- $minimum := index .Chart.Annotations "dynamo.nvidia.com/kuberay-min-version" | required "KubeRay minimum version annotation is missing from platform Chart.yaml" -}}
+{{- if and $config.deploymentName (not $config.namespace) -}}
+{{- fail "upgradePreflight.checks.kuberayCompatibility.namespace is required when upgradePreflight.checks.kuberayCompatibility.deploymentName is set" -}}
+{{- end -}}
+{{- $name := printf "%s-check-kuberay-compatibility" (include "dynamo-operator.fullname" (index .Subcharts "dynamo-operator") | trunc 35 | trimSuffix "-") -}}
+{{- $identity := printf "%s/%s" .Release.Namespace .Release.Name | sha256sum | trunc 8 -}}
+{{- $rbac := printf "%s-%s" ($name | trunc 54 | trimSuffix "-") $identity -}}
+{{- $annotations := dict "helm.sh/hook" "pre-install,pre-upgrade" "helm.sh/hook-weight" "-20" "helm.sh/hook-delete-policy" "before-hook-creation" -}}
+{{- $script := printf "%s\n%s" (.Files.Get "files/preflight/kubernetes.py") (.Files.Get "files/upgrade-preflight/checks/kuberay-compatibility/check.py") -}}
+{{- $args := list $minimum ($config.namespace | default "") ($config.deploymentName | default "") .Release.Namespace .Release.Name -}}
+{{ include "dynamo-platform.upgradePreflight.serviceAccount" (dict "root" . "name" $name) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $rbac }}
+  annotations: {{- toYaml $annotations | nindent 4 }}
+rules:
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get, list]
+  - apiGroups: [apiextensions.k8s.io]
+    resources: [customresourcedefinitions]
+    resourceNames: [rayclusters.ray.io, rayjobs.ray.io]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $rbac }}
+  annotations: {{- toYaml $annotations | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $rbac }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace }}
+---
+{{ include "dynamo-platform.upgradePreflight.job" (dict "root" . "operator" $operator "check" $config "name" $name "checkID" "kuberay-compatibility" "script" $script "args" $args) }}
+{{- end }}
+{{- end }}

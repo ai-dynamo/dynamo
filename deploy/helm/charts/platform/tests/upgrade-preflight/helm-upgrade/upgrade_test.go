@@ -121,6 +121,53 @@ func TestUpgradeReuseValuesWithoutSubchartDefaultsFails(t *testing.T) {
 	}
 }
 
+func TestKubeRayDependencyReuseValues(t *testing.T) {
+	for _, explicit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("explicit-disabled-flags-%t", explicit), func(t *testing.T) {
+			t.Log("Load production validation with an optional KubeRay dependency")
+			target := loadUpgradeChart(t)
+			production, err := loader.Load(filepath.Dir(filepath.Dir(operatorChartDirectory())))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, template := range production.Templates {
+				if template.Name == "templates/validate-values.yaml" {
+					target.Templates = append(target.Templates, template)
+				}
+			}
+			target.AddDependency(&chart.Chart{Metadata: &chart.Metadata{APIVersion: "v2", Name: "kuberay-operator", Version: "1.7.1"}})
+			target.Metadata.Dependencies = append(target.Metadata.Dependencies, &chart.Dependency{
+				Name: "kuberay-operator", Version: "1.7.1", Condition: "global.kuberay.install",
+			})
+
+			t.Log("Run Helm ReuseValues against a stored release without KubeRay settings")
+			values := map[string]interface{}{}
+			if explicit {
+				values["global"] = map[string]interface{}{"kuberay": map[string]interface{}{"install": false, "enabled": false}}
+			}
+			upgraded, err := runReuseValuesUpgrade(t, target, values)
+			if !explicit {
+				if err == nil || !strings.Contains(err.Error(), "global.kuberay.install is not true") {
+					t.Fatalf("expected the missing-condition guard, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			t.Log("Verify explicit flags still retain the independent upgrade-path check")
+			found := false
+			for _, hook := range upgraded.Hooks {
+				found = found || strings.HasSuffix(hook.Name, "-check-upgrade-path")
+			}
+			if !found {
+				t.Fatal("upgrade-path check was bypassed")
+			}
+		})
+	}
+}
+
 func loadUpgradeChart(t *testing.T) *chart.Chart {
 	t.Helper()
 
