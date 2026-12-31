@@ -17,7 +17,7 @@ import { UPCOMING_EVENTS } from "./events.generated";
 
 const STATEMENTS = [
   "works with vLLM, SGLang, and TensorRT-LLM.",
-  "supports NVIDIA and AMD GPUs, and Intel XPUs.",
+  "supports NVIDIA and AMD GPUs and Intel XPUs.",
   "runs on Kubernetes, Slurm, or locally.",
   "scales one component or the full stack.",
 ];
