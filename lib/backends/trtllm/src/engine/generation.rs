@@ -346,8 +346,7 @@ mod tests {
         });
         require_encoder_result(&request, true, DisaggregationMode::Decode).unwrap();
         request.prefill_result = None;
-        let error =
-            require_encoder_result(&request, true, DisaggregationMode::Decode).unwrap_err();
+        let error = require_encoder_result(&request, true, DisaggregationMode::Decode).unwrap_err();
         assert_eq!(error.error_type(), ErrorType::Unavailable);
         assert_eq!(
             serde_json::to_value(&error).unwrap()["caused_by"]["reason"],
