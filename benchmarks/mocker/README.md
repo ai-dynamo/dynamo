@@ -5,13 +5,12 @@ SPDX-License-Identifier: Apache-2.0
 
 # Mocker AIS performance-model benchmark
 
-`bench_ais_concurrency.py` measures query throughput through the canonical Python
-`AisSession` as the number of caller threads changes. It includes Python facade
-and FPM serialization costs; it does not measure Dynamo's pure Rust Router/Mocker
-callback directly.
+`bench_ais_concurrency.py` measures the query throughput of an AISimulate perf
+model from Python as the number of caller threads changes. It includes the cost of
+the Python facade; it does not measure Dynamo's pure Rust Router/Mocker callback
+directly.
 
-Build Dynamo bindings with `--features ais-forward-pass` and install a matching
-AISimulate wheel, then run:
+Install the AISimulate wheel that Dynamo pins, then run:
 
 ```bash
 python benchmarks/mocker/bench_ais_concurrency.py --osl 256 --calls 20000

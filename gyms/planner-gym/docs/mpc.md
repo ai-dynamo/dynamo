@@ -261,9 +261,9 @@ and does not follow a custom `extra_args.timing_model`. Where AISimulate has
 no estimate for an operating point, the controller logs a warning and uses the
 analytical roofline for that point.
 
-In disaggregated mode, separate AIS sessions predict prefill and decode using
+In disaggregated mode, separate AIS perf models predict prefill and decode using
 each pool's deployed role and engine parallelism. Aggregate workers reuse one
-session for both phases, so prefill and decode pools with different tensor
+model for both phases, so prefill and decode pools with different tensor
 parallelism keep their own predictions.
 
 The Match runner supplies the feasible `(prefill, decode)` fleets from the

@@ -27,7 +27,6 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 import numpy as np
 
-from dynamo.common.ais_perf_model import save_tuned_state_snapshot
 from dynamo.common.forward_pass_metrics import FPM_VERSION
 
 if TYPE_CHECKING:
@@ -48,6 +47,34 @@ def _iterations(fpms: "list[ForwardPassMetrics]") -> list[list[dict[str, Any]]]:
         payload["version"] = FPM_VERSION
         iterations.append([payload])
     return iterations
+
+
+def _save_tuned_model(
+    config: dict[str, Any], iterations: list[list[dict[str, Any]]], path: Path
+) -> None:
+    """Tune a new AIS perf model with ``iterations`` and save its state in ``path``.
+
+    A workload that has observations but no usable fit, and a model without
+    any observation, are a ``ValueError``; nothing is saved then.
+    """
+    # Loaded on first use, as the Planner package below.
+    from aisim_core.sdk import RustForwardPassPerfModel
+
+    model = RustForwardPassPerfModel.best_available(config)
+    model.tune_with_fpms(iterations)
+    stores = model.readiness_report()["stores"]
+    unready = [
+        f"{store['workload_kind']} ({store['retained_observations']} observations, "
+        f"{store['not_ready_reason']})"
+        for store in stores
+        if store["retained_observations"] and not store["ready"]
+    ]
+    if unready or not any(store["ready"] for store in stores):
+        raise ValueError(
+            "ais_perf_model: the model is not ready after tuning: "
+            + (", ".join(unready) or "no observation was kept")
+        )
+    model.save_state_snapshot(path)
 
 
 def write_ais_perf_model(
@@ -114,7 +141,7 @@ def write_ais_perf_model(
             ("decode", decode),
             ("aggregated", prefill + decode),
         ):
-            save_tuned_state_snapshot(
+            _save_tuned_model(
                 {**identity, "worker_type": worker_type},
                 iterations,
                 staging / worker_type,

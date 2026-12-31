@@ -282,13 +282,26 @@ def test_flag_without_ais_load_model_is_rejected(flag, value):
         config.validate()
 
 
+@pytest.mark.parametrize("rates", ["", "0.9", "0.9,0.4"])
+def test_accept_rates_are_checked_apart_from_the_perf_model(rates):
+    # AISimulate alone cannot read "default" in a config it checks.
+    value = _one(worker_type="aggregated", nextn=2, systems_paths=["default"])
+    config = _frontend(
+        [*AIS, "--ais-perf-model", value, "--ais-nextn-accept-rates", rates]
+    )
+
+    config.validate()
+
+    assert config.ais_perf_kwargs()["config"]["systems_paths"] == ["default"]
+
+
 def test_accept_rates_checked_with_new_input():
     value = _one(worker_type="aggregated", nextn=2)
     config = _frontend(
         [*AIS, "--ais-perf-model", value, "--ais-nextn-accept-rates", "abc"]
     )
 
-    with pytest.raises(ValueError, match="^ais_nextn_accept_rates must be "):
+    with pytest.raises(ValueError, match="^--ais-nextn-accept-rates: "):
         config.validate()
 
 

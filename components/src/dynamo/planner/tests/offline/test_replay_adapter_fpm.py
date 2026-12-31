@@ -71,7 +71,7 @@ def test_bootstrap_metadata_rejects_a_different_worker_role():
         "estimation_mode": "op_level",
     }
     with pytest.raises(ValueError, match="worker_type does not match replay role"):
-        replay_planner._ais_session_kwargs(metadata, args)
+        replay_planner._ais_role_config(metadata, args)
 
 
 def _snap(worker_id: str, wall_time: float, dp_rank: int = 0) -> dict:
@@ -439,16 +439,12 @@ def test_disagg_bootstrap_uses_role_specific_performance_model_identities(
     tmp_path,
     identity_source,
 ):
-    class _Session:
+    class _Model:
         def __init__(self, tp_size):
             self.tp_size = tp_size
 
-        def predict_prefill(self, batch_size, isl, prefix):
-            del batch_size, isl, prefix
-            return float(self.tp_size)
-
-        def predict_decode(self, batch_size, isl, osl):
-            del batch_size, isl, osl
+        def estimate_forward_pass_time_ms(self, metrics):
+            del metrics
             return float(self.tp_size)
 
     class _Adapter:
@@ -471,13 +467,13 @@ def test_disagg_bootstrap_uses_role_specific_performance_model_identities(
             self.decode_fpms = decode_fpms
 
     adapter = _Adapter()
-    session_requests = []
+    configs = []
 
-    def create_session(**kwargs):
-        session_requests.append(kwargs)
-        return _Session(kwargs["config"]["tp"])
+    def build(config):
+        configs.append(config)
+        return _Model(config["tp"])
 
-    monkeypatch.setattr(replay_planner, "create_session", create_session)
+    monkeypatch.setattr(replay_planner, "_ais_perf_model", build)
     monkeypatch.setattr(
         "dynamo.planner.offline.replay_adapter.create_replay_planner_adapter",
         lambda **kwargs: adapter,
@@ -583,14 +579,10 @@ def test_disagg_bootstrap_uses_role_specific_performance_model_identities(
     )
 
     assert result is adapter
-    assert all(set(request) == {"config"} for request in session_requests)
-    assert [request["config"]["tp"] for request in session_requests] == [2, 1]
+    assert [config["tp"] for config in configs] == [2, 1]
     if identity_source != "legacy_metadata":
-        assert [request["config"]["worker_type"] for request in session_requests] == [
-            "prefill",
-            "decode",
-        ]
-        assert [request["config"]["systems_paths"] for request in session_requests] == [
+        assert [config["worker_type"] for config in configs] == ["prefill", "decode"]
+        assert [config["systems_paths"] for config in configs] == [
             [str(tmp_path / "data-prefill")],
             [str(tmp_path / "data-decode")],
         ]
@@ -598,6 +590,97 @@ def test_disagg_bootstrap_uses_role_specific_performance_model_identities(
     assert adapter.decode_fpms
     assert adapter.prefill_fpms[0].wall_time == pytest.approx(0.002)
     assert adapter.decode_fpms[0].wall_time == pytest.approx(0.001)
+
+
+@pytest.mark.parametrize(
+    "speculation",
+    [
+        {},
+        {"nextn": 2},
+        {"speculation": {"kind": "ngram", "params": {"num_speculative_tokens": 2}}},
+        {"speculation": {"kind": "mtp", "params": {"depth": 2}}},
+    ],
+    ids=["none", "nextn", "ngram", "mtp"],
+)
+def test_bootstrap_passes_cost_what_aisimulate_predicts(speculation):
+    """The latency covers the drafts; the request counts are those of the engine."""
+    model = replay_planner._ais_perf_model(
+        {
+            "model": "Qwen/Qwen3-32B",
+            "system": "h200_sxm",
+            "backend": "vllm",
+            "worker_type": "aggregated",
+            "estimation_mode": "op_level",
+            **speculation,
+        }
+    )
+    limits = {"max_num_batched_tokens": 600, "max_num_seqs": 4, "num_gpu_blocks": 4096}
+    engine_args = {
+        "engine": {
+            **limits,
+            "block_size": 16,
+            "aic_nextn": 2 if speculation else None,
+        }
+    }
+
+    prefill = replay_planner._generate_ais_prefill_fpms(model, engine_args, 2)
+    decode = replay_planner._generate_ais_decode_fpms(model, engine_args, 2)
+
+    assert [fpm.scheduled_requests.sum_prefill_tokens for fpm in prefill] == [
+        100,
+        350,
+        600,
+    ]
+    for fpm in prefill:
+        assert fpm.wall_time * 1000 == pytest.approx(
+            model.predict_prefill_latency(1, fpm.scheduled_requests.sum_prefill_tokens)
+        )
+    assert {fpm.scheduled_requests.num_decode_requests for fpm in decode} == {1, 3}
+    for fpm in decode:
+        requests = fpm.scheduled_requests.num_decode_requests
+        assert fpm.wall_time * 1000 == pytest.approx(
+            model.static_phase_latency(
+                batch_size=requests,
+                input_tokens=fpm.scheduled_requests.sum_decode_kv_tokens // requests,
+                output_tokens=2,
+                prefill=False,
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ({"estimation_mode": "fpm_regression"}, "not ready"),
+        ({"systems_paths": ["default"]}, "data is unavailable"),
+    ],
+)
+def test_bootstrap_model_that_cannot_be_used_is_a_value_error(
+    no_op_latency_data, change, error
+):
+    config = {
+        "model": "Qwen/Qwen3-32B",
+        "system": "h200_sxm",
+        "backend": "vllm",
+        "worker_type": "aggregated",
+        **change,
+    }
+    with pytest.raises(ValueError, match=error):
+        replay_planner._ais_perf_model(config)
+
+
+@pytest.mark.parametrize("client_module", ["httpx", "httpx2"])
+def test_dropped_connection_is_missing_bootstrap_data(monkeypatch, client_module):
+    client = pytest.importorskip(client_module)
+
+    def dropped(config):
+        raise client.ConnectError("no route")
+
+    monkeypatch.setattr(
+        replay_planner.RustForwardPassPerfModel, "best_available", dropped
+    )
+    with pytest.raises(ValueError, match="data is unavailable: no route"):
+        replay_planner._ais_perf_model({})
 
 
 def test_merge_traffic_weights_ratio_fields_by_native_counts():

@@ -1160,7 +1160,7 @@ def test_goodput_goal_fails_closed_when_replay_omits_metric(monkeypatch) -> None
 
 
 def test_planner_bootstrap_preserves_each_canonical_role_identity(tmp_path):
-    from dynamo.replay.planner import _ais_session_kwargs
+    from dynamo.replay.planner import _ais_role_config
 
     for name in ("custom-p", "custom-d"):
         (tmp_path / name).mkdir()
@@ -1189,10 +1189,10 @@ def test_planner_bootstrap_preserves_each_canonical_role_identity(tmp_path):
                 }
             }
         }
-        assert _ais_session_kwargs(None, args) == {"config": config}
-        fallback = _ais_session_kwargs(
+        assert _ais_role_config(None, args) == config
+        fallback = _ais_role_config(
             config, {"engine": {"worker_type": config["worker_type"]}}
-        )["config"]
+        )
         for field in ("model", "system", "backend", "worker_type", "systems_paths"):
             assert fallback[field] == config[field]
         if "estimator_config" in config:
@@ -1206,7 +1206,7 @@ def test_public_prediction_bootstrap_prefers_canonical_worker_policy():
     from aisim.compiler import prediction_to_replay_spec
     from aisim.config.cli import CorePredictionConfig
 
-    from dynamo.replay.planner import _ais_session_kwargs
+    from dynamo.replay.planner import _ais_role_config
 
     path = (
         Path(__file__).parent
@@ -1222,7 +1222,7 @@ def test_public_prediction_bootstrap_prefers_canonical_worker_policy():
     args = simulation.DynamoReplayRunner._engine_args(deployment, "aggregated")
     metadata = deployment.performance_model_metadata["aggregated"]["config"]
     assert "model" in metadata
-    config = _ais_session_kwargs(metadata, args)["config"]
+    config = _ais_role_config(metadata, args)
     assert config == args["engine"]["timing_model"].get("config")
     assert config["database_mode"] == "SOL"
     assert config["estimation_mode"] == "op_level"

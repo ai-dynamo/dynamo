@@ -50,9 +50,9 @@ def sims_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[types.ModuleType]:
     replay_planner._generate_ais_decode_fpms = lambda *args, **kwargs: []
     replay_planner._generate_ais_prefill_fpms = lambda *args, **kwargs: []
     replay_planner._ais_performance_model_configs = lambda metadata, mode: {}
-    replay_planner._ais_session_kwargs = lambda config, args: None
+    replay_planner._ais_role_config = lambda config, args: None
     replay_planner._ais_fpm_digest = lambda prefill, decode: ""
-    replay_planner.create_session = lambda **kwargs: object()
+    replay_planner._ais_perf_model = lambda config: object()
     replay_report = types.ModuleType("dynamo.replay.report")
     planner = _package("dynamo.planner")
     planner_config_package = _package("dynamo.planner.config")
@@ -1073,14 +1073,14 @@ def test_resolved_metadata_preserves_explicit_or_cross_backend_versions(
 
 
 @pytest.mark.parametrize(
-    ("decode_identity", "expected_sessions"),
+    ("decode_identity", "expected_models"),
     [("shared", 1), ("decode", 2)],
 )
-def test_planner_bootstrap_uses_metadata_and_canonical_session_sharing(
+def test_planner_bootstrap_uses_metadata_and_shared_models(
     sims_module: types.ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     decode_identity: str,
-    expected_sessions: int,
+    expected_models: int,
 ) -> None:
     metadata = {
         "prefill": {"provider": "ais", "config": {"identity": "shared"}},
@@ -1090,7 +1090,7 @@ def test_planner_bootstrap_uses_metadata_and_canonical_session_sharing(
         },
     }
     metadata_calls: list[tuple[dict[str, Any], str]] = []
-    session_calls: list[dict[str, Any]] = []
+    model_configs: list[dict[str, Any]] = []
     installed: list[dict[str, Any]] = []
     bootstrap_metadata: list[dict[str, Any]] = []
 
@@ -1114,23 +1114,23 @@ def test_planner_bootstrap_uses_metadata_and_canonical_session_sharing(
     )
     monkeypatch.setattr(
         sims_module._replay_planner,
-        "_ais_session_kwargs",
+        "_ais_role_config",
         lambda config, args: {"identity": config["identity"]},
     )
     monkeypatch.setattr(
         sims_module._replay_planner,
-        "create_session",
-        lambda **kwargs: session_calls.append(kwargs) or object(),
+        "_ais_perf_model",
+        lambda config: model_configs.append(config) or object(),
     )
     monkeypatch.setattr(
         sims_module,
         "_generate_ais_prefill_fpms",
-        lambda session, args, granularity: ["prefill-fpm"],
+        lambda model, args, granularity: ["prefill-fpm"],
     )
     monkeypatch.setattr(
         sims_module,
         "_generate_ais_decode_fpms",
-        lambda session, args, granularity: ["decode-fpm"],
+        lambda model, args, granularity: ["decode-fpm"],
     )
     monkeypatch.setattr(
         sims_module._replay_planner,
@@ -1153,7 +1153,7 @@ def test_planner_bootstrap_uses_metadata_and_canonical_session_sharing(
     )
 
     assert metadata_calls == [(metadata, "disagg")]
-    assert len(session_calls) == expected_sessions
+    assert len(model_configs) == expected_models
     assert installed == [
         {
             "prefill_fpms": ["prefill-fpm"],
@@ -1301,7 +1301,7 @@ def test_planner_bootstrap_without_metadata_reads_canonical_engine_dicts(
     decode = _canonical_engine_args({"backend": "vllm", "worker_type": "decode"})
     monkeypatch.setattr(
         sims_module._replay_planner,
-        "_ais_session_kwargs",
+        "_ais_role_config",
         lambda config, args: calls.append((config, args)),
     )
     sims_module._bootstrap_ais_regressions(

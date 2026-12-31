@@ -1314,16 +1314,14 @@ def _bootstrap_ais_regressions(
         extra_engine_args if config.mode == "agg" else decode_engine_args
     ) or ref_args
     if perf_configs:
-        prefill_session_kwargs = _replay_planner._ais_session_kwargs(
+        prefill_config = _replay_planner._ais_role_config(
             perf_configs["prefill"], p_args
         )
-        decode_session_kwargs = _replay_planner._ais_session_kwargs(
-            perf_configs["decode"], d_args
-        )
+        decode_config = _replay_planner._ais_role_config(perf_configs["decode"], d_args)
     else:
-        prefill_session_kwargs = _replay_planner._ais_session_kwargs(None, p_args)
-        decode_session_kwargs = _replay_planner._ais_session_kwargs(None, d_args)
-    if prefill_session_kwargs is None or decode_session_kwargs is None:
+        prefill_config = _replay_planner._ais_role_config(None, p_args)
+        decode_config = _replay_planner._ais_role_config(None, d_args)
+    if prefill_config is None or decode_config is None:
         adapter.set_bootstrap_metadata(
             {
                 "status": "not_configured_load_only",
@@ -1337,11 +1335,11 @@ def _bootstrap_ais_regressions(
         return
 
     try:
-        prefill_session = _replay_planner.create_session(**prefill_session_kwargs)
-        decode_session = (
-            prefill_session
-            if decode_session_kwargs == prefill_session_kwargs
-            else _replay_planner.create_session(**decode_session_kwargs)
+        prefill_model = _replay_planner._ais_perf_model(prefill_config)
+        decode_model = (
+            prefill_model
+            if decode_config == prefill_config
+            else _replay_planner._ais_perf_model(decode_config)
         )
     except (
         ImportError,
@@ -1351,7 +1349,7 @@ def _bootstrap_ais_regressions(
         FileNotFoundError,
     ) as exc:
         logger.warning(
-            "AIS session creation failed (%s); throughput regression will not "
+            "AIS perf model creation failed (%s); throughput regression will not "
             "be bootstrapped",
             exc,
         )
@@ -1365,10 +1363,10 @@ def _bootstrap_ais_regressions(
 
     try:
         prefill_fpms = _generate_ais_prefill_fpms(
-            prefill_session, p_args, benchmark_granularity
+            prefill_model, p_args, benchmark_granularity
         )
         decode_fpms = _generate_ais_decode_fpms(
-            decode_session, d_args, benchmark_granularity
+            decode_model, d_args, benchmark_granularity
         )
     except (RuntimeError, ValueError, KeyError, ArithmeticError) as exc:
         logger.warning(

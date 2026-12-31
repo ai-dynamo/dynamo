@@ -84,19 +84,6 @@ def env_value(name: str = AIS_PERF_MODEL_ENV) -> str | None:
     return os.environ.get(name) or None
 
 
-def load_document(
-    value: Any, *, base_dir: str | os.PathLike[str] | None = None
-) -> AisPerfModelDocument:
-    """Read an AIS perf model value without following ``from``.
-
-    ``value`` is a file path, inline JSON (text that starts with ``{`` or
-    ``[``), one config or a list of configs. Relative paths start at
-    ``base_dir`` (the working directory when ``None``); those inside a file
-    start at that file's folder. A wrong value raises ``ValueError``.
-    """
-    return _loader().load(value, base_dir=base_dir)
-
-
 def select_router_entry(
     document: AisPerfModelDocument, worker_type: str | None = None
 ) -> dict[str, Any]:
@@ -149,15 +136,12 @@ def resolve_entry(
     *,
     worker_type: str | None = None,
     fill: Mapping[str, Any] | None = None,
-    defaults: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Return the config one entry stands for, ready for ``ForwardPassPerfModelConfig``.
 
     Reads template files, state snapshots and datasets. ``worker_type`` and
     each ``fill`` key are added when missing and must equal a written value.
-    ``defaults`` are used only for keys the entry does not write. With a
-    dataset or state snapshot ``from``, ``worker_type`` and ``fill`` are only
-    compared and ``defaults`` are ignored.
+    With a dataset or state snapshot ``from`` they are only compared.
     """
     loader = _loader()
     # An entry that is not a mapping goes on to the loader, which reports it.
@@ -172,7 +156,6 @@ def resolve_entry(
         entry,
         worker_type=worker_type,
         fill=fill,
-        defaults=defaults,
         workspace=workspace,
     )
 
@@ -187,24 +170,11 @@ def router_perf_config(
 
     Raises the errors of ``normalized_config``.
     """
-    document = load_document(value, base_dir=base_dir)
+    document = _loader().load(value, base_dir=base_dir)
     resolved = resolve_entry(
         select_router_entry(document, worker_type), worker_type=worker_type
     )
     return normalized_config(resolved)
-
-
-def engine_perf_config(
-    value: Any, worker_type: str, *, fill: Mapping[str, Any] | None = None
-) -> dict[str, Any]:
-    """Return the config of an engine that runs as ``worker_type``.
-
-    ``fill`` is passed to ``resolve_entry``. No default is added for a key the
-    value does not give.
-    """
-    return resolve_entry(
-        load_document(value).select(worker_type), worker_type=worker_type, fill=fill
-    )
 
 
 def normalized_config(resolved: Mapping[str, Any]) -> dict[str, Any]:
@@ -222,53 +192,6 @@ def normalized_config(resolved: Mapping[str, Any]) -> dict[str, Any]:
         # A key the class does not take is a wrong value in the user's config.
         raise ValueError(f"ais_perf_model: {error}") from error
     return config_to_dict(config)
-
-
-def save_tuned_state_snapshot(
-    config: Mapping[str, Any],
-    iterations: list[list[dict[str, Any]]],
-    path: str | os.PathLike[str],
-) -> dict[str, Any]:
-    """Tune a new perf model with observed forward passes and save its state.
-
-    ``config`` is a resolved config. ``iterations`` holds one list per forward
-    pass, with one forward pass metrics mapping per attention-DP rank. The
-    state goes to the new folder ``path``, which a value restores with
-    ``from: {state_snapshot: {path}}``. Returns the saved config.
-
-    A workload that has observations but no usable fit, and a model without
-    any observation, are a ``ValueError``; nothing is saved then.
-    """
-    model = _runtime_ais().create_perf_model(
-        config, best_available=_sdk().RustForwardPassPerfModel.best_available
-    )
-    model.tune_with_fpms(iterations)
-    stores = model.readiness_report()["stores"]
-    unready = [
-        f"{store['workload_kind']} ({store['retained_observations']} observations, "
-        f"{store['not_ready_reason']})"
-        for store in stores
-        if store["retained_observations"] and not store["ready"]
-    ]
-    if unready or not any(store["ready"] for store in stores):
-        raise ValueError(
-            "ais_perf_model: the model is not ready after tuning: "
-            + (", ".join(unready) or "no observation was kept")
-        )
-    return model.save_state_snapshot(path)
-
-
-def has_relative_paths(value: Any) -> bool:
-    """Return whether a mapping or list value holds a relative path.
-
-    Not meant for a string value: a file path is opened.
-    """
-    # The loader makes relative paths absolute from base_dir, so two folders
-    # give different data exactly when a relative path is written.
-    return (
-        load_document(value, base_dir="/__a__").to_data()
-        != load_document(value, base_dir="/__b__").to_data()
-    )
 
 
 def timing_model(config: Mapping[str, Any]) -> dict[str, Any]:

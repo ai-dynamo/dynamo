@@ -19,11 +19,18 @@ APIs, or construct a private native engine to bypass this interface.
 - Each component takes one AIS perf model input: `--ais-perf-model` /
   `DYN_AIS_PERF_MODEL` on a command line, an `ais_perf_model` key in a
   configuration or an API. Do not add a second input for the same data.
-- Read and resolve a value only through `dynamo.common.ais_perf_model`. No
-  other module calls the AISimulate loader, and that module imports it on
-  first use so that Dynamo imports without AISimulate. The Planner core is the
-  exception: it must not depend on the rest of Dynamo, so it calls AISimulate
-  directly.
+- Call AISimulate directly; do not wrap a call to its loader
+  (`aisim_core.ais_perf_model`) or SDK in a helper that adds nothing.
+- `dynamo.common`, `dynamo.mocker`, `dynamo.squeeze_evolve` and
+  `dynamo.replay.api` must import without AISimulate, so they import it on first
+  use. The Planner core, the profiler and the simulation adapters need it and
+  import it at module level.
+- `dynamo.common.ais_perf_model` holds what belongs to Dynamo: the router's
+  choice of a worker type, the folder a dataset is unpacked in, and writing the
+  timing model into engine args. Resolve an entry with its `resolve_entry`, or
+  a value with `from: {dataset: ...}` has no folder. The Planner core does not
+  use this module: it must not depend on the rest of Dynamo.
+- What AISimulate lacks goes into AISimulate, not into a Dynamo helper.
 - The loader's error texts belong to AISimulate. Tests check the exception
   type and the prefix Dynamo adds, not the text.
 - Old inputs keep working, with one deprecation warning, until the release

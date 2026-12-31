@@ -24,9 +24,10 @@ from typing import Any, NoReturn, Optional
 
 import numpy as np
 import yaml
+from aisim_core.ais_perf_model import load as load_ais_perf_model
 from aisim_core.sdk.perf_database import get_latest_database_version
 
-from dynamo.common.ais_perf_model import AIS_OLD_INPUTS_REMOVE_IN, load_document
+from dynamo.common.ais_perf_model import AIS_OLD_INPUTS_REMOVE_IN
 from dynamo.common.configuration.utils import join_names
 from dynamo.common.utils.paths import get_workspace_dir
 from dynamo.mocker.args import build_mocker_parser, set_ais_perf_model_attributes
@@ -961,7 +962,7 @@ def _stated_configs(
     if isinstance(value, AISPerfModelSpec):
         # A dataset profile is written under its worker type and nothing else.
         return {role: value.roles.get(role, {"worker_type": role}) for role in roles}
-    document = load_document(value)
+    document = load_ais_perf_model(value)
     stated = {}
     for role in roles:
         entry = document.select(role)

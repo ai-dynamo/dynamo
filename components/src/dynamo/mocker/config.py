@@ -13,7 +13,7 @@ from typing import Any
 
 from dynamo.common.ais_perf_model import (
     engine_args_as_written,
-    engine_perf_config,
+    resolve_entry,
     set_timing_model,
 )
 from dynamo.common.configuration.groups.ais_perf_args import parse_ais_perf_config
@@ -174,9 +174,13 @@ def build_mocker_engine_args(args: argparse.Namespace) -> dict:
     }
     value = getattr(args, "ais_perf_model_value", None)
     if value is not None:
+        # Loaded on first use: Dynamo must import without AISimulate installed.
+        from aisim_core import ais_perf_model
+
         nextn = getattr(args, "ais_nextn", None)
-        canonical = engine_perf_config(
-            value, worker_type, fill=None if nextn is None else {"nextn": nextn}
+        canonical = resolve_entry(
+            ais_perf_model.load(value).select(worker_type),
+            fill=None if nextn is None else {"nextn": nextn},
         )
     elif canonical is not None:
         if args.ais_perf_model_without_value or flat:
@@ -243,6 +247,8 @@ def load_mocker_engine_args(args: argparse.Namespace) -> dict:
         if value is None:
             config = normalize_mocker_config(text)
         else:
+            from aisim_core import ais_perf_model
+
             # The file gives the worker type; the perf model value gives the
             # timing model, which the file must then leave out.
             names = {
@@ -251,7 +257,7 @@ def load_mocker_engine_args(args: argparse.Namespace) -> dict:
             }
             written = engine_args_as_written(text, **names)
             worker_type = normalize_mocker_config(written)["engine"]["worker_type"]
-            entry = engine_perf_config(value, worker_type)
+            entry = resolve_entry(ais_perf_model.load(value).select(worker_type))
             config = _normalize_with_ais_perf_model(
                 set_timing_model(written, entry, **names)
             )
