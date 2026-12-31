@@ -56,6 +56,7 @@ pub(crate) async fn run_with_plugins(
         engine_config,
         plugins,
         Vec::new(),
+        Default::default(),
     )
     .await
 }

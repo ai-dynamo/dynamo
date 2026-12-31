@@ -7,6 +7,7 @@ use dynamo_kv_router::plugins::host::RouterPlugins;
 use dynamo_kv_router::plugins::request_classifier::RequestClassifierFactory;
 use dynamo_model_card::{local_model::LocalModel, model_type::ModelType};
 use dynamo_runtime::DistributedRuntime;
+use tokio_rustls::TlsAcceptor;
 
 use crate::{
     entrypoint::EngineConfig,
@@ -64,6 +65,7 @@ impl HttpFrontend {
             engine_config,
             self.plugins,
             self.frontend_route_extensions,
+            Default::default(),
         )
         .await
     }
@@ -171,7 +173,11 @@ fn build_http_service(host: &mut InputHost) -> anyhow::Result<HostedHttpService>
     let system_routes = host
         .take_system_routes()
         .ok_or_else(|| anyhow::anyhow!("HTTP input requires embedded system routes"))?;
-    builder.build_hosted(host.frontend(), host.tls_acceptor(), system_routes)
+    builder.build_hosted(
+        host.frontend(),
+        host.tls_config().map(TlsAcceptor::from),
+        system_routes,
+    )
 }
 
 #[cfg(test)]

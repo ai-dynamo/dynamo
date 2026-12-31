@@ -7,17 +7,17 @@
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use anyhow::Context;
 use axum::Router;
 use axum::body::Body;
 use axum::http::Response;
 use dynamo_discovery::ModelManager;
 use dynamo_discovery::lora::register_lora_allocation_metrics;
 use dynamo_http_server::lifecycle::{InflightPermit, ServiceObserver};
-use dynamo_http_server::server::{build_tls_acceptor, listen_socket_addr};
+use dynamo_http_server::server::listen_socket_addr;
 use dynamo_metrics::frontend_perf::ensure_frontend_perf_metrics_registered_prometheus;
 use dynamo_metrics::request::{Metrics, Registry};
 use dynamo_model_card::local_model::LocalModel;
@@ -34,7 +34,7 @@ use dynamo_runtime::metrics::{
     transport_metrics::ensure_transport_metrics_registered_prometheus,
 };
 use tokio::sync::watch;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 use tokio_util::sync::CancellationToken;
 use tower_http::trace::TraceLayer;
 
@@ -422,9 +422,9 @@ impl FrontendHandle {
 }
 
 /// Validate TLS configuration from `LocalModel` fail-fast (before discovery
-/// starts) and build one shared [`TlsAcceptor`] for the listeners of an input
+/// starts) and build one shared config for the listeners of an input
 /// that serves TLS. The host does not call this for any other input.
-pub(crate) fn build_host_tls(model: &LocalModel) -> anyhow::Result<Option<TlsAcceptor>> {
+pub(crate) fn build_host_tls(model: &LocalModel) -> anyhow::Result<Option<Arc<ServerConfig>>> {
     match (
         model.tls_cert_path(),
         model.tls_key_path(),
@@ -445,11 +445,14 @@ pub(crate) fn build_host_tls(model: &LocalModel) -> anyhow::Result<Option<TlsAcc
                     client_ca_cert_path.display()
                 );
             }
-            Ok(Some(build_tls_acceptor(
-                Path::new(tls_cert_path),
-                Path::new(tls_key_path),
+            let mut config = dynamo_runtime::tls_utils::server_tls_config(
+                tls_cert_path,
+                tls_key_path,
                 tls_client_ca_cert_path,
-            )?))
+            )
+            .context("Failed to create TLS config")?;
+            config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            Ok(Some(Arc::new(config)))
         }
         (None, None, None) => Ok(None),
         (None, None, Some(_)) => {
