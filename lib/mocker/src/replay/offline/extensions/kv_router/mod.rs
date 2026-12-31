@@ -1196,6 +1196,7 @@ impl OfflineReplayRouter {
                 class_index,
                 snapshot,
                 due_at: None,
+                expiry_at: None,
                 // Replay requests carry no explicit deadline. A class budget counts from the
                 // virtual time the request reaches the scheduler, as the live router counts it
                 // from scheduler ingress, after any affinity wait.
