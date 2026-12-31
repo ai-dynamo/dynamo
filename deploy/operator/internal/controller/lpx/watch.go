@@ -21,6 +21,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -46,6 +47,8 @@ func (r *graphReconciler) setupWithManager(mgr ctrl.Manager) error {
 	ctrlBuilder := ctrl.NewControllerManagedBy(mgr).
 		For(&v1alpha1.LPXGraphDeployment{}, builder.WithPredicates(lpxGraphDeploymentPredicate())).
 		Named("lpxgraphdeployment").
+		// Let a second graph reconcile while one download waits for its deadline.
+		WithOptions(controller.Options{MaxConcurrentReconciles: 2}).
 		Watches(&v1beta1.DynamoGraphDeployment{}, handler.EnqueueRequestsFromMapFunc(r.mapDGDToLPXGraphDeployments), builder.WithPredicates(dgdPredicate())).
 		WithEventFilter(commoncontroller.EphemeralDeploymentEventFilter(r.config, r.runtimeConfig))
 

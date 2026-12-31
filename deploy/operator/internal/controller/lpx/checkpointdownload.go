@@ -23,15 +23,10 @@ import (
 
 const checkpointDownloadPendingMessage = "Waiting for checkpoint downloads to complete"
 
-// reconcileCheckpointDownloads gates rendering on the checkpoints of resolved
-// workloads. Resolution accepts a checkpoint only for a hybrid Cyborg runtime,
-// so this never downloads a checkpoint that no conductor consumes. A
-// successful observation remains usable during periodic refreshes of a Ready
-// deployment. deployment is non-nil.
 func (r *graphReconciler) reconcileCheckpointDownloads(
 	ctx context.Context,
 	deployment *v1alpha1.LPXGraphDeployment,
-	workloads []*lpx.Workload,
+	checkpoints []*lpx.Checkpoint,
 ) (ctrl.Result, error) {
 	var (
 		lastCheckedAt *metav1.Time
@@ -39,7 +34,6 @@ func (r *graphReconciler) reconcileCheckpointDownloads(
 		recheck       bool
 	)
 
-	checkpoints := workloadCheckpoints(workloads)
 	if checkpointDownload := deployment.Status.CheckpointDownload; checkpointDownload != nil {
 		ready := meta.IsStatusConditionTrue(deployment.Status.Conditions, v1alpha1.LPXReadyCondition)
 		lastCheckedAt = checkpointDownload.LastCheckedAt

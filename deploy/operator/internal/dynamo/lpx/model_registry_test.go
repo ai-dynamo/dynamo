@@ -16,10 +16,13 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	modelpb "github.com/ai-dynamo/modelexpress/modelexpress_client/go/gen/modelexpress/model"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestRegistryBuildURL(t *testing.T) {
@@ -349,7 +352,7 @@ func TestRegistryEnsureDownloadedSkipsLocalBuilds(t *testing.T) {
 	require.True(t, ready)
 }
 
-func TestRegistryEnsureDownloadedReturnsFirstStatus(t *testing.T) {
+func TestRegistryEnsureDownloaded(t *testing.T) {
 	t.Log("Define terminal and in-progress first Model Express statuses")
 	tests := []struct {
 		name    string
@@ -366,10 +369,7 @@ func TestRegistryEnsureDownloadedReturnsFirstStatus(t *testing.T) {
 			t.Log("Construct the selected first-status Model Express stream")
 			client := &fakeModelServiceClient{
 				stream: &fakeModelDownloadStream{
-					update: &modelpb.ModelStatusUpdate{
-						Status:  tt.status,
-						Message: new(tt.message),
-					},
+					updates: []*modelpb.ModelStatusUpdate{{Status: tt.status, Message: new(tt.message)}},
 				},
 			}
 			registry := &defaultModelRegistry{mxClient: client}
@@ -387,6 +387,43 @@ func TestRegistryEnsureDownloadedReturnsFirstStatus(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, tt.status == modelpb.ModelStatus_DOWNLOADED, ready)
+		})
+	}
+}
+
+func TestRegistryDownloadDeadline(t *testing.T) {
+	progress := &modelpb.ModelStatusUpdate{Status: modelpb.ModelStatus_DOWNLOADING}
+	done := &modelpb.ModelStatusUpdate{Status: modelpb.ModelStatus_DOWNLOADED}
+	failed := &modelpb.ModelStatusUpdate{Status: modelpb.ModelStatus_ERROR, Message: new("missing build")}
+	for _, tc := range []struct {
+		name    string
+		stream  fakeModelDownloadStream
+		ready   bool
+		wantErr string
+		elapsed time.Duration
+	}{
+		{name: "success", stream: fakeModelDownloadStream{updates: []*modelpb.ModelStatusUpdate{progress, done}}, ready: true},
+		{name: "late error", stream: fakeModelDownloadStream{updates: []*modelpb.ModelStatusUpdate{progress, progress, failed}, delays: []time.Duration{2 * time.Second, 2 * time.Second, 6*time.Second - time.Millisecond}}, wantErr: "missing build", elapsed: 10*time.Second - time.Millisecond},
+		{name: "no reply", stream: fakeModelDownloadStream{delays: []time.Duration{time.Minute}}, wantErr: "deadline exceeded", elapsed: 10 * time.Second},
+		{name: "still downloading", stream: fakeModelDownloadStream{updates: []*modelpb.ModelStatusUpdate{progress, done}, delays: []time.Duration{2 * time.Second, 9 * time.Second}}, elapsed: 10 * time.Second},
+		{name: "server deadline", stream: fakeModelDownloadStream{updates: []*modelpb.ModelStatusUpdate{progress}, err: status.Error(codes.DeadlineExceeded, "server timeout")}, wantErr: "server timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				t.Log("Read past progress until completion or the caller's deadline")
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				registry := &defaultModelRegistry{mxClient: &fakeModelServiceClient{stream: &tc.stream}}
+				start := time.Now()
+				ready, err := registry.EnsureDownloaded(ctx, mustParseURL(t, "gs://bucket/build"))
+				require.Equal(t, tc.elapsed, time.Since(start))
+				require.Equal(t, tc.ready, ready)
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr)
+				} else {
+					require.NoError(t, err)
+				}
+			})
 		})
 	}
 }
@@ -427,20 +464,22 @@ func TestRegistryEnsureCheckpointDownloaded(t *testing.T) {
 	tests := []struct {
 		name           string
 		status         modelpb.ModelStatus
-		message        string
+		progress       *modelpb.ModelStatusUpdate
 		resolved       *string
 		wantDownloaded bool
 		wantErr        string
 	}{
 		{name: "downloaded", status: modelpb.ModelStatus_DOWNLOADED, resolved: new(revision), wantDownloaded: true},
 		{name: "downloading", status: modelpb.ModelStatus_DOWNLOADING, resolved: new(revision)},
+		{name: "invalid progress before success", progress: &modelpb.ModelStatusUpdate{Status: modelpb.ModelStatus_DOWNLOADING, ResolvedRevision: new("other")}, status: modelpb.ModelStatus_DOWNLOADED, resolved: new(revision), wantErr: "other"},
 		{
 			name:    "server without revision support",
 			status:  modelpb.ModelStatus_DOWNLOADED,
 			wantErr: "checkpoint downloads require Model Express 0.6.0 or later",
 		},
 		{
-			name:     "different resolved revision",
+			name:     "different resolved revision after progress",
+			progress: &modelpb.ModelStatusUpdate{Status: modelpb.ModelStatus_DOWNLOADING, ResolvedRevision: new(revision)},
 			status:   modelpb.ModelStatus_DOWNLOADED,
 			resolved: new("0000000000000000000000000000000000000000"),
 			wantErr:  `resolved "openai/gpt-oss-20b" to revision "0000000000000000000000000000000000000000", want "` + revision + `"`,
@@ -449,16 +488,12 @@ func TestRegistryEnsureCheckpointDownloaded(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Log("Construct the selected first-status Model Express stream")
-			client := &fakeModelServiceClient{
-				stream: &fakeModelDownloadStream{
-					update: &modelpb.ModelStatusUpdate{
-						Status:           tt.status,
-						Message:          new(tt.message),
-						ResolvedRevision: tt.resolved,
-					},
-				},
+			stream := &fakeModelDownloadStream{}
+			if tt.progress != nil {
+				stream.updates = append(stream.updates, tt.progress)
 			}
+			stream.updates = append(stream.updates, &modelpb.ModelStatusUpdate{Status: tt.status, ResolvedRevision: tt.resolved})
+			client := &fakeModelServiceClient{stream: stream}
 			registry := &defaultModelRegistry{mxClient: client}
 			checkpoint := &Checkpoint{
 				Model:    "openai/gpt-oss-20b",

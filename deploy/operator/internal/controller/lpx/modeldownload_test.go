@@ -90,12 +90,14 @@ func TestEnsureModelsDownloaded(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Log("Check uncached selected builds without acquiring their compiler snapshots")
-			builds, ready, err := ensureModelsDownloaded(t.Context(), tt.dgd, tt.registry, tt.existing)
+			selected, _, err := collectBuilds(tt.dgd, tt.registry)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
-			} else {
-				require.NoError(t, err)
+				return
 			}
+			require.NoError(t, err)
+			builds, ready, err := ensureModelsDownloaded(t.Context(), selected, tt.registry, tt.existing)
+			require.NoError(t, err)
 			require.Equal(t, tt.wantReady, ready)
 			require.True(t, slices.Equal(builds, tt.wantBuilds), "downloaded builds = %v, want %v", builds, tt.wantBuilds)
 			if registry, ok := tt.registry.(*fakeModelDownloadRegistry); ok {
@@ -106,9 +108,16 @@ func TestEnsureModelsDownloaded(t *testing.T) {
 	}
 }
 
+func testBuildURLs(t *testing.T, dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistry) []url.URL {
+	t.Helper()
+	builds, _, err := collectBuilds(dgd, registry)
+	require.NoError(t, err)
+	return builds
+}
+
 func TestEnsureModelsDownloadedSharesDeadlineAcrossBuilds(t *testing.T) {
-	t.Log("Give both builds a shared deadline and let the first download fail")
-	dgd := newModelDownloadDGD(modelDownloadTestBuildID, modelDownloadTestSecondBuildID)
+	t.Log("Share the deadline between the two remote builds and let the first download fail")
+	dgd := newModelDownloadDGD(modelDownloadTestBuildID, modelDownloadTestLocalBuildID, modelDownloadTestSecondBuildID)
 	registry := newModelDownloadRegistry(t,
 		map[string]bool{modelDownloadTestBuildID: true, modelDownloadTestSecondBuildID: true},
 		map[string]error{modelDownloadTestBuildID: fmt.Errorf("download failed: %w", context.DeadlineExceeded)},
@@ -118,7 +127,7 @@ func TestEnsureModelsDownloadedSharesDeadlineAcrossBuilds(t *testing.T) {
 	started := time.Now()
 
 	t.Log("Continue checking later builds and retain their completed progress")
-	builds, result, err := ensureModelsDownloaded(ctx, dgd, registry, nil)
+	builds, result, err := ensureModelsDownloaded(ctx, testBuildURLs(t, dgd, registry), registry, nil)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.ErrorContains(t, err, "download failed")
 	require.Zero(t, result)
@@ -140,7 +149,7 @@ func TestLocalLPXModelDownloads(t *testing.T) {
 	registry := newModelDownloadRegistry(t, map[string]bool{modelDownloadTestBuildID: true}, nil)
 	r := &graphReconciler{modelRegistry: registry}
 	for range 2 {
-		result, err := r.reconcileModelDownloads(t.Context(), child, dgd)
+		result, err := r.reconcileModelDownloads(t.Context(), child, testBuildURLs(t, dgd, registry))
 		require.NoError(t, err)
 		require.Zero(t, result)
 		require.Nil(t, child.Status.ModelDownload)
@@ -149,7 +158,7 @@ func TestLocalLPXModelDownloads(t *testing.T) {
 
 	t.Log("Selecting a remote build still checks its download")
 	dgd.Spec.Components[0].LPX.BuildID = modelDownloadTestBuildID
-	result, err := r.reconcileModelDownloads(t.Context(), child, dgd)
+	result, err := r.reconcileModelDownloads(t.Context(), child, testBuildURLs(t, dgd, registry))
 	require.NoError(t, err)
 	require.Zero(t, result)
 	require.Equal(t, []string{modelDownloadTestBuildID}, registry.calls)
@@ -158,7 +167,7 @@ func TestLocalLPXModelDownloads(t *testing.T) {
 
 	t.Log("Returning to a local build clears the remote cache without another download check")
 	dgd.Spec.Components[0].LPX.BuildID = modelDownloadTestLocalBuildID
-	result, err = r.reconcileModelDownloads(t.Context(), child, dgd)
+	result, err = r.reconcileModelDownloads(t.Context(), child, testBuildURLs(t, dgd, registry))
 	require.NoError(t, err)
 	require.Zero(t, result)
 	require.Nil(t, child.Status.ModelDownload)
@@ -214,7 +223,7 @@ func TestRunningLPXModelDownloadRefresh(t *testing.T) {
 
 			lpx := &graphReconciler{modelRegistry: registry}
 			for range 2 {
-				result, err := lpx.reconcileModelDownloads(t.Context(), child, dgd)
+				result, err := lpx.reconcileModelDownloads(t.Context(), child, testBuildURLs(t, dgd, registry))
 				require.NoError(t, err)
 				require.Zero(t, result)
 			}
@@ -246,7 +255,7 @@ func TestEnsureModelsDownloadedCheckTimeout(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), parentTimeout)
 			defer cancel()
 
-			_, ready, err := ensureModelsDownloaded(ctx, dgd, registry, nil)
+			_, ready, err := ensureModelsDownloaded(ctx, testBuildURLs(t, dgd, registry), registry, nil)
 			require.NoError(t, err)
 			require.True(t, ready)
 			require.Len(t, registry.deadlines, 1)
@@ -288,7 +297,7 @@ func TestModelDownloadCacheAcrossRevisions(t *testing.T) {
 			r := &graphReconciler{modelRegistry: registry}
 
 			t.Log("Reuse only fresh matching builds; new or expired builds must be checked successfully")
-			result, err := r.reconcileModelDownloads(t.Context(), child, dgd)
+			result, err := r.reconcileModelDownloads(t.Context(), child, testBuildURLs(t, dgd, registry))
 			require.Zero(t, result)
 			if tc.wantCached {
 				require.NoError(t, err)

@@ -19,6 +19,8 @@ import (
 	"time"
 
 	modelpb "github.com/ai-dynamo/modelexpress/modelexpress_client/go/gen/modelexpress/model"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var (
@@ -129,9 +131,8 @@ func (r *defaultModelRegistry) EnsureCheckpointDownloaded(
 	return downloaded, nil
 }
 
-// ensureModelExpressDownload sends one download request and classifies the first
-// status update. It returns the update when the status is DOWNLOADED or
-// DOWNLOADING. The receiver must have a non-nil Model Express client.
+// Read to a terminal status within the caller's deadline. Only a stream
+// that reported progress can end or time out with a pending download.
 func (r *defaultModelRegistry) ensureModelExpressDownload(
 	ctx context.Context,
 	request *modelpb.ModelDownloadRequest,
@@ -147,6 +148,18 @@ func (r *defaultModelRegistry) ensureModelExpressDownload(
 	}
 
 	update, err := stream.Recv()
+	for err == nil && update.GetStatus() == modelpb.ModelStatus_DOWNLOADING {
+		// Let the checkpoint caller reject an invalid revision on any update.
+		if request.Revision != nil && (update.ResolvedRevision == nil || update.GetResolvedRevision() != request.GetRevision()) {
+			break
+		}
+		next, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) || (ctx.Err() == context.DeadlineExceeded &&
+			(errors.Is(recvErr, context.DeadlineExceeded) || status.Code(recvErr) == codes.DeadlineExceeded)) {
+			break
+		}
+		update, err = next, recvErr
+	}
 	if err != nil {
 		if errors.Is(err, io.EOF) {
 			return false, nil, fmt.Errorf("model express returned no status for %q", modelName)
@@ -160,11 +173,11 @@ func (r *defaultModelRegistry) ensureModelExpressDownload(
 	case modelpb.ModelStatus_DOWNLOADING:
 		return false, update, nil
 	case modelpb.ModelStatus_ERROR:
-		message := update.GetMessage()
+		message := strings.Join(strings.Fields(update.GetMessage()), " ")
 		if message == "" {
 			message = "model express reported download error"
 		}
-		return false, nil, fmt.Errorf("model express download failed for %q: %s", modelName, message)
+		return false, nil, errors.New(message)
 	default:
 		return false, nil, fmt.Errorf("model express returned unexpected status %s for %q", update.GetStatus(), modelName)
 	}

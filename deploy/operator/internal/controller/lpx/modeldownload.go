@@ -7,6 +7,7 @@ package lpx
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/url"
@@ -54,13 +55,21 @@ func newLPXModelRegistry(config *configv1alpha1.OperatorConfiguration) (lpx.Mode
 	return registry, nil
 }
 
-// reconcileModelDownloads gates startup on downloaded builds. A successful
-// observation remains usable during periodic refreshes of a Ready deployment.
-// deployment and dgd are non-nil.
+// Use the sorted keys to identify retries of the same download set.
+func downloadDigest[T any](items []T, key func(T) string) string {
+	h := sha256.New()
+	for _, item := range items {
+		_, _ = fmt.Fprintf(h, "%q", key(item))
+	}
+	return fmt.Sprintf("sha256:%x", h.Sum(nil))
+}
+
+func buildKey(build url.URL) string { return build.String() }
+
 func (r *graphReconciler) reconcileModelDownloads(
 	ctx context.Context,
 	deployment *v1alpha1.LPXGraphDeployment,
-	dgd *v1beta1.DynamoGraphDeployment,
+	builds []url.URL,
 ) (ctrl.Result, error) {
 	var (
 		lastCheckedAt  *metav1.Time
@@ -78,7 +87,7 @@ func (r *graphReconciler) reconcileModelDownloads(
 		}
 	}
 
-	downloaded, ready, err := ensureModelsDownloaded(ctx, dgd, r.modelRegistry, existingBuilds)
+	downloaded, ready, err := ensureModelsDownloaded(ctx, builds, r.modelRegistry, existingBuilds)
 	if err != nil || !ready {
 		if recheck {
 			if err != nil {
@@ -109,27 +118,30 @@ func (r *graphReconciler) reconcileModelDownloads(
 	return ctrl.Result{}, nil
 }
 
-// ensureModelsDownloaded requires a non-nil dgd. registry may be nil unless
-// the graph contains LPX components.
 func ensureModelsDownloaded(
 	ctx context.Context,
-	dgd *v1beta1.DynamoGraphDeployment,
+	builds []url.URL,
 	registry lpx.ModelRegistry,
 	existingBuilds []string,
 ) ([]string, bool, error) {
-	builds, err := collectBuilds(dgd, registry)
-	if err != nil {
-		return nil, false, err
-	}
-
 	if len(builds) == 0 {
 		return nil, true, nil
 	}
 
 	downloaded, _, err := ensureDownloaded(ctx, builds, existingBuilds, "model",
-		func(build url.URL) string { return build.String() }, registry.EnsureDownloaded)
+		buildKey, registry.EnsureDownloaded)
 	return downloaded, len(downloaded) == len(builds), err
 }
+
+// Report the whole batch on failure, but retain only the last cause for a pending retry.
+type downloadFailures struct {
+	indices []int
+	causes  []error
+	warning error
+}
+
+func (e *downloadFailures) Error() string   { return errors.Join(e.causes...).Error() }
+func (e *downloadFailures) Unwrap() []error { return e.causes }
 
 // ensureDownloaded returns downloaded and pending keys in input order, plus joined
 // download errors. Cached items count when dividing the shared timeout budget.
@@ -143,9 +155,9 @@ func ensureDownloaded[T any](
 	download func(context.Context, T) (bool, error),
 ) ([]string, []string, error) {
 	var (
-		downloaded     = make([]string, 0, len(items))
-		pending        []string
-		downloadErrors []error
+		downloaded = make([]string, 0, len(items))
+		pending    []string
+		failures   downloadFailures
 	)
 
 	ctx, cancel := context.WithTimeout(ctx, modelDownloadCheckTimeout)
@@ -153,7 +165,7 @@ func ensureDownloaded[T any](
 
 	perItemTimeout := modelDownloadCheckTimeout / time.Duration(len(items))
 
-	for _, item := range items {
+	for i, item := range items {
 		itemKey := key(item)
 
 		if slices.Contains(existing, itemKey) {
@@ -166,7 +178,8 @@ func ensureDownloaded[T any](
 		cancel()
 
 		if err != nil {
-			downloadErrors = append(downloadErrors, fmt.Errorf("ensure %s %q is downloaded: %w", kind, itemKey, err))
+			failures.indices = append(failures.indices, i)
+			failures.causes = append(failures.causes, fmt.Errorf("%s %q download failed: %w", kind, itemKey, err))
 			continue
 		}
 		if !itemDownloaded {
@@ -177,10 +190,14 @@ func ensureDownloaded[T any](
 		downloaded = append(downloaded, itemKey)
 	}
 
-	return downloaded, pending, errors.Join(downloadErrors...)
+	if len(failures.causes) > 0 {
+		return downloaded, pending, &failures
+	}
+	return downloaded, pending, nil
 }
 
-func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistry) ([]url.URL, error) {
+// A new local root invalidates earlier checkpoint errors but requires no build download.
+func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistry) ([]url.URL, string, error) {
 	buildsByKey := make(map[string]url.URL)
 
 	for _, component := range dgd.Spec.Components {
@@ -192,12 +209,9 @@ func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistr
 		// Each LPX component owns one build, including an agent-only draft.
 		buildURL, err := registry.BuildURL(config.BuildID)
 		if err != nil {
-			return nil, fmt.Errorf("resolve LPX build URL %q: %w", config.BuildID, err)
+			return nil, "", fmt.Errorf("resolve LPX build URL %q: %w", config.BuildID, err)
 		}
-
-		if buildURL.Scheme == lpx.BuildSchemeGCS {
-			buildsByKey[buildURL.String()] = *buildURL
-		}
+		buildsByKey[buildURL.String()] = *buildURL
 	}
 
 	builds := make([]url.URL, 0, len(buildsByKey))
@@ -208,5 +222,7 @@ func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistr
 		return builds[i].String() < builds[j].String()
 	})
 
-	return builds, nil
+	digest := downloadDigest(builds, buildKey)
+	remote := slices.DeleteFunc(builds, func(build url.URL) bool { return build.Scheme != lpx.BuildSchemeGCS })
+	return remote, digest, nil
 }

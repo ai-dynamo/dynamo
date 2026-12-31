@@ -103,6 +103,7 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	// A step whose error must not stop the pass, and a final plan that the Cyborg
 	// placement refuses.
 	var stepErr, refused error
+	var dgd *v1beta1.DynamoGraphDeployment
 
 	// Persist the combined outcome before converting errors into bounded retries.
 	defer func(previous *v1alpha1.LPXGraphDeploymentStatus) {
@@ -135,6 +136,9 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 			result = ctrl.Result{}
 			return
 		}
+		if batch, ok := errors.AsType[*downloadFailures](err); ok && batch.warning != nil {
+			r.recorder.Eventf(dgd, deployment, "Warning", downloadFailedCondition, "Download", "%s", truncateMessage(batch.warning.Error(), maxEventNoteSize))
+		}
 
 		// Preserve bounded wakeups after reporting the failure; otherwise use error backoff.
 		if err != nil && result.RequeueAfter > 0 {
@@ -158,7 +162,7 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 
 	// DGD identity and input revision are checked before any workload writes.
 	// A cache miss or delayed handoff is not cleanup authority; owner GC handles deletion.
-	dgd, err := getDynamoGraphDeployment(ctx, r.Client, deployment)
+	dgd, err = getDynamoGraphDeployment(ctx, r.Client, deployment)
 	if client.IgnoreNotFound(err) != nil {
 		return ctrl.Result{}, err
 	}
@@ -227,10 +231,6 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	// Agents from the old template, requiring another release cycle.
 	stepErr = errors.Join(stepErr, r.removeReleasedAgentPods(ctx, pcsgs, requests))
 
-	if result, err := r.reconcileModelDownloads(ctx, deployment, dgd); err != nil || result.RequeueAfter > 0 {
-		return result, err
-	}
-
 	return r.reconcileWorkloads(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests)
 }
 
@@ -249,6 +249,17 @@ func (r *graphReconciler) reconcileWorkloads(
 	pclqs map[string]*grovev1alpha1.PodClique,
 	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
 ) (result ctrl.Result, err error) {
+	// Bind retry messages to the resolved build URLs before reading the manifest.
+	builds, buildDigest, err := collectBuilds(dgd, r.modelRegistry)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	result, err = r.reconcileModelDownloads(ctx, deployment, builds)
+	updateDownloadFailure(deployment, buildDigest, "", builds, buildKey, result.RequeueAfter > 0, err)
+	if err != nil || result.RequeueAfter > 0 {
+		return result, err
+	}
+
 	// Resolve and render every workload before deleting the running PCS.
 	workloads, err := r.resolveWorkloads(ctx, deployment, dgd)
 	if err != nil {
@@ -263,7 +274,11 @@ func (r *graphReconciler) reconcileWorkloads(
 
 	// Hold every write that replaces or updates the running PCS until Cyborg
 	// checkpoints are downloaded. Release cleanup has already run in Reconcile.
-	if result, err := r.reconcileCheckpointDownloads(ctx, deployment, workloads); err != nil || result.RequeueAfter > 0 {
+	checkpoints := workloadCheckpoints(workloads)
+	checkpointDigest := downloadDigest(checkpoints, (*lpx.Checkpoint).Key)
+	result, err = r.reconcileCheckpointDownloads(ctx, deployment, checkpoints)
+	updateDownloadFailure(deployment, buildDigest, checkpointDigest, checkpoints, (*lpx.Checkpoint).Key, result.RequeueAfter > 0, err)
+	if err != nil || result.RequeueAfter > 0 {
 		return result, err
 	}
 

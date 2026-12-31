@@ -6,6 +6,8 @@
 package controller
 
 import (
+	"context"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -26,8 +28,10 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/golden"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/operatorenv"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	modelpb "github.com/ai-dynamo/modelexpress/modelexpress_client/go/gen/modelexpress/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -69,6 +73,24 @@ func TestSetupDynamoGraphDeploymentWithoutLPXCRDs(t *testing.T) {
 		assert.NoError(c, env.Client().List(t.Context(), components, client.InNamespace(env.Namespace())))
 		assert.Len(c, components.Items, 2)
 	}, 20*time.Second, 50*time.Millisecond)
+}
+
+type pendingModelDownload struct {
+	modelpb.UnimplementedModelServiceServer
+	started chan context.Context
+}
+
+func (s *pendingModelDownload) EnsureModelDownloaded(_ *modelpb.ModelDownloadRequest, stream grpc.ServerStreamingServer[modelpb.ModelStatusUpdate]) error {
+	if err := stream.Send(&modelpb.ModelStatusUpdate{Status: modelpb.ModelStatus_DOWNLOADING}); err != nil {
+		return err
+	}
+	ctx := stream.Context()
+	select {
+	case s.started <- ctx:
+		<-ctx.Done()
+	case <-ctx.Done():
+	}
+	return ctx.Err()
 }
 
 func TestLPXPublicationFailureReachesDGDThroughSetup(t *testing.T) {
@@ -120,7 +142,17 @@ func TestLPXPublicationFailureReachesDGDThroughSetup(t *testing.T) {
 	require.NoError(t, env.Client().Create(t.Context(), quota))
 	quota.Status = corev1.ResourceQuotaStatus{Hard: quota.Spec.Hard.DeepCopy(), Used: corev1.ResourceList{quotaResource: resource.MustParse("0")}}
 	require.NoError(t, env.Client().Status().Update(t.Context(), quota))
+	t.Log("Hold one ModelExpress download open while another graph reconciles")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	defer server.Stop()
+	download := &pendingModelDownload{started: make(chan context.Context)}
+	modelpb.RegisterModelServiceServer(server, download)
+	go func() { _ = server.Serve(listener) }()
+
 	config = env.OperatorConfig().DeepCopy()
+	config.Infrastructure.ModelExpressURL = "http://" + listener.Addr().String()
 	config.Namespace.Restricted = env.Namespace()
 	env.StartManager(func(mgr ctrl.Manager) error {
 		return SetupDynamoGraphDeployment(mgr, DynamoGraphDeploymentSetupOptions{
@@ -128,7 +160,7 @@ func TestLPXPublicationFailureReachesDGDThroughSetup(t *testing.T) {
 		})
 	})
 
-	t.Log("Create only the public DGD and let production setup reconcile both controllers")
+	t.Log("Start the download through a public DGD")
 	source := &v1beta1.DynamoGraphDeployment{
 		Name: "publication-failure", Namespace: env.Namespace(),
 		Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{{
@@ -166,6 +198,18 @@ func TestLPXPublicationFailureReachesDGDThroughSetup(t *testing.T) {
 			}},
 		}}},
 	}
+	slow := source.DeepCopy()
+	slow.Name = "downloading"
+	slow.Spec.Components[0].LPX.BuildID = "gs://bucket/slow"
+	require.NoError(t, env.Client().Create(t.Context(), slow))
+	var stream context.Context
+	select {
+	case stream = <-download.started:
+	case <-time.After(20 * time.Second):
+		t.Fatal("ModelExpress download did not start")
+	}
+
+	t.Log("Report the second graph's publication failure before the first download completes")
 	require.NoError(t, env.Client().Create(t.Context(), source))
 	key := client.ObjectKeyFromObject(source)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -177,6 +221,8 @@ func TestLPXPublicationFailureReachesDGDThroughSetup(t *testing.T) {
 			assert.Contains(c, ready.Message, "exceeded quota: block-lpx-publication")
 		}
 	}, 20*time.Second, 50*time.Millisecond)
+
+	require.NoError(t, stream.Err())
 
 	t.Log("Change LPX intent so the failing child generation is newer than its completed observation")
 	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {

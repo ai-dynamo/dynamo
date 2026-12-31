@@ -339,6 +339,9 @@ SPDX-License-Identifier: Apache-2.0
   Reuse fresh successful observations by build URL across revisions, without
   renewing `LastCheckedAt`. Check new or expired builds. Only a Ready deployment
   whose generation has been observed may ignore a failed periodic refresh.
+- Read download progress until a terminal result or the RPC deadline. Warn the
+  owning DGD after saving a new failure. Keep the last error in the Pending
+  message until the download succeeds or the selected inputs change.
 - Each build supplies nonempty `lpuUnits`. Runtimes read placement from the
   build, so the operator does not create runtime ConfigMaps.
 
