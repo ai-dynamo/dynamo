@@ -1,21 +1,22 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use async_trait::async_trait;
 use dynamo_discovery::{EngineKind, EngineRequirements};
 use dynamo_kv_router::plugins::host::RouterPlugins;
 use dynamo_kv_router::plugins::request_classifier::RequestClassifierFactory;
-use dynamo_model_card::{local_model::LocalModel, model_type::ModelType};
+use dynamo_model_card::model_type::ModelType;
 use dynamo_runtime::DistributedRuntime;
 use tokio_rustls::TlsAcceptor;
 
 use crate::{
-    entrypoint::EngineConfig,
-    frontend_input::{FrontendInput, InputHost, InputSetup, run_frontend_input},
-    http::service::{
-        FrontendRouteExtension,
-        service_v2::{self, HostedHttpService},
+    entrypoint::{
+        EngineConfig,
+        ingress::{
+            FrontendRouteExtension, IngressContext, IngressRequirements, IngressSystemRoutes,
+            IngressTransport, run_ingress_with_plugins,
+        },
     },
+    http::service::service_v2::{self, HttpServiceConfigBuilder},
 };
 
 /// Dynamo's complete discovery-backed HTTP frontend.
@@ -59,54 +60,83 @@ impl HttpFrontend {
         distributed_runtime: DistributedRuntime,
         engine_config: EngineConfig,
     ) -> anyhow::Result<()> {
-        run_frontend_input(
-            HttpInput,
+        run_ingress_with_plugins(
+            HttpInput::new(&engine_config),
             distributed_runtime,
             engine_config,
+            None,
             self.plugins,
             self.frontend_route_extensions,
-            Default::default(),
         )
         .await
     }
 }
 
 /// Whether the engine-native generate routes are on regardless of their
-/// environment switches. `configure` reads it to tell the model watcher which
-/// capabilities to ask workers for, and `build_http_service` to mount the
+/// environment switches. `requirements` reads it to tell the model watcher which
+/// capabilities to ask workers for, and the service builder to mount the
 /// routes, so the two cannot disagree.
 const ENABLE_ENGINE_APIS: bool = false;
 
 /// The OpenAI compatible HTTP server as a frontend input.
-struct HttpInput;
+struct HttpInput {
+    builder: HttpServiceConfigBuilder,
+    systemone_enabled: bool,
+    models_are_discovered: bool,
+}
 
-#[async_trait]
-impl FrontendInput for HttpInput {
+impl HttpInput {
+    fn new(engine: &EngineConfig) -> Self {
+        let model = engine.local_model();
+        let mut builder = service_v2::HttpService::builder().port(model.http_port());
+        if let Some(http_host) = model.http_host() {
+            builder = builder.host(http_host);
+        }
+        Self {
+            builder: builder
+                .with_request_template(model.request_template())
+                .migration_limit(model.migration_limit())
+                .batch_gateway_url(model.batch_gateway_url().map(str::to_owned))
+                .frontend_api_config(model.frontend_api_config().clone())
+                .enable_engine_apis(ENABLE_ENGINE_APIS),
+            systemone_enabled: model.frontend_api_config().systemone_enabled(),
+            models_are_discovered: matches!(engine, EngineConfig::Dynamic { .. }),
+        }
+    }
+}
+
+impl IngressTransport for HttpInput {
     fn name(&self) -> &'static str {
         "http"
     }
 
-    fn configure(&self, config: &LocalModel, setup: &mut InputSetup) -> anyhow::Result<()> {
-        let mut requirements = EngineRequirements::standard();
-        if config.frontend_api_config().systemone_enabled() {
-            requirements.insert(EngineKind::Decision);
+    fn requirements(&self) -> anyhow::Result<IngressRequirements> {
+        let mut engines = EngineRequirements::standard();
+        if self.systemone_enabled {
+            engines.insert(EngineKind::Decision);
         }
         for kind in service_v2::generate_engine_requirements(ENABLE_ENGINE_APIS)? {
-            requirements.insert(kind);
+            engines.insert(kind);
         }
-        setup
-            .require_engines(requirements)
-            .enable_chat_engine_factory()
-            .embed_system_routes();
-        Ok(())
+        let mut requirements = IngressRequirements::new(engines);
+        requirements.system_routes = IngressSystemRoutes::Embedded;
+        Ok(requirements)
     }
 
-    async fn run(self: Box<Self>, mut host: InputHost) -> anyhow::Result<()> {
-        let http_service = build_http_service(&mut host)?;
-        if host.models_are_discovered() {
+    async fn run(self, mut context: IngressContext) -> anyhow::Result<()> {
+        let system_routes = context
+            .take_embedded_system_routes()
+            .ok_or_else(|| anyhow::anyhow!("HTTP input requires embedded system routes"))?;
+        let frontend = context.frontend();
+        let http_service = self.builder.build_hosted(
+            frontend.clone(),
+            context.tls_config().map(TlsAcceptor::from),
+            system_routes,
+        )?;
+        if self.models_are_discovered {
             // Enable and disable routes as models come and go. Subscribe before the
             // first look at the catalog, so no change between the two is missed.
-            let mut model_changes = host.frontend().model_changes();
+            let mut model_changes = frontend.model_changes();
             let service = http_service.clone();
             let _endpoint_enabler_task = tokio::spawn(async move {
                 let mut served = ModelType::empty();
@@ -131,8 +161,9 @@ impl FrontendInput for HttpInput {
                 .collect::<Vec<String>>()
         );
 
-        let lifecycle = host.lifecycle().clone();
-        http_service.run(lifecycle.wait_for_drain_complete()).await
+        http_service
+            .run(frontend.lifecycle().wait_for_drain_complete())
+            .await
     }
 }
 
@@ -156,28 +187,6 @@ pub async fn run_with_frontend_route_extensions(
         .frontend_route_extensions(frontend_route_extensions)
         .run(distributed_runtime, engine_config)
         .await
-}
-
-fn build_http_service(host: &mut InputHost) -> anyhow::Result<HostedHttpService> {
-    let local_model = host.config();
-    let mut builder = service_v2::HttpService::builder().port(local_model.http_port());
-    if let Some(http_host) = local_model.http_host() {
-        builder = builder.host(http_host);
-    }
-    builder = builder
-        .with_request_template(local_model.request_template())
-        .migration_limit(local_model.migration_limit())
-        .batch_gateway_url(local_model.batch_gateway_url().map(str::to_owned))
-        .frontend_api_config(local_model.frontend_api_config().clone())
-        .enable_engine_apis(ENABLE_ENGINE_APIS);
-    let system_routes = host
-        .take_system_routes()
-        .ok_or_else(|| anyhow::anyhow!("HTTP input requires embedded system routes"))?;
-    builder.build_hosted(
-        host.frontend(),
-        host.tls_config().map(TlsAcceptor::from),
-        system_routes,
-    )
 }
 
 #[cfg(test)]

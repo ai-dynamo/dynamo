@@ -6,6 +6,7 @@
 use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 
 use async_trait::async_trait;
+use axum::Router;
 use dynamo_discovery::{CommittedCatalog, ModelManager, engines::make_echo_engine};
 use dynamo_http_server::lifecycle::InflightPermit;
 use dynamo_kv_router::plugins::host::RouterPlugins;
@@ -19,6 +20,7 @@ use dynamo_runtime::{
     },
 };
 use futures::{Stream, StreamExt};
+use tokio_rustls::rustls::ServerConfig;
 use uuid::Uuid;
 
 pub use dynamo_discovery::types::Annotated;
@@ -40,8 +42,8 @@ pub use crate::frontend_input::extension::{
 
 use super::EngineConfig;
 use crate::frontend_input::{
-    FrontendHandle, FrontendInput, InProcessModelName, InputHost, InputSetup, admit_inference,
-    run_frontend_input,
+    FrontendHandle, FrontendInput, InProcessModelName, InputHost, InputSetup, SystemRoutes,
+    admit_inference, run_frontend_input,
 };
 
 /// A transport that owns its listeners and wire protocol, not discovery or routing.
@@ -115,6 +117,8 @@ pub enum IngressSystemRoutes {
         address: SocketAddr,
         readiness: Option<IngressReadinessPredicate>,
     },
+    /// Let the transport merge the routes into its own HTTP listener.
+    Embedded,
 }
 
 /// Run a custom transport. The optional plaintext companion listener serves
@@ -257,15 +261,20 @@ impl<T: IngressTransport> FrontendInput for Adapter<T> {
                     },
                 );
             }
+            IngressSystemRoutes::Embedded => {
+                setup.embed_system_routes();
+            }
         }
         Ok(())
     }
 
-    async fn run(self: Box<Self>, host: InputHost) -> anyhow::Result<()> {
+    async fn run(self: Box<Self>, mut host: InputHost) -> anyhow::Result<()> {
         self.transport
             .run(IngressContext {
                 frontend: host.frontend(),
                 requirements: Arc::new(host.engine_requirements().clone()),
+                tls: host.tls_config(),
+                system_routes: host.take_system_routes().map(Arc::new),
             })
             .await
     }
@@ -276,11 +285,35 @@ impl<T: IngressTransport> FrontendInput for Adapter<T> {
 pub struct IngressContext {
     frontend: Arc<FrontendHandle>,
     requirements: Arc<EngineRequirements>,
+    tls: Option<Arc<ServerConfig>>,
+    system_routes: Option<Arc<SystemRoutes>>,
 }
 
 impl IngressContext {
     pub(crate) fn frontend(&self) -> &Arc<FrontendHandle> {
         &self.frontend
+    }
+
+    pub(crate) fn take_embedded_system_routes(&mut self) -> Option<SystemRoutes> {
+        self.system_routes.take().map(Arc::unwrap_or_clone)
+    }
+
+    /// TLS configuration for an embedded listener, if configured by the host.
+    pub fn tls_config(&self) -> Option<Arc<ServerConfig>> {
+        self.tls.clone()
+    }
+
+    /// Host system routes and route extensions when embedded. Readiness uses the
+    /// host's lifecycle and whether any model can serve a request.
+    pub fn system_router(&self) -> Option<Router> {
+        let routes = self.system_routes.as_ref()?;
+        let catalog = self.frontend.catalog().clone();
+        Some(
+            routes
+                .router
+                .clone()
+                .with_state(Arc::new(move || catalog.has_any_ready_model())),
+        )
     }
 
     /// Primary model names and current transport-independent availability, sorted by name.
@@ -552,8 +585,10 @@ mod catalog {
 mod tests {
     use super::*;
     use crate::frontend_input::{FrontendCore, FrontendCoreConfig};
+    use axum::{body::Body, http::Request};
     use dynamo_discovery::engines::StreamingEngineAdapter;
     use serde_json::json;
+    use tower::ServiceExt;
 
     #[tokio::test]
     async fn local_echo_runner_registers_model_and_honors_shutdown() {
@@ -568,12 +603,35 @@ mod tests {
                 [EngineKind::Completions].into_iter().collect()
             }
 
+            fn requirements(&self) -> anyhow::Result<IngressRequirements> {
+                let mut requirements = IngressRequirements::new(self.engine_requirements());
+                requirements.system_routes = IngressSystemRoutes::Embedded;
+                Ok(requirements)
+            }
+
             async fn run(self, context: IngressContext) -> anyhow::Result<()> {
                 assert_eq!(context.models(), vec![("probe-model".to_owned(), true)]);
                 assert!(context.is_ready());
+                let router = context.system_router().expect("embedded system routes");
+                let health = || {
+                    Request::get(format!(
+                        "{}?require_model=true",
+                        crate::http::service::health::configured_health_path()
+                    ))
+                    .body(Body::empty())
+                    .unwrap()
+                };
+                assert_eq!(
+                    router.clone().oneshot(health()).await.unwrap().status(),
+                    axum::http::StatusCode::OK,
+                );
                 self.0.cancel();
                 context.draining().await;
                 assert!(matches!(context.admit(), Err(IngressError::Draining)));
+                assert_eq!(
+                    router.oneshot(health()).await.unwrap().status(),
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                );
                 context.stopped().await;
                 Ok(())
             }
@@ -612,6 +670,8 @@ mod tests {
         let context = IngressContext {
             frontend: core.handle().clone(),
             requirements: Arc::new([EngineKind::Completions].into_iter().collect()),
+            tls: None,
+            system_routes: None,
         };
         let admission = context.admit().unwrap();
         let controller = core.lifecycle_controller();

@@ -51,6 +51,7 @@ static HTTP_SVC_LIVE_PATH_ENV: &str = "DYN_HTTP_SVC_LIVE_PATH";
 
 /// Assembled system routes (`/health`, `/live`, `/metrics`, plus extensions)
 /// ready to be served by the host or embedded onto an HTTP input's listener.
+#[derive(Clone)]
 pub(crate) struct SystemRoutes {
     pub(crate) docs: Vec<RouteDoc>,
     pub(crate) router: Router<health::ModelReadiness>,
