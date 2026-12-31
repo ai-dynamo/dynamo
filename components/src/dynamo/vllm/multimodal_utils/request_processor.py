@@ -87,7 +87,7 @@ MmUuids = dict[str, list[str | None]]
 # executor, which media loading and other to_thread callers share.
 _MM_UUID_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mm-uuid")
 
-_INJECTED_MM_HASHES_PRUNE_AT = 4096
+_MAX_MM_RECEIVES = 8
 
 
 @dataclass(slots=True)
@@ -124,81 +124,69 @@ class _TransferAwareSenderCache(LruKeyReplicatedSenderCache):
     def __init__(self, sender: LruKeyReplicatedSenderCache) -> None:
         # Preserve the renderer's existing metadata, order and hit counters.
         self._cache = sender._cache
-        self._injected: dict[str, tuple[_CacheInjection, bool]] = {}
+        self._injected: WeakKeyDictionary[
+            MultiModalProcessorCacheItemMetadata, _CacheInjection
+        ] = WeakKeyDictionary()
         self.injecting: _CacheInjection | None = None
 
     def is_cached(self, mm_hashes: list[str]) -> list[bool]:
         # Only raw processing probes for missing items. By now vLLM has
         # resolved native hashes and added any UUID prefixes.
-        return [self.is_cached_item(h) and self._can_render(h) for h in mm_hashes]
+        return [self._can_render(h) for h in mm_hashes]
 
     def _can_render(self, mm_hash: str) -> bool:
-        entry = self._injected.get(mm_hash)
-        return entry is None or entry[1]
+        metadata = self._cache.peek(mm_hash)
+        return metadata is not None and (
+            metadata not in self._injected or bool(metadata.prompt_updates)
+        )
 
     def get_cached_item(self, mm_hash: str) -> MultiModalProcessorCacheInItem:
         # vLLM snapshots hits before earlier misses in a large request can
         # evict them. Only unconfirmed raw hits have a local payload.
-        entry = self._injected.get(mm_hash)
-        pending = entry[0].raw_hits if entry is not None else None
-        if pending is not None:
-            metadata = self._cache.peek(mm_hash)
-            if metadata is not None and metadata in pending:
+        metadata = self._cache.peek(mm_hash)
+        if metadata is not None:
+            transfer = self._injected.get(metadata)
+            pending = transfer.raw_hits if transfer is not None else None
+            if pending is not None and metadata in pending:
                 return pending[metadata], metadata.prompt_updates
         return None
 
     def get_and_update_item(
         self, mm_item: MultiModalProcessorCacheInItem, mm_hash: str
     ) -> MultiModalProcessorCacheOutItem:
-        previous = self._injected.get(mm_hash)
-        if self.injecting is None and mm_item is not None and previous is not None:
+        metadata = self._cache.peek(mm_hash)
+        previous = self._injected.get(metadata) if metadata is not None else None
+        if (
+            self.injecting is None
+            and mm_item is not None
+            and metadata is not None
+            and previous is not None
+            and not metadata.prompt_updates
+        ):
             # Replace the transfer only once raw processing succeeds. A
             # failed probe must leave both caches' eviction order untouched.
             self.invalidate(mm_hash)
         item, updates = super().get_and_update_item(mm_item, mm_hash)
-        # A raw hit can supply prompt updates even when its last transfer
-        # was cancelled. Resend once, since the receiver may have evicted it.
-        pending = previous[0].raw_hits if previous is not None else None
-        if (
-            item is None
-            and updates
-            and (pending is not None or self.injecting is not None)
-        ):
-            # super() already promoted the hit and counted it in the stats.
-            metadata = self._cache.__getitem__(mm_hash, update_info=False)
-            if pending is not None:
-                replay = pending.pop(metadata, None)
-                if self.injecting is None:
-                    item = replay
-            if self.injecting is not None and mm_item is not None:
-                self.injecting.remember_hit(metadata, mm_item[0])
-
-        if self.injecting is not None and self.is_cached_item(mm_hash):
-            if previous is not None and mm_item is not None:
-                transfer, _ = previous
-                if transfer is not self.injecting and not transfer.accepted:
+        if self.injecting is None:
+            # Prompt expansion can still fail after merge. Raw hits cannot
+            # confirm receiver admission, so leave replay available until
+            # an accepted transfer supersedes it or the metadata is evicted.
+            pending = previous.raw_hits if previous is not None else None
+            if item is None and pending is not None and metadata is not None:
+                item = pending.get(metadata)
+        elif mm_item is not None:
+            metadata = self._cache.peek(mm_hash)
+            if metadata is not None:
+                if item is None and updates:
+                    self.injecting.remember_hit(metadata, mm_item[0])
+                if (
+                    previous is not None
+                    and previous is not self.injecting
+                    and not previous.accepted
+                ):
                     item = mm_item[0]
-            self._injected[mm_hash] = (self.injecting, bool(updates))
-        else:
-            self._injected.pop(mm_hash, None)
-
-        if item is not None and len(self._injected) > max(
-            _INJECTED_MM_HASHES_PRUNE_AT, 2 * len(self._cache)
-        ):
-            self._injected = {
-                key: entry
-                for key, entry in self._injected.items()
-                if self.is_cached_item(key)
-            }
+                self._injected[metadata] = self.injecting
         return item, updates
-
-    def invalidate(self, mm_hash: str) -> None:
-        super().invalidate(mm_hash)
-        self._injected.pop(mm_hash, None)
-
-    def clear_cache(self) -> None:
-        super().clear_cache()
-        self._injected.clear()
 
 
 def mark_forwarded_mm_hashes_for_routing(
@@ -546,6 +534,9 @@ class VllmMultimodalRequestProcessor:
         """Bind the engine client, loaders, and model-specific multimodal policy."""
         self.model = model
         self.engine_client = engine_client
+        # Bound decoded payloads queued behind the single renderer worker.
+        # Raw preprocessing never acquires a receive slot.
+        self._mm_receive_slots = asyncio.Semaphore(_MAX_MM_RECEIVES)
         self.enable_multimodal = enable_multimodal
         self.enable_frontend_decoding = enable_frontend_decoding
         self.trust_remote_code = trust_remote_code
@@ -1090,6 +1081,18 @@ class VllmMultimodalRequestProcessor:
             ) from exc
 
     async def _receive_mm_kwargs(
+        self,
+        extra_args: dict[str, Any],
+        transport: str,
+        receiver: MmKwargsReceiver,
+        metadata: MmKwargsShmTransferMetadata | MmKwargsTransferMetadata,
+    ) -> dict[str, Any]:
+        async with self._mm_receive_slots:
+            return await self._receive_and_inject_mm_kwargs(
+                extra_args, transport, receiver, metadata
+            )
+
+    async def _receive_and_inject_mm_kwargs(
         self,
         extra_args: dict[str, Any],
         transport: str,

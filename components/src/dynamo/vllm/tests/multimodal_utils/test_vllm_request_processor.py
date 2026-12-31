@@ -2402,7 +2402,7 @@ def transfer_cache():
         receive=AsyncMock(return_value={"__pickled_kwargs_item__": [payload]})
     )
 
-    async def transfer(extra_args, metadata_hashes, modality="image"):
+    async def transfer(extra_args, metadata_hashes, modality="image", source=receiver):
         result = await processor._receive_mm_kwargs(
             {
                 **extra_args,
@@ -2410,7 +2410,7 @@ def transfer_cache():
                 "expanded_token_ids": [10, 11, 12],
             },
             "shm",
-            receiver,
+            source,
             SimpleNamespace(modality=modality, mm_hashes=metadata_hashes),
         )
         return result["mm_kwargs"][modality][0]
@@ -2550,6 +2550,52 @@ async def test_raw_render_after_transfer_does_not_hit_injected_cache_entry(
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(15)
+async def test_bounded_receive_while_raw_worker_busy(transfer_cache):
+    processor, transfer, _ = transfer_cache
+    renderer = processor.engine_client.renderer
+    release = threading.Event()
+    blocker = asyncio.get_running_loop().run_in_executor(
+        renderer._mm_executor, release.wait, 15
+    )
+    payload = bytearray(encode_mm_kwargs_item(_real_kwargs_item()))
+    limit = mod._MAX_MM_RECEIVES
+    started = []
+
+    async def receive(metadata):
+        key = metadata.mm_hashes[0]
+        started.append(key)
+        if key == "bad":
+            raise ValueError("receive failed")
+        return {"__pickled_kwargs_item__": [payload]}
+
+    source = SimpleNamespace(receive=receive)
+    keys = [str(i) for i in range(limit)] + ["bad", "retry", "waiting"]
+    tasks = [asyncio.create_task(transfer({}, [key], source=source)) for key in keys]
+    try:
+        await asyncio.sleep(0)
+        assert started == keys[:limit]
+        tasks[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[0]
+        with pytest.raises(mod.MultimodalTransferError):
+            await tasks[limit]
+        await asyncio.sleep(0)
+        assert started == keys[:-1]
+        assert not blocker.done()
+    finally:
+        release.set()
+        await blocker
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert started == keys
+    assert all(
+        isinstance(results[i], mod.MultiModalKwargsItem)
+        for i in range(1, len(keys))
+        if i != limit
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(15)
 async def test_cancelled_queued_transfer_releases_tensor(transfer_cache, monkeypatch):
     processor, transfer, _ = transfer_cache
     renderer = processor.engine_client.renderer
@@ -2606,7 +2652,9 @@ def _cancel_after_injection(transfer_cache, monkeypatch, key):
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(15)
-@pytest.mark.parametrize("stage", ["immediate", "receiver-evicted", "mixed-batch"])
+@pytest.mark.parametrize(
+    "stage", ["immediate", "receiver-evicted", "failed-render", "mixed-batch"]
+)
 async def test_uuid_only_after_cancelled_transfer_hit(
     transfer_cache, monkeypatch, stage
 ):
@@ -2630,12 +2678,23 @@ async def test_uuid_only_after_cancelled_transfer_hit(
 
     with pytest.raises(asyncio.CancelledError):
         await _cancel_after_injection(transfer_cache, monkeypatch, key)
-    if stage == "receiver-evicted":
+    if stage in ("receiver-evicted", "failed-render"):
         receiver.get_and_update_item(await transfer({}, ["c"]), "c")
         assert key not in receiver._cache
 
     cache = renderer.mm_processor_cache
     probe = _RawCacheProcessor(parser)
+    if stage == "failed-render":
+        hits, _ = probe._get_cache_missing_items(cache, items, hashes)
+        failed, updates = probe._merge_mm_kwargs(
+            cache, hashes, hits, {"image": []}, {"image": []}
+        )
+        assert failed["image"][0] is not None
+        # No matching placeholder, so this render never reaches the receiver.
+        _, matches = apply_token_matches([10], updates)
+        assert matches["image"] == [None]
+        assert key not in receiver._cache
+
     hits, _ = probe._get_cache_missing_items(cache, items, hashes)
     assert hits["image"] == [False] * len(misses) + [True]
     data, updates = probe._merge_mm_kwargs(
@@ -2650,8 +2709,14 @@ async def test_uuid_only_after_cancelled_transfer_hit(
     assert tokens == [10] + [11, 12] * count
     for i, mm_hash in enumerate(hashes["image"][:-1]):
         receiver.get_and_update_item(data["image"][i], mm_hash)
+    assert data["image"][-1] is not None
     recovered = receiver.get_and_update_item(data["image"][-1], key)
     assert torch.equal(recovered["pixel_values"].data, raw["pixel_values"].data)
+    # Raw cache merge cannot confirm admission. An accepted transfer can.
+    if not misses:
+        retry = await transfer({}, [key])
+        assert retry is not None
+        recovered = receiver.get_and_update_item(retry, key)
     assert cache.get_and_update_item(None, key)[0] is None
     assert receiver.get_and_update_item(None, key) is recovered
     assert list(cache._cache.order) == list(receiver._cache.order)
@@ -2692,15 +2757,16 @@ async def test_interrupted_transfer_preserves_lru(transfer_cache, monkeypatch, k
 
 
 @pytest.mark.asyncio
-async def test_transfer_cache_eviction_and_reset(transfer_cache, monkeypatch):
+async def test_transfer_cache_eviction_and_reset(transfer_cache):
     processor, transfer, receiver = transfer_cache
     renderer = processor.engine_client.renderer
-    monkeypatch.setattr(mod, "_INJECTED_MM_HASHES_PRUNE_AT", 2)
     for index in range(20):
         key = str(index)
         receiver.get_and_update_item(await transfer({}, [key]), key)
     cache = renderer.mm_processor_cache
-    assert len(cache._injected) <= 4
+    assert isinstance(cache._injected, weakref.WeakKeyDictionary)
+    assert set(cache._injected) == {cache._cache.peek(k) for k in ("18", "19")}
+    old = weakref.ref(cache._cache.peek("18"))
     assert cache.is_cached(["18", "19"]) == [False, False]
     assert await transfer({}, ["18"]) is None
     receiver.get_and_update_item(None, "18")
@@ -2710,6 +2776,8 @@ async def test_transfer_cache_eviction_and_reset(transfer_cache, monkeypatch):
     data = await transfer({}, ["18"])
     assert data is not None
     receiver.get_and_update_item(data, "18")
+    assert old() is None
+    assert list(cache._injected) == [cache._cache.peek("18")]
     assert not cache.is_cached_item("19")
     cache.clear_cache()
     assert not cache._injected
