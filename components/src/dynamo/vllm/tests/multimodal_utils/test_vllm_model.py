@@ -50,6 +50,13 @@ class TestMultiModalUtils:
             # Embedding values are randomly genearted as placehodler, we only check the shape
             assert mm_data["image"]["image_embeds"].shape == (2, 1024)
 
+    def test_decode_handoff_contract_breaks_are_server_errors(self):
+        with pytest.raises(RuntimeError, match="No image grid provided"):
+            construct_qwen_decode_mm_data(None, (1, 3, 1024), "req-1")
+
+        with pytest.raises(RuntimeError, match="embeddings_shape is required"):
+            construct_qwen_decode_mm_data([(1, 3, 1024)], None, "req-1")
+
 
 class TestLoadVisionModel:
     def test_vllm_encoder_settings_from_environment(self, monkeypatch):
@@ -74,7 +81,28 @@ class TestLoadVisionModel:
         assert kwargs["gpu_memory_utilization"] == 0.125
         assert kwargs["kv_cache_memory_bytes"] == 4294967296
         assert kwargs["max_num_seqs"] == 64
+        assert kwargs["mm_device_do_normalize"] is False
         assert loaded is fake_visual
+
+    @pytest.mark.skipif(
+        model_module.reserve_mm_ipc_gpu_memory is None,
+        reason="vLLM has no multimodal GPU memory reservation",
+    )
+    @pytest.mark.parametrize(
+        "backend", ["pynvvideocodec", "opencv"], ids=["gpu-decoder", "cpu-decoder"]
+    )
+    def test_encoder_kv_cache_survives_decoder_reservation(self, monkeypatch, backend):
+        monkeypatch.delenv("DYN_VLLM_ENCODER_KV_CACHE_MEMORY_BYTES", raising=False)
+        monkeypatch.setenv("VLLM_VIDEO_LOADER_BACKEND", backend)
+
+        requested = model_module._encoder_kv_cache_memory_bytes()
+
+        assert (
+            model_module.reserve_mm_ipc_gpu_memory(
+                requested, model_module.MultiModalConfig()
+            )
+            == model_module._ENCODER_KV_CACHE_MEMORY_BYTES
+        )
 
     def test_encoder_kernel_warmup_patch_is_scoped(self, monkeypatch):
         worker_module = import_module("vllm.v1.worker.gpu_worker")

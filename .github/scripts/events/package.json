@@ -3,11 +3,15 @@
   "version": "1.0.0",
   "description": "Pinned deps for .github/scripts/generate-events.js and update-events.js",
   "type": "commonjs",
+  "scripts": {
+    "test": "node --test expand-events.test.js"
+  },
   "dependencies": {
     "node-ical": "0.20.0"
   },
   "overrides": {
-    "axios": ">=1.18.1 <2.0.0"
+    "axios": ">=1.18.1 <2.0.0",
+    "follow-redirects": ">=1.16.2 <2.0.0"
   },
   "private": true
 }

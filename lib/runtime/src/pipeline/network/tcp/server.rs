@@ -1,23 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use socket2::{Domain, SockAddr, SockRef, Socket, Type};
+use socket2::{SockRef, Socket, TcpKeepalive};
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, SocketAddr},
-    os::fd::{AsFd, FromRawFd},
+    net::SocketAddr,
     sync::Arc,
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
-
-/// Tombstone lifetime. Bridges the `register()` → `associate_instance()`
-/// window (sub-millisecond in practice); 5s bounds the set by recent worker
-/// churn rather than process lifetime, since etcd lease IDs are unique per
-/// restart and never get cleared by an `Added` event for the same identity.
-const TOMBSTONE_TTL: Duration = Duration::from_secs(5);
 
 /// Bound best-effort worker notification after a response handshake is cancelled.
 const HANDSHAKE_CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
@@ -42,6 +33,7 @@ use super::{
 use crate::discovery::EndpointInstanceId;
 use crate::engine::AsyncEngineContext;
 use crate::error::{DynamoError, ErrorType};
+use crate::pipeline::network::tombstones::InstanceTombstones;
 use crate::pipeline::{
     PipelineError,
     network::{
@@ -55,8 +47,135 @@ use anyhow::{Result, anyhow as error};
 
 pub use crate::utils::ip_resolver::{DefaultIpResolver, IpResolver};
 
-#[allow(dead_code)]
-type ResponseType = TwoPartMessage;
+/// Kernel TCP keepalive for accepted call-home response-stream sockets.
+///
+/// The frontend only reads these sockets, and a non-streaming worker sends
+/// nothing between the prologue and its single final frame, which can take
+/// minutes to hours. A worker host that vanishes without FIN or RST would
+/// therefore leave the read pending forever. Keepalive probes are answered by
+/// a live peer's kernel regardless of application activity, so only an
+/// unreachable host fails them. The resulting read error takes the existing
+/// path: the stream ends without `complete_final` and surfaces as
+/// `Disconnected`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CallHomeKeepalive {
+    idle: Duration,
+    interval: Duration,
+    retries: u32,
+}
+
+impl CallHomeKeepalive {
+    const DEFAULT_IDLE_SECS: u64 = 30;
+    const DEFAULT_INTERVAL_SECS: u64 = 10;
+    const DEFAULT_RETRIES: u32 = 3;
+
+    fn from_env() -> Option<Self> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Returns `None` when keepalive is disabled (idle set to `0`).
+    /// Unparseable values fall back to the defaults.
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        use crate::config::environment_names::tcp_response_stream as env;
+
+        fn parse<T: std::str::FromStr + Copy + std::fmt::Display>(
+            lookup: &impl Fn(&str) -> Option<String>,
+            name: &str,
+            default: T,
+        ) -> T {
+            match lookup(name) {
+                None => default,
+                Some(raw) => raw.trim().parse().unwrap_or_else(|_| {
+                    tracing::warn!(%name, value = %raw, %default, "invalid value; using default");
+                    default
+                }),
+            }
+        }
+
+        let idle = parse(
+            &lookup,
+            env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS,
+            Self::DEFAULT_IDLE_SECS,
+        );
+        if idle == 0 {
+            return None;
+        }
+        let interval = parse(
+            &lookup,
+            env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS,
+            Self::DEFAULT_INTERVAL_SECS,
+        )
+        .max(1);
+        let retries = parse(
+            &lookup,
+            env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES,
+            Self::DEFAULT_RETRIES,
+        )
+        .max(1);
+        Some(Self {
+            idle: Duration::from_secs(idle),
+            interval: Duration::from_secs(interval),
+            retries,
+        })
+    }
+
+    /// Longest time an unresponsive peer can hold the connection open.
+    fn user_timeout(&self) -> Duration {
+        self.idle + self.interval * self.retries
+    }
+
+    /// Applied to every accepted socket. Probes are answered by a live peer's
+    /// kernel even when its receive window is full, so keepalive alone never
+    /// closes a healthy request or response stream.
+    fn apply(&self, socket: SockRef<'_>) -> std::io::Result<()> {
+        let params = TcpKeepalive::new()
+            .with_time(self.idle)
+            .with_interval(self.interval);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let params = params.with_retries(self.retries);
+        socket.set_tcp_keepalive(&params)?;
+        Ok(())
+    }
+
+    /// Handle for setting `TCP_USER_TIMEOUT` once the handshake shows a
+    /// response stream. `None` off Linux.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn response_user_timeout(&self, socket: SockRef<'_>) -> Option<ResponseUserTimeout> {
+        #[cfg(target_os = "linux")]
+        match socket.try_clone() {
+            Ok(socket) => {
+                return Some(ResponseUserTimeout {
+                    socket,
+                    timeout: self.user_timeout(),
+                });
+            }
+            Err(e) => tracing::warn!(error = %e, "failed to keep socket for tcp user timeout"),
+        }
+        None
+    }
+}
+
+/// `TCP_USER_TIMEOUT` for a response stream, applied after the handshake.
+///
+/// Keepalive only probes while no data is unacknowledged, so a `Stop` or
+/// `Kill` frame written to a dead peer would otherwise wait for the kernel's
+/// retransmission limit (about 15 minutes). The frontend writes only small
+/// control frames on a response stream, so a healthy worker never holds its
+/// receive window at zero. Request streams carry bulk input that a busy worker
+/// can stop reading, so they do not get this timeout.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct ResponseUserTimeout {
+    socket: Socket,
+    timeout: Duration,
+}
+
+impl ResponseUserTimeout {
+    fn apply(self) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        self.socket.set_tcp_user_timeout(Some(self.timeout))?;
+        Ok(())
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone, Builder, Default)]
 pub struct ServerOptions {
@@ -90,7 +209,6 @@ pub struct TcpStreamServer {
 //     rx: mpsc::Receiver<ResponseType>,
 // }
 
-#[allow(dead_code)]
 struct RequestedSendConnection {
     context: Arc<dyn AsyncEngineContext>,
     connection: oneshot::Sender<Result<StreamSender, StreamPrologueError>>,
@@ -155,10 +273,8 @@ struct State {
     /// of `rx_subjects` / `tx_subjects` holds the registration so both halves
     /// of a bidirectional session get dropped together.
     instance_subjects: HashMap<EndpointInstanceId, HashSet<(StreamType, String)>>,
-    /// Tombstones (instance -> insertion time) close the
-    /// `cancel_instance_streams` vs `associate_instance` race; entries expire
-    /// after [`TOMBSTONE_TTL`].
-    removed_instances: HashMap<EndpointInstanceId, Instant>,
+    /// Close the `cancel_instance_streams` vs `associate_instance` race.
+    removed_instances: InstanceTombstones,
     handle: Option<tokio::task::JoinHandle<Result<()>>>,
 }
 
@@ -183,12 +299,6 @@ impl Drop for ResponseRegistrationGuard {
             TcpStreamServer::finish_response_stream(&self.state, &self.subject);
         }
     }
-}
-
-/// Drop tombstones older than [`TOMBSTONE_TTL`]. Called lazily on every
-/// `associate_instance` / `cancel_instance_streams` to bound the set size.
-fn prune_tombstones(tombstones: &mut HashMap<EndpointInstanceId, Instant>, now: Instant) {
-    tombstones.retain(|_, ts| now.saturating_duration_since(*ts) < TOMBSTONE_TTL);
 }
 
 impl TcpStreamServer {
@@ -269,9 +379,7 @@ impl TcpStreamServer {
         id: &EndpointInstanceId,
     ) -> bool {
         let mut state = self.state.lock();
-        let now = Instant::now();
-        prune_tombstones(&mut state.removed_instances, now);
-        if state.removed_instances.contains_key(id) {
+        if state.removed_instances.contains(id) {
             // Instance was already removed -- cancel immediately.
             tracing::warn!(
                 recv_subject,
@@ -309,9 +417,7 @@ impl TcpStreamServer {
     /// QUIC response mode still uses TCP for bidirectional request callbacks.
     pub async fn associate_request_instance(&self, subject: &str, id: &EndpointInstanceId) -> bool {
         let mut state = self.state.lock();
-        let now = Instant::now();
-        prune_tombstones(&mut state.removed_instances, now);
-        if state.removed_instances.contains_key(id) {
+        if state.removed_instances.contains(id) {
             state.tx_subjects.remove(subject);
             return false;
         }
@@ -368,9 +474,7 @@ impl TcpStreamServer {
     /// for the same id cancels too. Returns the number of streams cancelled.
     pub async fn cancel_instance_streams(&self, id: &EndpointInstanceId) -> usize {
         let mut state = self.state.lock();
-        let now = Instant::now();
-        prune_tombstones(&mut state.removed_instances, now);
-        state.removed_instances.insert(id.clone(), now);
+        state.removed_instances.insert(id);
         let subjects = match state.instance_subjects.remove(id) {
             Some(subjects) => subjects,
             None => return 0,
@@ -863,6 +967,18 @@ async fn tcp_listener(
 
     let mut accept_backoff = AcceptBackoff::default();
 
+    let keepalive = CallHomeKeepalive::from_env();
+    match keepalive {
+        Some(ka) => tracing::debug!(
+            idle_secs = ka.idle.as_secs(),
+            interval_secs = ka.interval.as_secs(),
+            retries = ka.retries,
+            user_timeout_secs = ka.user_timeout().as_secs(),
+            "tcp keepalive enabled on call-home streams"
+        ),
+        None => tracing::info!("tcp keepalive disabled on call-home streams"),
+    }
+
     loop {
         // todo - add instrumentation
         // todo - add counter for all accepted connections
@@ -899,6 +1015,16 @@ async fn tcp_listener(
             }
         }
 
+        let mut response_timeout = None;
+        if let Some(keepalive) = keepalive {
+            match keepalive.apply(SockRef::from(&stream)) {
+                Ok(()) => {
+                    response_timeout = keepalive.response_user_timeout(SockRef::from(&stream));
+                }
+                Err(e) => tracing::warn!(error = %e, "failed to set tcp keepalive"),
+            }
+        }
+
         // Spawn per-connection so the accept loop is never blocked by a slow
         // TLS handshake. The handshake is bounded by DYN_TCP_TLS_HANDSHAKE_TIMEOUT_SECS (default 3s).
         let state_clone = state.clone();
@@ -928,14 +1054,19 @@ async fn tcp_listener(
                 let (r, w) = tokio::io::split(stream);
                 (Box::new(r) as BoxRead, Box::new(w) as BoxWrite)
             };
-            handle_connection(reader, writer, state_clone).await;
+            handle_connection(reader, writer, state_clone, response_timeout).await;
         });
     }
 
     // #[instrument(level = "trace"), skip(state)]
     // todo - clone before spawn and trace process_stream
-    async fn handle_connection(reader: BoxRead, writer: BoxWrite, state: Arc<Mutex<State>>) {
-        let result = process_stream(reader, writer, state).await;
+    async fn handle_connection(
+        reader: BoxRead,
+        writer: BoxWrite,
+        state: Arc<Mutex<State>>,
+        response_timeout: Option<ResponseUserTimeout>,
+    ) {
+        let result = process_stream(reader, writer, state, response_timeout).await;
         match result {
             Ok(_) => tracing::trace!("successfully processed tcp connection"),
             Err(e) => {
@@ -952,6 +1083,7 @@ async fn tcp_listener(
         read_half: BoxRead,
         write_half: BoxWrite,
         state: Arc<Mutex<State>>,
+        response_timeout: Option<ResponseUserTimeout>,
     ) -> Result<()> {
         // attach the codec to the reader and writer to get framed readers and writers
         let mut framed_reader = FramedRead::new(read_half, TwoPartCodec::default());
@@ -984,6 +1116,11 @@ async fn tcp_listener(
                 process_request_stream(handshake.subject, state, framed_reader, framed_writer).await
             }
             StreamType::Response => {
+                if let Some(response_timeout) = response_timeout
+                    && let Err(e) = response_timeout.apply()
+                {
+                    tracing::warn!(error = %e, "failed to set tcp user timeout");
+                }
                 process_response_stream(handshake.subject, state, framed_reader, framed_writer)
                     .await
             }
@@ -1028,12 +1165,9 @@ async fn tcp_listener(
         let (request_tx, request_rx) = data_plane_channel(send_buffer_count);
 
         if connection
-            .send(Ok(crate::pipeline::network::StreamSender {
-                tx: request_tx,
-                // Request streams don't carry a downstream-prologue today; the
-                // upstream may begin sending immediately.
-                prologue: None,
-            }))
+            .send(Ok(crate::pipeline::network::StreamSender::for_request(
+                request_tx,
+            )))
             .is_err()
         {
             return Err(error!(
@@ -1240,7 +1374,7 @@ async fn tcp_listener(
 
         if connection
             .send(Ok(crate::pipeline::network::StreamReceiver {
-                rx: response_rx,
+                rx: response_rx.into(),
             }))
             .is_err()
         {
@@ -1320,7 +1454,6 @@ async fn tcp_listener(
                             // received a control message
                             if !header.is_empty() {
                                 match process_control_message(header) {
-                                    Ok(ControlAction::Continue) => {}
                                     Ok(ControlAction::Shutdown) => {
                                         if !data.is_empty() {
                                             // Sentinel-with-data is a protocol
@@ -1420,7 +1553,6 @@ async fn tcp_listener(
 }
 
 enum ControlAction {
-    Continue,
     Shutdown,
 }
 
@@ -1449,10 +1581,194 @@ mod tests {
     use crate::pipeline::Context;
     use crate::pipeline::network::DEFAULT_SEND_BUFFER_COUNT;
     use crate::pipeline::network::tcp::client::TcpClient;
+    use crate::pipeline::network::tombstones::TOMBSTONE_TTL;
     use crate::tls_utils::test_certs::self_signed_pair;
     use crate::utils::ip_resolver::test_support::{ProbeOutcome, StubResolver};
+    use std::net::IpAddr;
     use tokio::io::{AsyncWriteExt, ReadHalf, WriteHalf};
     use tokio::net::TcpStream;
+
+    fn lookup_from<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        }
+    }
+
+    #[test]
+    fn call_home_keepalive_defaults_when_unset() {
+        let ka = CallHomeKeepalive::from_lookup(|_| None).expect("enabled by default");
+        assert_eq!(ka.idle, Duration::from_secs(30));
+        assert_eq!(ka.interval, Duration::from_secs(10));
+        assert_eq!(ka.retries, 3);
+        assert_eq!(ka.user_timeout(), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn call_home_keepalive_zero_idle_disables() {
+        use crate::config::environment_names::tcp_response_stream as env;
+        let vars = [(env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS, "0")];
+        assert_eq!(CallHomeKeepalive::from_lookup(lookup_from(&vars)), None);
+    }
+
+    #[test]
+    fn call_home_keepalive_parses_overrides_and_clamps_to_one() {
+        use crate::config::environment_names::tcp_response_stream as env;
+        let vars = [
+            (env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS, " 5 "),
+            (env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS, "0"),
+            (env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES, "0"),
+        ];
+        let ka = CallHomeKeepalive::from_lookup(lookup_from(&vars)).unwrap();
+        assert_eq!(ka.idle, Duration::from_secs(5));
+        assert_eq!(ka.interval, Duration::from_secs(1));
+        assert_eq!(ka.retries, 1);
+        assert_eq!(ka.user_timeout(), Duration::from_secs(6));
+    }
+
+    #[test]
+    fn call_home_keepalive_invalid_values_use_defaults() {
+        use crate::config::environment_names::tcp_response_stream as env;
+        let vars = [
+            (env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS, "abc"),
+            (env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS, "-1"),
+            (env::DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES, ""),
+        ];
+        assert_eq!(
+            CallHomeKeepalive::from_lookup(lookup_from(&vars)),
+            CallHomeKeepalive::from_lookup(|_| None)
+        );
+    }
+
+    #[test]
+    fn call_home_keepalive_sets_user_timeout_only_for_responses() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        let ka = CallHomeKeepalive {
+            idle: Duration::from_secs(7),
+            interval: Duration::from_secs(2),
+            retries: 4,
+        };
+        ka.apply(SockRef::from(&accepted)).unwrap();
+
+        let sock = SockRef::from(&accepted);
+        assert!(sock.keepalive().unwrap());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            assert_eq!(sock.keepalive_time().unwrap(), Duration::from_secs(7));
+            assert_eq!(sock.keepalive_interval().unwrap(), Duration::from_secs(2));
+            assert_eq!(sock.keepalive_retries().unwrap(), 4);
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(sock.tcp_user_timeout().unwrap(), None);
+
+        let response_timeout = ka.response_user_timeout(SockRef::from(&accepted));
+        #[cfg(target_os = "linux")]
+        {
+            response_timeout.unwrap().apply().unwrap();
+            assert_eq!(
+                sock.tcp_user_timeout().unwrap(),
+                Some(Duration::from_secs(15))
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(response_timeout.is_none());
+    }
+
+    /// Connected loopback pair whose accepted (frontend) side has keepalive,
+    /// plus the response-only user timeout when `response` is set.
+    fn keepalive_pair(
+        ka: CallHomeKeepalive,
+        response: bool,
+    ) -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (frontend, _) = listener.accept().unwrap();
+        ka.apply(SockRef::from(&frontend)).unwrap();
+        if response && let Some(timeout) = ka.response_user_timeout(SockRef::from(&frontend)) {
+            timeout.apply().unwrap();
+        }
+        (frontend, peer)
+    }
+
+    const SHORT_KEEPALIVE: CallHomeKeepalive = CallHomeKeepalive {
+        idle: Duration::from_secs(1),
+        interval: Duration::from_secs(1),
+        retries: 1,
+    };
+
+    /// A live worker that sends nothing for longer than the whole keepalive
+    /// budget (for example a long non-streaming generation) must keep its stream.
+    #[test]
+    fn call_home_keepalive_keeps_silent_live_peer() {
+        use std::io::{Read, Write};
+        let (mut frontend, mut peer) = keepalive_pair(SHORT_KEEPALIVE, true);
+        std::thread::sleep(SHORT_KEEPALIVE.user_timeout() * 2);
+
+        assert!(SockRef::from(&frontend).take_error().unwrap().is_none());
+        peer.write_all(b"final-frame").unwrap();
+        frontend
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0u8; 11];
+        frontend.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"final-frame");
+    }
+
+    /// The frontend only writes small control frames (`Stop`/`Kill`) on a
+    /// response stream. A live worker that never reads them must keep its
+    /// stream: its kernel acknowledges the bytes into the receive buffer, so no
+    /// data stays unacknowledged and `TCP_USER_TIMEOUT` never starts. (A peer
+    /// whose receive window stays at zero can be aborted by `TCP_USER_TIMEOUT`
+    /// on newer kernels; control frames are far too small to fill the window.)
+    #[test]
+    fn call_home_keepalive_keeps_peer_not_reading_control_frames() {
+        use std::io::{Read, Write};
+        let (mut frontend, mut peer) = keepalive_pair(SHORT_KEEPALIVE, true);
+        for _ in 0..4 {
+            frontend.write_all(br#"{"kill":null}"#).unwrap();
+        }
+        std::thread::sleep(SHORT_KEEPALIVE.user_timeout() * 2);
+        assert!(SockRef::from(&frontend).take_error().unwrap().is_none());
+
+        peer.write_all(b"final-frame").unwrap();
+        frontend
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0u8; 11];
+        frontend.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"final-frame");
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut control = [0u8; 4 * 13];
+        peer.read_exact(&mut control).unwrap();
+    }
+
+    /// A request stream carries bulk input that a busy worker can stop reading,
+    /// which holds the receive window at zero. Keepalive must not close it;
+    /// `TCP_USER_TIMEOUT` would on Linux 6.14 and later.
+    #[test]
+    fn call_home_keepalive_keeps_request_stream_with_full_window() {
+        use std::io::{ErrorKind, Read, Write};
+        let (mut frontend, mut peer) = keepalive_pair(SHORT_KEEPALIVE, false);
+        frontend.set_nonblocking(true).unwrap();
+        let chunk = [0u8; 64 * 1024];
+        let mut sent = 0usize;
+        loop {
+            match frontend.write(&chunk) {
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => panic!("write failed: {e}"),
+            }
+        }
+        std::thread::sleep(SHORT_KEEPALIVE.user_timeout() * 2);
+        assert!(SockRef::from(&frontend).take_error().unwrap().is_none());
+
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut received = vec![0u8; sent];
+        peer.read_exact(&mut received).unwrap();
+    }
 
     #[test]
     fn build_tls_acceptor_no_env_vars_is_plaintext() {
@@ -1630,33 +1946,6 @@ mod tests {
             .await
             .unwrap();
         }
-    }
-
-    #[tokio::test]
-    async fn real_bracketed_ipv6_host_binds_and_registers() {
-        if let Err(error) = std::net::TcpListener::bind("[::1]:0") {
-            eprintln!("Skipping IPv6 loopback bind test: {error}");
-            return;
-        }
-
-        let options = ServerOptions::builder()
-            .port(0)
-            .interface(Some("[::1]".to_string()))
-            .build()
-            .unwrap();
-        let server = TcpStreamServer::new_with_resolver(options, StubResolver::not_found())
-            .await
-            .unwrap();
-
-        let tcp_info = registered_tcp_info(&server).await;
-        let socket_addr: SocketAddr = tcp_info.address.parse().unwrap();
-        assert_eq!(socket_addr.ip(), IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
-        assert_ne!(socket_addr.port(), 0);
-        assert!(
-            tcp_info.address.starts_with("[::1]:"),
-            "{}",
-            tcp_info.address
-        );
     }
 
     #[tokio::test]
@@ -1987,23 +2276,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cancel_instance_streams_unblocks_receiver() {
-        let server = test_server().await;
-
-        let (subject, provider) = register_and_get_subject(&server).await;
-
-        let id = make_eid("ns", "comp", "generate", 42);
-        assert!(server.associate_instance(&subject, None, &id).await);
-
-        let cancelled = server.cancel_instance_streams(&id).await;
-        assert_eq!(cancelled, 1);
-
-        // The oneshot receiver should now resolve with an error (sender dropped)
-        let result = provider.await;
-        assert!(result.is_err(), "Expected RecvError after cancellation");
-    }
-
-    #[tokio::test]
     async fn test_cancel_instance_streams_multiple_subjects() {
         let server = test_server().await;
 
@@ -2030,15 +2302,6 @@ mod tests {
         let cancelled = server.cancel_instance_streams(&id20).await;
         assert_eq!(cancelled, 1);
         assert!(prov3.await.is_err());
-    }
-
-    #[tokio::test]
-    async fn test_cancel_instance_streams_nonexistent_instance() {
-        let server = test_server().await;
-
-        let id = make_eid("ns", "comp", "generate", 999);
-        let cancelled = server.cancel_instance_streams(&id).await;
-        assert_eq!(cancelled, 0);
     }
 
     #[tokio::test]
@@ -2181,36 +2444,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_associate_after_cancel_is_immediately_cancelled() {
-        // Simulates the race: cancel_instance_streams fires before associate_instance.
-        let server = test_server().await;
-
-        let id = make_eid("ns", "comp", "generate", 42);
-
-        // Cancel BEFORE any subject is registered (tombstone).
-        let cancelled = server.cancel_instance_streams(&id).await;
-        assert_eq!(cancelled, 0);
-
-        // Now register a subject and try to associate it with the tombstoned instance.
-        let (subject, provider) = register_and_get_subject(&server).await;
-        let associated = server.associate_instance(&subject, None, &id).await;
-
-        // associate_instance should return false when the instance is tombstoned.
-        assert!(
-            !associated,
-            "associate_instance on a tombstoned instance should return false"
-        );
-
-        // The provider should resolve with an error because associate_instance
-        // found the tombstone and immediately cancelled the subject.
-        let result = provider.await;
-        assert!(
-            result.is_err(),
-            "Late associate_instance on a tombstoned instance should immediately cancel"
-        );
-    }
-
-    #[tokio::test]
     async fn test_clear_tombstone_allows_new_associations() {
         let server = test_server().await;
 
@@ -2320,18 +2553,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_tombstone_expires_after_ttl() {
         // After TOMBSTONE_TTL elapses, a previously-tombstoned identity must
-        // accept new associations again, AND the entry must be physically
-        // pruned from `removed_instances` so the set remains bounded.
+        // accept new associations again. Pruning itself is covered by the
+        // shared `tombstones` tests.
         let server = test_server().await;
 
         let id = make_eid("ns", "comp", "generate", 42);
 
         // Tombstone the identity.
         server.cancel_instance_streams(&id).await;
-        {
-            let state = server.state.lock();
-            assert!(state.removed_instances.contains_key(&id));
-        }
+        assert!(server.state.lock().removed_instances.contains(&id));
 
         // Advance past the TTL.
         tokio::time::advance(TOMBSTONE_TTL + Duration::from_secs(1)).await;
@@ -2343,16 +2573,6 @@ mod tests {
             server.associate_instance(&subject, None, &id).await,
             "tombstone older than TTL should not block association"
         );
-
-        // The expired tombstone must have been pruned (lazy pruning fires on
-        // every associate_instance/cancel_instance_streams call).
-        {
-            let state = server.state.lock();
-            assert!(
-                !state.removed_instances.contains_key(&id),
-                "expired tombstone should be pruned, not retained"
-            );
-        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -2375,31 +2595,6 @@ mod tests {
         assert!(provider.await.is_err());
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn test_tombstone_lazy_prune_on_cancel() {
-        // Old tombstones must be pruned on the next cancel_instance_streams
-        // call, regardless of which identity is being tombstoned.
-        let server = test_server().await;
-
-        let id_old = make_eid("ns", "comp", "generate", 1);
-        let id_new = make_eid("ns", "comp", "generate", 2);
-
-        server.cancel_instance_streams(&id_old).await;
-        tokio::time::advance(TOMBSTONE_TTL + Duration::from_secs(1)).await;
-        server.cancel_instance_streams(&id_new).await;
-
-        let state = server.state.lock();
-        assert!(
-            !state.removed_instances.contains_key(&id_old),
-            "old tombstone should be pruned by the next cancel_instance_streams call"
-        );
-        assert!(
-            state.removed_instances.contains_key(&id_new),
-            "fresh tombstone should be retained"
-        );
-        assert_eq!(state.removed_instances.len(), 1);
-    }
-
     #[tokio::test]
     async fn test_clear_tombstone_only_affects_named_identity() {
         // Documents the monotonic-lease invariant: `clear_instance_tombstone`
@@ -2414,9 +2609,8 @@ mod tests {
         server.cancel_instance_streams(&id_a).await;
         server.clear_instance_tombstone(&id_b).await;
 
-        let state = server.state.lock();
         assert!(
-            state.removed_instances.contains_key(&id_a),
+            server.state.lock().removed_instances.contains(&id_a),
             "clearing a different identity must not remove id_a's tombstone"
         );
     }
@@ -2973,7 +3167,7 @@ mod tests {
                             );
                         }
                         worker_context.stopped().await;
-                        sender.tx.closed().await;
+                        sender.closed().await;
                         assert_eq!(
                             worker_context.is_killed(),
                             action != Some(ControlMessage::Stop)

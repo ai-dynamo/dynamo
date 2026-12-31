@@ -8,10 +8,10 @@
 
 use std::collections::VecDeque;
 
-use aisimulate_core::replay::{
+use aisim_core::replay::{
     CURRENT_REPLAY_SPEC_VERSION, ProviderSpec, ReplayAdapters, ReplayCaptureOptions,
-    ReplayComposition, ReplayEngineConfig, ReplayRuntimeInput, ReplayScalingPolicy, ReplaySpec,
-    ReplayTopology, Replayer, WorkerPoolSpec,
+    ReplayComposition, ReplayEngineConfig, ReplayEngineFactory, ReplayRuntimeInput,
+    ReplayScalingPolicy, ReplaySpec, ReplayTopology, Replayer, WorkerPoolSpec,
 };
 use anyhow::Result;
 
@@ -23,7 +23,7 @@ use super::normalize_trace_requests;
 use crate::common::handoff::NormalizedHandoffConformance;
 use crate::common::protocols::{DirectRequest, EngineType, MockerConfig, WorkerType};
 use crate::engine_adapter::{aggregated_replay_setup, disaggregated_replay_setup};
-use crate::loadgen::{AgenticTrace, Trace, WorkloadDriver};
+use crate::loadgen::{Trace, WorkloadDriver};
 use crate::replay::{
     OfflineDisaggReplayConfig, ReplayPrefillLoadEstimator, ReplayRouterMode,
     ReplayTelemetryOptions, ReplayWorkerArtifacts, SlaThresholds, TraceSimulationReport,
@@ -148,12 +148,13 @@ fn replay_spec(
         max_in_flight,
         record_per_request,
         sla,
+        encoder: None,
         requests: Vec::new(),
     })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_aggregated(
+pub(crate) fn run_aggregated(
     args: MockerConfig,
     router_config: Option<ReplayKvRouterConfig>,
     prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
@@ -172,6 +173,7 @@ fn run_aggregated(
         capture_lifecycle_evidence: scaling_policy
             .as_deref()
             .is_some_and(ReplayScalingPolicy::capture_lifecycle_evidence),
+        determinism: crate::replay::replay_scope().determinism,
         ..Default::default()
     };
     run_aggregated_with_capture_options(
@@ -222,37 +224,77 @@ fn run_aggregated_with_capture_options(
     )?;
 
     match router_mode {
-        ReplayRouterMode::RoundRobin => {
-            let replayer = Replayer::with_composition(
-                spec,
-                factory,
-                RoundRobinReplayComposition::new(scaling_policy),
-            )?
-            .with_capture_options(capture_options)
-            .with_runtime_input(input);
-            Ok(with_telemetry(replayer, telemetry)?.run()?)
-        }
-        ReplayRouterMode::KvRouter => {
-            let replayer = Replayer::with_composition(
-                spec,
-                factory,
-                KvReplayComposition::aggregated(
-                    args,
-                    num_workers,
-                    router_config,
-                    prefill_load_estimator,
-                    scaling_policy,
-                ),
-            )?
-            .with_capture_options(capture_options)
-            .with_runtime_input(input);
-            Ok(with_telemetry(replayer, telemetry)?.run()?)
-        }
+        ReplayRouterMode::RoundRobin => run_composition(
+            spec,
+            factory,
+            RoundRobinReplayComposition::new(scaling_policy),
+            capture_options,
+            input,
+            telemetry,
+        ),
+        ReplayRouterMode::KvRouter => run_kv_composition(
+            spec,
+            factory,
+            KvReplayComposition::aggregated(
+                args,
+                num_workers,
+                router_config,
+                prefill_load_estimator,
+                scaling_policy,
+            ),
+            capture_options,
+            input,
+            telemetry,
+        ),
+    }
+}
+
+fn run_composition<C: ReplayComposition>(
+    spec: ReplaySpec,
+    factory: ReplayEngineFactory,
+    composition: C,
+    capture_options: ReplayCaptureOptions,
+    input: ReplayRuntimeInput,
+    telemetry: Option<ReplayTelemetryOptions>,
+) -> Result<TraceSimulationReport> {
+    let replayer = Replayer::with_composition(spec, factory, composition)?
+        .with_capture_options(capture_options)
+        .with_runtime_input(input);
+    Ok(with_telemetry(replayer, telemetry)?.run()?)
+}
+
+/// Runs a KV-router composition; engines export no KV events when its router reads none.
+fn run_kv_composition(
+    spec: ReplaySpec,
+    factory: ReplayEngineFactory,
+    composition: KvReplayComposition,
+    capture_options: ReplayCaptureOptions,
+    input: ReplayRuntimeInput,
+    telemetry: Option<ReplayTelemetryOptions>,
+) -> Result<TraceSimulationReport> {
+    if composition.reads_engine_kv_events() {
+        run_composition(
+            spec,
+            factory,
+            composition,
+            capture_options,
+            input,
+            telemetry,
+        )
+    } else {
+        run_composition(
+            spec,
+            factory,
+            composition.without_engine_kv_events(),
+            capture_options,
+            input,
+            telemetry,
+        )
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_disaggregated(
+pub(crate) fn run_disaggregated(
     config: OfflineDisaggReplayConfig,
     router_config: Option<ReplayKvRouterConfig>,
     prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
@@ -270,6 +312,7 @@ fn run_disaggregated(
         capture_lifecycle_evidence: scaling_policy
             .as_deref()
             .is_some_and(ReplayScalingPolicy::capture_lifecycle_evidence),
+        determinism: crate::replay::replay_scope().determinism,
         ..Default::default()
     };
     run_disaggregated_with_capture_options(
@@ -327,34 +370,30 @@ fn run_disaggregated_with_capture_options(
     )?;
 
     match router_mode {
-        ReplayRouterMode::RoundRobin => {
-            let replayer = Replayer::with_composition(
-                spec,
-                factory,
-                RoundRobinReplayComposition::new(scaling_policy),
-            )?
-            .with_capture_options(capture_options)
-            .with_runtime_input(input);
-            Ok(with_telemetry(replayer, telemetry)?.run()?)
-        }
-        ReplayRouterMode::KvRouter => {
-            let replayer = Replayer::with_composition(
-                spec,
-                factory,
-                KvReplayComposition::disaggregated(
-                    config.prefill_args,
-                    config.decode_args,
-                    config.num_prefill_workers,
-                    config.num_decode_workers,
-                    router_config,
-                    prefill_load_estimator,
-                    scaling_policy,
-                ),
-            )?
-            .with_capture_options(capture_options)
-            .with_runtime_input(input);
-            Ok(with_telemetry(replayer, telemetry)?.run()?)
-        }
+        ReplayRouterMode::RoundRobin => run_composition(
+            spec,
+            factory,
+            RoundRobinReplayComposition::new(scaling_policy),
+            capture_options,
+            input,
+            telemetry,
+        ),
+        ReplayRouterMode::KvRouter => run_kv_composition(
+            spec,
+            factory,
+            KvReplayComposition::disaggregated(
+                config.prefill_args,
+                config.decode_args,
+                config.num_prefill_workers,
+                config.num_decode_workers,
+                router_config,
+                prefill_load_estimator,
+                scaling_policy,
+            ),
+            capture_options,
+            input,
+            telemetry,
+        ),
     }
 }
 
@@ -404,10 +443,15 @@ fn concurrency_workload_driver(
 
 /// Run the deterministic offline half of the live/offline handoff conformance
 /// fixture through the packaged Replay crate.
+///
+/// `num_gpu_blocks` is the KV pool of the prefill and of the decode engine, in
+/// blocks of 4 tokens. The fixture sets no SGLang option, so an SGLang
+/// destination reserves its default 512 decode tokens next to the 8-token prompt.
 #[doc(hidden)]
 pub fn run_offline_handoff_conformance(
     engine_type: EngineType,
     transfer_timing_mode: crate::common::protocols::KvTransferTimingMode,
+    num_gpu_blocks: usize,
 ) -> Result<NormalizedHandoffConformance> {
     let build_args = |worker_type| {
         MockerConfig::from_value(serde_json::json!({
@@ -415,7 +459,7 @@ pub fn run_offline_handoff_conformance(
                 "backend": engine_type,
                 "worker_type": worker_type,
                 "block_size": 4,
-                "num_gpu_blocks": 64,
+                "num_gpu_blocks": num_gpu_blocks,
                 "max_num_batched_tokens": 64,
                 "max_num_seqs": 2,
                 "speedup_ratio": 1000.0,
@@ -437,7 +481,7 @@ pub fn run_offline_handoff_conformance(
         arrival_timestamp_ms: Some(0.0),
         ..Default::default()
     };
-    Ok(aisimulate_core::replay::run_engine_handoff_conformance(engine, factory, request)?.into())
+    Ok(aisim_core::replay::run_engine_handoff_conformance(engine, factory, request)?.into())
 }
 
 pub(crate) fn generate_trace_worker_artifacts(
@@ -635,84 +679,6 @@ pub(crate) fn simulate_concurrency_workload_with_scaling_policy(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn simulate_agentic_trace_workload(
-    args: MockerConfig,
-    router_config: Option<ReplayKvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: AgenticTrace,
-    num_workers: usize,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    agentic_options: crate::replay::AgenticReplayOptions,
-    sla: SlaThresholds,
-    scaling_policy: Option<Box<dyn ReplayScalingPolicy>>,
-    telemetry: Option<ReplayTelemetryOptions>,
-) -> Result<TraceSimulationReport> {
-    let args = args.normalized()?;
-    let driver = agentic_options.into_driver(
-        trace,
-        args.block_size,
-        router_mode == ReplayRouterMode::KvRouter,
-        agentic_lanes,
-        max_sim_time_ms,
-    )?;
-    run_aggregated(
-        args,
-        router_config,
-        prefill_load_estimator,
-        ReplayRuntimeInput::Workload(driver),
-        num_workers,
-        None,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        sla,
-        scaling_policy,
-        telemetry,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn simulate_agentic_trace_workload_disagg(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<ReplayKvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: AgenticTrace,
-    router_mode: ReplayRouterMode,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    agentic_lanes: Option<usize>,
-    agentic_options: crate::replay::AgenticReplayOptions,
-    sla: SlaThresholds,
-    scaling_policy: Option<Box<dyn ReplayScalingPolicy>>,
-    telemetry: Option<ReplayTelemetryOptions>,
-) -> Result<TraceSimulationReport> {
-    let config = config.normalized()?;
-    let driver = agentic_options.into_driver(
-        trace,
-        config.prefill_args.block_size,
-        router_mode == ReplayRouterMode::KvRouter,
-        agentic_lanes,
-        max_sim_time_ms,
-    )?;
-    run_disaggregated(
-        config,
-        router_config,
-        prefill_load_estimator,
-        ReplayRuntimeInput::Workload(driver),
-        None,
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        sla,
-        scaling_policy,
-        telemetry,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn simulate_trace_disagg_with_scaling_policy(
     config: OfflineDisaggReplayConfig,
     router_config: Option<ReplayKvRouterConfig>,
@@ -844,50 +810,12 @@ pub(crate) fn simulate_trace_workload_disagg_with_capture_options(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn simulate_concurrency_workload_disagg_with_scaling_policy(
-    config: OfflineDisaggReplayConfig,
-    router_config: Option<ReplayKvRouterConfig>,
-    prefill_load_estimator: Option<ReplayPrefillLoadEstimator>,
-    trace: Trace,
-    max_in_flight: usize,
-    router_mode: ReplayRouterMode,
-    accumulate_session_deltas: bool,
-    record_per_request: bool,
-    max_sim_time_ms: Option<f64>,
-    sla: SlaThresholds,
-    scaling_policy: Option<Box<dyn ReplayScalingPolicy>>,
-    telemetry: Option<ReplayTelemetryOptions>,
-) -> Result<TraceSimulationReport> {
-    let config = config.normalized()?;
-    let driver = concurrency_workload_driver(
-        trace,
-        config.prefill_args.block_size,
-        max_in_flight,
-        router_mode,
-        accumulate_session_deltas,
-    )?;
-    run_disaggregated(
-        config,
-        router_config,
-        prefill_load_estimator,
-        ReplayRuntimeInput::Workload(driver),
-        Some(max_in_flight),
-        router_mode,
-        record_per_request,
-        max_sim_time_ms,
-        sla,
-        scaling_policy,
-        telemetry,
-    )
-}
-
 #[cfg(test)]
 mod agentic_host_offload_tests {
     use super::*;
     use crate::loadgen::{
         AGENTIC_MOONCAKE_SCHEMA, AGENTIC_MOONCAKE_VERSION, AgenticHashIdScope,
-        AgenticMooncakeHeader, AgenticMooncakeRow, AgenticSourceProvenance,
+        AgenticMooncakeHeader, AgenticMooncakeRow, AgenticSourceProvenance, AgenticTrace,
     };
 
     fn agentic_input() -> ReplayRuntimeInput {
@@ -968,7 +896,7 @@ mod agentic_host_offload_tests {
             ));
         }
         let mut invalid = args(None);
-        invalid.timing_model = aisimulate_core::engine::TimingModelConfig::External {
+        invalid.timing_model = aisim_core::engine::TimingModelConfig::External {
             provider: "ais".to_string(),
             config: serde_json::json!({"backend": "sglang"}),
         };
@@ -989,7 +917,7 @@ mod agentic_host_offload_tests {
             "agentic host offload requires speculative decoding disabled",
         ));
         let mut invalid = args(None);
-        invalid.timing_model = aisimulate_core::engine::TimingModelConfig::External {
+        invalid.timing_model = aisim_core::engine::TimingModelConfig::External {
             provider: "ais".to_string(),
             config: serde_json::json!({"speculation": {"nextn": 2}}),
         };

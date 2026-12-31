@@ -28,6 +28,12 @@ from transformers import AutoModel
 from vllm import LLM
 from vllm.utils.system_utils import update_environment_variables
 
+try:
+    from vllm.config import MultiModalConfig
+    from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
+except ImportError:
+    reserve_mm_ipc_gpu_memory = None
+
 logger = logging.getLogger(__name__)
 
 # [gluo NOTE] Debug flag to compare vLLM encoder vs transformers encoder,
@@ -181,6 +187,27 @@ def resolve_model_family(model_name: str) -> Optional[ModelFamily]:
     return None
 
 
+# Encoder-only needs only enough KV for vLLM's init lifecycle.
+_ENCODER_KV_CACHE_MEMORY_BYTES = 64 * 1024 * 1024
+
+
+def _encoder_kv_cache_memory_bytes() -> int:
+    """KV cache bytes for the encoder-only engine.
+
+    vLLM carves its frontend multimodal (GPU video decoder) budget out of the
+    KV cache. The encoder-only engine never decodes media, so add that budget
+    back on top of the default; the KV cache vLLM allocates is unchanged.
+    """
+    override = os.getenv("DYN_VLLM_ENCODER_KV_CACHE_MEMORY_BYTES")
+    if override is not None:
+        return int(override)
+    if reserve_mm_ipc_gpu_memory is None:
+        return _ENCODER_KV_CACHE_MEMORY_BYTES
+    probe = 1 << 50
+    reserved = probe - reserve_mm_ipc_gpu_memory(probe, MultiModalConfig())
+    return _ENCODER_KV_CACHE_MEMORY_BYTES + reserved
+
+
 def load_vision_model(
     model_id: str, enforce_eager: bool = False, trust_remote_code: bool = False
 ) -> torch.nn.Module:
@@ -208,15 +235,12 @@ def load_vision_model(
                 gpu_memory_utilization=float(
                     os.getenv("DYN_VLLM_ENCODER_GPU_MEMORY_UTILIZATION", "0.2")
                 ),
-                kv_cache_memory_bytes=int(
-                    os.getenv(
-                        "DYN_VLLM_ENCODER_KV_CACHE_MEMORY_BYTES",
-                        str(1024 * 1024 * 64),
-                    )
-                ),  # Encoder-only needs only enough KV for vLLM's init lifecycle.
+                kv_cache_memory_bytes=_encoder_kv_cache_memory_bytes(),
                 max_num_seqs=int(os.getenv("DYN_VLLM_ENCODER_MAX_NUM_SEQS", "64")),
                 max_model_len=1,
                 mm_encoder_only=True,
+                # The encode worker's image processor already normalizes pixels.
+                mm_device_do_normalize=False,
                 enable_prefix_caching=False,
             )
         return (
@@ -244,7 +268,7 @@ def construct_mm_data(
 
     # Handle image models - validate image embeddings first
     if image_embeds is None:
-        raise ValueError("No image embeddings provided.")
+        raise RuntimeError("No image embeddings provided.")
 
     image_embeds = image_embeds.to(embeddings_dtype)
 
@@ -261,7 +285,7 @@ def _construct_qwen_image_data(
 ) -> Dict[str, Dict[str, torch.Tensor]]:
     """Construct image data specifically for Qwen models."""
     if image_grid_thw is None or len(image_grid_thw) == 0:
-        raise ValueError("No image grid provided for Qwen model.")
+        raise RuntimeError("No image grid provided for Qwen model.")
 
     grid_thw_tensor = torch.tensor(image_grid_thw)
 
@@ -308,9 +332,9 @@ def construct_qwen_decode_mm_data(
       decode-side prefix caching provides minimal benefit in disaggregated setup.
     """
     if image_grid_thw is None or len(image_grid_thw) == 0:
-        raise ValueError("No image grid provided for Qwen model.")
+        raise RuntimeError("No image grid provided for Qwen model.")
     if embeddings_shape is None:
-        raise ValueError("embeddings_shape is required for Qwen decode mm data.")
+        raise RuntimeError("embeddings_shape is required for Qwen decode mm data.")
 
     # WAR: Use request_id hash as seed for unique placeholder values.
     # This prevents prefix cache from incorrectly matching different images

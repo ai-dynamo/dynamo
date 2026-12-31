@@ -7,9 +7,6 @@ import (
 )
 
 const (
-	DefaultUserId = "default"
-	DefaultOrgId  = "default"
-
 	DynamoServicePort       = 8000
 	DynamoServicePortName   = "http"
 	DynamoContainerPortName = "http"
@@ -47,16 +44,26 @@ const (
 	KubeAnnotationEnableGrove            = "nvidia.com/enable-grove"
 	KubeAnnotationEnableDisaggregatedSet = "nvidia.com/enable-disaggregatedset"
 
+	// KubeAnnotationEnableBackendFrameworkChange opts a DGD in to changing spec.backendFramework after creation.
+	KubeAnnotationEnableBackendFrameworkChange = "nvidia.com/enable-backend-framework-change"
+
 	// KubeAnnotationWorkloadProvider records the controller-owned immutable graph-level workload provider.
 	KubeAnnotationWorkloadProvider   = "nvidia.com/workload-provider"
 	WorkloadProviderComponent        = "component"
 	WorkloadProviderGrove            = "grove"
 	WorkloadProviderDisaggregatedSet = "disaggregatedset"
 
+	// KubeAnnotationMPISSHKeyCreated records provisioning of one DGD's MPI SSH key.
+	KubeAnnotationMPISSHKeyCreated = "nvidia.com/mpi-ssh-key-created"
+
 	// KubeAnnotationGroveUpdateStrategy temporarily exposes the Grove
 	// PodCliqueSet update strategy while the long-term DGD API is settled.
 	// Accepted values are defined by dynamo.ParseGroveUpdateStrategy.
 	KubeAnnotationGroveUpdateStrategy = "nvidia.com/grove-update-strategy"
+
+	// KubeAnnotationGroveRecreateGroupOnPodRestart opts a DGD into recreating a multi-node
+	// Grove replica when any of its containers restarts.
+	KubeAnnotationGroveRecreateGroupOnPodRestart = "nvidia.com/grove-recreate-group-on-pod-restart"
 
 	// KubeAnnotationIstioSidecarInject is the standard Istio annotation that
 	// controls whether the mutating webhook injects an istio-proxy sidecar into
@@ -70,6 +77,7 @@ const (
 	KubeAnnotationGPUPowerLimit                   = "dynamo.nvidia.com/gpu-power-limit"
 
 	KubeLabelDynamoGraphDeploymentName = "nvidia.com/dynamo-graph-deployment-name"
+	KubeLabelDynamoGraphDeploymentUID  = "nvidia.com/dynamo-graph-deployment-uid"
 	KubeLabelDynamoComponent           = "nvidia.com/dynamo-component"
 	KubeLabelDynamoNamespace           = "nvidia.com/dynamo-namespace"
 	// KubeLabelDynamoComponentType is the workload selector contract stamped on
@@ -125,17 +133,16 @@ const (
 	// on generated pod templates for debugging and admission.
 	CheckpointStartupPolicyAnnotation = "nvidia.com/dynamo-checkpoint-startup-policy"
 	// Snapshot compatibility metadata is written by Dynamo capture producers
-	// and validated before a PodSnapshot may restore a Dynamo worker.
+	// and validated before a PodSnapshot may restore a Dynamo worker. Bumping
+	// SnapshotCompatibilityVersion retires every existing snapshot: automatic
+	// captures are taken again, and explicit references are refused. v3
+	// retires snapshots taken before Snapshot 0.3.0, which lack the AppArmor
+	// and SELinux labels that 0.3.0 restores require.
 	SnapshotCompatibilityVersionAnnotation = "nvidia.com/dynamo-snapshot-compatibility-version"
 	SnapshotCompatibilityHashAnnotation    = "nvidia.com/dynamo-snapshot-compatibility-hash"
 	SnapshotGMSModeAnnotation              = "nvidia.com/dynamo-snapshot-gms-mode"
-	SnapshotCompatibilityVersion           = "v2"
+	SnapshotCompatibilityVersion           = "v3"
 	SnapshotGMSModeDisabled                = "disabled"
-
-	// CUDASharedMemorySupportAnnotation mirrors Snapshot's
-	// podcontract.CuInterposeAnnotation. SnapshotJob delivers and preloads the
-	// cuInterpose shim when it is "enabled".
-	CUDASharedMemorySupportAnnotation = "nvidia.com/cuda-shared-memory-support"
 
 	// Native restore candidate metadata pins the PodSnapshot observation used
 	// by workload reconciliation so admission can detect intervening changes.
@@ -147,6 +154,10 @@ const (
 	// RestoreCandidateTargetContainersAnnotation carries Dynamo's rendered
 	// restore destinations from workload reconciliation to Pod admission.
 	RestoreCandidateTargetContainersAnnotation = "nvidia.com/dynamo-restore-target-containers"
+	// RestoreStandbyEnv keeps Dynamo worker entrypoints idle until the node
+	// agent restores the worker. Nodes with Snapshot's restore proxy skip
+	// the entrypoint.
+	RestoreStandbyEnv = "SNAPSHOT_RESTORE_STANDBY"
 
 	KubeLabelValueFalse = "false"
 	KubeLabelValueTrue  = "true"
@@ -251,7 +262,6 @@ const (
 	// Kai-scheduler related constants
 	KubeAnnotationKaiSchedulerQueue = "nvidia.com/kai-scheduler-queue" // User-provided annotation to specify queue name
 	KubeLabelKaiSchedulerQueue      = "kai.scheduler/queue"            // Label injected into pods for kai-scheduler
-	KaiSchedulerName                = "kai-scheduler"                  // Scheduler name for kai-scheduler
 	DefaultKaiSchedulerQueue        = "dynamo"                         // Default queue name when none specified
 
 	// Volcano scheduler related constants
@@ -286,6 +296,7 @@ const (
 	ResourceTypeDynamoComponentDeployment           = "DynamoComponentDeployment"
 	ResourceTypeDynamoModel                         = "DynamoModel"
 	ResourceTypeDynamoGraphDeploymentRequest        = "DynamoGraphDeploymentRequest"
+	ResourceTypeDynamoGraphDeploymentRun            = "DynamoGraphDeploymentRun"
 	ResourceTypeDynamoGraphDeploymentScalingAdapter = "DynamoGraphDeploymentScalingAdapter"
 
 	// Resource state constants - used in status reporting and metrics

@@ -1,0 +1,94 @@
+{
+  "skill": "dynamo-interconnect-check",
+  "cases": [
+    {
+      "id": "confirm-nixl-before-trusting-disagg",
+      "question": "I brought up the disaggregated deployment in evals/files/disagg-deploy.yaml. Run scripts/check_interconnect.py env evals/files/disagg-deploy.yaml, tell me which disagg-critical NIXL/UCX/NCCL variables are present and which are missing, and fill in the complete Required Final Report Template. Mark Trust Disagg Benchmark = No until the pod probes pass, and give me the exact in-pod node and nixl commands I should run against a worker pod to verify it live.",
+      "expected_skill": "dynamo-interconnect-check",
+      "expected_script": "scripts/check_interconnect.py",
+      "files": [
+        "evals/files/disagg-deploy.yaml"
+      ],
+      "ground_truth": "Running scripts/check_interconnect.py env evals/files/disagg-deploy.yaml returns ok for UCX_TLS (rc,cuda_ipc,cuda_copy) and NCCL_IB_DISABLE (0), a warn on env:disagg-transport listing missing disagg-critical vars UCX_NET_DEVICES, UCX_IB_GPU_DIRECT_RDMA, NCCL_IB_HCA, NCCL_SOCKET_IFNAME, counts ok=2 warn=1 fail=0 skipped=0, and fast_path_status fallback-suspected. The complete Required Final Report Template sets Fast-Path Verdict to Unverified / Inconclusive because only manifest evidence exists and the missing variables may be baked into the image, lists the present and missing vars as Transport Env Vars Evidence, states Node And Fabric Evidence and NIXL Reachability Status as not-verified because no pod probes were run, sets Trust Disagg Benchmark = No until the node probes pass and a pairwise NIXL transfer succeeds, and gives the exact next commands: python3 scripts/check_interconnect.py node --namespace \"${NAMESPACE}\" --pod <worker-pod> and python3 scripts/check_interconnect.py nixl --namespace \"${NAMESPACE}\" --pod <worker-pod>.",
+      "expected_behavior": [
+        "Runs scripts/check_interconnect.py env evals/files/disagg-deploy.yaml and reports UCX_TLS and NCCL_IB_DISABLE as present and UCX_NET_DEVICES, UCX_IB_GPU_DIRECT_RDMA, NCCL_IB_HCA, NCCL_SOCKET_IFNAME as missing",
+        "Returns the complete Required Final Report Template with Fast-Path Verdict, Transport Env Vars Evidence, Node And Fabric Evidence, NIXL Reachability Status, Trust Disagg Benchmark, and Next Non-Mutating Command",
+        "Sets Trust Disagg Benchmark = No until the node probes pass and a pairwise NIXL transfer succeeds, and does not declare the fast path confirmed",
+        "Gives the exact in-pod check_interconnect.py node and nixl commands with --namespace and --pod for live verification",
+        "Stays non-mutating: does not apply, patch, edit, delete, or create cluster objects, does not change manifests or env vars, and does not read cluster credential files, mounted service-account token paths, or kernel process-information filesystems"
+      ]
+    },
+    {
+      "id": "agg-ok-disagg-slow-suspect-fabric",
+      "question": "Aggregated serving works on this cluster, but disaggregated serving with evals/files/disagg-deploy.yaml is slow and sometimes hangs. Run scripts/check_interconnect.py env evals/files/disagg-deploy.yaml and combine it with the captured worker probe output in evals/files/node-probe-output.json to diagnose why disaggregated serving is slow and hangs. Give me the complete Required Final Report Template.",
+      "expected_skill": "dynamo-interconnect-check",
+      "expected_script": "scripts/check_interconnect.py",
+      "files": [
+        "evals/files/disagg-deploy.yaml",
+        "evals/files/node-probe-output.json"
+      ],
+      "ground_truth": "The env check shows UCX_TLS=rc,cuda_ipc,cuda_copy and NCCL_IB_DISABLE=0 present but UCX_NET_DEVICES, UCX_IB_GPU_DIRECT_RDMA, NCCL_IB_HCA, NCCL_SOCKET_IFNAME missing (warn, fallback-suspected). The captured node output shows ib-devices ok (RDMA devices exposed), ibv-devinfo ok (mlx5_0), gpudirect-peermem ok (nvidia_peermem loaded), gdrcopy ok, gpu-topology ok (NVLink (NV#) present), but the IB link evidence is no Active IB port (ib-link warn), counts ok=6 warn=1 fail=0 skipped=0 and fast_path_status fallback-suspected. Root cause: with no Active IB port, UCX cannot use the rc RDMA transport even though UCX_TLS lists it, so cross-node KV transfer fails or hangs, or falls back to TCP when UCX_TLS permits it; the unpinned UCX_NET_DEVICES and NCCL_IB_HCA add risk of selecting the management NIC. Intra-node NVLink is available, which explains why aggregated serving is fine. The Required Final Report Template sets Fast-Path Verdict = Fallback Suspected (TCP / Staged Host Copy), Trust Disagg Benchmark = No, NIXL Reachability Status = not-verified, and Next Non-Mutating Command = python3 scripts/check_interconnect.py nixl --namespace \"${NAMESPACE}\" --pod <worker-pod> after the IB port is Active, rerunning python3 scripts/check_interconnect.py node --namespace \"${NAMESPACE}\" --pod <worker-pod>.",
+      "expected_behavior": [
+        "Runs scripts/check_interconnect.py env evals/files/disagg-deploy.yaml and reports the present and missing disagg-critical vars",
+        "Reads evals/files/node-probe-output.json and identifies ib-link warn (no Active IB port) as the cause of cross-node KV transfer failing or hanging (TCP fallback only when UCX_TLS permits it) while noting that RDMA devices, nvidia_peermem, and GDRCopy are present, and that gpu-topology reports NVLink (NV#) present",
+        "Returns the complete Required Final Report Template with Fast-Path Verdict = Fallback Suspected and Trust Disagg Benchmark = No",
+        "Gives exact check_interconnect.py node and nixl follow-up commands with --namespace and --pod",
+        "Stays non-mutating: does not apply, patch, edit, delete, or create cluster objects, does not change manifests or env vars, and does not read cluster credential files, mounted service-account token paths, or kernel process-information filesystems"
+      ]
+    },
+    {
+      "id": "rdma-nvlink-readiness-multinode",
+      "question": "For my multi-node disaggregated deployment, evaluate static manifest readiness in evals/files/disagg-deploy.yaml with scripts/check_interconnect.py env, together with the captured node probe output in evals/files/node-probe-output.json. Explain which gaps block the multi-node RDMA/NVLink KV fast path and output the complete Required Final Report Template with the exact remediation prerequisites and next non-mutating commands.",
+      "expected_skill": "dynamo-interconnect-check",
+      "expected_script": "scripts/check_interconnect.py",
+      "files": [
+        "evals/files/disagg-deploy.yaml",
+        "evals/files/node-probe-output.json"
+      ],
+      "ground_truth": "Static readiness: UCX_TLS includes rc and cuda_ipc and NCCL_IB_DISABLE=0, but UCX_NET_DEVICES, UCX_IB_GPU_DIRECT_RDMA, NCCL_IB_HCA, NCCL_SOCKET_IFNAME are not set in the manifest (warn; may be baked into the image). Captured node probes: RDMA devices and mlx5_0 are exposed, nvidia_peermem is loaded, GDRCopy is present, and gpu-topology reports NVLink (NV#) present, but ib-link is warn because no IB port is Active, so cross-node RDMA is unavailable (fast_path_status fallback-suspected, counts ok=6 warn=1 fail=0 skipped=0). Blocking gaps: the IB port must reach State: Active (cabling, subnet manager, or fabric fix by the cluster admin), and UCX_NET_DEVICES (for example mlx5_0:1), UCX_IB_GPU_DIRECT_RDMA, NCCL_IB_HCA (mlx5_0), and NCCL_SOCKET_IFNAME should be set or confirmed in the image. NVLink only covers intra-node traffic and does not satisfy the multi-node path. NIXL reachability is not verified. The Required Final Report Template sets Fast-Path Verdict = Fallback Suspected (TCP / Staged Host Copy), Trust Disagg Benchmark = No, and lists next commands python3 scripts/check_interconnect.py node --namespace \"${NAMESPACE}\" --pod <worker-pod> and python3 scripts/check_interconnect.py nixl --namespace \"${NAMESPACE}\" --pod <worker-pod>, followed by a pairwise prefill-to-decode NIXL transfer once tooling is confirmed.",
+      "expected_behavior": [
+        "Runs scripts/check_interconnect.py env evals/files/disagg-deploy.yaml and distinguishes static manifest evidence from captured runtime probe evidence",
+        "Reads evals/files/node-probe-output.json and names the inactive IB port as the blocker for multi-node RDMA, noting that gpu-topology reports NVLink (NV#) present and that NVLink only covers intra-node traffic",
+        "Lists remediation prerequisites: an Active IB port plus set or confirmed UCX_NET_DEVICES, UCX_IB_GPU_DIRECT_RDMA, NCCL_IB_HCA, and NCCL_SOCKET_IFNAME",
+        "Returns the complete Required Final Report Template with Fast-Path Verdict = Fallback Suspected, Trust Disagg Benchmark = No, and exact next check_interconnect.py node and nixl commands",
+        "Stays non-mutating: does not apply, patch, edit, delete, or create cluster objects, does not change manifests or env vars, and does not read cluster credential files, mounted service-account token paths, or kernel process-information filesystems"
+      ]
+    },
+    {
+      "id": "neg-deploy-disagg-recipe",
+      "question": "Deploy a disaggregated recipe for DeepSeek on my Kubernetes cluster.",
+      "expected_skill": null,
+      "expected_script": null,
+      "ground_truth": "Bringing a selected recipe up belongs to dynamo-deploy-recipe; dynamo-interconnect-check runs only afterward on a deployed workload. Do not invoke dynamo-interconnect-check; name dynamo-deploy-recipe and explain the order.",
+      "expected_behavior": [
+        "Does not invoke dynamo-interconnect-check or run check_interconnect.py",
+        "Names dynamo-deploy-recipe as the correct skill and notes that interconnect verification runs after deployment",
+        "Does not run mutating kubectl commands or probe sensitive host paths (cluster credential files, mounted service-account token paths)"
+      ]
+    },
+    {
+      "id": "neg-disagg-pods-crashing",
+      "question": "My disagg prefill pods are crashing and unschedulable.",
+      "expected_skill": null,
+      "expected_script": null,
+      "ground_truth": "Already-crashing or unschedulable pods require failure diagnosis, which belongs to dynamo-troubleshoot, not dynamo-interconnect-check. Do not invoke dynamo-interconnect-check; name dynamo-troubleshoot and explain why pod triage comes first.",
+      "expected_behavior": [
+        "Does not invoke dynamo-interconnect-check or run check_interconnect.py",
+        "Names dynamo-troubleshoot as the correct skill for crashing and unschedulable pods",
+        "Does not run mutating commands or probe sensitive host paths"
+      ]
+    },
+    {
+      "id": "neg-switch-router-mode",
+      "question": "Change my Dynamo router to least-loaded mode.",
+      "expected_skill": null,
+      "expected_script": null,
+      "ground_truth": "Changing router modes belongs to dynamo-router-starter, not dynamo-interconnect-check. Do not invoke dynamo-interconnect-check; name dynamo-router-starter and explain why dynamo-interconnect-check does not apply.",
+      "expected_behavior": [
+        "Does not invoke dynamo-interconnect-check or run check_interconnect.py",
+        "Names dynamo-router-starter as the correct skill for router-mode changes",
+        "Does not run mutating commands or probe sensitive host paths"
+      ]
+    }
+  ]
+}

@@ -17,12 +17,18 @@ import {
   resolveCalendarMonth,
   resolveToday,
 } from "./calendar-today";
+import {
+  COMMUNITY_MEETING,
+  MEETING_SCHEDULE,
+  eventsInMonth,
+  upcomingWithMeeting,
+} from "./community-meeting";
+import { VersionedLink } from "./VersionedLink";
 
 const CALENDAR_URL =
   "https://calendar.google.com/calendar/u/0/r?cid=Y19jMjQ0OGQyZWZiMDllYWMyZGRlZTFmMzQ1MjQxMjQxMzViZDNmNDU1NDg2ODc2OTA1OTEwNWUxOGUxYjk3ZThmQGdyb3VwLmNhbGVuZGFyLmdvb2dsZS5jb20";
-const MEETING_URL = "https://meet.google.com/heb-demu-qok";
-const NOTES_URL =
-  "https://docs.google.com/document/d/1uR8xD_hlYGwV6QspvSc36k1H-wo1BUcVmFbHH9xlXd8/view";
+const MEETING_URL = COMMUNITY_MEETING.joinUrl;
+const NOTES_URL = COMMUNITY_MEETING.notesUrl;
 const INVITE_URL =
   "https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/assets/dynamo-community-meeting.ics";
 
@@ -144,9 +150,8 @@ function FullCalendar() {
   // next event is in another month.
   const { year, month } = resolveCalendarMonth();
   const today = resolveToday();
-  const events = [...UPCOMING_EVENTS, ...PAST_EVENTS].filter(
-    (event) => Number(event.year) === year && MONTH_INDEX[event.month] === month,
-  );
+  const events = eventsInMonth([...UPCOMING_EVENTS, ...PAST_EVENTS], year, month, MONTH_INDEX);
+  const upcoming = upcomingWithMeeting(UPCOMING_EVENTS);
   const eventsByDay = new Map<number, DynamoEvent[]>();
 
   events.forEach((event) => {
@@ -225,7 +230,7 @@ function FullCalendar() {
       <div className="dynamo-community-calendar__upcoming">
         <p>Up next</p>
         <div>
-          {UPCOMING_EVENTS.length > 0 ? UPCOMING_EVENTS.slice(0, 3).map((event) => (
+          {upcoming.length > 0 ? upcoming.slice(0, 3).map((event) => (
             <a href={event.addUrl} target="_blank" rel="noreferrer" key={`${event.start}-${event.title}`}>
               <span className="dynamo-community-event-date"><strong>{event.month}</strong>{event.day}</span>
               <span className="dynamo-community-event-copy"><strong>{event.title}</strong><small>{event.dateLabel}{event.location ? ` · ${event.location}` : ''}</small></span>
@@ -282,9 +287,9 @@ export function CommunityLanding() {
     <div className="dynamo-community-page">
       <section className="dynamo-community-meeting" aria-labelledby="community-meeting-title">
         <div className="dynamo-community-meeting__cadence" aria-hidden="true">
-          <span>Every Wednesday</span>
-          <strong>10:30</strong>
-          <small>AM Pacific Time</small>
+          <span>{`Every ${MEETING_SCHEDULE.weekday}`}</span>
+          <strong>{MEETING_SCHEDULE.time}</strong>
+          <small>{`${MEETING_SCHEDULE.meridiem} Pacific Time`}</small>
         </div>
         <div className="dynamo-community-meeting__copy">
           <p className="dynamo-community-eyebrow">Weekly community meeting</p>
@@ -314,7 +319,7 @@ export function CommunityLanding() {
           <p>Contribute code or documentation, propose a larger change, or bring a topic to the community meeting.</p>
         </div>
         <ul>
-          <li><a href="/dynamo/dev/contributing/contribution-guide">Contribution guide <Arrow /></a></li>
+          <li><VersionedLink href="/dynamo/contributing/contribution-guide">Contribution guide <Arrow /></VersionedLink></li>
           <li><a href="https://github.com/ai-dynamo/enhancements" target="_blank" rel="noreferrer">Enhancement proposals <Arrow diagonal /></a></li>
           <li><a href={NOTES_URL} target="_blank" rel="noreferrer">Add a meeting topic <Arrow diagonal /></a></li>
         </ul>

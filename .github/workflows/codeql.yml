@@ -1,12 +1,15 @@
 name: CodeQL
 
 on:
-  pull_request:
+  push:
+    branches:
+      - main
+      - 'release/*.*.*'
 
 jobs:
   codeql:
     name: Analyze Codebase
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       actions: read
       contents: read

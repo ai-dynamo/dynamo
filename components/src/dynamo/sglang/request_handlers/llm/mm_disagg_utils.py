@@ -9,6 +9,10 @@ token layout the transferred KV depends on.
 import logging
 from typing import Any, Dict, Optional
 
+from dynamo.common.http.url_validator import (
+    UrlValidationPolicy,
+    check_remote_url_allowed,
+)
 from dynamo.common.multimodal.cache_uuid import reject_unsupported_multimodal_uuids
 from dynamo.llm.exceptions import InvalidArgument
 
@@ -124,7 +128,9 @@ def extract_media_urls(
 ) -> list[str] | None:
     """Return the URLs under ``media_key`` (``{"Url": ...}`` or string items), or
     ``None`` if absent. Raises on malformed or frontend-decoded payloads rather
-    than silently degrading a multimodal request to text.
+    than silently degrading a multimodal request to text, and raises
+    ``UrlValidationError`` for an ``http(s)://`` URL when
+    ``DYN_MM_ALLOW_REMOTE_URLS`` is off.
     """
     if not mm_data:
         return None
@@ -157,6 +163,12 @@ def extract_media_urls(
                     f"{media_key}; use URL-based inputs."
                 )
         raise ValueError(f"Unsupported {media_key} item: {item!r}")
+
+    # These URLs go to SGLang's own downloader, so enforce
+    # DYN_MM_ALLOW_REMOTE_URLS before handing them over.
+    policy = UrlValidationPolicy.from_env()
+    for url in urls:
+        check_remote_url_allowed(url, policy)
 
     return urls or None
 
@@ -249,10 +261,13 @@ def extract_mm_hashes(request: Dict[str, Any]) -> list[str] | None:
     return mm_hashes
 
 
-def build_disagg_mm_kwargs(request: Dict[str, Any]) -> Dict[str, Any]:
+def build_disagg_mm_kwargs(
+    request: Dict[str, Any], *, routing_labels: bool = False
+) -> Dict[str, Any]:
     """Build media kwargs for a disaggregated worker's ``async_generate`` call.
 
-    All keys are always present (``None`` when absent).
+    Media keys are always present (``None`` when absent). Routing labels are
+    added only when ``routing_labels`` is set and the request supplies them.
     """
     mm_data = _multi_modal_data(request)
     image_data = extract_media_urls(mm_data, IMAGE_URL_KEY)
@@ -269,8 +284,13 @@ def build_disagg_mm_kwargs(request: Dict[str, Any]) -> Dict[str, Any]:
             len(audio_data or []),
             len(video_data or []),
         )
-    return {
+    kwargs = {
         "image_data": image_data,
         "audio_data": audio_data,
         "video_data": video_data,
     }
+    if routing_labels:
+        labels = extract_mm_hashes(request)
+        if labels is not None:
+            kwargs["mm_routing_labels"] = labels
+    return kwargs
