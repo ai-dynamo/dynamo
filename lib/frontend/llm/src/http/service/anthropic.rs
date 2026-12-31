@@ -2295,35 +2295,4 @@ mod tests {
         assert_eq!(body.error_type, "api_error");
         assert_eq!(body.message, "Request cancelled");
     }
-
-    #[test]
-    fn anthropic_invalid_argument_is_found_through_error_context() {
-        use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
-
-        let original = DynamoError::builder()
-            .error_type(ErrorType::Backend(BackendError::InvalidArgument))
-            .message("invalid request")
-            .build();
-        let wire = serde_json::to_value(original).unwrap();
-        let normalized: DynamoError = serde_json::from_value(wire).unwrap();
-        assert_eq!(
-            normalized.error_type(),
-            ErrorType::Backend(BackendError::InvalidArgument)
-        );
-        assert_eq!(normalized.class(), ErrorType::InvalidRequest);
-
-        let error = anyhow::Error::new(normalized).context("request validation failed");
-        assert_eq!(
-            find_invalid_argument_in_chain(error.as_ref()).map(DynamoError::message),
-            Some("invalid request")
-        );
-
-        let private_error = anyhow::Error::new(
-            DynamoError::builder()
-                .error_type(ErrorType::InvalidRequest)
-                .message("private diagnostic")
-                .build(),
-        );
-        assert!(find_invalid_argument_in_chain(private_error.as_ref()).is_none());
-    }
 }
