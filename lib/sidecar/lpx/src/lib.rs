@@ -10,6 +10,9 @@
 //! its parameters, once the shared sidecar runner has started probes and
 //! connected the runtime. When one engine spans several Pods, only the sidecar
 //! on rank 0 serves; the others stand by.
+//!
+//! See [LPX guided decoding](dynamo_lpx#guided-decoding) for supported
+//! options, split serving requirements and the Qwen3 reasoning setting.
 
 use std::num::NonZeroU32;
 
