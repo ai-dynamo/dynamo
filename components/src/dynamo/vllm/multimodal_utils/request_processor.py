@@ -852,17 +852,22 @@ class VllmMultimodalRequestProcessor:
         """Cached ``<|image_pad|>`` token id, or None when tokenizer is disabled."""
         if self._qwen_image_token_id_cached:
             return self._qwen_image_token_id
-        self._qwen_image_token_id_cached = True
         if self.engine_client is None:
+            self._qwen_image_token_id_cached = True
             return None
         try:
             tokenizer = self.engine_client.get_tokenizer()
         except ValueError:
-            # get_tokenizer() raises ValueError when skip_tokenizer_init=True.
+            # get_tokenizer() raises ValueError when skip_tokenizer_init=True
+            # (a fixed startup setting, safe to cache as unavailable).
+            self._qwen_image_token_id_cached = True
             return None
+        # Only mark cached after a completed lookup. Unexpected lookup errors
+        # leave _cached False so the next request retries rather than skips.
         token_id = tokenizer.convert_tokens_to_ids("<|image_pad|>")
         if isinstance(token_id, int) and not isinstance(token_id, bool):
             self._qwen_image_token_id = token_id
+        self._qwen_image_token_id_cached = True
         return self._qwen_image_token_id
 
     def _count_prompt_image_tokens(self, prompt_token_ids: list[int]) -> Optional[int]:

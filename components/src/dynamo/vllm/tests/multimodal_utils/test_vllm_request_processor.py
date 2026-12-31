@@ -2910,6 +2910,36 @@ def test_qwen_prefill_handoff_token_check_logs_request_id(
     assert "req-token-check-1" in caplog.text
 
 
+def test_qwen_prefill_handoff_token_check_retries_after_failed_lookup(
+    monkeypatch, small_two_images
+):
+    """A failed lookup must not silently disable validation on later requests."""
+    get_tokenizer = MagicMock(
+        side_effect=[
+            RuntimeError("transient tokenizer lookup failure"),
+            SimpleNamespace(convert_tokens_to_ids=lambda token: 151655),
+        ]
+    )
+    processor = _make_qwen_handoff_processor(monkeypatch)
+    processor.engine_client = SimpleNamespace(get_tokenizer=get_tokenizer)
+    prompt_short = [151655] * 19  # 19 real image tokens vs handoff's 20
+
+    with pytest.raises(RuntimeError, match="transient tokenizer lookup failure"):
+        processor.build_prefill_handoff(
+            multi_modal_data=small_two_images,
+            prompt_token_ids=prompt_short,
+        )
+    assert processor._qwen_image_token_id_cached is False
+
+    with pytest.raises(RuntimeError) as exc_info:
+        processor.build_prefill_handoff(
+            multi_modal_data=small_two_images,
+            prompt_token_ids=prompt_short,
+        )
+    assert "19" in str(exc_info.value) and "20" in str(exc_info.value)
+    assert get_tokenizer.call_count == 2
+
+
 def test_qwen_handoff_computes_grid_for_pil_images():
     from PIL import Image
 
