@@ -32,4 +32,5 @@ dynamo-global-router = { workspace = true }
 
 axum = { workspace = true }
 prometheus = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { workspace = true }

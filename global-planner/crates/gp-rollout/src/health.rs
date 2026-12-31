@@ -28,6 +28,21 @@ pub struct CanaryStepContext {
     pub canary_weight: f64,
     pub step_index: usize,
     pub policy_version: PolicyVersion,
+    /// Length of the observation window that ends at this evaluation: the
+    /// bake for the first evaluation of a step, the recheck interval after a
+    /// [`CanaryHealthDecision::Hold`]. Telemetry sources should measure both
+    /// pools over this same window.
+    #[serde(default)]
+    pub observation_window_ms: u64,
+    /// Either pool wants more replicas than it has been granted (known only
+    /// with capacity-aware steps). Latency then reflects the shortage, not
+    /// the version.
+    #[serde(default)]
+    pub model_short: bool,
+    /// Time since the step's traffic was committed, or since its capacity
+    /// was last regrown: roughly how long its new replicas have served.
+    #[serde(default)]
+    pub step_age_ms: u64,
 }
 
 /// Outcome of a canary health gate check.
@@ -35,18 +50,47 @@ pub struct CanaryStepContext {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum CanaryHealthDecision {
     Healthy,
-    Unhealthy { reason: String },
+    Unhealthy {
+        reason: String,
+        /// The replacement returns more errors than allowed. A
+        /// capacity-neutral rollback then moves all traffic off it at once if
+        /// the outgoing pool's ready replicas can carry it, instead of in
+        /// step with the outgoing pool's regrowth.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        errors: bool,
+    },
+    /// Neither advance nor roll back: keep the current weight and evaluate
+    /// again after a fresh window. Used when the evidence cannot tell the
+    /// versions apart (both degraded together, telemetry missing or stale).
+    Hold {
+        reason: String,
+        /// The window held too few requests to judge. The next evaluation
+        /// widens the window from the step start (up to
+        /// `HoldConfig::max_window_ms`) instead of starting a fresh one.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        more_samples: bool,
+        /// Held only because the step is inside its cold-start grace. Such a
+        /// hold restarts the hold clock, so `HoldConfig::timeout_ms` counts
+        /// only holds after the grace.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cold_start: bool,
+    },
 }
 
 impl CanaryHealthDecision {
     pub fn is_healthy(&self) -> bool {
         matches!(self, Self::Healthy)
     }
+
+    pub fn is_hold(&self) -> bool {
+        matches!(self, Self::Hold { .. })
+    }
 }
 
 /// Pluggable health gate queried after each canary weight step converges.
 /// Returning [`CanaryHealthDecision::Unhealthy`] triggers an immediate rollback
-/// to `canary weight = 0.0`.
+/// to `canary weight = 0.0`. Returning [`CanaryHealthDecision::Hold`] keeps the
+/// current weight and re-evaluates, bounded by `RolloutConfig::hold`.
 #[async_trait]
 pub trait CanaryHealthGate: Send + Sync {
     async fn evaluate(&self, ctx: &CanaryStepContext)
@@ -185,8 +229,11 @@ impl ThresholdHealthThresholds {
                 telemetry.tpot.p95_ms, limit
             ));
         }
+        let errors = self
+            .max_error_rate
+            .is_some_and(|limit| !telemetry.error_rate.is_finite() || telemetry.error_rate > limit);
         if let Some(limit) = self.max_error_rate
-            && (!telemetry.error_rate.is_finite() || telemetry.error_rate > limit)
+            && errors
         {
             violations.push(format!(
                 "error_rate {:.4} > max_error_rate {:.4}",
@@ -199,6 +246,7 @@ impl ThresholdHealthThresholds {
         } else {
             CanaryHealthDecision::Unhealthy {
                 reason: violations.join("; "),
+                errors,
             }
         }
     }
@@ -211,6 +259,32 @@ pub trait CanaryTelemetrySource: Send + Sync {
         &self,
         ctx: &CanaryStepContext,
     ) -> Result<CanaryTelemetry, RolloutError>;
+
+    /// Telemetry of one pool (the canary or the outgoing baseline) over the
+    /// window that ends now and lasts `ctx.observation_window_ms`. Both pools
+    /// must be measured over the same window so that load affects them alike.
+    ///
+    /// Return `Ok(None)` when fresh data does not cover the window (missing,
+    /// stale or reset metrics). The default reports nothing, so a comparative
+    /// gate holds with a source that only implements
+    /// [`fetch_telemetry`](Self::fetch_telemetry).
+    async fn fetch_pool_window(
+        &self,
+        _ctx: &CanaryStepContext,
+        _pool: &PoolKey,
+    ) -> Result<Option<PoolWindowTelemetry>, RolloutError> {
+        Ok(None)
+    }
+}
+
+/// One pool's telemetry over one observation window, for gates that compare
+/// the canary against the outgoing pool.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PoolWindowTelemetry {
+    pub telemetry: CanaryTelemetry,
+    /// Queued requests per ready replica, averaged over the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_per_replica: Option<f64>,
 }
 
 /// Telemetry source that returns a pre-programmed sequence of snapshots across
@@ -355,7 +429,8 @@ mod tests {
             error_rate: 0.05,
         };
         match t.check(&bad) {
-            CanaryHealthDecision::Unhealthy { reason } => {
+            CanaryHealthDecision::Unhealthy { reason, errors } => {
+                assert!(errors);
                 assert!(reason.contains("sample_requests"));
                 assert!(reason.contains("goodrate"));
                 assert!(reason.contains("ttft_p90_ms"));
@@ -364,7 +439,7 @@ mod tests {
                 assert!(reason.contains("tpot_p95_ms"));
                 assert!(reason.contains("error_rate"));
             }
-            CanaryHealthDecision::Healthy => panic!("expected unhealthy"),
+            other => panic!("expected unhealthy, got {other:?}"),
         }
     }
 }

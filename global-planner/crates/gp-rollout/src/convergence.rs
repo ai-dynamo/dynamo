@@ -9,13 +9,14 @@
 //! `GET <replica.url>/admin/policy-status` until 100% of active replicas have
 //! applied the target [`PolicyVersion`] and matching digest.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use dynamo_global_common::{PolicyVersion, ReplicaPolicyStatus, RouterReplica, RouterReplicaId};
 use dynamo_global_discovery_client::GlobalDiscoveryClient;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 use url::Url;
 
 use crate::error::RolloutError;
