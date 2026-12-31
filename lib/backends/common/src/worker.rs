@@ -3259,10 +3259,12 @@ mod tests {
                 }),
                 ..EngineConfig::default()
             };
-            let local_model =
-                build_local_model(&WorkerConfig::default(), &engine_config, false, None)
-                    .await
-                    .unwrap();
+            let local_model = temp_env::async_with_vars(
+                [("DYN_TOPOLOGY_ENABLED", Some("false"))],
+                build_local_model(&WorkerConfig::default(), &engine_config, false, None),
+            )
+            .await
+            .unwrap();
             let runtime_config = local_model.runtime_config();
             assert_eq!(
                 runtime_config.enable_eagle, enable_eagle,
