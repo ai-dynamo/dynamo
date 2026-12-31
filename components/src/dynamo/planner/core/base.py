@@ -56,6 +56,11 @@ from dynamo.planner.monitoring.diagnostics_recorder import DiagnosticsRecorder
 from dynamo.planner.monitoring.live_dashboard import start_live_dashboard
 from dynamo.planner.monitoring.planner_metrics import PREFIX as PLANNER_METRICS_PREFIX
 from dynamo.planner.monitoring.planner_metrics import PlannerPrometheusMetrics
+from dynamo.planner.monitoring.rank_imbalance import (
+    decode_load,
+    prefill_load,
+    rank_imbalance,
+)
 from dynamo.planner.offline.trace_data import extract_traffic_observations_from_trace
 from dynamo.planner.reconfiguration import (
     PlannerReconfiguration,
@@ -962,6 +967,7 @@ class NativePlannerBase:
         pm.engine_queued_prefill_tokens.clear()
         pm.engine_queued_decode_kv_tokens.clear()
         pm.engine_inflight_decode_kv_tokens.clear()
+        pm.engine_rank_imbalance.clear()
 
         for (wid, dp), fpm in (observations.prefill or {}).items():
             pm.engine_queued_prefill_tokens.labels(**labels_for(wid, dp)).set(
@@ -976,6 +982,14 @@ class NativePlannerBase:
             pm.engine_inflight_decode_kv_tokens.labels(**labels).set(
                 fpm.scheduled_requests.sum_decode_kv_tokens
             )
+
+        for pool, stats, load_of in (
+            ("prefill", observations.prefill, prefill_load),
+            ("decode", observations.decode, decode_load),
+        ):
+            result = rank_imbalance(stats or {}, load_of)
+            if result is not None:
+                pm.engine_rank_imbalance.labels(pool=pool).set(result.worst)
 
     async def _collect_worker_counts(self) -> WorkerCounts:
         state = self.environment.deployment_state()
