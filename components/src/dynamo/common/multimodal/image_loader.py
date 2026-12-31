@@ -444,11 +444,6 @@ class ImageLoader:
             raise HttpStatusError(413, "Image exceeds the decoded pixel limit", "image")
         return record
 
-    def _cached_image(self, key: str, max_pixels: int | None) -> Image.Image | None:
-        """Return a cached image under the caller's pixel limit, marking it recently used."""
-        record = self._cached_record(key, max_pixels)
-        return None if record is None else record.image
-
     def _cache_put(self, key: str, image: LoadedImage | Image.Image) -> None:
         """Insert into cache if not already present. Sync — no awaits."""
         # A capacity of zero or less means caching is off. Falling through would
@@ -952,7 +947,8 @@ class ImageLoader:
         preserve_uuid_slots: Literal[False] = False,
         cache_scope: str | None = None,
         to_rgb: Callable[[Image.Image], Image.Image] | None = None,
-    ) -> list[Image.Image]: ...
+    ) -> list[Image.Image]:
+        ...
 
     @overload
     async def load_image_batch(
@@ -962,7 +958,8 @@ class ImageLoader:
         preserve_uuid_slots: Literal[True],
         cache_scope: str | None = None,
         to_rgb: Callable[[Image.Image], Image.Image] | None = None,
-    ) -> list[Image.Image | None]: ...
+    ) -> list[Image.Image | None]:
+        ...
 
     async def load_image_batch(
         self,
@@ -1024,7 +1021,8 @@ class ImageLoader:
         preserve_uuid_slots: Literal[False] = False,
         cache_scope: str | None = None,
         to_rgb: Callable[[Image.Image], Image.Image] | None = None,
-    ) -> list[LoadedImage]: ...
+    ) -> list[LoadedImage]:
+        ...
 
     @overload
     async def load_image_batch_with_bytes(
@@ -1034,7 +1032,8 @@ class ImageLoader:
         preserve_uuid_slots: Literal[True],
         cache_scope: str | None = None,
         to_rgb: Callable[[Image.Image], Image.Image] | None = None,
-    ) -> list[LoadedImage | None]: ...
+    ) -> list[LoadedImage | None]:
+        ...
 
     async def load_image_batch_with_bytes(
         self,

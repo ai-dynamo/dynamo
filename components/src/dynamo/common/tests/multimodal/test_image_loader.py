@@ -1871,13 +1871,27 @@ async def test_concurrent_plain_and_with_bytes_share_single_fetch() -> None:
         url_policy=_permissive_policy(),
         retain_bytes=True,
     )
-    mock_fetch = _mock_fetch_bytes(content=PNG_BYTES, delay=0.05)
+    fetch_started = asyncio.Event()
+    release_fetch = asyncio.Event()
+
+    async def gated_fetch(*args, **kwargs):
+        fetch_started.set()
+        await release_fetch.wait()
+        return PNG_BYTES
+
+    mock_fetch = AsyncMock(side_effect=gated_fetch)
 
     with patch(_FETCH_BYTES_PATH, mock_fetch):
-        plain, record = await asyncio.gather(
-            loader.load_image("https://example.com/shared.png"),
-            loader.load_image_with_bytes("https://example.com/shared.png"),
+        plain_task = asyncio.create_task(
+            loader.load_image("https://example.com/shared.png")
         )
+        await fetch_started.wait()
+        record_task = asyncio.create_task(
+            loader.load_image_with_bytes("https://example.com/shared.png")
+        )
+        await asyncio.sleep(0)
+        release_fetch.set()
+        plain, record = await asyncio.gather(plain_task, record_task)
 
     assert mock_fetch.await_count == 1
     assert plain is record.image

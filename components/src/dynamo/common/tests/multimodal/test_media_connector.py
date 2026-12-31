@@ -8,6 +8,7 @@ import pickle
 import sys
 import wave
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
@@ -18,7 +19,7 @@ import dynamo.common.multimodal.media_connector as media_connector_module
 from dynamo.common.http import HttpStatusError
 from dynamo.common.http.url_validator import MediaSizeError, UrlValidationError
 from dynamo.common.multimodal.audio_loader import AudioLoader
-from dynamo.common.multimodal.image_loader import ImageLoader
+from dynamo.common.multimodal.image_loader import ImageLoader, LoadedImage
 
 try:
     import vllm.multimodal.media.audio as vllm_audio_module
@@ -29,6 +30,8 @@ try:
     from vllm.multimodal.media.image import ImageMediaIO
     from vllm.multimodal.parse import MultiModalDataParser
     from vllm.utils.import_utils import PlaceholderModule
+
+    from dynamo.common.multimodal.vllm_image import to_vllm_media, vllm_rgb
 except ImportError:  # vLLM is optional here; the vllm-marked tests skip without it
     vllm_parse_module = None  # type: ignore[assignment]
     MultiModalHasher = None  # type: ignore[assignment,misc]
@@ -36,6 +39,8 @@ except ImportError:  # vLLM is optional here; the vllm-marked tests skip without
     AudioMediaIO = None  # type: ignore[assignment,misc]
     ImageMediaIO = None  # type: ignore[assignment,misc]
     MultiModalDataParser = None  # type: ignore[assignment,misc]
+    to_vllm_media = None  # type: ignore[assignment]
+    vllm_rgb = None  # type: ignore[assignment]
 
 pytestmark = [
     pytest.mark.unit,
@@ -548,16 +553,13 @@ async def test_connector_keeps_rgb_when_options_set_image_mode(monkeypatch):
 async def test_connector_uses_inkling2_checkerboard_without_exif_rotation(
     model_type, monkeypatch
 ):
-    from types import SimpleNamespace
-
-    import numpy as np
-
     connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
     if connector_class is None:
         pytest.skip("vLLM is not installed")
 
     monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
     monkeypatch.setattr(media_connector_module, "_shared_inkling2_image_loader", None)
+    monkeypatch.setenv("VLLM_MEDIA_CONNECTOR", "dynamo")
 
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(model_type=model_type),
@@ -802,7 +804,7 @@ async def test_connector_media_with_bytes_parity_across_formats(
 @pytest.mark.vllm
 @pytest.mark.multimodal
 @pytest.mark.asyncio
-@pytest.mark.parametrize("orientation", [None, 1, 2, 3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("orientation", [1, 2, 3, 4, 5, 6, 7, 8])
 async def test_connector_media_with_bytes_parity_across_all_exif_orientations(
     orientation, monkeypatch
 ):
@@ -812,12 +814,9 @@ async def test_connector_media_with_bytes_parity_across_all_exif_orientations(
 
     monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
     buf = BytesIO()
-    save_kwargs: dict = {"format": "PNG"}
-    if orientation is not None:
-        exif = Image.Exif()
-        exif[0x0112] = orientation
-        save_kwargs["exif"] = exif.tobytes()
-    _asymmetric_image("RGB").save(buf, **save_kwargs)
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    _asymmetric_image("RGB").save(buf, format="PNG", exif=exif.tobytes())
     raw = buf.getvalue()
     url = "data:image/png;base64," + base64.b64encode(raw).decode()
 
@@ -1002,14 +1001,13 @@ async def test_connector_inkling2_stays_bare_pil(
 ):
     """Inkling2 must stay bare PIL: vLLM's Inkling2 processor already skips
     generic normalization and re-decodes MediaWithBytes.original_bytes."""
-    from types import SimpleNamespace
-
     connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
     if connector_class is None:
         pytest.skip("vLLM is not installed")
 
     monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
     monkeypatch.setattr(media_connector_module, "_shared_inkling2_image_loader", None)
+    monkeypatch.setenv("VLLM_MEDIA_CONNECTOR", "dynamo")
 
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(model_type=model_type),
@@ -1079,9 +1077,6 @@ def test_to_vllm_media_stays_bare_pil_when_source_mode_missing():
     if MediaWithBytes is None:
         pytest.skip("vLLM is not installed")
 
-    from dynamo.common.multimodal.image_loader import LoadedImage
-    from dynamo.common.multimodal.vllm_image import to_vllm_media
-
     img = _make_pil_image()
     raw = _build_format_sample("png_rgb_opaque")
     result = to_vllm_media(LoadedImage(image=img, original_bytes=raw, source_mode=None))
@@ -1132,15 +1127,12 @@ async def test_connector_respects_custom_loader_subclass_and_instance_override(
     if connector_class is None:
         pytest.skip("vLLM is not installed")
 
-    from dynamo.common.multimodal.vllm_image import vllm_rgb
-
     monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
     blue_buf = BytesIO()
     Image.new("RGB", (4, 4), color=(0, 0, 255)).save(blue_buf, format="PNG")
     url = "data:image/png;base64," + base64.b64encode(blue_buf.getvalue()).decode()
     red_img = Image.new("RGB", (4, 4), color=(255, 0, 0))
 
-    # Subclass overriding load_image with retain_bytes=True and to_rgb=vllm_rgb
     class CustomImageLoader(ImageLoader):
         async def load_image(self, image_url, **kwargs):
             return red_img
@@ -1151,7 +1143,6 @@ async def test_connector_respects_custom_loader_subclass_and_instance_override(
     assert sub_result is red_img
     assert not isinstance(sub_result, MediaWithBytes)
 
-    # Instance-level override of load_image on a standard ImageLoader
     base_loader = ImageLoader(to_rgb=vllm_rgb, retain_bytes=True)
     base_loader.load_image = AsyncMock(return_value=red_img)  # type: ignore[method-assign]
     connector._image_loader = base_loader

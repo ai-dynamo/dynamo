@@ -17,6 +17,7 @@ from vllm.multimodal.cache import (
     LruKeyReplicatedSenderCache,
     MultiModalProcessorOnlyCache,
 )
+from vllm.multimodal.media import MediaWithBytes
 from vllm.multimodal.media.image import ImageMediaIO
 from vllm.multimodal.parse import (
     MultiModalDataItems,
@@ -33,7 +34,9 @@ from vllm.v1.engine.input_processor import InputProcessor
 
 import dynamo.common.multimodal.video_loader as video_loader_module
 from dynamo.common.constants import DisaggregationMode
+from dynamo.common.multimodal.image_loader import ImageLoader
 from dynamo.common.multimodal.video_loader import VideoLoader
+from dynamo.common.multimodal.vllm_image import vllm_rgb
 from dynamo.common.utils.video_utils import encode_to_video_bytes
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.vllm.handlers import _translate_vllm_client_errors
@@ -3434,8 +3437,6 @@ async def test_inkling2_image_loader_composites_transparency_on_checkerboard():
 
 @pytest.mark.asyncio
 async def test_extract_multimodal_data_wraps_rgb_and_preserves_mixed_slots(monkeypatch):
-    from vllm.multimodal.media import MediaWithBytes
-
     processor = _processor(real_image_loader=True)
     assert processor.image_loader.retain_bytes is True
 
@@ -3515,8 +3516,6 @@ async def test_extract_multimodal_data_wraps_rgb_and_preserves_mixed_slots(monke
 
 @pytest.mark.asyncio
 async def test_compute_mm_uuids_unwraps_media_with_bytes_to_match_bare_pil():
-    from vllm.multimodal.media import MediaWithBytes
-
     img_a = Image.new("RGB", (4, 3), (10, 20, 30))
     img_b = Image.new("RGB", (5, 2), (40, 50, 60))
     wrap_a = MediaWithBytes(img_a, _encode_image(img_a))
@@ -3545,8 +3544,6 @@ async def test_compute_mm_uuids_unwraps_media_with_bytes_to_match_bare_pil():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("model_type", ["inkling2", "inkling2_loop"])
 async def test_extract_multimodal_data_keeps_inkling2_bare_pil(model_type):
-    from vllm.multimodal.media import MediaWithBytes
-
     processor, _ = _inkling2_processor(model_type=model_type, real_image_loader=True)
     assert processor.image_loader.retain_bytes is False
 
@@ -3559,8 +3556,6 @@ async def test_extract_multimodal_data_keeps_inkling2_bare_pil(model_type):
 
 @pytest.mark.asyncio
 async def test_extract_multimodal_data_keeps_vision_chunk_bare_pil():
-    from vllm.multimodal.media import MediaWithBytes
-
     processor = _processor(unified_vision_chunk=True, real_image_loader=True)
     assert processor.image_loader.retain_bytes is False
 
@@ -3574,8 +3569,6 @@ async def test_extract_multimodal_data_keeps_vision_chunk_bare_pil():
 
 
 def test_qwen_handoff_unwraps_media_with_bytes():
-    from vllm.multimodal.media import MediaWithBytes
-
     params = qwen_mod.QwenGridParams(
         patch_size=16,
         merge_size=2,
@@ -3612,11 +3605,6 @@ def test_qwen_handoff_unwraps_media_with_bytes():
 
 @pytest.mark.asyncio
 async def test_extract_multimodal_data_respects_injected_loader_and_overrides():
-    from vllm.multimodal.media import MediaWithBytes
-
-    from dynamo.common.multimodal.image_loader import ImageLoader
-    from dynamo.common.multimodal.vllm_image import vllm_rgb
-
     blue_png = _encode_image(Image.new("RGB", (4, 4), color=(0, 0, 255)))
     red_img = Image.new("RGB", (4, 4), color=(255, 0, 0))
     request = _image_request(blue_png)
