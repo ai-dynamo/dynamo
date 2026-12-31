@@ -27,7 +27,7 @@ pub mod unified;
 pub mod worker;
 
 #[cfg(test)]
-#[path = "../../../runtime/src/test_utils.rs"]
+#[path = "../../../transports/src/test_utils.rs"]
 mod test_utils;
 
 /// The token ID type

@@ -7,7 +7,7 @@
 use std::time::Instant;
 
 use crate::Parameters;
-use crate::math::{imbalance, sigmoid, smooth, weights_for};
+use crate::math::{imbalance, largest_of_differing, sigmoid, smooth, weights_for};
 use crate::state::{LoadSnapshot, Weights};
 
 /// A change of the engaged state during one tick.
@@ -22,7 +22,8 @@ pub enum Transition {
 pub struct Update {
     pub weights: Weights,
     pub transition: Option<Transition>,
-    /// A worker had at least `saturation_hold × slot_capacity` requests in flight in this tick's sample.
+    /// A worker had at least `saturation_hold` of its sequence slots (`slot_capacity`, or its
+    /// advertised `max_num_seqs`) in flight in this tick's sample.
     pub saturated: bool,
 }
 
@@ -68,12 +69,16 @@ impl Controller {
         // below exit_threshold although no worker has a free slot, and a wave can fill the cache-hit
         // workers before the imbalance reaches enter_threshold. A full worker therefore both engages
         // and holds the loop.
-        let saturated = self.params.saturation_requests().is_some_and(|full| {
-            snapshot
-                .active_requests
-                .iter()
-                .any(|&active| active >= full)
-        });
+        let saturated = snapshot
+            .active_requests
+            .iter()
+            .enumerate()
+            .any(|(idx, &active)| {
+                let advertised = snapshot.slot_capacities.get(idx).copied().flatten();
+                self.params
+                    .saturation_requests(advertised)
+                    .is_some_and(|full| active >= full)
+            });
 
         // Hysteresis with dwell: enter above enter_threshold or on a full worker, leave below
         // exit_threshold once no worker is full, and never flip before dwell_cycles have passed in
@@ -115,10 +120,18 @@ impl Controller {
             ),
             imbalance: self.smoothed,
             split,
+            // The spread compares request counts, which among workers of different sizes prefers a
+            // full small worker to a half-empty large one. Only an engaged loop with a spread weight
+            // has a spread to scale; without one the scorer's capacity lookups would add nothing.
+            reference_slots: if split > 0.0 && self.params.spread_active_request_weight > 0.0 {
+                largest_of_differing(&snapshot.slot_capacities)
+            } else {
+                None
+            },
         };
         // The set is deterministic in `split`, so an exact compare is enough.
         // A transition always moves the split between 0 and a positive sigmoid value, so it is never dropped here.
-        if next.split == self.last.split {
+        if next.split == self.last.split && next.reference_slots == self.last.reference_slots {
             return None;
         }
         self.last = next;
@@ -127,6 +140,22 @@ impl Controller {
             transition,
             saturated,
         })
+    }
+
+    /// Observed workers in `snapshot` with no known sequence slots: the YAML sets no
+    /// `slot_capacity` and the worker advertises no `max_num_seqs`. Such a worker never counts
+    /// as full, so it neither engages nor holds the loop.
+    pub fn workers_without_capacity(&self, snapshot: &LoadSnapshot) -> usize {
+        // A YAML `slot_capacity` covers every worker, so there is nothing to count.
+        if self.params.slot_capacity.is_some() {
+            return 0;
+        }
+        (0..snapshot.active_requests.len())
+            .filter(|&idx| {
+                let advertised = snapshot.slot_capacities.get(idx).copied().flatten();
+                self.params.saturation_requests(advertised).is_none()
+            })
+            .count()
     }
 
     #[cfg(test)]
@@ -149,11 +178,16 @@ mod tests {
             },
             imbalance: 0.0,
             split: 0.0,
+            reference_slots: None,
         }
     }
     fn snap(v: &[f64], taken_at: Instant) -> LoadSnapshot {
+        snap_advertised(v, &[], taken_at)
+    }
+    fn snap_advertised(v: &[f64], capacities: &[Option<u64>], taken_at: Instant) -> LoadSnapshot {
         LoadSnapshot {
             active_requests: v.to_vec(),
+            slot_capacities: capacities.to_vec(),
             taken_at: Some(taken_at),
         }
     }
@@ -161,6 +195,14 @@ mod tests {
     fn tick_fresh(c: &mut Controller, v: &[f64]) -> Option<Update> {
         let now = Instant::now();
         c.tick(&snap(v, now), now)
+    }
+    fn tick_advertised(
+        c: &mut Controller,
+        v: &[f64],
+        capacities: &[Option<u64>],
+    ) -> Option<Update> {
+        let now = Instant::now();
+        c.tick(&snap_advertised(v, capacities, now), now)
     }
     fn params() -> Parameters {
         Parameters {
@@ -450,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn without_slot_capacity_a_full_even_pool_disengages() {
+    fn without_known_sequence_slots_a_full_even_pool_disengages() {
         let mut c = Controller::new(&params(), baseline());
         for _ in 0..8 {
             tick_fresh(&mut c, &HOT);
@@ -458,7 +500,10 @@ mod tests {
         for _ in 0..20 {
             tick_fresh(&mut c, &FULL_EVEN);
         }
-        assert!(!c.engaged(), "the hold is off when slot_capacity is absent");
+        assert!(
+            !c.engaged(),
+            "the hold is off with neither slot_capacity nor an advertised max_num_seqs"
+        );
         assert_eq!(c.last.set, baseline().set);
     }
 
@@ -513,12 +558,154 @@ mod tests {
     }
 
     #[test]
-    fn without_slot_capacity_a_full_even_pool_does_not_engage() {
+    fn without_known_sequence_slots_a_full_even_pool_does_not_engage() {
         let mut c = Controller::new(&params(), baseline());
         for _ in 0..20 {
             assert!(tick_fresh(&mut c, &FULL_EVEN).is_none());
         }
         assert!(!c.engaged());
+    }
+
+    #[test]
+    fn advertised_max_num_seqs_engages_saturation_hold_without_yaml_slot_capacity() {
+        let mut c = Controller::new(&params(), baseline());
+        let u = tick_advertised(&mut c, &FULL_EVEN, &[Some(32); 4])
+            .expect("advertised max_num_seqs engages saturation hold");
+        assert!(c.engaged());
+        assert_eq!(u.transition, Some(Transition::Engaged));
+        assert!(u.saturated);
+    }
+
+    #[test]
+    fn yaml_slot_capacity_wins_over_the_advertised_max_num_seqs() {
+        // 29 to 32 in flight is full against the advertised 32, but not against the YAML's 64.
+        let p = Parameters {
+            slot_capacity: Some(64),
+            ..params()
+        };
+        let mut c = Controller::new(&p, baseline());
+        for _ in 0..20 {
+            assert!(tick_advertised(&mut c, &FULL_EVEN, &[Some(32); 4]).is_none());
+        }
+        assert!(!c.engaged());
+    }
+
+    #[test]
+    fn each_worker_is_full_against_its_own_advertised_capacity() {
+        // 30 in flight fills a 32-slot worker but not a 64-slot one, and 10 fills neither. One
+        // tick on these samples stays below enter_threshold, so only a full worker engages.
+        for (active, capacities, full) in [
+            ([30.0, 10.0], [Some(64), Some(32)], false),
+            ([30.0, 10.0], [None, Some(32)], false),
+            ([30.0, 10.0], [Some(32), Some(64)], true),
+            ([10.0, 30.0], [Some(64), Some(32)], true),
+            ([10.0, 30.0], [Some(32), None], false),
+        ] {
+            let mut c = Controller::new(&params(), baseline());
+            let update = tick_advertised(&mut c, &active, &capacities);
+            assert_eq!(
+                c.engaged(),
+                full,
+                "active={active:?} capacities={capacities:?}"
+            );
+            assert_eq!(
+                update.is_some_and(|u| u.saturated),
+                full,
+                "active={active:?} capacities={capacities:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_engaged_loop_publishes_the_largest_capacity_only_when_workers_differ() {
+        // 32 of 32 slots is full, 40 of 64 is not: one tick engages on the full worker.
+        let mut c = Controller::new(&params(), baseline());
+        let u = tick_advertised(&mut c, &[32.0, 40.0], &[Some(32), Some(64)])
+            .expect("a full worker engages the loop");
+        assert_eq!(u.weights.reference_slots, Some(64));
+
+        // Workers of one size need no scaling, so the scorer keeps skipping the capacity lookups.
+        let mut c = Controller::new(&params(), baseline());
+        let u = tick_advertised(&mut c, &FULL_EVEN, &[Some(32); 4])
+            .expect("a full worker engages the loop");
+        assert_eq!(u.weights.reference_slots, None);
+    }
+
+    #[test]
+    fn no_reference_capacity_is_published_without_a_spread_weight() {
+        // With spread_active_request_weight 0 the scaled term is zero for every worker, so the
+        // scorer must not be sent to look capacities up.
+        let p = Parameters {
+            spread_active_request_weight: 0.0,
+            ..params()
+        };
+        let mut c = Controller::new(&p, baseline());
+        let u = tick_advertised(&mut c, &[32.0, 40.0], &[Some(32), Some(64)])
+            .expect("a full worker engages the loop");
+        assert!(c.engaged());
+        assert_eq!(u.weights.reference_slots, None);
+    }
+
+    #[test]
+    fn a_disengaged_loop_publishes_nothing_for_differing_capacities() {
+        let mut c = Controller::new(&params(), baseline());
+        for _ in 0..5 {
+            assert!(tick_advertised(&mut c, &[5.0, 6.0], &[Some(32), Some(64)]).is_none());
+        }
+        assert!(!c.engaged());
+    }
+
+    #[test]
+    fn a_new_largest_capacity_is_published_while_the_split_holds() {
+        let mut c = Controller::new(&params(), baseline());
+        let engaged = tick_advertised(&mut c, &FULL_EVEN, &[Some(32); 4])
+            .expect("a full worker engages the loop");
+        // A 64-slot worker replaces a 32-slot one. Three workers are still full and the load is as
+        // even as before, so the split stays at its floor and only the reference changes.
+        let u = tick_advertised(
+            &mut c,
+            &FULL_EVEN,
+            &[Some(32), Some(32), Some(32), Some(64)],
+        )
+        .expect("the new reference must reach the scorer");
+        assert_eq!(u.weights.split, engaged.weights.split);
+        assert_eq!(u.weights.reference_slots, Some(64));
+        assert_eq!(u.transition, None);
+    }
+
+    #[test]
+    fn workers_without_capacity_counts_those_with_neither_source() {
+        let now = Instant::now();
+        let snapshot =
+            |capacities: &[Option<u64>]| snap_advertised(&[1.0, 2.0, 3.0], capacities, now);
+        let advertised = Controller::new(&params(), baseline());
+        assert_eq!(
+            advertised.workers_without_capacity(&snapshot(&[Some(32), None, Some(64)])),
+            1
+        );
+        assert_eq!(
+            advertised.workers_without_capacity(&snapshot(&[Some(32); 3])),
+            0
+        );
+        assert_eq!(
+            advertised.workers_without_capacity(&snapshot(&[None; 3])),
+            3,
+            "the standalone EPP registers workers without max_num_seqs"
+        );
+        assert_eq!(
+            advertised.workers_without_capacity(&snapshot(&[Some(32)])),
+            2,
+            "a worker past the end of the capacities reads as unreported"
+        );
+        assert_eq!(
+            advertised.workers_without_capacity(&LoadSnapshot::default()),
+            0,
+            "no sample yet"
+        );
+
+        // With a YAML slot_capacity the scorer publishes no capacities and none is needed.
+        let configured = Controller::new(&slot_params(), baseline());
+        assert_eq!(configured.workers_without_capacity(&snapshot(&[])), 0);
     }
 
     #[test]

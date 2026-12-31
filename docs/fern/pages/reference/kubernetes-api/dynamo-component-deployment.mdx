@@ -35,6 +35,16 @@ spec:
           image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.4.0
 ```
 
+## MPI SSH Key Selection
+
+Graph-owned DCDs select their parent graph from the controller owner UID. For
+inherited PodTemplate origins `1.9.0` and newer, operator-generated TensorRT-LLM
+multinode volumes use the graph's `mpi-ssh-<DGD UID>` Secret. The volume name,
+mount path, and `0644` mode stay unchanged. Authored native sidecar volumes,
+older graph-owned DCDs, and standalone DCDs keep their existing references.
+
+See the [DGD MPI SSH key contract](dynamo-graph-deployment.mdx#mpi-ssh-key-selection).
+
 ## Spec reference
 
 The DCD spec contains `backendFramework`, general environment defaults in `env`, and the [shared component spec](#shared-component-spec) inlined at the same level.
@@ -64,7 +74,10 @@ The DCD spec contains `backendFramework`, general environment defaults in `env`,
   immutable object origin; graph-owned DCDs use inherited PodTemplate origins, including role
   templates. If any role uses semantic ordering, this root-list check applies. Older origins
   retain their previous validation behavior. The root list's OpenAPI merge semantics are unchanged.
+
   See [Environment Variable Order](../../kubernetes/model-deployment/deploy-with-dgd.md#environment-variable-order).
+
+  For workloads created by operator 1.9.0 or later, configure [NIXL telemetry](../../kubernetes/operations/observability.mdx#enable-nixl-telemetry) and scrape ports on the engine container. Earlier or unknown origins retain `NIXL_TELEMETRY_ENABLE=n`, the Prometheus exporter and port `19090` where the engine and runtime share a container.
 
   <a href="https://pkg.go.dev/k8s.io/api/core/v1#EnvVar" target="_blank">core/v1.EnvVar</a>
 </ParamField>
@@ -86,7 +99,7 @@ spec:
     spec:
       containers:
         - name: main
-          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.7.0
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
           env:
             - name: BASE
               value: /fast/models
@@ -496,7 +509,7 @@ Groups opt-in preview features for a component. Referenced by `experimental`. Ne
     The DRA `DeviceClass` to request GPUs from.
   </ParamField>
   <ParamField path="extraClientContainers" type="[]string">
-    Additional user-declared containers that should be wired as GMS clients in service pods. `SnapshotJob` capture Pod clients are declared under `checkpoint.job.gmsClientContainers` instead. In each rendered pod, only matching container names are wired; absent names are ignored. Each name must match `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, 1–63 characters.
+    Additional user-declared containers that should be wired as GMS clients in service pods. `SnapshotJob` capture Pod clients are declared under `checkpoint.job.gmsClientContainers` instead. Supported only with `mode: IntraPod`, the default; admission rejects a non-empty list when `mode` is `InterPod`. Every name must match a container in `podTemplate.spec.containers` and may appear only once. Admission rejects a name that matches no container; if admission is bypassed, the operator fails to render the pod instead. Each name must match `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, 1–63 characters.
   </ParamField>
   <ParamField path="extraClientPods" type="[]GMSClientPodSpec">
     Additional GMS client pods for inter-pod GMS. Reserved for future use and rejected until inter-pod client orchestration is wired.

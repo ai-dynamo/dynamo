@@ -79,14 +79,20 @@ class KubernetesAPI:
         self.core_api = client.CoreV1Api()
         self.current_namespace = k8s_namespace or get_current_k8s_namespace()
 
-    def _get_graph_deployment_from_name(self, graph_deployment_name: str) -> dict:
+    def _get_graph_deployment_from_name(
+        self, graph_deployment_name: str, request_timeout=None
+    ) -> dict:
         """Get the graph deployment from the dynamo graph deployment name"""
+        kwargs = {}
+        if request_timeout is not None:
+            kwargs["_request_timeout"] = request_timeout
         return self.custom_api.get_namespaced_custom_object(
             group=NVIDIA_API_GROUP,
             version=DYNAMO_API_VERSION,
             namespace=self.current_namespace,
             plural=DGD_PLURAL,
             name=graph_deployment_name,
+            **kwargs,
         )
 
     def list_graph_deployments(self) -> list[dict]:
@@ -99,9 +105,13 @@ class KubernetesAPI:
         )
         return result.get("items", [])
 
-    def get_graph_deployment(self, graph_deployment_name: str) -> dict:
+    def get_graph_deployment(
+        self, graph_deployment_name: str, request_timeout=None
+    ) -> dict:
         """
         Get the parent DynamoGraphDeployment
+
+        ``request_timeout`` is passed to the client as ``_request_timeout``.
 
         Returns:
             The DynamoGraphDeployment object
@@ -110,7 +120,9 @@ class KubernetesAPI:
             DynamoGraphDeploymentNotFoundError: If the parent graph deployment is not found
         """
         try:
-            return self._get_graph_deployment_from_name(graph_deployment_name)
+            return self._get_graph_deployment_from_name(
+                graph_deployment_name, request_timeout=request_timeout
+            )
         except client.ApiException as e:
             if e.status == 404:
                 raise DynamoGraphDeploymentNotFoundError(
@@ -796,12 +808,19 @@ class KubernetesAPI:
             for p in pods
         )
 
-    def list_pods_for_graph(self, dgd_name: str) -> list:
-        """List all Pods for a DGD using its stable graph label."""
+    def list_pods_for_graph(self, dgd_name: str, request_timeout=None) -> list:
+        """List all Pods for a DGD using its stable graph label.
+
+        ``request_timeout`` is passed to the client as ``_request_timeout``.
+        """
+        kwargs = {}
+        if request_timeout is not None:
+            kwargs["_request_timeout"] = request_timeout
         return (
             self.core_api.list_namespaced_pod(
                 namespace=self.current_namespace,
                 label_selector=f"{DYNAMO_DGD_NAME_LABEL}={dgd_name}",
+                **kwargs,
             ).items
             or []
         )

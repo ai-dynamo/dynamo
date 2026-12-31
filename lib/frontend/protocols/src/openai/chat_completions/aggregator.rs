@@ -797,6 +797,7 @@ impl DeltaAggregator {
                     super::unified_parser::UnifiedRequestPolicy {
                         reasoning_disabled: parsing_options.reasoning_disabled,
                         structured_response: parsing_options.structured_response,
+                        json_answer: parsing_options.json_answer,
                         ..Default::default()
                     },
                     choice.model_eos

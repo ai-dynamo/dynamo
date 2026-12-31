@@ -21,7 +21,8 @@ use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 /// The router counts decode output from `token_ids`; clients get the opaque
 /// response in `engine_data`. Prefill reports no tokens and fails on backend
 /// errors, since decode would never start.
-pub fn inspect(response: Value, is_prefill: bool) -> Result<Inspected, DynamoError> {
+pub fn inspect(mut response: Value, is_prefill: bool) -> Result<Inspected, DynamoError> {
+    super::errors::sanitize_native_response(&mut response);
     let prefill = is_prefill;
     let token_ids = match response.get("output_ids") {
         Some(ids) if !prefill => Vec::<u32>::deserialize(ids).map_err(|error| {
@@ -174,6 +175,37 @@ mod tests {
             assert_eq!((usage.prompt_tokens, usage.completion_tokens), (3, 1));
             assert_eq!(usage.prompt_tokens_details.unwrap().cached_tokens, Some(2));
         }
+    }
+
+    #[test]
+    fn compiler_abort_is_private_in_typed_output_and_native_envelope() {
+        let response = json!({"output_ids": [], "text": "", "meta_info": {
+            "finish_reason": {"type": "abort", "status_code": 400,
+                "message": "Failed to compile grammar: [04:33:48] /source tree/compiler.cc:12: invalid schema"},
+            "custom_metadata": {"score": 7},
+        }});
+        let mut expected = response.clone();
+        expected["meta_info"]["finish_reason"]["message"] =
+            json!("Invalid structured-output constraint");
+        let inspected = inspect(response.clone(), false).unwrap();
+        assert!(inspected.terminal);
+        assert_eq!(
+            inspected.output.finish_reason,
+            Some(FinishReason::Error(
+                "Invalid structured-output constraint".to_string()
+            ))
+        );
+        assert_eq!(
+            inspected.output.engine_data.unwrap()[RESPONSE_KEY],
+            expected
+        );
+        let error = inspect(response, true).unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("Invalid structured-output constraint")
+        );
+        assert!(!error.message().contains("compiler.cc"));
     }
 
     #[test]

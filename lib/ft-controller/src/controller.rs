@@ -61,7 +61,8 @@ pub struct Settings {
     /// escalates. `None`: a round may run until the incident's recovery
     /// deadline.
     pub round_timeout: Option<Duration>,
-    /// Send `{"abort": true}` with retry rounds. vLLM 0.34.0 ignores it.
+    /// Send `{"abort": true}` with retry rounds. vLLM 0.34.0 ignores it. From
+    /// 0.35.0 it aborts every unfinished request, even under `recompute`.
     pub retry_abort: bool,
     /// Port of the first store rebuild; each rebuild takes the next one.
     pub store_port_base: u16,

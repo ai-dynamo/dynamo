@@ -20,10 +20,15 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import yaml
+from aisim_core.data import ensure
 from aisim_core.sdk import ForwardPassPerfModelConfig
 from pydantic import ValidationError
 
-from dynamo._internal.ais import create_perf_model, resolve_config_systems_paths
+from dynamo._internal.ais import (
+    create_perf_model,
+    estimate_canonical_num_gpu_blocks,
+    resolve_config_systems_paths,
+)
 from dynamo.common import ais_perf_model
 from dynamo.common.configuration.groups.ais_perf_args import parse_ais_perf_config
 from dynamo.llm import AisPerfConfig
@@ -368,6 +373,107 @@ def test_explicit_default_predicts_with_ready_root_despite_environment_override(
         )
     finally:
         estimator.close()
+
+
+@pytest.mark.parametrize(
+    ("pin_env", "pin_value"),
+    [
+        ("AISIM_DATA_LOCAL", "missing"),
+        (
+            "AISIM_DATASET",
+            "ai-dynamo/aisim-data@03b404cad4ff213c7474aaa78838c178cf1bbe4a",
+        ),
+        ("AISIM_OP_LATENCY_LOCAL", "missing"),
+        (
+            "AISIM_OP_LATENCY_DATASET",
+            "ai-dynamo/aisim-data@03b404cad4ff213c7474aaa78838c178cf1bbe4a",
+        ),
+    ],
+)
+def test_explicit_dataset_pin_propagates_missing_default_error(
+    no_op_latency_data, tmp_path, monkeypatch, pin_env, pin_value
+):
+    root, written = _local_interpolation_config(tmp_path)
+    written["systems_paths"] = ["default", str(root)]
+
+    assert resolve_config_systems_paths(written)["systems_paths"] == [str(root)]
+    estimator = create_perf_model(written)
+    try:
+        assert estimator.diagnostics()["readiness"] == "ready"
+    finally:
+        estimator.close()
+
+    if pin_value == "missing":
+        missing_dir = (
+            "missing-op-latency"
+            if pin_env == "AISIM_OP_LATENCY_LOCAL"
+            else "missing-dataset"
+        )
+        value = str(tmp_path / missing_dir)
+    else:
+        value = pin_value
+    monkeypatch.setenv(pin_env, value)
+
+    with pytest.raises(ensure.MissingDataError):
+        resolve_config_systems_paths(written)
+    with pytest.raises(ensure.MissingDataError):
+        create_perf_model(written)
+    with pytest.raises(ensure.MissingDataError):
+        estimate_canonical_num_gpu_blocks(written)
+
+    local_only = {**written, "systems_paths": [str(root)]}
+    if pin_env in {"AISIM_DATASET", "AISIM_DATA_LOCAL"}:
+        with pytest.raises(ensure.MissingDataError):
+            resolve_config_systems_paths(local_only)
+    else:
+        assert resolve_config_systems_paths(local_only) == local_only
+
+
+def test_explicit_op_latency_pin_refuses_mixed_root_fallback_and_reports_recovery(
+    no_op_latency_data, tmp_path, monkeypatch, caplog
+):
+    root, written = _local_interpolation_config(tmp_path)
+    written["systems_paths"] = ["default", str(root)]
+
+    control = PlannerEnginePerfModel(
+        worker_type="aggregated",
+        config=_planner(written, mode="agg"),
+        capabilities=_caps(),
+    )
+    try:
+        assert control._engine_model is not None
+    finally:
+        if control._engine_model is not None:
+            control._engine_model._model.close()
+
+    missing = str(tmp_path / "missing-op-latency")
+    monkeypatch.setenv("AISIM_OP_LATENCY_LOCAL", missing)
+    with caplog.at_level("ERROR"):
+        model = PlannerEnginePerfModel(
+            worker_type="aggregated",
+            config=_planner(written, mode="agg"),
+            capabilities=_caps(),
+        )
+
+    assert model._engine_model is None
+    assert (
+        f"AISIM_OP_LATENCY_LOCAL={missing} pins the default op-latency root"
+        in caplog.text
+    )
+    assert "omit 'default' from systems_paths" in caplog.text
+
+    fallback_cfg = {**written, "fallback_policy": "allow"}
+    fallback_model = PlannerEnginePerfModel(
+        worker_type="aggregated",
+        config=_planner(fallback_cfg, mode="agg"),
+        capabilities=_caps(),
+    )
+    try:
+        assert fallback_model._engine_model is not None
+        assert fallback_model._engine_diagnostics()["source"] == "fallback_regression"
+    finally:
+        if fallback_model._engine_model is not None:
+            fallback_model._engine_model._model.close()
 
 
 @pytest.mark.parametrize("worker_type", ["prefill", "decode", "aggregated"])
