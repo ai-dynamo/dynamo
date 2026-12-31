@@ -178,15 +178,20 @@ async fn a_cache_namespace_is_forwarded_as_the_cache_salt() {
     }
 }
 
-#[tokio::test]
-async fn a_choice_uses_the_engine_default_and_preserves_cache_isolation() {
-    let fake = FakeEngine::new(AGG);
+fn model_with_guide_and_cache_salt(mode: pb::GuidedDecodingMode) -> pb::ModelInfo {
     let mut model = model_with_cache_salt(true);
     model.generation.as_mut().unwrap().guided_decoding = Some(pb::GuidedDecodingCapabilities {
         supported: Some(true),
-        modes: vec![pb::GuidedDecodingMode::Choice as i32],
+        modes: vec![mode as i32],
     });
-    *fake.0.model_info.lock().unwrap() = model;
+    model
+}
+
+#[tokio::test]
+async fn a_choice_uses_the_engine_default_and_preserves_cache_isolation() {
+    let fake = FakeEngine::new(AGG);
+    *fake.0.model_info.lock().unwrap() =
+        model_with_guide_and_cache_salt(pb::GuidedDecodingMode::Choice);
     let server = FakeServer::start(fake).await;
     let engine = discover_and_start(&server, AGG).await;
     let mut request = request();
@@ -231,6 +236,58 @@ async fn a_choice_uses_the_engine_default_and_preserves_cache_isolation() {
             ..Default::default()
         })
     );
+}
+
+#[tokio::test]
+async fn a_guided_decode_preserves_the_session_and_salt_even_on_rejection() {
+    use pb::GuidedDecodingMode::{Choice, Regex};
+
+    for mode in [Choice, Regex] {
+        let fake = FakeEngine::new(DECODE);
+        *fake.0.model_info.lock().unwrap() = model_with_guide_and_cache_salt(mode);
+        let server = FakeServer::start(fake).await;
+        let engine = discover_and_start(&server, DECODE).await;
+        let (mut request, kv) = namespaced_decode_request(Some("tenant"));
+        request.stop_conditions.max_tokens = Some(7);
+        request.require_reasoning = true;
+        let choices = vec!["New York".to_owned(), "London".to_owned()];
+        request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+            choice: Some(choices.clone()),
+            ..Default::default()
+        });
+
+        let outputs = tokio::time::timeout(Duration::from_secs(5), collect(&engine, request))
+            .await
+            .expect("decode or cleanup");
+        let sent = server.fake.requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].kv, Some(kv));
+        let budget = sent[0].stopping.as_ref().unwrap().max_tokens;
+        if mode == Choice {
+            assert_eq!(
+                outputs.last().unwrap().as_ref().unwrap().finish_reason,
+                Some(FinishReason::Stop)
+            );
+            assert_eq!(budget, Some(7));
+            assert_eq!(
+                sent[0].guided.as_ref().unwrap().guide,
+                Some(pb::guided_decoding::Guide::Choice(pb::ChoiceConstraint {
+                    choices
+                }))
+            );
+        } else {
+            let [Err(error)] = outputs.as_slice() else {
+                panic!("expected only the guide rejection, got {outputs:?}");
+            };
+            assert_backend(error, BackendError::InvalidArgument);
+            assert_eq!(
+                error.message(),
+                "engine does not advertise guided decoding mode GUIDED_DECODING_MODE_CHOICE"
+            );
+            assert_eq!(budget, Some(1));
+            assert!(sent[0].guided.is_none());
+        }
+    }
 }
 
 /// A local rejection still dispatches the handoff, then drops the stream
