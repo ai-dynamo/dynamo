@@ -33,6 +33,15 @@ pub struct Args {
     /// The value includes tensor, pipeline, prefill-context, and data parallelism.
     #[arg(long, env = "DYN_VLLM_RL_WORLD_SIZE")]
     pub vllm_rl_world_size: Option<NonZeroU32>,
+
+    /// KV hash lookahead to register for vLLM versions that do not report it in gRPC metadata
+    /// (before 0.36).
+    ///
+    /// Set it to vLLM's `num_hash_lookahead_tokens` when vLLM runs EAGLE, EAGLE3 or MTP
+    /// speculative decoding with prefix caching, so KV-aware routing matches vLLM's block
+    /// hashes. A value vLLM reports wins over this one.
+    #[arg(long, env = "DYN_VLLM_HASH_LOOKAHEAD_TOKENS")]
+    pub vllm_hash_lookahead_tokens: Option<u32>,
 }
 
 impl Args {
@@ -44,6 +53,7 @@ impl Args {
             transport: self.sidecar.grpc.config(),
             http_endpoint: self.vllm_http_endpoint,
             rl_world_size: self.vllm_rl_world_size,
+            hash_lookahead_tokens: self.vllm_hash_lookahead_tokens,
             structural_tag: common.dyn_structural_tag.take(),
             worker: common.worker_config(),
         }
@@ -78,6 +88,8 @@ mod tests {
             "http://worker.example:8120",
             "--vllm-rl-world-size",
             "4",
+            "--vllm-hash-lookahead-tokens",
+            "2",
             "--dyn-structural-tag",
             "false",
             "--request-plane",
@@ -119,6 +131,7 @@ mod tests {
             Some(parse_http_endpoint("http://worker.example:8120").unwrap())
         );
         assert_eq!(options.rl_world_size, NonZeroU32::new(4));
+        assert_eq!(options.hash_lookahead_tokens, Some(2));
         // An explicit `false`, which the engine must not turn back on.
         assert_eq!(options.structural_tag, Some(StructuralTagFlag(None)));
 
@@ -149,5 +162,6 @@ mod tests {
         assert_eq!(options.structural_tag, None);
         assert_eq!(options.http_endpoint, None);
         assert_eq!(options.rl_world_size, None);
+        assert_eq!(options.hash_lookahead_tokens, None);
     }
 }

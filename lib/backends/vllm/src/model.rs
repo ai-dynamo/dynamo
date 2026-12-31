@@ -220,11 +220,20 @@ impl DiscoveredModel {
             .map_err(|error| client::protocol_error(error.to_string()))
     }
 
+    /// `configured_hash_lookahead` is `--vllm-hash-lookahead-tokens`, used only when vLLM does
+    /// not report its own.
     pub(crate) fn engine_config(
         &self,
         enable_kv_routing: bool,
+        configured_hash_lookahead: Option<u32>,
     ) -> Result<EngineConfig, DynamoError> {
         let parallelism = self.server.parallelism.as_ref();
+        let hash_lookahead = HashLookahead::resolve(
+            self.server.num_hash_lookahead_tokens,
+            configured_hash_lookahead,
+            enable_kv_routing,
+        );
+        hash_lookahead.log();
         let kv_cache_block_size = if enable_kv_routing {
             self.kv_cache_block_size()?
         } else {
@@ -269,8 +278,7 @@ impl DiscoveredModel {
                 max_gpu_lora_count: self.supports_lora().then_some(self.max_loras()),
                 data_parallel_size: parallelism.map(|_| self.data_parallel_size_local()),
                 data_parallel_start_rank: parallelism.map(|_| self.data_parallel_range.start),
-                // vLLM before 0.36 does not report it (vllm-project/vllm#72932).
-                hash_lookahead_tokens: self.server.num_hash_lookahead_tokens.unwrap_or(0),
+                hash_lookahead_tokens: hash_lookahead.tokens(),
                 ..Default::default()
             }),
         })
@@ -402,6 +410,75 @@ fn parse_proto_version(version: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(version)
 }
 
+/// Where the registered KV hash lookahead comes from. Under EAGLE, EAGLE3 and MTP with prefix
+/// caching, vLLM hashes each stored block over `block_size + L` tokens, and the router must hash
+/// prompts with the same `L` to match them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HashLookahead {
+    /// vLLM reported `L`, and no different value was configured.
+    Reported(u32),
+    /// vLLM reported `L`, which wins over a different configured value: vLLM's own value is the
+    /// one its block hashes use.
+    ReportedOverConfigured { reported: u32, configured: u32 },
+    /// vLLM did not report `L`, so the configured value is used.
+    Configured(u32),
+    /// vLLM did not report `L` and none was configured, so 0 is registered, with a warning:
+    /// under speculative decoding the router would match no cached blocks.
+    Unknown,
+    /// As [`Self::Unknown`], but KV routing is off, so the lookahead does not matter.
+    Unrouted,
+}
+
+impl HashLookahead {
+    fn resolve(reported: Option<u32>, configured: Option<u32>, enable_kv_routing: bool) -> Self {
+        match (reported, configured) {
+            (Some(reported), Some(configured)) if reported != configured => {
+                Self::ReportedOverConfigured {
+                    reported,
+                    configured,
+                }
+            }
+            (Some(reported), _) => Self::Reported(reported),
+            (None, Some(configured)) => Self::Configured(configured),
+            (None, None) if enable_kv_routing => Self::Unknown,
+            (None, None) => Self::Unrouted,
+        }
+    }
+
+    fn tokens(self) -> u32 {
+        match self {
+            Self::Reported(tokens)
+            | Self::ReportedOverConfigured {
+                reported: tokens, ..
+            }
+            | Self::Configured(tokens) => tokens,
+            Self::Unknown | Self::Unrouted => 0,
+        }
+    }
+
+    fn log(self) {
+        match self {
+            Self::Reported(_) | Self::Unrouted => {}
+            Self::ReportedOverConfigured {
+                reported,
+                configured,
+            } => tracing::warn!(
+                reported,
+                configured,
+                "vLLM reports its KV hash lookahead, so `--vllm-hash-lookahead-tokens` is ignored; the sidecar registers vLLM's value"
+            ),
+            Self::Configured(tokens) => tracing::info!(
+                hash_lookahead_tokens = tokens,
+                "vLLM does not report its KV hash lookahead; registering the value from `--vllm-hash-lookahead-tokens`"
+            ),
+            // vLLM before 0.36 does not report it (vllm-project/vllm#72932).
+            Self::Unknown => tracing::warn!(
+                "vLLM does not report its KV hash lookahead (vLLM before 0.36), so the sidecar registers 0. If vLLM runs EAGLE, EAGLE3 or MTP speculative decoding with prefix caching, KV-aware routing will match no cached blocks. Set `--vllm-hash-lookahead-tokens` (or `DYN_VLLM_HASH_LOOKAHEAD_TOKENS`) to vLLM's `num_hash_lookahead_tokens`, or to 0 to silence this warning"
+            ),
+        }
+    }
+}
+
 fn nonzero<T>(value: T) -> Option<T>
 where
     T: Default + PartialEq,
@@ -421,7 +498,7 @@ mod tests {
             DiscoveredModel::from_proto(model_info(), server_info()).expect("valid discovery");
         assert_eq!(
             model
-                .engine_config(true)
+                .engine_config(true, None)
                 .unwrap()
                 .runtime_data
                 .get("vllm_inference_v1_generate"),
@@ -429,7 +506,7 @@ mod tests {
         );
         assert_eq!(
             model
-                .engine_config(true)
+                .engine_config(true, None)
                 .unwrap()
                 .runtime_data
                 .get(dynamo_lora::LORA_REQUIRES_REGISTRATION),
@@ -438,7 +515,7 @@ mod tests {
         // The frontend rejects over-long prompts itself only when this budget is published.
         assert_eq!(
             model
-                .engine_config(true)
+                .engine_config(true, None)
                 .unwrap()
                 .runtime_data
                 .get(TOKEN_BUDGET_RUNTIME_KEY),
@@ -598,7 +675,7 @@ mod tests {
             let model = DiscoveredModel::from_proto(model_info(), server)
                 .expect("valid discovery metadata");
             let registration = model
-                .engine_config(true)
+                .engine_config(true, None)
                 .unwrap()
                 .llm
                 .expect("LLM registration");
@@ -613,7 +690,7 @@ mod tests {
     #[test]
     fn discovered_aliases_lora_and_legacy_parallelism_are_preserved() {
         let model = DiscoveredModel::from_proto(model_info(), server_info()).unwrap();
-        let config = model.engine_config(true).unwrap();
+        let config = model.engine_config(true, None).unwrap();
         assert_eq!(config.model_aliases, vec!["model-alias"]);
         for name in ["model-source", "served-model", "model-alias"] {
             assert!(model.is_base_model_name(name));
@@ -629,7 +706,7 @@ mod tests {
             ..Default::default()
         };
         let model = DiscoveredModel::from_proto(info, server).unwrap();
-        let llm = model.engine_config(true).unwrap().llm.unwrap();
+        let llm = model.engine_config(true, None).unwrap().llm.unwrap();
         assert_eq!(llm.max_gpu_lora_count, None);
         assert_eq!(
             (llm.data_parallel_size, llm.data_parallel_start_rank),
@@ -715,7 +792,7 @@ mod tests {
     fn model_identity_and_limits_are_preserved() {
         let config = DiscoveredModel::from_proto(model_info(), server_info())
             .unwrap()
-            .engine_config(true)
+            .engine_config(true, None)
             .unwrap();
         assert_eq!(config.model, "model-source");
         assert_eq!(config.served_model_name.as_deref(), Some("served-model"));
@@ -736,7 +813,7 @@ mod tests {
             },
         )
         .unwrap()
-        .engine_config(true)
+        .engine_config(true, None)
         .unwrap()
         .llm
         .expect("LLM registration");
@@ -757,7 +834,7 @@ mod tests {
         server.effective_attention_block_size = Some(64);
         let llm = DiscoveredModel::from_proto(model_info(), server)
             .unwrap()
-            .engine_config(true)
+            .engine_config(true, None)
             .unwrap()
             .llm
             .expect("LLM registration");
@@ -769,16 +846,58 @@ mod tests {
 
     #[test]
     fn registers_the_reported_hash_lookahead() {
-        for (reported, registered) in [(Some(2), 2), (None, 0)] {
+        // (reported by vLLM, `--vllm-hash-lookahead-tokens`, registered)
+        for (reported, configured, registered) in [
+            (Some(2), None, 2),
+            (Some(2), Some(2), 2),
+            (Some(2), Some(3), 2),
+            (None, Some(3), 3),
+            (None, Some(0), 0),
+            (None, None, 0),
+        ] {
             let mut server = server_info();
             server.num_hash_lookahead_tokens = reported;
             let llm = DiscoveredModel::from_proto(model_info(), server)
                 .unwrap()
-                .engine_config(true)
+                .engine_config(true, configured)
                 .unwrap()
                 .llm
                 .expect("LLM registration");
-            assert_eq!(llm.hash_lookahead_tokens, registered, "{reported:?}");
+            assert_eq!(
+                llm.hash_lookahead_tokens, registered,
+                "{reported:?} {configured:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hash_lookahead_names_its_source() {
+        use HashLookahead::*;
+        // (reported by vLLM, `--vllm-hash-lookahead-tokens`, KV routing, resolved)
+        for (reported, configured, kv_routing, expected) in [
+            (Some(2), None, true, Reported(2)),
+            (Some(2), Some(2), true, Reported(2)),
+            (
+                Some(2),
+                Some(3),
+                true,
+                ReportedOverConfigured {
+                    reported: 2,
+                    configured: 3,
+                },
+            ),
+            (None, Some(3), true, Configured(3)),
+            (None, Some(0), true, Configured(0)),
+            // The only case that warns about a missing lookahead.
+            (None, None, true, Unknown),
+            (None, None, false, Unrouted),
+            (None, Some(3), false, Configured(3)),
+        ] {
+            assert_eq!(
+                HashLookahead::resolve(reported, configured, kv_routing),
+                expected,
+                "{reported:?} {configured:?} {kv_routing}"
+            );
         }
     }
 
@@ -809,7 +928,7 @@ mod tests {
             server.kv_block_size = physical;
             server.effective_attention_block_size = reported;
             let model = DiscoveredModel::from_proto(model_info(), server).unwrap();
-            let result = model.engine_config(true);
+            let result = model.engine_config(true, None);
             match expected {
                 Ok(size) => {
                     let registration = result.unwrap().llm.unwrap();
@@ -820,7 +939,7 @@ mod tests {
                     assert!(result.unwrap_err().to_string().contains(message), "{case}")
                 }
             }
-            let registration = model.engine_config(false).unwrap().llm.unwrap();
+            let registration = model.engine_config(false, None).unwrap().llm.unwrap();
             assert_eq!(
                 registration.kv_cache_block_size, None,
                 "{case}: KV routing disabled"
