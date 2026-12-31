@@ -202,6 +202,8 @@ See `examples/backends/vllm/launch/agg_spec_decoding.sh` for the full configurat
 
 With EAGLE or MTP, vLLM hashes each KV block together with the tokens that follow it, which vLLM calls lookahead block hashes. The worker reports this lookahead (`num_hash_lookahead_tokens`) when it registers, and its KV events carry the lookahead tokens. The KV router hashes prompts and events with the same lookahead, so KV-aware routing matches the prefix-cache blocks that vLLM reuses.
 
+vLLM before 0.36 does not report its lookahead to the Rust sidecar (`python -m dynamo.vllm.sidecar`). With that sidecar, set `--vllm-hash-lookahead-tokens` (or `DYN_VLLM_HASH_LOOKAHEAD_TOKENS`) to vLLM's `num_hash_lookahead_tokens`. Without it, the sidecar registers 0 and logs a warning at startup, and KV-aware routing matches no cached blocks.
+
 </Tab>
 <Tab title="SGLang">
 

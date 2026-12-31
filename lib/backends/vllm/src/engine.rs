@@ -55,6 +55,8 @@ pub struct VllmEngine {
     engine_gates_reasoning: bool,
     /// [`VllmEngineOptions::hash_lookahead_tokens`]; set by `from_discovered`.
     hash_lookahead_tokens: Option<u32>,
+    /// Whether the worker routes on KV, as in its `WorkerConfig`; set by `from_discovered`.
+    kv_routing: bool,
 }
 
 fn cancelled(state: &ResponseState) -> LLMEngineOutput {
@@ -155,6 +157,7 @@ impl VllmEngine {
             readiness: std::sync::OnceLock::new(),
             engine_gates_reasoning: false,
             hash_lookahead_tokens: None,
+            kv_routing: false,
         }
     }
 
@@ -255,6 +258,7 @@ impl VllmEngine {
             rl_metadata,
             ..worker
         };
+        engine.kv_routing = config.enable_kv_routing;
         Ok((engine, config))
     }
 
@@ -789,8 +793,8 @@ impl LLMEngine for VllmEngine {
         let (model, server) = client.discover(startup_deadline).await?;
         let observed = DiscoveredModel::from_proto(model, server)?;
         self.model.ensure_startup_compatible(&observed)?;
-        let mut engine_config =
-            observed.engine_config(!self.mode.is_encode(), self.hash_lookahead_tokens)?;
+        let hash_lookahead = observed.hash_lookahead(self.hash_lookahead_tokens, self.kv_routing);
+        let mut engine_config = observed.engine_config(!self.mode.is_encode(), hash_lookahead)?;
         if self.engine_gates_reasoning {
             // vLLM applies the tool grammar after reasoning ends, so the
             // frontend must not include a second reasoning phase in it.
@@ -1636,12 +1640,14 @@ mod tests {
                 let mut info = model_info();
                 info.supports_multimodal = true;
                 let model = DiscoveredModel::from_proto(info, server_info()).unwrap();
-                let (_, config) = VllmEngine::from_discovered(options, model).unwrap();
+                let (engine, config) = VllmEngine::from_discovered(options, model).unwrap();
                 assert_eq!(
                     config.enable_kv_routing,
                     enabled && mode != "encode",
                     "{mode}, caller set {enabled}"
                 );
+                // The missing-lookahead warning follows the same setting.
+                assert_eq!(engine.kv_routing, config.enable_kv_routing, "{mode}");
             }
         }
     }

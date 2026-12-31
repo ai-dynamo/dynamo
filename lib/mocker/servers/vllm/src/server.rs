@@ -156,7 +156,8 @@ impl VllmMockerService {
                 })?
                 .unwrap_or_default(),
             effective_attention_block_size: Some(engine_args.block_size as u64),
-            num_hash_lookahead_tokens: None,
+            // The mocker hashes blocks without a lookahead.
+            num_hash_lookahead_tokens: Some(0),
             rl_capabilities: None,
             proto_version: pb::VERSION.to_string(),
         };
