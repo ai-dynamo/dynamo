@@ -33,6 +33,7 @@ GMS shares weights between engines on one GPU. It does not move weights between 
 **With the Dynamo operator.** Add `experimental.gpuMemoryService` to a worker component and pass `--load-format gms` to the engine. The operator adds the GMS server as a sidecar and replaces the worker's GPU request with a Dynamic Resource Allocation (DRA) `ResourceClaim`, so the server and the engine share the GPUs. This needs Kubernetes 1.34 or newer with DRA enabled and the NVIDIA GPU DRA driver. See [GPU Device Plugin Compatibility](#gpu-device-plugin-compatibility) before selecting nodes.
 
 
+```yaml
 spec:
   components:
     - name: worker
