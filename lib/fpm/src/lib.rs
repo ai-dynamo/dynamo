@@ -806,9 +806,8 @@ mod tests {
         assert_eq!(frame.remove("worker_id").unwrap(), "7587891234");
         assert_eq!(frame, original);
 
-        // Re-encoding keeps msgspec's encoding: stamping the same ID gives the
-        // same bytes, so the Python decoder reads a stamped frame as it reads
-        // the engine's.
+        // Stamping the same ID reproduces msgspec's bytes, so Python decodes a
+        // stamped frame as it decodes the engine's.
         assert_eq!(stamp_worker_id(PYTHON_PASS, "w").unwrap(), PYTHON_PASS);
         assert!(stamp_worker_id(b"not msgpack", "w").is_err());
         assert!(stamp_worker_id(&rmp_serde::to_vec_named(&[1]).unwrap(), "w").is_err());
