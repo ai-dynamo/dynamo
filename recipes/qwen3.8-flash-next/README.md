@@ -289,7 +289,9 @@ kubectl wait -n "$NAMESPACE" --for=condition=Ready dgd/qwen38fn-gb300-agg --time
 bash gb300.sh smoke
 ```
 
-The smoke test waits for the model ID, streams two long prompts concurrently and repeats both.
+The smoke test waits for the model ID and streams two long prompts concurrently.
+It repeats each prompt until it reuses at least one cached token. The test allows up to six
+repeats per prompt and waits two seconds between attempts.
 Each response must contain generated text or reasoning and report four completion tokens.
 The measured repeats reused 49,600 of 51,262 prompt tokens each.
 

@@ -113,11 +113,20 @@ def smoke(word):
 words = (" green", " orange")
 with ThreadPoolExecutor(2) as pool:
     print("First pass cached tokens:", list(pool.map(smoke, words)))
-time.sleep(3)
-cached = [smoke(word) for word in words]
-print("Repeat cached tokens:", cached)
-if not all(cached):
-    raise RuntimeError("Expected prefix reuse on both repeats")
+
+# The frontend can receive a worker's KV events after the first stream finishes.
+cached = [0] * len(words)
+for attempt in range(6):
+    if attempt:
+        time.sleep(2)
+    for i, word in enumerate(words):
+        if cached[i] <= 0:
+            cached[i] = smoke(word)
+    print("Repeat cached tokens:", cached)
+    if all(count > 0 for count in cached):
+        break
+else:
+    raise RuntimeError(f"Expected prefix reuse on both repeats, got {cached}")
 PY
         ;;
     benchmark)
