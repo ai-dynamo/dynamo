@@ -29,8 +29,8 @@ body and headers. It then keeps each booking instead of dispatching it:
 
 With no prefill target, or on a prefill selection error, the request routes aggregated. An
 invalid request, such as an unknown policy class, fails the pick instead. A pick that fails after
-selection, such as when the decode worker has no endpoint or the prefill booking expired during
-decode selection, aborts both plans.
+selection, such as when the decode worker has no endpoint (or, with supplied endpoints, is not
+among them) or the prefill booking expired during decode selection, aborts both plans.
 
 ### Planned
 

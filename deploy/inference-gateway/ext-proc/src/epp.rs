@@ -944,6 +944,15 @@ fn decode_pick_error(error: anyhow::Error) -> PickError {
     }
 }
 
+/// The address of `worker_id` among the supplied endpoints, or `None` when
+/// none of them is that worker.
+fn endpoint_in_worker_map(worker_map: &[(u64, &Endpoint)], worker_id: u64) -> Option<String> {
+    worker_map
+        .iter()
+        .find(|(id, _)| *id == worker_id)
+        .map(|(_, endpoint)| endpoint.address_port())
+}
+
 /// Wraps a prefill-reservation error for [`Router::route_prefill`]. An invalid-argument error
 /// keeps its type so [`prefill_plan_or_aggregated`] can fail the pick with it.
 fn prefill_schedule_error(error: anyhow::Error) -> anyhow::Error {
@@ -1780,30 +1789,22 @@ impl EndpointPicker for Router {
 
         // TODO(epp-endpoint-reconciliation): Reconcile Dynamo discovery with the
         // pod reflector and retry selection when the chosen worker has no endpoint.
+        // A worker without an endpoint fails the pick: sending the request
+        // elsewhere would leave the bookings on a worker that never gets it.
         let endpoint = if worker_map.is_empty() {
-            match self.resolve_worker_endpoint(decode_worker.worker_id) {
-                Some(endpoint) => endpoint,
-                None => {
-                    tracing::warn!(
-                        worker_id = decode_worker.worker_id,
-                        "Selected worker has no resolved endpoint"
-                    );
-                    PickBookings::abandon(prefill_plan, decode_plan).await;
-                    return Err(PickError::NoEndpoints);
-                }
-            }
+            self.resolve_worker_endpoint(decode_worker.worker_id)
+                .ok_or("Selected worker has no resolved endpoint")
         } else {
-            worker_map
-                .iter()
-                .find(|(wid, _)| *wid == decode_worker.worker_id)
-                .map(|(_, ep)| ep.address_port())
-                .unwrap_or_else(|| {
-                    tracing::warn!(
-                        worker_id = decode_worker.worker_id,
-                        "Selected worker not in endpoint list, using first available"
-                    );
-                    endpoints[0].address_port()
-                })
+            endpoint_in_worker_map(&worker_map, decode_worker.worker_id)
+                .ok_or("Selected worker not in endpoint list")
+        };
+        let endpoint = match endpoint {
+            Ok(endpoint) => endpoint,
+            Err(reason) => {
+                tracing::warn!(worker_id = decode_worker.worker_id, "{reason}");
+                PickBookings::abandon(prefill_plan, decode_plan).await;
+                return Err(PickError::NoEndpoints);
+            }
         };
 
         // The gateway sends the request, so the EPP keeps both bookings
@@ -3638,6 +3639,24 @@ mod tests {
         assert!(!holds_a_booking(&fixture.decode_host).await);
 
         fixture.runtime.shutdown();
+    }
+
+    /// A decode worker missing from the supplied endpoints has no endpoint,
+    /// so the pick fails instead of sending the request to another worker.
+    #[test]
+    fn a_decode_worker_missing_from_the_supplied_endpoints_has_no_endpoint() {
+        let endpoint = Endpoint {
+            pod_name: "worker-0".to_string(),
+            address: "10.0.0.1".to_string(),
+            port: "8000".to_string(),
+            labels: HashMap::new(),
+        };
+        let worker_map = [(7, &endpoint)];
+        assert_eq!(
+            endpoint_in_worker_map(&worker_map, 7).as_deref(),
+            Some("10.0.0.1:8000")
+        );
+        assert_eq!(endpoint_in_worker_map(&worker_map, 8), None);
     }
 
     /// A failed decode selection releases the pick's prefill booking before
