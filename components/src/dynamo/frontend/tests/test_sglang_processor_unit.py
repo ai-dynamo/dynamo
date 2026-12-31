@@ -7857,6 +7857,30 @@ class TestReasoningParsing:  # FRONTEND.9 — reasoning ↔ tool-call orchestrat
         assert "".join(d.get("reasoning_content", "") for d in deltas) == reasoning
         assert "".join(d.get("content", "") for d in deltas) == content
 
+    @pytest.mark.parametrize("empty_finish", [False, True])
+    def test_reasoning_parser_terminal_tail_with_tools(self, empty_finish):
+        tcp, rp = create_parsers(
+            {"tools": [parity_tool()]},
+            tool_call_parser_name="qwen",
+            reasoning_parser_name="qwen3",
+        )
+        assert tcp is not None
+        post = SglangStreamingPostProcessor(
+            tokenizer=_ByteTokenizer(), tool_call_parser=tcp, reasoning_parser=rp
+        )
+        ids = list(b"<think>r</thi")
+        if empty_finish:
+            first = post.process_output({"token_ids": ids})
+            assert first["delta"] == {"role": "assistant", "reasoning_content": "r"}
+            ids = []
+        last = post.process_output({"token_ids": ids, "finish_reason": "length"})
+        assert last["finish_reason"] == "length"
+        assert last["delta"].get("reasoning_content") == (
+            "</thi" if empty_finish else "r</thi"
+        )
+        assert not last["delta"].get("content")
+        assert not last["delta"].get("tool_calls")
+
     def test_reasoning_tail_before_local_stop(self):
         _, rp = create_parsers(
             {}, tool_call_parser_name=None, reasoning_parser_name="muse"

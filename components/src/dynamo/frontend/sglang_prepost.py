@@ -2281,7 +2281,6 @@ class SglangStreamingPostProcessor:
             if (
                 finish_reason
                 and not self._reasoning_finished
-                and self.tool_call_parser is None
                 and (flush := getattr(self.reasoning_parser, "parse_stream_end", None))
             ):
                 self._reasoning_finished = True
