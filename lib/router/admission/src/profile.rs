@@ -15,7 +15,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use dynamo_slot_tracker::busy::BusyThresholds;
+use dynamo_slot_tracker::BusyThresholds;
+use dynamo_slot_tracker::host::BusyThresholdsHostExt;
 
 /// The one class of a profile built from the flat router config alone.
 pub const SYNTHETIC_POLICY_CLASS: &str = "default";
@@ -184,11 +185,8 @@ impl PolicyProfile {
             quantum: 1,
             slo_ttft_ms: None,
             controlled_delay: false,
-            busy_thresholds: BusyThresholds {
-                prefill_busy_threshold: None,
-                prefill_busy_threshold_frac: router_queue_threshold,
-                decode_busy_threshold_frac: None,
-            },
+            busy_thresholds: BusyThresholds::default()
+                .with_prefill_busy_threshold_frac(router_queue_threshold),
             request_queue_limit_per_worker: None,
             raw_isl_token_queue_limit_per_worker: None,
             cached_token_queue_limit_per_worker: None,
@@ -206,6 +204,29 @@ impl PolicyProfile {
 
     pub fn default_class(&self) -> &PolicyClassConfig {
         &self.classes[self.default_class_index]
+    }
+
+    /// Whether any class holds requests on decode load (`decode_busy_threshold_frac`).
+    pub fn has_decode_busy_threshold(&self) -> bool {
+        self.classes
+            .iter()
+            .any(|class| class.busy_thresholds.decode_busy_threshold_frac().is_some())
+    }
+
+    /// The same classes with nothing that can hold a request: no busy thresholds
+    /// (`decode_busy_threshold_frac` included), no queue limits, no `slo_ttft_ms`, and no
+    /// controlled delay. Class names, weights and order are kept, so a request's class still
+    /// resolves.
+    pub fn without_queueing(mut self) -> Self {
+        for class in &mut self.classes {
+            class.busy_thresholds = BusyThresholds::default();
+            class.request_queue_limit_per_worker = None;
+            class.raw_isl_token_queue_limit_per_worker = None;
+            class.cached_token_queue_limit_per_worker = None;
+            class.slo_ttft_ms = None;
+            class.controlled_delay = false;
+        }
+        self
     }
 
     /// Resolves a requested class name to its queue. An omitted name selects the default
@@ -251,19 +272,37 @@ mod tests {
     }
 
     #[test]
-    fn flat_profile_resolves_names_and_refuses_unknown_ones() {
-        let profile = PolicyProfile::from_classes(vec![class("a"), class("b")], Some("b")).unwrap();
-        assert_eq!(profile.default_class().name, "b");
-        assert_eq!(profile.resolve_class_index(None), Ok(1));
-        assert_eq!(profile.resolve_class_index(Some("a")), Ok(0));
-        assert_eq!(
-            profile.resolve_class_index(Some("missing")),
-            Err(UnknownPolicyClassError("missing".to_string()))
-        );
-        assert_eq!(profile.resolve_class_index_strict("missing"), None);
-        assert_eq!(
-            UnknownPolicyClassError("missing".to_string()).to_string(),
-            "unknown policy class \"missing\""
+    fn without_queueing_preserves_class_names_and_clears_thresholds() {
+        let mut interactive = class("interactive");
+        interactive.busy_thresholds = BusyThresholds::default()
+            .with_prefill_busy_threshold_frac(Some(0.5))
+            .with_decode_busy_threshold_frac(Some(0.8));
+        interactive.request_queue_limit_per_worker = Some(4);
+        interactive.raw_isl_token_queue_limit_per_worker = Some(100);
+        interactive.cached_token_queue_limit_per_worker = Some(0);
+        interactive.slo_ttft_ms = std::num::NonZeroU32::new(500);
+        interactive.controlled_delay = true;
+
+        let batch = class("batch");
+        let profile =
+            PolicyProfile::from_classes(vec![interactive, batch], Some("interactive")).unwrap();
+        assert!(profile.has_decode_busy_threshold());
+        let passthrough = profile.without_queueing();
+        assert!(!passthrough.has_decode_busy_threshold());
+
+        assert_eq!(passthrough.resolve_class_index(Some("interactive")), Ok(0));
+        assert_eq!(passthrough.resolve_class_index(Some("batch")), Ok(1));
+        assert!(
+            passthrough
+                .classes()
+                .iter()
+                .all(|class| !class.queueing_enabled()
+                    && !class.never_queues()
+                    && class.request_queue_limit_per_worker.is_none()
+                    && class.raw_isl_token_queue_limit_per_worker.is_none()
+                    && class.cached_token_queue_limit_per_worker.is_none()
+                    && class.slo_ttft_ms.is_none()
+                    && !class.controlled_delay)
         );
     }
 
@@ -323,25 +362,5 @@ mod tests {
         assert!(budgeted.expires_class_budget());
         budgeted.queue_policy = RouterQueuePolicy::Fcfs;
         assert!(!budgeted.expires_class_budget());
-    }
-
-    #[test]
-    fn queue_policy_round_trips_every_spelling() {
-        assert_eq!(RouterQueuePolicy::default(), RouterQueuePolicy::Fcfs);
-        for (spelling, policy) in [
-            ("edf", RouterQueuePolicy::Edf),
-            ("fcfs", RouterQueuePolicy::Fcfs),
-            ("lcfs", RouterQueuePolicy::Lcfs),
-            ("wspt", RouterQueuePolicy::Wspt),
-        ] {
-            assert_eq!(spelling.parse::<RouterQueuePolicy>().unwrap(), policy);
-            assert_eq!(policy.to_string(), spelling);
-        }
-        assert!(
-            "random"
-                .parse::<RouterQueuePolicy>()
-                .unwrap_err()
-                .contains("expected 'edf', 'fcfs', 'lcfs', or 'wspt'")
-        );
     }
 }

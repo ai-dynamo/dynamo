@@ -7,10 +7,9 @@
 # Architecture:
 #   HTTP client
 #     -> Rust frontend
-#          - resolves the image-placeholder token id from the per-model
-#            ModelProcessorSpec registry (Qwen3-VL, Qwen2.5-VL, Qwen2-VL,
-#            LLaVA-NeXT, LLaVA-1.5, Llama-4, Kimi-K2.5);
-#            each spec reads the appropriate config.json field
+#          - resolves the image-placeholder token id from the model's
+#            dynamo-multimodal planner (Qwen-VL, Qwen3-Omni, Kimi-K2.5,
+#            Kimi-K3, GLM-5.3-Flash) or the Nemotron adapter
 #          - per-image token-count math (header-only fetch for W,H)
 #          - expands placeholder -> N copies in routing_token_ids
 #          - hashes URL (xxh3) -> u64 -> 64-char hex -> extra_args["mm_hashes"]
@@ -50,7 +49,7 @@ NATS_SERVER="${NATS_SERVER:-nats://127.0.0.1:4222}"
 ETCD_ENDPOINTS="${ETCD_ENDPOINTS:-http://127.0.0.1:2379}"
 VLLM_SYSTEM_PORT_BASE="${VLLM_SYSTEM_PORT_BASE:-18081}"
 KV_EVENTS_PORT_BASE="${KV_EVENTS_PORT_BASE:-5557}"
-DYN_LOG_VAL="${DYN_LOG:-info,mm_routing=debug,dynamo_scheduler=debug,dynamo_admission=debug,dynamo_worker_selection=debug,dynamo_llm::kv_router=debug}"
+DYN_LOG_VAL="${DYN_LOG:-info,mm_routing=debug,dynamo_scheduler=debug,dynamo_admission=debug,dynamo_worker_selection=debug,dynamo_state_sync=debug,dynamo_router_host=debug,dynamo_discovery::shared_cache=debug,dynamo_backend_common::kv_publisher=debug,dynamo_kv_state_agent=debug}"
 
 # Pass-through extra args for `python -m dynamo.vllm`.
 VLLM_EXTRA_ARGS="${VLLM_EXTRA_ARGS:-}"

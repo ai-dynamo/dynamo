@@ -7,6 +7,12 @@ subtitle: Generate videos from text prompts with FastVideo, vLLM-Omni, SGLang, o
 
 Choose a backend for text-to-video generation. See the [Diffusion Overview](../overview.md) for installation and shared configuration.
 
+`/v1/videos/sync` is available as of Dynamo v1.9.0. For earlier versions, replace
+`/v1/videos/sync` with `/v1/videos` in the examples below.
+
+The FastVideo examples use `POST /v1/videos` with the frontend bundled in the FastVideo image. See
+[Frontend HTTP endpoints](../../../reference/components/frontend-configuration.mdx#http-endpoints) for response formats.
+
 <Tabs>
 <Tab title="FastVideo">
 
@@ -58,7 +64,7 @@ The runtime image is built from the [`Dockerfile`](https://github.com/ai-dynamo/
 
 - Base image: `nvidia/cuda:13.1.1-devel-ubuntu24.04`
 - Installs [FastVideo](https://github.com/hao-ai-lab/FastVideo) `0.2.0` from PyPI, which provides the `fastvideo.api` typed surface and NVFP4 transformer quantization support
-- Installs the `ai-dynamo` package with `/v1/videos` support
+- Installs `ai-dynamo==1.3.0.post1` with `/v1/videos` support
 
 Build and push the image:
 
@@ -470,7 +476,7 @@ The example source lives at [`examples/diffusers/`](https://github.com/ai-dynamo
 
 ## See Also
 
-- [Text-to-Video with vLLM-Omni](text-to-video.md#vllm-omni) — vLLM-Omni video generation via `/v1/videos`
+- [Text-to-Video with vLLM-Omni](text-to-video.md#vllm-omni) — vLLM-Omni video generation
 - [Text-to-Video with SGLang](text-to-video.md#sglang) — SGLang video generation worker
 - [Text-to-Video with TensorRT-LLM](text-to-video.md#tensorrt-llm) — TensorRT-LLM diffusion quick start
 - [Diffusion Overview](../overview.md) — Full backend support matrix
@@ -507,10 +513,10 @@ bash examples/backends/vllm/launch/agg_omni_video.sh
 
 ## Generate a Video
 
-Generate a video via `/v1/videos`:
+Generate a video via `/v1/videos/sync`:
 
 ```bash
-curl -s http://localhost:8000/v1/videos \
+curl -s http://localhost:8000/v1/videos/sync \
   -H "Content-Type: application/json" \
   -d '{
     "model": "Wan-AI/Wan2.1-T2V-1.3B-Diffusers",
@@ -662,7 +668,7 @@ references.
 
 ## Request Parameters (`nvext`)
 
-The `/v1/videos` endpoint also accepts NVIDIA extensions via the `nvext` field for fine-grained control:
+The `/v1/videos/sync` endpoint also accepts NVIDIA extensions via the `nvext` field for fine-grained control:
 
 <ParamField path="nvext.fps" type="int" default="24">
   Frames per second.
@@ -690,7 +696,7 @@ The `nvext.boundary_ratio` and `nvext.guidance_scale_2` fields apply to the dual
 ## See Also
 
 - [Cosmos3 Nano example](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/omni/cosmos3/README.md) — experimental short-clip generation and reference conditioning
-- [Image-to-Video with vLLM-Omni](image-to-video.md#vllm-omni) — animate a source image with the same `/v1/videos` endpoint
+- [Image-to-Video with vLLM-Omni](image-to-video.md#vllm-omni) — animate a source image with the video generation API
 - [Text-to-Video with SGLang](text-to-video.md#sglang)
 - [Text-to-Video with TensorRT-LLM](text-to-video.md#tensorrt-llm)
 - [Text-to-Video with FastVideo](text-to-video.md#fastvideo)
@@ -715,7 +721,7 @@ Use `--wan-size 1b` (default, 1 GPU) or `--wan-size 14b` (2 GPUs). See the launc
 ## Generate a Video
 
 ```bash
-curl http://localhost:8000/v1/videos \
+curl http://localhost:8000/v1/videos/sync \
   -H "Content-Type: application/json" \
   -d '{
     "prompt": "Roger Federer winning his 19th grand slam",
@@ -764,10 +770,10 @@ python -m dynamo.trtllm \
 
 ## Generate a Video
 
-Video generation uses the `/v1/videos` endpoint:
+Video generation uses the `/v1/videos/sync` endpoint:
 
 ```bash
-curl -X POST http://localhost:8000/v1/videos \
+curl -X POST http://localhost:8000/v1/videos/sync \
   -H "Content-Type: application/json" \
   -d '{
     "prompt": "A cat playing piano",

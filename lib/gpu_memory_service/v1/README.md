@@ -149,6 +149,12 @@ configuration:
 | `nixl-gds` | Read and verify each shard before direct transfer, because GDS has no CPU-visible staging buffer. Keep files unchanged between verification and transfer. |
 | `mx` | Does not verify, because it reads no shard. It fills the allocations over RDMA from a ModelExpress peer that serves the same weights under the same source key (`v1.snapshot.mx_source`), pairing allocations by creation order and requiring equal sizes. |
 
+`nixl-gds` needs the checkpoint on a file system that cuFile can register.
+NFS works. SMB/CIFS (for example, the default Azure Files storage class) does
+not. A local ext4 or xfs disk works only when the container can read the host's
+`/run/udev`. Before the integrity pass, the loader registers one shard and fails
+with the file system type when cuFile rejects it. Use `nixl` on other storage.
+
 After transfer and verification succeed, the loader synchronizes, releases its
 temporary mappings, commits the socket from RW to RO, and closes its lease.
 The loader process stays running so Kubernetes does not restart the container.
@@ -165,10 +171,12 @@ V1 uses vLLM's normal model loader inside its broad weights allocation scope:
 4. Copy live non-Parameter tensors from GMS storage to Torch's default
    allocator while preserving TensorImpl identity and non-Parameter aliases.
 5. Synchronize CUDA.
-6. Destroy the temporary weights MemPool, releasing cached and unreferenced
+6. Warn about live blocks that no tensor uses. Native code allocated them, so
+   the copy-out cannot move them.
+7. Destroy the temporary weights MemPool, releasing cached and unreferenced
    blocks through the allocator free callback.
-7. Surface any allocator callback failure.
-8. Protect surviving Parameter mappings RO and commit the same socket RW to RO.
+8. Surface any allocator callback failure.
+9. Protect surviving Parameter mappings RO and commit the same socket RW to RO.
 
 Destroying the MemPool is V1's pruning operation; it does not free allocations
 still owned by live Parameter storage. The free callbacks remove only mappings
@@ -183,6 +191,12 @@ rebased. Mixed Parameter/non-Parameter aliasing is deliberately severed.
 
 See `client/parameter_storage.py` for the detailed before/after diagram and
 implementation.
+
+Committed weights must not hold process-local state, because the `mx` backend
+fills them from another process. Torch's symmetric-memory rendezvous allocates
+two device arrays of this process's peer addresses from the active pool, so the
+client runs every rendezvous made inside a GMS region in a private Torch
+MemPool instead.
 
 The commit log reports Parameter span bytes, retained aligned GMS bytes,
 uncovered retained bytes and ratio, copied-out bytes, and retained allocation

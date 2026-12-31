@@ -6,9 +6,9 @@ use std::process::Command;
 use std::time::Duration;
 
 use dynamo_backend_common::{BackendError, DisaggregationMode, LLMEngine, PreprocessedRequest};
-use dynamo_llm::model_card::ModelDeploymentCard;
 use dynamo_mocker::common::protocols::{EngineType, MockerConfig};
 use dynamo_mocker::scheduler::MockerMetrics;
+use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_sidecar_testkit::control::{Controller, Protocol, RequestHandle};
 use dynamo_sidecar_testkit::fixtures::Outputs;
 
@@ -17,11 +17,25 @@ pub mod sglang;
 pub mod trtllm;
 pub mod vllm;
 
+#[derive(Clone)]
 pub struct FixtureConfig {
     pub model: String,
     pub connections: usize,
     pub speedup_ratio: f64,
     pub disaggregation_mode: DisaggregationMode,
+    /// `--grpc-max-message-size-bytes`; `None` keeps the sidecar default.
+    pub max_message_size: Option<usize>,
+}
+
+impl FixtureConfig {
+    /// The sidecar arguments for the settings that have no fixed test value.
+    fn grpc_args(&self) -> Vec<String> {
+        let mut args = vec!["--grpc-connections".into(), self.connections.to_string()];
+        if let Some(bytes) = self.max_message_size {
+            args.extend(["--grpc-max-message-size-bytes".into(), bytes.to_string()]);
+        }
+        args
+    }
 }
 
 impl Default for FixtureConfig {
@@ -31,6 +45,7 @@ impl Default for FixtureConfig {
             connections: 1,
             speedup_ratio: 0.0,
             disaggregation_mode: DisaggregationMode::Aggregated,
+            max_message_size: None,
         }
     }
 }

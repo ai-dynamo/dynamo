@@ -6,12 +6,14 @@ import gc
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 import sglang as sgl
 from sglang.srt.entrypoints.http_server import _get_vlm_warmup_image_base64
 from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+from sglang.srt.entrypoints.warmup import execute_warmups
 from sglang.srt.environ import envs
 from sglang.srt.observability.trace import set_global_trace_level
 from sglang.srt.utils import is_mps
@@ -21,10 +23,16 @@ from dynamo.common.utils.endpoint_types import parse_endpoint_types
 from dynamo.llm import ModelInput, ModelType, WorkerType
 from dynamo.runtime import DistributedRuntime
 from dynamo.sglang.args import Config
+from dynamo.sglang.drain_controls import (
+    configure_worker_drain,
+    unregister_worker_drain_controls,
+)
 from dynamo.sglang.gateway import (
+    ENV_WARMUP_DIR,
     attached_engine_load_time,
     gateway_child_index,
     gateway_worker_count,
+    is_gateway_child,
     serve_via_gateway_children,
 )
 from dynamo.sglang.health_check import (
@@ -60,7 +68,7 @@ async def _warmup_prefill_engine(
         raise
     except asyncio.TimeoutError as exc:
         await finish_worker_teardown(metrics_task, lambda: None, body_failed=True)
-        logging.error("Prefill warmup timed out after 1800s — aborting worker startup")
+        logging.error("Prefill warmup timed out — aborting worker startup")
         raise RuntimeError(
             "Prefill warmup timed out; worker cannot serve requests"
         ) from exc
@@ -88,6 +96,40 @@ def _warmup_timeout() -> float:
     """SGLANG_WARMUP_TIMEOUT in seconds, 600 when unset, as launch_server uses."""
     timeout = envs.SGLANG_WARMUP_TIMEOUT.get()
     return timeout if timeout > 0 else 600
+
+
+async def _run_custom_warmups(engine, server_args) -> None:
+    """Run SGLang's custom --warmups once per engine, as launch_server's lifespan
+    does: not on elastic EP scale joiners, and only in gateway child 0 when
+    several gateway children share the engine."""
+    if (
+        server_args.warmups is None
+        or getattr(server_args, "ep_join_mode", None) == "scale"
+    ):
+        return
+    warmup_dir = Path(os.environ[ENV_WARMUP_DIR]) if is_gateway_child() else None
+    if warmup_dir is not None and gateway_child_index() != 0:
+        # The parent supervises child exits; only child 0 times the warmup.
+        while not (warmup_dir / "ready").exists():
+            if (warmup_dir / "failed").exists():
+                raise RuntimeError("Gateway child 0 custom warmup failed")
+            await asyncio.sleep(0.05)
+        return
+
+    succeeded = False
+    try:
+        await asyncio.wait_for(
+            execute_warmups(
+                server_args.disaggregation_mode,
+                server_args.warmups.split(","),
+                engine.tokenizer_manager,
+            ),
+            timeout=_warmup_timeout(),
+        )
+        succeeded = True
+    finally:
+        if warmup_dir is not None:
+            (warmup_dir / ("ready" if succeeded else "failed")).touch()
 
 
 async def _image_warmup(engine: sgl.Engine) -> None:
@@ -130,7 +172,8 @@ async def _image_warmup(engine: sgl.Engine) -> None:
 
 async def _warmup_decode_engine(engine: sgl.Engine, server_args) -> None:
     """Prepare the engine as sglang.launch_server does before it serves: its
-    warmup request, POST /freeze_gc, then the 1-token /health generation.
+    custom --warmups, its warmup request, POST /freeze_gc, then the 1-token
+    /health generation.
 
     Without an eager forward first, CUDA-graph decode stays slower for the life
     of the process. Without the freeze, full collections walk ~1M startup
@@ -140,9 +183,11 @@ async def _warmup_decode_engine(engine: sgl.Engine, server_args) -> None:
     still runs. Raises if the warmup fails, as launch_server exits then.
     """
     started = time.time()
-    generate = not server_args.skip_server_warmup and (
-        getattr(server_args, "ep_join_mode", None) != "scale"
-    )
+    joiner = getattr(server_args, "ep_join_mode", None) == "scale"
+    # Custom --warmups run before the server warmup and regardless of
+    # --skip-server-warmup, as in launch_server's lifespan.
+    await _run_custom_warmups(engine, server_args)
+    generate = not server_args.skip_server_warmup and not joiner
     if generate:
         if _uses_image_warmup(engine, server_args):
             await _image_warmup(engine)
@@ -193,6 +238,7 @@ async def init_decode(
     run_deferred_handlers: Callable[[], Awaitable[None]] | None = None,
     snapshot_engine: Optional[sgl.Engine] = None,
     attached_engine: Optional[object] = None,
+    terminal_event: Optional[asyncio.Event] = None,
 ) -> None:
     server_args, dynamo_args = config.server_args, config.dynamo_args
 
@@ -258,12 +304,11 @@ async def init_decode(
 
     shutdown_endpoints[:] = [generate_endpoint]
 
-    if (
-        attached_engine is None
-        and server_args.disaggregation_mode == "null"
-        and server_args.node_rank == 0
-    ):
-        await _warmup_decode_engine(engine, server_args)
+    if server_args.node_rank == 0:
+        if server_args.disaggregation_mode == "null" and attached_engine is None:
+            await _warmup_decode_engine(engine, server_args)
+        else:
+            await _run_custom_warmups(engine, server_args)
 
     publisher, metrics_task, metrics_labels = await setup_sgl_metrics(
         engine, config, generate_endpoint
@@ -277,7 +322,7 @@ async def init_decode(
         logging.debug(f"SGLang model load time: {load_time:.2f}s")
 
     if server_args.node_rank >= 1:
-        await handle_non_leader_node(engine, publisher, metrics_task)
+        await handle_non_leader_node(runtime, engine, publisher, metrics_task)
         return
 
     ready_event = asyncio.Event()
@@ -301,10 +346,6 @@ async def init_decode(
         enable_frontend_decoding=dynamo_args.frontend_decoding,
         first_token_source=first_token_source,
     )
-    handler.register_engine_routes(runtime)
-    if attached_engine is not None:
-        handler.follow_shared_pause_state()
-
     if config.serving_mode == DisaggregationMode.DECODE:
         health_check_payload = SglangDisaggHealthCheckPayload(
             engine, use_text_input=dynamo_args.use_sglang_tokenizer
@@ -329,13 +370,31 @@ async def init_decode(
 
     body_failed = True
     state_agent = StateAgentLifecycle()
+    drain = None
     try:
+        drain = configure_worker_drain(
+            handler,
+            runtime,
+            ready_event,
+            shutdown_event,
+            terminal_event or shutdown_event,
+            enable_admin=(
+                decode_worker_type == WorkerType.Aggregated and attached_engine is None
+            ),
+        )
+        handler.register_engine_routes(runtime)
+        if attached_engine is not None:
+            handler.follow_shared_pause_state()
         await state_agent.start(engine, config, generate_endpoint)
         gather_tasks = [
             generate_endpoint.serve_endpoint(
-                handler.generate,
+                drain.wrap(handler.generate),
                 graceful_shutdown=True,
                 metrics_labels=metrics_labels,
+                track_response_completion=(
+                    getattr(handler, "_drain_controls_enabled", False)
+                    and dynamo_args.response_plane == "tcp"
+                ),
                 health_check_payload=health_check_payload,
             ),
             load_lora_endpoint.serve_endpoint(
@@ -376,14 +435,19 @@ async def init_decode(
         body_failed = False
     finally:
         try:
-            await state_agent.close()
+            if drain is not None:
+                unregister_worker_drain_controls(handler, runtime)
+                await drain.close()
         finally:
-            await finish_worker_teardown(
-                metrics_task,
-                handler.cleanup,
-                run_deferred_handlers,
-                body_failed=body_failed,
-            )
+            try:
+                await state_agent.close()
+            finally:
+                await finish_worker_teardown(
+                    metrics_task,
+                    handler.cleanup,
+                    run_deferred_handlers,
+                    body_failed=body_failed,
+                )
 
 
 async def init_prefill(
@@ -394,6 +458,7 @@ async def init_prefill(
     run_deferred_handlers: Callable[[], Awaitable[None]] | None = None,
     snapshot_engine: Optional[sgl.Engine] = None,
     attached_engine: Optional[object] = None,
+    terminal_event: Optional[asyncio.Event] = None,
 ) -> None:
     server_args, dynamo_args = config.server_args, config.dynamo_args
 
@@ -458,6 +523,9 @@ async def init_prefill(
 
     shutdown_endpoints[:] = [generate_endpoint]
 
+    if server_args.node_rank == 0:
+        await _run_custom_warmups(engine, server_args)
+
     publisher, metrics_task, metrics_labels = await setup_sgl_metrics(
         engine, config, generate_endpoint
     )
@@ -469,29 +537,37 @@ async def init_prefill(
         publisher.component_gauges.set_model_load_time(load_time)
 
     if server_args.node_rank >= 1:
-        await handle_non_leader_node(engine, publisher, metrics_task)
+        await handle_non_leader_node(runtime, engine, publisher, metrics_task)
         return
 
     await _warmup_prefill_engine(engine, server_args, metrics_task)
 
+    ready_event = asyncio.Event()
+
     handler = PrefillWorkerHandler(
         engine, config, publisher, generate_endpoint, shutdown_event
     )
-    handler.register_engine_routes(runtime)
-    if attached_engine is not None:
-        handler.follow_shared_pause_state()
-
     health_check_payload = SglangPrefillHealthCheckPayload(engine).to_dict()
-
-    ready_event = asyncio.Event()
 
     body_failed = True
     state_agent = StateAgentLifecycle()
+    drain = None
     try:
+        drain = configure_worker_drain(
+            handler,
+            runtime,
+            ready_event,
+            shutdown_event,
+            terminal_event or shutdown_event,
+            enable_admin=False,
+        )
+        handler.register_engine_routes(runtime)
+        if attached_engine is not None:
+            handler.follow_shared_pause_state()
         await state_agent.start(engine, config, generate_endpoint)
         await asyncio.gather(
             generate_endpoint.serve_endpoint(
-                handler.generate,
+                drain.wrap(handler.generate),
                 graceful_shutdown=True,
                 metrics_labels=metrics_labels,
                 health_check_payload=health_check_payload,
@@ -541,11 +617,16 @@ async def init_prefill(
         body_failed = False
     finally:
         try:
-            await state_agent.close()
+            if drain is not None:
+                unregister_worker_drain_controls(handler, runtime)
+                await drain.close()
         finally:
-            await finish_worker_teardown(
-                metrics_task,
-                handler.cleanup,
-                run_deferred_handlers,
-                body_failed=body_failed,
-            )
+            try:
+                await state_agent.close()
+            finally:
+                await finish_worker_teardown(
+                    metrics_task,
+                    handler.cleanup,
+                    run_deferred_handlers,
+                    body_failed=body_failed,
+                )

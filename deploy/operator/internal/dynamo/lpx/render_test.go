@@ -6,15 +6,14 @@
 package lpx
 
 import (
-	"slices"
-	"strings"
 	"testing"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
-	deploymentcapnpv1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/manifest/deployment/v1"
-	manifestcapnp "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/manifest/v2"
+	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/semanticenv"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -34,28 +33,20 @@ func renderSelectedForTest(pcs *grovev1alpha1.PodCliqueSet, projections []*Model
 	for _, projection := range projections {
 		projection.stage = testRenderComponentName
 	}
-	digest, err := workloadSetDigest(projections)
-	if err != nil {
-		return nil, err
-	}
 
-	// Projection-only fixtures model a workload with an authored conductor.
-	serving := &v1beta1.DynamoComponentDeploymentSharedSpec{
-		Roles: []v1beta1.ComponentRoleSpec{{Name: v1beta1.ComponentRoleLPXConductor}},
+	// Only a hybrid fixture has a conductor: the Cyborg clique of the test PCS.
+	var conductorReplicas int32
+	if projections[0].pipeline == PipelineHybrid {
+		if input.Cyborg == nil {
+			input.Cyborg = &CliqueTemplate{Template: pcs.Spec.Template.Cliques[0]}
+		}
+		conductorReplicas = input.Cyborg.Template.Spec.Replicas
 	}
-	workload := &Workload{
-		modelProjections:     projections,
-		digest:               digest,
-		scalingGroupReplicas: 1,
-	}
-	plan, err := workload.PlanNodeLocalMaterialization(pcs.Name, serving)
+	workload, err := newWorkload(pcs.Name, false, projections, 1, conductorReplicas)
 	if err != nil {
 		return nil, err
 	}
-	if workload.Pipeline() == PipelineHybrid {
-		input.Cyborg = pcs.Spec.Template.Cliques[0]
-	}
-	templates, err := RenderNodeLocal(workload, plan, input)
+	templates, err := RenderNodeLocal(workload, input)
 	if err != nil {
 		return nil, err
 	}
@@ -64,12 +55,67 @@ func renderSelectedForTest(pcs *grovev1alpha1.PodCliqueSet, projections []*Model
 	return pcs, nil
 }
 
+func TestRenderFinalizesModelPathBindings(t *testing.T) {
+	for _, pipeline := range []Pipeline{PipelineSingle, PipelineHybrid} {
+		t.Run(string(pipeline), func(t *testing.T) {
+			t.Log("Retain graph dependencies until model paths are bound to every final LPX role")
+			projection := projectRenderFixture(t, pipeline, acquireTestSnapshot(t, writeV2CompilerFixture(t)))
+			pcs := renderTestPCS(pipeline == PipelineHybrid)
+			template := corev1.PodTemplateSpec{Spec: renderTestPodSpec()}
+			template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "LPX_MODEL_PATH", Value: "$(MODEL)"}}
+			pods := []*corev1.PodSpec{&template.Spec}
+			if pipeline == PipelineHybrid {
+				pod := &pcs.Spec.Template.Cliques[0].Spec.PodSpec
+				pod.Containers[0].Env = append(pod.Containers[0].Env, template.Spec.Containers[0].Env...)
+				pods = append(pods, pod)
+			}
+			collectors := make([]*semanticenv.ContainerLayers, len(pods))
+			for i, pod := range pods {
+				pod.Containers = append(pod.Containers, corev1.Container{Name: "observer", Env: []corev1.EnvVar{{Name: "LPX_MODEL_PATH", Value: "$(MODEL)"}}})
+				pod.InitContainers = append(pod.InitContainers, corev1.Container{Name: "prepare", Env: []corev1.EnvVar{{Name: "LPX_MODEL_PATH", Value: "$(MODEL)"}}})
+				layers := &semanticenv.ContainerLayers{}
+				for _, containers := range [][]corev1.Container{pod.Containers, pod.InitContainers} {
+					for j := range containers {
+						container := &containers[j]
+						layers.Register(container,
+							semanticenv.Layer{Source: "spec.env", Env: []corev1.EnvVar{{Name: "MODEL", Value: "$(LPX_MODEL_PATH)/model"}}},
+							semanticenv.Layer{Source: "container[name=" + container.Name + "].env", Env: container.Env},
+						)
+					}
+				}
+				collectors[i] = layers
+			}
+			input := RenderInput{
+				Stages: map[string]PodTemplate{testRenderComponentName: {Template: template, Environment: collectors[0]}},
+			}
+			if pipeline == PipelineHybrid {
+				input.Cyborg = &CliqueTemplate{Template: pcs.Spec.Template.Cliques[0], Environment: collectors[1]}
+			}
+			rendered, err := renderSelectedForTest(pcs, []*ModelProjection{projection}, input)
+			require.NoError(t, err)
+			for _, clique := range rendered.Spec.Template.Cliques {
+				for _, containers := range [][]corev1.Container{clique.Spec.PodSpec.Containers, clique.Spec.PodSpec.InitContainers} {
+					for _, container := range containers {
+						var relevant []string
+						for _, env := range container.Env {
+							if env.Name == "LPX_MODEL_PATH" || env.Name == "MODEL" {
+								relevant = append(relevant, env.Name)
+							}
+						}
+						require.Equal(t, []string{"LPX_MODEL_PATH", "MODEL"}, relevant, "%s/%s", clique.Name, container.Name)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestRenderResolvesAuthoredMetadataAndMounts(t *testing.T) {
 	t.Parallel()
 
 	t.Log("Cover shared configuration overrides and HX hybrid model-storage paths")
 	hybrid := newV3CompilerFixture()
-	hybrid.compilationMode = manifestcapnp.CompilationMode_lpx
+
 	xtSnapshot := acquireTestSnapshot(t, writeV2CompilerFixture(t))
 	hxSnapshot := acquireTestSnapshot(t, writeV3CompilerFixture(t))
 	tests := []struct {
@@ -80,7 +126,7 @@ func TestRenderResolvesAuthoredMetadataAndMounts(t *testing.T) {
 	}{
 		{
 			name: "XT config mount", pipeline: PipelineSingle,
-			snapshot: xtSnapshot, configPath: "/custom",
+			snapshot: xtSnapshot, configPath: "/etc/runtime",
 		},
 		{
 			name: "XT omitted config mount", pipeline: PipelineSingle,
@@ -92,11 +138,11 @@ func TestRenderResolvesAuthoredMetadataAndMounts(t *testing.T) {
 		},
 		{
 			name: "HX custom config mount", pipeline: PipelineSingle,
-			snapshot: hxSnapshot, configPath: "/custom",
+			snapshot: hxSnapshot, configPath: "/etc/custom-runtime",
 		},
 		{
 			name: "HX hybrid storage", pipeline: PipelineHybrid,
-			snapshot: acquireTestSnapshot(t, writeCompilerFixture(t, hybrid)), configPath: "/configs",
+			snapshot: acquireTestSnapshot(t, writeCompilerFixture(t, hybrid)), configPath: "",
 		},
 	}
 	for _, test := range tests {
@@ -124,27 +170,24 @@ func TestRenderResolvesAuthoredMetadataAndMounts(t *testing.T) {
 			}
 			if test.configPath != "" {
 				template.Spec.Volumes = append(template.Spec.Volumes, corev1.Volume{
-					Name: lpuConfigVolumeName,
+					Name: "runtime-config",
 					ConfigMap: &corev1.ConfigMapVolumeSource{
 						Name: "authored-config", DefaultMode: ptr.To[int32](0440),
 					},
 				})
 			}
-			template.Spec.Containers[0].VolumeMounts = slices.DeleteFunc(template.Spec.Containers[0].VolumeMounts,
-				func(mount corev1.VolumeMount) bool { return mount.Name == lpuConfigVolumeName })
 			if test.configPath != "" {
 				template.Spec.Containers[0].VolumeMounts = append(template.Spec.Containers[0].VolumeMounts,
-					corev1.VolumeMount{Name: lpuConfigVolumeName, MountPath: test.configPath})
+					corev1.VolumeMount{Name: "runtime-config", MountPath: test.configPath})
 			}
 			if test.pipeline == PipelineHybrid {
 				template.Spec.Containers[0].VolumeMounts[0].MountPath = "/model-cache"
-				pcs.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].VolumeMounts[1].MountPath = "/model-cache"
+				pcs.Spec.Template.Cliques[0].Spec.PodSpec.Containers[0].VolumeMounts[0].MountPath = "/model-cache"
 			}
 
 			t.Log("Render into the fresh PCS without retaining stale runtime identity")
 			rendered, err := renderSelectedForTest(pcs, []*ModelProjection{projection}, RenderInput{
-				Stages:    map[string]corev1.PodTemplateSpec{testRenderComponentName: template},
-				Conductor: template.DeepCopy(),
+				Stages: map[string]PodTemplate{testRenderComponentName: {Template: template}},
 			})
 			require.NoError(t, err)
 			require.Same(t, pcs, rendered)
@@ -169,16 +212,14 @@ func TestRenderResolvesAuthoredMetadataAndMounts(t *testing.T) {
 
 			t.Log("Resolve runtime mounts using the authored storage path")
 			if test.pipeline != PipelineHybrid {
-				conductor := namedClique(t, rendered, "cond")
-				require.Equal(t, "kept", conductor.Annotations["user"])
-				require.Subset(t, conductor.Spec.PodSpec.Volumes, template.Spec.Volumes)
-				require.Equal(t, template.Spec.Containers[0].VolumeMounts, conductor.Spec.PodSpec.Containers[0].VolumeMounts)
+				require.Len(t, rendered.Spec.Template.Cliques, 1)
+				require.Equal(t, "kept", agent.Annotations["user"])
 				require.Equal(t, template.Spec.Containers[0].VolumeMounts, agent.Spec.PodSpec.Containers[0].VolumeMounts)
 			} else {
 				cyborg := namedClique(t, rendered, "cond").Spec.PodSpec.Containers[0]
 				require.Contains(t, cyborg.VolumeMounts, corev1.VolumeMount{Name: "model-storage", MountPath: "/model-cache"})
 				require.Contains(t, cyborg.Env, corev1.EnvVar{
-					Name: "GBUILD_MANIFEST_PATH", Value: "/model-cache/model-build/manifest.v2.capnp.bin",
+					Name: "GBUILD_MANIFEST_PATH", Value: "/model-cache/model-build/deployment.v1.capnp.bin",
 				})
 			}
 		})
@@ -196,48 +237,38 @@ func TestRenderMaterializesAgentModelFromBasePodSpec(t *testing.T) {
 	modelAnnotationSource := &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{
 		FieldPath: "metadata.annotations['" + lpxv1alpha1.PodModelAnnotation + "']",
 	}}
-	conductorPodSpec := renderTestPodSpec()
-	conductorPodSpec.NodeSelector = map[string]string{"node-pool": "lpu"}
-	conductorPodSpec.Containers[0].Command = []string{"/bin/bash"}
-	conductorPodSpec.Containers[0].Args = []string{"-c", "custom-agent"}
-	conductorPodSpec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+	podSpec := renderTestPodSpec()
+	podSpec.NodeSelector = map[string]string{"node-pool": "lpu"}
+	podSpec.Containers[0].Command = []string{"/bin/bash"}
+	podSpec.Containers[0].Args = []string{"-c", "custom-agent"}
+	podSpec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
 		RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
 			NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchExpressions: []corev1.NodeSelectorRequirement{{
 				Key: corev1.LabelHostname, Operator: corev1.NodeSelectorOpIn, Values: []string{"lpu-node-a"},
 			}}}},
 		},
 	}}
-	conductorPodSpec.Containers[0].Env = []corev1.EnvVar{{Name: "LPU_MODEL_NAME", ValueFrom: modelAnnotationSource}}
+	podSpec.Containers[0].Env = []corev1.EnvVar{{Name: "LPU_MODEL_NAME", ValueFrom: modelAnnotationSource}}
 
-	t.Log("Render conductor and Agent roles from the base PodSpec")
+	t.Log("Render the Agent role, and no other role, from the base PodSpec")
 	rendered, err := renderSelectedForTest(renderTestPCS(false), []*ModelProjection{projection}, RenderInput{
-		Stages:    map[string]corev1.PodTemplateSpec{testRenderComponentName: {Spec: conductorPodSpec}},
-		Conductor: &corev1.PodTemplateSpec{Spec: *conductorPodSpec.DeepCopy()},
+		Stages: map[string]PodTemplate{testRenderComponentName: {Template: corev1.PodTemplateSpec{Spec: podSpec}}},
 	})
 	require.NoError(t, err)
-
-	t.Log("Verify conductor-owned placement and entrypoint behavior")
-	conductor := namedClique(t, rendered, "cond")
-	require.Equal(t, conductorPodSpec.Affinity, conductor.Spec.PodSpec.Affinity)
-	require.Equal(t, conductorPodSpec.NodeSelector, conductor.Spec.PodSpec.NodeSelector)
-	require.Equal(t, []string{"/bin/bash"}, conductor.Spec.PodSpec.Containers[0].Command)
-	require.Equal(t, []string{"-c", "custom-agent"}, conductor.Spec.PodSpec.Containers[0].Args[:2])
-	require.Contains(t, conductor.Spec.PodSpec.Containers[0].Env, corev1.EnvVar{
-		Name: "LPU_MODEL_NAME", ValueFrom: modelAnnotationSource,
-	})
-	require.Equal(t, "agt", testContainerEnvValue(conductor.Spec.PodSpec.Containers[0].Env, allocationEnvVar))
-	require.Equal(t, []string{"agt"}, conductor.Spec.StartsAfter)
+	require.Len(t, rendered.Spec.Template.Cliques, 1)
+	require.Equal(t, []string{testAgentTemplateName}, rendered.Spec.Template.PodCliqueScalingGroupConfigs[0].CliqueNames)
 
 	t.Log("Verify Agent-owned affinity and logical model binding")
 	agent := namedClique(t, rendered, testAgentTemplateName)
-	require.Equal(t, conductorPodSpec.Affinity, agent.Spec.PodSpec.Affinity)
-	require.Equal(t, conductorPodSpec.NodeSelector, agent.Spec.PodSpec.NodeSelector)
+	require.Equal(t, podSpec.Affinity, agent.Spec.PodSpec.Affinity)
+	require.Equal(t, podSpec.NodeSelector, agent.Spec.PodSpec.NodeSelector)
 	require.Equal(t, []string{"/bin/bash"}, agent.Spec.PodSpec.Containers[0].Command)
 	require.Equal(t, []string{"-c", "custom-agent"}, agent.Spec.PodSpec.Containers[0].Args)
 	require.Contains(t, agent.Spec.PodSpec.Containers[0].Env, corev1.EnvVar{
 		Name: "LPU_MODEL_NAME", ValueFrom: modelAnnotationSource,
 	})
 	require.Equal(t, projection.Model(), agent.Annotations[lpxv1alpha1.PodModelAnnotation])
+	require.Empty(t, agent.Spec.StartsAfter)
 }
 
 func TestRenderSpecDecodeRoleOwnershipAndTemplateSettings(t *testing.T) {
@@ -245,21 +276,23 @@ func TestRenderSpecDecodeRoleOwnershipAndTemplateSettings(t *testing.T) {
 
 	t.Log("Create distinct draft and target compiler fixtures")
 	draftFixture := newV3CompilerFixture()
-	draftFixture.pipelineName = runtimeModelDraft
+
 	draftSnapshot := acquireTestSnapshot(t, writeCompilerFixture(t, draftFixture))
 	targetFixture := newV3CompilerFixture()
-	targetFixture.pipelineName = runtimeModelTarget
+
 	targetSnapshot := acquireTestSnapshot(t, writeCompilerFixture(t, targetFixture))
 
-	t.Log("Keep independent draft, target and conductor templates")
+	t.Log("Keep independent draft and target templates; the target serves through its agent runtime sidecar")
 	draft := testLPXComponent(runtimeModelDraft, "draft-build",
 		v1beta1.ComponentRoleSpec{Name: v1beta1.ComponentRoleLPXAgent, PodTemplate: &corev1.PodTemplateSpec{Spec: renderTestPodSpec()}},
 	)
 	draft.Replicas = new(int32(2))
 	target := testLPXComponent(testTargetStageName, "target-build",
-		v1beta1.ComponentRoleSpec{Name: v1beta1.ComponentRoleLPXConductor, PodTemplate: &corev1.PodTemplateSpec{Spec: renderTestPodSpec()}},
 		v1beta1.ComponentRoleSpec{Name: v1beta1.ComponentRoleLPXAgent, PodTemplate: &corev1.PodTemplateSpec{Spec: renderTestPodSpec()}},
 	)
+	target.Roles[0].PodTemplate.Spec.InitContainers = []corev1.Container{
+		{Name: commonconsts.RuntimeContainerName, Image: "sidecar", RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways)},
+	}
 	source := newSelectedTestDGD(t, "specdecode", draft, target)
 
 	t.Log("Keep role-named sidecars and explicit main-container references in every template")
@@ -283,8 +316,8 @@ func TestRenderSpecDecodeRoleOwnershipAndTemplateSettings(t *testing.T) {
 		}
 	}
 
-	t.Log("Assign distinct runtime settings to each component and conductor")
-	stages := make(map[string]corev1.PodTemplateSpec)
+	t.Log("Assign distinct runtime settings to each component")
+	stages := make(map[string]PodTemplate)
 	for _, component := range source.Spec.Components {
 		template := component.ComponentRole(v1beta1.ComponentRoleLPXAgent).PodTemplate
 		template.Labels = map[string]string{"owner": component.ComponentName}
@@ -295,116 +328,64 @@ func TestRenderSpecDecodeRoleOwnershipAndTemplateSettings(t *testing.T) {
 			{Name: "CONTAINER_NAME", Value: "main"},
 		}
 		template.Spec.Tolerations = []corev1.Toleration{{Key: "custom.example/stage", Operator: corev1.TolerationOpEqual, Value: component.ComponentName}}
-		stages[component.ComponentName] = *template.DeepCopy()
-	}
-	conductorTemplate := source.Spec.Components[1].ComponentRole(v1beta1.ComponentRoleLPXConductor).PodTemplate
-	conductorTemplate.Labels = map[string]string{"owner": "conductor"}
-	conductorTemplate.Annotations = map[string]string{"owner": "conductor"}
-	conductorTemplate.Spec.Containers[0].Image = "conductor-runtime"
-	conductorResources := corev1.ResourceList{
-		v2LPUResourceName: resource.MustParse("3"),
-		v3LPUResourceName: resource.MustParse("5"),
-		corev1.ResourceName("lpu.nvidia.com/devices"): resource.MustParse("1"),
-	}
-	conductorTemplate.Spec.Containers[0].Resources = corev1.ResourceRequirements{
-		Requests: conductorResources.DeepCopy(), Limits: conductorResources.DeepCopy(),
-	}
-	conductorTemplate.Spec.Containers[0].Env = []corev1.EnvVar{
-		{Name: "CONTAINER_NAME", Value: "main"},
-		{Name: "NOVA_NODE_NAME_TEMPLATE", Value: "${GROVE_PCSG_NAME}-${GROVE_PCSG_INDEX}-{rack}-{node}.${GROVE_HEADLESS_SERVICE}"},
-		{Name: "NOVA_PIPELINE_TYPE", Value: "SpecDecode"},
-		{Name: "NOVA_MAX_SWA_DKVC_BLOCKS_DRAFT", Value: "2"},
-		{Name: "NOVA_AGENT_CONNECT_TIMEOUT", Value: "30s"},
-		{Name: "NOVA_AGENT_SETUP_TIMEOUT", Value: "180s"},
+		stages[component.ComponentName] = PodTemplate{Template: *template.DeepCopy()}
 	}
 	before := source.DeepCopy()
 
 	t.Log("Resolve and render the authored speculative workload")
-	selected, err := ResolveWorkload(t.Context(), fake.NewClientBuilder().Build(), source, singleGroupComponents(t, source), staticModelRegistry{
+	pcs := renderTestPCS(false)
+	selected, err := resolveSoleWorkload(t, fake.NewClientBuilder().Build(), source, staticModelRegistry{
 		"draft-build": draftSnapshot, "target-build": targetSnapshot,
 	})
 	require.NoError(t, err)
-	pcs := renderTestPCS(false)
-	plan, err := selected.PlanNodeLocalMaterialization(pcs.Name, source.GetComponentByName(selected.ServingComponentName()))
+	templates, err := RenderNodeLocal(selected, RenderInput{Stages: stages})
 	require.NoError(t, err)
-	templates, err := RenderNodeLocal(selected, plan, RenderInput{
-		Stages: stages, Conductor: conductorTemplate.DeepCopy(),
-	})
-	require.NoError(t, err)
+	require.Equal(t, before, source)
 
-	t.Log("Preserve companion containers with the workload's model paths before authored references")
-	companions := conductorTemplate.Spec.DeepCopy()
-	for _, containers := range [][]corev1.Container{companions.Containers[1:], companions.InitContainers} {
-		for i := range containers {
-			containers[i].Env = append([]corev1.EnvVar{
-				{Name: "LPX_DRAFT_MODEL_PATH", Value: "/models/draft-build"},
-				{Name: "LPX_TARGET_MODEL_PATH", Value: "/models/target-build"},
-			}, containers[i].Env...)
-		}
-	}
-
-	t.Log("Preserve container identity and references while materializing distinct Pod roles")
-	for _, clique := range templates.Cliques {
-		spec := &clique.Spec.PodSpec
-		require.Equal(t, "main", spec.Containers[0].Name)
-		require.Equal(t, "main", testContainerEnvValue(spec.Containers[0].Env, "CONTAINER_NAME"))
-		require.Equal(t, companions.Containers[1:], spec.Containers[1:])
-		require.Equal(t, companions.InitContainers, spec.InitContainers)
-		require.Contains(t, spec.Volumes, conductorTemplate.Spec.Volumes[len(conductorTemplate.Spec.Volumes)-1])
-		require.Contains(t, []string{lpxv1alpha1.PodRoleAgent, lpxv1alpha1.PodRoleConductor}, clique.Annotations[lpxv1alpha1.PodRoleAnnotation])
-	}
-
-	t.Log("Retain each authored component's image and metadata on its Agent cliques")
+	t.Log("Render one Agent clique for each model, and no conductor")
 	pcs.Spec.Template.Cliques = templates.Cliques
+	require.Len(t, templates.Cliques, 3)
+	require.Equal(t, []string{"agt0", "agt1", "agt2"}, templates.ScalingGroup.CliqueNames)
+
+	t.Log("Retain each authored component's image, metadata, and companion containers on its Agent cliques")
 	for index, stage := range []string{runtimeModelDraft, runtimeModelDraft, testTargetStageName} {
-		agent := namedClique(t, pcs, plan.Agents[index].TemplateName)
-		require.Equal(t, stage+"-runtime", agent.Spec.PodSpec.Containers[0].Image)
+		agent := namedClique(t, pcs, templates.ScalingGroup.CliqueNames[index])
+		spec := &agent.Spec.PodSpec
+		require.Equal(t, lpxv1alpha1.PodRoleAgent, agent.Annotations[lpxv1alpha1.PodRoleAnnotation])
+		require.Empty(t, agent.Spec.StartsAfter)
+		require.Equal(t, stage+"-runtime", spec.Containers[0].Image)
 		require.Equal(t, stage, agent.Labels["owner"])
 		require.Equal(t, stage, agent.Annotations["owner"])
+		require.Equal(t, "main", spec.Containers[0].Name)
+		require.Equal(t, "main", testContainerEnvValue(spec.Containers[0].Env, "CONTAINER_NAME"))
+
+		// The workload's model paths precede the authored references of every companion container.
+		authored := source.GetComponentByName(stage).ComponentRole(v1beta1.ComponentRoleLPXAgent).PodTemplate.Spec.DeepCopy()
+		for _, containers := range [][]corev1.Container{authored.Containers[1:], authored.InitContainers} {
+			for i := range containers {
+				containers[i].Env = append([]corev1.EnvVar{
+					{Name: "LPX_DRAFT_MODEL_PATH", Value: "/models/draft-build"},
+					{Name: "LPX_TARGET_MODEL_PATH", Value: "/models/target-build"},
+				}, containers[i].Env...)
+			}
+		}
+		require.Equal(t, authored.Containers[1:], spec.Containers[1:])
+		require.Equal(t, authored.InitContainers, spec.InitContainers)
+		require.Contains(t, spec.Volumes, authored.Volumes[len(authored.Volumes)-1])
 	}
 
-	t.Log("Mutate Agent 0 and verify sibling and conductor PodSpecs do not alias it")
-	firstAgent := namedClique(t, pcs, plan.Agents[0].TemplateName)
-	secondAgent := namedClique(t, pcs, plan.Agents[1].TemplateName)
-	conductor := namedClique(t, pcs, plan.ConductorTemplate)
-	require.Equal(t, "conductor-runtime", conductor.Spec.PodSpec.Containers[0].Image)
-	require.Equal(t, "conductor", conductor.Labels["owner"])
-	require.Equal(t, "conductor", conductor.Annotations["owner"])
+	t.Log("Mutate Agent 0 and verify that sibling and target PodSpecs do not alias it")
+	firstAgent := namedClique(t, pcs, "agt0")
+	secondAgent := namedClique(t, pcs, "agt1")
+	targetAgent := namedClique(t, pcs, "agt2")
 	secondAgentBefore := secondAgent.Spec.PodSpec.DeepCopy()
-	conductorBefore := conductor.Spec.PodSpec.DeepCopy()
+	targetAgentBefore := targetAgent.Spec.PodSpec.DeepCopy()
 	require.NotEmpty(t, firstAgent.Spec.PodSpec.Containers[0].Env)
 	require.NotEmpty(t, firstAgent.Spec.PodSpec.Tolerations)
 	firstAgent.Spec.PodSpec.Containers[0].Env[0].Name = "MUTATED_AGENT_ENV"
 	firstAgent.Spec.PodSpec.Tolerations[0].Key = "mutated-agent-toleration"
 	require.Equal(t, secondAgentBefore, &secondAgent.Spec.PodSpec)
-	require.Equal(t, conductorBefore, &conductor.Spec.PodSpec)
-
-	t.Log("Preserve runtime settings in the conductor template and share only partition data")
-	require.Equal(t, conductorTemplate.Spec.Containers[0].Resources, conductor.Spec.PodSpec.Containers[0].Resources)
-	configMap, ok := templates.Resources[0].(*corev1.ConfigMap)
-	require.True(t, ok)
-	require.NotContains(t, configMap.Data, "model_config.toml")
-	for _, env := range conductorTemplate.Spec.Containers[0].Env {
-		require.Contains(t, conductor.Spec.PodSpec.Containers[0].Env, env)
-	}
-	require.Equal(t, "draft0\ndraft1\ntarget", configMap.Data["partition_models"])
-	require.Equal(t, before, source)
-
-	t.Log("Bind conductor allocation and Nova hostnames to the renamed Agent cliques")
-	require.Equal(t, "agt0:agt1:agt2", testContainerEnvValue(conductor.Spec.PodSpec.Containers[0].Env, allocationEnvVar))
-	require.Equal(t, []string{"agt0", "agt1", "agt2"}, conductor.Spec.StartsAfter)
-	require.NotContains(t, configMap.Data, "datacenter.toml")
-	nodeNameTemplate := testContainerEnvValue(conductor.Spec.PodSpec.Containers[0].Env, "NOVA_NODE_NAME_TEMPLATE")
-	for _, agent := range plan.ForReplica(0).Agents {
-		hostname := strings.NewReplacer(
-			"${GROVE_PCSG_NAME}", plan.LPXScalingGroup,
-			"${GROVE_PCSG_INDEX}", "0",
-			"{rack}", agent.TemplateName,
-			"{node}", "0",
-			"${GROVE_HEADLESS_SERVICE}", pcs.Name,
-		).Replace(nodeNameTemplate)
-		require.Equal(t, agent.CliqueName+"-0."+pcs.Name, hostname)
-	}
+	require.Equal(t, targetAgentBefore, &targetAgent.Spec.PodSpec)
 }
 
 func projectRenderFixture(t *testing.T, pipeline Pipeline, snapshot *Build) *ModelProjection {
@@ -413,9 +394,33 @@ func projectRenderFixture(t *testing.T, pipeline Pipeline, snapshot *Build) *Mod
 		Pipeline: pipeline,
 		Models:   []string{"default"}, RuntimeBuildRef: "model-build", Build: snapshot,
 	}
-	projectionBatch, err := appendModelProjections(nil, intent)
+	projectionBatch, err := projectModels(intent)
 	require.NoError(t, err)
 	return projectionBatch[0]
+}
+
+func TestRenderSpecDecodeRequiresTheServingStoragePath(t *testing.T) {
+	t.Parallel()
+
+	t.Log("Resolve a speculative pair whose draft mounts model storage at another path")
+	draft := testLPXComponent(runtimeModelDraft, "build",
+		v1beta1.ComponentRoleSpec{Name: v1beta1.ComponentRoleLPXAgent, PodTemplate: &corev1.PodTemplateSpec{Spec: renderTestPodSpec()}})
+	draft.Roles[0].PodTemplate.Spec.Containers[0].VolumeMounts[0].MountPath = "/draft-models"
+	target := testLPXComponent(testTargetStageName, "build",
+		v1beta1.ComponentRoleSpec{Name: v1beta1.ComponentRoleLPXAgent, PodTemplate: &corev1.PodTemplateSpec{Spec: renderTestPodSpec()}})
+	target.Roles[0].PodTemplate.Spec.InitContainers = []corev1.Container{
+		{Name: commonconsts.RuntimeContainerName, Image: "sidecar", RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways)},
+	}
+	workload, err := resolveSoleWorkload(t, fake.NewClientBuilder().Build(), newSelectedTestDGD(t, "specdecode", draft, target),
+		staticModelRegistry{"build": acquireTestSnapshot(t, writeV3CompilerFixture(t))})
+	require.NoError(t, err)
+
+	t.Log("Reject the draft, because the serving component owns the model storage path")
+	_, err = RenderNodeLocal(workload, RenderInput{Stages: map[string]PodTemplate{
+		runtimeModelDraft:   {Template: *draft.Roles[0].PodTemplate},
+		testTargetStageName: {Template: *target.Roles[0].PodTemplate},
+	}})
+	require.EqualError(t, err, `stage draft must use the serving model-storage mount path "/models"`)
 }
 
 func renderTestPCS(hybrid bool) *grovev1alpha1.PodCliqueSet {
@@ -439,7 +444,6 @@ func renderTestPCS(hybrid bool) *grovev1alpha1.PodCliqueSet {
 				Containers: []corev1.Container{{Name: "main", Image: "cyborg", Env: []corev1.EnvVar{
 					{Name: "SERVER_HOSTS_FILE", Value: "/tmp/lpu_servers"},
 				}, VolumeMounts: []corev1.VolumeMount{
-					{Name: lpuConfigVolumeName, MountPath: "/configs"},
 					{Name: "model-storage", MountPath: "/models"},
 				}}},
 				ResourceClaims: []corev1.PodResourceClaim{{
@@ -469,7 +473,6 @@ func renderTestPodSpec() corev1.PodSpec {
 			Name: "main", Image: "runtime",
 			VolumeMounts: []corev1.VolumeMount{
 				{Name: "model-storage", MountPath: "/models"},
-				{Name: lpuConfigVolumeName, MountPath: "/configs"},
 				{Name: "single-v2-ssh-key", MountPath: "/tmp/dynamo-lpu-ssh"},
 				{Name: "ssh-secret", MountPath: "/ssh-pk", ReadOnly: true},
 			},
@@ -489,96 +492,4 @@ func namedClique(t *testing.T, pcs *grovev1alpha1.PodCliqueSet, name string) *gr
 	}
 	t.Fatalf("clique %q not found", name)
 	return nil
-}
-
-func TestRenderUnitsHaveNoLegacyConfig(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name                        string
-		hybrid, mount, volume, init bool
-		allLocal                    bool
-		mountName, mountPath        string
-		ioFPGACount                 uint32
-	}{
-		{name: "Quasar"}, {name: "Cyborg and Hydra", hybrid: true},
-		{name: "all-local units render only Cyborg", hybrid: true, allLocal: true},
-		{name: "two compiler I/O endpoints", hybrid: true, ioFPGACount: 2},
-		{name: "config name at another path", mount: true, mountName: "config", mountPath: "/other"},
-		{name: "other name at configs path", mount: true, mountName: "other", mountPath: "/configs"}, {name: "authored volume and mount", mount: true, volume: true},
-		{name: "other name at equivalent configs path", mount: true, mountName: "other", mountPath: "/configs/"},
-		{name: "native init mount", mount: true, volume: true, init: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Log("Resolve a units artifact and prepare fresh runtime templates")
-			bundle := testUnitBundle{architecture: deploymentcapnpv1.LpuArchitecture_lp20, devicesPerNode: 8, hybrid: tc.hybrid, ioFPGACount: tc.ioFPGACount,
-				partitions: testUnitPartitions(8, nil, 0), units: testSingleUnits(testNodesReservation(1, 0))}
-			build, err := acquireTestUnitBundle(t, bundle)
-			require.NoError(t, err)
-			var local *v1beta1.LPXLocalPartitions
-			if tc.allLocal {
-				local = &v1beta1.LPXLocalPartitions{Mode: v1beta1.LPXLocalPartitionsModeAll}
-			}
-			projections, err := projectTestUnits(build, local)
-			require.NoError(t, err)
-			projections[0].stage = testRenderComponentName
-			workload := &Workload{modelProjections: projections, scalingGroupReplicas: 1}
-			serving := &v1beta1.DynamoComponentDeploymentSharedSpec{Roles: []v1beta1.ComponentRoleSpec{{Name: v1beta1.ComponentRoleLPXConductor}}}
-			plan, err := workload.PlanNodeLocalMaterialization("test-pcs", serving)
-			require.NoError(t, err)
-			spec := renderTestPodSpec()
-			spec.Containers[0].VolumeMounts = slices.DeleteFunc(spec.Containers[0].VolumeMounts, func(m corev1.VolumeMount) bool { return m.Name == lpuConfigVolumeName })
-			if tc.mount {
-				if tc.mountName == "" {
-					tc.mountName = lpuConfigVolumeName
-				}
-				if tc.mountPath == "" {
-					tc.mountPath = "/configs"
-				}
-				spec.Containers[0].VolumeMounts = append(spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: tc.mountName, MountPath: tc.mountPath})
-			}
-			if tc.volume {
-				spec.Volumes = append(spec.Volumes, corev1.Volume{Name: lpuConfigVolumeName, EmptyDir: &corev1.EmptyDirVolumeSource{}})
-			}
-			if tc.init {
-				spec.InitContainers = []corev1.Container{*spec.Containers[0].DeepCopy()}
-				spec.InitContainers[0].Name = "setup"
-				spec.Containers[0].VolumeMounts = slices.DeleteFunc(spec.Containers[0].VolumeMounts, func(m corev1.VolumeMount) bool { return m.Name == lpuConfigVolumeName })
-			}
-			input := RenderInput{Stages: map[string]corev1.PodTemplateSpec{testRenderComponentName: {Spec: spec}}}
-			if tc.hybrid {
-				input.Cyborg = renderTestPCS(true).Spec.Template.Cliques[0]
-				input.Cyborg.Spec.Replicas, err = workload.MinimumCyborgReplicas()
-				require.NoError(t, err)
-				input.Cyborg.Spec.PodSpec.Containers[0].VolumeMounts = slices.DeleteFunc(input.Cyborg.Spec.PodSpec.Containers[0].VolumeMounts, func(m corev1.VolumeMount) bool { return m.Name == lpuConfigVolumeName })
-			} else {
-				input.Conductor = &corev1.PodTemplateSpec{Spec: *spec.DeepCopy()}
-			}
-			got, err := RenderNodeLocal(workload, plan, input)
-			if tc.mount {
-				require.ErrorContains(t, err, "mounts legacy config")
-				return
-			}
-			require.NoError(t, err)
-			require.Empty(t, got.Resources)
-			if tc.allLocal {
-				t.Log("Render no Agent and give the local Cyborg an empty allocation")
-				require.Len(t, got.Cliques, 1)
-				require.Equal(t, plan.CyborgTemplate, got.Cliques[0].Name)
-				require.Empty(t, got.Cliques[0].Spec.StartsAfter)
-				require.Contains(t, got.Cliques[0].Spec.PodSpec.Containers[0].Env, corev1.EnvVar{Name: allocationEnvVar, Value: ""})
-			}
-			for _, clique := range got.Cliques {
-				if tc.hybrid && clique.Name == plan.CyborgTemplate {
-					require.EqualValues(t, max(1, tc.ioFPGACount), clique.Spec.Replicas)
-				}
-				require.NotContains(t, clique.Annotations, v1alpha1.AnnotationExtraResourcesHash)
-				for _, volume := range clique.Spec.PodSpec.Volumes {
-					require.NotEqual(t, lpuConfigVolumeName, volume.Name)
-				}
-				if !tc.allLocal && clique.Name == plan.Agents[0].TemplateName {
-					require.Contains(t, clique.Spec.PodSpec.Containers[0].Env, corev1.EnvVar{Name: localPartitionIDsEnv, Value: ""})
-				}
-			}
-		})
-	}
 }

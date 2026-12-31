@@ -50,7 +50,7 @@ the navigation in `docs/fern/index.yml`, and running `fern check` to validate.
 
 | Skill | Description |
 |-------|-------------|
-| [dynamo-docs](https://github.com/ai-dynamo/dynamo/blob/main/.agents/skills/dynamo-docs/SKILL.md) | Add, update, move, or remove a docs page |
+| [dynamo-docs](https://github.com/ai-dynamo/dynamo/blob/main/skills/dynamo-docs/SKILL.md) | Add, update, move, or remove a docs page |
 
 ---
 
@@ -142,7 +142,7 @@ transforms navigation paths in `index.yml` → `versions/dev.yml` accordingly.
 ```json
 {
   "organization": "nvidia",
-  "version": "3.73.0"
+  "version": "5.216.0"
 }
 ```
 

@@ -2,8 +2,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Choose a Planner Mode
-subtitle: Select a deployment topology, optimization target, scaling method, and runtime environment for the Dynamo Planner.
+subtitle: Select a deployment topology, optimization target, scaling method, and runtime environment for the Planner.
 ---
+
+import { TableCodeStyles } from "@/components/TableCodeStyles";
+
+<TableCodeStyles />
 
 The Planner has several settings that describe different decisions. Choose them in this order so that topology, scaling policy, and runtime behavior stay aligned.
 
@@ -95,7 +99,7 @@ Set `global_planner_namespace` when `environment` is `global-planner`. See the [
 | `sla` target | TTFT and ITL values, Prometheus, and a supported performance-model path | Native AIConfigurator estimates or bootstrap profiling data reduce warmup time; live FPM can warm the regression fallback. |
 | `global-planner` environment | Dynamo Kubernetes Platform, GlobalPlanner, pool-local routers, and Prometheus scraping router metrics | Profile each intended pool before composing a multi-pool deployment. |
 
-The KV router is not required for load-based scaling. The Planner receives engine load through FPM regardless of the routing strategy. For backend-specific FPM requirements, see [Current Limitations](overview.md#current-limitations). For profiler bootstrap options, see the [Profiler Guide](../profiler/profiler-guide.md).
+The KV router is not required for load-based scaling. The Planner receives engine load through FPM regardless of the routing strategy. For backend-specific FPM requirements, see [load-based scaling requirements](planner-operations.md#load-based-scaling). For profiler bootstrap options, see the [Profiler Guide](../profiler/profiler-guide.md).
 
 ## Validate Before Applying Changes
 
@@ -111,3 +115,30 @@ features:
 ```
 
 Set replica floors and `max_gpu_budget` before disabling advisory mode. See [Tune the Planner](../../../../kubernetes/auto-deployment/dynamo-planner.mdx) for the deployment workflow and the [Planner Configuration reference](../../../../reference/components/planner-configuration.mdx) for every field and validation rule.
+
+## Feature Matrix
+
+| Feature | Throughput-Based | Load-Based |
+|---------|:----------------:|:-------------------------:|
+| **Deployment** | | |
+| Disaggregated | ✅ | ✅ |
+| Aggregated | ✅ | ✅ |
+| **LLM Framework** | | |
+| SGLang | ✅ | ✅ |
+| TensorRT-LLM | ✅ | ✅ |
+| vLLM | ✅ | ✅ |
+| **Requires Pre-deployment Data** | No; recommended for faster warmup when native AIC is unavailable | No |
+| **Load Predictors** | ARIMA, Prophet, Kalman, Constant | — |
+| **Router** | | |
+| Standard routing (round-robin, random, etc.) | ✅ | ✅ |
+| KV-aware routing | ✅ | ✅ |
+| **Inference Optimizations** | | |
+| KV cache reuse | ✅ | ✅ |
+| Speculative decoding | ✅ | ✅ |
+| **Connectors** | | |
+| KubernetesConnector | ✅ | ✅ |
+| VirtualConnector | ✅ | ✅ |
+
+**Legend:** ✅ Supported; — Not applicable.
+
+Router mode does not constrain either scaling method. With `optimization_target: sla`, when runtime metrics are available, model-based scaling accounts for KV cache reuse through KV hit rate and speculative decoding through accepted tokens per forward pass. The Planner uses these signals for capacity estimates; it does not enable the engine features. The default `optimization_target: throughput` makes a different load decision: prefill compares queued prompt tokens with the context length, and decode compares scheduled plus queued KV tokens with KV capacity. Hit rate and accepted tokens do not change those decisions.

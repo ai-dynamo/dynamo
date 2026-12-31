@@ -31,7 +31,7 @@ Discovery and worker administration do not add a separate authentication layer. 
 |---|---|---|
 | Native SGLang token streaming | `POST /generate` | Preserves supported SGLang token-input and streaming response fields. |
 | Cross-backend completions | `POST /v1/completions` | Accepts token arrays and supports selected NVIDIA request-extension fields. |
-| Cross-backend chat | `POST /v1/chat/completions` | Uses messages or bypasses frontend tokenization with `nvext.token_data`. |
+| Cross-backend chat | `POST /v1/chat/completions` | Uses messages, or bypasses frontend tokenization with `nvext.token_data` when the frontend uses the default chat processor. With `--dyn-chat-processor vllm` or `sglang`, the frontend ignores `nvext.token_data` and tokenizes the messages. |
 | RL worker discovery | `GET /v1/rl/workers` | Returns protocol version `1` and live worker descriptors. |
 | Direct worker operation | `POST` to the advertised route under `system_url/engine/` | Calls one selected worker with a backend-specific request body. |
 
@@ -70,7 +70,7 @@ Before admitting a sample to training, verify:
 
 | Data | Dynamo surface | Contract boundary |
 |---|---|---|
-| Prompt token IDs | Named `nvext.prompt_token_ids` | Returns the effective single-prompt token sequence used after preprocessing, including token arrays or `nvext.token_data` supplied through the request. |
+| Prompt token IDs | Named `nvext.prompt_token_ids` | Returns the effective single-prompt token sequence used after preprocessing, including token arrays supplied through the request. It reflects `nvext.token_data` only on paths that honor it: chat with the default chat processor, and `/v1/completions` with a single string `prompt` and no `prompt_embeds`. |
 | Generated token IDs | Named `nvext.completion_token_ids`, or the native SGLang stream | Use the engine-returned sequence; exact placement depends on the selected interface. |
 | Selected and prompt log probabilities | Standard completion log probabilities, named `nvext.prompt_logprobs`, or native SGLang metadata | Check support and alignment on the exact backend and response path. |
 | Routed experts and raw engine data | Opt-in `nvext.routed_experts` or `nvext.engine_data` | Backend-specific. Prefer named fields over the raw engine payload. |
@@ -194,8 +194,8 @@ The backends do not share one administration schema. Use the exact route returne
 |---|---|---|
 | Generation | OpenAI-compatible frontend routes; a native unary path is also experimental | Native streaming `/generate` or OpenAI-compatible frontend routes |
 | Worker discovery | RL-enabled Python workers and the native sidecar register with `/v1/rl/workers` | Not currently registered; obtain trusted worker URLs from the framework or deployment |
-| Administration route family | Python workers advertise names such as `/engine/pause_generation`; the native sidecar advertises `/engine/control/*` and `/engine/update/*` | Built-in controls use `/engine/control/*` |
-| Stop and resume work | Python `pause_generation` / `resume_generation`; native-sidecar control routes reflect the installed vLLM RL API | `release_memory_occupation` unregisters and drains the worker; `resume_memory_occupation` restores it |
+| Administration route family | Python workers advertise names such as `/engine/pause_generation`; the native sidecar advertises `/engine/control/*` and `/engine/update/*` | Generation and memory routes use `/engine/<name>`, such as `/engine/pause_generation`; weight-update and profiling routes use `/engine/control/*` |
+| Stop and resume work | Python `pause_generation` / `resume_generation`; native-sidecar control routes reflect the installed vLLM RL API | `pause_generation` / `continue_generation` also remove / register the worker in discovery. Between them, `release_memory_occupation` / `resume_memory_occupation` free and restore GPU memory. |
 | Clear KV state | Python `flush_cache`; native-sidecar behavior follows the advertised lifecycle route and vLLM configuration | `clear_kv_blocks` is a Dynamo worker request-plane endpoint, not a built-in `/engine/control/*` route, and rejects active requests |
 | Apply weights | Python disk or distributed update routes and group lifecycle; native sidecar init/start/update/finish routes when weight transfer is enabled | Built-in disk, tensor, distributed, or IPC update routes using the installed SGLang request schemas |
 | Weight version | Python `get_weight_version` reads the last declared version; `set_weight_version` declares metadata without loading weights; native sidecar exposes get/update controls | `update_weight_version` changes metadata and can abort requests; it does not replace tensors |
