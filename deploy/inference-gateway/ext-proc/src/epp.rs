@@ -340,6 +340,27 @@ impl PickBookings {
         bounded_release("abandoned decode plan", decode.abort(None)).await;
     }
 
+    /// Keep a pick's plans only while its prefill booking is still held.
+    /// Decode selection can queue while the prefill plan waits, and the
+    /// prefill booking's lease can expire meanwhile. An expired booking must
+    /// not be published, so the pick fails and both plans are released.
+    async fn require_live_prefill(
+        prefill: Option<RoutePlan>,
+        decode: RoutePlan,
+    ) -> Result<(Option<RoutePlan>, RoutePlan), PickError> {
+        if prefill.as_ref().is_some_and(|plan| !plan.is_active()) {
+            tracing::warn!(
+                decode_worker_id = decode.target().worker_id,
+                "Prefill booking expired during decode selection; failing the pick"
+            );
+            Self::abandon(prefill, decode).await;
+            return Err(PickError::RoutingFailed(
+                "the prefill booking expired during decode selection".to_string(),
+            ));
+        }
+        Ok((prefill, decode))
+    }
+
     /// Release the prefill plan of a pick whose decode selection failed, with
     /// that failure as the cause.
     async fn abandon_prefill(prefill: Option<RoutePlan>, cause: &anyhow::Error) {
@@ -1751,6 +1772,8 @@ impl EndpointPicker for Router {
                 return Err(decode_pick_error(error));
             }
         };
+        let (prefill_plan, decode_plan) =
+            PickBookings::require_live_prefill(prefill_plan, decode_plan).await?;
         let select = select_started.elapsed();
         metrics::observe_stage(Stage::Select, select);
         let decode_worker = decode_plan.target();
@@ -3568,6 +3591,53 @@ mod tests {
         .await;
         assert!(waited.is_ok(), "the release wait must be bounded");
         assert_eq!(started.elapsed(), BOOKKEEPING_TIMEOUT);
+    }
+
+    /// A prefill booking whose lease expired while decode selection ran fails
+    /// the pick and releases the decode plan, instead of publishing the
+    /// expired booking. A live one is kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_prefill_booking_that_expired_during_decode_selection_fails_the_pick() {
+        let fixture = pick_fixture().await;
+        let (prefill, decode) =
+            plan_pick(&fixture.prefill_host, &fixture.decode_host, "live").await;
+        let (prefill, decode) = PickBookings::require_live_prefill(Some(prefill), decode)
+            .await
+            .expect("a live prefill booking is kept");
+        PickBookings::abandon(prefill, decode).await;
+
+        let (prefill, stale_decode) =
+            plan_pick(&fixture.prefill_host, &fixture.decode_host, "expired").await;
+        stale_decode.abort(None).await;
+        // The paused clock runs to the reaper's second scan.
+        tokio::time::timeout(Duration::from_secs(4 * 3600), async {
+            while prefill.is_active() {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        })
+        .await
+        .expect("the prefill booking's lease must expire");
+        let decode = fixture
+            .decode_host
+            .plan_route(
+                &EppRouteRequest::new(
+                    "expired".to_string(),
+                    &[1u32; 64],
+                    &RoutingHints::default(),
+                    None,
+                    decode_router_config_override(true),
+                ),
+                RequestPhase::Decode,
+            )
+            .await
+            .unwrap();
+        assert!(holds_a_booking(&fixture.decode_host).await);
+
+        let result = PickBookings::require_live_prefill(Some(prefill), decode).await;
+        assert!(matches!(result, Err(PickError::RoutingFailed(_))));
+        assert!(!holds_a_booking(&fixture.decode_host).await);
+
+        fixture.runtime.shutdown();
     }
 
     /// A failed decode selection releases the pick's prefill booking before

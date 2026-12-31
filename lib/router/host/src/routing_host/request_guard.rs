@@ -483,6 +483,14 @@ impl KvRequestCleanup {
         }
     }
 
+    /// Whether the booking is still held: `false` once its lease expired or
+    /// it was released.
+    pub(super) fn is_active(&self) -> bool {
+        self.lifecycle
+            .as_ref()
+            .is_none_or(RequestAttemptLease::is_active)
+    }
+
     /// Keep the booking under the request id, to be released by
     /// `KvRouter::free` or lease expiry rather than by this cleanup.
     pub(super) fn detach(mut self) {

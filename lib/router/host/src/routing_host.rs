@@ -390,6 +390,17 @@ impl RoutePlan {
         }
     }
 
+    /// Whether the plan's booking is still held. A host that holds the plan
+    /// while it plans another stage can see a KV booking's lease expire
+    /// first, which releases the booking. A built-in route's reservations do
+    /// not expire.
+    pub fn is_active(&self) -> bool {
+        match &self.booking {
+            PlanBooking::Kv { cleanup, .. } => cleanup.is_active(),
+            PlanBooking::Hosted(_) => true,
+        }
+    }
+
     /// Early release for a KV booking, taken before dispatch so a migration
     /// retry can free it while the stream still runs. `None` for built-in
     /// modes, which book nothing in the scheduler.

@@ -29,7 +29,8 @@ body and headers. It then keeps each booking instead of dispatching it:
 
 With no prefill target, or on a prefill selection error, the request routes aggregated. An
 invalid request, such as an unknown policy class, fails the pick instead. A pick that fails after
-selection, such as when the decode worker has no endpoint, aborts both plans.
+selection, such as when the decode worker has no endpoint or the prefill booking expired during
+decode selection, aborts both plans.
 
 ### Planned
 
@@ -92,7 +93,10 @@ Closing these gaps is part of the Runtime EPP's production readiness,
   until the prefill-complete callback, and nothing touches its request lease meanwhile. The
   reaper scans once per `DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS` (default 300 s) and reclaims
   a quiet lease on its second scan, so a prefill not complete one to two intervals after the
-  pick loses its booking. The request still completes, this router undercounts that worker's
+  pick loses its booking. The lease starts at prefill selection, so decode selection, which
+  can queue, runs on the same clock. A booking that expires before the pick keeps it fails
+  the pick, which releases the decode plan, so the EPP never publishes an expired prefill
+  worker. After the pick, an expired booking stays published. The request still completes, this router undercounts that worker's
   load for the rest of the prefill, peer routers keep their copy, and the later release is a
   no-op. Before the plan interface, the EPP held the prefill booking directly
   (`PrefillReservation`), with no lease, so it did not expire. The EPP's decode booking
