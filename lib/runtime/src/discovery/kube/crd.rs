@@ -11,10 +11,11 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::OwnerReference;
 use kube::{Api, Client as KubeClient, CustomResource, api::PostParams};
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
 use crate::discovery::{DiscoveryMetadata, EventScope};
 
@@ -24,6 +25,9 @@ const WRITE_ID_ANNOTATION: &str = "nvidia.com/discovery-write-id";
 const APPLY_ATTEMPTS: u32 = 3;
 const APPLY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const APPLY_RETRY_DELAY: Duration = Duration::from_millis(500);
+const APPLY_CONFLICT_DEADLINE: Duration = Duration::from_secs(10);
+const CONFLICT_INITIAL_BACKOFF_MS: u64 = 100;
+const CONFLICT_MAX_BACKOFF_MS: u64 = 500;
 
 /// Spec for DynamoWorkerMetadata custom resource
 /// The `data` field stores the serialized `DiscoveryMetadata` as a JSON blob.
@@ -157,6 +161,10 @@ fn add_current_event_channel_scopes(data: &mut serde_json::Value) -> Result<()> 
     Ok(())
 }
 
+fn is_conflict_error(error: &kube::Error) -> bool {
+    matches!(error, kube::Error::Api(response) if response.code == 409)
+}
+
 /// Persist a discovery snapshot with bounded retries.
 ///
 /// Fresh resourceVersion preconditions fence requests that outlive a timeout.
@@ -182,30 +190,45 @@ pub async fn apply_cr(
         .get_or_insert_default()
         .insert(WRITE_ID_ANNOTATION.into(), write_id.clone());
 
-    let mut attempt = 0;
-    loop {
-        attempt += 1;
-        let result = tokio::time::timeout(APPLY_ATTEMPT_TIMEOUT, async {
-            let params = PostParams {
-                field_manager: Some(FIELD_MANAGER.into()),
-                ..Default::default()
-            };
-            if let Some(mut current) = api.get_opt(cr_name).await? {
-                current.spec = candidate.spec.clone();
-                current.metadata.owner_references = candidate.metadata.owner_references.clone();
-                current
-                    .metadata
-                    .annotations
-                    .get_or_insert_default()
-                    .insert(WRITE_ID_ANNOTATION.into(), write_id.clone());
-                api.replace(cr_name, &params, &current).await
-            } else {
-                // A delayed create cannot overwrite a newer, already-created snapshot.
-                api.create(&params, &candidate).await
-            }
-        })
-        .await;
+    apply_with_retry(namespace, cr_name, || async {
+        let params = PostParams {
+            field_manager: Some(FIELD_MANAGER.into()),
+            ..Default::default()
+        };
+        if let Some(mut current) = api.get_opt(cr_name).await? {
+            current.spec = candidate.spec.clone();
+            current.metadata.owner_references = candidate.metadata.owner_references.clone();
+            current
+                .metadata
+                .annotations
+                .get_or_insert_default()
+                .insert(WRITE_ID_ANNOTATION.into(), write_id.clone());
+            api.replace(cr_name, &params, &current).await
+        } else {
+            // A delayed create cannot overwrite a newer, already-created snapshot.
+            api.create(&params, &candidate).await
+        }
+    })
+    .await
+}
 
+async fn apply_with_retry<Fut>(
+    namespace: &str,
+    cr_name: &str,
+    apply: impl Fn() -> Fut,
+) -> Result<()>
+where
+    Fut: Future<Output = kube::Result<DynamoWorkerMetadata>>,
+{
+    let write = || tokio::time::timeout(APPLY_ATTEMPT_TIMEOUT, apply());
+    let mut result = write().await;
+    let mut attempt = 0;
+    let mut transient_failures = 0;
+    let mut conflict_deadline = None;
+    let mut backoff_ms = CONFLICT_INITIAL_BACKOFF_MS;
+
+    let (error, reason) = loop {
+        attempt += 1;
         let error = match result {
             Ok(Ok(applied)) => {
                 tracing::info!(
@@ -216,18 +239,38 @@ pub async fn apply_cr(
                 );
                 return Ok(());
             }
+            Ok(Err(error)) if is_conflict_error(&error) => {
+                // One deadline for all contention on this snapshot, including each re-read.
+                let deadline = *conflict_deadline
+                    .get_or_insert_with(|| Instant::now() + APPLY_CONFLICT_DEADLINE);
+                let delay = Duration::from_millis(fastrand::u64(backoff_ms / 2..=backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(CONFLICT_MAX_BACKOFF_MS);
+                tracing::debug!(
+                    namespace, cr_name, attempt, ?delay, error = %error,
+                    "Retrying discovery persistence after conflict"
+                );
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => {
+                        break (anyhow::Error::from(error), "conflict deadline elapsed");
+                    }
+                    next = async {
+                        tokio::time::sleep(delay).await;
+                        write().await
+                    } => result = next,
+                }
+                continue;
+            }
             Ok(Err(error)) => {
                 let retryable = match &error {
                     kube::Error::Api(response) => {
-                        matches!(response.code, 408 | 409 | 429 | 500..=599)
+                        matches!(response.code, 408 | 429 | 500..=599)
                     }
                     kube::Error::HyperError(_) | kube::Error::Service(_) => true,
                     _ => false,
                 };
                 if !retryable {
-                    return Err(error).with_context(|| {
-                        format!("Failed to apply DynamoWorkerMetadata {namespace}/{cr_name}")
-                    });
+                    break (anyhow::Error::from(error), "non-retryable error");
                 }
                 anyhow::Error::from(error)
             }
@@ -235,16 +278,23 @@ pub async fn apply_cr(
                 anyhow::Error::from(error).context("discovery persistence attempt timed out")
             }
         };
-        if attempt == APPLY_ATTEMPTS {
-            return Err(error).with_context(|| {
-                format!(
-                    "Failed to apply DynamoWorkerMetadata {namespace}/{cr_name} after {attempt} attempts"
-                )
-            });
+        transient_failures += 1;
+        if transient_failures == APPLY_ATTEMPTS {
+            break (error, "retry limit reached");
         }
         tracing::warn!(namespace, cr_name, attempt, error = %error, "Retrying discovery persistence");
         tokio::time::sleep(APPLY_RETRY_DELAY).await;
-    }
+        result = write().await;
+    };
+
+    // Some registration callers only display the outermost anyhow context.
+    let detail = match error.downcast_ref::<kube::Error>() {
+        Some(kube::Error::Api(status)) => format!("{status} (code: {})", status.code),
+        _ => error.to_string(),
+    };
+    Err(error.context(format!(
+        "Failed to apply DynamoWorkerMetadata {namespace}/{cr_name} ({reason}, attempt {attempt}): {detail}"
+    )))
 }
 
 #[cfg(test)]
@@ -255,6 +305,213 @@ mod tests {
         EventTransport, MAX_JSON_SAFE_PUBLISHER_ID,
     };
     use crate::protocols::EndpointId;
+    use axum::{
+        Json,
+        http::{Request, StatusCode},
+        response::{IntoResponse, Response},
+    };
+    use std::convert::Infallible;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::time::Instant;
+
+    fn test_cr() -> DynamoWorkerMetadata {
+        DynamoWorkerMetadata::new("pod", DynamoWorkerMetadataSpec::new(serde_json::json!({})))
+    }
+
+    fn api_error(code: u16, reason: &str, attempt: usize) -> Response {
+        (
+            StatusCode::from_u16(code).unwrap(),
+            Json(serde_json::json!({
+                "status": "Failure", "reason": reason, "code": code,
+                "message": format!("write {attempt} failed"),
+            })),
+        )
+            .into_response()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn contending_writers_reread_the_shared_cr() {
+        const WRITERS: usize = 5;
+        let version = Arc::new(AtomicUsize::new(0));
+        // Hold each round's reads until every remaining writer has the same stale version.
+        let rounds = Arc::new(
+            (1..=WRITERS)
+                .rev()
+                .map(tokio::sync::Barrier::new)
+                .collect::<Vec<_>>(),
+        );
+        let current = version.clone();
+        let service = tower::service_fn(move |request: Request<kube::client::Body>| {
+            let version = current.clone();
+            let rounds = rounds.clone();
+            async move {
+                let response = if request.method() == "GET" {
+                    let observed = version.load(Ordering::SeqCst);
+                    rounds[observed].wait().await;
+                    if observed == 0 {
+                        api_error(404, "NotFound", 0)
+                    } else {
+                        let mut cr = test_cr();
+                        cr.metadata.resource_version = Some(observed.to_string());
+                        Json(cr).into_response()
+                    }
+                } else {
+                    let (parts, body) = request.into_parts();
+                    let body = axum::body::to_bytes(axum::body::Body::new(body), usize::MAX)
+                        .await
+                        .unwrap();
+                    let cr: DynamoWorkerMetadata = serde_json::from_slice(&body).unwrap();
+                    let expected = cr
+                        .metadata
+                        .resource_version
+                        .as_deref()
+                        .unwrap_or("0")
+                        .parse::<usize>()
+                        .unwrap();
+                    let (method, reason) = if expected == 0 {
+                        ("POST", "AlreadyExists")
+                    } else {
+                        ("PUT", "Conflict")
+                    };
+                    assert_eq!(parts.method, method);
+                    match version.compare_exchange(
+                        expected,
+                        expected + 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => Json(cr).into_response(),
+                        Err(_) => api_error(409, reason, expected + 1),
+                    }
+                };
+                Ok::<_, Infallible>(response)
+            }
+        });
+        let client = KubeClient::new(service, "ns");
+        let cr = test_cr();
+        let writes = (0..WRITERS).map(|_| apply_cr(&client, "ns", &cr));
+        let results =
+            tokio::time::timeout(Duration::from_secs(10), futures::future::join_all(writes))
+                .await
+                .expect("writers did not finish");
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        assert_eq!(version.load(Ordering::SeqCst), WRITERS);
+    }
+
+    // A missing response leaves the request in flight until the caller times out.
+    async fn apply_with_writes(
+        write: impl Fn(usize) -> Option<Response> + Send + 'static,
+    ) -> (Result<()>, Vec<Instant>) {
+        let writes = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let times = writes.clone();
+        let service = tower::service_fn(move |request: Request<kube::client::Body>| {
+            let response = match request.method().as_str() {
+                "GET" => Some(api_error(404, "NotFound", 0)),
+                "POST" => {
+                    let mut times = times.lock();
+                    times.push(Instant::now());
+                    write(times.len())
+                }
+                method => panic!("unexpected method: {method}"),
+            };
+            async move {
+                Ok::<_, Infallible>(match response {
+                    Some(response) => response,
+                    None => std::future::pending().await,
+                })
+            }
+        });
+        let client = KubeClient::new(service, "ns");
+        let result =
+            tokio::time::timeout(Duration::from_secs(35), apply_cr(&client, "ns", &test_cr()))
+                .await
+                .expect("apply_cr did not finish");
+        (result, std::mem::take(&mut *writes.lock()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_conflicts_report_the_last_write_at_the_deadline() {
+        let start = Instant::now();
+        let (result, writes) =
+            apply_with_writes(|n| Some(api_error(409, "AlreadyExists", n))).await;
+        let message = result.unwrap_err().to_string();
+        assert_eq!(start.elapsed(), Duration::from_secs(10), "{message}");
+        assert!(writes.len() > 3);
+        assert!(writes.last().unwrap() < &Instant::now());
+        for (i, pair) in writes.windows(2).enumerate() {
+            let cap = [100, 200, 400].get(i).copied().unwrap_or(500);
+            let delay = (pair[1] - pair[0]).as_millis();
+            assert!(
+                (cap / 2..=cap).contains(&delay),
+                "retry {i} after {delay} ms"
+            );
+        }
+        assert!(
+            message.contains("409") && message.contains(&format!("write {} failed", writes.len())),
+            "{message}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn conflict_deadline_bounds_an_in_flight_retry() {
+        let start = Instant::now();
+        let (result, writes) =
+            apply_with_writes(|n| (n == 1).then(|| api_error(409, "Conflict", n))).await;
+        let message = result.unwrap_err().to_string();
+        assert_eq!(start.elapsed(), Duration::from_secs(10), "{message}");
+        assert_eq!(writes.len(), 2);
+        assert!(message.contains("conflict deadline"), "{message}");
+        assert!(
+            message.contains("409") && message.contains("write 1 failed"),
+            "{message}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::server_error(Some(500), "write 3 failed", 1)]
+    #[case::throttled(Some(429), "write 3 failed", 1)]
+    #[case::timeout(None, "discovery persistence attempt timed out", 31)]
+    #[tokio::test(start_paused = true)]
+    async fn transient_failures_keep_three_attempts(
+        #[case] code: Option<u16>,
+        #[case] last_error: &str,
+        #[case] seconds: u64,
+    ) {
+        let start = Instant::now();
+        let (result, writes) =
+            apply_with_writes(move |n| code.map(|code| api_error(code, "Transient", n))).await;
+        let message = result.unwrap_err().to_string();
+        assert_eq!(writes.len(), 3);
+        assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+        assert!(
+            message.contains("ns/pod") && message.contains(last_error),
+            "{message}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::recovers(true)]
+    #[case::exhausted(false)]
+    #[tokio::test(start_paused = true)]
+    async fn conflicts_preserve_the_transient_budget(#[case] recover: bool) {
+        let (result, writes) = apply_with_writes(move |n| {
+            Some(match n {
+                2 | 4 => api_error(409, "AlreadyExists", n),
+                5 if recover => Json(test_cr()).into_response(),
+                _ => api_error(500, "InternalError", n),
+            })
+        })
+        .await;
+        assert_eq!(writes.len(), 5);
+        if recover {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().to_string().contains("write 5 failed"));
+        }
+    }
 
     #[test]
     fn event_source_round_trips_through_kubernetes_metadata() {
