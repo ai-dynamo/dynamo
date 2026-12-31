@@ -11,9 +11,15 @@ license.workspace = true
 homepage.workspace = true
 repository.workspace = true
 
+[features]
+default = ["direct"]
+# `FpmDirectPublisher`, for in-process engines. Without it the crate holds only
+# the relay and does not link `dynamo-mocker`.
+direct = ["dep:dynamo-mocker"]
+
 [dependencies]
 # repo
-dynamo-mocker = { workspace = true }
+dynamo-mocker = { workspace = true, optional = true }
 dynamo-runtime = { workspace = true }
 dynamo-telemetry = { workspace = true }
 
@@ -23,6 +29,7 @@ bytes = { workspace = true }
 futures = { workspace = true }
 parking_lot = { workspace = true }
 rmp-serde = { workspace = true }
+rmpv = "1"
 serde = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -35,3 +42,11 @@ serde_json = { workspace = true }
 temp-env = { version = "0.3.6", features = ["async_closure"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "direct_publication"
+required-features = ["direct"]
+
+[[test]]
+name = "group_publication"
+required-features = ["direct"]

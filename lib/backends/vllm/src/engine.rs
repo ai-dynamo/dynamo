@@ -5,6 +5,7 @@ use tonic_v14 as tonic;
 
 use std::collections::HashSet;
 use std::num::NonZeroU32;
+use std::ops::Range;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -14,8 +15,11 @@ use dynamo_backend_common::{
     AsyncEngineContext, DisaggregationMode, DynamoError, GenerateContext, KvEventSource, LLMEngine,
     LLMEngineOutput, LLMEngineOutputExt, ModelInput, RlAdminBaseUrl, WorkerConfig,
 };
+use dynamo_fpm::FpmEventRelay;
 use dynamo_lora::{LoRADownloader, lora_serving_enabled};
 use dynamo_runtime::component::Endpoint;
+use dynamo_runtime::config::environment_names::llm::DYN_FORWARDPASS_METRIC_PORT;
+use dynamo_runtime::traits::DistributedRuntimeProvider;
 use futures::stream::BoxStream;
 use serde_json::{Map, Value, json};
 use tokio::sync::{OnceCell, watch};
@@ -50,6 +54,9 @@ pub struct VllmEngine {
     /// vLLM's `readiness` health service, followed for the worker; set by
     /// `start` when vLLM reports one (vLLM 0.34.0 and later).
     readiness: std::sync::OnceLock<watch::Receiver<bool>>,
+    /// Relays vLLM's forward-pass metrics; set by `on_endpoint_ready` when
+    /// `DYN_FORWARDPASS_METRIC_PORT` is set.
+    fpm_relay: std::sync::OnceLock<FpmEventRelay>,
     /// vLLM's reasoning parser decides when Dynamo's tool grammars apply, so
     /// they exclude the reasoning phase; set by `from_discovered`.
     engine_gates_reasoning: bool,
@@ -147,6 +154,7 @@ impl VllmEngine {
             lost: CancellationToken::new(),
             lost_reason: Arc::default(),
             readiness: std::sync::OnceLock::new(),
+            fpm_relay: std::sync::OnceLock::new(),
             engine_gates_reasoning: false,
         }
     }
@@ -275,6 +283,33 @@ impl VllmEngine {
     pub(crate) fn with_hot_swap_requested(mut self, requested: bool) -> Self {
         self.is_hot_swap_requested = requested;
         self
+    }
+
+    /// Relay the forward-pass metrics that vLLM publishes when it runs Dynamo's
+    /// `InstrumentedScheduler`. vLLM starts before this worker has an ID, so its
+    /// frames carry none; the relay writes in this worker's ID, which Planner
+    /// matches against discovery.
+    async fn start_fpm_relay(&self, endpoint: Endpoint) -> Result<(), DynamoError> {
+        let base_port = std::env::var(DYN_FORWARDPASS_METRIC_PORT).ok();
+        let ranks = self.model.data_parallel_range().clone();
+        let Some(sources) = fpm_sources(base_port.as_deref(), &ranks, &self.endpoint)? else {
+            return Ok(());
+        };
+        let worker_id = endpoint.drt().connection_id().to_string();
+        tracing::info!(?sources, %worker_id, "Relaying vLLM forward-pass metrics");
+        // The relay's constructor blocks on the runtime, so it cannot run on an async worker.
+        let relay = tokio::task::spawn_blocking(move || {
+            FpmEventRelay::for_ranks_with_worker_id(endpoint, ranks.start, sources, worker_id)
+        })
+        .await
+        .map_err(|error| client::engine_shutdown(format!("FPM relay start panicked: {error}")))?
+        .map_err(|error| {
+            client::engine_shutdown(format!("FPM relay failed to start: {error:#}"))
+        })?;
+        if self.fpm_relay.set(relay).is_err() {
+            return Err(client::engine_shutdown("FPM relay was already started"));
+        }
+        Ok(())
     }
 
     async fn native_inventory(&self) -> Result<Vec<pb::LoraAdapter>, DynamoError> {
@@ -1224,13 +1259,17 @@ impl LLMEngine for VllmEngine {
     }
 
     async fn on_endpoint_ready(&self, endpoint: Endpoint) -> Result<(), DynamoError> {
-        self.runtime_endpoint.set(endpoint).map_err(|_| {
+        self.runtime_endpoint.set(endpoint.clone()).map_err(|_| {
             client::engine_shutdown("vLLM sidecar runtime endpoint was already initialized")
-        })
+        })?;
+        self.start_fpm_relay(endpoint).await
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {
         self.unpublish_all_loras().await;
+        if let Some(relay) = self.fpm_relay.get() {
+            relay.shutdown();
+        }
         self.cancel.cancel();
         Ok(())
     }
@@ -1399,6 +1438,39 @@ mod mm_routing_tests {
             short_startup_deadline
         );
     }
+}
+
+/// The addresses of vLLM's FPM publishers for `ranks`, or `None` when
+/// `base_port` (`DYN_FORWARDPASS_METRIC_PORT`) is unset. Rank `r` binds
+/// `base_port + r` on every interface of the engine host.
+fn fpm_sources(
+    base_port: Option<&str>,
+    ranks: &Range<u32>,
+    grpc_endpoint: &GrpcEndpoint,
+) -> Result<Option<Vec<String>>, DynamoError> {
+    let Some(base_port) = base_port else {
+        return Ok(None);
+    };
+    let invalid = || {
+        client::invalid_argument(format!(
+            "{DYN_FORWARDPASS_METRIC_PORT}={base_port:?} must be a port that leaves room for local data-parallel ranks {ranks:?}"
+        ))
+    };
+    let base_port: u16 = base_port.trim().parse().map_err(|_| invalid())?;
+    ranks
+        .clone()
+        .map(|rank| {
+            let port = u16::try_from(rank)
+                .ok()
+                .and_then(|rank| base_port.checked_add(rank))
+                .ok_or_else(invalid)?;
+            Ok(zmq_connect_endpoint(
+                &format!("tcp://*:{port}"),
+                grpc_endpoint,
+            ))
+        })
+        .collect::<Result<_, _>>()
+        .map(Some)
 }
 
 fn zmq_connect_endpoint(endpoint: &str, grpc_endpoint: &GrpcEndpoint) -> String {
@@ -1573,6 +1645,26 @@ mod tests {
 
     fn base_options() -> VllmEngineOptions {
         VllmEngineOptions::new(GrpcEndpoint::parse("127.0.0.1:12345", "--grpc-endpoint").unwrap())
+    }
+
+    #[test]
+    fn fpm_sources_follow_the_engine_host_and_local_ranks() {
+        let remote = GrpcEndpoint::parse("10.0.0.7:50051", "--grpc-endpoint").unwrap();
+        assert_eq!(fpm_sources(None, &(0..1), &remote).unwrap(), None);
+        assert_eq!(
+            fpm_sources(Some(" 20380 "), &(2..4), &remote).unwrap(),
+            Some(vec![
+                "tcp://10.0.0.7:20382".to_string(),
+                "tcp://10.0.0.7:20383".to_string(),
+            ])
+        );
+        for invalid in ["", "port", "70000", "65535"] {
+            let error = fpm_sources(Some(invalid), &(0..2), &remote).unwrap_err();
+            assert_eq!(
+                error.error_type(),
+                ErrorType::Backend(BackendError::InvalidArgument)
+            );
+        }
     }
 
     fn options(mode: &str) -> VllmEngineOptions {

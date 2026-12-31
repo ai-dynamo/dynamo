@@ -536,6 +536,9 @@ pub mod llm {
         pub const HISTOGRAM_PREFIX: &str = DEPRECATED_HISTOGRAM_PREFIX;
     }
 
+    /// Base port of the forward-pass-metrics ZMQ publishers: data-parallel rank
+    /// `r` publishes on `base + r`.
+    pub const DYN_FORWARDPASS_METRIC_PORT: &str = "DYN_FORWARDPASS_METRIC_PORT";
     /// Event-plane publication of forward-pass metrics: `on_change` (default) or `full`.
     pub const DYN_FPM_PUBLISH_MODE: &str = "DYN_FPM_PUBLISH_MODE";
     /// Minimum time between on_change publications for one DP rank, in milliseconds.
@@ -1168,6 +1171,7 @@ mod tests {
             llm::DYN_RESPONSES_LEGACY_REASONING_REPLAY,
             llm::DYN_LORA_ENABLED,
             llm::DYN_SERVING_LOAD_PUBLISH,
+            llm::DYN_FORWARDPASS_METRIC_PORT,
             llm::DYN_FPM_PUBLISH_MODE,
             llm::DYN_FPM_MIN_PUBLISH_INTERVAL_MS,
             llm::DYN_FPM_MAX_PUBLISH_INTERVAL_MS,

@@ -20,6 +20,7 @@ dynamo-backend-common = { workspace = true, features = ["tonic-v14"] }
 dynamo-preprocessor = { workspace = true }
 dynamo-error = { workspace = true, features = ["http"] }
 dynamo-frontend-protocols = { workspace = true }
+dynamo-fpm = { workspace = true }
 dynamo-metrics = { workspace = true }
 dynamo-model-card = { workspace = true }
 dynamo-kv-events = { workspace = true }

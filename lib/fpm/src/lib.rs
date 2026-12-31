@@ -15,15 +15,19 @@ mod publish_policy;
 
 use publish_policy::{Frame, PublishPolicy, Sampler};
 use std::sync::Arc;
+#[cfg(feature = "direct")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
 use futures::StreamExt;
+#[cfg(feature = "direct")]
 use serde::Serialize;
+#[cfg(feature = "direct")]
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "direct")]
 use dynamo_mocker::common::protocols::{ForwardPassSnapshot, FpmPublisher, FpmSink};
 use dynamo_runtime::SystemHealth;
 use dynamo_runtime::component::{Component, Endpoint};
@@ -38,10 +42,12 @@ use dynamo_runtime::transports::zmq::sockets::{
 const FPM_TOPIC: &str = "forward-pass-metrics";
 const FPM_VERSION: i32 = 1;
 /// Matches Python `_FpmPublisherThread.HEARTBEAT_INTERVAL`.
+#[cfg(feature = "direct")]
 const IDLE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// After [`FpmDirectPublisher::disable_idle_heartbeat`], a rank counts as left
 /// out by the engine when a peer's newest frame is this much later than its own.
+#[cfg(feature = "direct")]
 const LEFT_OUT_AFTER: Duration = Duration::from_millis(500);
 
 /// Whether a rank that got no frame for a heartbeat interval was left out by
@@ -49,6 +55,7 @@ const LEFT_OUT_AFTER: Duration = Duration::from_millis(500);
 /// for a rank without work while a peer has some: a peer then reported well
 /// after this rank, and not long ago. During a long pass, or when the engine
 /// stalls, no rank reports, and none counts as left out.
+#[cfg(feature = "direct")]
 fn left_out(own_frame: Duration, newest_frame: Duration, now: Duration) -> bool {
     newest_frame.saturating_sub(own_frame) >= LEFT_OUT_AFTER
         && now.saturating_sub(newest_frame) <= 2 * IDLE_HEARTBEAT_INTERVAL
@@ -125,6 +132,27 @@ impl FpmEventRelay {
         first_rank: u32,
         zmq_endpoints: Vec<String>,
     ) -> Result<Self> {
+        Self::start(endpoint, first_rank, zmq_endpoints, None)
+    }
+
+    /// Like [`Self::for_ranks`], but writes `worker_id` into every relayed frame.
+    /// For a producer that cannot learn the worker's ID itself, such as an
+    /// engine started in another process before the worker's runtime exists.
+    pub fn for_ranks_with_worker_id(
+        endpoint: Endpoint,
+        first_rank: u32,
+        zmq_endpoints: Vec<String>,
+        worker_id: String,
+    ) -> Result<Self> {
+        Self::start(endpoint, first_rank, zmq_endpoints, Some(worker_id.into()))
+    }
+
+    fn start(
+        endpoint: Endpoint,
+        first_rank: u32,
+        zmq_endpoints: Vec<String>,
+        worker_id: Option<Arc<str>>,
+    ) -> Result<Self> {
         anyhow::ensure!(
             !zmq_endpoints.is_empty(),
             "expected at least one FPM IPC endpoint"
@@ -146,6 +174,7 @@ impl FpmEventRelay {
                 trace,
                 EngineProgress::new(&endpoint),
                 sampler,
+                worker_id.clone(),
             ));
             Ok(())
         };
@@ -171,8 +200,10 @@ impl FpmEventRelay {
         trace: Option<dynamo_telemetry::fpm_trace::FpmTrace>,
         mut progress: EngineProgress,
         mut sampler: Sampler<bytes::Bytes>,
+        worker_id: Option<Arc<str>>,
     ) {
         let mut socket: Option<SubSocket> = None;
+        let mut warned_unstamped = false;
         let mut backoff = Backoff::new(Duration::from_millis(100), Duration::from_secs(5));
         let mut first_attempt = true;
         let retry = tokio::time::sleep(Duration::ZERO);
@@ -199,7 +230,20 @@ impl FpmEventRelay {
                             let mut frames = multipart_message(frames);
                             // ZMQ multipart: [topic, seq, payload]
                             if frames.len() == 3 {
-                                let payload = bytes::Bytes::from(frames.swap_remove(2));
+                                let mut payload = bytes::Bytes::from(frames.swap_remove(2));
+                                if let Some(worker_id) = &worker_id {
+                                    match stamp_worker_id(&payload, worker_id) {
+                                        Ok(stamped) => payload = stamped,
+                                        Err(error) if !warned_unstamped => {
+                                            warned_unstamped = true;
+                                            tracing::warn!(
+                                                %error,
+                                                "FPM relay: cannot set worker_id in a frame; relaying it unchanged"
+                                            );
+                                        }
+                                        Err(_) => {}
+                                    }
+                                }
                                 // Before the publish, so a slow event plane does not
                                 // delay this frame's signal to the health check.
                                 let frame = if sampler.policy.is_on_change() {
@@ -345,6 +389,23 @@ impl EngineProgress {
     }
 }
 
+/// Replace the top-level `worker_id` of a msgpack-map frame. The other fields,
+/// including ones this crate does not know, keep their values and order.
+fn stamp_worker_id(payload: &[u8], worker_id: &str) -> Result<bytes::Bytes> {
+    let mut frame = rmpv::decode::read_value(&mut &payload[..])?;
+    let rmpv::Value::Map(fields) = &mut frame else {
+        anyhow::bail!("FPM frame is not a msgpack map");
+    };
+    let (_, value) = fields
+        .iter_mut()
+        .find(|(key, _)| key.as_str() == Some("worker_id"))
+        .ok_or_else(|| anyhow::anyhow!("FPM frame has no worker_id"))?;
+    *value = rmpv::Value::from(worker_id);
+    let mut stamped = Vec::with_capacity(payload.len() + worker_id.len());
+    rmpv::encode::write_value(&mut stamped, &frame)?;
+    Ok(stamped.into())
+}
+
 /// The field of a relayed frame that tells a completed forward pass from a
 /// heartbeat. Frames are msgpack maps, so the other fields are skipped.
 #[derive(serde::Deserialize)]
@@ -362,6 +423,7 @@ fn is_completed_pass(payload: &[u8]) -> Result<bool, rmp_serde::decode::Error> {
 // Direct publisher: mocker scheduler -> event plane (no ZMQ hop)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "direct")]
 /// Serialization struct matching Python `ScheduledRequestMetrics` from
 /// `forward_pass_metrics.py`. Field names must match exactly since msgspec
 /// (without `array_like=True`) encodes structs as msgpack **maps** with
@@ -377,6 +439,7 @@ struct ScheduledRequestMetricsSer {
     var_decode_kv_tokens: f64,
 }
 
+#[cfg(feature = "direct")]
 /// Serialization struct matching Python `QueuedRequestMetrics`.
 #[derive(Serialize)]
 struct QueuedRequestMetricsSer {
@@ -388,6 +451,7 @@ struct QueuedRequestMetricsSer {
     var_decode_kv_tokens: f64,
 }
 
+#[cfg(feature = "direct")]
 /// Top-level serialization struct matching Python `ForwardPassMetrics`.
 #[derive(Serialize)]
 struct ForwardPassMetricsSer<'a> {
@@ -402,6 +466,7 @@ struct ForwardPassMetricsSer<'a> {
     iteration_id: Option<u64>,
 }
 
+#[cfg(feature = "direct")]
 fn serialize_fpm_into(
     buffer: &mut Vec<u8>,
     snapshot: &ForwardPassSnapshot,
@@ -441,7 +506,7 @@ fn serialize_fpm_into(
         .map_err(|e| anyhow::anyhow!("FPM serialization failed: {e}"))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "direct"))]
 fn serialize_fpm(
     snapshot: &ForwardPassSnapshot,
     worker_id: &str,
@@ -453,10 +518,12 @@ fn serialize_fpm(
     Ok(buffer)
 }
 
+#[cfg(feature = "direct")]
 /// A snapshot and the id of the engine iteration it reports, if the engine
 /// numbers its iterations.
 type RankFrame = (ForwardPassSnapshot, Option<u64>);
 
+#[cfg(feature = "direct")]
 #[derive(Clone)]
 struct PendingFpm {
     snapshot: ForwardPassSnapshot,
@@ -465,6 +532,7 @@ struct PendingFpm {
     counter_id: i64,
 }
 
+#[cfg(feature = "direct")]
 impl PendingFpm {
     fn encode(&self, buffer: &mut Vec<u8>, worker_id: &str) -> Result<()> {
         serialize_fpm_into(
@@ -478,18 +546,21 @@ impl PendingFpm {
     }
 }
 
+#[cfg(feature = "direct")]
 #[derive(Clone)]
 enum DirectPayload {
     Traced(bytes::Bytes),
     Snapshot(PendingFpm),
 }
 
+#[cfg(feature = "direct")]
 /// Live FPM sink that forwards snapshots to the `FpmDirectPublisher`'s
 /// internal serialization pipeline via an mpsc channel.
 struct LiveFpmSink {
     tx: mpsc::UnboundedSender<RankFrame>,
 }
 
+#[cfg(feature = "direct")]
 impl FpmSink for LiveFpmSink {
     fn publish(&self, snapshot: ForwardPassSnapshot) -> Result<()> {
         self.publish_with_iteration_id(snapshot, None)
@@ -506,6 +577,7 @@ impl FpmSink for LiveFpmSink {
     }
 }
 
+#[cfg(feature = "direct")]
 /// Direct FPM publisher for the mocker engine.
 ///
 /// Unlike [`FpmEventRelay`] (which bridges raw ZMQ from a forked vLLM child
@@ -516,6 +588,7 @@ pub struct FpmDirectPublisher {
     idle_heartbeat_enabled: Arc<AtomicBool>,
 }
 
+#[cfg(feature = "direct")]
 impl FpmDirectPublisher {
     /// Create and start a new direct publisher, returning per-dp-rank sink handles.
     ///
@@ -696,17 +769,50 @@ impl FpmDirectPublisher {
     }
 }
 
+#[cfg(feature = "direct")]
 impl Drop for FpmDirectPublisher {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "direct"))]
 mod tests {
     use super::*;
     use serde::Deserialize;
     use std::collections::HashMap;
+
+    /// `forward_pass_metrics.encode()` output from msgspec 0.22.0: a 0.48 s pass
+    /// that prefilled 2048 tokens, from worker `w`.
+    const PYTHON_PASS: &[u8] = b"\x87\xa7version\x01\xa9worker_id\xa1w\xa7dp_rank\x00\
+          \xaacounter_id\x01\xa9wall_time\xcb?\xde\xb8Q\xeb\x85\x1e\
+          \xb8\xb2scheduled_requests\x87\xb4num_prefill_requests\x01\
+          \xb2sum_prefill_tokens\xcd\x08\x00\xb2var_prefill_length\xcb\x00\x00\x00\x00\x00\x00\x00\x00\
+          \xb5sum_prefill_kv_tokens\x00\xb3num_decode_requests\x00\
+          \xb4sum_decode_kv_tokens\x00\xb4var_decode_kv_tokens\xcb\x00\x00\x00\x00\x00\x00\x00\x00\
+          \xafqueued_requests\x86\xb4num_prefill_requests\x00\
+          \xb2sum_prefill_tokens\x00\xb2var_prefill_length\xcb\x00\x00\x00\x00\x00\x00\x00\x00\
+          \xb3num_decode_requests\x00\xb4sum_decode_kv_tokens\x00\
+          \xb4var_decode_kv_tokens\xcb\x00\x00\x00\x00\x00\x00\x00\x00";
+
+    #[test]
+    fn stamp_worker_id_replaces_only_the_worker_id() {
+        let stamped = stamp_worker_id(PYTHON_PASS, "7587891234").unwrap();
+        let mut original: HashMap<String, serde_json::Value> =
+            rmp_serde::from_slice(PYTHON_PASS).unwrap();
+        let mut frame: HashMap<String, serde_json::Value> =
+            rmp_serde::from_slice(&stamped).unwrap();
+        assert_eq!(original.remove("worker_id").unwrap(), "w");
+        assert_eq!(frame.remove("worker_id").unwrap(), "7587891234");
+        assert_eq!(frame, original);
+
+        // Re-encoding keeps msgspec's encoding: stamping the same ID gives the
+        // same bytes, so the Python decoder reads a stamped frame as it reads
+        // the engine's.
+        assert_eq!(stamp_worker_id(PYTHON_PASS, "w").unwrap(), PYTHON_PASS);
+        assert!(stamp_worker_id(b"not msgpack", "w").is_err());
+        assert!(stamp_worker_id(&rmp_serde::to_vec_named(&[1]).unwrap(), "w").is_err());
+    }
 
     #[tokio::test]
     async fn connect_pending_keeps_failed_addresses_and_reuses_a_healthy_socket() {
@@ -747,6 +853,7 @@ mod tests {
             None,
             EngineProgress::new(&endpoint),
             Sampler::new(PublishPolicy::Full, 0, 1),
+            None,
         );
         tokio::pin!(relay);
         assert!(futures::poll!(&mut relay).is_pending());
@@ -782,22 +889,10 @@ mod tests {
     /// heartbeats, so a heartbeat must not look like one.
     ///
     /// The relay reads frames encoded by the Python `ForwardPassMetrics`
-    /// publisher, not by `serialize_fpm`. These bytes are
-    /// `forward_pass_metrics.encode()` output from msgspec 0.22.0: a 0.48 s pass
-    /// that prefilled 2048 tokens, and a heartbeat sent during a long pass, which
-    /// reports only the waiting queue.
+    /// publisher, not by `serialize_fpm`: [`PYTHON_PASS`], and a heartbeat sent
+    /// during a long pass, which reports only the waiting queue.
     #[test]
     fn is_completed_pass_excludes_heartbeats() {
-        const PYTHON_PASS: &[u8] = b"\x87\xa7version\x01\xa9worker_id\xa1w\xa7dp_rank\x00\
-          \xaacounter_id\x01\xa9wall_time\xcb?\xde\xb8Q\xeb\x85\x1e\
-          \xb8\xb2scheduled_requests\x87\xb4num_prefill_requests\x01\
-          \xb2sum_prefill_tokens\xcd\x08\x00\xb2var_prefill_length\xcb\x00\x00\x00\x00\x00\x00\x00\x00\
-          \xb5sum_prefill_kv_tokens\x00\xb3num_decode_requests\x00\
-          \xb4sum_decode_kv_tokens\x00\xb4var_decode_kv_tokens\xcb\x00\x00\x00\x00\x00\x00\x00\x00\
-          \xafqueued_requests\x86\xb4num_prefill_requests\x00\
-          \xb2sum_prefill_tokens\x00\xb2var_prefill_length\xcb\x00\x00\x00\x00\x00\x00\x00\x00\
-          \xb3num_decode_requests\x00\xb4sum_decode_kv_tokens\x00\
-          \xb4var_decode_kv_tokens\xcb\x00\x00\x00\x00\x00\x00\x00\x00";
         const PYTHON_HEARTBEAT: &[u8] = b"\x87\xa7version\x01\xa9worker_id\xa1w\xa7dp_rank\x00\
           \xaacounter_id\x02\xa9wall_time\xcb\x00\x00\x00\x00\x00\x00\x00\x00\
           \xb2scheduled_requests\x87\xb4num_prefill_requests\x00\
