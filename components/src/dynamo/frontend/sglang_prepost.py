@@ -6576,11 +6576,33 @@ class SglangStreamingPostProcessor:
 
     @staticmethod
     def _candidate_index_remove(index: list[Any], marker: str) -> None:
-        """Drop a gated candidate from the substring index."""
+        """Drop a gated candidate and prune newly empty suffix subtrees.
+
+        States remain in the automaton because transitions and future
+        suffix links can still target them; only unreachable retired
+        leaves are removed from the suffix-link child index.
+        """
         states, candidate_states = index
-        for state in candidate_states.pop(marker, []):
+        removed_states = candidate_states.pop(marker, [])
+        for state in removed_states:
             if states[state][3] == marker:
                 states[state][3] = None
+        stack = removed_states
+        while stack:
+            state = stack.pop()
+            if state == 0 or states[state][3] is not None or states[state][4]:
+                continue
+            states[state][4] = None
+            parent = states[state][0]
+            if parent < 0:
+                continue
+            siblings = states[parent][4]
+            if siblings is None:
+                continue
+            siblings.discard(state)
+            if not siblings:
+                states[parent][4] = None
+                stack.append(parent)
 
     def _guided_framing_index(self, extra_markers: Any = ()) -> list[Any]:
         """The cached framing-marker index, updated with new spellings.
@@ -7093,6 +7115,24 @@ class SglangStreamingPostProcessor:
                     cursor = span[1]
                     last = index + 1
                     continue
+            if (
+                not spelling.strip()
+                and appended
+                and appended.isspace()
+                and delta is not None
+                and text.startswith(delta, cursor)
+                and (
+                    cursor + len(delta) == len(text)
+                    or not text[cursor + len(delta)].isspace()
+                )
+            ):
+                # Cleanup may erase a whitespace special before
+                # punctuation. It has no span to strip, so advance
+                # past it without spending the bounded failure
+                # budget or repeatedly decoding the growing prefix.
+                cursor += len(delta)
+                last = index + 1
+                continue
             if (
                 index == 0
                 and not context_ids

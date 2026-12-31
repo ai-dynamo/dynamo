@@ -4736,3 +4736,79 @@ class TestGuidedJsonFifteenthReviewRegressions:
         # must gate, so the bracket survives.
         content, _, _ = self._run(_LearnedMarkersTokenizer(), [[100], [3], [4, 3, 2]])
         assert content == "[0]"
+
+
+class TestRemainingFurionReviewRegressions:
+    def test_erased_cleanup_whitespace_does_not_exhaust_marker_resolution(self):
+        class _CleanupWhitespaceTokenizer(_SyntheticTokenizer):
+            _pieces = {
+                **_SyntheticTokenizer._pieces,
+                20: "[1",
+                21: " ",
+                22: ",1",
+                23: ",",
+                24: "2",
+                25: "]",
+            }
+            _special_ids = _SyntheticTokenizer._special_ids | {21}
+            all_special_tokens = [*_SyntheticTokenizer.all_special_tokens, " "]
+            all_special_ids = sorted(_special_ids)
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = super().decode(token_ids, skip_special_tokens)
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text
+
+        token_ids = [20] + [21, 22] * 5 + [23, 21, 24, 25]
+        post = SglangStreamingPostProcessor(
+            tokenizer=_CleanupWhitespaceTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=_reasoning_parser(),
+            guided_json_is_content=True,
+            stop_strings={" "},
+        )
+
+        assert _stream_content(post, token_ids, batch_size=len(token_ids)) == (
+            "[1,1,1,1,1,1,2]"
+        )
+
+    def test_retired_candidate_states_are_pruned_and_reusable(self):
+        class _CountingChildren(set):
+            traversed = 0
+
+            def __iter__(self):
+                type(self).traversed += len(self)
+                return super().__iter__()
+
+        index = [[[-1, 0, {}, None, None]], {}]
+        active = "<|end|>"
+        run_length = 256
+        retired = "x" + "1" * run_length + active
+        SglangStreamingPostProcessor._candidate_index_add(index, active)
+        SglangStreamingPostProcessor._candidate_index_add(index, retired)
+        assert SglangStreamingPostProcessor._candidates_containing(index, "x") == {
+            retired
+        }
+
+        states, _ = index
+        for state in states:
+            if state[4] is not None:
+                state[4] = _CountingChildren(state[4])
+        _CountingChildren.traversed = 0
+        SglangStreamingPostProcessor._candidate_index_remove(index, retired)
+
+        assert SglangStreamingPostProcessor._candidates_containing(index, active) == {
+            active
+        }
+        for length in range(1, run_length // 2 + 1):
+            assert (
+                SglangStreamingPostProcessor._candidates_containing(index, "1" * length)
+                == set()
+            )
+        assert _CountingChildren.traversed <= 4 * run_length
+
+        # A later add can suffix-link to a state whose retired label
+        # was cleared; its new candidate must still be discoverable.
+        SglangStreamingPostProcessor._candidate_index_add(index, "x")
+        assert SglangStreamingPostProcessor._candidates_containing(index, "x") == {"x"}
