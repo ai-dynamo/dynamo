@@ -572,6 +572,7 @@ requirements.txt                                                                
 /deploy/operator/internal/observability/                                                                @ai-dynamo/dynamo-observability-codeowners
 /components/src/dynamo/common/multimodal/                                                               @ai-dynamo/dynamo-multimodal-codeowners
 /components/src/dynamo/trtllm/multimodal/                                                               @ai-dynamo/dynamo-multimodal-codeowners
+/deploy/helm/charts/global-discovery-mcs/                                                               @ai-dynamo/dynamo-global-router-codeowners
 /deploy/operator/internal/controller/lpx/                                                               @ai-dynamo/dynamo-lpx-codeowners
 /lib/frontend/llm/src/entrypoint/input.rs                                                               @ai-dynamo/dynamo-frontend-codeowners
 /lib/frontend/preprocessor/src/backend.rs                                                               @ai-dynamo/dynamo-runtime-codeowners
@@ -823,7 +824,7 @@ requirements.txt                                                                
 /deploy/operator/internal/webhook/**/*checkpoint*                                                       @ai-dynamo/dynamo-operator-codeowners @ai-dynamo/dynamo-gms-codeowners
 /deploy/operator/internal/webhook/**/*checkpoint*                                                       @ai-dynamo/dynamo-operator-codeowners @ai-dynamo/dynamo-gms-codeowners
 /lib/router/state-sync/src/load/worker_monitor.rs                                                       @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-epp-codeowners
-/.github/actions/build-deploy-component/action.yml                                                      @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-operator-codeowners @ai-dynamo/dynamo-gms-codeowners @ai-dynamo/dynamo-planner-codeowners
+/.github/actions/build-deploy-component/action.yml                                                      @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-operator-codeowners @ai-dynamo/dynamo-gms-codeowners @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-global-router-codeowners
 /.github/actions/check-deploy-component/action.yml                                                      @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-operator-codeowners @ai-dynamo/dynamo-gms-codeowners
 /components/src/dynamo/aisimulate/output/dgdr_run/                                                      @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-operator-codeowners
 /components/src/dynamo/common/backend/publisher.py                                                      @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-kv-memory-codeowners

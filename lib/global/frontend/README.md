@@ -358,7 +358,7 @@ for each family.
   pool frontend answers a request that is not streamed only when generation
   ends, so with failover on and more than one pool for the model, such a
   request's body is held for as long as it runs. The body limit is
-  `DYN_HTTP_BODY_LIMIT_MB` (overrides `DYN_MAX_REQUEST_SIZE_MB`, default 45 MiB), as for Dynamo's HTTP service.
+  `DYN_HTTP_BODY_LIMIT_MB` (overrides `DYN_MAX_REQUEST_SIZE_MB`, default 64 MiB), as for Dynamo's HTTP service.
 - A request to a pool whose connections time out rather than being refused
   waits up to `--connect-timeout-secs` (default 5) for each such pool it tries.
 - A client that disconnects closes its connection to the pool, which cancels

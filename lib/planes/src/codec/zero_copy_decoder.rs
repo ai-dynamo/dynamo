@@ -13,7 +13,7 @@ use super::{
     check_tcp_request_max_message_size, parse_tcp_request_frame_header, tcp_request_endpoint_len,
     tcp_request_header_size, tcp_request_headers_len,
 };
-use crate::get_tcp_max_message_size;
+use crate::tcp_receive_limit;
 use bytes::{Buf, Bytes, BytesMut};
 use dynamo_env_names::request_plane::DYN_TCP_SHRINK_MESSAGE_SIZE;
 use std::io;
@@ -28,7 +28,7 @@ static SHRINK_MESSAGE_SIZE: OnceLock<usize> = OnceLock::new();
 /// Get the shrink message size threshold.
 fn get_shrink_message_size() -> usize {
     *SHRINK_MESSAGE_SIZE.get_or_init(|| {
-        let max_size = get_tcp_max_message_size();
+        let max_size = tcp_receive_limit();
         // Check for environment variable override
         let env_result = std::env::var(DYN_TCP_SHRINK_MESSAGE_SIZE);
         let env_shrink_size = env_result.as_ref().ok().and_then(|s| {
@@ -127,7 +127,7 @@ impl ZeroCopyTcpDecoder {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             read_buffer: BytesMut::with_capacity(capacity),
-            max_message_size: get_tcp_max_message_size(),
+            max_message_size: tcp_receive_limit(),
             shrink_threshold: get_shrink_message_size(),
         }
     }

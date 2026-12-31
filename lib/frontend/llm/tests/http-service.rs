@@ -1889,6 +1889,80 @@ async fn test_model_ready_endpoint() {
     task.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn test_chat_post_uses_request_worker_counts() {
+    use dynamo_discovery::WorkerSet;
+    use dynamo_router_protocol::worker_type::WorkerType;
+    use std::time::Duration;
+
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .enable_chat_endpoints(true)
+        .build()
+        .unwrap();
+    let state = service.state_clone();
+    let (prefill_workers, prefill_rx) = tokio::sync::watch::channel(Vec::new());
+
+    let mut prefill_card = ModelDeploymentCard::with_name_only("pd");
+    prefill_card.worker_type = Some(WorkerType::Prefill);
+    prefill_card.needs = vec![vec![WorkerType::Decode]];
+    let mut prefill = WorkerSet::new("pd".into(), "prefill".into(), prefill_card);
+    prefill.set_instance_watcher(prefill_rx);
+    assert!(state.manager().add_worker_set("pd", "prefill", prefill));
+
+    let mut decode_card = ModelDeploymentCard::with_name_only("pd");
+    decode_card.worker_type = Some(WorkerType::Decode);
+    decode_card.needs = vec![vec![WorkerType::Prefill]];
+    let mut decode = WorkerSet::new("pd".into(), "decode".into(), decode_card);
+    decode.set_chat_engine(Arc::new(CounterEngine {}));
+    assert!(state.manager().add_worker_set("pd", "decode", decode));
+
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
+    wait_for_service_ready(port).await;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+    let chat = || async {
+        client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "pd",
+                "messages": [{"role": "user", "content": "hi"}],
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    let probe = || async {
+        client
+            .get(format!("{base}/v1/models/pd/ready"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+
+    assert_eq!(chat().await, StatusCode::SERVICE_UNAVAILABLE);
+    prefill_workers.send(vec![1]).unwrap();
+    assert_eq!(chat().await, StatusCode::OK);
+    assert_eq!(probe().await, StatusCode::OK);
+
+    // Discovery retains its last count for request selection when a watcher closes.
+    drop(prefill_workers);
+    assert_eq!(probe().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(chat().await, StatusCode::OK);
+
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+}
+
 /// Regression: exact-match precedence must hold for a *non-displayable* model
 /// whose ID ends in `/ready`. Such a model is absent from `model_display_names()`,
 /// so keying the exact-match check off the displayable set (the earlier bug)

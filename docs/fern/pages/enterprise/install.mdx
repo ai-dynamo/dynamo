@@ -26,6 +26,8 @@ docker pull nvcr.io/nvidia/ai-dynamo/dynamo-sidecar-enterprise:1.8.0
 docker pull nvcr.io/nvidia/ai-dynamo/kubernetes-operator-enterprise:1.8.0
 ```
 
+`nvcr.io/nvidia/ai-dynamo/dynamo-sidecar-enterprise:1.8.0` is commercially supported when paired with `nvcr.io/nvidia/ai-dynamo/vllm-runtime-enterprise:1.8.0` as the engine image.
+
 Kubernetes clusters that already pull from `nvcr.io` need no additional pull secret for the enterprise images. Air-gapped and internal-mirror installs should retag these into the internal registry using the same repository names and versions to keep the manifests portable.
 
 ## Platform Helm Chart

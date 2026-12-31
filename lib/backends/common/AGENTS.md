@@ -17,17 +17,9 @@ drives one of two engine traits, selected by request modality:
 
 A third trait is experimental and has no compatibility guarantee:
 
-- `ActionEngine` (`experimental::actions`) — robot action policies.
-  `generate` takes one bidirectional stream of opaque `ActionFrame`s per
-  client session and yields `ActionResponse`s; the engine owns the session
-  protocol. Only the direct-mode host (`direct.rs`) serves it: it dispatches
-  sessions in-process, with no adapter. The policy's card carries no routing
-  of its own, so the frontend's router mode applies, and discovery rejects an
-  action card under any mode except round-robin, random, and least-loaded: a
-  frontend that hosts one must refuse the other modes at startup. `dynamo.frontend`
-  does so by name, for `policy-scheduler` only; it does not check another engine
-  plugin's action engine (step 2 of
-  [`../plugins/AGENTS.md`](../plugins/AGENTS.md)). A `Worker` rejects one.
+- `FrameEngine` (`experimental::frames`) exchanges opaque frames in both directions.
+  The plugin owns the handshake. Only round-robin, random and least-loaded routing support
+  bidirectional dispatch.
 
 `Worker` registration honours `WorkerConfig.model_input`: `LLMEngine`
 requires `ModelInput::Tokens`; `RawEngine` requires `Text`/`Tensor`.
@@ -271,7 +263,7 @@ aggregates it when present. `usage(prompt, completion)` computes
   reaches the direct-mode host. The two hosts share the enum and each serves a subset: `Worker`
   serves `Llm` and `Raw` (it is built with `new`, `new_raw` or `from_kind`,
   and `run` and `run_with_drt` reject a kind it does not serve), and the
-  direct-mode host serves `Llm` and `Action`.
+  direct-mode host serves `Llm` and `Frames`.
   A host rejects a kind it does not serve as a configuration error
   (`validate_model_input`, `validate_direct_engine`), and the forwarders
   carry an arm for every kind. That is deliberate: one enum is the one
@@ -638,9 +630,9 @@ Also available: `testing::mock_context()` and
 | `snapshot_publisher.rs` | `SnapshotPublisher` — single push surface. `publish(dp_rank, ComponentSnapshot)` fans out inline to `ComponentGauges` and per-rank `WorkerMetricsPublisher`. |
 | `publisher.rs` | `setup_publishers` — constructs `KvEventPublisher`s + `SnapshotPublisher` from engine bindings; owned by `Worker` until shutdown. |
 | `worker.rs` | `Worker` — runtime lifecycle: create `DistributedRuntime`, register model (with `disaggregation_mode` adjustments), serve endpoint, orchestrate drain + cleanup. `WorkerConfig` and the public `EngineKind` live here. |
-| `direct.rs` | The direct-mode host, for a frontend that dials engines it does not run: `serve_direct_engines`, `DirectEngineFactory` (returns an `EngineBuild`), `DirectEngineSpec`, `DirectEngineOptions`, `DirectDispatch`. Probes each engine until it serves, registers it under its own instance id, dispatches its requests in-process, and withdraws it on `engine_lost`. The only host of `ActionEngine`. |
+| `direct.rs` | The direct-mode host, for a frontend that dials engines it does not run: `serve_direct_engines`, `DirectEngineFactory` (returns an `EngineBuild`), `DirectEngineSpec`, `DirectEngineOptions`, `DirectDispatch`. Probes each engine until it serves, registers it under its own instance id, dispatches its requests in-process, and withdraws it on `engine_lost`. The only host of `FrameEngine`. |
 | `plugins.rs`, `plugins/host.rs` | The engine plugin API: `EnginePluginRegistry` and the provider, factory and target types a plugin registers; `plugins::host` resolves an engine type and adapts its factory to the direct host. Layout and rules: [`../plugins/AGENTS.md`](../plugins/AGENTS.md). |
-| `experimental.rs`, `experimental/` | Experimental APIs with no compatibility guarantee. `experimental.rs` only declares the submodules, one file per API. `experimental/actions.rs` holds the `ActionEngine` trait and re-exports its frame types. |
+| `experimental.rs`, `experimental/` | Experimental APIs with no compatibility guarantee. `experimental.rs` only declares the submodules, one file per API. `experimental/frames.rs` holds the `FrameEngine` trait and re-exports its frame types. |
 | `adapter.rs` | `EngineAdapter` — bridges `LLMEngine` to `AsyncEngine` (token telemetry, disagg first-token, debug validator). `RawEngineAdapter` — bridges `RawEngine` to `AsyncEngine` (JSON passthrough, cancellation monitor; no token telemetry/disagg). `JsonProbeAdapter` — JSON health-check wrapper for the LLM path (the raw path is already JSON-shaped). |
 | `run.rs` | `pub fn run(engine, config)` (LLM) and `pub fn run_raw(engine, config)` (raw media) — entry points used by per-backend `main.rs`. Non-generic. |
 | `structural_tag.rs` | `StructuralTagFlag` (the `--dyn-structural-tag` value, which an engine plugin's parameters also deserialize by the flag's rules), its parser, and `resolve_structural_tag`. |

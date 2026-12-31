@@ -20,7 +20,7 @@ use tonic::transport::{Channel, Endpoint};
 use crate::error::{cannot_connect, invalid_argument};
 use crate::transport::{GrpcEndpoint, GrpcTransportConfig};
 
-pub const DEFAULT_MAX_GRPC_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
+pub use dynamo_runtime::config::env_config::DEFAULT_MAX_MESSAGE_SIZE as DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 const RETRY_LOG_INTERVAL: Duration = Duration::from_secs(30);
 /// The `:authority` of requests over a Unix socket, which has no host of its
 /// own. gRPC sends `localhost`; tonic would otherwise send a placeholder.

@@ -144,15 +144,22 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
 
 <ParamField path="DYN_MAX_REQUEST_SIZE_MB" type="integer">
   Set a common limit in MiB for HTTP bodies, TCP frames, KServe gRPC messages
-  and sidecar engine messages. KServe applies it to both requests and responses.
+  and sidecar engine messages. An explicit value also limits KServe responses.
+  Without an override, KServe uses tonic's default response limit. Velo
+  carries responses only and does not use this setting. External inference
+  servers enforce their own receive limits.
   Each hop measures its own serialized size.
   Set the same positive integer on all frontends and workers, including sidecars.
   For example, set `DYN_MAX_REQUEST_SIZE_MB=128` across the deployment and
   `DYN_HTTP_BODY_LIMIT_MB=32` on the frontend to cap HTTP uploads at 32 MiB.
-  Explicit HTTP and TCP settings take precedence, even when smaller.
+  Explicit HTTP, TCP and sidecar gRPC settings take precedence, even when smaller.
+  If a request passes KServe but exceeds the TCP frame limit, the gRPC client
+  receives `OUT_OF_RANGE` when Dynamo rejects the frame.
 
-  If unset or invalid, HTTP keeps its 45 MiB default, TCP 32 MiB and sidecars
-  64 MiB. KServe keeps tonic's 4 MiB receive limit and its default send behavior.
+  If unset or invalid, HTTP, KServe, sidecars and TCP receivers default to
+  64 MiB. TCP senders keep a 32 MiB default for compatibility with older workers.
+  Both `DYN_MAX_REQUEST_SIZE_MB` and `DYN_TCP_MAX_MESSAGE_SIZE` change the TCP
+  send and receive limits. Update all workers before raising the frontend limit.
   The inline media limit (`DYN_MM_MAX_DATA_URL_MB`) applies separately.
 </ParamField>
 
@@ -163,8 +170,8 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
   `--grpc-max-message-size-bytes` takes precedence over both settings.
 </ParamField>
 
-<ParamField path="DYN_TCP_MAX_MESSAGE_SIZE" type="integer" default="33554432">
-  Maximum serialized TCP request-plane frame size in bytes (default 32 MiB), including the endpoint path and headers. This limit is independent of the HTTP ingress body limit. A chat-completions body can pass the HTTP check and still exceed the TCP limit after serialization. Inline data URLs are sent once in the multi-modal payload. Raise the TCP limit when workers must accept larger inline media frames.
+<ParamField path="DYN_TCP_MAX_MESSAGE_SIZE" type="integer">
+  Maximum serialized TCP request-plane frame size in bytes, including the endpoint path and headers. Overrides `DYN_MAX_REQUEST_SIZE_MB` for both directions. Defaults to 32 MiB for sending and 64 MiB for receiving. This limit is independent of the HTTP ingress body limit. A chat-completions body can pass the HTTP check and still exceed the TCP limit after serialization. Inline data URLs are sent once in the multi-modal payload. Raise the TCP limit when workers must accept larger inline media frames.
 
   Set the same value on every frontend and worker. The frontend returns HTTP 413 before sending a frame that exceeds its own limit. If a worker has a lower limit, it discards the oversized frame, sends a size rejection, and keeps the connection open. Requests behind that frame wait while the worker drains it.
 
