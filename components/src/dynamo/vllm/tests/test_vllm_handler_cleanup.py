@@ -13,6 +13,7 @@ from dynamo.vllm.handlers import (
     EmbeddingWorkerHandler,
     PrefillWorkerHandler,
 )
+from dynamo.vllm.transcription_handler import TranscriptionWorkerHandler
 
 pytestmark = [
     pytest.mark.unit,
@@ -24,7 +25,13 @@ pytestmark = [
 
 
 @pytest.mark.parametrize(
-    "handler_type", [DecodeWorkerHandler, PrefillWorkerHandler, EmbeddingWorkerHandler]
+    "handler_type",
+    [
+        DecodeWorkerHandler,
+        PrefillWorkerHandler,
+        EmbeddingWorkerHandler,
+        TranscriptionWorkerHandler,
+    ],
 )
 def test_cleanup_stops_monitor_without_shutting_down_engine(handler_type):
     handler = object.__new__(handler_type)
@@ -37,7 +44,7 @@ def test_cleanup_stops_monitor_without_shutting_down_engine(handler_type):
 
     handler.cleanup()
     handler.engine_monitor.stop.assert_called_once_with()
-    if handler_type is not EmbeddingWorkerHandler:
+    if handler_type in (DecodeWorkerHandler, PrefillWorkerHandler):
         handler.temp_dirs[0].cleanup.assert_called_once_with()
     handler.cleanup()
 
