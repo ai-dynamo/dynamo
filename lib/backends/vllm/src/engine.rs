@@ -76,9 +76,8 @@ pub struct VllmEngineOptions {
     /// metadata. It includes tensor, pipeline, prefill-context, and data
     /// parallelism.
     pub rl_world_size: Option<NonZeroU32>,
-    /// KV hash lookahead to register for vLLM versions that do not report it
-    /// in gRPC metadata (before 0.36). vLLM's reported value wins when it has
-    /// one.
+    /// KV hash lookahead to register when vLLM does not report one in gRPC
+    /// metadata (before 0.36). A value vLLM reports wins.
     pub hash_lookahead_tokens: Option<u32>,
     /// An explicit structural-tag setting. When unset, structural tags are on
     /// for vLLM versions that compile them.

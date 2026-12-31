@@ -410,9 +410,8 @@ fn parse_proto_version(version: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(version)
 }
 
-/// Where the registered KV hash lookahead comes from. Under EAGLE, EAGLE3 and MTP with prefix
-/// caching, vLLM hashes each stored block over `block_size + L` tokens, and the router must hash
-/// prompts with the same `L` to match them.
+/// Where the KV hash lookahead `L` comes from. With speculative decoding and prefix
+/// caching, vLLM hashes blocks over `block_size + L` tokens; the router must use the same `L`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HashLookahead {
     /// vLLM reported `L`, and no different value was configured.
