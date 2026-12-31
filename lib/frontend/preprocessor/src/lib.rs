@@ -5687,18 +5687,24 @@ impl OpenAIPreprocessor {
     /// So the sequence this stage holds is shorter than the engine's, and its token
     /// positions do not line up with the generated ids.
     ///
-    /// A custom modality part is counted even though [`MultimodalContentPart::media_info`]
-    /// reports `Ok(None)` for it: it has no URL to decode here, but a custom encoder
-    /// still expands its placeholder in the engine, which is the mismatch this guards.
+    /// A custom modality part is counted even though
+    /// [`MultimodalContentPart::media_content_type`] reports `None` for it: it has no
+    /// URL to decode here, but a custom encoder still expands its placeholder in the
+    /// engine, which is the mismatch this guards.
+    ///
+    /// Classify with [`MultimodalContentPart::media_content_type`], never
+    /// [`MultimodalContentPart::media_info`]. The two agree on every arm, but
+    /// `media_info` builds and parses a `data:` URL for an `input_audio` part, so it
+    /// would allocate and scan the whole base64 payload just to answer yes/no -- work
+    /// the media gathering path then repeats.
     pub(crate) fn request_has_media<R: OAIChatLikeRequest>(request: &R) -> bool {
         let Some(messages) = request.typed_messages() else {
             return false;
         };
         messages.iter().any(|message| {
             multimodal_content_parts(message).is_some_and(|mut parts| {
-                parts.any(|part| {
-                    part.custom_part().is_some() || !matches!(part.media_info(), Ok(None))
-                })
+                parts
+                    .any(|part| part.custom_part().is_some() || part.media_content_type().is_some())
             })
         })
     }
@@ -5766,20 +5772,26 @@ impl OpenAIPreprocessor {
             .and_then(|nvext| nvext.extra_fields.as_ref())
             .is_some_and(|fields| fields.iter().any(|field| field == "prompt_token_ids"));
         // The two spellings read the same capture but accept different sequences.
-        // The nvext one keeps reporting what this stage rendered, as it always
-        // has, placeholders unexpanded. `return_token_ids` promises the prompt the
-        // engine ran, so it may only be served from an engine-exact capture; for a
-        // media request the engine reports it instead (see
-        // `wants_engine_prompt_token_ids`), and the field is omitted when no engine
-        // does. Marking the capture rather than deciding per reader is what keeps
-        // asking for BOTH spellings from serving the unexpanded sequence under the
-        // new name.
+        // The nvext one reports what this stage rendered, placeholders unexpanded.
+        // `return_token_ids` promises the prompt the engine ran, so it is served
+        // only from an engine-exact capture; otherwise the engine reports it (see
+        // [`Self::wants_engine_prompt_token_ids`]) and the field is omitted if none
+        // does. Marking the capture rather than deciding per reader is what stops a
+        // request asking for BOTH from serving the rendered sequence under the
+        // engine-exact name.
+        let return_token_ids_requested = request.wants_prompt_token_ids();
+        // Opt-out traffic leaves before the media scan below. Nothing downstream
+        // reads the capture for such a request, and `request_has_media` walks every
+        // content part of every message.
+        if !nvext_requested && !return_token_ids_requested {
+            return;
+        }
+        let Some(tracker) = tracker else {
+            return;
+        };
         let engine_exact =
             !Self::request_has_media(request) && !Self::backend_truncates_prompt(token_budget);
-        let return_token_ids_requested = request.wants_prompt_token_ids() && engine_exact;
-        if (nvext_requested || return_token_ids_requested)
-            && let Some(tracker) = tracker
-        {
+        if nvext_requested || engine_exact {
             tracker.set_prompt_token_ids(token_ids.to_vec(), engine_exact);
         }
     }
@@ -16892,7 +16904,7 @@ mod tests {
         );
     }
 
-    /// A custom modality part has no URL for `media_info` to describe, but a
+    /// A custom modality part has no content type of its own, but a
     /// custom encoder still expands its placeholder in the engine. Counting it
     /// is what keeps the root field from reporting the unexpanded prompt.
     #[test]
@@ -16910,6 +16922,31 @@ mod tests {
 
         let tracker = RequestTracker::new();
         OpenAIPreprocessor::capture_prompt_token_ids(&request, Some(&tracker), &[401, 402], None);
+        assert!(tracker.engine_exact_prompt_token_ids().is_none());
+    }
+
+    /// An inline `input_audio` part carries its payload as base64 instead of a
+    /// URL, which makes it the one arm where classifying by content type rather
+    /// than by decoding the part could quietly stop counting as media. It is
+    /// still media, so the engine is still the one asked for the prompt.
+    #[test]
+    fn capture_prompt_token_ids_counts_inline_input_audio_as_media() {
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "transcribe this"},
+                {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+            ]}],
+            "return_token_ids": true
+        }))
+        .unwrap();
+        assert!(OpenAIPreprocessor::request_has_media(&request));
+        assert!(OpenAIPreprocessor::wants_engine_prompt_token_ids(
+            &request, None
+        ));
+
+        let tracker = RequestTracker::new();
+        OpenAIPreprocessor::capture_prompt_token_ids(&request, Some(&tracker), &[501, 502], None);
         assert!(tracker.engine_exact_prompt_token_ids().is_none());
     }
 

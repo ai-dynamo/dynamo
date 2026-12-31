@@ -730,12 +730,15 @@ pub struct OutputOptions {
     /// frontend can serve vLLM's `return_token_ids` root field for a request
     /// whose prompt the frontend cannot reconstruct.
     ///
-    /// Only a multimodal prompt needs this: the frontend renders ONE
-    /// placeholder token per medium and the engine's input processor expands
-    /// each into its full feature span, so only the engine knows the sequence
-    /// that was run. The reply rides `engine_data.engine_prompt_token_ids`,
-    /// which is Dynamo-internal and never reaches a client that did not ask
-    /// for the field.
+    /// Two cases need it, so a worker must not gate its report on media
+    /// alone. A multimodal prompt: the frontend renders ONE placeholder token
+    /// per medium and the engine's input processor expands each into its full
+    /// feature span. A prompt the engine truncates: a backend that turns off
+    /// prompt-overflow rejection cuts the sequence after the frontend handed
+    /// it over, which reaches plain-text requests and `/v1/completions` too.
+    /// Either way only the engine knows what was run. The reply rides
+    /// `engine_data.engine_prompt_token_ids`, which is Dynamo-internal and
+    /// never reaches a client that did not ask for the field.
     ///
     /// Omitted by older frontends, and ignored by engines that do not
     /// implement it -- both degrade to omitting the response field rather
