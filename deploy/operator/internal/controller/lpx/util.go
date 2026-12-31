@@ -163,7 +163,7 @@ func scalePodCliques(ctx context.Context, cl client.Client, pcsg *grovev1alpha1.
 	for index := range pcsg.Spec.Replicas {
 		name := grovecommon.GeneratePodCliqueName(grovecommon.ResourceNameReplica{Name: pcsg.Name, Replica: int(index)}, templateName)
 		pclq := pclqs[name]
-		if pclq == nil || hasCyborgPlacement(pclq) || pclq.Spec.Replicas == replicas {
+		if pclq == nil || dynamo.HasLPXCyborgPlacement(pclq) || pclq.Spec.Replicas == replicas {
 			continue
 		}
 

@@ -147,7 +147,7 @@ func TestLPXPublicationFailureReachesDGDThroughSetup(t *testing.T) {
 	require.NoError(t, env.Client().Create(t.Context(), quota))
 	quota.Status = corev1.ResourceQuotaStatus{Hard: quota.Spec.Hard.DeepCopy(), Used: corev1.ResourceList{quotaResource: resource.MustParse("0")}}
 	require.NoError(t, env.Client().Status().Update(t.Context(), quota))
-	t.Log("Hold all eight ModelExpress workers in open download streams")
+	t.Log("Use all eight ModelExpress download slots")
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	server := grpc.NewServer()

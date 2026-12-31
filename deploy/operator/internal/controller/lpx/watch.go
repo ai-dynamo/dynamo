@@ -56,11 +56,12 @@ func (r *graphReconciler) setupWithManager(mgr ctrl.Manager) error {
 	}
 
 	if r.config.Infrastructure.ModelExpressURL != "" {
-		r.modelExpress = newModelExpressQueue()
+		r.modelExpress = newModelPreparations()
 		if err := mgr.Add(r.modelExpress); err != nil {
-			return fmt.Errorf("register LPX ModelExpress queue: %w", err)
+			return fmt.Errorf("register LPX model preparation: %w", err)
 		}
-		ctrlBuilder.WatchesRawSource(source.Channel(r.modelExpress.completed, &handler.EnqueueRequestForObject{}))
+		ctrlBuilder.WithOptions(r.modelExpress.controllerOptions(mgr)).
+			WatchesRawSource(source.Channel(r.modelExpress.completed, &handler.EnqueueRequestForObject{}))
 	}
 
 	// Do not add ResourceClaim, ResourceClaimTemplate or DeviceClass watches for Cyborg GPU
@@ -78,7 +79,7 @@ func (r *graphReconciler) setupWithManager(mgr ctrl.Manager) error {
 		Watches(&grovev1alpha1.PodCliqueScalingGroup{}, handler.EnqueueRequestsFromMapFunc(mapChildToLPXGraphDeployment), builder.WithPredicates(podCliqueScalingGroupPredicate())).
 		Watches(&lpxv1alpha1.LPUPipelineRequest{}, handler.EnqueueRequestsFromMapFunc(mapChildToLPXGraphDeployment)).
 		// Fabric-pod placement pins each Cyborg Pod that Grove creates.
-		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(mapChildToLPXGraphDeployment), builder.WithPredicates(predicate.NewPredicateFuncs(hasCyborgPlacement))).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(mapChildToLPXGraphDeployment), builder.WithPredicates(predicate.NewPredicateFuncs(dynamo.HasLPXCyborgPlacement))).
 		Complete(r)
 }
 
@@ -217,13 +218,4 @@ func podCliqueScalingGroupPredicate() predicate.Funcs {
 		},
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
-}
-
-// hasCyborgPlacement selects the Cyborg PodCliques, and their Pods, that this
-// controller places by fabric pod. Grove copies the label and the annotations of
-// the PodClique template to the PodClique and to its Pods. A label that an
-// earlier operator version let a user set on a different role selects nothing.
-func hasCyborgPlacement(obj client.Object) bool {
-	return obj.GetLabels()[cyborgPlacementLabel] == cyborgPlacementPerFabricPod &&
-		obj.GetAnnotations()[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleCyborgWorker
 }

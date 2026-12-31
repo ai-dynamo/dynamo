@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
 	grovecommon "github.com/ai-dynamo/grove/operator/api/common"
@@ -34,10 +35,10 @@ const (
 	// the user documentation: it needs a Grove that keeps the scheduling gates of a
 	// Pod template (ai-dynamo/grove#1019).
 	cyborgPlacementAnnotation   = "lpx.nvidia.com/cyborg-placement"
-	cyborgPlacementPerFabricPod = "per-fabric-pod"
+	cyborgPlacementPerFabricPod = dynamo.LPXCyborgPlacementPerFabricPod
 	// cyborgPlacementLabel is on the Cyborg PodCliques and Pods that this controller
 	// places. Its value is the placement mode.
-	cyborgPlacementLabel = "lpx.nvidia.com/cyborg-placement"
+	cyborgPlacementLabel = dynamo.LPXCyborgPlacementLabel
 	// cyborgPlacementGate is the scheduling gate that holds a placed Cyborg Pod until
 	// its pin. It is in the Cyborg Pod template, and Grove must copy the gates of a
 	// template to the Pods that it creates. A Pod without the gate gets no placement.
@@ -122,7 +123,7 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 	pclqs map[string]*grovev1alpha1.PodClique,
 	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
 ) (refused, err error) {
-	if !slices.ContainsFunc(slices.Collect(maps.Values(pclqs)), func(clique *grovev1alpha1.PodClique) bool { return hasCyborgPlacement(clique) }) {
+	if !slices.ContainsFunc(slices.Collect(maps.Values(pclqs)), func(clique *grovev1alpha1.PodClique) bool { return dynamo.HasLPXCyborgPlacement(clique) }) {
 		return nil, nil
 	}
 
@@ -142,7 +143,7 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 			}
 			for replica := range pcsg.Spec.Replicas {
 				clique := pclqs[grovecommon.GeneratePodCliqueName(grovecommon.ResourceNameReplica{Name: pcsg.Name, Replica: int(replica)}, template.Name)]
-				if clique == nil || !hasCyborgPlacement(clique) {
+				if clique == nil || !dynamo.HasLPXCyborgPlacement(clique) {
 					continue
 				}
 

@@ -5,7 +5,6 @@ package lpx
 
 import (
 	"context"
-	"errors"
 	"net/url"
 	"slices"
 	"sync"
@@ -15,16 +14,16 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/controller/priorityqueue"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 )
 
-const modelExpressWorkers = 8
-
-var errModelExpressPending = errors.New("waiting for ModelExpress")
-
-type modelExpressQueue struct {
-	work      workqueue.TypedRateLimitingInterface[client.ObjectKey]
+type modelPreparations struct {
+	running   sync.WaitGroup
 	completed chan event.GenericEvent
 	mu        sync.Mutex
 	graphs    map[client.ObjectKey]*modelExpressTask
@@ -35,26 +34,31 @@ type modelExpressTask struct {
 	generation       int64
 	revision, builds string
 	adopt            bool
-	run              func(context.Context) *modelPreparation
 	cancel           context.CancelFunc
+	retrying         bool
 	result           *modelPreparation
 	failure          string
 }
 
 type modelPreparation struct {
-	models, checkpoints            downloadResult
-	workloads                      []*lpx.Workload
-	manifestErr                    error
-	hybridDigest, checkpointDigest string
+	models, checkpoints downloadResult
+	manifestErr         error
+	preparedWorkloads
 }
 
-// Prepare all inputs in one worker. Only the graph reconciler renders or publishes.
-func (r *graphReconciler) prepareModels(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, builds []url.URL, adopt bool) *modelPreparation {
+type preparedWorkloads struct {
+	workloads                                   []*lpx.Workload
+	buildDigest, hybridDigest, checkpointDigest string
+}
+
+// Only the graph reconciler renders or publishes the prepared workloads.
+func (r *graphReconciler) prepareModels(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, builds []url.URL, digest string, adopt bool) *modelPreparation {
 	result := &modelPreparation{models: r.downloadModels(ctx, deployment, builds)}
 	if !result.models.complete() {
 		return result
 	}
 
+	result.buildDigest = digest
 	result.workloads, result.manifestErr = r.resolveWorkloads(ctx, deployment, dgd)
 	if result.manifestErr != nil {
 		return result
@@ -69,128 +73,133 @@ func (r *graphReconciler) prepareModels(ctx context.Context, deployment *v1alpha
 	return result
 }
 
-func newModelExpressQueue() *modelExpressQueue {
-	return &modelExpressQueue{
-		work: workqueue.NewTypedRateLimitingQueueWithConfig(workqueue.DefaultTypedControllerRateLimiter[client.ObjectKey](),
-			workqueue.TypedRateLimitingQueueConfig[client.ObjectKey]{Name: "lpx-modelexpress"}),
+func newModelPreparations() *modelPreparations {
+	return &modelPreparations{
 		completed: make(chan event.GenericEvent),
 		graphs:    make(map[client.ObjectKey]*modelExpressTask),
 	}
 }
 
-// A local LPU-only graph cannot need a remote checkpoint. Keep it independent
-// of the queue even if all workers are waiting on open streams.
-func (r *graphReconciler) queuePreparation(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, builds []url.URL, digest string, adopt bool) *modelPreparation {
-	q := r.modelExpress
-	if q == nil || len(builds) == 0 && (!adopt || !slices.ContainsFunc(dgd.Spec.Components, func(c v1beta1.DynamoComponentDeploymentSharedSpec) bool {
+func (r *graphReconciler) startPreparation(
+	ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment,
+	builds []url.URL, digest string, adopt bool,
+) *modelPreparation {
+	// Local LPU-only graphs cannot require remote checkpoints.
+	p := r.modelExpress
+	if p == nil || len(builds) == 0 && (!adopt || !slices.ContainsFunc(dgd.Spec.Components, func(c v1beta1.DynamoComponentDeploymentSharedSpec) bool {
 		return c.LPX != nil && c.ComponentRole(v1beta1.ComponentRoleLPXConductor) != nil
 	})) {
-		return r.prepareModels(ctx, deployment, dgd, builds, adopt)
+		return r.prepareModels(ctx, deployment, dgd, builds, digest, adopt)
 	}
 
 	key := client.ObjectKeyFromObject(deployment)
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	task := q.graphs[key]
-	if task != nil && (task.uid != deployment.UID || task.generation != deployment.Generation ||
-		task.revision != deployment.Spec.InputRevision || task.builds != digest || task.adopt != adopt) {
-		q.forget(key)
-		task = nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.graphs == nil {
+		return nil // The manager is stopping.
 	}
-	if task != nil && (task.run != nil || task.result != nil) {
+
+	task := p.graphs[key]
+	if task == nil || task.uid != deployment.UID || task.generation != deployment.Generation ||
+		task.revision != deployment.Spec.InputRevision || task.builds != digest || task.adopt != adopt {
+		if task != nil && task.cancel != nil {
+			task.cancel()
+		}
+		task = &modelExpressTask{uid: deployment.UID, generation: deployment.Generation, revision: deployment.Spec.InputRevision, builds: digest, adopt: adopt}
+		p.graphs[key] = task
+	}
+	if task.cancel != nil {
 		return task.result
 	}
 
-	// The worker outlives this reconciliation. Its confirmations must not
-	// alias a status update from this or a later health check.
+	// Preparation outlives this pass. It owns its status snapshot until the
+	// graph consumes the result, changes inputs, or the manager shuts down.
 	input := deployment.DeepCopy()
-	retry := task != nil
-	if task == nil {
-		task = &modelExpressTask{uid: deployment.UID, generation: deployment.Generation, revision: deployment.Spec.InputRevision, builds: digest, adopt: adopt}
-		q.graphs[key] = task
-	}
-	task.run = func(ctx context.Context) *modelPreparation {
-		return r.prepareModels(ctx, input, dgd, builds, adopt)
-	}
-	if retry {
-		q.work.AddRateLimited(key)
-	} else {
-		q.work.Add(key)
-	}
-	return nil
-}
-
-// Caller holds mu.
-func (q *modelExpressQueue) forget(key client.ObjectKey) {
-	if task := q.graphs[key]; task != nil && task.cancel != nil {
-		task.cancel()
-	}
-	delete(q.graphs, key)
-	q.work.Forget(key)
-}
-
-func (q *modelExpressQueue) finish(key client.ObjectKey, retry bool, failure string) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if task := q.graphs[key]; task != nil && retry && task.result != nil {
-		// Health checks can reset the graph controller's backoff between attempts.
-		task.result = nil
-		task.failure = failure
-		return
-	}
-	q.forget(key)
-}
-
-func (q *modelExpressQueue) failure(key client.ObjectKey) string {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.graphs[key].failure
-}
-
-func (q *modelExpressQueue) Start(ctx context.Context) error {
-	var workers sync.WaitGroup
-	for range modelExpressWorkers {
-		workers.Go(func() {
-			for {
-				key, stopped := q.work.Get()
-				if stopped {
-					return
-				}
-				q.process(ctx, key)
-				q.work.Done(key)
-			}
-		})
-	}
-	<-ctx.Done()
-	q.work.ShutDown()
-	workers.Wait()
-	return nil
-}
-
-func (q *modelExpressQueue) process(ctx context.Context, key client.ObjectKey) {
-	q.mu.Lock()
-	task := q.graphs[key]
-	if task == nil || task.run == nil {
-		q.mu.Unlock()
-		return
-	}
-	runCtx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	task.cancel = cancel
-	q.mu.Unlock()
-	defer cancel()
+	p.running.Go(func() {
+		defer cancel()
+		result := r.prepareModels(runCtx, input, dgd, builds, digest, adopt)
+		p.mu.Lock()
+		if runCtx.Err() != nil {
+			p.mu.Unlock()
+			return
+		}
+		task.result = result
+		p.mu.Unlock()
 
-	result := task.run(runCtx)
-	q.mu.Lock()
-	if runCtx.Err() != nil || q.graphs[key] != task {
-		q.mu.Unlock()
-		return
-	}
-	task.result, task.run = result, nil
-	q.mu.Unlock()
+		obj := &v1alpha1.LPXGraphDeployment{Namespace: key.Namespace, Name: key.Name}
+		select {
+		case p.completed <- event.GenericEvent{Object: obj}:
+		case <-runCtx.Done():
+		}
+	})
+	return nil
+}
 
-	obj := &v1alpha1.LPXGraphDeployment{Namespace: key.Namespace, Name: key.Name}
-	select {
-	case q.completed <- event.GenericEvent{Object: obj}:
-	case <-ctx.Done():
+func (p *modelPreparations) finish(key client.ObjectKey, retry bool, failure string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	task := p.graphs[key]
+	if task != nil && task.cancel != nil {
+		task.cancel()
+		if retry && task.result != nil {
+			task.retrying = true
+			task.result, task.cancel, task.failure = nil, nil, failure
+			return
+		}
 	}
+	delete(p.graphs, key)
+}
+
+func (p *modelPreparations) failure(key client.ObjectKey) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if task := p.graphs[key]; task != nil {
+		return task.failure
+	}
+	return ""
+}
+
+func (p *modelPreparations) Start(ctx context.Context) error {
+	<-ctx.Done()
+	p.mu.Lock()
+	for _, task := range p.graphs {
+		if task.cancel != nil {
+			task.cancel()
+		}
+	}
+	p.graphs = nil
+	p.mu.Unlock()
+	p.running.Wait()
+	return nil
+}
+
+// A health check or the pass that starts a retry returns success while its
+// preparation is still pending. Preserve the controller's failure count until
+// it consumes the result. The controller alone schedules retries.
+type preparationBackoff struct {
+	workqueue.TypedRateLimiter[ctrl.Request]
+	tasks *modelPreparations
+}
+
+func (b preparationBackoff) Forget(req ctrl.Request) {
+	b.tasks.mu.Lock()
+	defer b.tasks.mu.Unlock()
+	if task := b.tasks.graphs[req.NamespacedName]; task == nil || !task.retrying {
+		b.TypedRateLimiter.Forget(req)
+	}
+}
+
+func (p *modelPreparations) controllerOptions(mgr ctrl.Manager) controller.Options {
+	return controller.Options{NewQueue: func(name string, limiter workqueue.TypedRateLimiter[ctrl.Request]) workqueue.TypedRateLimitingInterface[ctrl.Request] {
+		backoff := preparationBackoff{limiter, p}
+		if !ptr.Deref(mgr.GetControllerOptions().UsePriorityQueue, true) {
+			return workqueue.NewTypedRateLimitingQueueWithConfig[ctrl.Request](backoff, workqueue.TypedRateLimitingQueueConfig[ctrl.Request]{Name: name})
+		}
+		return priorityqueue.New(name, func(opts *priorityqueue.Opts[ctrl.Request]) {
+			opts.Log = mgr.GetLogger().WithValues("controller", name)
+			opts.RateLimiter = backoff
+		})
+	}}
 }

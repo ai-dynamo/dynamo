@@ -3220,19 +3220,21 @@ func TestModelExpressRefreshRequiresPublishedRevision(t *testing.T) {
 }
 
 func TestModelDownloadPartialRecovery(t *testing.T) {
-	t.Log("Retry a missing draft build while the target is still downloading")
+	t.Log("Retry the second build while the first is still downloading")
 	const draft, target = "gs://bucket/draft", "gs://bucket/target"
 	dgd := loadTestSpecDecodeDGD(t)
 	dgd.Spec.Components[0].LPX.BuildID, dgd.Spec.Components[1].LPX.BuildID = target, draft
 	child := newLPXTestDeployment(t, dgd)
-	missing := errors.New("draft missing")
-	registry := newModelDownloadRegistry(t, nil, map[string]error{draft: missing})
+	missing := errors.New("target missing")
+	registry := newModelDownloadRegistry(t, nil, map[string]error{target: missing})
 	r := newLPXTestReconciler(t, registry, child, dgd)
 	checkLPXReconcile(t, r, child, missing, v1alpha1.LPXReadyReasonFailed)
 	registry.err = nil
-	registry.ready = map[string]bool{draft: true}
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
-	require.Equal(t, []string{draft}, child.Status.ModelDownload.Builds)
+	require.Contains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, missing.Error())
+	registry.ready = map[string]bool{target: true}
+	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
+	require.Equal(t, []string{target}, child.Status.ModelDownload.Builds)
 	require.Equal(t, modelDownloadPendingMessage, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message)
 	require.Nil(t, meta.FindStatusCondition(child.Status.Conditions, downloadFailedCondition))
 }

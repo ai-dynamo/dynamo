@@ -337,23 +337,25 @@ SPDX-License-Identifier: Apache-2.0
   Reuse fresh successful observations by build URL across revisions, without
   renewing `LastCheckedAt`. Check new or expired builds.
 - Check live Grove and pipeline health before using ModelExpress results.
-  Use one worker task per graph for build downloads, manifest reads, workload
-  resolution and checkpoint downloads. Wake the graph once. Retain results
-  for the same child and inputs only, including across status write conflicts.
-  Keep Kubernetes writes on the graph worker. Match the
+  Use one preparation goroutine per active graph. Share eight download slots
+  across builds and checkpoints. Limit remote manifest reads to two concurrent
+  calls. Release each slot when its call ends. Wake the graph once. Retain
+  results for the same child and inputs only, including across status write
+  conflicts. Apply ModelExpress status before passing confirmed workloads to
+  the graph reconciler. Keep Kubernetes writes on the graph worker. Match the
   input revision and digests of build URLs and checkpoint keys on the owned PCS.
   Record the hybrid checkpoints available for adoption from the same snapshot.
   Checkpoint transfers can precede render validation. Check the resolved keys
   and validate the rendered workload before publication.
   Only a successful PCS write confirms publication. Download status can describe
   a replacement. A pending or failed refresh blocks publication.
-  Keep live readiness, warn the DGD on failure and use the queue's rate
-  limiter across graph wakeups.
+  Keep live readiness and warn the DGD on failure. Use the graph controller's
+  retry backoff. A health check during preparation must preserve that backoff.
   Set `ModelExpressRefreshFailed` to false on recovery.
 - Keep download streams open until a terminal result or cancellation. Cancel
-  obsolete tasks and stop all workers on shutdown. Warn the owning DGD after
-  saving each failed download attempt. Keep the last error in the Pending
-  message until the download succeeds or the selected inputs change.
+  obsolete tasks and stop all preparation goroutines on shutdown. Warn the
+  owning DGD after saving each failed download attempt for new inputs. Keep
+  the last error in the Pending message until that input succeeds or changes.
 - Each build supplies nonempty `lpuUnits`. Runtimes read placement from the
   build, so the operator does not create runtime ConfigMaps.
 

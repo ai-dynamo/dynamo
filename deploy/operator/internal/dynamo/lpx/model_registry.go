@@ -19,6 +19,7 @@ import (
 	"time"
 
 	modelpb "github.com/ai-dynamo/modelexpress/modelexpress_client/go/gen/modelexpress/model"
+	"golang.org/x/sync/semaphore"
 )
 
 var (
@@ -36,6 +37,9 @@ const (
 type defaultModelRegistry struct {
 	registryURL *url.URL
 	mxClient    modelpb.ModelServiceClient
+
+	// A blocked transfer must not prevent reads for already confirmed builds.
+	downloads, manifests *semaphore.Weighted
 }
 
 // ModelRegistry resolves build references, acquires their compiler metadata,
@@ -69,6 +73,8 @@ func NewModelRegistry(modelRegistryURL string, mxClient modelpb.ModelServiceClie
 	return &defaultModelRegistry{
 		registryURL: registryURL,
 		mxClient:    mxClient,
+		downloads:   semaphore.NewWeighted(8),
+		manifests:   semaphore.NewWeighted(2),
 	}, nil
 }
 
@@ -135,6 +141,11 @@ func (r *defaultModelRegistry) ensureModelExpressDownload(
 	ctx context.Context,
 	request *modelpb.ModelDownloadRequest,
 ) (bool, *modelpb.ModelStatusUpdate, error) {
+	if err := r.downloads.Acquire(ctx, 1); err != nil {
+		return false, nil, err
+	}
+	defer r.downloads.Release(1)
+
 	rpcCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -258,6 +269,15 @@ func (r *defaultModelRegistry) readBuildFileBounded(
 	relativePath string,
 	maxBytes int,
 ) ([]byte, error) {
+	if buildURL.Scheme == BuildSchemeGCS && r.mxClient != nil {
+		if err := r.manifests.Acquire(ctx, 1); err != nil {
+			return nil, err
+		}
+		defer r.manifests.Release(1)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, buildSnapshotTimeout)
+	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -393,13 +413,10 @@ const (
 // AcquireBuild reads and validates the immutable compiler manifest once.
 // The receiver must be non-nil and is not mutated. Payload files are not inspected.
 func (r *defaultModelRegistry) AcquireBuild(ctx context.Context, id string) (*Build, error) {
-	ctx, cancel := context.WithTimeout(ctx, buildSnapshotTimeout)
-	defer cancel()
 	refURL, err := r.BuildURL(id)
 	if err != nil {
 		return nil, err
 	}
-
 	manifestData, err := r.readBuildFileBounded(ctx, refURL, gbuildDeploymentV1CapnpFile, maxBuildSnapshotMetadataBytes)
 	if err != nil {
 		return nil, err

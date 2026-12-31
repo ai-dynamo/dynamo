@@ -215,11 +215,12 @@ func TestReadBuildFileBoundsGCSAccumulatedChunks(t *testing.T) {
 			{chunks: modelFileChunks(metadataFile, "12", "345")},
 		},
 	}
-	registry := &defaultModelRegistry{mxClient: client}
+	registry, err := NewModelRegistry("", client)
+	require.NoError(t, err)
 	buildURL := &url.URL{Scheme: BuildSchemeGCS, Host: "bucket", Path: "/model/build"}
 
 	t.Log("Reject the accumulated stream before accepting oversized metadata")
-	_, err := registry.readBuildFileBounded(t.Context(), buildURL, metadataFile, 4)
+	_, err = registry.(*defaultModelRegistry).readBuildFileBounded(t.Context(), buildURL, metadataFile, 4)
 	require.ErrorIs(t, err, errBuildFileTooLarge)
 	require.ErrorContains(t, err, "larger than 4 bytes")
 
@@ -372,7 +373,8 @@ func TestRegistryEnsureDownloaded(t *testing.T) {
 					updates: []*modelpb.ModelStatusUpdate{{Status: tt.status, Message: new(tt.message)}},
 				},
 			}
-			registry := &defaultModelRegistry{mxClient: client}
+			registry, err := NewModelRegistry("", client)
+			require.NoError(t, err)
 			buildURL := mustParseURL(t, "gs://bucket/models/build")
 
 			t.Log("Classify the first Model Express download status")
@@ -400,7 +402,8 @@ func TestRegistryDownloadStream(t *testing.T) {
 			updates: []*modelpb.ModelStatusUpdate{progress, progress, failed},
 			delays:  []time.Duration{0, 30 * time.Second, 30 * time.Second},
 		}}
-		registry := &defaultModelRegistry{mxClient: client}
+		registry, err := NewModelRegistry("", client)
+		require.NoError(t, err)
 		ready, err := registry.EnsureDownloaded(t.Context(), mustParseURL(t, "gs://bucket/build"))
 		require.False(t, ready)
 		require.ErrorContains(t, err, "missing build")
@@ -441,7 +444,8 @@ func TestRegistryEnsureDownloadedPropagatesTransportFailures(t *testing.T) {
 			if scenario.rpc {
 				client.err = scenario.err
 			}
-			registry := &defaultModelRegistry{mxClient: client}
+			registry, err := NewModelRegistry("", client)
+			require.NoError(t, err)
 
 			t.Log("Reject the failed or empty stream before classifying readiness")
 			ready, err := registry.EnsureDownloaded(t.Context(), mustParseURL(t, "gs://bucket/models/build"))
@@ -491,7 +495,8 @@ func TestRegistryEnsureCheckpointDownloaded(t *testing.T) {
 			}
 			stream.updates = append(stream.updates, &modelpb.ModelStatusUpdate{Status: tt.status, ResolvedRevision: tt.resolved})
 			client := &fakeModelServiceClient{stream: stream}
-			registry := &defaultModelRegistry{mxClient: client}
+			registry, err := NewModelRegistry("", client)
+			require.NoError(t, err)
 			checkpoint := &Checkpoint{
 				Model:    "openai/gpt-oss-20b",
 				Revision: revision,

@@ -9,11 +9,9 @@ import (
 	"context"
 	"maps"
 	"slices"
-	"strings"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
-	ctrl "sigs.k8s.io/controller-runtime"
 )
 
 var emptyCheckpointDigest = downloadDigest(nil, (*lpx.Checkpoint).Key)
@@ -29,22 +27,6 @@ func (r *graphReconciler) downloadCheckpoints(ctx context.Context, deployment *v
 		previous = &v1alpha1.CheckpointDownloadStatus{}
 	}
 	return ensureDownloaded(ctx, checkpoints, previous.Checkpoints, previous.LastCheckedAt, "checkpoint", (*lpx.Checkpoint).Key, r.modelRegistry.EnsureCheckpointDownloaded)
-}
-
-func (d downloadResult) applyCheckpoints(deployment *v1alpha1.LPXGraphDeployment, refresh bool) (ctrl.Result, error) {
-	if d.complete() && len(d.downloaded) == 0 {
-		// Retain the adoption marker for a build without checkpoints.
-		if deployment.Status.CheckpointDownload != nil {
-			deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{}
-		}
-	} else if !refresh || len(d.downloaded) > 0 {
-		deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{Checkpoints: d.downloaded, LastCheckedAt: d.lastCheckedAt}
-	}
-	pending := make([]string, len(d.pending))
-	for i, item := range d.pending {
-		pending[i] = item.key
-	}
-	return d.outcome(deployment, refresh, checkpointDownloadPendingMessage+": "+strings.Join(pending, ", "))
 }
 
 // workloadCheckpoints returns the distinct hybrid build checkpoints in key

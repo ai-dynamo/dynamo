@@ -10,14 +10,28 @@ import (
 
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
 	grovecommon "github.com/ai-dynamo/grove/operator/api/common"
 	groveconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
+
+const (
+	LPXCyborgPlacementLabel        = "lpx.nvidia.com/cyborg-placement"
+	LPXCyborgPlacementPerFabricPod = "per-fabric-pod"
+)
+
+// HasLPXCyborgPlacement identifies PodCliques and Pods whose capacity comes
+// from fabric placement. An old user label on a different role is insufficient.
+func HasLPXCyborgPlacement(obj client.Object) bool {
+	return obj.GetLabels()[LPXCyborgPlacementLabel] == LPXCyborgPlacementPerFabricPod &&
+		obj.GetAnnotations()[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleCyborgWorker
+}
 
 // EvaluateLPXGroveReadiness evaluates every observed role and replica of one component group.
 // source is non-nil and admitted; groupName and componentNames identify one entry
@@ -79,7 +93,8 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 	// Count serving replicas even when a pending build blocks a change in capacity.
 	replicas := pcsg.Spec.Replicas
 	completed = pcsg.Status.Replicas == replicas && pcsg.Status.UpdatedReplicas == replicas
-	unreadyMessage := ""
+	conductor := component.ComponentRole(v1beta1.ComponentRoleLPXConductor)
+	unreadyMessage, capacityMessage := "", ""
 	for replica := range replicas {
 		replicaReady := true
 		for _, template := range pcs.Spec.Template.Cliques {
@@ -90,18 +105,10 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 			memberName := template.Labels[commonconsts.KubeLabelDynamoComponent]
 			draft, isDraft := statuses[memberName]
 
-			// Revision checks precede the pure per-clique readiness calculation.
 			pclq := pclqs[name]
-			readiness := groveComponentReadiness{}
-			switch {
-			case pclq == nil:
-				readiness.reason = fmt.Sprintf("Waiting for LPX role %s", name)
-			case pclq.Status.CurrentPodCliqueSetGenerationHash == nil || *pclq.Status.CurrentPodCliqueSetGenerationHash != *hash:
-				readiness.reason = fmt.Sprintf("LPX role %s has not applied the desired revision", name)
-			case !isDraft:
-				readiness = podCliqueReadiness(pclq, log.FromContext(ctx))
-			default:
-				readiness = observeLPXRole(ctx, pclq)
+			readiness := observeLPXRole(ctx, name, hash, pclq, isDraft)
+			if readiness.ready && capacityMessage == "" {
+				capacityMessage = cyborgCapacityMessage(conductor, template, pclq)
 			}
 			completed = completed && readiness.revision.hasCompletedAcceptedPCSRevision(hash)
 			// Sum complete model instances, never physical Agent Pod counts.
@@ -132,16 +139,67 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 	if unreadyMessage != "" {
 		return pending(unreadyMessage)
 	}
-	return result(pcsgStatusReady(pcsg, replicas))
+	if ready, message := pcsgStatusReady(pcsg, replicas); !ready {
+		return pending(message)
+	}
+	if capacityMessage == "" {
+		capacityMessage = draftCapacityMessage(source, groupName, componentNames, pcs, pcsg)
+	}
+	return result(capacityMessage == "", capacityMessage)
+}
+
+// A healthy clique can still run at the previous width while a new build downloads.
+func cyborgCapacityMessage(conductor *v1beta1.ComponentRoleSpec, template *grovev1alpha1.PodCliqueTemplateSpec, clique *grovev1alpha1.PodClique) string {
+	if conductor == nil || template.Annotations[lpxv1alpha1.PodRoleAnnotation] != lpxv1alpha1.PodRoleCyborgWorker || HasLPXCyborgPlacement(clique) {
+		return ""
+	}
+	width := template.Spec.Replicas
+	if want := conductor.Replicas; want != nil {
+		if clique.Spec.Replicas != *want {
+			return fmt.Sprintf("Cyborg PodClique %q has %d workers, expected %d", clique.Name, clique.Spec.Replicas, *want)
+		}
+	} else if width <= 0 || clique.Spec.Replicas%width != 0 {
+		return fmt.Sprintf("Cyborg PodClique %q has %d workers, expected complete groups of %d", clique.Name, clique.Spec.Replicas, width)
+	}
+	return ""
+}
+
+// Agent templates identify the published draft models even at zero scale.
+func draftCapacityMessage(source *v1beta1.DynamoGraphDeployment, groupName string, componentNames []string, pcs *grovev1alpha1.PodCliqueSet, pcsg *grovev1alpha1.PodCliqueScalingGroup) string {
+	for _, member := range componentNames {
+		if member == groupName {
+			continue
+		}
+		var agents int32
+		for _, template := range pcs.Spec.Template.Cliques {
+			if template.Labels[commonconsts.KubeLabelDynamoComponent] == member &&
+				template.Annotations[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleAgent &&
+				slices.Contains(pcsg.Spec.CliqueNames, template.Name) {
+				agents++
+			}
+		}
+		if want := ptr.Deref(source.GetComponentByName(member).Replicas, 1); agents != want {
+			return fmt.Sprintf("Waiting for %d draft models for %q, observed %d", want, member, agents)
+		}
+	}
+	return ""
 }
 
 // observeLPXRole counts complete instances at the live PodClique width.
 // A pending download can defer a change to the requested capacity.
-func observeLPXRole(ctx context.Context, pclq *grovev1alpha1.PodClique) groveComponentReadiness {
+func observeLPXRole(ctx context.Context, name string, hash *string, pclq *grovev1alpha1.PodClique, draft bool) groveComponentReadiness {
+	if pclq == nil {
+		return groveComponentReadiness{reason: fmt.Sprintf("Waiting for LPX role %s", name)}
+	}
+	if pclq.Status.CurrentPodCliqueSetGenerationHash == nil || *pclq.Status.CurrentPodCliqueSetGenerationHash != *hash {
+		return groveComponentReadiness{reason: fmt.Sprintf("LPX role %s has not applied the desired revision", name)}
+	}
+	readiness := podCliqueReadiness(pclq, log.FromContext(ctx))
+	if !draft {
+		return readiness
+	}
 	role := groveComponentReadiness{}
 	replicas := pclq.Spec.Replicas
-
-	readiness := podCliqueReadiness(pclq, log.FromContext(ctx))
 	role.ready, role.reason, role.revision = readiness.ready, readiness.reason, readiness.revision
 	if pclq.Status.ObservedGeneration == nil || *pclq.Status.ObservedGeneration != pclq.Generation {
 		return role

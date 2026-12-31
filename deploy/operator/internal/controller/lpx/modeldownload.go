@@ -8,7 +8,6 @@ package lpx
 import (
 	"context"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -20,10 +19,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	modelpb "github.com/ai-dynamo/modelexpress/modelexpress_client/go/gen/modelexpress/model"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -33,13 +29,6 @@ const (
 
 	modelDownloadRefreshInterval = 24 * time.Hour
 )
-
-var errRefreshFailed = errors.New("ModelExpress refresh failed")
-
-func manifestUnavailable(err error) bool {
-	return errors.Is(err, lpx.ErrBuildSnapshotAcquisition) &&
-		(status.Code(err) == codes.Unavailable || status.Code(err) == codes.DeadlineExceeded)
-}
 
 // newLPXModelRegistry constructs a registry from the non-nil operator configuration.
 func newLPXModelRegistry(config *configv1alpha1.OperatorConfiguration) (lpx.ModelRegistry, error) {
@@ -77,6 +66,7 @@ type downloadResult struct {
 	downloaded    []string
 	pending       []pendingDownload
 	lastCheckedAt *metav1.Time
+	failedIndex   int
 	err           error
 }
 
@@ -86,13 +76,6 @@ type pendingDownload struct {
 	index int
 	key   string
 }
-
-type downloadFailure struct {
-	error
-	index int
-}
-
-func (e *downloadFailure) Unwrap() error { return e.error }
 
 func ensureDownloaded[T any](
 	ctx context.Context, items []T, existing []string, checkedAt *metav1.Time,
@@ -118,7 +101,8 @@ func ensureDownloaded[T any](
 		}
 		ready, err := download(ctx, item)
 		if err != nil {
-			result.err = &downloadFailure{fmt.Errorf("%s %q download failed: %w", kind, name, err), index}
+			result.failedIndex = index
+			result.err = fmt.Errorf("%s %q download failed: %w", kind, name, err)
 			continue
 		}
 		if !ready {
@@ -143,31 +127,6 @@ func (r *graphReconciler) downloadModels(ctx context.Context, deployment *v1alph
 		previous = &v1alpha1.ModelDownloadStatus{}
 	}
 	return ensureDownloaded(ctx, builds, previous.Builds, previous.LastCheckedAt, "model", buildKey, r.modelRegistry.EnsureDownloaded)
-}
-
-func (d downloadResult) applyModels(deployment *v1alpha1.LPXGraphDeployment, refresh bool) (ctrl.Result, error) {
-	if d.complete() && len(d.downloaded) == 0 {
-		deployment.Status.ModelDownload = nil
-	} else if !refresh || len(d.downloaded) > 0 {
-		deployment.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: d.downloaded, LastCheckedAt: d.lastCheckedAt}
-	}
-	return d.outcome(deployment, refresh, modelDownloadPendingMessage)
-}
-
-func (d downloadResult) outcome(deployment *v1alpha1.LPXGraphDeployment, refresh bool, message string) (ctrl.Result, error) {
-	if d.err != nil {
-		if refresh {
-			return ctrl.Result{}, fmt.Errorf("%w: %w", errRefreshFailed, d.err)
-		}
-		return ctrl.Result{}, d.err
-	}
-	if len(d.pending) == 0 {
-		return ctrl.Result{}, nil
-	}
-	if !refresh {
-		setReadyCondition(deployment, v1beta1.DGDStatePending, message)
-	}
-	return ctrl.Result{RequeueAfter: modelDownloadRequeueAfter}, nil
 }
 
 // Local builds affect publication identity but need no ModelExpress download.
