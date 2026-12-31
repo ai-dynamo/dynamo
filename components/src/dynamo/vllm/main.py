@@ -68,6 +68,8 @@ from dynamo.llm import (
 )
 from dynamo.runtime import Endpoint
 from dynamo.runtime.logging import configure_dynamo_logging
+from dynamo.vllm.benchmark_additional_config import BenchmarkAdditionalConfig
+from dynamo.vllm.kv_connector_protocols import MULTI_CONNECTOR_WRAPPERS
 from dynamo.vllm.kv_hints import kvcr_host_capacity_blocks, publish_kv_hint_capabilities
 from dynamo.vllm.nixl_telemetry import allow_nixl_telemetry_capture
 from dynamo.vllm.worker_factory import WorkerFactory
@@ -121,6 +123,7 @@ from .publisher import DYNAMO_COMPONENT_REGISTRY, StatLoggerFactory
 from .snapshot import apply_restore_served_model_name, prepare_snapshot_engine
 from .state_agent import (
     StateAgentLifecycle,
+    drop_state_agent_section,
     start_attachment_owner,
     state_agent_settings,
 )
@@ -631,6 +634,39 @@ def _publishes_kv_events(config: Config) -> bool:
     return True
 
 
+def _warn_if_offloaded_kv_is_invisible_to_router(vllm_config: VllmConfig) -> None:
+    """Warn when an OffloadingConnector publishes CPU KV events the router cannot index.
+
+    Without ``self_describing_kv_events``, vLLM publishes placeholder CPU events
+    with no token payload, so KV routing sees only GPU-resident blocks.
+    ``--kv-offloading-backend native`` builds such a connector config.
+    """
+    kv_cfg = getattr(vllm_config, "kv_transfer_config", None)
+    if kv_cfg is None:
+        return
+    connectors = [
+        (kv_cfg.kv_connector, kv_cfg.kv_connector_extra_config or {}),
+    ]
+    if kv_cfg.kv_connector in MULTI_CONNECTOR_WRAPPERS:
+        connectors.extend(
+            (entry.get("kv_connector"), entry.get("kv_connector_extra_config") or {})
+            for entry in (kv_cfg.kv_connector_extra_config or {}).get("connectors", [])
+            if isinstance(entry, dict)
+        )
+    if any(
+        name == "OffloadingConnector"
+        and extra.get("self_describing_kv_events") is not True
+        for name, extra in connectors
+    ):
+        logger.warning(
+            "OffloadingConnector is publishing CPU KV events without "
+            '"self_describing_kv_events": true, so the KV router cannot see '
+            "CPU-offloaded blocks and routes on GPU-resident KV only. Set it in "
+            "kv_connector_extra_config of --kv-transfer-config "
+            "(--kv-offloading-backend native does not set it)."
+        )
+
+
 def publish_recurrent_kv_layout(
     runtime_config: ModelRuntimeConfig, vllm_config: VllmConfig
 ) -> None:
@@ -673,6 +709,7 @@ def setup_kv_event_publisher(
                 "--kv-events-config with enable_kv_cache_events=true"
             )
         return None
+    _warn_if_offloaded_kv_is_invisible_to_router(vllm_config)
 
     # Get DP rank range managed by this worker to create publishers for corresponding dp_ranks,
     # all served workers should cover all ranks.
@@ -747,13 +784,16 @@ async def setup_kv_state_attachment_owner(
     generate_endpoint: Endpoint,
     vllm_config: VllmConfig,
 ):
-    return await start_attachment_owner(
+    owner = await start_attachment_owner(
         config,
         generate_endpoint,
         vllm_config,
         _resolve_image_token_id(config, vllm_config),
         topology_domains=_worker_topology_config().topology_domains,
     )
+    if owner is not None:
+        _warn_if_offloaded_kv_is_invisible_to_router(vllm_config)
+    return owner
 
 
 def setup_fpm_relay(
@@ -885,6 +925,7 @@ def setup_vllm_engine(
     # Taken from build_async_engine_client_from_engine_args()
     usage_context = UsageContext.OPENAI_API_SERVER
     vllm_config = engine_args.create_engine_config(usage_context=usage_context)
+    drop_state_agent_section(vllm_config)
     configure_muse_structural_tag_reasoning(config, vllm_config)
     pin_guidance_for_tekken_checkpoints(vllm_config)
     configure_engine_reasoning_parser_for_structured_outputs(config, vllm_config)
@@ -917,7 +958,9 @@ def setup_vllm_engine(
             os.environ[
                 ENV_FPM_BENCHMARK_OUTPUT_PATH
             ] = f"/tmp/benchmark_results_{short_id}.json"
-        vllm_config.additional_config["benchmark"] = bench
+        vllm_config.additional_config = BenchmarkAdditionalConfig(
+            vllm_config.additional_config or {}, bench
+        )
         logger.info("Benchmark config injected into additional_config")
 
     factory = []
@@ -1117,19 +1160,13 @@ async def register_vllm_model(
     )
     runtime_values = get_engine_cache_info(engine_client)
     num_gpu_blocks = runtime_values["num_gpu_blocks"]
-    # Get data_parallel_size from vllm_config (defaults to 1)
     if num_gpu_blocks is None:
-        # TODO(upstream-vllm): remove this workaround once vLLM propagates
-        # num_gpu_blocks from Ray DP workers back to the main-process vllm_config.
-        # With Ray-based data-parallel backend, num_gpu_blocks is computed inside
-        # Ray worker processes and is never written back to the main-process
-        # vllm_config.  Use 0 as a sentinel so the Rust runtime can still register
-        # the model; KV-cache capacity metrics will be unavailable in this mode.
-        logging.warning(
-            "num_gpu_blocks is None (expected when using --data-parallel-backend ray). "
-            "Setting total_kv_blocks=0 for model registration."
+        # vLLM reports num_gpu_blocks in the engine ready response for every
+        # data-parallel backend, Ray included (vllm-project/vllm#39364).
+        raise RuntimeError(
+            "vLLM did not report num_gpu_blocks; cannot register the model "
+            "without its KV cache capacity."
         )
-        num_gpu_blocks = 0
     runtime_config.total_kv_blocks = per_rank_kv_blocks(num_gpu_blocks, dp_range[1])
     runtime_config.cache_owner_capacity_blocks = kvcr_host_capacity_blocks(
         config.engine_args,

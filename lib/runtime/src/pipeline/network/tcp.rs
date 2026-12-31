@@ -10,14 +10,14 @@
 //! Brief overview of the request-response transport:
 //!
 //! The request plane (TCP, NATS, etc.) carries a two-part message whose header is a
-//! `RequestControlMessage` — embedding the [`ConnectionInfo`] that tells the worker where to call home
+//! `RequestControlMessage` — embedding the [`super::ConnectionInfo`] that tells the worker where to call home
 //! — and whose data half is the serialized request body if request streaming is not needed.
 //! All subsequent streaming bytes (responses, and request-stream) flow over the TCP socket established afterwards.
 //!
 //! For simplicity, if request streaming is needed, the `RequestControlMessage` should not contain
 //! the request body. Instead, all requests of the stream should be sent over the TCP socket.
 //!
-//! The TCP transport is the implementation that produces and consumes [`ConnectionInfo`] and
+//! The TCP transport is the implementation that produces and consumes [`super::ConnectionInfo`] and
 //! carries the streaming response (and, optionally, request-stream) bytes between two peers
 //! on separate sockets from the initial request.
 //!
@@ -27,14 +27,14 @@
 //!
 //! - Request sender: The upstream that **initiates the transfer** runs [`server::TcpStreamServer`],
 //!   registers what it expects to receive, and listens. It publishes its address + a per-stream
-//!   subject UUID via [`TcpStreamConnectionInfo`], which is serialized into a [`ConnectionInfo`].
+//!   subject UUID via [`TcpStreamConnectionInfo`], which is serialized into a [`super::ConnectionInfo`].
 //! - Request receiver: The downstream that **acknowledges the transfer** runs [`client::TcpClient`],
 //!   reads the connection info out of the request, dials the listener, and identifies itself with
 //!   a `CallHomeHandshake` to the request sender.
 //!
 //! Although TCP is bidirectional, we keep separate sockets for the request stream and the response
 //! stream to match Dynamo's design principles. To establish both, the request receiver must receive
-//! two [`ConnectionInfo`] objects and run two handshakes — each [`StreamType`] is its own TCP
+//! two [`super::ConnectionInfo`] objects and run two handshakes — each [`StreamType`] is its own TCP
 //! connection with its own subject UUID.
 //!
 //! # Server-Client Interaction
@@ -60,7 +60,7 @@
 //!
 //! [`ResponseService::register`] takes [`StreamOptions`] with `enable_request_stream` /
 //! `enable_response_stream` flags and returns [`PendingConnections`] holding zero, one, or two
-//! [`RegisteredStream`]s. Each [`RegisteredStream`] carries a [`ConnectionInfo`] and a oneshot
+//! [`RegisteredStream`]s. Each [`RegisteredStream`] carries a [`super::ConnectionInfo`] and a oneshot
 //! that resolves to the [`StreamSender`] / [`StreamReceiver`] once the downstream dials in and the
 //! handshake completes. Once registered, the pending entry remains until the downstream successfully
 //! establishes the stream. Two mechanisms ensure the pending entry is removed when the downstream
@@ -121,113 +121,19 @@ pub mod server;
 pub(crate) mod test_utils;
 
 use super::ControlMessage;
+#[cfg(test)]
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ConnectionInfo, PendingConnections, RegisteredStream, StreamOptions, StreamReceiver,
-    StreamSender, StreamType, codec::TwoPartCodec,
+    PendingConnections, RegisteredStream, StreamOptions, StreamReceiver, StreamSender, StreamType,
+    codec::TwoPartCodec,
 };
 
-const TCP_TRANSPORT: &str = "tcp_server";
+pub use dynamo_planes::response::tcp::TcpStreamConnectionInfo;
 
-/// Default listen backlog for the CallHome listener.
-///
-/// `tokio::net::TcpListener::bind` passes mio's `LISTEN_BACKLOG_SIZE`, which on Linux
-/// is a hardcoded `128` as of mio 1.2.0. Every response stream is its own CallHome
-/// connection ([`client::TcpClient::create_response_stream`] dials once per request,
-/// with no pooling), so this listener's accept rate scales with in-flight requests.
-///
-/// When the accept queue is full the kernel drops the client's final ACK and falls back
-/// to SYN-ACK retransmission (1s, 3s, 7s, ...), so the symptom is connection latency and,
-/// once `tcp_synack_retries` is exhausted, connection failure. A prompt RST is sent only
-/// when `net.ipv4.tcp_abort_on_overflow=1`, which is not the default.
-///
-/// The kernel caps the effective value at `net.core.somaxconn`.
-const DEFAULT_TCP_LISTEN_BACKLOG: u32 = 4096;
+pub(crate) use dynamo_transports::tcp::bind_listener;
 
-// `listen(2)` takes an `int`; anything above `i32::MAX` would go negative.
-fn parse_tcp_listen_backlog(value: Result<String, std::env::VarError>) -> u32 {
-    value
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|n| (1..=i32::MAX as u32).contains(n))
-        .unwrap_or(DEFAULT_TCP_LISTEN_BACKLOG)
-}
-
-fn tcp_listen_backlog() -> u32 {
-    parse_tcp_listen_backlog(std::env::var(
-        crate::config::environment_names::tcp_response_stream::DYN_TCP_LISTEN_BACKLOG,
-    ))
-}
-
-/// Bind the CallHome listener with a configurable backlog.
-///
-/// Mirrors what `tokio::net::TcpListener::bind` does for an already-resolved address
-/// (`SO_REUSEADDR`, bind, listen) except that the backlog comes from
-/// [`DYN_TCP_LISTEN_BACKLOG`] rather than mio's hardcoded value.
-///
-/// [`DYN_TCP_LISTEN_BACKLOG`]: crate::config::environment_names::tcp_response_stream::DYN_TCP_LISTEN_BACKLOG
-pub(crate) fn bind_listener(
-    addr: std::net::SocketAddr,
-) -> std::io::Result<tokio::net::TcpListener> {
-    let socket = if addr.is_ipv4() {
-        tokio::net::TcpSocket::new_v4()?
-    } else {
-        tokio::net::TcpSocket::new_v6()?
-    };
-    socket.set_reuseaddr(true)?;
-    socket.bind(addr)?;
-    socket.listen(tcp_listen_backlog())
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TcpStreamConnectionInfo {
-    pub address: String,
-    pub subject: String,
-    pub context: String,
-    pub stream_type: StreamType,
-}
-
-impl From<TcpStreamConnectionInfo> for ConnectionInfo {
-    fn from(info: TcpStreamConnectionInfo) -> Self {
-        // Need to consider the below. If failure should be fatal, keep the below with .expect()
-        // But if there is a default value, we can use:
-        // unwrap_or_else(|e| {
-        //     eprintln!("Failed to serialize TcpStreamConnectionInfo: {:?}", e);
-        //     "{}".to_string() // Provide a fallback empty JSON string or default value
-        ConnectionInfo {
-            transport: TCP_TRANSPORT.to_string(),
-            info: serde_json::to_string(&info)
-                .expect("Failed to serialize TcpStreamConnectionInfo"),
-        }
-    }
-}
-
-impl TryFrom<ConnectionInfo> for TcpStreamConnectionInfo {
-    type Error = anyhow::Error;
-
-    fn try_from(info: ConnectionInfo) -> Result<Self, Self::Error> {
-        if info.transport != TCP_TRANSPORT {
-            return Err(anyhow::anyhow!(
-                "Invalid transport; TcpClient requires the transport to be `tcp_server`; however {} was passed",
-                info.transport
-            ));
-        }
-
-        serde_json::from_str(&info.info)
-            .map_err(|e| anyhow::anyhow!("Failed parse ConnectionInfo: {:?}", e))
-    }
-}
-
-/// First message sent over a CallHome stream which will map the newly created socket to a specific
-/// response data stream which was registered with the same subject.
-///
-/// This is a transport specific message as part of forming/completing a CallHome TcpStream.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CallHomeHandshake {
-    subject: String,
-    stream_type: StreamType,
-}
+use dynamo_planes::response::tcp::CallHomeHandshake;
 
 #[cfg(test)]
 mod tests {
@@ -240,31 +146,6 @@ mod tests {
     #[derive(Debug, Clone, Serialize, Deserialize)]
     struct TestMessage {
         foo: String,
-    }
-
-    #[test]
-    fn test_tcp_listen_backlog_env_var() {
-        assert_eq!(
-            parse_tcp_listen_backlog(Err(std::env::VarError::NotPresent)),
-            DEFAULT_TCP_LISTEN_BACKLOG
-        );
-        assert_eq!(
-            parse_tcp_listen_backlog(Ok("0".to_string())),
-            DEFAULT_TCP_LISTEN_BACKLOG
-        );
-        assert_eq!(
-            parse_tcp_listen_backlog(Ok("invalid".to_string())),
-            DEFAULT_TCP_LISTEN_BACKLOG
-        );
-        assert_eq!(
-            parse_tcp_listen_backlog(Ok((i32::MAX as u32 + 1).to_string())),
-            DEFAULT_TCP_LISTEN_BACKLOG
-        );
-        assert_eq!(
-            parse_tcp_listen_backlog(Ok(i32::MAX.to_string())),
-            i32::MAX as u32
-        );
-        assert_eq!(parse_tcp_listen_backlog(Ok(" 8192 ".to_string())), 8192);
     }
 
     /// Round-trip a request-stream connection: register on the server with

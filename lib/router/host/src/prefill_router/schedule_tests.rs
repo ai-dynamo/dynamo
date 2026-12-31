@@ -238,6 +238,7 @@ async fn shared_router(
         router: shared.clone(),
         prefill_router_mode: mode,
         encoder_result_requires_prefill: false,
+        owns_request_classifier: false,
     })));
     worker_runtimes.push(router_runtime);
     (shared, prefill, worker_runtimes, workers)
@@ -303,6 +304,7 @@ async fn tracked_binding(label: &str) -> (Arc<PrefillBinding>, Arc<KvRouter>) {
         router: Arc::new(router),
         prefill_router_mode: RouterMode::KV,
         encoder_result_requires_prefill: false,
+        owns_request_classifier: false,
     });
     (binding, chooser)
 }

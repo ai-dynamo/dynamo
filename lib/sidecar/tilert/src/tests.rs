@@ -236,6 +236,9 @@ fake_control! {
     finish_weight_update(FinishWeightUpdateRequest) -> FinishWeightUpdateResponse,
     update_weight_version(UpdateWeightVersionRequest) -> UpdateWeightVersionResponse,
     get_weight_version(GetWeightVersionRequest) -> GetWeightVersionResponse,
+    reset_prefix_cache(ResetPrefixCacheRequest) -> ResetPrefixCacheResponse,
+    start_profile(StartProfileRequest) -> StartProfileResponse,
+    stop_profile(StopProfileRequest) -> StopProfileResponse,
 }
 
 async fn decode_health(State(shared): State<SharedState>) -> StatusCode {
@@ -517,8 +520,13 @@ async fn request_runs_prefill_then_streams_decode() {
     // The decode stage samples without top-k or top-p, so the prefill must too.
     let sampling = prefill.sampling.as_ref().unwrap();
     assert_eq!((sampling.top_k, sampling.top_p), (Some(0), Some(1.0)));
+    let Some(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams(kv_struct)) =
+        prefill.kv.clone().unwrap().kv_transfer_params_encoding
+    else {
+        panic!("missing kv_transfer_params");
+    };
     let kv = dynamo_backend_common::transport::struct_to_json_v14(
-        prefill.kv.clone().unwrap().kv_transfer_params.unwrap(),
+        kv_struct,
         "test",
         "kv_transfer_params",
     )
@@ -536,6 +544,26 @@ async fn request_runs_prefill_then_streams_decode() {
     assert_eq!(body["stream"], json!(true));
     assert_eq!(body["sampling"]["seed"], json!(7));
     assert!(shared.aborted.is_empty() && shared.cancelled.is_empty());
+}
+
+#[tokio::test]
+async fn oversized_prefill_skips_dispatch_and_kv_cleanup() {
+    let fakes = start_fakes().await;
+    let engine = started_engine(&fakes, &["--grpc-max-message-size-bytes", "4096"]).await;
+    let mut large = request(3);
+    large.token_ids = vec![u32::MAX; 900].into();
+    let items = run(&engine, large, mock_context()).await;
+    let error = items[0].as_ref().expect_err("oversized prefill");
+    assert!(is_kind(error, BackendError::InvalidArgument), "{error}");
+    assert!(error.to_string().contains("exceeds the 4096-byte limit"));
+
+    // The next request can claim the only slot without waiting for nonexistent KV.
+    let outputs = collect(&engine, request(3)).await;
+    assert_eq!(tokens(&outputs), vec![FIRST_TOKEN, 101, 102]);
+    let shared = fakes.shared.lock().unwrap();
+    assert_eq!(shared.prefill_requests.len(), 1);
+    assert_eq!(shared.decode_bodies.len(), 1);
+    assert!(shared.aborted.is_empty());
 }
 
 #[tokio::test]
@@ -875,7 +903,14 @@ async fn prefill_sends_neutral_sampling_explicitly() {
     assert_eq!(shared.prefill_requests.len(), 2);
     for prefill in &shared.prefill_requests {
         assert_eq!(prefill.sampling.as_ref().unwrap().min_p, Some(0.0));
-        assert_eq!(prefill.decoding.as_ref().unwrap().repetition_penalty, 1.0);
+        assert_eq!(
+            prefill.decoding.as_ref().unwrap().presence_penalty,
+            Some(0.0)
+        );
+        assert_eq!(
+            prefill.decoding.as_ref().unwrap().repetition_penalty,
+            Some(1.0)
+        );
     }
 }
 
@@ -891,7 +926,7 @@ async fn penalties_reach_both_engines_when_the_decode_supports_them() {
 
     let shared = fakes.shared.lock().unwrap();
     let prefill = shared.prefill_requests[0].decoding.as_ref().unwrap();
-    assert_eq!(prefill.repetition_penalty, 1.5);
+    assert_eq!(prefill.repetition_penalty, Some(1.5));
     assert_eq!(
         shared.decode_bodies[0]["sampling"]["repetition_penalty"],
         json!(1.5)
@@ -1022,8 +1057,14 @@ fn plan_refuses_settings_the_decode_stage_cannot_honour() {
     // One row for each way a request is refused: a sampling option, keeping the
     // stop token, a token constraint, structured output, and an option the
     // decode server's capabilities rule out.
-    let edits: [(&str, Edit); 7] = [
+    let edits: [(&str, Edit); 9] = [
         ("top_p", |r| r.sampling_options.top_p = Some(0.9)),
+        ("watermarking", |r| {
+            r.sampling_options.watermarking = Some(false)
+        }),
+        ("watermarking", |r| {
+            r.sampling_options.watermarking = Some(true)
+        }),
         ("no_stop_trim", |r| {
             r.output_options.no_stop_trim = Some(true)
         }),

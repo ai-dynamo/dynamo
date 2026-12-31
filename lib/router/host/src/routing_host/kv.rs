@@ -6,7 +6,6 @@ use crate::{
     FindBestMatchAdmission,
     routing_host::{kv_selection::SelectionOutcome, request_guard::RouteObservation},
 };
-use dynamo_scheduler::host::NormalizedPrompt;
 
 impl RoutingHost {
     #[allow(clippy::too_many_arguments)]
@@ -19,7 +18,6 @@ impl RoutingHost {
         planned_worker: Option<WorkerWithDpRank>,
         admission: FindBestMatchAdmission,
         budget: &CleanupBudget,
-        normalized: Option<Box<NormalizedPrompt>>,
     ) -> Result<SelectionOutcome, Error> {
         let request_context = request.engine_context();
         let context_id = request_context.id().to_string();
@@ -49,7 +47,6 @@ impl RoutingHost {
                     policy_class,
                     session_context,
                     admission,
-                    normalized,
                 },
             )
             .instrument(tracing::info_span!("kv_router.select_worker"));
@@ -76,7 +73,6 @@ impl RoutingHost {
         is_query_only: bool,
         affinity_target: Option<AffinityTarget>,
         budget: &CleanupBudget,
-        normalized: Option<Box<NormalizedPrompt>>,
     ) -> Result<WorkerSelection, Error> {
         self.select_request_outcome(
             request,
@@ -86,7 +82,6 @@ impl RoutingHost {
             None,
             FindBestMatchAdmission::WithAdmission,
             budget,
-            normalized,
         )
         .await?
         .into_result()
@@ -100,26 +95,13 @@ impl RoutingHost {
         budget: &CleanupBudget,
     ) -> Result<(WorkerSelection, Option<Hold>), Error> {
         self.validate_explicit_worker(request.routing_hints(), phase)?;
-        let select = |mut normalized: Option<Box<NormalizedPrompt>>| {
-            self.select_with_session_affinity(
-                request,
-                phase,
-                is_query_only,
-                budget,
-                move |target| {
-                    self.select_request(
-                        request,
-                        phase,
-                        is_query_only,
-                        target,
-                        budget,
-                        normalized.take(),
-                    )
-                },
-            )
+        let select = || {
+            self.select_with_session_affinity(request, phase, is_query_only, budget, |target| {
+                self.select_request(request, phase, is_query_only, target, budget)
+            })
         };
         if is_query_only {
-            return select(None).await;
+            return select().await;
         }
         self.select_with_request_lifecycle(request, phase, select)
             .await
@@ -138,16 +120,16 @@ impl RoutingHost {
         &self,
         request: &dyn RouteRequest,
         phase: RequestPhase,
-        select: impl FnOnce(Option<Box<NormalizedPrompt>>) -> Fut,
+        select: impl FnOnce() -> Fut,
     ) -> Result<(WorkerSelection, Option<Hold>), Error>
     where
         Fut: Future<Output = Result<(WorkerSelection, Option<Hold>), Error>>,
     {
-        // Decode/aggregated routing owns the logical request's classifier.
-        // A retry can run prefill again with the same MigrationState; that hop
-        // must leave the parked decode lifecycle for the decode host to resume.
+        // Decode/aggregated routing owns its classifier lifecycle here.
+        // In disagg, PrefillRouter owns the lifecycle above Prefill/Decode,
+        // so RequestPhase::Prefill leaves migration_state untouched.
         match phase {
-            RequestPhase::Prefill => return select(None).await,
+            RequestPhase::Prefill => return select().await,
             RequestPhase::Decode | RequestPhase::Aggregated => {}
         }
         let request_context = request.engine_context();
@@ -162,61 +144,16 @@ impl RoutingHost {
                 .map_err(|error| classifier_failure_response(request_id, &error))?
                 .map(Box::new);
         }
-        let normalized = if let Some(lifecycle) = lifecycle.as_mut()
-            && lifecycle
-                .required_request_inputs()
-                .contains(dynamo_admission::RequestInputs::OUTPUT_HASHES)
-            // The prompt hashes are computed from the frontend's request alone: its
-            // multimodal routing info, logical length and hash options. A route-only
-            // request, as the Runtime EPP's, has none of these, so it selects with no
-            // prompt hashes observed (`normalized` is `None`).
+        // The prompt and its multimodal routing are read from the frontend's
+        // request alone. A route-only request, as the Runtime EPP's, has none,
+        // so its lifecycle observes no request inputs.
+        if let Some(lifecycle) = lifecycle.as_mut()
             && let Some(request) = request.preprocessed()
         {
-            let chooser = self.kv_router();
-            let (tokens, mm_infos) = request.block_mm_routing_info();
-            let options = super::request_guard::output_hash_options(
-                request,
-                mm_infos,
-                chooser.lookahead_tokens(),
-            );
-            let track = chooser.kv_router_config.router_track_active_blocks;
-            let reuse = chooser
-                .kv_router_config
-                .assume_kv_reuse(request.router_config_override.as_ref());
-            let scope = chooser.tracking_hash_scope();
-            let normalized = dynamo_scheduler::host::normalize_tokens_for_selection(
-                tokens,
-                chooser.block_size(),
-                options,
-                track.then_some(dynamo_scheduler::host::TrackingHashInput {
-                    context: &chooser.tracking_hash,
-                    scope,
-                    assume_kv_reuse: reuse,
-                }),
-            );
-            let logical_len = request.logical_routing_len();
-            let blocks = dynamo_kv_hashing::routing::complete_block_count(
-                logical_len,
-                chooser.block_size(),
-                options.lookahead(),
-            );
-            let hashes = if track && reuse {
-                normalized.sequence_hashes[..blocks].to_vec()
-            } else {
-                chooser.tracking_hash.compute_sequence_hashes(
-                    scope,
-                    &tokens[..logical_len],
-                    options,
-                    Some(&normalized.block_hashes[..blocks]),
-                )
-            };
-            lifecycle.observe_prompt_sequence_hashes(hashes);
-            Some(Box::new(normalized))
-        } else {
-            None
-        };
+            observe_request_inputs(lifecycle, request);
+        }
 
-        let (mut selection, affinity) = match select(normalized).await {
+        let (mut selection, affinity) = match select().await {
             Ok(selection) => selection,
             Err(error) => {
                 if let Some(mut lifecycle) = lifecycle.take() {
@@ -296,7 +233,6 @@ impl RoutingHost {
                     None,
                     FindBestMatchAdmission::WithoutAdmission,
                     &budget,
-                    None,
                 )
             })
             .await?;
@@ -335,25 +271,21 @@ impl RoutingHost {
 
         let phase_label = phase.to_string();
         let route_guard = StageGuard::new(STAGE_ROUTE, &phase_label);
-        let select = |mut normalized: Option<Box<NormalizedPrompt>>| {
-            self.select_with_session_affinity(request, phase, false, &budget, {
+        let select = || {
+            self.select_with_session_affinity(request, phase, false, &budget, |target| {
                 let budget = &budget;
-                move |target| {
-                    let normalized = normalized.take();
-                    async move {
-                        self.select_request_outcome(
-                            request,
-                            phase,
-                            false,
-                            target,
-                            planned_worker,
-                            FindBestMatchAdmission::WithAdmission,
-                            budget,
-                            normalized,
-                        )
-                        .await?
-                        .into_result()
-                    }
+                async move {
+                    self.select_request_outcome(
+                        request,
+                        phase,
+                        false,
+                        target,
+                        planned_worker,
+                        FindBestMatchAdmission::WithAdmission,
+                        budget,
+                    )
+                    .await?
+                    .into_result()
                 }
             })
         };
@@ -483,7 +415,6 @@ impl RoutingHost {
                     None,
                     FindBestMatchAdmission::WithoutAdmission,
                     &budget,
-                    None,
                 )
             })
             .await?;
@@ -770,5 +701,42 @@ impl RoutingHost {
             dp_rank = selection.worker.dp_rank,
             "request has output token replay annotation but selected worker has not declared replay-token consumption"
         );
+    }
+}
+
+/// Records an attempt's prompt, and its multimodal routing, on the classifier lifecycle. Call
+/// it on every attempt, a retry included: a retry reconciles the output it replays against
+/// the prompt. Both routing paths that own a lifecycle call it, so a classifier's opt-in
+/// request inputs read the same in aggregated and disaggregated serving.
+pub(crate) fn observe_request_inputs(
+    lifecycle: &mut dynamo_scheduler::host::RequestLifecycle,
+    request: &PreprocessedRequest,
+) {
+    lifecycle.observe_prompt_tokens(&request.token_ids);
+    if let Some(mm) = &request.mm_routing_info {
+        let prompt = mm
+            .routing_token_ids
+            .get(..mm.expanded_prompt_len)
+            .unwrap_or_default();
+        lifecycle.observe_mm_routing_info(
+            prompt,
+            mm.block_mm_infos.iter().map(|block| {
+                block
+                    .iter()
+                    .flat_map(|info| &info.mm_objects)
+                    .map(|obj| obj.mm_hash)
+                    .collect()
+            }),
+        );
+    } else if request
+        .multi_modal_data
+        .as_ref()
+        .is_some_and(|data| !data.is_empty())
+        || request
+            .multi_modal_uuids
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
+    {
+        lifecycle.observe_mm_routing_info(&[], std::iter::empty());
     }
 }

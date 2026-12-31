@@ -1256,6 +1256,7 @@ fn recurrent_store(group_idx: u32, hashes: &[u64], medium: Option<&str>) -> RawK
         locality: None,
         ownership: None,
         session_id: None,
+        extra_key_folds: None,
     }
 }
 
@@ -1746,6 +1747,7 @@ fn test_normalizer_propagates_cache_namespace_from_parent() {
         locality: None,
         ownership: None,
         session_id: None,
+        extra_key_folds: None,
     };
     let child = RawKvEvent::BlockStored {
         block_hashes: vec![BlockHashValue::Unsigned(2)],
@@ -1764,6 +1766,7 @@ fn test_normalizer_propagates_cache_namespace_from_parent() {
         locality: None,
         ownership: None,
         session_id: None,
+        extra_key_folds: None,
     };
 
     assert!(normalizer.preprocess(parent, worker).is_some());
@@ -1811,6 +1814,7 @@ fn test_normalizer_shares_cache_namespace_across_blocks() {
         locality: None,
         ownership: None,
         session_id: None,
+        extra_key_folds: None,
     };
 
     assert!(normalizer.preprocess(event, worker).is_some());
@@ -1846,6 +1850,7 @@ fn test_normalizer_rejects_ambiguous_parent_cache_namespace() {
             locality: None,
             ownership: None,
             session_id: None,
+            extra_key_folds: None,
         };
 
     let parent_a = stored(Some("tenant-a"), vec![BlockHashValue::Unsigned(1)], None);
@@ -1887,6 +1892,7 @@ fn test_normalizer_treats_empty_namespace_as_absent() {
         locality: None,
         ownership: None,
         session_id: None,
+        extra_key_folds: None,
     };
     let child = RawKvEvent::BlockStored {
         block_hashes: vec![BlockHashValue::Unsigned(2)],
@@ -1905,6 +1911,7 @@ fn test_normalizer_treats_empty_namespace_as_absent() {
         locality: None,
         ownership: None,
         session_id: None,
+        extra_key_folds: None,
     };
 
     assert!(normalizer.preprocess(parent, worker).is_some());
@@ -1941,6 +1948,7 @@ fn test_mamba_events_do_not_touch_attention_cache_namespaces() {
         locality: None,
         ownership: None,
         session_id: None,
+        extra_key_folds: None,
     };
     assert!(normalizer.preprocess(attention, worker).is_some());
     let before = normalizer.cache_namespaces.clone();
@@ -1962,6 +1970,7 @@ fn test_mamba_events_do_not_touch_attention_cache_namespaces() {
         locality: None,
         ownership: None,
         session_id: None,
+        extra_key_folds: None,
     };
     let kept = normalizer.preprocess(mamba_store, worker).expect("kept");
     let RawKvEvent::BlockStored {
@@ -2072,6 +2081,7 @@ fn test_convert_event_bigram_emits_eagle_windows() {
         locality: None,
         ownership: None,
         session_id: None,
+        extra_key_folds: None,
     };
     let warning_count = Arc::new(AtomicU32::new(0));
     let placement_event = convert_event(
@@ -2150,6 +2160,7 @@ fn cpu_block_stored(fixture: CpuBlockStoredFixture<'_>) -> RawKvEvent {
         locality: None,
         ownership: None,
         session_id: None,
+        extra_key_folds: None,
     }
 }
 
@@ -2247,6 +2258,7 @@ fn gpu_block_stored(block_hashes: &[u64], token_ids: &[u32], block_size: usize) 
         locality: None,
         ownership: None,
         session_id: None,
+        extra_key_folds: None,
     }
 }
 
@@ -2484,6 +2496,7 @@ fn raw_placement_event(
             locality,
             ownership: None,
             session_id: None,
+            extra_key_folds: None,
         },
         TestEventKind::BlockRemoved => RawKvEvent::BlockRemoved {
             block_hashes: vec![BlockHashValue::Unsigned(1)],
@@ -2601,7 +2614,8 @@ fn test_preprocess_rejects_unknown_medium() {
     let worker = WorkerWithDpRank::new(3, 0);
 
     for event_kind in [TestEventKind::BlockStored, TestEventKind::BlockRemoved] {
-        for medium in ["FS", "OBJ", "XYZ"] {
+        // vLLM's Mooncake store connector reports its own puts as "cpu".
+        for medium in ["FS", "OBJ", "XYZ", "cpu"] {
             let mut normalizer = ZmqEventNormalizer::new(2);
             let raw = raw_placement_event(event_kind, Some(medium), Some(Locality::Local));
             assert_eq!(
@@ -2678,6 +2692,7 @@ fn test_storage_placeholder_store_is_indexed_as_disk_noop() {
         locality: None,
         ownership: None,
         session_id: None,
+        extra_key_folds: None,
     };
     let warning_count = Arc::new(AtomicU32::new(0));
     let placement = convert_event(
@@ -2726,6 +2741,7 @@ fn namespaced_block_stored(
         locality: None,
         ownership: None,
         session_id: None,
+        extra_key_folds: None,
     }
 }
 
@@ -3213,4 +3229,32 @@ fn binary_extra_key_on_a_later_block_keeps_the_earlier_blocks() {
         extra_keys: vec![None, Some(vec![ByteBuf::from(prompt_embeds_digest())])],
     };
     assert_eq!(indexed_block_hashes(&[store]), vec![vec![11]]);
+}
+
+/// A list of integers from 0 to 255, or an empty list, decodes as a raw `bin`
+/// key, so it excludes its block rather than folding it.
+#[test]
+fn byte_lists_decode_as_raw_keys() {
+    for shape in [serde_json::json!([1, 2, 3]), serde_json::json!([])] {
+        let bytes = to_vec(&shape).unwrap();
+        assert!(
+            matches!(from_slice(&bytes).unwrap(), ExtraKeyItem::Bytes(_)),
+            "{shape}"
+        );
+    }
+    let wide = to_vec(&serde_json::json!([1, 256])).unwrap();
+    assert!(matches!(
+        from_slice(&wide).unwrap(),
+        ExtraKeyItem::Opaque(_)
+    ));
+}
+
+/// rmp-serde reads a msgpack extension as a newtype, which decodes as an opaque key.
+#[test]
+fn msgpack_extensions_decode_as_opaque_keys() {
+    // `fixext1` of type 1.
+    assert!(matches!(
+        from_slice(&[0xd4, 0x01, 0x00]).unwrap(),
+        ExtraKeyItem::Opaque(_)
+    ));
 }

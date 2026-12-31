@@ -149,28 +149,61 @@ async fn an_in_band_error_ends_the_stream() {
     assert_backend(error, BackendError::EngineShutdown);
 }
 
+#[tokio::test]
+async fn a_cache_namespace_is_forwarded_as_the_cache_salt() {
+    let fake = FakeEngine::new(AGG);
+    *fake.0.model_info.lock().unwrap() = model_with_cache_salt(true);
+    let server = FakeServer::start(fake).await;
+    let engine = discover_and_start(&server, AGG).await;
+    for (namespace, salt) in [
+        (Some("tenant"), Some("tenant")),
+        (Some(" tenant "), Some(" tenant ")),
+        (Some(""), None),
+        (None, None),
+    ] {
+        let mut request = request();
+        request.routing_mut().cache_namespace = namespace.map(str::to_owned);
+        let outputs = collect(&engine, request).await;
+        let terminal = outputs.last().unwrap().as_ref().expect("accepted");
+        assert_eq!(terminal.finish_reason, Some(FinishReason::Stop));
+        let sent = std::mem::take(&mut *server.fake.0.requests.lock().unwrap());
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].kv,
+            salt.map(|salt| pb::KvOptions {
+                cache_salt: Some(salt.to_owned()),
+                ..Default::default()
+            })
+        );
+    }
+}
+
 /// A local rejection still dispatches the handoff, then drops the stream
 /// without waiting for tokens or for the frontend to consume the error.
 #[tokio::test]
 async fn a_rejected_decode_leg_still_dispatches_its_handoff() {
+    rejected_decode_case(None).await;
+    rejected_decode_case(Some("tenant")).await;
+}
+
+async fn rejected_decode_case(namespace: Option<&str>) {
     let fake = FakeEngine::new(DECODE).with_behavior(Behavior::HangBeforeFirstToken);
+    *fake.0.model_info.lock().unwrap() = model_with_cache_salt(namespace.is_some());
     let server = FakeServer::start(fake).await;
-    let engine = started(&server, DECODE).await;
+    let engine = discover_and_start(&server, DECODE).await;
     let context = dynamo_backend_common::testing::mock_context();
-    let mut request = decode_request();
+    let (mut request, kv) = namespaced_decode_request(namespace);
     request.output_options.logprobs = Some(1);
     request.routing_mut().lora_name = Some("adapter".to_string());
-    let expected_error =
-        crate::convert::build_generate_request(&request, context.id(), &discovered(DECODE))
-            .expect_err("logprobs are unsupported");
     let token_ids = request.token_ids.clone();
-    let session = crate::handoff::decode_session(request.prefill_result.as_ref().unwrap())
-        .expect("valid handoff");
     let mut stream = open(&engine, request, context.clone()).await;
     server.fake.wait_for_drop(context.id()).await;
     let error = next_within(&mut stream).await.expect_err("local rejection");
     assert_backend(&error, BackendError::InvalidArgument);
-    assert_eq!(error.to_string(), expected_error.to_string());
+    assert_eq!(
+        error.message(),
+        "logprobs are not supported by the LPX sidecar"
+    );
     assert!(stream.next().await.is_none());
 
     assert_eq!(
@@ -180,10 +213,7 @@ async fn a_rejected_decode_leg_still_dispatches_its_handoff() {
             input: Some(pb::generate_request::Input::TokenIds(pb::TokenIds {
                 ids: token_ids.as_ref().clone(),
             })),
-            kv: Some(pb::KvOptions {
-                session: Some(session),
-                ..Default::default()
-            }),
+            kv: Some(kv),
             sampling: Some(pb::SamplingParams {
                 num_sequences: Some(1),
                 ..Default::default()
@@ -195,6 +225,27 @@ async fn a_rejected_decode_leg_still_dispatches_its_handoff() {
             ..Default::default()
         }]
     );
+}
+
+#[tokio::test]
+async fn an_unsupported_cache_namespace_prevents_decode_and_cleanup_dispatch() {
+    for model in [fake::model_info(), model_with_cache_salt(false)] {
+        let fake = FakeEngine::new(DECODE);
+        *fake.0.model_info.lock().unwrap() = model;
+        let server = FakeServer::start(fake).await;
+        let engine = discover_and_start(&server, DECODE).await;
+        let (request, _) = namespaced_decode_request(Some("tenant"));
+        let outputs = collect(&engine, request).await;
+        let [Err(error)] = outputs.as_slice() else {
+            panic!("expected only the namespace rejection, got {outputs:?}");
+        };
+        assert_backend(error, BackendError::InvalidArgument);
+        assert_eq!(
+            error.message(),
+            "cache namespace isolation is not supported by lpx-test"
+        );
+        assert!(server.fake.requests().is_empty(), "unexpected Generate");
+    }
 }
 
 #[tokio::test]
@@ -293,16 +344,24 @@ async fn abort_is_sent_with_the_request_id() {
 /// engine has the cleanup, the sidecar drops the stream without waiting for a token.
 #[tokio::test]
 async fn a_decode_leg_cancelled_before_dispatch_is_still_sent() {
+    cancelled_decode_case(None).await;
+    cancelled_decode_case(Some("tenant")).await;
+}
+
+async fn cancelled_decode_case(namespace: Option<&str>) {
     let fake = FakeEngine::new(DECODE).with_behavior(Behavior::HangBeforeFirstToken);
+    *fake.0.model_info.lock().unwrap() = model_with_cache_salt(namespace.is_some());
     let server = FakeServer::start(fake).await;
-    let engine = started(&server, DECODE).await;
+    let engine = discover_and_start(&server, DECODE).await;
     let context = dynamo_backend_common::testing::mock_context();
     context.stop_generating();
-    let mut stream = open(&engine, decode_request(), context.clone()).await;
+    let (request, kv) = namespaced_decode_request(namespace);
+    let mut stream = open(&engine, request, context.clone()).await;
     let terminal = next_within(&mut stream).await.expect("terminal");
     assert_eq!(terminal.finish_reason, Some(FinishReason::Cancelled));
     let sent = server.fake.requests();
     assert_eq!(sent.len(), 1, "Generate was sent");
+    assert_eq!(sent[0].kv, Some(kv));
     let stopping = sent[0].stopping.as_ref().expect("stopping");
     assert_eq!(stopping.max_tokens, Some(1));
     assert_eq!(stopping.min_tokens, None);

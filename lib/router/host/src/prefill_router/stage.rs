@@ -83,6 +83,22 @@ pub struct PrefillDispatched {
     /// Frees the KV booking early, so a migration retry can release it while
     /// the prefill stream still runs. `None` for built-in modes.
     pub(super) booking: Option<RequestAttemptRelease>,
+    /// The backend priority the KV selection resolved, which the decode leg
+    /// is sent with. `None` for built-in modes.
+    pub(super) backend_priority: Option<i32>,
+    /// The policy class the KV selection resolved, which decode routing reads
+    /// from the request's metadata. `None` for built-in modes.
+    pub(super) policy_class: Option<String>,
+}
+
+impl PrefillPlan {
+    /// Give the plan up without dispatching it, releasing what it booked.
+    /// `error` is recorded as the cause.
+    pub(super) async fn abort(self, error: Option<&anyhow::Error>) {
+        if let Self::Booked { route, .. } = self {
+            route.abort(error).await;
+        }
+    }
 }
 
 impl StageRouter for PrefillRouter {
@@ -104,6 +120,10 @@ impl StageRouter for PrefillRouter {
     /// frontend's request, or a prefill leg built from it, can carry an
     /// encoder export; the LoRA and Direct checks read the routing hints, so
     /// they apply to every caller.
+    ///
+    /// Starts no classifier lifecycle. A caller that owns one starts it
+    /// first, for the binding it resolved, and checks that the plan was
+    /// booked on that binding.
     ///
     /// Selection runs on the request's `engine_context`, so stopping that
     /// context cancels it. `generate` passes the prefill leg, whose context
@@ -201,13 +221,15 @@ impl StageRouter for PrefillRouter {
         plan: PrefillPlan,
         client: Option<Arc<dyn AsyncEngineContext>>,
     ) -> Result<PrefillDispatched> {
-        let PrefillPlan::Booked { binding, route } = plan else {
+        let PrefillPlan::Booked { binding, mut route } = plan else {
             anyhow::bail!("an untargeted prefill plan has no prefill worker to dispatch to");
         };
         // The leg carries the client request's export and whether it can be
         // released, so this is the handoff of the request the leg serves.
         let handoff = EncoderHandoff::for_request(&request);
         let booking = route.attempt_release();
+        let backend_priority = route.backend_priority();
+        let policy_class = route.take_policy_class();
         let prefill_ctx = request.context();
         let (prepared, stream) = binding
             .router
@@ -245,6 +267,8 @@ impl StageRouter for PrefillRouter {
             prepared,
             stream,
             booking,
+            backend_priority,
+            policy_class,
         })
     }
 }

@@ -2166,6 +2166,7 @@ class KvRouterConfig:
         shared_cache_type: str = "none",
         router_predicted_ttl_secs: Optional[float] = None,
         conditional_disagg_enabled: bool = False,
+        conditional_disagg_media_requires_prefill: bool = False,
         conditional_disagg_policy: str = "isl_bounding",
         conditional_disagg_eff_isl_threshold: int = 2048,
         conditional_disagg_eff_isl_ratio_threshold: float = 0.7,
@@ -2245,6 +2246,7 @@ class KvRouterConfig:
             shared_cache_multiplier: Deprecated; set this in the default policy parameters. Omitted values use the policy default (0.5 when shared cache is enabled).
             shared_cache_type: External shared KV cache type, "none" or "hicache" (default: "none").
             conditional_disagg_enabled: Enable conditional-disagg bypass from prefill to decode (default: False).
+            conditional_disagg_media_requires_prefill: Keep media without block routing metadata on remote prefill.
             conditional_disagg_policy: Conditional-disagg policy, one of "isl_bounding", "prefill_load", or "isl_or_load" (default: "isl_bounding").
             conditional_disagg_eff_isl_threshold: For "isl_bounding" and the ISL arm of "isl_or_load", require effective ISL to be below this many tokens (default: 2048).
             conditional_disagg_eff_isl_ratio_threshold: For "isl_bounding" and the ISL arm of "isl_or_load", require effective ISL / raw ISL to be below this value (default: 0.7).
@@ -3359,8 +3361,6 @@ class EntrypointArgs:
         *,
         tls_client_ca_cert_path: Optional[str] = None,
         metrics_prefix: Optional[str] = None,
-        # TODO(release 1.9): Remove this Anthropic no-op flag (Messages is on by default since 1.8).
-        enable_anthropic_api: Optional[bool] = None,
         enable_systemone_api: Optional[bool] = None,
         strip_anthropic_preamble: Optional[bool] = None,
         enable_streaming_tool_dispatch: Optional[bool] = None,
@@ -3406,7 +3406,6 @@ class EntrypointArgs:
             chat_engine_factory: Optional Python chat completions engine factory callback
             ais_perf_config: Canonical AIS configuration for default KV routing
             metrics_prefix: Optional Prometheus metrics prefix override
-            enable_anthropic_api: Deprecated; accepted but ignored
             enable_systemone_api: Optional System One typed-decisions API override
             strip_anthropic_preamble: Optional Anthropic preamble stripping override
             enable_streaming_tool_dispatch: Optional streaming tool dispatch override

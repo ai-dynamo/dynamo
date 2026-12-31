@@ -22,14 +22,16 @@ from tests.deploy.dgd_utils import (
     ManagedDeployment,
     PodStatusDetail,
 )
-from tests.deploy.n2_utils import (
+from tests.deploy.n2_matrix import (
     DEFAULT_RELEASE_LINE,
-    MODELS,
+    RELEASE_CATALOG,
     VersionPair,
-    compatibility_spec,
+    historical_images,
+    nightly_release_line,
     runtime_version,
     version_matrix,
 )
+from tests.deploy.n2_utils import MODELS, compatibility_spec
 
 pytestmark = [
     pytest.mark.unit,
@@ -100,33 +102,46 @@ async def test_api_checks_rebuild_failed_port_forward(
 
 
 def test_matrix_uses_both_age_directions_without_candidate_controls():
-    releases = json.loads((ROOT / "tests/deploy/n2/releases.json").read_text())
-    major, minor = map(int, DEFAULT_RELEASE_LINE.split("."))
-    previous = [releases[f"{major}.{minor - age}"] for age in (1, 2)]
-    pairs = version_matrix(
-        releases, DEFAULT_RELEASE_LINE, "candidate-fe", "candidate-wk"
-    )
-    assert [(p.frontend, p.worker) for p in pairs] == [
-        (previous[0]["frontend"], "candidate-wk"),
-        ("candidate-fe", previous[0]["worker"]),
-        (previous[1]["frontend"], "candidate-wk"),
-        ("candidate-fe", previous[1]["worker"]),
+    n_minus_one = {"frontend": "fe:1.4.2", "worker": "wk:1.4.2"}
+    n_minus_two = {"frontend": "fe:1.3.1", "worker": "wk:1.3.1"}
+    releases = {"1.4": n_minus_one, "1.3": n_minus_two}
+    pairs = version_matrix(releases, "1.5", "candidate-fe", "candidate-wk")
+    assert pairs == [
+        VersionPair("old-frontend-1", n_minus_one["frontend"], "candidate-wk"),
+        VersionPair("old-worker-1", "candidate-fe", n_minus_one["worker"]),
+        VersionPair("old-frontend-2", n_minus_two["frontend"], "candidate-wk"),
+        VersionPair("old-worker-2", "candidate-fe", n_minus_two["worker"]),
     ]
 
 
 def test_release_catalog_covers_configured_n_minus_one_and_two():
-    releases = json.loads((ROOT / "tests/deploy/n2/releases.json").read_text())
-    major, minor = map(int, DEFAULT_RELEASE_LINE.split("."))
-    required = {f"{major}.{minor - age}" for age in (1, 2)}
+    releases = json.loads(RELEASE_CATALOG.read_text())
 
-    assert required <= releases.keys(), (
-        f"release catalog is missing {sorted(required - releases.keys())} "
-        f"required by release line {DEFAULT_RELEASE_LINE}"
-    )
+    assert len(historical_images(releases, DEFAULT_RELEASE_LINE)) == 4
+
+
+def test_nightly_rejects_stale_window_after_a_stable_release():
+    major, minor = map(int, DEFAULT_RELEASE_LINE.split("."))
+    preceding_stable = f"v{major}.{minor - 1}.12"
+    prerelease = f"v{major}.{minor}.0-rc.1"
+    assert nightly_release_line([preceding_stable, prerelease]) == DEFAULT_RELEASE_LINE
+
+    with pytest.raises(ValueError, match=rf"expected {major}\.{minor + 1}, configured"):
+        nightly_release_line([preceding_stable, f"v{major}.{minor}.0"])
+
+
+def test_historical_images_rejects_a_pin_from_another_release_line():
+    releases = {
+        "1.4": {"frontend": "fe:1.4.2", "worker": "wk:1.3.1"},
+        "1.3": {"frontend": "fe:1.3.1", "worker": "wk:1.3.1"},
+    }
+
+    with pytest.raises(ValueError, match=r"release 1\.4 pins worker to wk:1\.3\.1"):
+        historical_images(releases, "1.5")
 
 
 def test_matrix_names_missing_release_catalog_entry():
-    releases = json.loads((ROOT / "tests/deploy/n2/releases.json").read_text())
+    releases = json.loads(RELEASE_CATALOG.read_text())
     major, minor = map(int, DEFAULT_RELEASE_LINE.split("."))
     missing = f"{major}.{minor - 1}"
     releases.pop(missing)
@@ -139,7 +154,7 @@ def test_matrix_names_missing_release_catalog_entry():
 
 
 @pytest.mark.parametrize("scenario", ["chat", "embedding"])
-@pytest.mark.parametrize("worker_version", ["1.4.2", "1.5.0", "1.5.1", "1.6.0"])
+@pytest.mark.parametrize("worker_version", ["1.4.2", "1.5.0", "1.5.1", "1.7.1"])
 def test_example_patching_preserves_command_and_sets_component_versions(
     scenario, worker_version
 ):

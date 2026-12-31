@@ -103,10 +103,14 @@ way (`binding_for_request`).
    the prefill leg (`prefill_leg`): one token, its own cancellation context,
    the session affinity, and, if the request has an encoder export, whether
    that export can be released unused.
-3. `schedule`, with the leg, resolves the binding again, runs the LoRA-stage
+3. `generate` resolves the binding again (see "The binding is checked again
+   after the Prefill phase barrier") and starts or resumes the request's
+   classifier lifecycle for it (see "The classifier lifecycle starts before
+   `schedule`").
+4. `schedule`, with the leg, resolves the binding itself, runs the LoRA-stage
    and Direct-mode checks, and books a prefill worker. Selection runs on the
    leg's context, which the client cannot stop.
-4. `dispatch`, with the leg, the plan and the client's context, sends the
+5. `dispatch`, with the leg, the plan and the client's context, sends the
    leg. The client's context is what lets a client cancellation stop the
    prefill (see "Prefill survives client cancellation").
 
@@ -154,6 +158,9 @@ same rules as the gate. It was added in review of ai-dynamo/dynamo#16736.
 
 If that second check finds `Untargeted`, the request is forwarded to decode
 with its tracker back in the phase it arrived in.
+
+`generate` makes this check itself, because the classifier lifecycle starts
+on its result. `schedule` then resolves the binding once more when it books.
 
 ### Worker lookups go first
 
@@ -255,11 +262,27 @@ to it before the send (`cancellation.rs`), so a client cancellation stops the
 remote prefill. A request whose encoder export must be consumed is never
 linked.
 
-### The prefill hop does not start the classifier lifecycle
+### The classifier lifecycle starts before `schedule`
 
-KV selection returns early for `RequestPhase::Prefill`
-(`routing_host/kv.rs`). Only the decode leg starts the request-classifier
-lifecycle.
+In disaggregated serving `PrefillRouter` owns the request's classifier
+lifecycle from before prefill selection to the end of the decode response
+(see "Classifier ownership in disaggregated serving" in `../README.md`).
+`generate` starts it, or resumes the one a failed attempt parked, after the
+second binding check and before `schedule`: the prefill scheduler classifies,
+queues and gates the request during selection.
+
+The lifecycle is the frontend's. `schedule` and `dispatch` neither start nor
+read it, so another caller of `schedule` starts none. KV selection still
+returns early for `RequestPhase::Prefill` (`routing_host/kv.rs`) and starts
+no lifecycle of its own.
+
+`schedule` resolves the binding once more. If the target was replaced or
+cleared between `generate`'s read and that one, `schedule` books on a binding
+the lifecycle was not started for, or on none. `generate` then gives the plan
+up and fails the request with the activation-pending error, which Migration
+retries; the lifecycle is parked for that retry, or aborted when the request
+cannot be retried. No await separates the two reads, so only a target change
+on another thread can open this window.
 
 ## Use 2: Discovery
 

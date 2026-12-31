@@ -93,6 +93,15 @@ spec:
                       - kimi-k3-sglang-gb300-agg-agentic
               topologyKey: kubernetes.io/hostname
 
+      tolerations:
+        - key: kubernetes.io/arch
+          operator: Equal
+          value: arm64
+          effect: NoSchedule
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+
       containers:
         - name: aiperf
           image: nvcr.io/nvidia/ai-dynamo/aiperf:0.12.0
