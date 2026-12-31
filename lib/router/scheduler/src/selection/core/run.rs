@@ -43,6 +43,7 @@
 //!   `dropped_book_selection_during_routing_record_frees_booking_and_claim`).
 
 use super::hint::{BookingHint, booking_hint};
+use dynamo_kv_hashing::routing::BlockHashOptions;
 use dynamo_kv_indexer::max_reusable_blocks;
 use dynamo_session_affinity::{SessionAffinityMode, validate_dispatch_target};
 
@@ -854,7 +855,27 @@ impl SelectionCore {
         // Recorded before `?` so a shared-cache failure is still accounted
         // when the index lookup fails.
         *lookup = Some(timings);
-        let tiered = tiered?;
+        let mut tiered = tiered?;
+        // A multimodal prompt gets no tail credit: its block metadata is per
+        // full block, so its unit hashes cannot be reproduced.
+        if allow_cache_credit
+            && let Some((tokens, block_mm_infos)) = prompt.routing_tokens_and_mm_infos()
+            && block_mm_infos.is_none_or(|infos| infos.iter().all(Option::is_none))
+        {
+            entry.indexer.credit_partial_tails(
+                &mut tiered,
+                tokens,
+                entry.block_size,
+                BlockHashOptions {
+                    block_mm_infos: None,
+                    lora_name: prompt.lora_name,
+                    cache_namespace: prompt.cache_namespace,
+                    lookahead_tokens: Some(
+                        prompt.lookahead_tokens.unwrap_or(entry.lookahead_tokens),
+                    ),
+                },
+            );
+        }
         let overlap = OverlapAnalysis::new(
             &CacheHitWeights::from(&self.config.selection),
             entry.block_size,

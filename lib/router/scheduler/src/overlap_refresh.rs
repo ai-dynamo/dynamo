@@ -291,6 +291,7 @@ mod tests {
                     ..Default::default()
                 },
                 lower_tier: HashMap::new(),
+                ..Default::default()
             })
         }
     }

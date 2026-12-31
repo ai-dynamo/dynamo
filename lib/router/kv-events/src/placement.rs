@@ -26,6 +26,11 @@ pub struct Placement {
     /// attention group (and every legacy publisher).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_cache_group: Option<KvCacheGroupTag>,
+    /// Hash unit of a sub-block tail store: its blocks are `unit` tokens long
+    /// and chain below a full block or the root. `None` for full blocks. Set
+    /// only by a normalizer built with partial tails on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_tail_unit: Option<std::num::NonZeroU32>,
 }
 
 impl Placement {
@@ -35,6 +40,7 @@ impl Placement {
             tier,
             residency_domain: ResidencyDomain::Worker,
             kv_cache_group: None,
+            partial_tail_unit: None,
         }
     }
 
@@ -105,6 +111,9 @@ impl PlacementEvent {
         event.block_id_mapping = self.block_id_mapping;
         if let Some(kv_cache_group) = self.placement.kv_cache_group {
             event = event.with_kv_cache_group(kv_cache_group);
+        }
+        if let Some(unit) = self.placement.partial_tail_unit {
+            event = event.with_partial_tail_unit(unit);
         }
         event
     }

@@ -558,6 +558,7 @@ impl PositionalIndexer {
                     session_id: None,
                     block_id_mapping: None,
                     kv_cache_group: None,
+                    partial_tail_unit: None,
                     storage_tier: crate::prelude::StorageTier::Device,
                     residency_domain: crate::prelude::WireResidencyDomain::explicit(
                         crate::prelude::ResidencyDomain::Worker,

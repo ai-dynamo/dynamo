@@ -103,6 +103,7 @@ impl ReplayIndexer {
                     ..MatchDetails::default()
                 },
                 lower_tier: Default::default(),
+                ..Default::default()
             });
         }
         self.find_tiered_matches(sequence).await
@@ -124,7 +125,11 @@ impl ReplayIndexer {
             &device,
             LowerTierQueryOptions::default(),
         );
-        Ok(TieredMatchDetails { device, lower_tier })
+        Ok(TieredMatchDetails {
+            device,
+            lower_tier,
+            ..Default::default()
+        })
     }
 
     async fn flush(&self) -> usize {

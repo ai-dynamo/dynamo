@@ -59,6 +59,8 @@ pub struct IndexerConfig {
     pub predicted_ttl_secs: Option<f64>,
     /// TTL of a primary approximate indexer.
     pub ttl_secs: f64,
+    /// Index sub-block tail stores next to the full-block indexes.
+    pub index_partial_tails: bool,
 }
 
 impl Default for IndexerConfig {
@@ -68,6 +70,7 @@ impl Default for IndexerConfig {
             approximate_cache_policy: ApproximateCachePolicyKind::default(),
             predicted_ttl_secs: None,
             ttl_secs: 120.0,
+            index_partial_tails: false,
         }
     }
 }

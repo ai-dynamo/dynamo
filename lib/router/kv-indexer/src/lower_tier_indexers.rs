@@ -15,7 +15,7 @@
 //! so tier semantics stay aligned across the two surfaces.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::checkpoint_lanes::CheckpointLanes;
 use crate::kv_hints::{KvTransferCandidateSource, KvTransferCandidates};
@@ -23,6 +23,7 @@ use crate::prelude::{
     KvCacheEvent, KvCacheEventData, KvCacheEventError, LocalBlockHash, ResidencyProjection,
     ResidencyRoutingSnapshot, RouterEvent, StorageTier, WorkerId, WorkerWithDpRank,
 };
+use crate::tail_index::PartialTailIndex;
 use crate::{
     CacheOwnerBlockCounts, InlineLowerTierIndexer, KvCacheGroupResidency, KvIndexerMetrics,
     KvRouterError, LowerTierContinuation, LowerTierIndexer, LowerTierMatchDetails, MatchDetails,
@@ -45,6 +46,9 @@ pub struct LowerTierIndexers {
     /// Recurrent checkpoint presence by owner and storage tier, with the
     /// lanes that apply its changes.
     checkpoint_lanes: Arc<CheckpointLanes>,
+    /// Sub-block tails, set once when the partition indexes them. Unset, it
+    /// costs every event and lookup one load.
+    partial_tails: Arc<OnceLock<PartialTailIndex>>,
 }
 
 impl std::fmt::Debug for LowerTierIndexers {
@@ -100,7 +104,18 @@ impl LowerTierIndexers {
                 Arc::new(KvCacheGroupResidency::new()),
                 num_threads,
             )),
+            partial_tails: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Index sub-block tails from now on. Shared by every clone.
+    pub fn enable_partial_tails(&self) {
+        self.partial_tails.get_or_init(PartialTailIndex::new);
+    }
+
+    /// The tail index, when the partition indexes partial tails.
+    pub fn partial_tails(&self) -> Option<&PartialTailIndex> {
+        self.partial_tails.get()
     }
 
     /// Replace the immutable owner-to-worker projection used by future
@@ -304,6 +319,9 @@ impl InlineLowerTierIndexers {
 pub struct TieredMatchDetails {
     pub device: MatchDetails,
     pub lower_tier: HashMap<StorageTier, LowerTierMatchDetails>,
+    /// Sub-block tail tokens each rank holds in a tier past the end of its
+    /// full-block match. Empty unless the partition indexes partial tails.
+    pub partial_tail_tokens: FxHashMap<(WorkerWithDpRank, StorageTier), usize>,
 }
 
 impl TieredMatchDetails {
@@ -354,6 +372,7 @@ impl From<WireTieredMatchDetails> for TieredMatchDetails {
                 ..Default::default()
             },
             lower_tier,
+            partial_tail_tokens: FxHashMap::default(),
         }
     }
 }

@@ -420,6 +420,17 @@ Configure scoring through [default policy parameters](../../developer-guide/know
   Environment variable: `DYN_SERVE_INDEXER`
 </ParamField>
 
+<ParamField path="--kv-index-partial-tails / --no-kv-index-partial-tails" type="boolean" default="false">
+  **Experimental.** Index the sub-block tail KV events that an engine publishes when its hash unit is
+  smaller than the KV block size, such as vLLM with `--prefix-match-unit`. A prompt's matched tail
+  tokens are added to that worker's cache-hit estimate at the tier's cache-hit weight; block counts
+  stay whole. It applies to the KV event streams the router subscribes to itself, and requires KV
+  events and a local indexer. See
+  [Offloading Support Matrix](../../developer-guide/knowledge-base/modular-components/router/offloading-support-matrix.md#sub-block-tails).
+
+  Environment variable: `DYN_KV_INDEX_PARTIAL_TAILS`
+</ParamField>
+
 <ParamField path="--router-replica-sync / --no-router-replica-sync" type="boolean" default="false">
   Enable best-effort active-sequence synchronization through the Runtime event plane.
   Session-affinity sync is separate and starts with `--router-session-affinity-ttl-secs`. See
@@ -743,7 +754,7 @@ The `router` section's values override the matching flags and environment variab
 | Settings | Keys |
 |---|---|
 | Cache indexing | `use_kv_events`, `router_ttl_secs`, `router_approximate_cache_policy`, `router_event_threads`, `router_predicted_ttl_secs` |
-| External and session caches | `use_remote_indexer`, `serve_indexer`, `enable_session_prefix_index`, `shared_cache_type` |
+| External and session caches | `use_remote_indexer`, `serve_indexer`, `enable_session_prefix_index`, `kv_index_partial_tails`, `shared_cache_type` |
 | Load tracking | `router_track_active_blocks`, `router_track_output_blocks`, `router_assume_kv_reuse`, `router_track_prefill_tokens`, `router_prefill_load_model` |
 | Replica sync and identity | `router_replica_sync`, `router_tracking_hash`, `router_tracking_key_file`, `router_tracking_key_id` |
 | Cache-tier accounting | `host_cache_hit_weight`, `disk_cache_hit_weight` |

@@ -130,7 +130,11 @@ impl WorkerRegistry {
             .as_ref()
             .filter(|snapshot| snapshot.matches(record))
         {
-            let state = snapshot.decode()?;
+            let mut state = snapshot.decode()?;
+            // A snapshot does not carry the option: it is this partition's.
+            state.normalizer = state
+                .normalizer
+                .with_partial_tails(indexer.indexes_partial_tails());
             let routing_ids = state.normalizer.uses_routing_block_ids();
             record
                 .checkpoint_block_ids

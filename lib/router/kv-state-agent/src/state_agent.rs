@@ -788,6 +788,7 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
             tier: StorageTier::Device,
             residency_domain: domain,
             kv_cache_group: None,
+            partial_tail_unit: None,
         };
         self.apply_and_publish_chunk(vec![PlacementEvent::new(
             placement,
@@ -2040,6 +2041,7 @@ mod tests {
                 tier: StorageTier::HostPinned,
                 residency_domain: domain,
                 kv_cache_group: None,
+                partial_tail_unit: None,
             },
             KvCacheEvent {
                 event_id: 0,

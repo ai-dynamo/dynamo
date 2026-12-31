@@ -8,6 +8,7 @@
 //! and can be used by any crate that needs to decode the raw ZMQ payloads.
 
 use std::collections::hash_map::Entry;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 
@@ -131,6 +132,14 @@ pub struct ZmqEventNormalizer {
     /// so repeated stores of a recurrent group are not counted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     idempotent_stores: bool,
+    /// Accept sub-block tail stores. See [`Self::with_partial_tails`]. The
+    /// router that registers the source sets it, so a snapshot leaves it out.
+    #[serde(skip)]
+    partial_tails: bool,
+    /// Hash unit of each worker's tails, learned from its first accepted tail
+    /// and reset by a clear. Never read for full blocks.
+    #[serde(skip)]
+    tail_units: FxHashMap<WorkerWithDpRank, u32>,
 }
 
 const STORAGE_TIERS: usize = 4;
@@ -232,6 +241,8 @@ impl ZmqEventNormalizer {
             recurrent_presence: FxHashMap::default(),
             recurrent_copies: FxHashMap::default(),
             idempotent_stores: false,
+            partial_tails: false,
+            tail_units: FxHashMap::default(),
         }
     }
 
@@ -251,6 +262,8 @@ impl ZmqEventNormalizer {
             recurrent_presence: FxHashMap::default(),
             recurrent_copies: FxHashMap::default(),
             idempotent_stores: false,
+            partial_tails: false,
+            tail_units: FxHashMap::default(),
         }
     }
 
@@ -277,6 +290,17 @@ impl ZmqEventNormalizer {
     pub fn with_idempotent_stores(mut self, idempotent: bool) -> Self {
         self.idempotent_stores = idempotent;
         self.recurrent_copies.clear();
+        self
+    }
+
+    /// Accept a `BlockStored` smaller than the block size as a sub-block tail
+    /// (vLLM `--prefix-match-unit`) instead of dropping it. Its blocks are
+    /// hashed at the hash unit, and the event is tagged with
+    /// [`Placement::partial_tail_unit`]. Opt in only when the consumer
+    /// indexes tails: a consumer that does not drops the tagged event.
+    pub fn with_partial_tails(mut self, enabled: bool) -> Self {
+        self.partial_tails = enabled;
+        self.tail_units.clear();
         self
     }
 
@@ -421,6 +445,9 @@ impl ZmqEventNormalizer {
             match StorageTier::from_kv_medium(m) {
                 Some(StorageTier::Device | StorageTier::HostPinned) => {}
                 Some(_) if ownership == KvEventOwnership::Framework && !recurrent => {
+                    if let Some(accepted) = self.accept_partial_tail(&raw, worker) {
+                        accepted?;
+                    }
                     self.check_mm_namespace(&raw)?;
                     return Ok(raw);
                 }
@@ -509,8 +536,15 @@ impl ZmqEventNormalizer {
                 medium,
                 ..
             } => {
-                if let Some(reason) = self.filter_partial_block(*block_size, worker) {
-                    return Err(reason);
+                // An accepted tail skips the full-block history: a tail
+                // never proves or disproves the worker's block size.
+                match self.accept_partial_tail(&raw, worker) {
+                    Some(accepted) => accepted?,
+                    None => {
+                        if let Some(reason) = self.filter_partial_block(*block_size, worker) {
+                            return Err(reason);
+                        }
+                    }
                 }
                 // A store without tokens names hashes only and has no
                 // lookahead to compare: lower-tier stores, and the
@@ -525,6 +559,7 @@ impl ZmqEventNormalizer {
             }
             RawKvEvent::AllBlocksCleared { .. } => {
                 self.full_block_workers.remove(&worker);
+                self.tail_units.remove(&worker);
                 // A restarted engine warns again if its lookahead still differs.
                 self.lookahead_mismatch_workers.remove(&worker);
                 // The clear is published untagged and drops the worker's
@@ -599,11 +634,15 @@ impl ZmqEventNormalizer {
             } else {
                 (self.image_token_id, self.video_token_id)
             };
+        // A tail's blocks are hashed at its unit, which is what conversion
+        // checks each block's size against.
+        let tail_unit = self.accepted_tail_unit(&raw, worker);
+        let block_size = tail_unit.map_or(self.kv_block_size, NonZeroU32::get);
         let convert = |raw| {
             convert_event(
                 raw,
                 event_id,
-                self.kv_block_size,
+                block_size,
                 worker,
                 &self.warning_count,
                 image_token_id,
@@ -622,6 +661,8 @@ impl ZmqEventNormalizer {
                     event.event.data = KvCacheEventData::Removed(KvCacheRemoveData {
                         block_hashes: Vec::new(),
                     });
+                } else {
+                    event.placement.partial_tail_unit = tail_unit;
                 }
                 Some(event)
             }
@@ -646,6 +687,86 @@ impl ZmqEventNormalizer {
     ) -> Option<PlacementEvent> {
         let raw = self.preprocess(raw, worker)?;
         self.normalize_preprocessed(raw, event_id, worker)
+    }
+
+    /// Classify a store below the block size as a sub-block tail when partial
+    /// tails are on. `None` when the option is off or the store is not
+    /// tail-shaped: it then gets the full-block handling. A tail-shaped store
+    /// whose unit differs from the one the worker's first tail set is
+    /// filtered as [`ZmqEventFilterReason::PartialBlock`].
+    ///
+    /// A tail never writes `kv_block_size` or the full-block history, so a
+    /// worker whose first store is a tail handles full blocks as before.
+    fn accept_partial_tail(
+        &mut self,
+        raw: &RawKvEvent,
+        worker: WorkerWithDpRank,
+    ) -> Option<Result<(), ZmqEventFilterReason>> {
+        if !self.partial_tails {
+            return None;
+        }
+        let unit = self.tail_shape(raw)?;
+        Some(match self.tail_units.entry(worker) {
+            Entry::Vacant(entry) => {
+                entry.insert(unit);
+                Ok(())
+            }
+            Entry::Occupied(entry) if *entry.get() == unit => Ok(()),
+            Entry::Occupied(entry) => {
+                tracing::debug!(
+                    unit,
+                    learned_unit = *entry.get(),
+                    worker_id = worker.worker_id,
+                    dp_rank = worker.dp_rank,
+                    "Filtering sub-block tail with a different hash unit than the worker's"
+                );
+                Err(ZmqEventFilterReason::PartialBlock)
+            }
+        })
+    }
+
+    /// The unit of a store [`Self::accept_partial_tail`] accepted.
+    fn accepted_tail_unit(&self, raw: &RawKvEvent, worker: WorkerWithDpRank) -> Option<NonZeroU32> {
+        if !self.partial_tails {
+            return None;
+        }
+        let unit = self.tail_shape(raw)?;
+        (self.tail_units.get(&worker) == Some(&unit))
+            .then_some(unit)
+            .and_then(NonZeroU32::new)
+    }
+
+    /// The hash unit of a store that can be a sub-block tail: a unit that
+    /// divides the block size, a token window for every hash plus the
+    /// lookahead, and no multimodal or extra-key folding, which a request
+    /// hashed at the unit cannot reproduce.
+    fn tail_shape(&self, raw: &RawKvEvent) -> Option<u32> {
+        let RawKvEvent::BlockStored {
+            block_hashes,
+            token_ids,
+            block_size,
+            block_mm_infos,
+            lookahead_tokens,
+            extra_key_folds,
+            ..
+        } = raw
+        else {
+            return None;
+        };
+        let unit = u32::try_from(*block_size).ok()?;
+        let lookahead = lookahead_tokens.unwrap_or(0) as usize;
+        let shaped = unit > 0
+            && unit < self.kv_block_size
+            && self.kv_block_size.is_multiple_of(unit)
+            && !block_hashes.is_empty()
+            && token_ids.len() >= block_hashes.len() * *block_size + lookahead
+            && block_mm_infos
+                .as_ref()
+                .is_none_or(|infos| infos.iter().all(Option::is_none))
+            && extra_key_folds
+                .as_ref()
+                .is_none_or(|folds| !folds.iter().any(|&fold| fold));
+        shaped.then_some(unit)
     }
 
     /// Filter partial-tail `BlockStored` events from engines whose hash unit is

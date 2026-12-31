@@ -405,6 +405,7 @@ impl SyncReplayIndexer {
                     .tree
                     .find_match_details_with_options(sequence, false, retain),
                 lower_tier: Default::default(),
+                ..Default::default()
             };
         };
         let device = self
@@ -417,7 +418,11 @@ impl SyncReplayIndexer {
                 retain_kv_transfer_chain: retain,
             },
         );
-        TieredMatchDetails { device, lower_tier }
+        TieredMatchDetails {
+            device,
+            lower_tier,
+            ..Default::default()
+        }
     }
 
     /// Applies a batch in order, so later placements observe the whole batch.

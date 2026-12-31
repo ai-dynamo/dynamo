@@ -185,6 +185,7 @@ impl ListenerRecord {
         indexer: Indexer,
         watermark: Arc<AtomicU64>,
     ) -> Self {
+        let partial_tails = indexer.indexes_partial_tails();
         Self {
             endpoint,
             replay_endpoint,
@@ -199,6 +200,7 @@ impl ListenerRecord {
                 block_size,
                 engine_owned_mm_identity,
                 mm_request_cache_scope,
+                partial_tails,
             ))),
             runtime: Mutex::new(ListenerRuntime {
                 status: ListenerStatus::Pending,
@@ -1381,6 +1383,62 @@ mod tests {
             .unwrap();
         assert_eq!(scores.scores.get(&WorkerWithDpRank::new(2, 0)), Some(&1));
         registry.root_cancel_token.cancel();
+    }
+
+    /// A listener accepts sub-block tails only when the indexer it feeds
+    /// indexes them, so the option needs no flag of its own here.
+    #[tokio::test]
+    async fn listener_accepts_partial_tails_only_for_an_indexer_that_indexes_them() {
+        for partial_tails in [false, true] {
+            let registry = test_registry();
+            registry
+                .index()
+                .set_indexer_policy(dynamo_kv_indexer::IndexerPolicy {
+                    partial_tails,
+                    ..dynamo_kv_indexer::IndexerPolicy::event_driven()
+                });
+            registry
+                .register(
+                    1,
+                    "tcp://127.0.0.1:15580".to_string(),
+                    0,
+                    "test-model".to_string(),
+                    "default".to_string(),
+                    4,
+                    None,
+                    false,
+                    false,
+                    false,
+                )
+                .await
+                .unwrap();
+            let record = Arc::clone(&registry.workers.get(&1).unwrap().listeners[&0]);
+            let tail = (
+                "BlockStored",
+                vec![5_u64],
+                Option::<u64>::None,
+                vec![1_u32; 2],
+                2_usize,
+                Option::<u64>::None,
+                "GPU",
+            );
+            let mut batch = dynamo_kv_events::zmq_wire::decode_event_batch(
+                &rmp_serde::to_vec(&(0.0_f64, vec![tail], Some(0_i32))).unwrap(),
+            )
+            .unwrap();
+            let event = record
+                .ingest
+                .lock()
+                .await
+                .normalizer
+                .normalize(batch.events.remove(0), 1, WorkerWithDpRank::new(1, 0))
+                .unwrap();
+            assert_eq!(
+                event.placement.partial_tail_unit.map(|unit| unit.get()),
+                partial_tails.then_some(2)
+            );
+            registry.root_cancel_token.cancel();
+        }
     }
 
     #[tokio::test]

@@ -53,6 +53,7 @@ _ROUTER_SETTINGS = (
     "use_remote_indexer",
     "serve_indexer",
     "enable_session_prefix_index",
+    "kv_index_partial_tails",
     "shared_cache_type",
     "router_predicted_ttl_secs",
 )
@@ -107,6 +108,7 @@ _LOAD_AWARE_KWARG_OVERRIDES = {
     "router_track_prefill_tokens": True,
     "use_remote_indexer": False,
     "serve_indexer": False,
+    "kv_index_partial_tails": False,
     "shared_cache_multiplier": 0.0,
     "shared_cache_type": "none",
     "router_predicted_ttl_secs": None,
@@ -212,6 +214,7 @@ class KvRouterConfigBase(ConfigBase):
     use_remote_indexer: bool = False
     serve_indexer: bool = False
     enable_session_prefix_index: bool = False
+    kv_index_partial_tails: bool = False
     shared_cache_multiplier: Optional[float] = None
     shared_cache_type: str = "none"
     conditional_disagg_enabled: bool = False
@@ -787,6 +790,21 @@ class KvRouterArgGroup(ArgGroup):
                 "index for routing decisions yet."
             ),
             dest="enable_session_prefix_index",
+            env=self.env,
+        )
+        add_negatable_bool_argument(
+            g,
+            flag_name="--kv-index-partial-tails",
+            env_var="DYN_KV_INDEX_PARTIAL_TAILS",
+            default=False,
+            help=(
+                "[EXPERIMENTAL] KV Router: Index sub-block tail KV events that engines "
+                "publish when their hash unit is smaller than the block size (vLLM "
+                "--prefix-match-unit), and credit a prompt's matched tail tokens in "
+                "its cache-hit estimate. Applies to the router's own ZMQ listeners. "
+                "Requires KV events and a local indexer."
+            ),
+            dest="kv_index_partial_tails",
             env=self.env,
         )
         add_argument(
