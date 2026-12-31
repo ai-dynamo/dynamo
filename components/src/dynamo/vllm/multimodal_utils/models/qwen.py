@@ -132,20 +132,6 @@ def _with_resize_kwargs(
     overrides: Dict[str, Any] = {}
     for kwargs in levels:
         size = kwargs.get("size") or {}
-        if (
-            not grid_params.request_size_overrides_engine_pixels
-            and size
-            and not (
-                kwargs.get("min_pixels") is not None
-                and kwargs.get("max_pixels") is not None
-            )
-        ):
-            # Qwen2/2.5 replaces size only with a complete pixel-limit pair.
-            kwargs = {
-                **kwargs,
-                "min_pixels": size.get("shortest_edge"),
-                "max_pixels": size.get("longest_edge"),
-            }
         for name, edge in (
             ("min_pixels", "shortest_edge"),
             ("max_pixels", "longest_edge"),

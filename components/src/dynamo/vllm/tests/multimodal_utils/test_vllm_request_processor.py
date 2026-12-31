@@ -12,7 +12,9 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
+from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor
 from vllm import SamplingParams
+from vllm.config import MultiModalConfig
 from vllm.multimodal.cache import (
     LruKeyReplicatedSenderCache,
     MultiModalProcessorOnlyCache,
@@ -2834,15 +2836,15 @@ def test_qwen_handoff_uses_engine_resize_kwargs(
         pytest.param(
             {"max_pixels": 1003520},
             "qwen2_5_vl",
-            [[1, 80, 140], [1, 4, 4]],
-            id="qwen2_request_size_wins_with_unpaired_engine_limit",
+            [[1, 54, 94], [1, 4, 4]],
+            id="qwen2_single_engine_limit_wins",
         ),
     ],
 )
 def test_qwen_handoff_request_size_with_engine_pixel_limits(
     monkeypatch, engine_kwargs, model_type, expected_grid
 ):
-    """Qwen2/2.5 uses engine pixels only as a pair; Qwen3 uses request size."""
+    """Qwen3 request size wins over engine pixel limits."""
     handoff = _qwen_handoff(
         monkeypatch,
         engine_kwargs,
@@ -2851,6 +2853,35 @@ def test_qwen_handoff_request_size_with_engine_pixel_limits(
     )
 
     assert handoff["image_grid_thw"] == expected_grid
+
+
+_FULL_SIZE = {"shortest_edge": 3136, "longest_edge": 12845056}
+
+
+@pytest.mark.filterwarnings(
+    "ignore:Passing .min_pixels. and .max_pixels.:FutureWarning"
+)
+@pytest.mark.parametrize(
+    "engine_kwargs, request_kwargs",
+    [
+        ({"max_pixels": 1003520}, {"size": _FULL_SIZE}),
+        ({"size": {**_FULL_SIZE, "longest_edge": 1003520}}, {"max_pixels": 12845056}),
+        ({}, {"size": _FULL_SIZE, "max_pixels": 1003520}),
+    ],
+)
+def test_qwen2_handoff_matches_image_processor(
+    monkeypatch, engine_kwargs, request_kwargs
+):
+    merged = MultiModalConfig(
+        mm_processor_kwargs=engine_kwargs
+    ).merge_mm_processor_kwargs(request_kwargs)
+    expected = Qwen2VLImageProcessor(size=dict(_FULL_SIZE))(
+        images=[Image.new("RGB", (1960, 1120)), Image.new("RGB", (56, 56))], **merged
+    )["image_grid_thw"].tolist()
+
+    handoff = _qwen_handoff(monkeypatch, engine_kwargs, request_kwargs)
+
+    assert handoff["image_grid_thw"] == expected
 
 
 @pytest.mark.parametrize(
