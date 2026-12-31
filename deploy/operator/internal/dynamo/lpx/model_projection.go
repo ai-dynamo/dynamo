@@ -67,8 +67,13 @@ type ModelProjection struct {
 	checkpoint *Checkpoint
 }
 
-func (p *ModelProjection) Checkpoint() *Checkpoint {
-	return p.checkpoint
+// HybridBuildCheckpoint returns the checkpoint that adoption would select
+// from this snapshot, or nil for other pipelines and unpinned builds.
+func (p *ModelProjection) HybridBuildCheckpoint() *Checkpoint {
+	if p.pipeline != PipelineHybrid {
+		return nil
+	}
+	return p.configuredBuild.checkpoint
 }
 
 // CyborgPartitions returns, for each Cyborg partition of the build in pipeline

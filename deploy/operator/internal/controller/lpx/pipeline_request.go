@@ -51,6 +51,56 @@ func (r *graphReconciler) getPipelineRequests(ctx context.Context, pcs *grovev1a
 	return requests, nil
 }
 
+// Match each published Agent to its scheduler receipt without reading the
+// compile manifest. Missing or stale receipts must keep the group pending.
+func publishedPipelineRequests(
+	deployment *v1alpha1.LPXGraphDeployment, pcs *grovev1alpha1.PodCliqueSet,
+	pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup, requests map[string]*lpxv1alpha1.LPUPipelineRequest,
+) (map[string]string, map[string]map[string]*lpxv1alpha1.LPUPipelineRequest) {
+	groups := make(map[string]string)
+	receipts := make(map[string]map[string]*lpxv1alpha1.LPUPipelineRequest)
+	for _, pcsg := range pcsgs {
+		if lpx.ValidateReplicas(pcsg.Spec.Replicas) != nil {
+			continue
+		}
+		matched := make(map[string]*lpxv1alpha1.LPUPipelineRequest)
+		receipts[pcsg.Name] = matched
+		for _, clique := range pcs.Spec.Template.Cliques {
+			if !slices.Contains(pcsg.Spec.CliqueNames, clique.Name) {
+				continue
+			}
+			component := clique.Labels[consts.KubeLabelDynamoComponent]
+			groups[component] = pcsg.Name
+			if clique.Annotations[lpxv1alpha1.PodRoleAnnotation] != lpxv1alpha1.PodRoleAgent {
+				continue
+			}
+			// A sole workload has unscoped request names.
+			if len(pcsgs) == 1 {
+				component = ""
+			}
+			model := clique.Annotations[lpxv1alpha1.PodModelAnnotation]
+			workload := clique.Annotations[lpx.WorkloadDigestAnnotation]
+			snapshot := clique.Annotations[lpxv1alpha1.CompilerSnapshotDigestAnnotation]
+			for replica := range pcsg.Spec.Replicas {
+				digest := pipelineRequestIdentityDigest(deployment.Namespace, deployment.Name, deployment.UID, component, model, replica)
+				name := pipelineRequestName(deployment.Name, digest)
+				req := requests[name]
+				matched[name] = nil
+				if req == nil || !req.DeletionTimestamp.IsZero() {
+					continue
+				}
+				ref := req.Spec.MaterializationTarget.PodCliqueScalingGroupRef
+				if ref != nil && ref.Name == pcsg.Name && ref.ReplicaIndex == int64(replica) &&
+					workload != "" && req.Annotations[lpx.WorkloadDigestAnnotation] == workload &&
+					snapshot != "" && req.Annotations[lpxv1alpha1.CompilerSnapshotDigestAnnotation] == snapshot {
+					matched[name] = req
+				}
+			}
+		}
+	}
+	return groups, receipts
+}
+
 // resolvePipelineRequests collects missing or changed intent in replica/model order.
 // Pointer inputs are non-nil; deployment has a validated DGD controller owner.
 // currentRequests contains owned observations indexed by name and may be nil.

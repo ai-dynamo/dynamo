@@ -20,7 +20,8 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	modelpb "github.com/ai-dynamo/modelexpress/modelexpress_client/go/gen/modelexpress/model"
-	"k8s.io/apimachinery/pkg/api/meta"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -33,6 +34,13 @@ const (
 	modelDownloadRefreshInterval = 24 * time.Hour
 	modelDownloadCheckTimeout    = 30 * time.Second
 )
+
+var errRefreshFailed = errors.New("ModelExpress refresh failed")
+
+func manifestUnavailable(err error) bool {
+	return errors.Is(err, lpx.ErrBuildSnapshotAcquisition) &&
+		(status.Code(err) == codes.Unavailable || status.Code(err) == codes.DeadlineExceeded)
+}
 
 // newLPXModelRegistry constructs a registry from the non-nil operator configuration.
 func newLPXModelRegistry(config *configv1alpha1.OperatorConfiguration) (lpx.ModelRegistry, error) {
@@ -55,7 +63,7 @@ func newLPXModelRegistry(config *configv1alpha1.OperatorConfiguration) (lpx.Mode
 	return registry, nil
 }
 
-// Use the sorted keys to identify retries of the same download set.
+// Hash the sorted download keys without exposing registry paths on the PCS.
 func downloadDigest[T any](items []T, key func(T) string) string {
 	h := sha256.New()
 	for _, item := range items {
@@ -66,43 +74,46 @@ func downloadDigest[T any](items []T, key func(T) string) string {
 
 func buildKey(build url.URL) string { return build.String() }
 
+// Both cases block publication. Only a refresh keeps live readiness.
+func waitForDownload(deployment *v1alpha1.LPXGraphDeployment, refresh bool, message string, err error) (ctrl.Result, error) {
+	if err != nil {
+		if refresh {
+			err = fmt.Errorf("%w: %w", errRefreshFailed, err)
+		}
+		return ctrl.Result{}, err
+	}
+	if !refresh {
+		setReadyCondition(deployment, v1beta1.DGDStatePending, message)
+	}
+	return ctrl.Result{RequeueAfter: modelDownloadRequeueAfter}, nil
+}
+
 func (r *graphReconciler) reconcileModelDownloads(
 	ctx context.Context,
 	deployment *v1alpha1.LPXGraphDeployment,
 	builds []url.URL,
+	refresh bool,
 ) (ctrl.Result, error) {
 	var (
 		lastCheckedAt  *metav1.Time
 		existingBuilds []string
-		recheck        bool
 	)
 
 	if modelDownload := deployment.Status.ModelDownload; modelDownload != nil {
-		ready := meta.IsStatusConditionTrue(deployment.Status.Conditions, v1alpha1.LPXReadyCondition)
 		lastCheckedAt = modelDownload.LastCheckedAt
-		recheck = ready && deployment.Status.ObservedGeneration == deployment.Generation && lastCheckedAt != nil
-
 		if lastCheckedAt != nil && time.Since(lastCheckedAt.Time) < modelDownloadRefreshInterval {
 			existingBuilds = modelDownload.Builds
 		}
 	}
 
+	started := metav1.Now()
 	downloaded, ready, err := ensureModelsDownloaded(ctx, builds, r.modelRegistry, existingBuilds)
+	lastCheckedAt = confirmationTime(downloaded, existingBuilds, lastCheckedAt, started)
 	if err != nil || !ready {
-		if recheck {
-			if err != nil {
-				log.FromContext(ctx).Error(err, "Unable to refresh model downloads")
-			}
-			return ctrl.Result{}, nil
+		if !refresh || len(downloaded) > 0 {
+			deployment.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: downloaded, LastCheckedAt: lastCheckedAt}
 		}
-
-		deployment.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: downloaded}
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-
-		setReadyCondition(deployment, v1beta1.DGDStatePending, modelDownloadPendingMessage)
-		return ctrl.Result{RequeueAfter: modelDownloadRequeueAfter}, nil
+		return waitForDownload(deployment, refresh, modelDownloadPendingMessage, err)
 	}
 
 	if len(downloaded) == 0 {
@@ -110,12 +121,19 @@ func (r *graphReconciler) reconcileModelDownloads(
 		return ctrl.Result{}, nil
 	}
 
-	if len(existingBuilds) == 0 {
-		lastCheckedAt = new(metav1.Now())
-	}
-
 	deployment.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: downloaded, LastCheckedAt: lastCheckedAt}
 	return ctrl.Result{}, nil
+}
+
+// A slow transfer can finish long after another key was confirmed. Use the batch start as a lower bound.
+func confirmationTime(downloaded, existing []string, previous *metav1.Time, started metav1.Time) *metav1.Time {
+	if len(downloaded) == 0 {
+		return nil
+	}
+	if previous != nil && previous.Before(&started) && slices.ContainsFunc(downloaded, func(key string) bool { return slices.Contains(existing, key) }) {
+		return previous
+	}
+	return &started
 }
 
 func ensureModelsDownloaded(
@@ -196,7 +214,7 @@ func ensureDownloaded[T any](
 	return downloaded, pending, nil
 }
 
-// A new local root invalidates earlier checkpoint errors but requires no build download.
+// Local builds affect publication identity but need no ModelExpress download.
 func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistry) ([]url.URL, string, error) {
 	buildsByKey := make(map[string]url.URL)
 

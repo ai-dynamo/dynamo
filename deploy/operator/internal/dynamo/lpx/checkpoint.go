@@ -78,8 +78,8 @@ func checkpointFromDeploymentV1(manifest deploymentcapnpv1.Deployment) (*Checkpo
 	return &Checkpoint{Model: model, Revision: revision}, nil
 }
 
-// WithoutBuildCheckpoints returns a registry whose builds record no checkpoint,
-// resolved workloads neither download nor project one. registry is non-nil.
+// WithoutBuildCheckpoints suppresses checkpoint projection but keeps the
+// immutable build available to identify a later adoption. registry is non-nil.
 func WithoutBuildCheckpoints(registry ModelRegistry) ModelRegistry {
 	return withoutBuildCheckpoints{ModelRegistry: registry}
 }
@@ -94,6 +94,6 @@ func (r withoutBuildCheckpoints) AcquireBuild(ctx context.Context, id string) (*
 		return build, err
 	}
 	stripped := *build
-	stripped.checkpoint = nil
+	stripped.omitCheckpoint = true
 	return &stripped, nil
 }

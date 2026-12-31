@@ -73,11 +73,11 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 		return pending("Waiting for the exact observed LPX scaling group")
 	}
 	status.ScheduledReplicas = new(pcsg.Status.ScheduledReplicas)
-	replicas := ptr.Deref(component.Replicas, pcsg.Spec.Replicas)
-	if pcsg.Spec.Replicas != replicas || pcsg.Status.CurrentPodCliqueSetGenerationHash == nil || *pcsg.Status.CurrentPodCliqueSetGenerationHash != *hash {
+	if pcsg.Status.CurrentPodCliqueSetGenerationHash == nil || *pcsg.Status.CurrentPodCliqueSetGenerationHash != *hash {
 		return pending("LPX scaling group has not applied the desired revision and capacity")
 	}
-	// Observe every member before returning so partial draft readiness remains visible.
+	// Count serving replicas even when a pending build blocks a change in capacity.
+	replicas := pcsg.Spec.Replicas
 	completed = pcsg.Status.Replicas == replicas && pcsg.Status.UpdatedReplicas == replicas
 	unreadyMessage := ""
 	for replica := range replicas {
@@ -126,20 +126,21 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 			verifiedAvailable++
 		}
 	}
+	if ptr.Deref(component.Replicas, replicas) != replicas {
+		return pending("LPX scaling group has not applied the desired revision and capacity")
+	}
 	if unreadyMessage != "" {
 		return pending(unreadyMessage)
 	}
 	return result(pcsgStatusReady(pcsg, replicas))
 }
 
-// observeLPXRole calculates readiness and complete-instance counts from a non-nil
-// PodClique at the accepted PCS revision. Capacity reconciliation has already
-// applied explicit counts; omitted counts retain the observed external capacity.
+// observeLPXRole counts complete instances at the live PodClique width.
+// A pending download can defer a change to the requested capacity.
 func observeLPXRole(ctx context.Context, pclq *grovev1alpha1.PodClique) groveComponentReadiness {
 	role := groveComponentReadiness{}
 	replicas := pclq.Spec.Replicas
 
-	// A model instance is counted only after the complete build width is observed.
 	readiness := podCliqueReadiness(pclq, log.FromContext(ctx))
 	role.ready, role.reason, role.revision = readiness.ready, readiness.reason, readiness.revision
 	if pclq.Status.ObservedGeneration == nil || *pclq.Status.ObservedGeneration != pclq.Generation {

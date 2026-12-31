@@ -89,7 +89,7 @@ type ModelDownloadStatus struct {
 	// +optional
 	Builds []string `json:"builds,omitempty"`
 
-	// lastCheckedAt is the last time all remote LPU builds were checked with ModelExpress.
+	// lastCheckedAt is a lower bound on when Model Express confirmed each listed build.
 	// +optional
 	LastCheckedAt *metav1.Time `json:"lastCheckedAt,omitempty"`
 }
@@ -101,7 +101,7 @@ type CheckpointDownloadStatus struct {
 	// +optional
 	Checkpoints []string `json:"checkpoints,omitempty"`
 
-	// lastCheckedAt is the oldest Model Express confirmation of the listed checkpoints.
+	// lastCheckedAt is a lower bound on when Model Express confirmed each listed checkpoint.
 	// +optional
 	LastCheckedAt *metav1.Time `json:"lastCheckedAt,omitempty"`
 }

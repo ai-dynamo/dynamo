@@ -69,11 +69,12 @@ func TestWithoutBuildCheckpoints(t *testing.T) {
 	stripped, err := WithoutBuildCheckpoints(staticModelRegistry{"build": build}).AcquireBuild(t.Context(), "build")
 	require.NoError(t, err)
 
-	t.Log("Return the build without its checkpoint and leave the registry's build unchanged")
-	require.Nil(t, stripped.checkpoint)
-	require.NotNil(t, build.checkpoint)
-	stripped.checkpoint = build.checkpoint
-	require.Equal(t, build, stripped)
+	t.Log("Suppress the weights path while preserving the checkpoint for later adoption")
+	projection := projectTestBuild(t, stripped, PipelineHybrid)
+	require.Nil(t, projection.checkpoint)
+	require.Same(t, build.checkpoint, projection.HybridBuildCheckpoint())
+	require.Same(t, build.checkpoint, projectTestBuild(t, build, PipelineHybrid).checkpoint)
+	require.Nil(t, projectTestBuild(t, stripped, PipelineSingle).HybridBuildCheckpoint())
 }
 
 func TestCheckpointFromDeploymentV1(t *testing.T) {

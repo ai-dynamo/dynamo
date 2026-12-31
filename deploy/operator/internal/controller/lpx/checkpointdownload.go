@@ -13,13 +13,12 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
-	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 )
+
+var emptyCheckpointDigest = downloadDigest(nil, (*lpx.Checkpoint).Key)
 
 const checkpointDownloadPendingMessage = "Waiting for checkpoint downloads to complete"
 
@@ -27,52 +26,29 @@ func (r *graphReconciler) reconcileCheckpointDownloads(
 	ctx context.Context,
 	deployment *v1alpha1.LPXGraphDeployment,
 	checkpoints []*lpx.Checkpoint,
+	refresh bool,
 ) (ctrl.Result, error) {
 	var (
 		lastCheckedAt *metav1.Time
 		existing      []string
-		recheck       bool
 	)
 
 	if checkpointDownload := deployment.Status.CheckpointDownload; checkpointDownload != nil {
-		ready := meta.IsStatusConditionTrue(deployment.Status.Conditions, v1alpha1.LPXReadyCondition)
 		lastCheckedAt = checkpointDownload.LastCheckedAt
-
-		// Only a refresh of the confirmed set may tolerate a failed check; a
-		// changed set, such as a rebuilt build reference, stays gated.
-		recheck = ready && deployment.Status.ObservedGeneration == deployment.Generation && lastCheckedAt != nil &&
-			slices.Equal(checkpointKeys(checkpoints), checkpointDownload.Checkpoints)
-
 		if lastCheckedAt != nil && time.Since(lastCheckedAt.Time) < modelDownloadRefreshInterval {
 			existing = checkpointDownload.Checkpoints
 		}
 	}
 
+	started := metav1.Now()
 	downloaded, pending, err := ensureCheckpointsDownloaded(ctx, checkpoints, r.modelRegistry, existing)
-
-	// Date confirmed checkpoints by their oldest confirmation so that pending
-	// passes reuse them without extending their freshness.
-	if len(existing) == 0 && len(downloaded) > 0 {
-		lastCheckedAt = new(metav1.Now())
-	} else if len(downloaded) == 0 {
-		lastCheckedAt = nil
-	}
+	lastCheckedAt = confirmationTime(downloaded, existing, lastCheckedAt, started)
 
 	if err != nil || len(pending) > 0 {
-		if recheck {
-			if err != nil {
-				log.FromContext(ctx).Error(err, "Unable to refresh checkpoint downloads")
-			}
-			return ctrl.Result{}, nil
+		if !refresh || len(downloaded) > 0 {
+			deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{Checkpoints: downloaded, LastCheckedAt: lastCheckedAt}
 		}
-
-		deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{Checkpoints: downloaded, LastCheckedAt: lastCheckedAt}
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-
-		setReadyCondition(deployment, v1beta1.DGDStatePending, checkpointDownloadPendingMessage+": "+strings.Join(pending, ", "))
-		return ctrl.Result{RequeueAfter: modelDownloadRequeueAfter}, nil
+		return waitForDownload(deployment, refresh, checkpointDownloadPendingMessage+": "+strings.Join(pending, ", "), err)
 	}
 
 	if len(downloaded) == 0 {
@@ -104,13 +80,13 @@ func ensureCheckpointsDownloaded(
 	return ensureDownloaded(ctx, checkpoints, existing, "checkpoint", (*lpx.Checkpoint).Key, registry.EnsureCheckpointDownloaded)
 }
 
-// workloadCheckpoints returns the distinct checkpoints of the resolved
-// workloads' model projections, sorted by key.
+// workloadCheckpoints returns the distinct hybrid build checkpoints in key
+// order, including those currently omitted from the rendered workloads.
 func workloadCheckpoints(workloads []*lpx.Workload) []*lpx.Checkpoint {
 	checkpointsByKey := make(map[string]*lpx.Checkpoint)
 	for _, workload := range workloads {
 		for _, projection := range workload.ModelProjections() {
-			if checkpoint := projection.Checkpoint(); checkpoint != nil {
+			if checkpoint := projection.HybridBuildCheckpoint(); checkpoint != nil {
 				checkpointsByKey[checkpoint.Key()] = checkpoint
 			}
 		}
@@ -122,13 +98,4 @@ func workloadCheckpoints(workloads []*lpx.Workload) []*lpx.Checkpoint {
 		checkpoints[index] = checkpointsByKey[key]
 	}
 	return checkpoints
-}
-
-// checkpointKeys returns the keys of checkpoints, which workloadCheckpoints sorts.
-func checkpointKeys(checkpoints []*lpx.Checkpoint) []string {
-	keys := make([]string, 0, len(checkpoints))
-	for _, checkpoint := range checkpoints {
-		keys = append(keys, checkpoint.Key())
-	}
-	return keys
 }

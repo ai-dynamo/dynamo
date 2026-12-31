@@ -23,8 +23,10 @@ import (
 )
 
 const (
+	checkpointMismatchCondition       = "CheckpointMismatch"
 	downloadFailedCondition           = "ModelExpressDownloadFailed"
 	checkpointDownloadFailedCondition = "ModelExpressCheckpointDownloadFailed"
+	refreshFailedCondition            = "ModelExpressRefreshFailed"
 	maxConditionMessageSize           = 32768
 	maxEventNoteSize                  = 1024
 	// SchedulingFailed is durable expiry/retry evidence, separate from aggregate Ready.
@@ -32,7 +34,17 @@ const (
 	pipelineRequestDeadlineExceededReason = "LPXSchedulingDeadlineExceeded"
 )
 
-// Keep each failure while the same build or checkpoint is pending.
+// A PCS write can confirm recovery even if the following child status write failed.
+func clearPublishedCheckpointFailure(deployment *v1alpha1.LPXGraphDeployment, builds, checkpoints string) {
+	last := meta.FindStatusCondition(deployment.Status.Conditions, checkpointDownloadFailedCondition)
+	if last != nil && last.ObservedGeneration == deployment.Generation &&
+		strings.HasPrefix(last.Reason, "CheckpointDownloadFailed:"+builds+":"+checkpoints+":") {
+		meta.RemoveStatusCondition(&deployment.Status.Conditions, checkpointDownloadFailedCondition)
+	}
+}
+
+// Ready also reports live health. Retain the download diagnostic independently
+// while the same inputs are pending, even if a new pass observes a healthy PCS.
 func updateDownloadFailure[T any](
 	deployment *v1alpha1.LPXGraphDeployment, buildDigest, checkpointDigest string,
 	items []T, key func(T) string, pending bool, err error,
@@ -55,7 +67,7 @@ func updateDownloadFailure[T any](
 		return
 	}
 	failed, _ := errors.AsType[*downloadFailures](err)
-	if !pending && failed == nil {
+	if !pending && (failed == nil || errors.Is(err, errRefreshFailed)) {
 		meta.RemoveStatusCondition(conditions, kind)
 		return
 	}
@@ -137,6 +149,22 @@ func appendDownloadFailure(deployment *v1alpha1.LPXGraphDeployment) {
 	}
 }
 
+func setRefreshCondition(deployment *v1alpha1.LPXGraphDeployment, err error) {
+	condition := metav1.Condition{Type: refreshFailedCondition, ObservedGeneration: deployment.Generation}
+	if err != nil {
+		condition.Status = metav1.ConditionTrue
+		condition.Reason = "RefreshFailed"
+		condition.Message = truncateMessage(err.Error(), maxConditionMessageSize)
+	} else if meta.IsStatusConditionTrue(deployment.Status.Conditions, refreshFailedCondition) {
+		condition.Status = metav1.ConditionFalse
+		condition.Reason = "RefreshSucceeded"
+		condition.Message = "ModelExpress refresh succeeded"
+	} else {
+		return
+	}
+	meta.SetStatusCondition(&deployment.Status.Conditions, condition)
+}
+
 // updateStatus persists the updated status on the deployment.
 func (r *graphReconciler) updateStatus(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, previous *v1alpha1.LPXGraphDeploymentStatus) error {
 	for name, component := range deployment.Status.Components {
@@ -178,6 +206,19 @@ func (r *graphReconciler) updateStatus(ctx context.Context, deployment *v1alpha1
 	return nil
 }
 
+func (r *graphReconciler) warnModelExpressFailure(
+	dgd *v1beta1.DynamoGraphDeployment, deployment *v1alpha1.LPXGraphDeployment,
+	previous *v1alpha1.LPXGraphDeploymentStatus, err error,
+) {
+	if batch, ok := errors.AsType[*downloadFailures](err); ok && batch.warning != nil {
+		r.recorder.Eventf(dgd, deployment, "Warning", downloadFailedCondition, "Download", "%s", truncateMessage(batch.warning.Error(), maxEventNoteSize))
+	}
+	refresh := meta.FindStatusCondition(deployment.Status.Conditions, refreshFailedCondition)
+	if refresh != nil && refresh.Status == metav1.ConditionTrue && !meta.IsStatusConditionTrue(previous.Conditions, refreshFailedCondition) {
+		r.recorder.Eventf(dgd, deployment, "Warning", refreshFailedCondition, "Refresh", "%s", truncateMessage(refresh.Message, maxEventNoteSize))
+	}
+}
+
 // setReadyCondition updates the deployment's Ready condition.
 func setReadyCondition(deployment *v1alpha1.LPXGraphDeployment, state v1beta1.DGDState, message string) {
 	meta.SetStatusCondition(&deployment.Status.Conditions, readyCondition(deployment.Generation, state, message))
@@ -208,7 +249,7 @@ func setPipelineRequestReadyCondition(conditions *[]metav1.Condition, generation
 		request := requests[name]
 		// Only receipts for the request's current generation can prove Bound or failure.
 		var status *lpxv1alpha1.LPUPipelineRequestStatus
-		if request.Status != nil && request.Status.ObservedGeneration != nil && *request.Status.ObservedGeneration == request.Generation {
+		if request != nil && request.Status != nil && request.Status.ObservedGeneration != nil && *request.Status.ObservedGeneration == request.Generation {
 			status = request.Status
 		}
 
@@ -244,7 +285,7 @@ func setPipelineRequestReadyCondition(conditions *[]metav1.Condition, generation
 func setPipelineRequestPhaseCondition(conditions *[]metav1.Condition, generation int64, status *lpxv1alpha1.LPUPipelineRequestStatus) {
 	// A missing or stale receipt cannot establish scheduler progress.
 	if status == nil {
-		meta.SetStatusCondition(conditions, readyCondition(generation, v1beta1.DGDStatePending, "LPUPipelineRequest is published"))
+		meta.SetStatusCondition(conditions, readyCondition(generation, v1beta1.DGDStatePending, "Waiting for a current LPX scheduler receipt"))
 		return
 	}
 
