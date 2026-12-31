@@ -1883,7 +1883,14 @@ class _InlineSglangPreprocessPool:
 
 @pytest.mark.core
 @pytest.mark.timeout(60)
-@pytest.mark.parametrize("force_nonempty_content", [False, True])
+@pytest.mark.parametrize(
+    ("tool_parser", "reasoning_parser", "force_nonempty_content"),
+    [
+        ("glm47", "glm45", False),
+        ("glm47", "glm45", True),
+        ("ling3", "ling3", False),
+    ],
+)
 @pytest.mark.parametrize("separate_reasoning", [False, True])
 @pytest.mark.parametrize("combined_chunk", [False, True], ids=["split", "combined"])
 @pytest.mark.parametrize("use_pool", [False, True], ids=["inline", "pool"])
@@ -1928,12 +1935,16 @@ def test_glm_tool_decoder_only_receives_answer(
     bare_json,
     expect_call,
     separate_reasoning,
+    tool_parser,
+    reasoning_parser,
     force_nonempty_content,
     combined_chunk,
     use_pool,
 ):
     """Reasoning and literal markers must not create or erase forced tool calls."""
-    request = _glm_request({}, {"enable_thinking": False})
+    # GLM infers thinking from the rendered prompt. Ling3 uses the template default.
+    ling3 = reasoning_parser == "ling3"
+    request = _glm_request({}, {} if ling3 else {"enable_thinking": False})
     if force_nonempty_content:
         request["chat_template_kwargs"]["force_nonempty_content"] = True
     request["tool_choice"] = (
@@ -1963,7 +1974,7 @@ def test_glm_tool_decoder_only_receives_answer(
         # Bare JSON is a valid answer. An explicit opener disambiguates reasoning.
         text = "<think>" + reasoning if tool_choice == "named" else reasoning
         pieces = [text, ""]
-        if force_nonempty_content:
+        if force_nonempty_content or ling3:
             finish_reason = "length"
     if combined_chunk:
         pieces = ["".join(pieces)]
@@ -1980,10 +1991,10 @@ def test_glm_tool_decoder_only_receives_answer(
     if use_pool:
         for name, value in {
             "_w_tokenizer": glm_tokenizer,
-            "_w_tool_call_parser_name": "glm47",
-            "_w_reasoning_parser_name": "glm45",
+            "_w_tool_call_parser_name": tool_parser,
+            "_w_reasoning_parser_name": reasoning_parser,
             "_w_exclude_tools_when_tool_choice_none": True,
-            "_w_template_force_reasoning": False,
+            "_w_template_force_reasoning": ling3,
             "_w_default_thinking_mode": None,
             "_w_prompt_renderer": None,
             "_w_structural_tag_mode": "off",
@@ -1992,8 +2003,8 @@ def test_glm_tool_decoder_only_receives_answer(
     processor = SglangProcessor(
         tokenizer=glm_tokenizer,
         routed_engine=engine,
-        tool_call_parser_name="glm47",
-        reasoning_parser_name="glm45",
+        tool_call_parser_name=tool_parser,
+        reasoning_parser_name=reasoning_parser,
         eos_token_ids=None,
         preprocess_pool=_InlineSglangPreprocessPool() if use_pool else None,
     )

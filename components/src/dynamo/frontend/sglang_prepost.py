@@ -433,6 +433,18 @@ def create_parsers(
             **reasoning_kwargs,
             **_parser_tokenizer_kwargs(ReasoningParser, tokenizer),
         )
+        if reasoning_parser_name.lower() == "ling3" and isinstance(
+            tool_call_parser, JsonArrayParser
+        ):
+            # Ling3 promotes unfinished reasoning to content by default. SGLang's
+            # wrapper only forwards true, so opt out on this request's detector.
+            detector = type(reasoning_parser.detector)
+            if _callable_accepts_kwarg(detector, "force_nonempty_content"):
+                reasoning_parser.detector = detector(
+                    stream_reasoning=True,
+                    force_reasoning=force_reasoning,
+                    force_nonempty_content=False,
+                )
 
     return tool_call_parser, reasoning_parser
 
