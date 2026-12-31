@@ -8,6 +8,7 @@ use std::{
 };
 
 use super::PreparedDecision;
+use crate::entrypoint::ingress::{IngressDecision, IngressDecisionMetrics};
 use async_trait::async_trait;
 use axum::{body::to_bytes, http::StatusCode, response::Response};
 use base64::Engine as _;
@@ -109,12 +110,12 @@ async fn deadline_kills_stalled_dispatch_and_releases_local_admission() {
     let admission = Arc::new(Semaphore::new(1));
     let permit = admission.clone().acquire_owned().await.unwrap();
     let task = tokio::spawn(dispatch(
-        selection(engine.clone()),
+        IngressDecision::for_test(selection(engine.clone())),
         PreparedDecision::DynamoFrontend(vec![prepared_noul_branch(0)]),
         "deadline".into(),
         parent.clone(),
         permit,
-        Arc::new(dynamo_metrics::request::Metrics::new()),
+        IngressDecisionMetrics::for_test(Arc::new(dynamo_metrics::request::Metrics::new())),
         canonical_request(1),
     ));
     tokio::time::timeout(Duration::from_secs(2), engine.started.notified())
@@ -787,12 +788,12 @@ async fn dispatch_request(
         .await
         .unwrap();
     let response = dispatch(
-        selection(engine),
+        IngressDecision::for_test(selection(engine)),
         PreparedDecision::DynamoFrontend((0..branch_count).map(prepared_noul_branch).collect()),
         request_id.to_string(),
         parent.clone(),
         permit,
-        Arc::new(dynamo_metrics::request::Metrics::new()),
+        IngressDecisionMetrics::for_test(Arc::new(dynamo_metrics::request::Metrics::new())),
         canonical_request(branch_count),
     )
     .await;
@@ -822,12 +823,12 @@ async fn assert_bounded_fanout(backend: ScoringBackend) {
     let admission = Arc::new(Semaphore::new(20));
     let permit = admission.clone().acquire_many_owned(20).await.unwrap();
     let task = tokio::spawn(dispatch(
-        selected,
+        IngressDecision::for_test(selected),
         PreparedDecision::DynamoFrontend(branches),
         "bounded-fanout".to_string(),
         parent.clone(),
         permit,
-        Arc::new(dynamo_metrics::request::Metrics::new()),
+        IngressDecisionMetrics::for_test(Arc::new(dynamo_metrics::request::Metrics::new())),
         canonical_request(20),
     ));
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -972,12 +973,12 @@ async fn assert_cancellation(behavior: EngineBehavior) {
     let semaphore = Arc::new(Semaphore::new(2));
     let permit = semaphore.clone().acquire_many_owned(2).await.unwrap();
     let task = tokio::spawn(dispatch(
-        selection(engine.clone()),
+        IngressDecision::for_test(selection(engine.clone())),
         PreparedDecision::DynamoFrontend(vec![prepared_noul_branch(0), prepared_noul_branch(1)]),
         "request".to_string(),
         parent.clone(),
         permit,
-        Arc::new(dynamo_metrics::request::Metrics::new()),
+        IngressDecisionMetrics::for_test(Arc::new(dynamo_metrics::request::Metrics::new())),
         canonical_request(2),
     ));
     tokio::time::timeout(Duration::from_secs(2), engine.started.notified())

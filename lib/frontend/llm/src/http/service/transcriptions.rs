@@ -33,13 +33,13 @@ use super::{
     },
     service_v2,
 };
-use dynamo_discovery::WorkerSet;
+use crate::entrypoint::ingress::EngineKind;
+use crate::entrypoint::ingress::{CancellationLabels, Endpoint, ErrorType};
 use dynamo_error::request_was_rejected;
 use dynamo_frontend_protocols::openai::transcriptions::{
     NvAudioTranscriptionResponse, NvCreateAudioTranscriptionRequest,
 };
-use dynamo_http_server::{disconnect::create_connection_monitor, request::get_body_limit};
-use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType};
+use dynamo_http_server::request::get_body_limit;
 
 #[derive(Default)]
 struct TranscriptionForm {
@@ -221,21 +221,22 @@ async fn audio_transcription(
     let model = match request.model.take() {
         Some(model) => model,
         None => state
-            .manager()
-            .catalog_snapshot()
-            .request_models()
-            .find(|(_, model)| model.has_ready_worker_set(WorkerSet::has_transcriptions_engine))
-            .map(|(name, _)| name.to_owned())
+            .inference()
+            .inspect_models(|view| {
+                view.ready_models(EngineKind::Transcriptions)
+                    .next()
+                    .map(str::to_owned)
+            })
             .unwrap_or_default(),
     };
     // Gate readiness on the requested name so a 503 quotes back what the caller
     // asked for, then resolve a --served-model-name alias to its primary before
     // it reaches routing, metrics, or the engine request (as /v1/audio/speech does).
     check_model_serving_ready(&state, &model)?;
-    let model = state.manager().resolve_canonical_name(&model);
+    let model = state.inference().canonical_model_name(&model);
     request.model = Some(model.clone());
 
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.inference().metric_model_name(&model).to_string();
     let request_id = get_or_create_request_id(&headers);
     let request = context_from_headers(request, request_id, &headers)?;
     let request_id = request.id().to_string();
@@ -244,12 +245,10 @@ async fn audio_transcription(
         endpoint: Endpoint::Transcriptions.to_string(),
         request_type: "unary".to_string(),
     };
-    let (mut connection_handle, _stream_handle) = create_connection_monitor(
-        request.context(),
-        Some(state.metrics_clone()),
-        cancellation_labels,
-    )
-    .await;
+    let (mut connection_handle, _stream_handle) = state
+        .inference()
+        .monitor_disconnect(request.context(), cancellation_labels)
+        .await;
 
     let response = tokio::spawn(
         dispatch_audio_transcription(state, request, model, metric_model, request_id)
@@ -274,7 +273,7 @@ async fn dispatch_audio_transcription(
     metric_model: String,
     request_id: String,
 ) -> Result<Response, ErrorResponse> {
-    let mut inflight = state.metrics_clone().create_inflight_guard(
+    let mut inflight = state.inference().begin_request(
         &metric_model,
         Endpoint::Transcriptions,
         false,
@@ -283,28 +282,25 @@ async fn dispatch_audio_transcription(
     // Treat an unexpectedly dropped unary request as cancelled unless a
     // concrete backend or protocol error below gives us a more specific
     // classification. This mirrors the streaming and audio-speech paths.
-    inflight.mark_error(ErrorType::Cancelled);
-    let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
+    inflight.fail(ErrorType::Cancelled);
+    let http_queue_guard = state.inference().begin_queue(&metric_model);
     let request_context = request.context();
-    let engine = state
-        .manager()
-        .get_transcriptions_engine(&model)
-        .map_err(|error| {
-            let response = ErrorMessage::from_model_error(&error);
-            inflight.mark_error(extract_error_type_from_response(&response));
-            response
-        })?;
+    let engine = state.inference().transcriptions(&model).map_err(|error| {
+        let response = ErrorMessage::from_ingress_error(&error);
+        inflight.fail(extract_error_type_from_response(&response));
+        response
+    })?;
     let mut response_collector = inflight.response_collector();
 
     let stream = engine.generate(request).await.map_err(|error| {
         let is_validation = error_is_invalid_argument(error.as_ref());
         if request_was_rejected(error.as_ref()) {
             state
-                .metrics_clone()
-                .inc_rejection(&metric_model, Endpoint::Transcriptions);
+                .inference()
+                .record_rejection(&metric_model, Endpoint::Transcriptions);
         }
         let response = ErrorMessage::from_anyhow(error, "Failed to transcribe audio");
-        inflight.mark_error(if request_context.is_stopped() {
+        inflight.fail(if request_context.is_stopped() {
             ErrorType::Cancelled
         } else if is_validation {
             ErrorType::Validation
@@ -330,7 +326,7 @@ async fn dispatch_audio_transcription(
                 anyhow::Error::new(error),
                 "Failed to fold transcription response",
             );
-            inflight.mark_error(if request_context.is_stopped() {
+            inflight.fail(if request_context.is_stopped() {
                 ErrorType::Cancelled
             } else if is_validation {
                 ErrorType::Validation
@@ -340,7 +336,7 @@ async fn dispatch_audio_transcription(
             response
         })?;
 
-    inflight.mark_ok();
+    inflight.succeed();
     Ok((StatusCode::OK, Json(response)).into_response())
 }
 

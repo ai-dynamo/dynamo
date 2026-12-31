@@ -36,7 +36,10 @@ use super::{
     metrics::process_chat_response_and_observe_metrics as process_response_and_observe_metrics,
     service_v2::{self, BackendErrorCheck},
 };
-use dynamo_discovery::{CommittedCatalog, types::Annotated};
+use crate::entrypoint::ingress::IngressCatalog;
+use crate::entrypoint::ingress::{CancellationLabels, Endpoint, ErrorType, record_failure};
+use crate::entrypoint::ingress::{IngressDisconnect, IngressRequestOutcome};
+use dynamo_discovery::types::Annotated;
 use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::input_trigger::classify_anthropic_request;
 use dynamo_frontend_protocols::anthropic::stream_converter::AnthropicStreamConverter;
@@ -55,8 +58,6 @@ use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionStreamResponse, aggregator::ChatCompletionAggregator,
 };
 use dynamo_frontend_protocols::unified::UnifiedRequest;
-use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
-use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType, InflightGuard};
 use dynamo_model_card::frontend_config::ChatTemplateDefaults;
 use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
 
@@ -345,7 +346,7 @@ impl AnthropicHandlerError {
         anthropic_error(class, status, anthropic_error_type, &message)
     }
 
-    fn into_marked_response(self, inflight_guard: &mut InflightGuard) -> Response {
+    fn into_marked_response(self, inflight_guard: &mut IngressRequestOutcome) -> Response {
         let Self {
             class,
             status,
@@ -353,7 +354,7 @@ impl AnthropicHandlerError {
             message,
             metric_error_type,
         } = self;
-        inflight_guard.mark_error(metric_error_type.clone());
+        inflight_guard.fail(metric_error_type.clone());
         anthropic_error(class, status, anthropic_error_type, &message)
     }
 }
@@ -452,19 +453,19 @@ async fn handler_anthropic_messages(
 ) -> Result<Response, Response> {
     let (model, streaming) = request.identity();
     let resolved_model = resolve_request_model(&model, template.as_ref());
-    let canonical_model = state.manager().resolve_canonical_name(resolved_model);
+    let canonical_model = state.inference().canonical_model_name(resolved_model);
     let metric_model = state
-        .manager()
-        .metric_model_for(&canonical_model)
+        .inference()
+        .metric_model_name(&canonical_model)
         .to_string();
-    let mut inflight_guard = state.metrics_clone().create_inflight_guard(
+    let mut inflight_guard = state.inference().begin_request(
         &metric_model,
         Endpoint::AnthropicMessages,
         streaming,
         &request_id,
     );
     if request.has_thread() {
-        inflight_guard.mark_error(ErrorType::NotImplemented);
+        inflight_guard.fail(ErrorType::NotImplemented);
         return Err(thread_unsupported_response());
     }
     if state.media_rejection().enabled() {
@@ -484,9 +485,7 @@ async fn handler_anthropic_messages(
             .into_marked_response(&mut inflight_guard));
         }
     }
-    let engine_selection = state
-        .manager()
-        .get_chat_completions_selection(resolved_model);
+    let engine_selection = state.inference().chat(resolved_model);
     let mut request = request.into_request(&headers).map_err(|error| {
         AnthropicHandlerError::validation(error).into_marked_response(&mut inflight_guard)
     })?;
@@ -546,12 +545,10 @@ async fn handler_anthropic_messages(
     let context = request.context();
 
     // Create connection handles
-    let (mut connection_handle, stream_handle) = create_connection_monitor(
-        context.clone(),
-        Some(state.metrics_clone()),
-        cancellation_labels,
-    )
-    .await;
+    let (mut connection_handle, stream_handle) = state
+        .inference()
+        .monitor_disconnect(context.clone(), cancellation_labels)
+        .await;
 
     let response = tokio::spawn(
         anthropic_messages(
@@ -584,11 +581,11 @@ async fn anthropic_messages(
     template: Option<RequestTemplate>,
     mut request: Context<AnthropicCreateMessageRequest>,
     headers: HeaderMap,
-    mut stream_handle: ConnectionHandle,
-    mut inflight_guard: InflightGuard,
+    mut stream_handle: IngressDisconnect,
+    mut inflight_guard: IngressRequestOutcome,
     engine_selection: Result<
-        (String, dynamo_discovery::ChatEngineSelection),
-        dynamo_discovery::ModelManagerError,
+        (String, crate::entrypoint::ingress::IngressChat),
+        crate::entrypoint::ingress::IngressLookupError,
     >,
 ) -> Result<Response, Response> {
     let streaming = request.stream;
@@ -617,8 +614,8 @@ async fn anthropic_messages(
         request.model.clone_from(canonical);
     }
     let model = request.model.clone();
-    let metric_model = state.manager().metric_model_for(&model).to_string();
-    let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
+    let metric_model = state.inference().metric_model_name(&model).to_string();
+    let http_queue_guard = state.inference().begin_queue(&metric_model);
 
     tracing::trace!("Received Anthropic messages request: {:?}", &*request);
 
@@ -628,7 +625,7 @@ async fn anthropic_messages(
     // Surface selection errors after media refusal to preserve its configured status.
     let (
         _,
-        dynamo_discovery::ChatEngineSelection {
+        crate::entrypoint::ingress::IngressChat {
             engine,
             parsing_options,
             input_policy,
@@ -639,14 +636,16 @@ async fn anthropic_messages(
         // "overloaded_error" by `anthropic_error`). Reuses the OpenAI path's
         // canonical, customer-facing message so both APIs report the same
         // text. Anything else is a genuine missing model → 404.
-        dynamo_discovery::ModelManagerError::ModelUnavailable(_) => AnthropicHandlerError::new(
-            ErrorClass::Unavailable,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "overloaded_error",
-            super::openai::model_not_ready_message(&model),
-            ErrorType::Unavailable,
-        )
-        .into_marked_response(&mut inflight_guard),
+        crate::entrypoint::ingress::IngressLookupError::Unavailable(_) => {
+            AnthropicHandlerError::new(
+                ErrorClass::Unavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                super::openai::model_not_ready_message(&model),
+                ErrorType::Unavailable,
+            )
+            .into_marked_response(&mut inflight_guard)
+        }
         _ => AnthropicHandlerError::new(
             ErrorClass::NotFound,
             StatusCode::NOT_FOUND,
@@ -779,7 +778,7 @@ async fn anthropic_messages(
         );
 
     let mut response_collector = inflight_guard.response_collector();
-    dynamo_preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
+    inflight_guard.attach(&mut request);
 
     tracing::trace!("Issuing generate call for Anthropic messages");
 
@@ -789,8 +788,8 @@ async fn anthropic_messages(
         // (`rate_limit_error`) with a `Cancelled` metric label and no
         // rejection accounting.
         if let Some(error) = dynamo_error::queue_deadline_error(e.as_ref()) {
-            dynamo_metrics::request::record_failure(error);
-            inflight_guard.mark_error(dynamo_metrics::request::ErrorType::Cancelled);
+            record_failure(error);
+            inflight_guard.fail(ErrorType::Cancelled);
             return anthropic_error_unrecorded(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
@@ -799,8 +798,8 @@ async fn anthropic_messages(
         }
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
-                .metrics_clone()
-                .inc_rejection(&model, dynamo_metrics::request::Endpoint::AnthropicMessages);
+                .inference()
+                .record_rejection(&model, Endpoint::AnthropicMessages);
             return AnthropicHandlerError::sanitized(
                 SanitizedError::Overloaded,
                 format!("{e:#}"),
@@ -819,7 +818,7 @@ async fn anthropic_messages(
         if let Some(error) = find_canonical_error_in_chain(e.as_ref())
             && let Some(response) = anthropic_semantic_error(error)
         {
-            inflight_guard.mark_error(super::openai::metric_error_type_for_class(error.class()));
+            inflight_guard.fail(super::openai::metric_error_type_for_class(error.class()));
             return response;
         }
         if dynamo_error::request_was_unavailable(e.as_ref()) {
@@ -881,7 +880,7 @@ async fn anthropic_messages(
             // response carries rather than letting `into_marked_response`
             // re-derive it from the status.
             super::openai::log_pre_commit_error(&request_id, &error_response);
-            inflight_guard.mark_error(super::openai::extract_error_type_from_response(
+            inflight_guard.fail(super::openai::extract_error_type_from_response(
                 &error_response,
             ));
             anthropic_backend_error_response(error_response)
@@ -1023,7 +1022,7 @@ async fn anthropic_messages(
         let stream_with_check = super::openai::check_for_backend_error(engine_stream, check)
             .await
             .map_err(|error_response| {
-                inflight_guard.mark_error(super::openai::extract_error_type_from_response(
+                inflight_guard.fail(super::openai::extract_error_type_from_response(
                     &error_response,
                 ));
                 anthropic_backend_error_response(error_response)
@@ -1053,11 +1052,11 @@ async fn anthropic_messages(
                 .await
                 .map_err(|error| {
                     let error_type = if dynamo_error::request_was_cancelled(&error) {
-                        dynamo_metrics::request::ErrorType::Cancelled
+                        ErrorType::Cancelled
                     } else {
                         super::openai::metric_error_type_for_class(error.class())
                     };
-                    inflight_guard.mark_error(error_type);
+                    inflight_guard.fail(error_type);
                     anthropic_non_streaming_aggregation_error(error)
                 })?;
 
@@ -1067,11 +1066,11 @@ async fn anthropic_messages(
             anthropic_ctx.as_ref(),
         );
 
-        inflight_guard.mark_ok();
+        inflight_guard.succeed();
         // If the engine context was killed (client disconnect), the response was
         // assembled but never delivered. Override to cancelled.
         if ctx.is_killed() {
-            inflight_guard.mark_error(ErrorType::Cancelled);
+            inflight_guard.fail(ErrorType::Cancelled);
         }
 
         Ok(Json(response).into_response())
@@ -1117,11 +1116,8 @@ async fn handler_count_tokens(
 // ---------------------------------------------------------------------------
 
 /// Build a lookup of model display_name -> context_length from model cards.
-fn build_model_context_map(catalog: &CommittedCatalog) -> std::collections::HashMap<&str, u32> {
-    catalog
-        .model_cards()
-        .map(|card| (card.display_name.as_str(), card.effective_context_length()))
-        .collect()
+fn build_model_context_map(catalog: &IngressCatalog) -> std::collections::HashMap<&str, u32> {
+    catalog.context_lengths().collect()
 }
 
 /// Read optional env var overrides for context window and max output tokens.
@@ -1153,7 +1149,7 @@ fn model_env_overrides() -> (Option<u64>, Option<u64>) {
 /// Aliases have no card of their own (the map is keyed by the primary's
 /// display_name), so fall back to the primary's context length.
 fn resolve_context_window(
-    catalog: &CommittedCatalog,
+    catalog: &IngressCatalog,
     model_name: &str,
     card_map: &std::collections::HashMap<&str, u32>,
     env_override: Option<u64>,
@@ -1181,7 +1177,7 @@ async fn list_models(
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let catalog = state.manager().catalog_snapshot();
+    let catalog = state.inference().snapshot();
     let card_map = build_model_context_map(&catalog);
     let (cw_override, mot_override) = model_env_overrides();
 
@@ -1240,12 +1236,14 @@ async fn get_model(
         ModelResource, check_model_metadata_ready, find_model_resource, get_model_readiness,
     };
 
-    let catalog = state.manager().catalog_snapshot();
+    let catalog = state.inference().snapshot();
     match find_model_resource(&catalog, model_id)? {
         ModelResource::Metadata(model) => {
-            check_model_metadata_ready(&state, &catalog, model_id, model)?;
+            check_model_metadata_ready(&state, &catalog, model_id, &model)?;
         }
-        ModelResource::Readiness(model) => return Ok(get_model_readiness(&state, &catalog, model)),
+        ModelResource::Readiness(name, model) => {
+            return Ok(get_model_readiness(&state, &catalog, name, model));
+        }
     }
 
     let created = SystemTime::now()
@@ -1489,7 +1487,7 @@ fn anthropic_semantic_error(error: &dynamo_runtime::error::DynamoError) -> Optio
         return None;
     };
 
-    dynamo_metrics::request::record_failure(error);
+    record_failure(error);
     if matches!(
         error.class(),
         dynamo_runtime::error::ErrorClass::Internal
@@ -1625,13 +1623,13 @@ mod tests {
                 .unwrap();
         }
         assert!(state.manager().register_alias("alias", "original"));
-        let selection = state.manager().get_chat_completions_selection("alias");
+        let selection = state.inference().chat("alias");
         state
             .manager()
             .unregister_alias_if_empty("alias", "original");
         assert!(state.manager().register_alias("alias", "replacement"));
         assert_eq!(
-            state.manager().resolve_canonical_name("alias"),
+            state.inference().canonical_model_name("alias"),
             "replacement"
         );
 
@@ -1640,22 +1638,23 @@ mod tests {
         }))
         .unwrap();
         let request = Context::new(request);
-        let guard = state.metrics_clone().create_inflight_guard(
+        let guard = state.inference().begin_request(
             "original",
             Endpoint::AnthropicMessages,
             false,
             request.id(),
         );
-        let (mut connection, stream) = create_connection_monitor(
-            request.context(),
-            None,
-            CancellationLabels {
-                model: "original".to_string(),
-                endpoint: Endpoint::AnthropicMessages.to_string(),
-                request_type: "unary".to_string(),
-            },
-        )
-        .await;
+        let (mut connection, stream) = state
+            .inference()
+            .monitor_disconnect(
+                request.context(),
+                CancellationLabels {
+                    model: "original".to_string(),
+                    endpoint: Endpoint::AnthropicMessages.to_string(),
+                    request_type: "unary".to_string(),
+                },
+            )
+            .await;
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             anthropic_messages(

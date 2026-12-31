@@ -26,7 +26,11 @@ use super::{
     decision_lifecycle::{self, run_until_killed, spawn_blocking_with_permit},
     service_v2,
 };
-use dynamo_discovery::{DecisionEngine, SystemOneExecutionSelection, SystemOneSelectionError};
+use crate::entrypoint::ingress::{CancellationLabels, Endpoint};
+use crate::entrypoint::ingress::{
+    IngressDecision, IngressDecisionCapabilities, IngressDecisionError, IngressDecisionMetrics,
+    ScoringBackend, SystemOnePhase,
+};
 use dynamo_frontend_protocols::{
     Annotated,
     request_state::tracker::RequestTracker,
@@ -41,9 +45,6 @@ use dynamo_frontend_protocols::{
     },
 };
 use dynamo_generate_format::{Bound, ClientRequest, GenerateExchange, Worker};
-use dynamo_http_server::disconnect::create_connection_monitor;
-use dynamo_metrics::request::{CancellationLabels, Endpoint, Metrics, SystemOnePhase};
-use dynamo_model_card::model_card::ScoringBackend;
 
 #[path = "systemone/abort.rs"]
 mod abort;
@@ -263,7 +264,7 @@ async fn handle_request(
             QuestionKind::Score => score = true,
         }
     }
-    let supports = |caps: &dynamo_decisions::Capabilities| {
+    let supports = |caps: &IngressDecisionCapabilities| {
         request.questions.len() <= caps.max_questions
             && max_candidates <= caps.max_candidates
             && request.prompt_format_version == caps.prompt_format_version
@@ -272,22 +273,19 @@ async fn handle_request(
             && (!choice || caps.supports_choice)
             && (!score || caps.supports_score)
     };
-    let selection = match state
-        .manager()
-        .get_systemone_execution_selection(&request.model, supports)
-    {
+    let selection = match state.inference().decision(&request.model, supports) {
         Ok(selection) => selection,
-        Err(SystemOneSelectionError::NotFound) => {
+        Err(IngressDecisionError::NotFound) => {
             return error(dialect, StatusCode::NOT_FOUND, "model is not registered");
         }
-        Err(SystemOneSelectionError::Unavailable) => {
+        Err(IngressDecisionError::Unavailable) => {
             return error(
                 dialect,
                 StatusCode::SERVICE_UNAVAILABLE,
                 "model has no eligible scoring worker",
             );
         }
-        Err(SystemOneSelectionError::Unsupported) => {
+        Err(IngressDecisionError::Unsupported) => {
             return error(
                 dialect,
                 StatusCode::BAD_REQUEST,
@@ -295,8 +293,8 @@ async fn handle_request(
             );
         }
     };
-    if !supports(&selection.capabilities)
-        && let Err(cause) = request.validate_capabilities(&selection.capabilities)
+    if !supports(selection.capabilities())
+        && let Err(cause) = request.validate_capabilities(selection.capabilities())
     {
         return decision_error(cause);
     }
@@ -314,17 +312,17 @@ async fn handle_request(
 
     let max_input_tokens = state.systemone_max_input_tokens();
     // The HTTP alias has already been resolved against the catalog.
-    if matches!(&selection.engine, DecisionEngine::WorkerCanonicalV1(_)) {
-        request.model.clone_from(&selection.canonical_model);
+    if selection.scoring_backend().is_none() {
+        request.model = selection.canonical_model().to_owned();
     }
     let request = Arc::new(request);
     let preflight_started = Instant::now();
-    let (branches, admission_permit) = match &selection.engine {
-        DecisionEngine::WorkerCanonicalV1(_) => (
+    let (branches, admission_permit) = match selection.scoring_backend() {
+        None => (
             PreparedDecision::WorkerCanonicalV1(worker::prepare(request.clone(), max_input_tokens)),
             admission_permit,
         ),
-        DecisionEngine::DynamoFrontend { .. } => {
+        Some(_) => {
             let preflight_permit = match state.systemone_preflight_admission().try_acquire_owned() {
                 Ok(permit) => permit,
                 Err(_) => {
@@ -372,8 +370,10 @@ async fn handle_request(
         }
     };
 
-    let metrics = state.metrics_clone();
-    let metric_model = state.manager().metric_model_for(&selection.canonical_model);
+    let metrics = state.inference().decision_metrics();
+    let metric_model = state
+        .inference()
+        .metric_model_name(selection.canonical_model());
     metrics.observe_systemone_phase(
         metric_model,
         SystemOnePhase::Preflight,
@@ -395,18 +395,16 @@ async fn handle_request(
     let parent_context = parent.context();
     let cancellation_labels = CancellationLabels {
         model: state
-            .manager()
-            .metric_model_for(&selection.canonical_model)
+            .inference()
+            .metric_model_name(selection.canonical_model())
             .to_string(),
         endpoint: metric_endpoint(dialect).to_string(),
         request_type: "unary".to_string(),
     };
-    let (mut connection_handle, _stream_handle) = create_connection_monitor(
-        parent_context.clone(),
-        Some(state.metrics_clone()),
-        cancellation_labels,
-    )
-    .await;
+    let (mut connection_handle, _stream_handle) = state
+        .inference()
+        .monitor_disconnect(parent_context.clone(), cancellation_labels)
+        .await;
     let task = tokio::spawn(dispatch(
         selection,
         branches,
@@ -423,22 +421,16 @@ async fn handle_request(
 
 fn prepare_branches(
     request: &CanonicalRequest,
-    selection: &SystemOneExecutionSelection,
+    selection: &IngressDecision,
     max_input_tokens: usize,
 ) -> Result<Vec<PreparedBranch>, (StatusCode, String)> {
-    let DecisionEngine::DynamoFrontend {
-        backend,
-        preprocessor,
-        ..
-    } = &selection.engine
-    else {
+    let Some(backend) = selection.scoring_backend() else {
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             "incorrect frontend execution mode".to_string(),
         ));
     };
-    let backend = *backend;
-    let context_length = selection.card.effective_context_length() as usize;
+    let context_length = selection.context_length();
     let mut total_input_tokens = 0_usize;
     let mut remaining_tokenization_work = tokenization_work_limit(
         max_input_tokens,
@@ -467,9 +459,8 @@ fn prepare_branches(
             remaining_tokenization_work,
             rendered.labels.len(),
         ));
-        let (prompt_ids, label_ids, encoding_bytes) = preprocessor
-            .render_systemone_question(
-                &selection.canonical_model,
+        let (prompt_ids, label_ids, encoding_bytes) = selection
+            .render_question(
                 &rendered.content,
                 Some(&request.chat_template_kwargs),
                 &rendered.labels,
@@ -555,12 +546,12 @@ fn prepare_branches(
 }
 
 async fn dispatch(
-    selection: SystemOneExecutionSelection,
+    selection: IngressDecision,
     prepared: PreparedDecision,
     request_id: String,
     parent_context: Arc<dyn AsyncEngineContext>,
     _admission_permit: OwnedSemaphorePermit,
-    metrics: Arc<Metrics>,
+    metrics: IngressDecisionMetrics,
     request: Arc<CanonicalRequest>,
 ) -> Response {
     let result = match prepared {
@@ -579,7 +570,7 @@ async fn dispatch(
                 worker::execute(&selection, native, &request_id, parent_context.clone()).await;
             if let Ok((_, usage)) = &result {
                 metrics.observe_systemone_tokens(
-                    &selection.canonical_model,
+                    selection.canonical_model(),
                     usage.input_tokens as usize,
                     None,
                 );
@@ -592,7 +583,7 @@ async fn dispatch(
         Err(cause) => return dispatch_error(&request_id, &parent_context, cause, request.dialect),
     };
     let mut response =
-        match project_response(&request, &selection.canonical_model, &outcomes, &usage) {
+        match project_response(&request, selection.canonical_model(), &outcomes, &usage) {
             Ok(body) => Json(body).into_response(),
             Err(cause) => decision_error(cause),
         };
@@ -601,14 +592,13 @@ async fn dispatch(
 }
 
 async fn dispatch_frontend(
-    selection: &SystemOneExecutionSelection,
+    selection: &IngressDecision,
     mut branches: Vec<PreparedBranch>,
     request_id: &str,
     parent_context: Arc<dyn AsyncEngineContext>,
-    metrics: Arc<Metrics>,
+    metrics: IngressDecisionMetrics,
 ) -> Result<(Vec<QuestionOutcome>, Usage), DispatchError> {
     let backend = selection
-        .execution()
         .scoring_backend()
         .ok_or_else(|| DispatchError::malformed("incorrect frontend execution mode"))?;
     let mut salt_bytes = [0_u8; 16];
@@ -629,7 +619,7 @@ async fn dispatch_frontend(
     )
     .await?;
     metrics.observe_systemone_phase(
-        &selection.canonical_model,
+        selection.canonical_model(),
         SystemOnePhase::FirstBranch,
         first_started.elapsed().as_secs_f64(),
     );
@@ -676,7 +666,7 @@ async fn dispatch_frontend(
     }
 
     metrics.observe_systemone_phase(
-        &selection.canonical_model,
+        selection.canonical_model(),
         SystemOnePhase::Fanout,
         fanout_started.elapsed().as_secs_f64(),
     );
@@ -725,23 +715,20 @@ fn dispatch_error(
 }
 
 async fn run_branch(
-    selection: &SystemOneExecutionSelection,
+    selection: &IngressDecision,
     mut prepared: PreparedBranch,
     request_id: &str,
     cache_salt: String,
     pinned: Option<Placement>,
     parent_context: Arc<dyn AsyncEngineContext>,
-    metrics: Arc<Metrics>,
+    metrics: IngressDecisionMetrics,
 ) -> Result<BranchResult, DispatchError> {
-    let DecisionEngine::DynamoFrontend {
-        backend, engine, ..
-    } = &selection.engine
+    let (Some(backend), Some(engine)) = (selection.scoring_backend(), selection.frontend_engine())
     else {
         return Err(DispatchError::malformed(
             "incorrect frontend execution mode",
         ));
     };
-    let backend = *backend;
     selection
         .validate_dispatch(pinned.map(|placement| placement.worker_id))
         .map_err(|_| {
@@ -758,8 +745,8 @@ async fn run_branch(
         exchange,
     } = bind_native(
         backend,
-        &selection.canonical_model,
-        selection.card.kv_cache_block_size,
+        selection.canonical_model(),
+        selection.kv_cache_block_size(),
         &native,
         &branch_id,
     )
@@ -792,6 +779,7 @@ async fn run_branch(
         stream_context.kill();
         return Err(DispatchError::cancelled());
     }
+    let (start_rank, parallel_size) = selection.data_parallel_range();
     let result = finish_branch(
         StartedBranch {
             backend,
@@ -800,13 +788,13 @@ async fn run_branch(
             stream,
             exchange,
         },
-        selection.card.runtime_config.data_parallel_start_rank,
-        selection.card.runtime_config.data_parallel_size,
+        start_rank,
+        parallel_size,
         parent_context,
     )
     .await?;
     if let Some(cached_tokens) = result.cached_tokens {
-        metrics.observe_systemone_branch(&selection.canonical_model, cached_tokens);
+        metrics.observe_systemone_branch(selection.canonical_model(), cached_tokens);
     }
     Ok(result)
 }

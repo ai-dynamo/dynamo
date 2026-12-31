@@ -19,23 +19,21 @@ use super::RouteDoc;
 use super::frontend_extension::{
     FrontendExtensionContext, FrontendRouteExtension, FrontendRouteSet,
 };
+use crate::entrypoint::ingress::{
+    IngressAdmission, IngressCatalog, IngressClient, IngressContext, IngressModelReadiness,
+    IngressReadinessReport, IngressSystemRouter, IngressWorkerSet,
+};
 use crate::frontend_input::{
-    FrontendCore, FrontendCoreConfig, FrontendHandle, SystemRoutes, admin_api_enabled_from_env,
-    admit_inference, default_admin_host, default_admin_port, default_rl_port, log_http_response,
-    rl_routes, spawn_admin_listener, spawn_admin_on_listener, spawn_rl_listener,
-    system_trace_layer,
+    FrontendCore, FrontendCoreConfig, FrontendHandle, admin_api_enabled_from_env,
+    default_admin_host, default_admin_port, default_rl_port, log_http_response, rl_routes,
+    spawn_admin_listener, spawn_admin_on_listener, spawn_rl_listener, system_trace_layer,
 };
-use crate::grpc::service::kserve::{
-    has_kserve_ready_model, is_kserve_model_ready, is_named_kserve_model_ready,
-    kserve_model_readiness,
-};
+use crate::grpc::service::kserve::{describe_request_model, has_ready_model, request_model_ready};
 use anyhow::Result;
 use derive_builder::Builder;
-use dynamo_discovery::{
-    CommittedCatalog, EngineKind, Model, ModelManager, ModelReadiness, WorkerSet,
-};
+use dynamo_discovery::{EngineKind, ModelManager};
 use dynamo_http_server::lifecycle::{
-    InflightPermit, ServiceObserver, ServiceStage, echo_request_id_header, track_inflight_response,
+    InflightPermit, ServiceObserver, ServiceStage, echo_request_id_header,
 };
 use dynamo_http_server::server::{HttpServer, HttpServerConfig, listen_socket_addr};
 use dynamo_lora::runtime::RuntimeLoraConfig;
@@ -254,12 +252,12 @@ async fn track_inflight_inference(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let Some(permit) = admit_inference(&readiness.state.service_observer) else {
+    let Ok(permit) = readiness.state.admission.admit() else {
         return readiness.rejection(&request);
     };
 
     let response = next.run(request).await;
-    track_inflight_response(response, permit)
+    permit.track_http_response(response)
 }
 
 struct ZstdLimitState {
@@ -346,10 +344,9 @@ async fn limit_zstd_request_body(
 
 /// HTTP service shared state
 pub struct State {
-    metrics: Arc<Metrics>,
-    manager: Arc<ModelManager>,
-    discovery_client: Arc<dyn Discovery>,
-    service_observer: Arc<ServiceObserver>,
+    standalone: Option<StandaloneState>,
+    admission: IngressAdmission,
+    inference: IngressClient,
     flags: StateFlags,
     model_readiness_policy: ModelReadinessPolicy,
     cancel_token: CancellationToken,
@@ -368,6 +365,13 @@ pub struct State {
     systemone_max_inflight_branches: usize,
     systemone_max_input_tokens: usize,
     systemone_request_timeout: Duration,
+}
+
+struct StandaloneState {
+    metrics: Arc<Metrics>,
+    manager: Arc<ModelManager>,
+    discovery_client: Arc<dyn Discovery>,
+    service_observer: Arc<ServiceObserver>,
 }
 
 const DEFAULT_SYSTEMONE_MAX_INFLIGHT_BRANCHES: usize = 256;
@@ -670,16 +674,37 @@ impl StateFlags {
 
 impl State {
     fn from_frontend(frontend: &FrontendHandle, config: StateConfig) -> Self {
+        let standalone = StandaloneState {
+            manager: frontend.catalog().clone(),
+            metrics: frontend.request_metrics().clone(),
+            discovery_client: frontend.discovery().clone(),
+            service_observer: frontend.lifecycle().observer().clone(),
+        };
+        Self::new(
+            IngressClient::new(standalone.manager.clone(), standalone.metrics.clone()),
+            IngressAdmission::new(standalone.service_observer.clone()),
+            frontend.cancel_token().clone(),
+            Some(standalone),
+            config,
+        )
+    }
+
+    fn new(
+        inference: IngressClient,
+        admission: IngressAdmission,
+        cancel_token: CancellationToken,
+        standalone: Option<StandaloneState>,
+        config: StateConfig,
+    ) -> Self {
         let systemone_max_inflight_branches = bounded_systemone_limit(
             env_llm::DYN_SYSTEMONE_MAX_INFLIGHT_BRANCHES,
             DEFAULT_SYSTEMONE_MAX_INFLIGHT_BRANCHES,
             MAX_SYSTEMONE_INFLIGHT_BRANCHES,
         );
         Self {
-            manager: frontend.catalog().clone(),
-            metrics: frontend.request_metrics().clone(),
-            discovery_client: frontend.discovery().clone(),
-            service_observer: frontend.lifecycle().observer().clone(),
+            standalone,
+            admission,
+            inference,
             nvext_enabled: config.nvext_enabled,
             flags: StateFlags {
                 chat_endpoints_enabled: AtomicBool::new(false),
@@ -701,7 +726,7 @@ impl State {
                 batch_endpoints_enabled: AtomicBool::new(false),
             },
             model_readiness_policy: config.model_readiness_policy,
-            cancel_token: frontend.cancel_token().clone(),
+            cancel_token,
             runtime_lora_config: config.runtime_lora_config,
             frontend_api_config: config.frontend_api_config,
             responses_api_enabled: config.responses_api_enabled,
@@ -730,15 +755,30 @@ impl State {
 
     /// Get the Prometheus [`Metrics`] object which tracks request counts and inflight requests
     pub fn metrics_clone(&self) -> Arc<Metrics> {
-        self.metrics.clone()
+        self.standalone().metrics.clone()
     }
 
     pub fn manager(&self) -> &ModelManager {
-        Arc::as_ref(&self.manager)
+        &self.standalone().manager
     }
 
     pub fn manager_clone(&self) -> Arc<ModelManager> {
-        self.manager.clone()
+        self.standalone().manager.clone()
+    }
+
+    pub(super) fn inference(&self) -> &IngressClient {
+        &self.inference
+    }
+
+    pub(super) fn admit(
+        &self,
+    ) -> Result<crate::entrypoint::ingress::IngressPermit, crate::entrypoint::ingress::IngressError>
+    {
+        self.admission.admit()
+    }
+
+    fn standalone(&self) -> &StandaloneState {
+        self.standalone.as_ref().expect("standalone HTTP service")
     }
 
     pub(crate) fn systemone_admission(&self) -> Arc<Semaphore> {
@@ -770,23 +810,23 @@ impl State {
     }
 
     pub fn discovery(&self) -> Arc<dyn Discovery> {
-        self.discovery_client.clone()
+        self.standalone().discovery_client.clone()
     }
 
     pub fn service_observer(&self) -> Arc<ServiceObserver> {
-        self.service_observer.clone()
+        self.standalone().service_observer.clone()
     }
 
     pub fn service_stage(&self) -> ServiceStage {
-        self.service_observer.stage()
+        self.standalone().service_observer.stage()
     }
 
     pub fn is_ready(&self) -> bool {
-        self.service_observer.is_ready()
+        self.admission.is_accepting()
     }
 
-    fn worker_set_http_ready(&self, worker_set: &WorkerSet) -> bool {
-        let routes = worker_set.engine_model_types().as_endpoint_types();
+    fn worker_set_http_ready(&self, worker_set: IngressWorkerSet<'_>) -> bool {
+        let routes = worker_set.model_types().as_endpoint_types();
         let mut routes = routes
             .into_iter()
             .filter(|endpoint| match endpoint {
@@ -796,12 +836,11 @@ impl State {
             })
             .peekable();
 
-        let systemone = self.systemone_enabled() && worker_set.has_decision_engine();
-        let generate = worker_set.has_generate_engine()
-            && self
-                .generate_capabilities
-                .iter()
-                .any(|capability| worker_set.supports_runtime_capability(capability));
+        let systemone = self.systemone_enabled() && worker_set.has_engine(EngineKind::Decision);
+        let generate = self
+            .generate_capabilities
+            .iter()
+            .any(|capability| worker_set.has_engine(EngineKind::Generate(capability)));
 
         (routes.peek().is_some() || systemone || generate)
             && routes.all(|endpoint| self.flags.get(&endpoint))
@@ -810,50 +849,55 @@ impl State {
     }
 
     /// Whether one routable worker set has all of its applicable HTTP routes ready.
-    pub(crate) fn model_http_routes_ready(&self, model: &Model) -> bool {
-        model.has_ready_worker_set(|workers| self.worker_set_http_ready(workers))
+    #[cfg(test)]
+    pub(crate) fn model_http_routes_ready(&self, model: &dynamo_discovery::Model) -> bool {
+        crate::entrypoint::ingress::IngressModelReadiness::from_test_model(model)
+            .is_ready_with(|workers| self.worker_set_http_ready(workers))
     }
 
     pub(super) fn is_model_serving_ready(
         &self,
-        catalog: &CommittedCatalog,
+        catalog: &IngressCatalog,
         name: &str,
-        model: &Model,
+        model: &IngressModelReadiness<'_>,
     ) -> bool {
         match &self.model_readiness_policy {
-            ModelReadinessPolicy::Http => self.model_http_routes_ready(model),
-            ModelReadinessPolicy::Kserve(template) if name.is_empty() => {
-                is_kserve_model_ready(catalog, name, template.as_ref())
+            ModelReadinessPolicy::Http => {
+                model.is_ready_with(|workers| self.worker_set_http_ready(workers))
             }
-            ModelReadinessPolicy::Kserve(_) => is_named_kserve_model_ready(model),
+            ModelReadinessPolicy::Kserve(template) => {
+                request_model_ready(&catalog.readiness(), name, template.as_ref())
+            }
         }
     }
 
     pub(super) fn serving_ready_models<'a>(
         &'a self,
-        catalog: &'a CommittedCatalog,
+        catalog: &'a IngressCatalog,
     ) -> impl Iterator<Item = &'a str> {
-        catalog
-            .request_models()
-            .filter(|(name, model)| self.is_model_serving_ready(catalog, name, model))
-            .map(|(name, _)| name)
+        catalog.names().filter(|name| {
+            catalog
+                .model_readiness(name)
+                .is_some_and(|model| self.is_model_serving_ready(catalog, name, &model))
+        })
     }
 
     pub(super) fn model_readiness(
         &self,
-        catalog: &CommittedCatalog,
-        model: &Model,
-    ) -> ModelReadiness {
+        catalog: &IngressCatalog,
+        name: &str,
+        model: IngressModelReadiness<'_>,
+    ) -> IngressReadinessReport {
         const HTTP_REASON: &str = "model HTTP inference routes are not ready";
         let mut readiness = match &self.model_readiness_policy {
             ModelReadinessPolicy::Kserve(template) => {
-                kserve_model_readiness(catalog, model, template.as_ref())
+                describe_request_model(&catalog.readiness(), name, template.as_ref(), model)
             }
             ModelReadinessPolicy::Http => {
                 let has_engine = Cell::new(false);
-                let mut readiness = model.readiness(
+                let mut readiness = model.describe(
                     |workers| {
-                        if workers.has_any_serving_engine() {
+                        if workers.has_serving_engine() {
                             has_engine.set(true);
                         }
                         self.worker_set_http_ready(workers)
@@ -873,39 +917,40 @@ impl State {
                 .any(|namespace| namespace.ready)
         {
             readiness.ready = false;
-            readiness.reason = Some(format!("frontend is {}", self.service_stage()));
+            readiness.reason = Some(format!("frontend is {}", self.admission.stage()));
         }
         readiness
     }
 
     pub(super) fn has_any_serving_ready_model(&self) -> bool {
-        let catalog = self.manager().catalog_snapshot();
+        let catalog = self.inference().snapshot();
         match &self.model_readiness_policy {
             ModelReadinessPolicy::Http => self.serving_ready_models(&catalog).next().is_some(),
             ModelReadinessPolicy::Kserve(template) => {
-                has_kserve_ready_model(&catalog, template.as_ref())
+                has_ready_model(catalog.readiness(), template.as_ref())
             }
         }
     }
 
     pub fn start_draining(&self) {
-        self.service_observer.start_draining();
+        self.standalone().service_observer.start_draining();
     }
 
     pub fn start_stopping(&self) {
-        self.service_observer.start_stopping();
+        self.standalone().service_observer.start_stopping();
     }
 
     pub fn acquire_inflight(&self) -> InflightPermit {
-        self.service_observer.acquire_inflight()
+        self.standalone().service_observer.acquire_inflight()
     }
 
     pub fn inflight_count(&self) -> u64 {
-        self.service_observer.inflight_count()
+        self.standalone().service_observer.inflight_count()
     }
 
     pub async fn wait_inflight_zero_or_timeout(&self, timeout: Duration) -> bool {
-        self.service_observer
+        self.standalone()
+            .service_observer
             .wait_inflight_zero_or_timeout(timeout)
             .await
     }
@@ -1221,6 +1266,16 @@ impl HttpService {
         HttpServiceConfigBuilder::default()
     }
 
+    /// Access the standalone service's catalog and request accounting.
+    pub fn ingress_client(&self) -> IngressClient {
+        self.state.inference().clone()
+    }
+
+    /// Share the standalone service's admission lifecycle with another transport.
+    pub fn ingress_admission(&self) -> IngressAdmission {
+        self.state.admission.clone()
+    }
+
     /// The registry this service's own metrics (`dynamo_frontend_*` and the
     /// rest) are registered into. Public only for the integration tests in
     /// `tests/http_metrics.rs`.
@@ -1464,7 +1519,7 @@ fn enable_endpoint_for_state(
 fn sync_model_endpoints_for_state(state: &State, served: &mut ModelType) -> Result<()> {
     // One pass over the catalog per model update: a per-type scan here costs a
     // full catalog walk for each model type no model serves.
-    let present = state.manager().served_model_types();
+    let present = state.inference().served_model_types();
     let wanted = present.as_endpoint_types();
     let current = served.as_endpoint_types();
     for endpoint_type in current.iter().filter(|e| !wanted.contains(e)) {
@@ -1594,18 +1649,25 @@ impl HttpServiceConfigBuilder {
     /// them on the host.
     pub(crate) fn build_hosted(
         self,
-        frontend: Arc<FrontendHandle>,
-        tls: Option<TlsAcceptor>,
-        system_routes: SystemRoutes,
+        context: &IngressContext,
+        system_routes: IngressSystemRouter,
     ) -> Result<HostedHttpService, anyhow::Error> {
         let config: HttpServiceConfig = self.build_internal()?;
-        let built = Self::build_transport(&config, &frontend, system_routes)?;
+        let built = Self::build_transport(&config, system_routes, |config| {
+            State::new(
+                context.client(),
+                context.admission(),
+                context.runtime_shutdown_signal(),
+                None,
+                config,
+            )
+        })?;
         Ok(HostedHttpService {
             state: built.state,
             router: built.router,
             port: config.port,
             host: config.host,
-            tls,
+            tls: context.tls_config().map(TlsAcceptor::from),
             route_docs: built.all_docs,
         })
     }
@@ -1624,7 +1686,10 @@ impl HttpServiceConfigBuilder {
         })?;
         let frontend = core.handle().clone();
         let system_routes = frontend.build_system_routes(&config.frontend_route_extensions)?;
-        let mut built = Self::build_transport(&config, &frontend, system_routes)?;
+        let mut built =
+            Self::build_transport(&config, IngressSystemRouter::new(system_routes), |config| {
+                State::from_frontend(&frontend, config)
+            })?;
 
         // Admin routes are served on their own listener, so they are documented after the
         // inference port's `/openapi.json` is built: `route_docs()` lists them, that spec does not.
@@ -1691,8 +1756,8 @@ impl HttpServiceConfigBuilder {
 
     fn build_transport(
         config: &HttpServiceConfig,
-        frontend: &FrontendHandle,
-        embedded_system: SystemRoutes,
+        embedded_system: IngressSystemRouter,
+        state: impl FnOnce(StateConfig) -> State,
     ) -> Result<BuiltHttpTransport, anyhow::Error> {
         super::image_edits::validate_config()?;
         LazyLock::force(&DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION);
@@ -1707,24 +1772,21 @@ impl HttpServiceConfigBuilder {
         // builder flag can also force it off (e.g. tests), and wins.
         let nvext_enabled =
             config.enable_nvext && !env_is_truthy(env_llm::DYN_DISABLE_FRONTEND_NVEXT);
-        let state = Arc::new(State::from_frontend(
-            frontend,
-            StateConfig {
-                model_readiness_policy: config.model_readiness_policy.clone(),
-                runtime_lora_config,
-                frontend_api_config,
-                responses_api_enabled: config.enable_responses_endpoints,
-                anthropic_api_enabled: anthropic_endpoints_enabled,
-                generate_capabilities: generate_routes
-                    .iter()
-                    .map(|(_, format)| format.capability())
-                    .collect(),
-                nvext_enabled,
-                sse_keep_alive: config.sse_keep_alive,
-                streaming_backend_error_check: config.streaming_backend_error_check,
-                migration_limit: config.migration_limit,
-            },
-        ));
+        let state = Arc::new(state(StateConfig {
+            model_readiness_policy: config.model_readiness_policy.clone(),
+            runtime_lora_config,
+            frontend_api_config,
+            responses_api_enabled: config.enable_responses_endpoints,
+            anthropic_api_enabled: anthropic_endpoints_enabled,
+            generate_capabilities: generate_routes
+                .iter()
+                .map(|(_, format)| format.capability())
+                .collect(),
+            nvext_enabled,
+            sse_keep_alive: config.sse_keep_alive,
+            streaming_backend_error_check: config.streaming_backend_error_check,
+            migration_limit: config.migration_limit,
+        }));
         state
             .flags
             .set(&EndpointType::Chat, config.enable_chat_endpoints);
@@ -1755,11 +1817,9 @@ impl HttpServiceConfigBuilder {
 
         // System routes (health, metrics, route extensions, models) — debug-level spans
         let mut system_routes = vec![
-            (embedded_system.docs, {
+            (embedded_system.route_docs().to_vec(), {
                 let state = state.clone();
-                embedded_system
-                    .router
-                    .with_state(Arc::new(move || state.has_any_serving_ready_model()))
+                embedded_system.router(move || state.has_any_serving_ready_model())
             }),
             if anthropic_endpoints_enabled {
                 super::anthropic::anthropic_models_router(

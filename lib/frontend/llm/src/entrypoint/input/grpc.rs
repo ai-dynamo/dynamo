@@ -3,20 +3,19 @@
 
 use std::sync::Arc;
 
-use dynamo_discovery::EngineRequirements;
 use dynamo_kv_router::plugins::host::RouterPlugins;
-use dynamo_model_card::request_template::RequestTemplate;
 use dynamo_runtime::DistributedRuntime;
 
 use crate::{
     entrypoint::{
         EngineConfig,
         ingress::{
-            FrontendRouteExtension, IngressContext, IngressModelName, IngressRequirements,
-            IngressSystemRoutes, IngressTransport, run_ingress_with_plugins,
+            EngineRequirements, FrontendRouteExtension, IngressContext, IngressModelName,
+            IngressRequirements, IngressSystemRoutes, IngressTransport, RequestTemplate,
+            run_ingress_with_plugins,
         },
     },
-    grpc::service::kserve::{GrpcTuningConfig, KserveTransport, has_kserve_ready_model},
+    grpc::service::kserve::{GrpcTuningConfig, KserveTransport, has_ready_model},
 };
 
 /// The port the system routes are served on when `--grpc-metrics-port` is unset.
@@ -83,7 +82,7 @@ impl IngressTransport for GrpcInput {
         requirements.system_routes = IngressSystemRoutes::HostServed {
             address: ([0, 0, 0, 0], self.metrics_port).into(),
             readiness: Some(Arc::new(move |view| {
-                has_kserve_ready_model(view.0, template.as_ref())
+                has_ready_model(view, template.as_ref())
             })),
         };
         requirements.model_name = IngressModelName::Service;
@@ -93,15 +92,15 @@ impl IngressTransport for GrpcInput {
     }
 
     async fn run(self, context: IngressContext) -> anyhow::Result<()> {
-        let frontend = context.frontend();
+        let stop = context.stop_signal();
         let transport = KserveTransport::new(
-            frontend,
+            context,
             "0.0.0.0".to_string(),
             self.port,
             self.request_template,
             GrpcTuningConfig::from_env(),
         );
-        transport.run(frontend.lifecycle().shutdown_token()).await
+        transport.run(stop).await
     }
 }
 

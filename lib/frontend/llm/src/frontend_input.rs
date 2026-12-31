@@ -843,7 +843,10 @@ mod tests {
             let _ = self.port.send(port);
             setup
                 .host_system_routes("127.0.0.1", port, |catalog| {
-                    crate::grpc::service::kserve::has_kserve_ready_model(catalog, None)
+                    crate::grpc::service::kserve::has_ready_model(
+                        crate::entrypoint::ingress::IngressReadiness::new(catalog),
+                        None,
+                    )
                 })
                 .disable_frontend_load_publishing()
                 .disable_rl_worker_discovery();

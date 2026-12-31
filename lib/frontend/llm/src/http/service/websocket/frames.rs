@@ -3,10 +3,8 @@
 
 //! Relay opaque WebSocket messages over one routed frame stream.
 
+use crate::entrypoint::ingress::{Frame, FrameKind, FrameResponse, IngressAction};
 use axum::extract::ws::{Message, Utf8Bytes, close_code};
-use dynamo_discovery::types::experimental::frames::{
-    Frame, FrameKind, FrameResponse, FrameStreamEngine,
-};
 use dynamo_runtime::engine::AsyncEngineContextProvider;
 use dynamo_runtime::pipeline::{Context, ManyOut, RequestStream};
 use futures::{FutureExt, SinkExt, StreamExt};
@@ -22,7 +20,7 @@ pub(in crate::http::service) const MAX_CLIENT_MESSAGE_BYTES: usize = 16 * 1024 *
 pub(in crate::http::service) async fn relay<S, T>(
     ws_rx: &mut S,
     ws_tx: &mut T,
-    engine: FrameStreamEngine,
+    engine: IngressAction,
 ) -> Option<Message>
 where
     S: futures::Stream<Item = Result<Message, axum::Error>> + Unpin,
@@ -336,7 +334,7 @@ mod tests {
     /// Run `relay` over scripted client messages; the socket stays open after them
     /// unless `then_close` ends it. Returns the close frame and what was written.
     async fn run_relay(
-        engine: FrameStreamEngine,
+        engine: dynamo_discovery::types::experimental::frames::FrameStreamEngine,
         client: Vec<Message>,
         then_close: bool,
     ) -> (Option<Message>, Vec<Message>) {
@@ -351,6 +349,7 @@ mod tests {
         });
         tokio::pin!(outgoing);
         let scripted = futures::stream::iter(client.into_iter().map(Ok));
+        let engine = IngressAction::from_test_engine(engine);
         let close = with_relay_timeout(async {
             if then_close {
                 let mut incoming = scripted;
@@ -473,8 +472,12 @@ mod tests {
             futures::stream::once(async move { Err::<Message, _>(oversize) })
                 .chain(futures::stream::pending()),
         );
-        let close =
-            with_relay_timeout(relay(&mut incoming, &mut outgoing, ScriptedWorker::new())).await;
+        let close = with_relay_timeout(relay(
+            &mut incoming,
+            &mut outgoing,
+            IngressAction::from_test_engine(ScriptedWorker::new()),
+        ))
+        .await;
         assert_eq!(
             close_parts(close),
             Some((

@@ -33,6 +33,11 @@ use super::openai::{
     preprocessed_context_from_headers,
 };
 use super::{RouteDoc, service_v2};
+use crate::entrypoint::ingress::{CancellationLabels, Endpoint, ErrorType};
+use crate::entrypoint::ingress::{
+    IngressDisconnect, IngressQueue, IngressRequestOutcome, IngressResponseCollector,
+};
+use crate::entrypoint::ingress::{IngressEngine, IngressLookupError};
 use dynamo_frontend_protocols::Annotated;
 use dynamo_frontend_protocols::request_state::migration::RequestContinuation;
 use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
@@ -42,15 +47,11 @@ use dynamo_generate_format::{
     Bound, ClientError, ClientRequest, ErrorPhase, GenerateExchange, ImageRouting,
     ImageRoutingProjection, Opened, SharedFormat, Worker,
 };
-use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
 use dynamo_http_server::request::get_body_limit;
-use dynamo_metrics::request::{
-    CancellationLabels, ErrorType, HttpQueueGuard, ResponseMetricCollector,
-};
 
 pub(super) const DEFAULT_PATH: &str = "/generate";
 
-struct GenerateImageRouting<'a>(&'a dynamo_preprocessor::GenerateImageRouting);
+struct GenerateImageRouting<'a>(&'a crate::entrypoint::ingress::GenerateImageRouting);
 
 impl ImageRouting for GenerateImageRouting<'_> {
     fn project(
@@ -96,12 +97,12 @@ struct GenerateRoute {
 }
 
 fn canonical_generate_models(
-    manager: &dynamo_discovery::ModelManager,
+    canonical_name: impl Fn(&str) -> String,
     models: Vec<String>,
 ) -> Vec<String> {
     models
         .into_iter()
-        .map(|model| manager.resolve_canonical_name(&model))
+        .map(|model| canonical_name(&model))
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -182,8 +183,8 @@ async fn run_until_killed<T>(
 /// token IDs are already rendered, so observe the same response metrics from
 /// the raw token deltas while leaving tokenizer and media metrics untouched.
 struct GenerateMetricCollector {
-    response: ResponseMetricCollector,
-    http_queue: Option<HttpQueueGuard>,
+    response: IngressResponseCollector,
+    http_queue: Option<IngressQueue>,
     tracker: Arc<RequestTracker>,
     input_tokens: usize,
     output_tokens: usize,
@@ -192,8 +193,8 @@ struct GenerateMetricCollector {
 
 impl GenerateMetricCollector {
     fn new(
-        response: ResponseMetricCollector,
-        http_queue: HttpQueueGuard,
+        response: IngressResponseCollector,
+        http_queue: IngressQueue,
         tracker: Arc<RequestTracker>,
         input_tokens: usize,
     ) -> Self {
@@ -216,13 +217,13 @@ impl GenerateMetricCollector {
         let Some(worker) = self.tracker.get_worker_info() else {
             return;
         };
-        self.response.set_worker_info(
+        self.response.set_worker_info_from_parts(
             worker.prefill_worker_id,
             worker.prefill_dp_rank,
-            self.tracker.prefill_worker_type().map(String::from),
+            self.tracker.prefill_worker_type(),
             worker.decode_worker_id,
             worker.decode_dp_rank,
-            self.tracker.decode_worker_type().map(String::from),
+            self.tracker.decode_worker_type(),
         );
         self.worker_info_observed = true;
     }
@@ -308,13 +309,11 @@ async fn handler(
     drop(body);
     let capability = format.capability();
     let model = match model {
-        Some(model) => Ok(state.manager().resolve_canonical_name(&model)),
+        Some(model) => Ok(state.inference().canonical_model_name(&model)),
         None => {
             let mut models = canonical_generate_models(
-                state.manager(),
-                state
-                    .manager()
-                    .list_generate_models_for_capability(capability),
+                |model| state.inference().canonical_model_name(model),
+                state.inference().generate_model_names(capability),
             );
             match models.len() {
                 1 => Ok(models.remove(0)),
@@ -329,7 +328,7 @@ async fn handler(
     let metric_model = model
         .as_ref()
         .ok()
-        .map(|model| state.manager().metric_model_for(model))
+        .map(|model| state.inference().metric_model_name(model))
         .unwrap_or(dynamo_discovery::UNKNOWN_METRIC_MODEL);
     let tracker = Arc::new(RequestTracker::new());
     tracker.record_isl(input_tokens, None);
@@ -341,24 +340,24 @@ async fn handler(
         prefill_worker_id = tracing::field::Empty, decode_worker_id = tracing::field::Empty,
     );
     let (mut inflight_guard, collector) = dispatch_span.in_scope(|| {
-        let inflight = state.metrics_clone().create_inflight_guard(
+        let inflight = state.inference().begin_request(
             metric_model,
-            dynamo_metrics::request::Endpoint::Generate,
+            Endpoint::Generate,
             streaming,
             &request_id,
         );
         // Generate prompts are already tokenized; count them before any output.
-        inflight.request_metrics().add_input_tokens(input_tokens);
+        inflight.add_input_tokens(input_tokens);
         let collector = GenerateMetricCollector::new(
             inflight.response_collector(),
-            state.metrics_clone().create_http_queue_guard(metric_model),
+            state.inference().begin_queue(metric_model),
             tracker.clone(),
             input_tokens,
         );
         (inflight, collector)
     });
     let mut reject = |response: Response| {
-        inflight_guard.mark_error(match response.status() {
+        inflight_guard.fail(match response.status() {
             StatusCode::NOT_FOUND => ErrorType::NotFound,
             StatusCode::NOT_IMPLEMENTED => ErrorType::NotImplemented,
             StatusCode::TOO_MANY_REQUESTS => ErrorType::Overload,
@@ -383,16 +382,11 @@ async fn handler(
     if let Err(response) = check_model_serving_ready(state, &model) {
         return reject(adapt_openai_error(format, response));
     }
-    let selection = match state
-        .manager()
-        .get_generate_engine_for_capability_with_routing(&model, capability)
-    {
+    let selection = match state.inference().native_generate(&model, capability) {
         Ok(selection) => selection,
         Err(error) => {
             let status = match error {
-                dynamo_discovery::ModelManagerError::ModelUnavailable(_) => {
-                    StatusCode::SERVICE_UNAVAILABLE
-                }
+                IngressLookupError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
                 _ => StatusCode::NOT_FOUND,
             };
             return reject(error_response(format, status, &error.to_string()));
@@ -434,16 +428,14 @@ async fn handler(
             Err(response) => return reject(adapt_openai_error(format, response)),
         };
     let cancellation_labels = CancellationLabels {
-        model: state.manager().metric_model_for(&model).to_string(),
-        endpoint: dynamo_metrics::request::Endpoint::Generate.to_string(),
+        model: state.inference().metric_model_name(&model).to_string(),
+        endpoint: Endpoint::Generate.to_string(),
         request_type: if streaming { "streaming" } else { "unary" }.to_string(),
     };
-    let (mut connection_handle, stream_handle) = create_connection_monitor(
-        context.context(),
-        Some(state.metrics_clone()),
-        cancellation_labels,
-    )
-    .await;
+    let (mut connection_handle, stream_handle) = state
+        .inference()
+        .monitor_disconnect(context.context(), cancellation_labels)
+        .await;
 
     let dispatch = Dispatch {
         inflight_guard,
@@ -520,12 +512,12 @@ fn events(
 }
 
 struct Dispatch {
-    inflight_guard: dynamo_metrics::request::InflightGuard,
+    inflight_guard: IngressRequestOutcome,
     collector: GenerateMetricCollector,
     request_id: String,
     model: String,
     state: Arc<service_v2::State>,
-    stream_handle: ConnectionHandle,
+    stream_handle: IngressDisconnect,
     streaming: bool,
     exchange: SharedExchange,
     format: SharedFormat,
@@ -534,7 +526,7 @@ struct Dispatch {
 impl Dispatch {
     async fn run(
         self,
-        engine: dynamo_discovery::types::openai::generate::GenerateStreamingEngine,
+        engine: IngressEngine<PreprocessedRequest, LLMEngineOutput>,
         context: Context<PreprocessedRequest>,
     ) -> Response {
         let Self {
@@ -548,8 +540,8 @@ impl Dispatch {
             exchange,
             format,
         } = self;
-        let cancelled = |inflight_guard: &mut dynamo_metrics::request::InflightGuard| {
-            inflight_guard.mark_error(ErrorType::Cancelled);
+        let cancelled = |inflight_guard: &mut IngressRequestOutcome| {
+            inflight_guard.fail(ErrorType::Cancelled);
             error_response(&format, CANCELLED, "request was cancelled")
         };
         let request_context = context.context();
@@ -576,15 +568,15 @@ impl Dispatch {
                     // Pre-stream rejections count as unavailable, with a rejection metric.
                     error_type = ErrorType::Unavailable;
                     state
-                        .metrics_clone()
-                        .inc_rejection(&model, dynamo_metrics::request::Endpoint::Generate);
+                        .inference()
+                        .record_rejection(&model, Endpoint::Generate);
                 }
                 if error_type == ErrorType::Internal {
                     tracing::error!(%request_id, error = %format!("{error:#}"), "generate engine call failed");
                 } else {
                     tracing::warn!(%request_id, error = %format!("{error:#}"), "generate request failed before streaming");
                 }
-                inflight_guard.mark_error(error_type);
+                inflight_guard.fail(error_type);
                 return error_response(&format, status, &message);
             }
         };
@@ -608,7 +600,7 @@ impl Dispatch {
                 Some(Ok(response))
                     if !request_context.is_killed() && !engine_context.is_killed() =>
                 {
-                    inflight_guard.mark_ok();
+                    inflight_guard.succeed();
                     Json(response).into_response()
                 }
                 Some(Err(error)) => {
@@ -625,7 +617,7 @@ impl Dispatch {
                     if error_type == ErrorType::Internal {
                         tracing::error!(%request_id, %error, "generate stream failed");
                     }
-                    inflight_guard.mark_error(error_type);
+                    inflight_guard.fail(error_type);
                     error_response(&format, status, &message)
                 }
                 _ => cancelled(&mut inflight_guard),

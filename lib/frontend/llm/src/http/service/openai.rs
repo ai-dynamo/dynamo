@@ -57,8 +57,17 @@ use super::{
     response_headers::{RESPONSE_HEADERS_CONTEXT_KEY, ResponseHeaders},
     service_v2::{self, BackendErrorCheck},
 };
+use crate::entrypoint::ingress::IngressDisconnect;
+use crate::entrypoint::ingress::{
+    CancellationLabels, Endpoint, ErrorType, record_failure as record_ingress_failure,
+};
+use crate::entrypoint::ingress::{
+    IngressCatalog, IngressChat, IngressLookupError, IngressModelReadiness, RuntimeLoraError,
+    RuntimeLoraFamily, RuntimeLoraSelection,
+};
 use dynamo_discovery::types::Annotated;
-use dynamo_discovery::{CommittedCatalog, Model, WorkerSet, lora::catalog};
+#[cfg(test)]
+use dynamo_discovery::{CommittedCatalog, WorkerSet, lora::catalog};
 use dynamo_frontend_protocols::ValidateRequest;
 use dynamo_frontend_protocols::agents::{
     agent_context_header_values_for_session,
@@ -107,11 +116,10 @@ use dynamo_frontend_protocols::{
     },
     worker::preprocessor::{AgentContext, InputTrigger},
 };
-use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
+#[cfg(test)]
+use dynamo_lora::runtime::RuntimeLoraConfig;
 #[cfg(test)]
 use dynamo_lora::runtime::resolve_runtime_lora_model;
-use dynamo_lora::runtime::{RuntimeLoraConfig, RuntimeLoraError, RuntimeLoraSelection};
-use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType};
 use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
 use dynamo_preprocessor::{
     PRESERVE_OMITTED_MAX_TOKENS_CONTEXT_KEY, REQUEST_PARSING_OPTIONS_CONTEXT_KEY,
@@ -391,7 +399,7 @@ pub(super) fn record_local_failure(class: ErrorClass) {
     if class == ErrorClass::Cancelled {
         return;
     }
-    dynamo_metrics::request::record_failure(&DynamoError::builder().class(class).build());
+    record_ingress_failure(&DynamoError::builder().class(class).build());
 }
 
 fn sanitized_error_class(error: SanitizedError) -> ErrorClass {
@@ -674,12 +682,29 @@ impl ErrorMessage {
     ///
     /// `ModelNameRequired` is the client's to fix by naming a model, so it is a
     /// 400 that says so, not a 404.
+    #[cfg(test)]
     pub fn from_model_error(e: &dynamo_discovery::ModelManagerError) -> ErrorResponse {
-        match e {
+        let error = match e {
             dynamo_discovery::ModelManagerError::ModelUnavailable(model) => {
+                crate::entrypoint::ingress::IngressLookupError::Unavailable(model.clone())
+            }
+            dynamo_discovery::ModelManagerError::ModelNameRequired => {
+                crate::entrypoint::ingress::IngressLookupError::ModelNameRequired
+            }
+            _ => return Self::model_not_found(),
+        };
+        Self::from_ingress_error(&error)
+    }
+
+    pub(super) fn from_ingress_error(
+        e: &crate::entrypoint::ingress::IngressLookupError,
+    ) -> ErrorResponse {
+        use crate::entrypoint::ingress::IngressLookupError;
+        match e {
+            IngressLookupError::Unavailable(model) => {
                 Self::service_unavailable_with_body(model_not_ready_message(model))
             }
-            dynamo_discovery::ModelManagerError::ModelNameRequired => Self::bad_request(e),
+            IngressLookupError::ModelNameRequired => Self::bad_request(e),
             _ => Self::model_not_found(),
         }
     }
@@ -976,7 +1001,7 @@ impl ErrorMessage {
         };
 
         if record_failure {
-            dynamo_metrics::request::record_failure(error);
+            record_ingress_failure(error);
         }
 
         if matches!(
@@ -1046,7 +1071,7 @@ impl ErrorMessage {
         }
 
         if let Some(error) = dynamo_error::queue_deadline_error(err.as_ref()) {
-            dynamo_metrics::request::record_failure(error);
+            record_ingress_failure(error);
             let code = StatusCode::TOO_MANY_REQUESTS;
             return (
                 code,
@@ -1461,6 +1486,7 @@ fn runtime_lora_error_response(error: RuntimeLoraError) -> ErrorResponse {
     }
 }
 
+#[cfg(test)]
 fn runtime_lora_selection(
     catalog: &CommittedCatalog,
     config: &RuntimeLoraConfig,
@@ -1507,17 +1533,10 @@ fn engine_error_response(error: anyhow::Error, runtime_lora: bool, message: &str
     }
 }
 
-fn model_engine_error_response(
-    error: &dynamo_discovery::ModelManagerError,
-    runtime_lora: bool,
-) -> ErrorResponse {
+fn model_engine_error_response(error: &IngressLookupError, runtime_lora: bool) -> ErrorResponse {
     runtime_readiness_error(
-        ErrorMessage::from_model_error(error),
-        runtime_lora
-            && matches!(
-                error,
-                dynamo_discovery::ModelManagerError::ModelUnavailable(_)
-            ),
+        ErrorMessage::from_ingress_error(error),
+        runtime_lora && matches!(error, IngressLookupError::Unavailable(_)),
     )
 }
 
@@ -1574,16 +1593,17 @@ async fn handler_completions(
     let runtime_catalog = state
         .runtime_lora_config()
         .enabled
-        .then(|| state.manager().catalog_snapshot());
+        .then(|| state.inference().snapshot());
     let runtime_lora = runtime_catalog
-        .as_deref()
+        .as_ref()
         .map(|catalog| {
-            runtime_lora_selection(
-                catalog,
-                state.runtime_lora_config(),
-                &request.inner.model,
-                WorkerSet::has_completions_engine,
-            )
+            catalog
+                .resolve_runtime_lora(
+                    state.runtime_lora_config(),
+                    &request.inner.model,
+                    RuntimeLoraFamily::Completions,
+                )
+                .map_err(runtime_lora_error_response)
         })
         .transpose()?
         .flatten();
@@ -1613,11 +1633,11 @@ async fn handler_completions(
     let request_id = get_or_create_request_id(&headers);
     let streaming = request.inner.stream.unwrap_or(false);
     // Canonicalize alias → primary for the metric label.
-    let canonical_model = state.manager().resolve_canonical_name(serving_model);
+    let canonical_model = state.inference().canonical_model_name(serving_model);
     let cancellation_labels = CancellationLabels {
         model: state
-            .manager()
-            .metric_model_for(&canonical_model)
+            .inference()
+            .metric_model_name(&canonical_model)
             .to_string(),
         endpoint: Endpoint::Completions.to_string(),
         request_type: if streaming { "stream" } else { "unary" }.to_string(),
@@ -1633,12 +1653,10 @@ async fn handler_completions(
     let context = request.context();
 
     // create the connection handles
-    let (mut connection_handle, stream_handle) = create_connection_monitor(
-        context.clone(),
-        Some(state.metrics_clone()),
-        cancellation_labels,
-    )
-    .await;
+    let (mut connection_handle, stream_handle) = state
+        .inference()
+        .monitor_disconnect(context.clone(), cancellation_labels)
+        .await;
 
     // possibly long running task
     // if this returns a streaming response, the stream handle will be armed and captured by the response stream
@@ -1663,8 +1681,8 @@ async fn handler_completions(
 async fn completions(
     state: Arc<service_v2::State>,
     request: Context<NvCreateCompletionRequest>,
-    stream_handle: ConnectionHandle,
-    runtime_catalog: Option<Arc<CommittedCatalog>>,
+    stream_handle: IngressDisconnect,
+    runtime_catalog: Option<IngressCatalog>,
 ) -> Result<Response, ErrorResponse> {
     use dynamo_frontend_protocols::openai::completions::get_prompt_batch_size;
 
@@ -1684,15 +1702,15 @@ async fn completions(
         .unwrap_or(&request.inner.model);
     let max_logprobs = request_max_logprobs(&state, validation_model, request.inner.logprobs);
     validate_completion_fields_generic(&request, max_logprobs).inspect_err(|response| {
-        let canonical = state.manager().resolve_canonical_name(validation_model);
-        let metric_model = state.manager().metric_model_for(&canonical);
-        let mut inflight_guard = state.metrics_clone().create_inflight_guard(
+        let canonical = state.inference().canonical_model_name(validation_model);
+        let metric_model = state.inference().metric_model_name(&canonical);
+        let mut inflight_guard = state.inference().begin_request(
             metric_model,
             Endpoint::Completions,
             request.inner.stream.unwrap_or(false),
             request.id(),
         );
-        inflight_guard.mark_error(extract_error_type_from_response(response));
+        inflight_guard.fail(extract_error_type_from_response(response));
     })?;
 
     // Detect batch prompts
@@ -1721,8 +1739,8 @@ async fn completions(
 async fn completions_single(
     state: Arc<service_v2::State>,
     mut request: Context<NvCreateCompletionRequest>,
-    stream_handle: ConnectionHandle,
-    runtime_catalog: Option<Arc<CommittedCatalog>>,
+    stream_handle: IngressDisconnect,
+    runtime_catalog: Option<IngressCatalog>,
 ) -> Result<Response, ErrorResponse> {
     // Handler body only; for a streaming request the SSE stream outlives this range.
     let nvtx_key = dynamo_runtime::nvtx::request_key(request.id());
@@ -1747,16 +1765,16 @@ async fn completions_single(
     let model = if let Some(selection) = runtime_lora.as_deref() {
         selection.base_model_name.clone()
     } else {
-        let canonical = state.manager().resolve_canonical_name(&request.inner.model);
+        let canonical = state.inference().canonical_model_name(&request.inner.model);
         if canonical != request.inner.model {
             request.inner.model = canonical.clone();
         }
         canonical
     };
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.inference().metric_model_name(&model).to_string();
 
     // Create inflight_guard early to ensure all errors are counted
-    let mut inflight_guard = state.metrics_clone().create_inflight_guard(
+    let mut inflight_guard = state.inference().begin_request(
         &metric_model,
         Endpoint::Completions,
         streaming,
@@ -1764,27 +1782,25 @@ async fn completions_single(
     );
 
     // Create http_queue_guard early - tracks time waiting to be processed
-    let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
+    let http_queue_guard = state.inference().begin_queue(&metric_model);
 
     // todo - error handling should be more robust
     let nvtx_lookup = dynamo_nvtx_keyed_range!("frontend.http.completions.engine_lookup", nvtx_key);
-    let (engine, parsing_options) = if let Some(catalog) = runtime_catalog
-        .as_deref()
-        .filter(|_| runtime_lora.is_some())
-    {
-        catalog::completions_selection(catalog, &model)
-    } else {
-        state.manager().get_completions_engine_with_parsing(&model)
-    }
-    .map_err(|e| {
-        let err_response = model_engine_error_response(&e, runtime_lora.is_some());
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
-        err_response
-    })?;
+    let (engine, parsing_options) =
+        if let Some(catalog) = runtime_catalog.as_ref().filter(|_| runtime_lora.is_some()) {
+            catalog.runtime_lora_completions(&model)
+        } else {
+            state.inference().completions(&model)
+        }
+        .map_err(|e| {
+            let err_response = model_engine_error_response(&e, runtime_lora.is_some());
+            inflight_guard.fail(extract_error_type_from_response(&err_response));
+            err_response
+        })?;
     drop(nvtx_lookup);
 
     let mut response_collector = inflight_guard.response_collector();
-    dynamo_preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
+    inflight_guard.attach(&mut request);
 
     // prepare to process any annotations
     let annotations = request.annotations();
@@ -1795,12 +1811,12 @@ async fn completions_single(
     let stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
-                .metrics_clone()
-                .inc_rejection(&model, dynamo_metrics::request::Endpoint::Completions);
+                .inference()
+                .record_rejection(&model, Endpoint::Completions);
         }
         let err_response =
             engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions");
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        inflight_guard.fail(extract_error_type_from_response(&err_response));
         err_response
     })?;
     drop(nvtx_generate);
@@ -1825,7 +1841,7 @@ async fn completions_single(
                 .await
                 .inspect_err(|error_response| {
                     log_pre_commit_error(&request_id, error_response);
-                    inflight_guard.mark_error(extract_error_type_from_response(error_response));
+                    inflight_guard.fail(extract_error_type_from_response(error_response));
                 })?;
 
         // For streaming, we'll drop the http_queue_guard on the first token
@@ -1913,7 +1929,7 @@ async fn completions_single(
             .await
             .map_err(|error_response| {
                 tracing::error!(request_id, "Backend error detected: {:?}", error_response);
-                inflight_guard.mark_error(extract_error_type_from_response(&error_response));
+                inflight_guard.fail(extract_error_type_from_response(&error_response));
                 error_response
             })?;
 
@@ -1927,15 +1943,15 @@ async fn completions_single(
                     e,
                     &format!("Failed to fold completions stream for {request_id}"),
                 );
-                inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+                inflight_guard.fail(extract_error_type_from_response(&err_response));
                 err_response
             })?;
 
-        inflight_guard.mark_ok();
+        inflight_guard.succeed();
         // If the engine context was killed (client disconnect), the response was
         // assembled but never delivered. Override to cancelled.
         if ctx.is_killed() {
-            inflight_guard.mark_error(ErrorType::Cancelled);
+            inflight_guard.fail(ErrorType::Cancelled);
         }
         Ok(Json(response).into_response())
     }
@@ -2049,10 +2065,10 @@ where
 async fn completions_batch(
     state: Arc<service_v2::State>,
     mut request: Context<NvCreateCompletionRequest>,
-    stream_handle: ConnectionHandle,
+    stream_handle: IngressDisconnect,
     batch_size: usize,
     n: u8,
-    runtime_catalog: Option<Arc<CommittedCatalog>>,
+    runtime_catalog: Option<IngressCatalog>,
 ) -> Result<Response, ErrorResponse> {
     use dynamo_protocols::types::Prompt;
     use futures::stream::{self, StreamExt};
@@ -2072,16 +2088,16 @@ async fn completions_batch(
     let model = if let Some(selection) = runtime_lora.as_deref() {
         selection.base_model_name.clone()
     } else {
-        let canonical = state.manager().resolve_canonical_name(&request.inner.model);
+        let canonical = state.inference().canonical_model_name(&request.inner.model);
         if canonical != request.inner.model {
             request.inner.model = canonical.clone();
         }
         canonical
     };
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.inference().metric_model_name(&model).to_string();
 
     // Create inflight_guard early to ensure all errors are counted
-    let mut inflight_guard = state.metrics_clone().create_inflight_guard(
+    let mut inflight_guard = state.inference().begin_request(
         &metric_model,
         Endpoint::Completions,
         streaming,
@@ -2089,22 +2105,20 @@ async fn completions_batch(
     );
 
     // Create http_queue_guard early - tracks time waiting to be processed
-    let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
+    let http_queue_guard = state.inference().begin_queue(&metric_model);
 
     let nvtx_lookup = dynamo_nvtx_keyed_range!("frontend.http.completions.engine_lookup", nvtx_key);
-    let (engine, parsing_options) = if let Some(catalog) = runtime_catalog
-        .as_deref()
-        .filter(|_| runtime_lora.is_some())
-    {
-        catalog::completions_selection(catalog, &model)
-    } else {
-        state.manager().get_completions_engine_with_parsing(&model)
-    }
-    .map_err(|e| {
-        let err_response = model_engine_error_response(&e, runtime_lora.is_some());
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
-        err_response
-    })?;
+    let (engine, parsing_options) =
+        if let Some(catalog) = runtime_catalog.as_ref().filter(|_| runtime_lora.is_some()) {
+            catalog.runtime_lora_completions(&model)
+        } else {
+            state.inference().completions(&model)
+        }
+        .map_err(|e| {
+            let err_response = model_engine_error_response(&e, runtime_lora.is_some());
+            inflight_guard.fail(extract_error_type_from_response(&err_response));
+            err_response
+        })?;
     drop(nvtx_lookup);
 
     let mut response_collector = inflight_guard.response_collector();
@@ -2143,10 +2157,7 @@ async fn completions_batch(
         );
         copy_context_metadata(&request, &mut single_request_context);
         // The preprocessor adds each prompt's tokens to the one tracked request.
-        dynamo_preprocessor::request_metrics::attach(
-            inflight_guard.request_metrics(),
-            &mut single_request_context,
-        );
+        inflight_guard.attach(&mut single_request_context);
 
         // Generate stream for this prompt. One range per prompt: each covers that
         // prompt's preprocessing, routing and wire handoff.
@@ -2155,12 +2166,12 @@ async fn completions_batch(
         let stream = engine.generate(single_request_context).await.map_err(|e| {
             if dynamo_error::request_was_rejected(e.as_ref()) {
                 state
-                    .metrics_clone()
-                    .inc_rejection(&model, dynamo_metrics::request::Endpoint::Completions);
+                    .inference()
+                    .record_rejection(&model, Endpoint::Completions);
             }
             let err_response =
                 engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions");
-            inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+            inflight_guard.fail(extract_error_type_from_response(&err_response));
             err_response
         })?;
         drop(nvtx_generate);
@@ -2198,7 +2209,7 @@ async fn completions_batch(
     .await
     .inspect_err(|error_response| {
         log_pre_commit_error(&request_id, error_response);
-        inflight_guard.mark_error(extract_error_type_from_response(error_response));
+        inflight_guard.fail(extract_error_type_from_response(error_response));
         // One prompt's error abandons the whole batch, so stop the siblings
         // still running behind it instead of leaving them to generate for a
         // response that will never be sent.
@@ -2304,15 +2315,15 @@ async fn completions_batch(
                     e,
                     &format!("Failed to fold completions stream for {request_id}"),
                 );
-                inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+                inflight_guard.fail(extract_error_type_from_response(&err_response));
                 err_response
             })?;
 
-        inflight_guard.mark_ok();
+        inflight_guard.succeed();
         // If the engine context was killed (client disconnect), the response was
         // assembled but never delivered. Override to cancelled.
         if ctx.is_killed() {
-            inflight_guard.mark_error(ErrorType::Cancelled);
+            inflight_guard.fail(ErrorType::Cancelled);
         }
         Ok(Json(response).into_response())
     }
@@ -2346,7 +2357,7 @@ async fn embeddings(
     // Resolve alias → primary served name before wrapping the request, so
     // engine routing, metrics, and the response model all use the canonical
     // primary (see completions_single). `request` is still owned + mutable here.
-    let canonical = state.manager().resolve_canonical_name(&request.inner.model);
+    let canonical = state.inference().canonical_model_name(&request.inner.model);
     if canonical != request.inner.model {
         request.inner.model = canonical;
     }
@@ -2374,7 +2385,7 @@ async fn embeddings(
     // todo - make the protocols be optional for model name
     // todo - when optional, if none, apply a default
     let model = &request.inner.model;
-    let metric_model = state.manager().metric_model_for(model).to_string();
+    let metric_model = state.inference().metric_model_name(model).to_string();
 
     // Start the embedding-specific latency timer. Distinct from
     // `request_duration` (which has 1..512s LLM-gen buckets); pooling-model
@@ -2384,7 +2395,7 @@ async fn embeddings(
     let embedding_start = std::time::Instant::now();
 
     // Create inflight_guard early to ensure all errors are counted
-    let mut inflight = state.metrics_clone().create_inflight_guard(
+    let mut inflight = state.inference().begin_request(
         &metric_model,
         Endpoint::Embeddings,
         streaming,
@@ -2392,29 +2403,29 @@ async fn embeddings(
     );
 
     // Create http_queue_guard early - tracks time waiting to be processed
-    let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
+    let http_queue_guard = state.inference().begin_queue(&metric_model);
 
     // todo - error handling should be more robust
-    let engine = state.manager().get_embeddings_engine(model).map_err(|e| {
-        let err_response = ErrorMessage::from_model_error(&e);
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+    let engine = state.inference().embeddings(model).map_err(|e| {
+        let err_response = ErrorMessage::from_ingress_error(&e);
+        inflight.fail(extract_error_type_from_response(&err_response));
         err_response
     })?;
 
     let mut response_collector = inflight.response_collector();
     let model_name = model.to_string();
 
-    dynamo_preprocessor::request_metrics::attach(inflight.request_metrics(), &mut request);
+    inflight.attach(&mut request);
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
-                .metrics_clone()
-                .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Embeddings);
+                .inference()
+                .record_rejection(&model_name, Endpoint::Embeddings);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate embeddings");
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        inflight.fail(extract_error_type_from_response(&err_response));
         err_response
     })?;
 
@@ -2436,7 +2447,7 @@ async fn embeddings(
         .map_err(|e| {
             let err_response =
                 non_streaming_aggregation_error_response(e, "Failed to fold embeddings stream");
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            inflight.fail(extract_error_type_from_response(&err_response));
             err_response
         })?;
 
@@ -2459,7 +2470,7 @@ async fn embeddings(
                         let err_response = ErrorMessage::internal_server_error(
                             "Failed to decode embedding payload",
                         );
-                        inflight.mark_error(extract_error_type_from_response(&err_response));
+                        inflight.fail(extract_error_type_from_response(&err_response));
                         return Err(err_response);
                     }
                 }
@@ -2468,9 +2479,9 @@ async fn embeddings(
     }
 
     state
-        .metrics_clone()
+        .inference()
         .observe_embedding_latency(&model_name, embedding_start.elapsed().as_secs_f64());
-    inflight.mark_ok();
+    inflight.succeed();
     Ok(Json(response).into_response())
 }
 
@@ -2502,7 +2513,7 @@ async fn classify(
     // Resolve alias → primary served name before wrapping the request, so
     // engine routing, metrics, and the response model all use the canonical
     // primary (mirrors `embeddings` / `completions_single`).
-    let canonical = state.manager().resolve_canonical_name(&request.model);
+    let canonical = state.inference().canonical_model_name(&request.model);
     if canonical != request.model {
         request.model = canonical;
     }
@@ -2515,18 +2526,16 @@ async fn classify(
     let streaming = false;
 
     let model = &request.model;
-    let metric_model = state.manager().metric_model_for(model).to_string();
+    let metric_model = state.inference().metric_model_name(model).to_string();
 
     // Create inflight_guard early to ensure all errors (including validation)
     // are counted. Request validation runs after this point so a rejected
     // request still lands in `requests_total` with error_type=validation
     // (mirrors `chat_completions`).
-    let mut inflight = state.metrics_clone().create_inflight_guard(
-        &metric_model,
-        Endpoint::Classify,
-        streaming,
-        &request_id,
-    );
+    let mut inflight =
+        state
+            .inference()
+            .begin_request(&metric_model, Endpoint::Classify, streaming, &request_id);
 
     // Marked as `Validation` explicitly rather than through
     // `extract_error_type_from_response`: that helper infers the type from the
@@ -2534,16 +2543,16 @@ async fn classify(
     // `Validation` (anything else falls back to `Internal`). These messages
     // stay verbatim vLLM-compatible, so the prefix is not an option here.
     if let Err(err_response) = validate_pooling_cache_salt(request.cache_salt.as_deref()) {
-        inflight.mark_error(ErrorType::Validation);
+        inflight.fail(ErrorType::Validation);
         return Err(err_response);
     }
 
     // Create http_queue_guard early - tracks time waiting to be processed
-    let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
+    let http_queue_guard = state.inference().begin_queue(&metric_model);
 
-    let engine = state.manager().get_classify_engine(model).map_err(|e| {
-        let err_response = ErrorMessage::from_model_error(&e);
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+    let engine = state.inference().classify(model).map_err(|e| {
+        let err_response = ErrorMessage::from_ingress_error(&e);
+        inflight.fail(extract_error_type_from_response(&err_response));
         err_response
     })?;
 
@@ -2554,11 +2563,11 @@ async fn classify(
     let stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
-                .metrics_clone()
-                .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Classify);
+                .inference()
+                .record_rejection(&model_name, Endpoint::Classify);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate classification");
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        inflight.fail(extract_error_type_from_response(&err_response));
         err_response
     })?;
 
@@ -2580,11 +2589,11 @@ async fn classify(
                 anyhow::Error::new(e),
                 "Failed to fold classification stream",
             );
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            inflight.fail(extract_error_type_from_response(&err_response));
             err_response
         })?;
 
-    inflight.mark_ok();
+    inflight.succeed();
     Ok(Json(response).into_response())
 }
 
@@ -2608,7 +2617,7 @@ async fn rerank(
         request.nvext = None;
     }
 
-    let canonical = state.manager().resolve_canonical_name(&request.model);
+    let canonical = state.inference().canonical_model_name(&request.model);
     if canonical != request.model {
         request.model = canonical;
     }
@@ -2616,23 +2625,21 @@ async fn rerank(
     let request = context_from_headers(request, request_id, &headers)?;
     let request_id = request.id().to_string();
     let model = &request.model;
-    let metric_model = state.manager().metric_model_for(model).to_string();
-    let mut inflight = state.metrics_clone().create_inflight_guard(
-        &metric_model,
-        Endpoint::Rerank,
-        false,
-        &request_id,
-    );
+    let metric_model = state.inference().metric_model_name(model).to_string();
+    let mut inflight =
+        state
+            .inference()
+            .begin_request(&metric_model, Endpoint::Rerank, false, &request_id);
 
     if let Err(message) = request.validate_semantics() {
-        inflight.mark_error(ErrorType::Validation);
+        inflight.fail(ErrorType::Validation);
         return Err(pooling_family_bad_request(message.to_string()));
     }
 
-    let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
-    let engine = state.manager().get_rerank_engine(model).map_err(|error| {
-        let response = ErrorMessage::from_model_error(&error);
-        inflight.mark_error(extract_error_type_from_response(&response));
+    let http_queue_guard = state.inference().begin_queue(&metric_model);
+    let engine = state.inference().rerank(model).map_err(|error| {
+        let response = ErrorMessage::from_ingress_error(&error);
+        inflight.fail(extract_error_type_from_response(&response));
         response
     })?;
     let mut response_collector = inflight.response_collector();
@@ -2640,11 +2647,11 @@ async fn rerank(
     let stream = engine.generate(request).await.map_err(|error| {
         if dynamo_error::request_was_rejected(error.as_ref()) {
             state
-                .metrics_clone()
-                .inc_rejection(&model_name, Endpoint::Rerank);
+                .inference()
+                .record_rejection(&model_name, Endpoint::Rerank);
         }
         let response = ErrorMessage::from_anyhow(error, "Failed to generate reranking");
-        inflight.mark_error(extract_error_type_from_response(&response));
+        inflight.fail(extract_error_type_from_response(&response));
         response
     })?;
 
@@ -2663,11 +2670,11 @@ async fn rerank(
                 anyhow::Error::new(error),
                 "Failed to fold rerank stream",
             );
-            inflight.mark_error(extract_error_type_from_response(&response));
+            inflight.fail(extract_error_type_from_response(&response));
             response
         })?;
 
-    inflight.mark_ok();
+    inflight.succeed();
     Ok(Json(response).into_response())
 }
 
@@ -2863,7 +2870,7 @@ async fn pooling(
     // Resolve alias → primary served name before wrapping the request, so
     // engine routing, metrics, and the response model all use the canonical
     // primary (mirrors `embeddings` / `completions_single`).
-    let canonical = state.manager().resolve_canonical_name(&request.model);
+    let canonical = state.inference().canonical_model_name(&request.model);
     if canonical != request.model {
         request.model = canonical;
     }
@@ -2875,18 +2882,16 @@ async fn pooling(
     let streaming = false;
 
     let model = &request.model;
-    let metric_model = state.manager().metric_model_for(model).to_string();
+    let metric_model = state.inference().metric_model_name(model).to_string();
 
     // Create inflight_guard early to ensure all errors (including validation)
     // are counted. Request validation runs after this point so a rejected
     // request still lands in `requests_total` with error_type=validation
     // (mirrors `chat_completions`).
-    let mut inflight = state.metrics_clone().create_inflight_guard(
-        &metric_model,
-        Endpoint::Pooling,
-        streaming,
-        &request_id,
-    );
+    let mut inflight =
+        state
+            .inference()
+            .begin_request(&metric_model, Endpoint::Pooling, streaming, &request_id);
 
     // Marked as `Validation` explicitly rather than through
     // `extract_error_type_from_response`: that helper infers the type from the
@@ -2894,24 +2899,24 @@ async fn pooling(
     // `Validation` (anything else falls back to `Internal`). These messages
     // stay verbatim vLLM-compatible, so the prefix is not an option here.
     if let Err(err_response) = validate_pooling_cache_salt(request.cache_salt.as_deref()) {
-        inflight.mark_error(ErrorType::Validation);
+        inflight.fail(ErrorType::Validation);
         return Err(err_response);
     }
 
     // vLLM currently rejects dimensionality reduction on `/pooling`.
     if request.dimensions.is_some() {
-        inflight.mark_error(ErrorType::Validation);
+        inflight.fail(ErrorType::Validation);
         return Err(pooling_family_bad_request(
             "dimensions is currently not supported".to_string(),
         ));
     }
 
     // Create http_queue_guard early - tracks time waiting to be processed
-    let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
+    let http_queue_guard = state.inference().begin_queue(&metric_model);
 
-    let engine = state.manager().get_pooling_engine(model).map_err(|e| {
-        let err_response = ErrorMessage::from_model_error(&e);
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+    let engine = state.inference().pooling(model).map_err(|e| {
+        let err_response = ErrorMessage::from_ingress_error(&e);
+        inflight.fail(extract_error_type_from_response(&err_response));
         err_response
     })?;
 
@@ -2922,11 +2927,11 @@ async fn pooling(
     let stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
-                .metrics_clone()
-                .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Pooling);
+                .inference()
+                .record_rejection(&model_name, Endpoint::Pooling);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate pooling output");
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        inflight.fail(extract_error_type_from_response(&err_response));
         err_response
     })?;
 
@@ -2946,7 +2951,7 @@ async fn pooling(
         .map_err(|e| {
             let err_response =
                 ErrorMessage::from_anyhow(anyhow::Error::new(e), "Failed to fold pooling stream");
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            inflight.fail(extract_error_type_from_response(&err_response));
             err_response
         })?;
 
@@ -2964,13 +2969,13 @@ async fn pooling(
             .map_err(|e| {
                 let err_response =
                     ErrorMessage::from_anyhow(e, "Failed to build pooling binary response");
-                inflight.mark_error(extract_error_type_from_response(&err_response));
+                inflight.fail(extract_error_type_from_response(&err_response));
                 err_response
             })?
         }
     };
 
-    inflight.mark_ok();
+    inflight.succeed();
     Ok(response)
 }
 
@@ -3058,16 +3063,17 @@ async fn handler_chat_completions(
     let runtime_catalog = state
         .runtime_lora_config()
         .enabled
-        .then(|| state.manager().catalog_snapshot());
+        .then(|| state.inference().snapshot());
     let runtime_lora = match runtime_catalog
-        .as_deref()
+        .as_ref()
         .map(|catalog| {
-            runtime_lora_selection(
-                catalog,
-                state.runtime_lora_config(),
-                resolved_model,
-                catalog::has_chat_surface,
-            )
+            catalog
+                .resolve_runtime_lora(
+                    state.runtime_lora_config(),
+                    resolved_model,
+                    RuntimeLoraFamily::Chat,
+                )
+                .map_err(runtime_lora_error_response)
         })
         .transpose()
         .map(Option::flatten)
@@ -3108,11 +3114,11 @@ async fn handler_chat_completions(
     // create the context for the request
     let streaming = request.inner.stream.unwrap_or(false);
     // Canonicalize alias → primary for the metric label.
-    let canonical_model = state.manager().resolve_canonical_name(serving_model);
+    let canonical_model = state.inference().canonical_model_name(serving_model);
     let cancellation_labels = CancellationLabels {
         model: state
-            .manager()
-            .metric_model_for(&canonical_model)
+            .inference()
+            .metric_model_name(&canonical_model)
             .to_string(),
         endpoint: Endpoint::ChatCompletions.to_string(),
         request_type: if streaming { "stream" } else { "unary" }.to_string(),
@@ -3168,12 +3174,10 @@ async fn handler_chat_completions(
     }
 
     // create the connection handles
-    let (mut connection_handle, stream_handle) = create_connection_monitor(
-        context.clone(),
-        Some(state.metrics_clone()),
-        cancellation_labels,
-    )
-    .await;
+    let (mut connection_handle, stream_handle) = state
+        .inference()
+        .monitor_disconnect(context.clone(), cancellation_labels)
+        .await;
 
     // Keep the HTTP-side guard armed while awaiting the detached task. A client
     // disconnect drops this handler, but the task can continue until a backend
@@ -3958,7 +3962,7 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
             && let Some(error) = &semantic
             && error.class().normalized() == sanitized_error_class(variant)
         {
-            dynamo_metrics::request::record_failure(error);
+            record_ingress_failure(error);
             render_record_failure = false;
         }
         return ErrorMessage::sanitized_with_details_recording(
@@ -4011,7 +4015,7 @@ fn backend_error_response(backend_error: BackendErrorInfo, record_failure: bool)
     });
     let mut render_record_failure = record_failure;
     if render_record_failure && let Some(error) = &semantic {
-        dynamo_metrics::request::record_failure(error);
+        record_ingress_failure(error);
         render_record_failure = false;
     }
     let fallback_class = backend_http_error_class(status, Some(&message));
@@ -4672,9 +4676,9 @@ async fn chat_completions(
     (mut request, allowed_tools, runtime_catalog): (
         Context<NvCreateChatCompletionRequest>,
         Option<ToolAllowlist>,
-        Option<Arc<CommittedCatalog>>,
+        Option<IngressCatalog>,
     ),
-    stream_handle: ConnectionHandle,
+    stream_handle: IngressDisconnect,
     lifecycle: LifecycleTrace,
     request_lifecycle: tracing::Span,
     terminal: LifecycleTerminal,
@@ -4711,13 +4715,13 @@ async fn chat_completions(
     let model = if let Some(selection) = runtime_lora.as_deref() {
         selection.base_model_name.clone()
     } else {
-        let canonical = state.manager().resolve_canonical_name(&request.inner.model);
+        let canonical = state.inference().canonical_model_name(&request.inner.model);
         if canonical != request.inner.model {
             request.inner.model = canonical.clone();
         }
         canonical
     };
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.inference().metric_model_name(&model).to_string();
 
     if let Some(selection) = runtime_lora.as_deref() {
         tracing::trace!(
@@ -4730,7 +4734,7 @@ async fn chat_completions(
     }
 
     // Create inflight_guard early to ensure all errors (including validation) are counted
-    let mut inflight_guard = state.metrics_clone().create_inflight_guard(
+    let mut inflight_guard = state.inference().begin_request(
         &metric_model,
         Endpoint::ChatCompletions,
         streaming,
@@ -4750,11 +4754,11 @@ async fn chat_completions(
                 .into(),
             "Invalid allowed_tools",
         );
-        inflight_guard.mark_error(extract_error_type_from_response(&response));
+        inflight_guard.fail(extract_error_type_from_response(&response));
         return Err(response);
     }
     if let Err(err_response) = normalize_chat_reasoning_template_args(&mut request) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        inflight_guard.fail(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
 
@@ -4768,7 +4772,7 @@ async fn chat_completions(
                 invalid_argument(error.to_string()).into(),
                 "Invalid custom tools",
             );
-            inflight_guard.mark_error(extract_error_type_from_response(&response));
+            inflight_guard.fail(extract_error_type_from_response(&response));
             response
         })?;
 
@@ -4777,24 +4781,24 @@ async fn chat_completions(
     // then a field was used that is unsupported. We will log an error message
     // and early return a 501 NOT_IMPLEMENTED status code. Otherwise, proceeed.
     if let Err(err_response) = validate_chat_completion_unsupported_fields(&request) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        inflight_guard.fail(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
 
     // Handle required fields like messages shouldn't be empty.
     if let Err(err_response) = validate_chat_completion_required_fields(&request) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        inflight_guard.fail(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
 
     // Validate stream_options is only used when streaming (NVBug 5662680)
     if let Err(err_response) = validate_chat_completion_stream_options(&request) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        inflight_guard.fail(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
 
     if let Err(err_response) = reject_media_if_configured(&state, &request) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        inflight_guard.fail(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
 
@@ -4811,33 +4815,26 @@ async fn chat_completions(
     // same selection.
     let capability = dynamo_preprocessor::has_custom_content(request.content())
         .then_some(dynamo_model_card::local_model::runtime_config::JSON_MULTIMODAL_CAPABILITY);
-    let (model, engine_selection) = if let Some(catalog) = runtime_catalog
-        .as_deref()
-        .filter(|_| runtime_lora.is_some())
-    {
-        catalog::chat_selection(catalog, &model, capability)
-    } else if let Some(capability) = capability {
-        state
-            .manager()
-            .get_chat_completions_selection_for_capability(&model, capability)
-    } else {
-        state
-            .manager()
-            .get_chat_completions_selection(&model)
-            .map(Some)
-    }
-    .map_err(|e| model_engine_error_response(&e, runtime_lora.is_some()))
-    .and_then(|selected| {
-        selected.ok_or_else(|| {
-            ErrorMessage::from_anyhow(
-                invalid_argument(dynamo_preprocessor::CUSTOM_CONTENT_UNSUPPORTED).into(),
-                dynamo_preprocessor::CUSTOM_CONTENT_UNSUPPORTED,
-            )
+    let (model, engine_selection) =
+        if let Some(catalog) = runtime_catalog.as_ref().filter(|_| runtime_lora.is_some()) {
+            catalog.runtime_lora_chat(&model, capability)
+        } else if let Some(capability) = capability {
+            state.inference().chat_with_capability(&model, capability)
+        } else {
+            state.inference().chat(&model).map(Some)
+        }
+        .map_err(|e| model_engine_error_response(&e, runtime_lora.is_some()))
+        .and_then(|selected| {
+            selected.ok_or_else(|| {
+                ErrorMessage::from_anyhow(
+                    invalid_argument(dynamo_preprocessor::CUSTOM_CONTENT_UNSUPPORTED).into(),
+                    dynamo_preprocessor::CUSTOM_CONTENT_UNSUPPORTED,
+                )
+            })
         })
-    })
-    .inspect_err(|err_response| {
-        inflight_guard.mark_error(extract_error_type_from_response(err_response));
-    })?;
+        .inspect_err(|err_response| {
+            inflight_guard.fail(extract_error_type_from_response(err_response));
+        })?;
     drop(nvtx_lookup);
     if runtime_lora.is_none() {
         request.inner.model = model.clone();
@@ -4847,7 +4844,7 @@ async fn chat_completions(
         super::image_omission::log_image_omission(&model, replaced_images);
     }
 
-    let dynamo_discovery::ChatEngineSelection {
+    let IngressChat {
         engine,
         parsing_options,
         ..
@@ -4865,13 +4862,13 @@ async fn chat_completions(
     // Handle Rest of Validation Errors
     let max_top_logprobs = request_max_logprobs(&state, &model, request.inner.top_logprobs);
     if let Err(err_response) = validate_chat_completion_fields_generic(&request, max_top_logprobs) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        inflight_guard.fail(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
     drop(nvtx_validate);
 
     // Create HTTP queue guard after template resolution so labels are correct
-    let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
+    let http_queue_guard = state.inference().begin_queue(&metric_model);
 
     // Let backend adapters apply their own generation default (e.g. --override-generation-config).
     if request.inner.max_completion_tokens.is_none() {
@@ -4884,7 +4881,7 @@ async fn chat_completions(
     let parsing_options = apply_request_tool_call_parsing_options(parsing_options, &request)
         .map_err(|e| {
             let err_response = ErrorMessage::from_anyhow(e.into(), "Invalid tool_choice");
-            inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+            inflight_guard.fail(extract_error_type_from_response(&err_response));
             err_response
         })?;
 
@@ -4915,7 +4912,7 @@ async fn chat_completions(
         request_stream_can_defer_all_output(&parsing_options, request.chat_template_args.as_ref());
 
     let mut response_collector = inflight_guard.response_collector();
-    dynamo_preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
+    inflight_guard.attach(&mut request);
 
     let annotations = request.annotations();
 
@@ -4926,12 +4923,12 @@ async fn chat_completions(
     let stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
-                .metrics_clone()
-                .inc_rejection(&model, dynamo_metrics::request::Endpoint::ChatCompletions);
+                .inference()
+                .record_rejection(&model, Endpoint::ChatCompletions);
         }
         let err_response =
             engine_error_response(e, runtime_lora.is_some(), "Failed to generate completions");
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        inflight_guard.fail(extract_error_type_from_response(&err_response));
         err_response
     })?;
     drop(nvtx_generate);
@@ -4981,7 +4978,7 @@ async fn chat_completions(
         .await
         .inspect_err(|err_response| {
             log_pre_commit_error(&request_id, err_response);
-            inflight_guard.mark_error(extract_error_type_from_response(err_response));
+            inflight_guard.fail(extract_error_type_from_response(err_response));
         })?;
 
         let mut http_queue_guard = Some(http_queue_guard);
@@ -5186,7 +5183,7 @@ async fn chat_completions(
             .await
             .map_err(|error_response| {
                 tracing::error!(request_id, "Backend error detected: {:?}", error_response);
-                inflight_guard.mark_error(extract_error_type_from_response(&error_response));
+                inflight_guard.fail(extract_error_type_from_response(&error_response));
                 error_response
             })?;
 
@@ -5201,7 +5198,7 @@ async fn chat_completions(
                         e,
                         "Failed to parse chat completion response",
                     );
-                    inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+                    inflight_guard.fail(extract_error_type_from_response(&err_response));
                     err_response
                 })?;
 
@@ -5209,23 +5206,23 @@ async fn chat_completions(
             .project_response(&mut response)
             .map_err(|error| {
                 let response = ErrorMessage::from_anyhow(error, "Invalid custom tool output");
-                inflight_guard.mark_error(extract_error_type_from_response(&response));
+                inflight_guard.fail(extract_error_type_from_response(&response));
                 response
             })?;
 
         if let Some(allowlist) = allowed_tools {
             allowlist.validate_response(&response).map_err(|error| {
                 let response = ErrorMessage::from_anyhow(error, "Invalid tool call output");
-                inflight_guard.mark_error(extract_error_type_from_response(&response));
+                inflight_guard.fail(extract_error_type_from_response(&response));
                 response
             })?;
         }
 
-        inflight_guard.mark_ok();
+        inflight_guard.succeed();
         // If the engine context was killed (client disconnect), the response was
         // assembled but never delivered. Override to cancelled.
         if ctx.is_killed() {
-            inflight_guard.mark_error(ErrorType::Cancelled);
+            inflight_guard.fail(ErrorType::Cancelled);
             terminal.finish(TerminalOutcome::Cancelled);
         } else {
             terminal.finish(TerminalOutcome::Success);
@@ -5364,7 +5361,7 @@ fn validation_error_response(e: anyhow::Error, request_kind: &str) -> ErrorRespo
 /// or the OpenAI limit. A request that asks for none skips the model lookup.
 fn request_max_logprobs(state: &service_v2::State, model: &str, requested: Option<u8>) -> u8 {
     match requested {
-        Some(count) if count > 0 => state.manager().max_logprobs(model),
+        Some(count) if count > 0 => state.inference().max_logprobs(model),
         _ => dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS,
     }
 }
@@ -5523,11 +5520,11 @@ async fn handler_responses(
     let raw_model = request.inner.model.as_deref().unwrap_or("");
     let resolved_model = resolve_request_model(raw_model, template.as_ref());
     // Canonicalize alias → primary for the metric label.
-    let canonical_model = state.manager().resolve_canonical_name(resolved_model);
+    let canonical_model = state.inference().canonical_model_name(resolved_model);
     let cancellation_labels = CancellationLabels {
         model: state
-            .manager()
-            .metric_model_for(&canonical_model)
+            .inference()
+            .metric_model_name(&canonical_model)
             .to_string(),
         endpoint: Endpoint::Responses.to_string(),
         request_type: if streaming { "stream" } else { "unary" }.to_string(),
@@ -5551,12 +5548,10 @@ async fn handler_responses(
     let context = request.context();
 
     // create the connection handles
-    let (mut connection_handle, stream_handle) = create_connection_monitor(
-        context.clone(),
-        Some(state.metrics_clone()),
-        cancellation_labels,
-    )
-    .await;
+    let (mut connection_handle, stream_handle) = state
+        .inference()
+        .monitor_disconnect(context.clone(), cancellation_labels)
+        .await;
 
     let response = tokio::spawn(
         responses(state, template, request, stream_handle, tool_indices).in_current_span(),
@@ -5583,7 +5578,7 @@ async fn responses(
     state: Arc<service_v2::State>,
     template: Option<RequestTemplate>,
     mut request: Context<NvCreateResponse>,
-    stream_handle: ConnectionHandle,
+    stream_handle: IngressDisconnect,
     tool_indices: Option<ResponseToolIndices>,
 ) -> Result<Response, ErrorResponse> {
     // return a 503 if the service is not ready
@@ -5611,17 +5606,17 @@ async fn responses(
     // primary. The Responses API wraps model in Option<String>, so re-wrap
     // after resolution. Non-aliases pass through metric_model_for's guard.
     let original_model = request.inner.model.clone().unwrap_or_default();
-    let canonical = state.manager().resolve_canonical_name(&original_model);
+    let canonical = state.inference().canonical_model_name(&original_model);
     if canonical != original_model {
         request.inner.model = Some(canonical.clone());
     }
     let model = canonical;
     let streaming = request.inner.stream.unwrap_or(false);
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.inference().metric_model_name(&model).to_string();
 
     // Create http_queue_guard early - tracks time waiting to be processed
-    let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
-    let mut inflight_guard = state.metrics_clone().create_inflight_guard(
+    let http_queue_guard = state.inference().begin_queue(&metric_model);
+    let mut inflight_guard = state.inference().begin_request(
         &metric_model,
         Endpoint::Responses,
         streaming,
@@ -5632,13 +5627,13 @@ async fn responses(
     // then a field was used that is unsupported. We will log an error message
     // and early return a 501 NOT_IMPLEMENTED status code.
     if let Some(resp) = validate_response_unsupported_fields(&request) {
-        inflight_guard.mark_error(ErrorType::NotImplemented);
+        inflight_guard.fail(ErrorType::NotImplemented);
         return Ok(resp.into_response());
     }
 
     // Validate sampling and output parameters
     if let Err(err_response) = validate_responses_fields(&request) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        inflight_guard.fail(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
 
@@ -5654,12 +5649,12 @@ async fn responses(
     if let Err(err_response) = reject_media(media_refusal_for_content_type(&state, || {
         media_content_type
     })) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        inflight_guard.fail(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
     // Image omission and conversion can turn multimodal input into text.
     let auto_truncate = auto_truncation_requested && media_content_type.is_none();
-    let engine_selection = state.manager().get_chat_completions_selection(&model);
+    let engine_selection = state.inference().chat(&model);
     if let Ok((canonical, _)) = &engine_selection {
         request.inner.model = Some(canonical.clone());
     }
@@ -5685,7 +5680,7 @@ async fn responses(
         dynamo_frontend_protocols::openai::responses::effective_response_tools(&request)
             .map_err(|error| {
                 let response = responses_conversion_error_response(error);
-                inflight_guard.mark_error(extract_error_type_from_response(&response));
+                inflight_guard.fail(extract_error_type_from_response(&response));
                 response
             })?
             .into_iter()
@@ -5746,7 +5741,7 @@ async fn responses(
             "Failed to convert NvCreateResponse to UnifiedRequest",
         );
         let err_response = responses_conversion_error_response(e);
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        inflight_guard.fail(extract_error_type_from_response(&err_response));
         err_response
     })?;
     // Extract the API context before consuming the UnifiedRequest — this
@@ -5759,7 +5754,7 @@ async fn responses(
     }
     super::apply_chat_template_defaults(state.chat_template_defaults(), &mut chat_request);
     if let Err(err_response) = normalize_chat_reasoning_template_args(&mut chat_request) {
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        inflight_guard.fail(extract_error_type_from_response(&err_response));
         return Err(err_response);
     }
     if let Err(error) = chat_request.validate_with_max_top_logprobs(max_top_logprobs) {
@@ -5767,7 +5762,7 @@ async fn responses(
             invalid_argument(error.to_string()).into(),
             "Invalid responses request",
         );
-        inflight_guard.mark_error(ErrorType::Validation);
+        inflight_guard.fail(ErrorType::Validation);
         return Err(err_response);
     }
 
@@ -5784,14 +5779,14 @@ async fn responses(
 
     let (
         model,
-        dynamo_discovery::ChatEngineSelection {
+        IngressChat {
             engine,
             parsing_options,
             ..
         },
     ) = engine_selection.map_err(|e| {
-        let err_response = ErrorMessage::from_model_error(&e);
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        let err_response = ErrorMessage::from_ingress_error(&e);
+        inflight_guard.fail(extract_error_type_from_response(&err_response));
         err_response
     })?;
 
@@ -5830,7 +5825,7 @@ async fn responses(
     let parsing_options = apply_request_tool_call_parsing_options(parsing_options, &request)
         .map_err(|e| {
             let err_response = ErrorMessage::from_anyhow(e.into(), "Invalid tool_choice");
-            inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+            inflight_guard.fail(extract_error_type_from_response(&err_response));
             err_response
         })?;
 
@@ -5868,7 +5863,7 @@ async fn responses(
         request_stream_can_defer_all_output(&parsing_options, request.chat_template_args.as_ref());
 
     let mut response_collector = inflight_guard.response_collector();
-    dynamo_preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
+    inflight_guard.attach(&mut request);
 
     tracing::trace!("Issuing generate call for responses");
 
@@ -5876,11 +5871,11 @@ async fn responses(
     let engine_stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
-                .metrics_clone()
-                .inc_rejection(&model, dynamo_metrics::request::Endpoint::Responses);
+                .inference()
+                .record_rejection(&model, Endpoint::Responses);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate completions");
-        inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+        inflight_guard.fail(extract_error_type_from_response(&err_response));
         err_response
     })?;
 
@@ -5902,7 +5897,7 @@ async fn responses(
         .await
         .inspect_err(|err_response| {
             log_pre_commit_error(&request_id, err_response);
-            inflight_guard.mark_error(extract_error_type_from_response(err_response));
+            inflight_guard.fail(extract_error_type_from_response(err_response));
         })?;
 
         // Streaming path: convert chat completion stream chunks to Responses API SSE events.
@@ -6012,7 +6007,7 @@ async fn responses(
         };
 
         // Wrap with disconnect monitoring: detects client disconnects, cancels generation,
-        // and defers inflight_guard.mark_ok() until the stream completes.
+        // and defers inflight_guard.succeed() until the stream completes.
         let stream = monitor_for_responses_disconnects(
             full_stream,
             ctx,
@@ -6047,7 +6042,7 @@ async fn responses(
             .await
             .map_err(|error_response| {
                 tracing::error!(request_id, "Backend error detected: {:?}", error_response);
-                inflight_guard.mark_error(extract_error_type_from_response(&error_response));
+                inflight_guard.fail(extract_error_type_from_response(&error_response));
                 error_response
             })?;
 
@@ -6059,7 +6054,7 @@ async fn responses(
                         e,
                         "Failed to fold responses stream",
                     );
-                    inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+                    inflight_guard.fail(extract_error_type_from_response(&err_response));
                     err_response
                 })?;
 
@@ -6074,15 +6069,15 @@ async fn responses(
                     );
                     let err_response =
                         ErrorMessage::internal_server_error("Failed to convert internal response");
-                    inflight_guard.mark_error(extract_error_type_from_response(&err_response));
+                    inflight_guard.fail(extract_error_type_from_response(&err_response));
                     err_response
                 })?;
 
-        inflight_guard.mark_ok();
+        inflight_guard.succeed();
         // If the engine context was killed (client disconnect), the response was
         // assembled but never delivered. Override to cancelled.
         if ctx.is_killed() {
-            inflight_guard.mark_error(ErrorType::Cancelled);
+            inflight_guard.fail(ErrorType::Cancelled);
         }
 
         Ok(Json(response).into_response())
@@ -6252,12 +6247,12 @@ pub(crate) fn check_model_serving_ready(
     state: &Arc<service_v2::State>,
     model_name: &str,
 ) -> Result<(), ErrorResponse> {
-    let Some(model) = state.manager().get_committed_model(model_name) else {
+    let Some(ready) = state.inference().model_has_ready_workers(model_name) else {
         // Not committed — let the per-endpoint engine accessor produce the
         // canonical 404. The readiness gate has nothing to say.
         return Ok(());
     };
-    if model.has_request_ready_workers() {
+    if ready {
         return Ok(());
     }
     Err(ErrorMessage::service_unavailable_with_body(
@@ -6288,11 +6283,8 @@ pub(super) async fn list_models_openai(
         .unwrap()
         .as_secs();
 
-    let catalog = state.manager().catalog_snapshot();
-    let card_map: HashMap<&str, u32> = catalog
-        .model_cards()
-        .map(|card| (card.display_name.as_str(), card.effective_context_length()))
-        .collect();
+    let catalog = state.inference().snapshot();
+    let card_map: HashMap<&str, u32> = catalog.context_lengths().collect();
 
     // Env var overrides take precedence over MDC values.
     let cw_override: Option<u64> = std::env::var("DYN_CONTEXT_WINDOW")
@@ -6555,41 +6547,46 @@ pub(super) async fn get_model_openai(
 ) -> Result<Response, ErrorResponse> {
     let model_id = model_id.strip_prefix('/').unwrap_or(&model_id);
 
-    let catalog = state.manager().catalog_snapshot();
+    let catalog = state.inference().snapshot();
     match find_model_resource(&catalog, model_id)? {
         ModelResource::Metadata(model) => {
-            check_model_metadata_ready(&state, &catalog, model_id, model)?;
+            check_model_metadata_ready(&state, &catalog, model_id, &model)?;
             Ok(get_model_retrieve(&catalog, model_id))
         }
-        ModelResource::Readiness(model) => Ok(get_model_readiness(&state, &catalog, model)),
+        ModelResource::Readiness(name, model) => {
+            Ok(get_model_readiness(&state, &catalog, name, model))
+        }
     }
 }
 
 pub(super) enum ModelResource<'a> {
-    Metadata(&'a Model),
-    Readiness(&'a Model),
+    Metadata(IngressModelReadiness<'a>),
+    Readiness(&'a str, IngressModelReadiness<'a>),
 }
 
 pub(super) fn find_model_resource<'a>(
-    catalog: &'a CommittedCatalog,
-    model_id: &str,
+    catalog: &'a IngressCatalog,
+    model_id: &'a str,
 ) -> Result<ModelResource<'a>, ErrorResponse> {
     // A literal model named `foo/ready` shadows the readiness subresource for `foo`.
-    if let Some(model) = catalog.get_model_exact(model_id) {
+    if let Some(model) = catalog.model_readiness(model_id) {
         return Ok(ModelResource::Metadata(model));
     }
     model_id
         .strip_suffix("/ready")
-        .and_then(|name| catalog.get_model_exact(name))
-        .map(ModelResource::Readiness)
+        .and_then(|name| {
+            catalog
+                .model_readiness(name)
+                .map(|model| ModelResource::Readiness(name, model))
+        })
         .ok_or_else(ErrorMessage::model_not_found)
 }
 
 pub(super) fn check_model_metadata_ready(
     state: &Arc<service_v2::State>,
-    catalog: &CommittedCatalog,
+    catalog: &IngressCatalog,
     model_id: &str,
-    model: &Model,
+    model: &IngressModelReadiness<'_>,
 ) -> Result<(), ErrorResponse> {
     check_ready(state)?;
     if state.is_model_serving_ready(catalog, model_id, model) {
@@ -6601,7 +6598,7 @@ pub(super) fn check_model_metadata_ready(
 }
 
 /// Build the OpenAI retrieve-model object after the shared model readiness gate.
-fn get_model_retrieve(catalog: &CommittedCatalog, model_id: &str) -> Response {
+fn get_model_retrieve(catalog: &IngressCatalog, model_id: &str) -> Response {
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -6612,9 +6609,9 @@ fn get_model_retrieve(catalog: &CommittedCatalog, model_id: &str) -> Response {
     // context_window that `GET /v1/models` lists for it.
     let canonical_model = catalog.canonical_name(model_id);
     let context_length = catalog
-        .model_cards()
-        .find(|c| c.display_name == model_id || c.display_name == canonical_model)
-        .map(|c| c.effective_context_length() as u64);
+        .context_lengths()
+        .find(|(name, _)| *name == model_id || *name == canonical_model)
+        .map(|(_, length)| length as u64);
     let context_window: Option<u64> = std::env::var("DYN_CONTEXT_WINDOW")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -6642,10 +6639,11 @@ fn get_model_retrieve(catalog: &CommittedCatalog, model_id: &str) -> Response {
 /// No inference request is dispatched by this check.
 pub(super) fn get_model_readiness(
     state: &service_v2::State,
-    catalog: &CommittedCatalog,
-    model: &Model,
+    catalog: &IngressCatalog,
+    name: &str,
+    model: IngressModelReadiness<'_>,
 ) -> Response {
-    let readiness = state.model_readiness(catalog, model);
+    let readiness = state.model_readiness(catalog, name, model);
     let status = if readiness.ready {
         StatusCode::OK
     } else {
@@ -6720,53 +6718,48 @@ async fn images_with_request(
 
     check_model_serving_ready(&state, &model)?;
 
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.inference().metric_model_name(&model).to_string();
 
     // Create http_queue_guard early - tracks time waiting to be processed
-    let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
+    let http_queue_guard = state.inference().begin_queue(&metric_model);
 
     // Get the image generation engine
     let input_count = request.input_reference.as_ref().map_or(0, Vec::len);
     let engine = if input_count == 0 {
         state
-            .manager()
-            .get_images_engine(&model)
-            .map_err(|e| ErrorMessage::from_model_error(&e))?
+            .inference()
+            .images(&model)
+            .map_err(|e| ErrorMessage::from_ingress_error(&e))?
     } else {
-        let selection = state.manager().select_image_edit_engine(&model, input_count)
-            .map_err(|e| ErrorMessage::from_model_error(&e))?
+        state.inference().image_edit(&model, input_count, &mut request)
+            .map_err(|e| ErrorMessage::from_ingress_error(&e))?
             .ok_or_else(|| ErrorMessage::from_http_error(ErrorClass::InvalidRequest, HttpError {
                 code: StatusCode::BAD_REQUEST.as_u16(),
                 message: format!("No serving worker set supports {input_count} input images for this model"),
-            }))?;
-        if let Some(snapshot) = selection.snapshot {
-            request.insert(dynamo_discovery::image_edits::SNAPSHOT_KEY, snapshot);
-        }
-        selection.engine
+            }))?
     };
 
     // this will increment the inflight gauge for the model
-    let mut inflight = state.metrics_clone().create_inflight_guard(
-        &metric_model,
-        Endpoint::Images,
-        streaming,
-        &request_id,
-    );
+    let mut inflight =
+        state
+            .inference()
+            .begin_request(&metric_model, Endpoint::Images, streaming, &request_id);
 
     let mut response_collector = inflight.response_collector();
 
     // Keep upload/decode/generation work tied to the unary HTTP request. Dropping
     // this handler signals the existing request-plane cancellation mechanism.
-    let (mut connection_handle, _stream_handle) = create_connection_monitor(
-        request.context(),
-        Some(state.metrics_clone()),
-        CancellationLabels {
-            model: metric_model.clone(),
-            endpoint: Endpoint::Images.to_string(),
-            request_type: "unary".to_string(),
-        },
-    )
-    .await;
+    let (mut connection_handle, _stream_handle) = state
+        .inference()
+        .monitor_disconnect(
+            request.context(),
+            CancellationLabels {
+                model: metric_model.clone(),
+                endpoint: Endpoint::Images.to_string(),
+                request_type: "unary".to_string(),
+            },
+        )
+        .await;
 
     // Issue the generate call on the engine
     // Note: This uses ServerStreamingEngine for internal routing/distribution,
@@ -6776,11 +6769,11 @@ async fn images_with_request(
         connection_handle.disarm();
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
-                .metrics_clone()
-                .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Images);
+                .inference()
+                .record_rejection(&metric_model, Endpoint::Images);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate images");
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        inflight.fail(extract_error_type_from_response(&err_response));
         err_response
     })?;
 
@@ -6809,12 +6802,12 @@ async fn images_with_request(
             // expected 400s would show up at error level.
             let err_response =
                 ErrorMessage::from_anyhow(anyhow::Error::new(e), "Failed to generate images");
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            inflight.fail(extract_error_type_from_response(&err_response));
             err_response
         })?;
 
     connection_handle.disarm();
-    inflight.mark_ok();
+    inflight.succeed();
     let (mut chunks, tail) = response.into_json_parts().map_err(|e| {
         ErrorMessage::internal_server_error_with_details("Failed to serialize images response", e)
     })?;
@@ -6896,24 +6889,22 @@ async fn videos(
 
     // Get the model name from the request (video generation model)
     let model = request.model.clone();
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.inference().metric_model_name(&model).to_string();
 
     // Create http_queue_guard early - tracks time waiting to be processed
-    let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
+    let http_queue_guard = state.inference().begin_queue(&metric_model);
 
     // Get the video generation engine
     let engine = state
-        .manager()
-        .get_videos_engine(&model)
-        .map_err(|e| ErrorMessage::from_model_error(&e))?;
+        .inference()
+        .videos(&model)
+        .map_err(|e| ErrorMessage::from_ingress_error(&e))?;
 
     // this will increment the inflight gauge for the model
-    let mut inflight = state.metrics_clone().create_inflight_guard(
-        &metric_model,
-        Endpoint::Videos,
-        streaming,
-        &request_id,
-    );
+    let mut inflight =
+        state
+            .inference()
+            .begin_request(&metric_model, Endpoint::Videos, streaming, &request_id);
 
     let mut response_collector = inflight.response_collector();
 
@@ -6921,11 +6912,11 @@ async fn videos(
     let stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
-                .metrics_clone()
-                .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Videos);
+                .inference()
+                .record_rejection(&metric_model, Endpoint::Videos);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate videos");
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        inflight.fail(extract_error_type_from_response(&err_response));
         err_response
     })?;
 
@@ -6935,16 +6926,17 @@ async fn videos(
         // [gluo TODO] revisit the cancellation handling here,
         // should be unified with chat_completions.
         let ctx = stream.context();
-        let (mut connection_handle, stream_handle) = create_connection_monitor(
-            ctx.clone(),
-            Some(state.metrics_clone()),
-            CancellationLabels {
-                model: model.clone(),
-                endpoint: Endpoint::Videos.to_string(),
-                request_type: "stream".to_string(),
-            },
-        )
-        .await;
+        let (mut connection_handle, stream_handle) = state
+            .inference()
+            .monitor_disconnect(
+                ctx.clone(),
+                CancellationLabels {
+                    model: model.clone(),
+                    endpoint: Endpoint::Videos.to_string(),
+                    request_type: "stream".to_string(),
+                },
+            )
+            .await;
         let error_signal = StreamErrorSignal::default();
         let producer_error_signal = error_signal.clone();
         let stream = stream.flat_map(move |response| {
@@ -6996,11 +6988,11 @@ async fn videos(
             .map_err(|e| {
                 let err_response =
                     non_streaming_aggregation_error_response(e, "Failed to fold videos stream");
-                inflight.mark_error(extract_error_type_from_response(&err_response));
+                inflight.fail(extract_error_type_from_response(&err_response));
                 err_response
             })?;
 
-        inflight.mark_ok();
+        inflight.succeed();
         Ok(Json(response).into_response())
     }
 }
@@ -7030,32 +7022,30 @@ async fn video_stream(
     let request_id = get_or_create_request_id(&headers);
     let request = context_from_headers(request, request_id, &headers)?;
     let model = request.model.clone();
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.inference().metric_model_name(&model).to_string();
 
-    let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
+    let http_queue_guard = state.inference().begin_queue(&metric_model);
 
     let engine = state
-        .manager()
-        .get_videos_engine(&model)
-        .map_err(|e| ErrorMessage::from_model_error(&e))?;
+        .inference()
+        .videos(&model)
+        .map_err(|e| ErrorMessage::from_ingress_error(&e))?;
 
-    let mut inflight = state.metrics_clone().create_inflight_guard(
-        &metric_model,
-        Endpoint::Videos,
-        true,
-        request.id(),
-    );
+    let mut inflight =
+        state
+            .inference()
+            .begin_request(&metric_model, Endpoint::Videos, true, request.id());
 
     let mut response_collector = inflight.response_collector();
 
     let stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
-                .metrics_clone()
-                .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Videos);
+                .inference()
+                .record_rejection(&metric_model, Endpoint::Videos);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to start video stream");
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        inflight.fail(extract_error_type_from_response(&err_response));
         err_response
     })?;
 
@@ -7066,16 +7056,17 @@ async fn video_stream(
     // video_stream returns the streaming body directly (graceful handler exit).
     // The stream_handle is armed below and lives inside the monitored stream so that
     // a client disconnect (body drop) signals the engine context to cancel.
-    let (mut connection_handle, mut stream_handle) = create_connection_monitor(
-        ctx.clone(),
-        Some(state.metrics_clone()),
-        CancellationLabels {
-            model: model.clone(),
-            endpoint: Endpoint::Videos.to_string(),
-            request_type: "stream".to_string(),
-        },
-    )
-    .await;
+    let (mut connection_handle, mut stream_handle) = state
+        .inference()
+        .monitor_disconnect(
+            ctx.clone(),
+            CancellationLabels {
+                model: model.clone(),
+                endpoint: Endpoint::Videos.to_string(),
+                request_type: "stream".to_string(),
+            },
+        )
+        .await;
     connection_handle.disarm();
 
     let mut http_queue_guard = Some(http_queue_guard);
@@ -7119,7 +7110,7 @@ async fn video_stream(
     });
 
     // Arm the stream handle and monitor for client disconnects or context cancellation.
-    // inflight.mark_ok() is deferred until the stream ends naturally. If the stream is
+    // inflight.succeed() is deferred until the stream ends naturally. If the stream is
     // dropped early (client disconnect), the armed stream_handle signals the connection
     // monitor, which cancels the engine context.
     stream_handle.arm();
@@ -7132,7 +7123,7 @@ async fn video_stream(
                         Some(item) => yield item,
                         None => {
                             // Stream ended naturally: mark inflight OK and disarm the handle.
-                            inflight.mark_ok();
+                            inflight.succeed();
                             stream_handle.disarm();
                             break;
                         }
@@ -7140,7 +7131,7 @@ async fn video_stream(
                 }
                 _ = ctx.stopped() => {
                     tracing::trace!("Context stopped; breaking MJPEG stream");
-                    inflight.mark_error(ErrorType::Cancelled);
+                    inflight.fail(ErrorType::Cancelled);
                     break;
                 }
             }
@@ -7253,8 +7244,8 @@ async fn handler_audio_speech(
     // a ready model exists.
     let model = request.model.clone().unwrap_or_else(|| {
         state
-            .manager()
-            .serving_ready_display_names()
+            .inference()
+            .ready_model_names()
             .into_iter()
             .next()
             .unwrap_or_default()
@@ -7268,25 +7259,26 @@ async fn handler_audio_speech(
     // its primary before it reaches routing, metrics, or the engine request.
     // Readiness is published per primary name, and every other alias-bearing
     // surface keeps the request model consistent with that name.
-    let model = state.manager().resolve_canonical_name(&model);
+    let model = state.inference().canonical_model_name(&model);
     request.model = Some(model.clone());
 
     let context = request.context();
-    let (mut connection_handle, stream_handle) = create_connection_monitor(
-        context,
-        Some(state.metrics_clone()),
-        CancellationLabels {
-            model: state.manager().metric_model_for(&model).to_string(),
-            endpoint: Endpoint::Audios.to_string(),
-            request_type: if streams_audio_chunks {
-                "stream"
-            } else {
-                "unary"
-            }
-            .to_string(),
-        },
-    )
-    .await;
+    let (mut connection_handle, stream_handle) = state
+        .inference()
+        .monitor_disconnect(
+            context,
+            CancellationLabels {
+                model: state.inference().metric_model_name(&model).to_string(),
+                endpoint: Endpoint::Audios.to_string(),
+                request_type: if streams_audio_chunks {
+                    "stream"
+                } else {
+                    "unary"
+                }
+                .to_string(),
+            },
+        )
+        .await;
 
     let response = tokio::spawn(
         audio_speech(
@@ -7317,19 +7309,19 @@ async fn audio_speech(
     model: String,
     returns_audio_bytes: bool,
     streams_audio_chunks: bool,
-    mut stream_handle: ConnectionHandle,
+    mut stream_handle: IngressDisconnect,
 ) -> Result<Response, ErrorResponse> {
     let request_id = request.id().to_string();
-    let metric_model = state.manager().metric_model_for(&model).to_string();
+    let metric_model = state.inference().metric_model_name(&model).to_string();
 
-    let http_queue_guard = state.metrics_clone().create_http_queue_guard(&metric_model);
+    let http_queue_guard = state.inference().begin_queue(&metric_model);
 
     let engine = state
-        .manager()
-        .get_audios_engine(&model)
-        .map_err(|e| ErrorMessage::from_model_error(&e))?;
+        .inference()
+        .audio(&model)
+        .map_err(|e| ErrorMessage::from_ingress_error(&e))?;
 
-    let mut inflight = state.metrics_clone().create_inflight_guard(
+    let mut inflight = state.inference().begin_request(
         &metric_model,
         Endpoint::Audios,
         streams_audio_chunks,
@@ -7339,22 +7331,22 @@ async fn audio_speech(
     let mut response_collector = inflight.response_collector();
 
     let ctx = request.context();
-    inflight.mark_error(ErrorType::Cancelled);
+    inflight.fail(ErrorType::Cancelled);
     let stream = engine.generate(request).await.map_err(|e| {
         if dynamo_error::request_was_rejected(e.as_ref()) {
             state
-                .metrics_clone()
-                .inc_rejection(&metric_model, dynamo_metrics::request::Endpoint::Audios);
+                .inference()
+                .record_rejection(&metric_model, Endpoint::Audios);
         }
         let err_response = ErrorMessage::from_anyhow(e, "Failed to generate audio");
-        inflight.mark_error(extract_error_type_from_response(&err_response));
+        inflight.fail(extract_error_type_from_response(&err_response));
         err_response
     })?;
 
     let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
         .await
         .inspect_err(|error_response| {
-            inflight.mark_error(extract_error_type_from_response(error_response));
+            inflight.fail(extract_error_type_from_response(error_response));
         })?;
 
     let mut http_queue_guard = Some(http_queue_guard);
@@ -7373,7 +7365,7 @@ async fn audio_speech(
                 let err_response = ErrorMessage::internal_server_error(
                     "Audio stream ended without producing data",
                 );
-                inflight.mark_error(extract_error_type_from_response(&err_response));
+                inflight.fail(extract_error_type_from_response(&err_response));
                 return Err(err_response);
             };
             let annotated = annotated.ok().map_err(|e| {
@@ -7381,14 +7373,14 @@ async fn audio_speech(
                     "Audio stream failed before producing data",
                     e.to_string(),
                 );
-                inflight.mark_error(extract_error_type_from_response(&err_response));
+                inflight.fail(extract_error_type_from_response(&err_response));
                 err_response
             })?;
             let Some(response) = annotated.data else {
                 continue;
             };
             if response.status == "failed" {
-                inflight.mark_error(ErrorType::Validation);
+                inflight.fail(ErrorType::Validation);
                 return Ok((StatusCode::BAD_REQUEST, Json(response)).into_response());
             }
             if !response.data.is_empty() {
@@ -7406,13 +7398,13 @@ async fn audio_speech(
                 "Failed to decode audio stream",
                 e,
             );
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            inflight.fail(extract_error_type_from_response(&err_response));
             err_response
         })?;
         if first_chunks.is_empty() {
             let err_response =
                 ErrorMessage::internal_server_error("Audio response did not contain data");
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            inflight.fail(extract_error_type_from_response(&err_response));
             return Err(err_response);
         }
 
@@ -7430,14 +7422,14 @@ async fn audio_speech(
                     biased;
                     item = stream.next() => {
                         let Some(annotated) = item else {
-                            inflight.mark_ok();
+                            inflight.succeed();
                             stream_handle.disarm();
                             break;
                         };
                         let annotated = match annotated.ok() {
                             Ok(annotated) => annotated,
                             Err(e) => {
-                                inflight.mark_error(ErrorType::Internal);
+                                inflight.fail(ErrorType::Internal);
                                 stream_handle.disarm();
                                 yield Err(std::io::Error::other(e.to_string()));
                                 break;
@@ -7447,7 +7439,7 @@ async fn audio_speech(
                             continue;
                         };
                         if response.status == "failed" {
-                            inflight.mark_error(ErrorType::Internal);
+                            inflight.fail(ErrorType::Internal);
                             stream_handle.disarm();
                             yield Err(std::io::Error::other(
                                 response.error.unwrap_or_else(|| "Audio generation failed".to_string())
@@ -7461,7 +7453,7 @@ async fn audio_speech(
                                 }
                             }
                             Err(e) => {
-                                inflight.mark_error(ErrorType::Internal);
+                                inflight.fail(ErrorType::Internal);
                                 stream_handle.disarm();
                                 yield Err(std::io::Error::other(e));
                                 break;
@@ -7469,7 +7461,7 @@ async fn audio_speech(
                         }
                     }
                     _ = &mut stopped => {
-                        inflight.mark_error(ErrorType::Cancelled);
+                        inflight.fail(ErrorType::Cancelled);
                         stream_handle.disarm();
                         break;
                     }
@@ -7493,7 +7485,7 @@ async fn audio_speech(
         .map_err(|e| {
             let err_response =
                 ErrorMessage::from_anyhow(anyhow::Error::new(e), "Failed to fold audio stream");
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            inflight.fail(extract_error_type_from_response(&err_response));
             err_response
         })?;
 
@@ -7501,7 +7493,7 @@ async fn audio_speech(
     if response.status == "failed" {
         // Without this the guard drops on its default and books this 400 as an
         // internal error.
-        inflight.mark_error(ErrorType::Validation);
+        inflight.fail(ErrorType::Validation);
         return Ok((axum::http::StatusCode::BAD_REQUEST, Json(response)).into_response());
     }
 
@@ -7516,13 +7508,13 @@ async fn audio_speech(
                 "Failed to decode audio response",
                 e,
             );
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            inflight.fail(extract_error_type_from_response(&err_response));
             err_response
         })?;
         if chunks.is_empty() {
             let err_response =
                 ErrorMessage::internal_server_error("Audio response did not contain data");
-            inflight.mark_error(extract_error_type_from_response(&err_response));
+            inflight.fail(extract_error_type_from_response(&err_response));
             return Err(err_response);
         }
 
@@ -7540,14 +7532,14 @@ async fn audio_speech(
                     "Failed to build audio response",
                     e.to_string(),
                 );
-                inflight.mark_error(extract_error_type_from_response(&err_response));
+                inflight.fail(extract_error_type_from_response(&err_response));
                 err_response
             })?;
-        inflight.mark_ok();
+        inflight.succeed();
         return Ok(response);
     }
 
-    inflight.mark_ok();
+    inflight.succeed();
     Ok(Json(response).into_response())
 }
 
@@ -13040,7 +13032,8 @@ mod tests {
                     if available {
                         assert!(result.is_ok());
                     } else {
-                        let response = model_engine_error_response(&result.err().unwrap(), true);
+                        let response =
+                            model_engine_error_response(&result.err().unwrap().into(), true);
                         assert_eq!(response.0, StatusCode::SERVICE_UNAVAILABLE);
                         assert_eq!(response.1.message, "runtime_lora_capability_unavailable");
                         assert_eq!(

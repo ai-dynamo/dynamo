@@ -361,7 +361,7 @@ async fn run_causal(
     request.dialect = dialect;
     let branches = (0..3).map(prepared_branch).collect();
     let response = dispatch(
-        selected,
+        IngressDecision::for_test(selected),
         PreparedDecision::DynamoFrontend(branches),
         "request".into(),
         Context::new(()).context(),
@@ -369,7 +369,7 @@ async fn run_causal(
             .acquire_many_owned(3)
             .await
             .unwrap(),
-        Arc::new(dynamo_metrics::request::Metrics::new()),
+        IngressDecisionMetrics::for_test(Arc::new(dynamo_metrics::request::Metrics::new())),
         Arc::new(request),
     )
     .await;

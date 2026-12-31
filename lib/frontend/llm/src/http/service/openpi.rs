@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use crate::entrypoint::ingress::IngressLookupError;
 use axum::{
     Router,
     extract::{
@@ -19,7 +20,6 @@ use axum::{
     response::Response,
     routing::get,
 };
-use dynamo_discovery::ModelManagerError;
 use dynamo_protocols::experimental::openpi;
 use futures::SinkExt;
 use serde::Deserialize;
@@ -63,7 +63,7 @@ async fn handle_socket(
     state: &service_v2::State,
     model: Option<String>,
 ) -> Option<Message> {
-    let error = match state.manager().select_action_engine(model.as_deref()) {
+    let error = match state.inference().action(model.as_deref()) {
         Ok(engine) => return relay(ws_rx, ws_tx, engine).await,
         Err(error) => error,
     };
@@ -71,7 +71,7 @@ async fn handle_socket(
     match error {
         // The client named no policy, or one that is not registered. It is told what to
         // correct, so this is not the operator's to act on.
-        ModelManagerError::ModelNameRequired | ModelManagerError::ModelNotFound(_) => {
+        IngressLookupError::ModelNameRequired | IngressLookupError::NotFound(_) => {
             tracing::debug!(model = ?model, %error, "robot OpenPI policy lookup failed");
             reply.error = error.to_string();
         }

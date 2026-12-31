@@ -4,11 +4,11 @@
 use axum::response::sse::Event;
 use serde::Serialize;
 
+use crate::entrypoint::ingress::{IngressQueue, IngressResponseCollector};
 use dynamo_frontend_protocols::{
     annotations::{ANNOTATION_LLM_METRICS, LLMMetricAnnotation},
     openai::chat_completions::NvCreateChatCompletionStreamResponse,
 };
-use dynamo_metrics::request::{HttpQueueGuard, ResponseMetricCollector};
 use dynamo_model_card::reasoning_field::{ReasoningField, RoutedReasoning};
 
 pub use crate::frontend_input::metrics_reg::{
@@ -23,8 +23,8 @@ pub use crate::frontend_input::metrics_reg::{
 /// and records response metrics.
 pub fn process_response_and_observe_metrics<T>(
     annotated: &dynamo_frontend_protocols::types::Annotated<T>,
-    response_collector: &mut ResponseMetricCollector,
-    http_queue_guard: &mut Option<HttpQueueGuard>,
+    response_collector: &mut IngressResponseCollector,
+    http_queue_guard: &mut Option<IngressQueue>,
 ) {
     if let Ok(Some(metrics)) = LLMMetricAnnotation::from_annotation(annotated) {
         observe_llm_metrics(&metrics, response_collector, http_queue_guard);
@@ -45,7 +45,7 @@ pub fn observe_completion_finish_reason(
     annotated: &dynamo_runtime::protocols::annotated::Annotated<
         dynamo_frontend_protocols::openai::completions::NvCreateCompletionResponse,
     >,
-    response_collector: &mut ResponseMetricCollector,
+    response_collector: &mut IngressResponseCollector,
 ) {
     if let Some(reason) = annotated.data.as_ref().and_then(|data| {
         data.inner
@@ -69,7 +69,7 @@ fn chat_finish_reason_str(reason: dynamo_protocols::types::FinishReason) -> &'st
 
 fn observe_chat_finish_reason(
     data: &NvCreateChatCompletionStreamResponse,
-    response_collector: &mut ResponseMetricCollector,
+    response_collector: &mut IngressResponseCollector,
 ) {
     if let Some(reason) = data
         .inner
@@ -87,8 +87,8 @@ fn observe_chat_finish_reason(
 /// fallback for legacy/generated annotation frames.
 pub fn process_chat_response_and_observe_metrics(
     annotated: &dynamo_frontend_protocols::types::Annotated<NvCreateChatCompletionStreamResponse>,
-    response_collector: &mut ResponseMetricCollector,
-    http_queue_guard: &mut Option<HttpQueueGuard>,
+    response_collector: &mut IngressResponseCollector,
+    http_queue_guard: &mut Option<IngressQueue>,
 ) {
     if let Some(data) = annotated.data.as_ref() {
         observe_chat_finish_reason(data, response_collector);
@@ -118,8 +118,8 @@ fn sse_json_data<T: Serialize>(event: Event, data: &T) -> Result<Event, axum::Er
 
 fn observe_llm_metrics(
     metrics: &LLMMetricAnnotation,
-    response_collector: &mut ResponseMetricCollector,
-    http_queue_guard: &mut Option<HttpQueueGuard>,
+    response_collector: &mut IngressResponseCollector,
+    http_queue_guard: &mut Option<IngressQueue>,
 ) {
     response_collector.observe_current_osl(metrics.output_tokens);
     response_collector.observe_cached_tokens(metrics.cached_tokens);
@@ -155,8 +155,8 @@ fn observe_llm_metrics(
 
 fn observe_annotation_metrics<T>(
     annotated: &dynamo_frontend_protocols::types::Annotated<T>,
-    response_collector: &mut ResponseMetricCollector,
-    http_queue_guard: &mut Option<HttpQueueGuard>,
+    response_collector: &mut IngressResponseCollector,
+    http_queue_guard: &mut Option<IngressQueue>,
 ) -> bool {
     if let Ok(Some(metrics)) = LLMMetricAnnotation::from_annotation(annotated) {
         observe_llm_metrics(&metrics, response_collector, http_queue_guard);
@@ -214,8 +214,8 @@ fn annotated_to_sse_event<T: Serialize>(
 /// Returns None for metrics annotation events (events without SSE data payload).
 pub fn process_response_using_event_converter_and_observe_metrics<T: Serialize>(
     annotated: EventConverter<T>,
-    response_collector: &mut ResponseMetricCollector,
-    http_queue_guard: &mut Option<HttpQueueGuard>,
+    response_collector: &mut IngressResponseCollector,
+    http_queue_guard: &mut Option<IngressQueue>,
 ) -> Result<Option<Event>, axum::Error> {
     let mut annotated = annotated.0;
 
@@ -247,8 +247,8 @@ pub fn process_response_using_event_converter_and_observe_metrics<T: Serialize>(
 /// frame parsing and stripping behavior as `process_response_using_event_converter_and_observe_metrics`.
 pub fn process_chat_response_using_event_converter_and_observe_metrics(
     annotated: EventConverter<NvCreateChatCompletionStreamResponse>,
-    response_collector: &mut ResponseMetricCollector,
-    http_queue_guard: &mut Option<HttpQueueGuard>,
+    response_collector: &mut IngressResponseCollector,
+    http_queue_guard: &mut Option<IngressQueue>,
     reasoning_field: ReasoningField,
 ) -> Result<Option<Event>, axum::Error> {
     let mut annotated = annotated.0;
@@ -307,12 +307,12 @@ mod tests {
     use std::time::Duration;
     const STATE_AWAITING_FIRST_TOKEN: &str = "awaiting_first_token";
     const STATE_GENERATING: &str = "generating";
-    fn response_collector(metrics: &Arc<Metrics>, model: &str) -> ResponseMetricCollector {
-        ResponseMetricCollector::new(
+    fn response_collector(metrics: &Arc<Metrics>, model: &str) -> IngressResponseCollector {
+        IngressResponseCollector::from_test_collector(ResponseMetricCollector::new(
             metrics.clone(),
             model.to_string(),
             Arc::new(RequestMetrics::new(metrics, model)),
-        )
+        ))
     }
 
     fn model_gauge_value(registry: &Registry, metric_name: &str, model: &str) -> Option<f64> {
@@ -526,7 +526,8 @@ mod tests {
             true,
             "req-finish-reason",
         );
-        let mut collector = inflight.response_collector();
+        let mut collector =
+            IngressResponseCollector::from_test_collector(inflight.response_collector());
         let mut queue_guard = None;
 
         for (reason, expected) in [
@@ -580,7 +581,8 @@ mod tests {
             true,
             "req-finish-reason-stream",
         );
-        let mut stream_collector = inflight_stream.response_collector();
+        let mut stream_collector =
+            IngressResponseCollector::from_test_collector(inflight_stream.response_collector());
         let mut stream_queue_guard = None;
         #[allow(deprecated)]
         let stream_choice = ChatChoiceStream {
@@ -1078,7 +1080,9 @@ mod tests {
         );
         assert_eq!(transported.data.as_ref().unwrap().model_eos, vec![0]);
 
-        let mut http_queue_guard = Some(metrics.clone().create_http_queue_guard(model));
+        let mut http_queue_guard = Some(IngressQueue::from_test_guard(
+            metrics.clone().create_http_queue_guard(model),
+        ));
         let result = process_chat_response_using_event_converter_and_observe_metrics(
             EventConverter::from(annotated),
             &mut collector,
@@ -1324,7 +1328,7 @@ mod tests {
     ) -> Result<Option<Event>, axum::Error> {
         let metrics = Arc::new(Metrics::new());
         let mut collector = response_collector(&metrics, "test-model");
-        let mut http_queue_guard: Option<HttpQueueGuard> = None;
+        let mut http_queue_guard: Option<IngressQueue> = None;
         process_response_using_event_converter_and_observe_metrics(
             EventConverter::from(annotated),
             &mut collector,
@@ -1339,7 +1343,7 @@ mod tests {
     ) -> Result<Option<Event>, axum::Error> {
         let metrics = Arc::new(Metrics::new());
         let mut collector = response_collector(&metrics, "test-model");
-        let mut http_queue_guard: Option<HttpQueueGuard> = None;
+        let mut http_queue_guard: Option<IngressQueue> = None;
         process_chat_response_using_event_converter_and_observe_metrics(
             EventConverter::from(annotated),
             &mut collector,

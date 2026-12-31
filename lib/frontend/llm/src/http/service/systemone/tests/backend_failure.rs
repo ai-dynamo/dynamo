@@ -137,12 +137,12 @@ async fn admitted_worker_removal_during_fanout_does_not_reroute_siblings() {
     let admission = Arc::new(Semaphore::new(3));
     let permit = admission.clone().acquire_many_owned(3).await.unwrap();
     let response = dispatch(
-        selection,
+        IngressDecision::for_test(selection),
         PreparedDecision::DynamoFrontend((0..3).map(prepared_noul_branch).collect()),
         "worker-removal".into(),
         parent.clone(),
         permit,
-        Arc::new(dynamo_metrics::request::Metrics::new()),
+        IngressDecisionMetrics::for_test(Arc::new(dynamo_metrics::request::Metrics::new())),
         canonical_request(3),
     )
     .await;

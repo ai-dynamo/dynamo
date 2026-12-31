@@ -1,35 +1,28 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_runtime::{
-    engine::AsyncEngineContext,
-    pipeline::{AsyncEngineContextProvider, Context},
-    protocols::annotated::AnnotationsProvider,
-};
+use dynamo_runtime::protocols::annotated::AnnotationsProvider;
 use futures::{Stream, StreamExt, stream};
 use half::{bf16, f16};
 use std::str::FromStr;
 use std::sync::Arc;
 
+use crate::entrypoint::ingress::{
+    Annotated, AsyncEngineContext, Endpoint, EngineContextProvider, ErrorType, IngressClient,
+    IngressDisconnect, IngressLookupError, IngressRequestOutcome, NvCreateTensorRequest,
+    NvCreateTensorResponse, monitor_response, new_request_context,
+};
 use crate::grpc::service::dispatch_error_status;
 // Re-exported so the old per-module path keeps resolving for outside users.
 pub use crate::grpc::service::grpc_monitor_for_disconnects;
 use crate::http::service::metadata::extract_metadata_from_grpc;
-use dynamo_discovery::types::Annotated;
 
 use super::kserve;
 
 use validator::Validate;
 
-// [gluo NOTE] These are common utilities that should be shared between frontends
-use crate::http::service::metrics::process_response_and_observe_metrics;
-use dynamo_http_server::disconnect::{ConnectionHandle, create_connection_monitor};
-use dynamo_metrics::request::{CancellationLabels, Endpoint, ErrorType, InflightGuard};
-
 use dynamo_frontend_protocols::tensor;
-use dynamo_frontend_protocols::tensor::{
-    NvCreateTensorRequest, NvCreateTensorResponse, RequestedOutput, Tensor,
-};
+use dynamo_frontend_protocols::tensor::{RequestedOutput, Tensor};
 use dynamo_model_card::tensor_model::{self, TensorMetadata};
 
 use crate::grpc::service::kserve::inference;
@@ -63,28 +56,35 @@ pub async fn tensor_response_stream(
     streaming: bool,
     metadata: &MetadataMap,
 ) -> Result<impl Stream<Item = Annotated<NvCreateTensorResponse>>, Status> {
+    tensor_ingress_stream(state.inference(), request, streaming, metadata).await
+}
+
+pub(super) async fn tensor_ingress_stream(
+    ingress: IngressClient,
+    request: NvCreateTensorRequest,
+    streaming: bool,
+    metadata: &MetadataMap,
+) -> Result<impl Stream<Item = Annotated<NvCreateTensorResponse>>, Status> {
     let (stream, ctx, inflight_guard, stream_handle) =
-        tensor_response_parts(state, request, streaming, metadata).await?;
-    Ok(grpc_monitor_for_disconnects(
-        stream,
-        ctx,
-        inflight_guard,
-        stream_handle,
-    ))
+        tensor_response_parts(ingress, request, streaming, metadata).await?;
+    Ok(monitor_response(stream, ctx, inflight_guard, stream_handle))
 }
 
 pub(super) async fn tensor_unary_response(
-    state: Arc<kserve::State>,
+    ingress: IngressClient,
     request: NvCreateTensorRequest,
     set_raw_output_contents: bool,
     metadata: &MetadataMap,
 ) -> Result<inference::ModelInferResponse, Status> {
     let (stream, ctx, mut inflight_guard, stream_handle) =
-        tensor_response_parts(state, request, false, metadata).await?;
+        tensor_response_parts(ingress, request, false, metadata).await?;
     // Keep the guard alive until the KServe conversion has also finished.
-    let tensor_response = NvCreateTensorResponse::from_annotated_stream(
-        grpc_monitor_for_disconnects(stream, ctx, &mut inflight_guard, stream_handle),
-    )
+    let tensor_response = NvCreateTensorResponse::from_annotated_stream(monitor_response(
+        stream,
+        ctx,
+        &mut inflight_guard,
+        stream_handle,
+    ))
     .await
     .map_err(|e| {
         tracing::error!(error = ?e, "Failed to fold completions stream");
@@ -99,7 +99,7 @@ pub(super) async fn tensor_unary_response(
         Err(status) => Err(status),
     };
     if let Err(status) = &response {
-        inflight_guard.mark_error(if status.code() == tonic::Code::InvalidArgument {
+        inflight_guard.fail(if status.code() == tonic::Code::InvalidArgument {
             ErrorType::Validation
         } else {
             ErrorType::Internal
@@ -109,7 +109,7 @@ pub(super) async fn tensor_unary_response(
 }
 
 async fn tensor_response_parts(
-    state: Arc<kserve::State>,
+    ingress: IngressClient,
     request: NvCreateTensorRequest,
     streaming: bool,
     metadata: &MetadataMap,
@@ -117,58 +117,42 @@ async fn tensor_response_parts(
     (
         impl Stream<Item = Annotated<NvCreateTensorResponse>>,
         Arc<dyn AsyncEngineContext>,
-        InflightGuard,
-        ConnectionHandle,
+        IngressRequestOutcome,
+        IngressDisconnect,
     ),
     Status,
 > {
     // Client ids remain in the payload; only a server-minted id may key in-flight state.
-    let request_id = uuid::Uuid::new_v4().to_string();
     let model_name = request.model.clone();
-    let cancellation_labels = CancellationLabels {
-        model: model_name.clone(),
-        endpoint: Endpoint::Tensor.to_string(),
-        request_type: if streaming { "stream" } else { "unary" }.to_string(),
-    };
     let metadata = extract_metadata_from_grpc(metadata)
         .map_err(|err| Status::invalid_argument(err.to_string()))?;
-    let request = Context::with_id_and_metadata(request, request_id.clone(), metadata);
+    let request = new_request_context(request, metadata);
+    let request_id = request.id().to_owned();
     let context = request.context();
 
-    // [gluo TODO] revisit metrics to properly expose it
     // create the connection handles
-    let (mut connection_handle, stream_handle) = create_connection_monitor(
-        context.clone(),
-        Some(state.metrics_clone()),
-        cancellation_labels,
-    )
-    .await;
+    let (mut connection_handle, stream_handle) = ingress
+        .watch_disconnect(
+            context,
+            &model_name,
+            &Endpoint::Tensor.to_string(),
+            streaming,
+        )
+        .await;
 
     // todo - make the protocols be optional for model name
     // todo - when optional, if none, apply a default
     let model = &request.model;
 
     // todo - error handling should be more robust
-    let engine = state
-        .manager()
-        .get_tensor_engine(model)
-        .map_err(|e| match e {
-            dynamo_discovery::ModelManagerError::ModelUnavailable(_) => {
-                Status::unavailable("model temporarily unavailable")
-            }
-            _ => Status::not_found("model not found"),
-        })?;
+    let engine = ingress.tensor(model).map_err(|e| match e {
+        IngressLookupError::Unavailable(_) => Status::unavailable("model temporarily unavailable"),
+        _ => Status::not_found("model not found"),
+    })?;
 
-    let http_queue_guard = state.metrics_clone().create_http_queue_guard(model);
-
-    let inflight_guard = state.metrics_clone().create_inflight_guard(
-        model,
-        Endpoint::Tensor,
-        streaming,
-        &request_id,
-    );
-
-    let mut response_collector = inflight_guard.response_collector();
+    let (inflight_guard, mut observations) = ingress
+        .track_request(model, Endpoint::Tensor, streaming, &request_id)
+        .into_parts();
 
     // prepare to process any annotations
     let annotations = request.annotations();
@@ -183,9 +167,7 @@ async fn tensor_response_parts(
             return Status::resource_exhausted(dynamo_error::REQUEST_DEADLINE_EXCEEDED_MESSAGE);
         }
         if dynamo_error::request_was_rejected(e.as_ref()) {
-            state
-                .metrics_clone()
-                .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Tensor);
+            ingress.record_rejection(&model_name, Endpoint::Tensor);
             return Status::resource_exhausted(e.to_string());
         }
         dispatch_error_status(e.as_ref(), "Failed to generate tensor response stream")
@@ -216,15 +198,7 @@ async fn tensor_response_parts(
     let stream = stream::iter(annotations).chain(stream);
 
     // Tap on the stream to collect response metrics and handle http_queue_guard
-    let mut http_queue_guard = Some(http_queue_guard);
-    let stream = stream.inspect(move |response| {
-        // Calls observe_response() on each token - drops http_queue_guard on first token
-        process_response_and_observe_metrics(
-            response,
-            &mut response_collector,
-            &mut http_queue_guard,
-        );
-    });
+    let stream = stream.inspect(move |response| observations.observe(response));
 
     // if we got here, then we will return a response and the potentially long running task has completed successfully
     // without need to be cancelled.

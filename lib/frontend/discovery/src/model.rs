@@ -186,7 +186,7 @@ pub struct WorkerSetReadiness<'a> {
 
 impl WorkerSetReadiness<'_> {
     /// Check engine registration before evaluating worker availability.
-    pub fn has_registered_engine(&self, matches: fn(&WorkerSet) -> bool) -> bool {
+    pub fn has_registered_engine(&self, matches: impl Fn(&WorkerSet) -> bool) -> bool {
         self.worker_sets.values().any(|ws| matches(ws))
     }
 
