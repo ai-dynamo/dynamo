@@ -814,7 +814,11 @@ impl DeltaAggregator {
                             aggregator.has_message_phases = true;
                             aggregator.response_events = parsed.events;
                         }
+                        let suppressed_glm_stop =
+                            super::unified_parser::is_glm_engine_stop(family, choice.finish_reason)
+                                && !parsed.streamable_incomplete;
                         if parsed.incomplete_native_call
+                            && !suppressed_glm_stop
                             && matches!(
                                 choice.finish_reason,
                                 None | Some(
@@ -1545,12 +1549,13 @@ mod tests {
         assert_eq!(calls[0].function.name, "get_weather");
         assert_eq!(calls[1].function.name, "get_time");
 
-        // Unterminated / Stop / Length truncated sibling must always report Length.
+        use dynamo_protocols::types::FinishReason;
+        // Without tool definitions the sibling emits no deltas, so engine EOS preserves the completed call.
         let truncated = "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Boston</arg_value></tool_call>kept <tool_call>get_time<arg_key>tz</arg_key><arg_value>US/E";
-        for finish in [
-            None,
-            Some(dynamo_protocols::types::FinishReason::Stop),
-            Some(dynamo_protocols::types::FinishReason::Length),
+        for (finish, expected) in [
+            (None, FinishReason::Length),
+            (Some(FinishReason::Stop), FinishReason::ToolCalls),
+            (Some(FinishReason::Length), FinishReason::Length),
         ] {
             let delta = create_test_delta(
                 0,
@@ -1567,11 +1572,7 @@ mod tests {
             .await
             .unwrap();
             let choice = &result.inner.choices[0];
-            assert_eq!(
-                choice.finish_reason,
-                Some(dynamo_protocols::types::FinishReason::Length),
-                "finish={finish:?}"
-            );
+            assert_eq!(choice.finish_reason, Some(expected), "finish={finish:?}");
             assert_eq!(
                 choice.message.content,
                 Some(ChatCompletionMessageContent::Text("kept ".to_string())),
@@ -4598,7 +4599,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_glm47_quoted_marker_prose_on_stop_reports_unfinished_call() {
+    async fn test_glm47_quoted_marker_prose_preserves_engine_stop() {
         let text = r#"The literal "<tool_call>" marker is part of the explanation."#;
         let delta = create_test_delta(
             0,
@@ -4615,17 +4616,12 @@ mod tests {
         .await
         .unwrap();
 
-        // By default the quoted marker opens a call the output never finishes, so the
-        // truncated content must not be reported as a clean stop.
-        let (expected_text, expected_finish) =
-            if super::super::unified_parser::quote_aware_parsing() {
-                (text, dynamo_protocols::types::FinishReason::Stop)
-            } else {
-                (
-                    r#"The literal ""#,
-                    dynamo_protocols::types::FinishReason::Length,
-                )
-            };
+        // A suppressed opener with no tool deltas does not override engine EOS.
+        let expected_text = if super::super::unified_parser::quote_aware_parsing() {
+            text
+        } else {
+            r#"The literal ""#
+        };
         let choice = &result.inner.choices[0];
         assert_eq!(
             choice.message.content,
@@ -4634,7 +4630,10 @@ mod tests {
             ))
         );
         assert!(choice.message.tool_calls.is_none());
-        assert_eq!(choice.finish_reason, Some(expected_finish));
+        assert_eq!(
+            choice.finish_reason,
+            Some(dynamo_protocols::types::FinishReason::Stop)
+        );
     }
 
     #[tokio::test]
