@@ -8,7 +8,11 @@ from typing import Protocol
 
 
 class ManagedCapacityError(RuntimeError):
-    """Capacity or write ownership is uncertain; further mutations must stop."""
+    """Capacity or write ownership is uncertain."""
+
+
+class ManagedCapacityReadError(ManagedCapacityError):
+    """A transient observation failure. Retry on the next poll without writing."""
 
 
 @dataclass(frozen=True)

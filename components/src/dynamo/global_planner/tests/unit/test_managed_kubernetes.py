@@ -7,14 +7,26 @@ import asyncio
 import copy
 import threading
 from datetime import datetime, timezone
+from http.client import BadStatusLine, IncompleteRead, RemoteDisconnected
 from unittest.mock import MagicMock
 
 import pytest
 from kubernetes import client
-from urllib3.exceptions import HTTPError
+from urllib3.exceptions import (
+    HTTPError,
+    MaxRetryError,
+    NewConnectionError,
+    ProtocolError,
+    ReadTimeoutError,
+    SSLError,
+)
 
 from dynamo.global_planner.allocation_policy import AllocationPolicy
-from dynamo.global_planner.managed_capacity import ManagedCapacityError
+from dynamo.global_planner.managed_capacity import (
+    ManagedCapacityError,
+    ManagedCapacityReadError,
+)
+from dynamo.global_planner.managed_controller import ManagedAllocationController
 from dynamo.global_planner.managed_kubernetes import ManagedKubernetesCapacity
 from dynamo.planner.connectors.clients.kubernetes_api import (
     DGD_PLURAL,
@@ -441,9 +453,7 @@ async def test_changed_enrollment_fails_closed(backend, change):
     elif change == "worker_hash":
         graph["metadata"]["annotations"]["nvidia.com/current-worker-hash"] = "different"
     else:
-        adapter["metadata"]["annotations"][
-            PLANNER_WRITER_FENCE_ANNOTATION
-        ] = "different"
+        adapter["metadata"]["annotations"][PLANNER_WRITER_FENCE_ANNOTATION] = "other"
     with pytest.raises(ManagedCapacityError):
         await capacity.observe()
 
@@ -540,13 +550,119 @@ async def test_read_errors_and_truncated_lists_never_report_release(backend):
     capacity, api = backend
     await capacity.acquire("writer")
     api.truncated = True
-    with pytest.raises(ManagedCapacityError, match="truncated"):
+    with pytest.raises(ManagedCapacityError, match="truncated") as caught:
         await capacity.observe()
+    assert not isinstance(caught.value, ManagedCapacityReadError)
     api.truncated = False
     api.core_api.list_namespaced_pod.side_effect = client.ApiException(status=503)
-    with pytest.raises(ManagedCapacityError):
+    with pytest.raises(ManagedCapacityReadError):
         await capacity.observe()
     api.custom_api.patch_namespaced_custom_object_scale.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        client.ApiException(status=429),
+        client.ApiException(status=500),
+        client.ApiException(status=504),
+        ConnectionResetError(),
+        TimeoutError(),
+        MaxRetryError(None, "/", NewConnectionError(None, "refused")),
+        MaxRetryError(None, "/", ReadTimeoutError(None, "/", "timed out")),
+        MaxRetryError(None, "/", ProtocolError("aborted", RemoteDisconnected())),
+        MaxRetryError(None, "/", SSLError("certificate verification failed")),
+    ],
+)
+async def test_retryable_observation_errors(backend, failure):
+    capacity, api = backend
+    await capacity.acquire("writer")
+    api.custom_api.get_namespaced_custom_object.side_effect = failure
+    with pytest.raises(ManagedCapacityReadError) as caught:
+        await capacity.observe()
+    assert isinstance(caught.value.__cause__, type(failure))
+    assert caught.value.__cause__.args == failure.args
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        client.ApiException(status=401),
+        client.ApiException(status=403),
+        client.ApiException(status=404),
+        client.ApiException(status=0, reason="cannot prepare request"),
+        client.ApiException(status=600),
+        ValueError("malformed response"),
+        MaxRetryError(None, "/", ProtocolError("broken", IncompleteRead(b""))),
+        MaxRetryError(None, "/", ProtocolError("aborted", BadStatusLine("bad"))),
+    ],
+)
+async def test_nonretryable_observation_freezes_immediately(backend, failure):
+    capacity, api = backend
+    controller = ManagedAllocationController(capacity._policy, capacity)
+    await controller.reconcile_once()
+    api.core_api.list_namespaced_pod.side_effect = failure
+    await controller.reconcile_once()
+    assert controller.phase == "recovery_required"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ("target", "unexpected target drift"),
+        ("extra_worker", "exceeds the shared ceiling"),
+        ("writer", "writer fence"),
+    ],
+)
+async def test_drift_after_a_failed_adapter_read_still_freezes(backend, change, reason):
+    capacity, api = backend
+    controller = ManagedAllocationController(capacity._policy, capacity)
+    await controller.reconcile_once()
+    controller.submit("interactive", 3, "i1")
+    get = api.custom_api.get_namespaced_custom_object
+    get.side_effect = [api.deployments["interactive"], client.ApiException(status=500)]
+    await controller.reconcile_once()
+    assert controller.phase == "ready" and controller.active is None
+    get.side_effect = api._get
+
+    adapter = api.adapters["batch-worker"]
+    if change == "target":
+        adapter["spec"]["replicas"] = 1
+    elif change == "extra_worker":
+        api.pods["batch"].append(_pod("batch", 2))
+    else:
+        adapter["metadata"]["annotations"][PLANNER_WRITER_FENCE_ANNOTATION] = "other"
+    await controller.reconcile_once()
+    assert controller.phase == "recovery_required"
+    assert reason in controller.reason
+    api.custom_api.patch_namespaced_custom_object_scale.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["acquire", "pre_scale_read", "write"])
+async def test_transient_failure_outside_observe_is_fatal(backend, operation):
+    capacity, api = backend
+    failure = client.ApiException(status=503)
+    if operation == "acquire":
+        api.custom_api.get_namespaced_custom_object.side_effect = failure
+        with pytest.raises(ManagedCapacityError) as caught:
+            await capacity.acquire("writer")
+    else:
+        await capacity.acquire("writer")
+        initial = (await capacity.observe())["batch"]
+        if operation == "pre_scale_read":
+            api.core_api.list_namespaced_pod.side_effect = failure
+        else:
+            api.custom_api.patch_namespaced_custom_object_scale.side_effect = failure
+        with pytest.raises(ManagedCapacityError) as caught:
+            await capacity.scale(
+                "batch", 1, expected_identity=initial.identity, expected_target=2
+            )
+    assert not isinstance(caught.value, ManagedCapacityReadError)
+    assert caught.value.__cause__ is failure
 
 
 @pytest.mark.asyncio
