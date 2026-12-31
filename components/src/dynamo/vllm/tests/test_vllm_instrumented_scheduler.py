@@ -39,13 +39,107 @@ from vllm.config import CUDAGraphMode  # noqa: E402
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_manager
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheConfig,
-    KVCacheGroupSpec,
-    SlidingWindowSpec,
+from vllm.v1.core.single_type_kv_cache_manager import (
+    CircularBufferManager,
+    FullAttentionManager,
+    SlidingWindowManager,
 )
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
 from vllm.v1.request import Request, RequestStatus  # noqa: E402
+
+try:
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheGroup, ManagerConfig
+
+    _HAS_KV_CACHE_GROUPS = True
+except ImportError:
+    # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU); remove once they ship 0.35.
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheGroupSpec,
+        SlidingWindowSpec,
+    )
+
+    _HAS_KV_CACHE_GROUPS = False
+
+
+def _make_full_attention_group(
+    layer_names: list[str],
+    *,
+    block_size: int = 16,
+    num_kv_heads: int = 1,
+    head_size: int = 8,
+    dtype=torch.bfloat16,
+):
+    if _HAS_KV_CACHE_GROUPS:
+        spec = AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            dtype=dtype,
+        )
+        return KVCacheGroup(
+            kv_cache_specs={name: spec for name in layer_names},
+            manager_config=ManagerConfig(
+                FullAttentionManager, FullAttentionManager.Params()
+            ),
+            block_size=block_size,
+        )
+    return KVCacheGroupSpec(
+        layer_names=layer_names,
+        kv_cache_spec=FullAttentionSpec(
+            block_size=block_size,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            dtype=dtype,
+        ),
+    )
+
+
+def _make_sliding_window_group(
+    layer_names: list[str],
+    *,
+    sliding_window: int,
+    block_size: int = 16,
+    num_kv_heads: int = 1,
+    head_size: int = 8,
+    dtype=torch.bfloat16,
+):
+    if _HAS_KV_CACHE_GROUPS:
+        spec = AttentionSpec(
+            block_size=block_size,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            dtype=dtype,
+        )
+        return KVCacheGroup(
+            kv_cache_specs={name: spec for name in layer_names},
+            manager_config=ManagerConfig(
+                SlidingWindowManager,
+                SlidingWindowManager.Params(sliding_window=sliding_window),
+            ),
+            block_size=block_size,
+        )
+    return KVCacheGroupSpec(
+        layer_names=layer_names,
+        kv_cache_spec=SlidingWindowSpec(
+            block_size=block_size,
+            num_kv_heads=num_kv_heads,
+            head_size=head_size,
+            dtype=dtype,
+            sliding_window=sliding_window,
+        ),
+    )
+
+
+def _make_mamba_spec(*, block_size: int = 16, mamba_cache_mode: str = "align"):
+    # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) accept mamba_cache_mode on MambaSpec;
+    # remove once they ship 0.35.
+    extra = (
+        {"mamba_cache_mode": mamba_cache_mode}
+        if "mamba_cache_mode" in MambaSpec.__dataclass_fields__
+        else {}
+    )
+    return MambaSpec(block_size=block_size, shapes=(), dtypes=(), **extra)
 
 
 @pytest.fixture(autouse=True)
@@ -1778,6 +1872,7 @@ def heartbeat_scheduler(monkeypatch):
     stub._compute_queued = MagicMock(wraps=stub._compute_queued)
     stub._fpm_worker_id = "w"
     stub._fpm_dp_rank = 0
+    stub.dropped_streaming_updates = []
 
     def parent_schedule(self, *_args):
         """Dispatch one waiting request without constructing a vLLM engine."""
@@ -4189,9 +4284,7 @@ def test_prefill_real_seed_auto_follows_recurrent_state_layout(monkeypatch, valu
         monkeypatch.delenv("DYN_BENCH_PREFILL_REAL_SEED", raising=False)
     else:
         monkeypatch.setenv("DYN_BENCH_PREFILL_REAL_SEED", value)
-    state_subclass = type(
-        "GatedDeltaStateSpec", (instrumented_scheduler_module.MambaSpec,), {}
-    )
+    state_subclass = type("GatedDeltaStateSpec", (MambaSpec,), {})
     hybrid = _realseed_layout_stub("FullAttentionSpec", "MambaSpec")
     hybrid_subclass = _realseed_layout_stub(
         "FullAttentionSpec", state_subclass.__new__(state_subclass)
@@ -5889,27 +5982,10 @@ def _kvwarm_gate_stub(*, state_groups=(), experts=8, ep=True, prefix=True):
 
 def _kvwarm_native_gate_stub(*, experts=8, ep=False, prefix=False):
     stub = _kvwarm_gate_stub(experts=experts, ep=ep, prefix=prefix)
-    specs = [
-        FullAttentionSpec(
-            block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
-        ),
-        SlidingWindowSpec(
-            block_size=16,
-            num_kv_heads=1,
-            head_size=8,
-            dtype=torch.bfloat16,
-            sliding_window=512,
-        ),
-        SlidingWindowSpec(
-            block_size=4,
-            num_kv_heads=1,
-            head_size=8,
-            dtype=torch.bfloat16,
-            sliding_window=4,
-        ),
-    ]
     stub.kv_cache_manager.kv_cache_config.kv_cache_groups = [
-        SimpleNamespace(kv_cache_spec=spec) for spec in specs
+        _make_full_attention_group(["0"]),
+        _make_sliding_window_group(["1"], sliding_window=512),
+        _make_sliding_window_group(["2"], sliding_window=4, block_size=4),
     ]
     return stub
 
@@ -5973,11 +6049,7 @@ def test_kvwarm_native_admits_full_attention_plus_state_without_windows():
     # GLM-5.3-Flash / Qwen3-Next shape: full (or MLA) attention + KDA/Mamba state.
     stub = _kvwarm_gate_stub(experts=8, ep=False, prefix=False)
     stub.kv_cache_manager.kv_cache_config.kv_cache_groups = [
-        SimpleNamespace(
-            kv_cache_spec=FullAttentionSpec(
-                block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
-            )
-        ),
+        _make_full_attention_group(["0"]),
         SimpleNamespace(kv_cache_spec=type("MambaSpec", (), {})()),
     ]
 
@@ -6126,14 +6198,7 @@ def test_kvwarm_native_grid_numbering_preserves_each_execution(
         config = KVCacheConfig(
             num_blocks=num_blocks,
             kv_cache_tensors=[],
-            kv_cache_groups=[
-                KVCacheGroupSpec(
-                    layer_names=[str(index)], kv_cache_spec=group.kv_cache_spec
-                )
-                for index, group in enumerate(
-                    gate.kv_cache_manager.kv_cache_config.kv_cache_groups
-                )
-            ],
+            kv_cache_groups=list(gate.kv_cache_manager.kv_cache_config.kv_cache_groups),
         )
         stub.kv_cache_manager = kv_cache_manager.KVCacheManager(
             config,
@@ -6863,24 +6928,12 @@ def test_kvwarm_native_capacity_fallback_saves_available_steady_samples(monkeypa
         point_type="decode", benchmark_id=1, batch_size=1, total_kv_read_tokens=14
     )
     stub = _benchmark_save_stub(point, [])
-    specs = [
-        FullAttentionSpec(
-            block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
-        ),
-        SlidingWindowSpec(
-            block_size=16,
-            num_kv_heads=1,
-            head_size=8,
-            dtype=torch.bfloat16,
-            sliding_window=512,
-        ),
-    ]
     config = KVCacheConfig(
         num_blocks=3,  # The null block leaves two usable blocks.
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(layer_names=[str(index)], kv_cache_spec=spec)
-            for index, spec in enumerate(specs)
+            _make_full_attention_group(["0"]),
+            _make_sliding_window_group(["1"], sliding_window=512),
         ],
     )
     stub.kv_cache_manager = kv_cache_manager.KVCacheManager(
@@ -7009,10 +7062,31 @@ def test_kvwarm_gate_rejects_state_layers_outside_native_layouts(monkeypatch):
     assert stub._kvwarm_meta["skip_reason"] == "hybrid_state_layers_unsupported"
 
 
-def test_kvwarm_gate_admits_pure_attention_moe_ep(monkeypatch):
+@pytest.mark.parametrize("ep", [True, False])
+def test_kvwarm_gate_admits_pure_attention_moe(monkeypatch, ep):
     monkeypatch.setenv("DYN_BENCH_KV_WARMUP", "on")
-    stub = _kvwarm_gate_stub(state_groups=("FullAttentionSpec",))
+    stub = _kvwarm_gate_stub(state_groups=("FullAttentionSpec",), ep=ep)
     assert InstrumentedScheduler._kvwarm_warm_eligible(stub) is True
+    assert stub._kvwarm_native is False
+    assert stub._kvwarm_meta["skip_reason"] is None
+
+
+@pytest.mark.parametrize(
+    "experts,prefix,reason",
+    [
+        (0, True, "dense_model_content_insensitive"),
+        (8, False, "prefix_caching_disabled"),
+    ],
+)
+def test_kvwarm_pure_tp_keeps_content_and_prefix_requirements(
+    monkeypatch, experts, prefix, reason
+):
+    monkeypatch.setenv("DYN_BENCH_KV_WARMUP", "on")
+    stub = _kvwarm_gate_stub(
+        state_groups=("FullAttentionSpec",), experts=experts, ep=False, prefix=prefix
+    )
+    assert InstrumentedScheduler._kvwarm_warm_eligible(stub) is False
+    assert stub._kvwarm_meta["skip_reason"] == reason
 
 
 def test_kvwarm_gate_disables_warmup_when_dataset_unavailable(monkeypatch):
@@ -7752,6 +7826,57 @@ def test_kvwarm_live_state_keeps_circular_kpool_geometry():
     assert InstrumentedScheduler._kvwarm_shadow_tail_blocks_for(stub, 255, 3) == 1
     assert InstrumentedScheduler._kvwarm_shadow_pool_shortfall(stub, [255], 3) == 0
     assert InstrumentedScheduler._kvwarm_shadow_tail_blocks(stub, 3) == 2
+
+
+def _newer_vllm_shadow_stub(manager_cls, chain_len, cap=None):
+    """Shadow stub on newer vLLM: the manager has no kv_cache_spec, and its group,
+    found through kv_cache_group_id, names the manager class."""
+    stub, mgr, pool, chain = _shadow_stub(cow=True)
+    mgr.req_to_blocks["chain"] = chain[:chain_len]
+    mgr.kv_cache_group_id = 0
+    if cap is not None:
+        mgr.max_admission_blocks_per_request = cap
+    stub.kv_cache_manager.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(
+                kv_cache_specs={"l0": object()},
+                manager_cls=manager_cls,
+                prefix_cacheable=False,
+            )
+        ]
+    )
+    return stub, mgr, pool, chain
+
+
+def test_kvwarm_shadow_registration_forks_the_ring_block_on_newer_vllm():
+    """CircularBufferManager claims one ring block per request and has no
+    admission cap. Walking positions at ctx 64 with headroom 2 would need 5
+    blocks of 16 tokens, so the shadow must fork the ring block instead."""
+    stub, mgr, pool, chain = _newer_vllm_shadow_stub(CircularBufferManager, 1)
+    table, zero_ids = InstrumentedScheduler._kvwarm_register_shadow(
+        stub, "shadow", "chain", 64, 2
+    )
+    assert table == ([1000],)
+    assert mgr.cows == [(0, 1000)]
+    assert zero_ids == []
+    assert stub._kvwarm_circular_table_manager(mgr)
+    assert InstrumentedScheduler._kvwarm_shadow_tail_blocks_for(stub, 64, 2) == 1
+    assert stub._bench_blocks_per_req(152, apply_admission_cap=True) == 1
+
+
+def test_kvwarm_bounded_replay_window_keeps_its_positional_table_on_newer_vllm():
+    """A bounded-replay sliding window is left out of prefix caching like a
+    ring, but its table stays positional: the shadow at ctx 40 shares blocks
+    0 and 1 and forks block 2."""
+    stub, mgr, pool, chain = _newer_vllm_shadow_stub(SlidingWindowManager, 4, cap=4)
+    assert not stub._kvwarm_circular_table_manager(mgr)
+    table, zero_ids = InstrumentedScheduler._kvwarm_register_shadow(
+        stub, "shadow", "chain", 40, 3
+    )
+    assert table == ([0, 1, 1000],)
+    assert mgr.cows == [(2, 1000)]
+    assert zero_ids == []
+    assert InstrumentedScheduler._kvwarm_shadow_tail_blocks_for(stub, 40, 3) == 1
 
 
 def test_kvwarm_plan_keeps_kimi_long_context_real_kv_coverage(monkeypatch):
@@ -8911,9 +9036,7 @@ def test_random_kda_shadow_keeps_attention_prefix_but_owns_sparse_state(context)
     stub._bench_random_kda = True
     state_chain = [_FakeBlock(900)]  # a deep chain retains one current state
     kda = _FakeManager(state_chain)
-    kda.kv_cache_spec = instrumented_scheduler_module.MambaSpec(
-        block_size=16, shapes=(), dtypes=(), mamba_cache_mode="align"
-    )
+    kda.kv_cache_spec = _make_mamba_spec(block_size=16, mamba_cache_mode="align")
     pool.null_block = _FakeBlock(0)
     pool.null_block.is_null = True
     stub.kv_cache_manager.coordinator.single_type_managers.append(kda)
@@ -8931,9 +9054,70 @@ def test_random_kda_shadow_keeps_attention_prefix_but_owns_sparse_state(context)
     assert set(table[0]).isdisjoint(zero_ids)
 
 
+def test_random_kda_state_manager_resolves_specs_through_group_binding():
+    """Newer vLLM managers carry kv_cache_group_id and no kv_cache_spec; the
+    random-state predicate must resolve them like the state-group detection."""
+    stub = InstrumentedScheduler.__new__(InstrumentedScheduler)
+    stub._bench_random_kda = True
+    state = _make_mamba_spec(block_size=16, mamba_cache_mode="align")
+    groups = [
+        SimpleNamespace(kv_cache_specs={"mla": object()}, layer_names=["mla"]),
+        SimpleNamespace(kv_cache_specs={"kda": state}, layer_names=["kda"]),
+    ]
+    attention = SimpleNamespace(kv_cache_group_id=0, block_size=16)
+    kda = SimpleNamespace(kv_cache_group_id=1, block_size=16)
+    stub.kv_cache_manager = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(kv_cache_groups=groups),
+        coordinator=SimpleNamespace(single_type_managers=[attention, kda]),
+    )
+    assert not stub._kvwarm_random_state_manager(attention)
+    assert stub._kvwarm_random_state_manager(kda)
+    assert stub._kvwarm_random_state_resolved()
+    # A state manager that cannot be bound to its group must not admit random mode.
+    kda.kv_cache_group_id = None
+    assert not stub._kvwarm_random_state_manager(kda)
+    assert not stub._kvwarm_random_state_resolved()
+
+
+@pytest.mark.parametrize(
+    "manager_name,base,reach,policy",
+    [
+        ("FullAttentionManager", None, 0, "full"),
+        ("RSWAManager", "full_base", 0, "full"),
+        ("SinkFullAttentionManager", "full_base", 0, "full"),
+        ("SlidingWindowManager", object, 127, "window"),
+        ("DFlashSlidingWindowManager", object, 127, "window"),
+        ("CircularBufferManager", object, 0, "other"),
+    ],
+)
+def test_kv_group_policy_reads_the_manager_policy_on_newer_vllm(
+    manager_name, base, reach, policy
+):
+    """Newer vLLM groups carry no kv_cache_spec; the policy comes from the
+    group's manager class (subclasses included) and its sliding-window reach."""
+    full = instrumented_scheduler_module.FullAttentionManager
+    if base is None:
+        manager_cls = full
+    else:
+        manager_cls = type(manager_name, (full if base == "full_base" else base,), {})
+    group = SimpleNamespace(
+        kv_cache_specs={"l0": object()},
+        manager_cls=manager_cls,
+        sliding_window_reach=reach,
+    )
+    assert instrumented_scheduler_module._kv_group_policy(group) == policy
+
+
 def test_random_kda_allows_hybrid_warm_chains_without_expert_parallelism(monkeypatch):
     monkeypatch.setenv("DYN_BENCH_KV_WARMUP", "on")
     stub = _kvwarm_gate_stub(state_groups=("FullAttentionSpec", "MambaSpec"), ep=False)
+    # The random-state gate counts vLLM's single-type managers, one per group.
+    stub.kv_cache_manager.coordinator = SimpleNamespace(
+        single_type_managers=[
+            SimpleNamespace(kv_cache_spec=group.kv_cache_spec)
+            for group in stub.kv_cache_manager.kv_cache_config.kv_cache_groups
+        ]
+    )
     stub._bench_random_kda = True
     assert stub._kvwarm_warm_eligible()
     assert stub._kvwarm_meta["skip_reason"] is None
@@ -9322,15 +9506,26 @@ def test_bench_capture_engine_records_full_attention_retention(
     window, chunk, non_causal
 ):
     vllm_config, kv_cache_config = _provenance_vllm_config()
-    spec = FullAttentionSpec(
-        block_size=16,
-        num_kv_heads=2,
-        head_size=32,
-        dtype=torch.bfloat16,
-        sliding_window=window,
-        attention_chunk_size=chunk,
-        non_causal=non_causal,
-    )
+    if _HAS_KV_CACHE_GROUPS:
+        spec = type("FullAttentionSpec", (SimpleNamespace,), {})(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=32,
+            dtype=torch.bfloat16,
+            sliding_window=window,
+            attention_chunk_size=chunk,
+            non_causal=non_causal,
+        )
+    else:
+        spec = FullAttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=32,
+            dtype=torch.bfloat16,
+            sliding_window=window,
+            attention_chunk_size=chunk,
+            non_causal=non_causal,
+        )
     kv_cache_config.kv_cache_groups = [SimpleNamespace(kv_cache_spec=spec)]
     engine = instrumented_scheduler_module._bench_capture_engine(
         vllm_config,
@@ -9350,9 +9545,20 @@ def test_bench_capture_engine_records_full_attention_retention(
 
 def test_bench_capture_engine_preserves_absent_and_wrapped_retention():
     vllm_config, kv_cache_config = _provenance_vllm_config()
-    full = FullAttentionSpec(
-        block_size=16, num_kv_heads=2, head_size=32, dtype=torch.bfloat16
-    )
+    if _HAS_KV_CACHE_GROUPS:
+        full = type("FullAttentionSpec", (SimpleNamespace,), {})(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=32,
+            dtype=torch.bfloat16,
+            sliding_window=None,
+            attention_chunk_size=None,
+            non_causal=False,
+        )
+    else:
+        full = FullAttentionSpec(
+            block_size=16, num_kv_heads=2, head_size=32, dtype=torch.bfloat16
+        )
     older = SimpleNamespace(block_size=16)
     wrapper = UniformTypeKVCacheSpecs(
         block_size=16, kv_cache_specs={"full": full, "older": older}
@@ -9802,19 +10008,24 @@ def realseed_prefix_cache(monkeypatch):
         stub._bench_block_hasher = kv_cache_utils.get_request_block_hasher(
             block_size, sha256, **hash_kwargs
         )
+        kv_mgr_kwargs = dict(hash_kwargs)
+        # vLLM 0.33 (enterprise) and 0.34 (CPU/XPU) accept use_eagle; vLLM 0.35
+        # removed EAGLE block dropping (vllm-project/vllm#66234).
+        if "use_eagle" in inspect.signature(KVCacheManager.__init__).parameters:
+            kv_mgr_kwargs["use_eagle"] = bool(drop)
+        elif drop:
+            pytest.skip("EAGLE block dropping removed in vLLM 0.35+")
         stub.kv_cache_manager = KVCacheManager(
             KVCacheConfig(
                 num_blocks=2048,
                 kv_cache_tensors=[],
                 kv_cache_groups=[
-                    KVCacheGroupSpec(
+                    _make_full_attention_group(
                         ["layer"],
-                        FullAttentionSpec(
-                            block_size=block_size,
-                            num_kv_heads=1,
-                            head_size=1,
-                            dtype=torch.bfloat16,
-                        ),
+                        block_size=block_size,
+                        num_kv_heads=1,
+                        head_size=1,
+                        dtype=torch.bfloat16,
                     )
                 ],
             ),
@@ -9822,8 +10033,7 @@ def realseed_prefix_cache(monkeypatch):
             scheduler_block_size=block_size,
             hash_block_size=block_size,
             enable_caching=True,
-            use_eagle=bool(drop),
-            **hash_kwargs,
+            **kv_mgr_kwargs,
         )
         stub.add_request = lambda req: stub.requests.__setitem__(req.request_id, req)
         stub._bench_results = []
@@ -11445,14 +11655,11 @@ def test_prefill_power_window_prepares_the_next_repeat_while_one_runs(monkeypatc
 def test_power_window_extends_a_kvwarm_shadow_past_its_headroom():
     """A full-attention shadow outgrows its private tail through the KV-cache
     manager, leaves the chain's shared prefix alone, and gives every block back."""
-    spec = FullAttentionSpec(
-        block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16
-    )
     manager = kv_cache_manager.KVCacheManager(
         KVCacheConfig(
             num_blocks=32,
             kv_cache_tensors=[],
-            kv_cache_groups=[KVCacheGroupSpec(layer_names=["0"], kv_cache_spec=spec)],
+            kv_cache_groups=[_make_full_attention_group(["0"])],
         ),
         max_model_len=512,
         scheduler_block_size=16,

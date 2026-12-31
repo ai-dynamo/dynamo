@@ -16,7 +16,7 @@
 """
 Helpers to build AIC-compatible DataFrames from real-GPU benchmark results.
 
-The picking functions in ``aisim.sdk.picking`` expect DataFrames
+The picking functions in ``dynamo.profiler.aic.picking`` expect DataFrames
 whose columns match the ``ColumnsStatic`` schema.  Only a subset of columns
 are actually accessed; this module populates exactly those columns.
 """
@@ -24,8 +24,9 @@ are actually accessed; this module populates exactly those columns.
 from __future__ import annotations
 
 import pandas as pd
-from aisim.sdk.picking import _build_disagg_summary_dict
 from aisim_core.sdk import common
+
+from dynamo.profiler.aic.picking import _build_disagg_summary_dict
 
 
 def make_parallel_label(tp: int, pp: int, dp: int, moe_tp: int, moe_ep: int) -> str:

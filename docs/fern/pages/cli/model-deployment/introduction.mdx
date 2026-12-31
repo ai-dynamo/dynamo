@@ -1,21 +1,24 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Deployment Guide
+title: Model Deployment
 description: Deploy and serve a model locally with a Dynamo backend
 ---
+
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
 
 This guide walks through the basic **aggregated deployment** flow: a single frontend plus one worker serving a model behind an OpenAI-compatible endpoint. It assumes you have **one node with one or more GPUs** — everything below runs on that single machine. Multi-node and other patterns build on this same flow.
 
 A deployment is always a **frontend** (`python -m dynamo.frontend`, the HTTP ingress) plus **one or more workers** (`python -m dynamo.<backend>`, which wrap an inference engine). Workers register with the frontend automatically on startup. The steps below start one of each.
 
-<Warning>
-**Experimental sidecar launch mode.** The steps below run an integrated backend,
-with the Dynamo worker and inference engine in the same process. The
-[Sidecar Backends](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.md) page explains how to run
-a stock engine server beside a CPU-only Dynamo worker and links to the
-framework-specific launch guides.
-</Warning>
+<Note>
+The steps below run the engine inside the Dynamo worker. To run a stock vLLM, SGLang,
+or TensorRT-LLM server instead, with Dynamo beside it in a sidecar,
+see [Deploy with a Sidecar Engine](deploy-with-a-sidecar-engine.mdx). To compare the two,
+see [In-Process and Sidecar Engines](../../developer-guide/knowledge-base/concepts/system-architecture/sidecar-backends.mdx).
+</Note>
 
 > **Prerequisites.** Dynamo installed for your backend (see the [installation guide](../installation/install-dynamo.mdx)), and etcd + NATS reachable on localhost so the frontend and worker can discover each other:
 >

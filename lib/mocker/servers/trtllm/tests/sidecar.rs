@@ -5,15 +5,19 @@
 //! socket. Nothing here stubs the sidecar: if the mocker violates the OpenEngine
 //! contract the sidecar actually enforces, these fail.
 
+use prost_types_v14 as prost_types;
+use tonic_health_v14 as tonic_health;
+use tonic_v14 as tonic;
+
 use dynamo_backend_common::{
     DisaggregationMode, ErrorType, FinishReason, GenerateContext, LLMEngine, OutputOptions,
     PrefillResult, PreprocessedRequest, SamplingOptions, StopConditions,
 };
 use dynamo_mocker::common::protocols::{EngineType, MockerConfig};
+use dynamo_trtllm::proto::control_server::ControlServer;
+use dynamo_trtllm::proto::inference_server::InferenceServer;
+use dynamo_trtllm::{GrpcEndpoint, GrpcTransportConfig, TrtllmEngine, TrtllmEngineOptions};
 use dynamo_trtllm_mocker::{MockerServerConfig, ServerMode, TrtllmMockerService};
-use dynamo_trtllm_sidecar::TrtllmSidecarEngine;
-use dynamo_trtllm_sidecar::proto::control_server::ControlServer;
-use dynamo_trtllm_sidecar::proto::inference_server::InferenceServer;
 use futures::StreamExt;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -101,28 +105,19 @@ fn fast_engine_args() -> MockerConfig {
 /// does not compare it against its own `--model` -- only an empty model is
 /// refused -- so this matches the server's name to keep registration and
 /// routing readable, not to get the request served.
-async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> TrtllmSidecarEngine {
-    let mut argv = vec![
-        "dynamo-trtllm-sidecar".to_string(),
-        "--grpc-endpoint".to_string(),
-        endpoint.to_string(),
-        "--model-path".to_string(),
+async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> TrtllmEngine {
+    let mut options = TrtllmEngineOptions::new(
+        GrpcEndpoint::parse(endpoint, "--grpc-endpoint").unwrap(),
         MODEL.to_string(),
-        "--grpc-connections".to_string(),
-        "1".to_string(),
-        "--grpc-startup-deadline-secs".to_string(),
-        "5".to_string(),
-        "--grpc-connect-attempt-timeout-secs".to_string(),
-        "1".to_string(),
-    ];
-    if mode != DisaggregationMode::Aggregated {
-        argv.extend(["--disaggregation-mode".to_string(), mode.to_string()]);
-    }
-    tokio::task::spawn_blocking(move || TrtllmSidecarEngine::from_args(argv))
-        .await
-        .unwrap()
-        .unwrap()
-        .0
+    );
+    options.transport = GrpcTransportConfig {
+        connections: std::num::NonZeroUsize::new(1).unwrap(),
+        startup_deadline: std::time::Duration::from_secs(5),
+        connect_attempt_timeout: std::time::Duration::from_secs(1),
+        ..Default::default()
+    };
+    options.worker.disaggregation_mode = mode;
+    TrtllmEngine::connect(options).await.unwrap().0
 }
 
 /// Note the absence of `prompt_logprobs`: the TensorRT-LLM sidecar rejects it
@@ -149,7 +144,7 @@ fn request(max_tokens: u32) -> PreprocessedRequest {
 }
 
 async fn collect(
-    engine: &TrtllmSidecarEngine,
+    engine: &TrtllmEngine,
     request: PreprocessedRequest,
 ) -> Vec<dynamo_backend_common::LLMEngineOutput> {
     let context = dynamo_backend_common::testing::mock_context();
@@ -325,7 +320,7 @@ async fn prefill_handoff_round_trips_through_a_decode_server() {
     );
 }
 
-fn handoff_first_token(session: &dynamo_trtllm_sidecar::proto::KvSessionRef) -> Option<u32> {
+fn handoff_first_token(session: &dynamo_trtllm::proto::KvSessionRef) -> Option<u32> {
     use prost_types::value::Kind;
     let attributes = session.attributes_struct.as_ref()?;
     let Some(Kind::ListValue(list)) = attributes.fields.get("first_gen_tokens")?.kind.as_ref()
@@ -485,4 +480,61 @@ async fn sidecar_abort_cancels_the_mocker_request() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+}
+
+#[path = "../../tests/common/parity.rs"]
+mod parity;
+
+#[tokio::test]
+#[ignore = "needs a live TensorRT-LLM engine; run lib/mocker/servers/parity/run.py"]
+async fn parity_with_live_engine() {
+    let live = parity::LiveEngine::from_env();
+    let engine = sidecar(&live.endpoint, DisaggregationMode::Aggregated).await;
+    let config = engine.start(0).await.unwrap();
+    let args = MockerConfig::from_value(parity::mocker_engine_args("trtllm", &config)).unwrap();
+    let llm = config.llm.as_ref().unwrap();
+    let context_length = llm.context_length.unwrap();
+    let block_size = llm.kv_cache_block_size.unwrap();
+    let mocker_server = |mode| {
+        RunningServer::start_with(
+            MockerServerConfig {
+                mode,
+                model: MODEL.to_string(),
+                context_length,
+                ..Default::default()
+            },
+            args.clone(),
+        )
+    };
+    let server = mocker_server(ServerMode::Aggregated).await;
+    let mocker = sidecar(&server.endpoint, DisaggregationMode::Aggregated).await;
+    let mocker_config = mocker.start(0).await.unwrap();
+
+    assert_eq!(
+        parity::registration(&mocker_config),
+        parity::registration(&config)
+    );
+    assert_eq!(
+        mocker.kv_event_sources().await.unwrap().len(),
+        engine.kv_event_sources().await.unwrap().len()
+    );
+    parity::assert_same(
+        &parity::aggregated(MODEL, &engine, context_length, block_size).await,
+        &parity::aggregated(MODEL, &mocker, context_length, block_size).await,
+    );
+
+    // The engine runs a cache transceiver, so the same process serves a context leg.
+    let prefill_server = mocker_server(ServerMode::Prefill).await;
+    let engine_prefill = sidecar(&live.endpoint, DisaggregationMode::Prefill).await;
+    let mocker_prefill = sidecar(&prefill_server.endpoint, DisaggregationMode::Prefill).await;
+    engine_prefill.start(1).await.unwrap();
+    mocker_prefill.start(1).await.unwrap();
+    assert_eq!(
+        parity::prefill(MODEL, &mocker_prefill).await,
+        parity::prefill(MODEL, &engine_prefill).await,
+    );
+    for backend in [&engine, &mocker, &engine_prefill, &mocker_prefill] {
+        backend.cleanup().await.unwrap();
+    }
+    live.assert_version(dynamo_trtllm_mocker::ENGINE_VERSION);
 }
