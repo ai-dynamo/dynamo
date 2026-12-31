@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Tool Calling Verifier Tests
+
+on:
+  pull_request:
+    paths:
+      - "benchmarks/tool_calling/**"
+      - "benchmarks/pyproject.toml"
+      - ".github/workflows/tool-calling-verifier-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  verifier-tests:
+    name: CPU verifier unit and integration tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install CPU test dependencies
+        run: python3 -m pip install pytest==9.0.3 pytest-timeout==2.4.0
+      - name: Run verifier tests without model or Dynamo dependencies
+        run: |
+          python3 -m pytest -q \
+            --confcutdir=benchmarks/tool_calling/e2e_verifier/service_tests \
+            benchmarks/tool_calling/e2e_verifier/service_tests/test_service_cli.py \
+            benchmarks/tool_calling/e2e_verifier/service_tests/test_service_bfcl_executor_client.py \
+            benchmarks/tool_calling/e2e_verifier/service_tests/test_service_bfcl_executor_server.py \
+            benchmarks/tool_calling/e2e_verifier/service_tests/test_service_bfcl_capture.py
