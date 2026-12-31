@@ -12,18 +12,20 @@ The two-tier policy, `dynamo-two-tier-cost-fn`, is a built-in worker-selection p
 For each request, the policy reads each eligible worker's KV overlap, in blocks, and its count of active requests. Then:
 
 1. **Load tier.** If the active-request spread between the busiest and the least busy worker is greater than `balance_abs_threshold`, and the busiest count is greater than `balance_rel_threshold` times the least busy count, it picks the least-loaded worker.
-2. **Cache tier.** Otherwise, if the largest overlap is strictly greater than `cache_threshold` of the request's blocks, it picks the least-loaded worker among those holding that largest overlap.
+2. **Cache tier.** Otherwise, if the largest overlap is strictly greater than `cache_threshold` of the request's blocks, it picks the least-loaded worker among those holding that largest overlap. When `prefill_gate_tokens` is set (and prefill tracking is enabled), if that best cache match costs more than `prefill_gate_tokens` extra tokens compared to the cheapest eligible worker, the policy switches to the cheapest eligible worker.
 3. **Fallback.** Otherwise, it picks the least-loaded worker.
 
 Load overrides cache only when the imbalance is both large in absolute terms and large in proportion. Overlap counts blocks on the GPU plus blocks in host-pinned (CPU offload) memory, weighted by the router-wide `--router-host-cache-hit-weight` (default `0.75`; set `0.0` for GPU-only ranking). Disk blocks do not count.
 
-Ties between equally ranked workers resolve by candidate order, which is unspecified. The default selector samples uniformly among ties instead.
+Ties between equally ranked workers resolve by candidate order, which is unspecified. The default selector samples uniformly among ties instead. Equal costs on a `prefill_gate_tokens` switch resolve deterministically by worker ID, then DP rank.
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `cache_threshold` | `0.5` | Fraction of the request's blocks the best worker must hold, as weighted overlap, before the cache tier applies. Compared strictly. Must be from `0.0` to `1.0`. |
 | `balance_abs_threshold` | `32` | Active-request spread that must be exceeded before the load tier applies. |
 | `balance_rel_threshold` | `1.1` | Ratio of the busiest to the least busy count that must be exceeded before the load tier applies. Must be at least `1.0`. |
+| `prefill_gate_tokens` | Unset (disabled) | Extra tokens, as a non-negative integer, that the best cache match may cost over the cheapest eligible worker. Above this, the policy switches to the cheapest worker. `0` allows no extra cost. Applies only to requests that track prefill, so it has no effect on the decode pass of disaggregated serving or with `--no-router-track-prefill-tokens`. |
+| `kv_weight` | `0.0` | Finite, non-negative weight on decode load, used only when `prefill_gate_tokens` is set. A worker's cost in tokens is its booked prefill tokens, plus the request's uncached prompt tokens, plus `kv_weight` × projected active KV blocks (including this request's) × block size. |
 
 Unknown parameter names and out-of-range values stop the frontend at startup.
 
