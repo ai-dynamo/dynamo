@@ -39,6 +39,9 @@ ${FRONTEND_IMAGE_PULL_SECRETS_BLOCK}
             - -c
           args:
             - python3 -m dynamo.frontend --router-mode ${ROUTER_MODE} --http-port ${FRONTEND_PORT}
+          ports:
+            - name: http
+              containerPort: ${FRONTEND_PORT}
           env:
             - name: DYN_TOKENIZER
               value: "${DYN_TOKENIZER}"

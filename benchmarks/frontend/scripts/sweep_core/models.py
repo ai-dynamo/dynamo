@@ -203,6 +203,13 @@ class K8sConfig:
     image_pull_secret: str = ""
     export_level: str = "summary"
 
+    @property
+    def default_endpoint(self) -> str:
+        if self.dgd_name:
+            # The operator forwards Service port 8000 to the Pod's named http port.
+            return f"{self.dgd_name}-frontend:8000"
+        return f"frontend:{self.frontend_port}"
+
     def to_dict(self) -> dict:
         return {
             "namespace": self.namespace,

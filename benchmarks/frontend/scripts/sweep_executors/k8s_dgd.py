@@ -65,13 +65,10 @@ class K8sDgdExecutor:
                 k8s.hf_token,
             )
 
-        # Compute the in-cluster endpoint for aiperf Jobs.
-        # The user-provided --endpoint may be port-forwarded (e.g. localhost:18000),
-        # but aiperf Jobs run inside the cluster and need the service DNS name.
-        if k8s.dgd_name:
-            self._incluster_endpoint = f"{k8s.dgd_name}-frontend:{k8s.frontend_port}"
-        else:
-            self._incluster_endpoint = k8s.endpoint
+        # A host-side --endpoint may be port-forwarded and unreachable from a Job.
+        self._incluster_endpoint = (
+            k8s.default_endpoint if k8s.dgd_name else k8s.endpoint
+        )
         print(f"  In-cluster endpoint for aiperf: {self._incluster_endpoint}")
 
         # Wait for model to be ready before starting sweep.

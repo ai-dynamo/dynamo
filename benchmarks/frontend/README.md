@@ -126,6 +126,11 @@ python3 sweep_runner.py \
     --isl 512
 ```
 
+For example, add `--frontend-port 8001` to make the frontend listen on 8001.
+The built-in templates set the Pod's named `http` port to the same value so
+probes and the Service reach the listener. The sweep still connects to
+`dynamo-bench-mocker-frontend:8000` through the Service.
+
 ### How aiperf runs in-cluster
 
 The sweep runner creates a short-lived Kubernetes Job in the same namespace as the DGD. The Job pod runs `aiperf` against the frontend's in-cluster service DNS name (e.g., `dynamo-bench-mocker-frontend:8000`). Once the Job completes, artifacts are copied back to the local host via `kubectl cp`.
@@ -183,13 +188,13 @@ All flags for `sweep_runner.py`:
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--namespace` | `dynamo-bench` | Kubernetes namespace. |
-| `--endpoint` | auto-derived | Frontend endpoint (`host:port`). |
+| `--endpoint` | auto-derived | Frontend endpoint (`host:port`). With `--dgd-name`, in-cluster requests use the DGD Service even if this is a local port-forward. |
 | `--dgd-name` | none | DynamoGraphDeployment name. |
 | `--image` | none | Container image for k8s deployment. |
 | `--deploy-template` | none | Path to a DGD YAML template (enables template-based deployment). |
 | `--deploy` | off | Deploy infrastructure before sweeping. |
 | `--reset-strategy` | `graph` | Per-run reset: `none`, `frontend`, or `graph`. |
-| `--frontend-port` | `8000` | Frontend HTTP port. |
+| `--frontend-port` | `8000` | Frontend HTTP listener port. The DGD Service exposes port 8000. |
 | `--worker-replicas` | `1` | Number of worker pod replicas. |
 | `--request-plane` | `tcp` | Request plane transport. |
 | `--event-plane` | `nats` | Event plane transport. |

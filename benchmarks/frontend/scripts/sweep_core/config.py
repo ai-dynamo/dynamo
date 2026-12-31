@@ -171,7 +171,10 @@ def build_argument_parser() -> argparse.ArgumentParser:
         "--deploy", action="store_true", help="Deploy infrastructure before sweeping"
     )
     k8s_group.add_argument(
-        "--frontend-port", type=int, default=8000, help="Frontend HTTP port"
+        "--frontend-port",
+        type=int,
+        default=8000,
+        help="Frontend HTTP listener port (the DGD Service exposes port 8000)",
     )
     k8s_group.add_argument(
         "--worker-replicas", type=int, default=1, help="Number of worker pod replicas"
@@ -252,15 +255,7 @@ def config_from_args(args: argparse.Namespace) -> SweepConfig:
         export_level=args.export_level,
     )
 
-    # Compute k8s endpoint
-    if args.endpoint:
-        k8s_config.endpoint = args.endpoint
-    elif k8s_config.dgd_name:
-        k8s_config.endpoint = (
-            f"{k8s_config.dgd_name}-frontend:{k8s_config.frontend_port}"
-        )
-    else:
-        k8s_config.endpoint = f"frontend:{k8s_config.frontend_port}"
+    k8s_config.endpoint = args.endpoint or k8s_config.default_endpoint
 
     return SweepConfig(
         model=args.model,
