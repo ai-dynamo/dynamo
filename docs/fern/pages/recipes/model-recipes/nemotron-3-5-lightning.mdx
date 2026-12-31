@@ -710,7 +710,7 @@ TensorRT-LLM rows are experimental smoke or inventory results in the source READ
 
 <div data-sku="gb300" data-variant="vllm-disagg">
 
-Start at **200 concurrent requests** for the highest total throughput among the passing points. On GB300, tok/s/user is the AIPerf Gen TPS/user p50 and output tok/s/GPU divides total output by two. Each replay had 3,411 successful requests, 130 context-length rejections and no other errors. The highest passing load tested was 212 at 50.11 tok/s/user. At 213 the median fell to 49.73. See the [five measured points](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3.5-lightning/perf/README.md#gb300-1p1d).
+Start at **200 concurrent requests** for the highest total throughput among the passing points. On GB300, tok/s/user is the AIPerf Gen TPS/user p50 and output tok/s/GPU divides total output by two. The vLLM rows for other GPUs divide total output tok/s by concurrency and use synthetic acceptance, so don't compare their tok/s/user with this row directly. Dividing by concurrency gives 63.49 for GB300. Each replay had 3,411 successful requests, 130 context-length rejections and no other errors. The highest passing load tested was 212 at 50.11 tok/s/user. At 213 the median fell to 49.73. See the [five measured points](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3.5-lightning/perf/README.md#gb300-1p1d).
 
 </div>
 
