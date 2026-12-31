@@ -861,19 +861,21 @@ impl IngressDecision {
 
     pub fn worker_engine(
         &self,
-    ) -> Option<IngressEngine<DecisionWorkerRequest, DecisionWorkerResponse>> {
+    ) -> Option<IngressEngineRef<'_, DecisionWorkerRequest, DecisionWorkerResponse>> {
         match &self.0.engine {
             dynamo_discovery::DecisionEngine::WorkerCanonicalV1(engine) => {
-                Some(IngressEngine(engine.clone()))
+                Some(IngressEngineRef(engine))
             }
             _ => None,
         }
     }
 
-    pub fn frontend_engine(&self) -> Option<IngressEngine<PreprocessedRequest, LLMEngineOutput>> {
+    pub fn frontend_engine(
+        &self,
+    ) -> Option<IngressEngineRef<'_, PreprocessedRequest, LLMEngineOutput>> {
         match &self.0.engine {
             dynamo_discovery::DecisionEngine::DynamoFrontend { engine, .. } => {
-                Some(IngressEngine(engine.clone()))
+                Some(IngressEngineRef(engine))
             }
             _ => None,
         }
@@ -1049,6 +1051,18 @@ impl IngressChat {
 
 /// A selected streaming engine; its routing and worker state remain private.
 pub struct IngressEngine<Q: Data, R: Data>(ServerStreamingEngine<Q, Annotated<R>>);
+
+/// A streaming engine borrowed from a selected deployment.
+pub struct IngressEngineRef<'a, Q: Data, R: Data>(&'a ServerStreamingEngine<Q, Annotated<R>>);
+
+impl<Q: Data, R: Data> IngressEngineRef<'_, Q, R> {
+    pub async fn generate(
+        &self,
+        request: RequestContext<Q>,
+    ) -> anyhow::Result<EngineOutput<Annotated<R>>> {
+        self.0.generate(request).await
+    }
+}
 
 pub type IngressRealtime = IngressDuplex<DynamoRealtimeClientEvent, Annotated<RealtimeServerEvent>>;
 pub type IngressAction = IngressDuplex<Frame, FrameResponse>;

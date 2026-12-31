@@ -43,18 +43,18 @@ pub struct ExtendedNvCreateTensorResponse {
 }
 
 pub(super) async fn tensor_ingress_stream(
-    ingress: IngressClient,
+    ingress: &IngressClient,
     request: NvCreateTensorRequest,
     streaming: bool,
     metadata: &MetadataMap,
-) -> Result<impl Stream<Item = Annotated<NvCreateTensorResponse>>, Status> {
+) -> Result<impl Stream<Item = Annotated<NvCreateTensorResponse>> + use<>, Status> {
     let (stream, ctx, inflight_guard, stream_handle) =
         tensor_response_parts(ingress, request, streaming, metadata).await?;
     Ok(monitor_response(stream, ctx, inflight_guard, stream_handle))
 }
 
 pub(super) async fn tensor_unary_response(
-    ingress: IngressClient,
+    ingress: &IngressClient,
     request: NvCreateTensorRequest,
     set_raw_output_contents: bool,
     metadata: &MetadataMap,
@@ -92,13 +92,13 @@ pub(super) async fn tensor_unary_response(
 }
 
 async fn tensor_response_parts(
-    ingress: IngressClient,
+    ingress: &IngressClient,
     request: NvCreateTensorRequest,
     streaming: bool,
     metadata: &MetadataMap,
 ) -> Result<
     (
-        impl Stream<Item = Annotated<NvCreateTensorResponse>>,
+        impl Stream<Item = Annotated<NvCreateTensorResponse>> + use<>,
         Arc<dyn AsyncEngineContext>,
         IngressRequestOutcome,
         IngressDisconnect,
@@ -115,12 +115,7 @@ async fn tensor_response_parts(
 
     // create the connection handles
     let (mut connection_handle, stream_handle) = ingress
-        .watch_disconnect(
-            context,
-            &model_name,
-            &Endpoint::Tensor.to_string(),
-            streaming,
-        )
+        .watch_disconnect(context, &model_name, Endpoint::Tensor.as_str(), streaming)
         .await;
 
     // todo - make the protocols be optional for model name

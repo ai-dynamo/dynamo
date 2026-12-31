@@ -313,7 +313,7 @@ async fn handle_request(
     let max_input_tokens = state.systemone_max_input_tokens();
     // The HTTP alias has already been resolved against the catalog.
     if selection.scoring_backend().is_none() {
-        request.model = selection.canonical_model().to_owned();
+        selection.canonical_model().clone_into(&mut request.model);
     }
     let request = Arc::new(request);
     let preflight_started = Instant::now();

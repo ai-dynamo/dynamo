@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::pin::Pin;
+use std::sync::Arc;
 
 use crate::entrypoint::ingress::{
     EngineKind, IngressAdmission, IngressClient, IngressContext, IngressReadiness,
@@ -175,7 +176,7 @@ async fn fired(token: Option<CancellationToken>) {
 /// and two-phase lifecycle (no embedded HTTP service).
 #[derive(Clone)]
 pub(crate) struct KserveTransport {
-    inference: IngressClient,
+    inference: Arc<IngressClient>,
     lifecycle: TransportLifecycle,
     port: u16,
     host: String,
@@ -192,7 +193,7 @@ impl KserveTransport {
         grpc_tuning: GrpcTuningConfig,
     ) -> Self {
         Self {
-            inference: context.client(),
+            inference: Arc::new(context.client()),
             lifecycle: TransportLifecycle::hosted(&context),
             port,
             host,
@@ -433,7 +434,7 @@ impl InferRequest {
     /// matching the unary endpoint's contract.
     async fn unary_response(
         self,
-        inference: IngressClient,
+        inference: &IngressClient,
         metadata: &tonic::metadata::MetadataMap,
         request_id: String,
     ) -> Result<ModelInferResponse, Status> {
@@ -477,7 +478,7 @@ impl InferRequest {
     /// response; streaming ones are forwarded delta-by-delta.
     async fn stream_response<'a>(
         self,
-        inference: IngressClient,
+        inference: &IngressClient,
         metadata: &'a tonic::metadata::MetadataMap,
         request_id: String,
     ) -> Result<
@@ -609,7 +610,7 @@ impl GrpcInferenceService for KserveTransport {
             self.request_template.as_ref(),
         )?;
         let reply = until_stopped(
-            infer_request.unary_response(self.inference.clone(), &metadata, request_id),
+            infer_request.unary_response(&self.inference, &metadata, request_id),
             fired(self.lifecycle.drain_ended()),
         )
         .await??;
@@ -679,7 +680,7 @@ impl GrpcInferenceService for KserveTransport {
                 )?;
 
                 let response_stream = until_stopped(
-                    infer_request.stream_response(inference.clone(), &metadata, request_id),
+                    infer_request.stream_response(&inference, &metadata, request_id),
                     stopped.as_mut(),
                 )
                 .await??;

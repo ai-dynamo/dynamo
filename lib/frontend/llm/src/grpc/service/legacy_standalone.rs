@@ -200,7 +200,7 @@ impl KserveServiceConfigBuilder {
                 .build()?,
         );
         let transport = KserveTransport {
-            inference: http_service.ingress_client(),
+            inference: Arc::new(http_service.ingress_client()),
             lifecycle: TransportLifecycle::Standalone(http_service.ingress_admission()),
             port: config.port,
             host: config.host,
@@ -304,7 +304,7 @@ pub async fn completion_response_stream(
     ),
     Status,
 > {
-    super::super::openai::completion_ingress_stream(state.inference(), request, metadata).await
+    super::super::openai::completion_ingress_stream(&state.inference(), request, metadata).await
 }
 
 /// Tensor Request Handler
@@ -321,6 +321,6 @@ pub async fn tensor_response_stream(
     streaming: bool,
     metadata: &MetadataMap,
 ) -> Result<impl Stream<Item = Annotated<NvCreateTensorResponse>>, Status> {
-    super::super::tensor::tensor_ingress_stream(state.inference(), request, streaming, metadata)
+    super::super::tensor::tensor_ingress_stream(&state.inference(), request, streaming, metadata)
         .await
 }

@@ -28,12 +28,12 @@ pub const ANNOTATION_REQUEST_ID: &str = "request_id";
 // dupliating it here as the original file has coupling with HTTP objects.
 
 pub(super) async fn completion_ingress_stream(
-    ingress: IngressClient,
+    ingress: &IngressClient,
     request: NvCreateCompletionRequest,
     metadata: &MetadataMap,
 ) -> Result<
     (
-        impl Stream<Item = Annotated<NvCreateCompletionResponse>>,
+        impl Stream<Item = Annotated<NvCreateCompletionResponse>> + use<>,
         ParsingOptions,
     ),
     Status,
