@@ -16,6 +16,8 @@ fn build(request: &PreprocessedRequest) -> Result<pb::GenerateRequest, DynamoErr
 
 #[test]
 fn choices_require_explicit_engine_support_and_keep_the_output_budget() {
+    use pb::GuidedDecodingMode::{Choice, Regex};
+
     let mut request = request();
     request.stop_conditions.max_tokens = Some(1);
     let choices = vec!["B".to_owned(), "D".to_owned()];
@@ -23,28 +25,23 @@ fn choices_require_explicit_engine_support_and_keep_the_output_budget() {
         choice: Some(choices.clone()),
         ..Default::default()
     });
-    let engine = |supported, mode| {
+    let engine = |supported, modes| {
         let mut model = fake::model_info();
         model.generation = Some(pb::GenerationCapabilities {
-            guided_decoding: Some(pb::GuidedDecodingCapabilities {
-                supported,
-                modes: vec![0, mode as i32, i32::MAX],
-            }),
+            guided_decoding: Some(pb::GuidedDecodingCapabilities { supported, modes }),
             ..Default::default()
         });
         DiscoveredEngine::check(fake::server_info(AGG), model, AGG).expect("valid model")
     };
-    let choice = pb::GuidedDecodingMode::Choice;
     for unsupported in [
-        engine(None, choice),
-        engine(Some(false), choice),
-        engine(Some(true), pb::GuidedDecodingMode::Regex),
+        engine(None, vec![Choice as i32]),
+        engine(Some(false), vec![Choice as i32]),
+        engine(Some(true), vec![Regex as i32]),
     ] {
         assert!(build_generate_request(&mut request.clone(), "test", &unsupported).is_err());
     }
-    let mut supported = engine(Some(true), choice);
-    assert_eq!(supported.guided_modes, [choice]);
-    supported.guided_modes.push(pb::GuidedDecodingMode::Regex);
+    let supported = engine(Some(true), vec![0, Choice as i32, i32::MAX, Regex as i32]);
+    assert_eq!(supported.guided_modes, [Choice, Regex]);
     let send = |request: &PreprocessedRequest| {
         build_generate_request(&mut request.clone(), "test", &supported)
     };
