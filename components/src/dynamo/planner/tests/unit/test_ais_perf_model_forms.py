@@ -21,7 +21,7 @@ import pyarrow.parquet as pq
 import pytest
 import yaml
 from aisim_core.data import ensure
-from aisim_core.sdk import ForwardPassPerfModelConfig
+from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
 from pydantic import ValidationError
 
 from dynamo._internal.ais import (
@@ -427,6 +427,68 @@ def test_explicit_dataset_pin_propagates_missing_default_error(
             resolve_config_systems_paths(local_only)
     else:
         assert resolve_config_systems_paths(local_only) == local_only
+
+
+@pytest.mark.parametrize(
+    ("roots", "message"),
+    [
+        (["/missing"], "forward-pass systems path is not a directory: /missing"),
+        (
+            ["default", "/missing"],
+            "forward-pass systems path is not a directory: /missing",
+        ),
+        ([""], "systems_paths entries must be nonempty strings"),
+    ],
+)
+def test_data_roots_are_checked_at_load_without_the_default_data(
+    no_op_latency_data, roots, message
+):
+    (error,) = _load_failure({**_CONTENT, "systems_paths": roots})
+    assert message in error["msg"]
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        None,
+        "AISIM_DATASET",
+        "AISIM_DATA_LOCAL",
+        "AISIM_OP_LATENCY_DATASET",
+        "AISIM_OP_LATENCY_LOCAL",
+    ],
+)
+def test_planner_leaves_out_a_missing_default_root_only_when_nothing_selects_its_data(
+    no_op_latency_data, tmp_path, monkeypatch, setting
+):
+    root, written = _local_interpolation_config(tmp_path)
+    written["systems_paths"] = ["default", str(root)]
+    if setting is not None:
+        dataset = "ai-dynamo/aisim-data@03b404cad4ff213c7474aaa78838c178cf1bbe4a"
+        value = str(tmp_path / "missing") if setting.endswith("LOCAL") else dataset
+        monkeypatch.setenv(setting, value)
+    best_available = RustForwardPassPerfModel.best_available
+    tried = []
+
+    def record(config):
+        tried.append(config["systems_paths"])
+        return best_available(config)
+
+    monkeypatch.setattr(RustForwardPassPerfModel, "best_available", record)
+    model = PlannerEnginePerfModel(
+        worker_type="aggregated",
+        config=_planner(written, mode="agg"),
+        capabilities=_caps(),
+    )
+    if setting is not None:
+        assert model._engine_model is None
+        assert tried == [["default", str(root)]]
+        return
+    assert tried == [["default", str(root)], [str(root)]]
+    try:
+        provenance = model._engine_diagnostics()["provenance"]
+        assert provenance["selected_systems_root"] == str(root)
+    finally:
+        model._engine_model._model.close()
 
 
 def test_explicit_op_latency_pin_refuses_mixed_root_fallback_and_reports_recovery(

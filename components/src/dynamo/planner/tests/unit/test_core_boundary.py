@@ -67,11 +67,7 @@ INTEGRATION = {
 FOREIGN_PACKAGES = ("dynamo", "kubernetes")
 
 KNOWN_IMPORTS: set[tuple[str, str]] = {
-    ("dynamo.planner.config.planner_config", "dynamo.common.ais_perf_model"),
     ("dynamo.planner.core.adapters", "dynamo.planner.monitoring.perf_metrics"),
-    ("dynamo.planner.core.perf_model.ais_adapter", "dynamo._internal.ais"),
-    ("dynamo.planner.core.perf_model.ais_adapter", "dynamo.common.ais_perf_model"),
-    ("dynamo.planner.core.perf_model.engine_query", "dynamo._internal.ais"),
 }
 
 

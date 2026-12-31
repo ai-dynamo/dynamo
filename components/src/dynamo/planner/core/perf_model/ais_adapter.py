@@ -17,15 +17,17 @@ import math
 import os
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+from functools import cache
+from importlib import import_module
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Optional
 
+from aisim_core import ais_perf_model
+from aisim_core.data.fetch import DataFetchError
 from aisim_core.datasets import prepare_execution_profile
 from aisim_core.sdk import ForwardPassPerfModelConfig
 
-from dynamo._internal.ais import op_data_errors
-from dynamo.common.ais_perf_model import engine_perf_config
 from dynamo.planner.config.planner_config import (
     AISPerfModelSpec,
     PlannerConfig,
@@ -51,7 +53,36 @@ logger = logging.getLogger(__name__)
 _ENGINE_MODEL_EXCEPTIONS = (RuntimeError, ValueError, TypeError)
 _ENGINE_MODEL_INIT_EXCEPTIONS = (ImportError, RuntimeError)
 
-_OP_DATA_ERRORS = op_data_errors()
+
+def _op_data_errors() -> tuple[type[Exception], ...]:
+    """The errors AISimulate raises when it cannot load its op-latency data."""
+    # TODO: keep only DataFetchError once the pinned AISimulate raises it for a
+    # dropped connection too; today that is the HTTP client's own error.
+    errors: list[type[Exception]] = [DataFetchError]
+    for name in ("httpx", "httpx2"):
+        try:
+            errors.append(import_module(name).TransportError)
+        except ImportError:
+            continue
+    return tuple(errors)
+
+
+_OP_DATA_ERRORS = _op_data_errors()
+
+
+@cache
+def _dataset_workspace() -> TemporaryDirectory:
+    """The folder AISimulate unpacks each dataset in, once per process."""
+    return TemporaryDirectory(prefix="dynamo-ais-perf-model-")
+
+
+# Settings that select the op-latency data AISimulate must use.
+_OP_DATA_SETTINGS = (
+    "AISIM_DATASET",
+    "AISIM_DATA_LOCAL",
+    "AISIM_OP_LATENCY_DATASET",
+    "AISIM_OP_LATENCY_LOCAL",
+)
 
 DEFAULT_MAX_NUM_BATCHED_TOKENS = 8192
 DEFAULT_MAX_NUM_SEQS = 512
@@ -313,14 +344,31 @@ class PlannerEnginePerfModel:
     def _best_available(
         self, ais_config: dict[str, Any], limits: EnginePerfLimits
     ) -> AISCoreEnginePerfModel:
-        return AISCoreEnginePerfModel.best_available(
-            ais_config=ais_config,
-            worker_type=self._worker_type,
-            limits=limits,
-            max_observations=self._config.max_num_fpm_samples,
-            attention_dp_size=self._attention_dp_size() or 1,
-            prefill_workload=self._agg_prefill_workload,
-        )
+        def build(config: dict[str, Any]) -> AISCoreEnginePerfModel:
+            return AISCoreEnginePerfModel.best_available(
+                ais_config=config,
+                worker_type=self._worker_type,
+                limits=limits,
+                max_observations=self._config.max_num_fpm_samples,
+                attention_dp_size=self._attention_dp_size() or 1,
+                prefill_workload=self._agg_prefill_workload,
+            )
+
+        try:
+            return build(ais_config)
+        except _OP_DATA_ERRORS:
+            # AISimulate never replaces missing data. The Planner may leave out
+            # the default root when the config names directories next to it and
+            # nothing selects the data that root must hold.
+            roots = ais_config.get("systems_paths") or []
+            directories = [root for root in roots if root.lower() != "default"]
+            if (
+                not directories
+                or len(directories) == len(roots)
+                or any(os.environ.get(name) for name in _OP_DATA_SETTINGS)
+            ):
+                raise
+            return build({**ais_config, "systems_paths": directories})
 
     def _engine_diagnostics(self) -> dict[str, Any]:
         if self._engine_model is None:
@@ -383,6 +431,17 @@ class PlannerEnginePerfModel:
             "max_kv_tokens": max_kv_tokens,
         }
 
+    def _resolve_perf_model(self, value: Any) -> dict[str, Any]:
+        """Read the entry of this worker type and what it names with ``from``."""
+        entry = ais_perf_model.load(value).select(self._worker_type)
+        source = entry.get("from")
+        workspace = None
+        if isinstance(source, dict) and "dataset" in source:
+            workspace = _dataset_workspace().name
+        return ais_perf_model.resolve(
+            entry, worker_type=self._worker_type, workspace=workspace
+        )
+
     def _configured_role(self) -> dict[str, Any]:
         spec = self._config.ais_perf_model
         if spec is None:
@@ -393,7 +452,7 @@ class PlannerEnginePerfModel:
                 # the first time; a config without `from` was checked when
                 # the Planner config was loaded.
                 self._resolved_perf_model = ais_perf_model_role_config(
-                    self._worker_type, engine_perf_config(spec, self._worker_type)
+                    self._worker_type, self._resolve_perf_model(spec)
                 )
                 self._written_perf_model = deepcopy(spec)
             if self._resolved_perf_model is None:

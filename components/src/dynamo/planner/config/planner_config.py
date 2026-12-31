@@ -20,7 +20,7 @@ import os
 import re
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any, Dict, Literal, Optional, Protocol, Union, cast
@@ -40,7 +40,6 @@ from pydantic import (
     model_validator,
 )
 
-from dynamo.common.ais_perf_model import config_to_dict, load_document
 from dynamo.planner.config.aic_interpolation_spec import AICInterpolationSpec
 from dynamo.planner.config.batch_policy_config import BatchSchedulingPolicyConfig
 from dynamo.planner.config.defaults import SLAPlannerDefaults
@@ -170,10 +169,16 @@ def ais_perf_model_role_config(
         # Use the installed SDK's fields/defaults; never duplicate its
         # expanding schema or discard an unrecognized input field.
         request = ForwardPassPerfModelConfig(**written)
-        payload = config_to_dict(request)
-        payload["systems_paths"] = [
-            entry for entry in payload["systems_paths"] if entry != "default"
-        ]
+        # Check the named directories only: resolving the default root would
+        # download its data.
+        directories = tuple(
+            entry
+            for entry in request.systems_paths
+            if not (isinstance(entry, str) and entry.lower() == "default")
+        )
+        payload = replace(request, systems_paths=directories).to_dict(
+            resolve_systems_paths=bool(directories)
+        )
         # AISimulate exposes native APIs lazily through module __getattr__.
         cast(Any, RustForwardPassPerfModel).normalize_config(json.dumps(payload))
         # Keep authored roots portable and controls explicit; to_dict()
@@ -1936,7 +1941,9 @@ class PlannerConfig(BaseModel):
         # Only the syntax and the names of the keys are checked here: no file
         # the value names is opened. The values of the configs the mode uses
         # are checked with the mode, in _validate_config.
-        load_document(value)
+        from aisim_core import ais_perf_model
+
+        ais_perf_model.load(value)
         _reject_unknown_config_keys(value, config_keys)
         return deepcopy(value)
 
@@ -2732,7 +2739,9 @@ class PlannerConfig(BaseModel):
                             f"is required for mode={self.mode!r}"
                         )
             else:
-                document = load_document(self.ais_perf_model)
+                from aisim_core import ais_perf_model
+
+                document = ais_perf_model.load(self.ais_perf_model)
                 entries = {}
                 for role in required_roles:
                     try:

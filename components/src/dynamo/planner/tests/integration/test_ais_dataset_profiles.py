@@ -233,6 +233,28 @@ def test_dataset_predicts_after_source_removal_and_capability_rebuild(dataset_pr
     )
 
 
+def test_dataset_named_with_from_is_unpacked_once_per_process(dataset_profile):
+    config, root, phase = dataset_profile
+    dataset = {"root": str(root), "manifest": "manifest.json"}
+    config = PlannerConfig(
+        namespace="offline-profiles",
+        mode=phase,
+        optimization_target="sla",
+        backend="vllm",
+        pre_deployment_sweeping_mode="none",
+        ais_perf_model={"worker_type": phase, "from": {"dataset": dataset}},
+    )
+    model = _model(config, phase)
+    assert _query(model, phase) == pytest.approx(0.006)
+    # Only the manifest, which identifies the dataset, is read again.
+    for path in root.iterdir():
+        if path.name != "manifest.json":
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+    model.update_capabilities(replace(model._capabilities, max_kv_tokens=200))
+    assert _query(model, phase) == pytest.approx(0.006)
+    assert _query(_model(config, phase), phase) == pytest.approx(0.006)
+
+
 def test_profile_returns_unavailable_for_missing_shapes(dataset_profile):
     config, _, phase = dataset_profile
     model = _model(config, phase)
