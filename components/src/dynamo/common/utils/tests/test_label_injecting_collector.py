@@ -13,6 +13,8 @@ from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram, Summ
 from prometheus_client.metrics_core import Metric, NativeHistogram, Sample
 from prometheus_client.registry import Collector
 
+from dynamo.common.utils.label_injecting_collector import LabelInjectingCollector
+
 # Total runtime ~0.05s — no need for parallel marker.
 pytestmark = [
     pytest.mark.gpu_0,
@@ -419,11 +421,6 @@ class TestLabelInjectingCollector:
         assert sample.timestamp is None or isinstance(sample.timestamp, (float, int))
 
     def test_native_histogram_preservation(self):
-        """Test that native histogram payloads are preserved"""
-        from dynamo.common.utils.label_injecting_collector import (
-            LabelInjectingCollector,
-        )
-
         class NativeHistogramCollector(Collector):
             def collect(self):
                 metric = Metric(
