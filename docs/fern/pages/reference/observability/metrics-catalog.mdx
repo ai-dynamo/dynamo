@@ -514,7 +514,7 @@ vLLM, SGLang, and TensorRT-LLM workers report F4 on the final response chunk of 
 | `dynamo_router_overhead_indexer_find_matches_ms` | histogram | — | Time in indexer `find_matches`. | |
 | `dynamo_router_overhead_seq_hashing_ms` | histogram | — | Time computing sequence hashes. | |
 | `dynamo_router_overhead_scheduling_ms` | histogram | — | Time in scheduler worker selection, including time waiting in the router queue when queueing is enabled. | |
-| `dynamo_router_overhead_shared_cache_query_ms` | histogram | — | Time querying the shared KV cache. Recorded only with `--shared-cache-type hicache`. | |
+| `dynamo_router_overhead_shared_cache_query_ms` | histogram | — | Time querying the shared KV cache. Recorded only with a `--shared-cache-type` other than `none`. | |
 | `dynamo_router_overhead_total_ms` | histogram | — | Total routing overhead per request, including time waiting in the router queue when queueing is enabled. | |
 
 ### Router Queue Metrics
@@ -549,13 +549,14 @@ Each rejected attempt is counted once in `dynamo_frontend_router_admission_rejec
 
 ### Shared KV Cache
 
-Recorded only with `--shared-cache-type hicache`. These carry a `router_id` label.
+Recorded only with a `--shared-cache-type` other than `none`. These carry a `router_id` label.
 
 | Metric | Type | Labels | Description | Status |
 |---|---|---|---|---|
 | `dynamo_component_router_shared_cache_hit_rate` | histogram | — | Fraction of request blocks found in the shared KV cache. | |
 | `dynamo_component_router_shared_cache_beyond_blocks` | histogram | — | Shared-cache blocks the selected worker can load past its local (device, host, and disk) prefix: the unbroken run, or zero below the engine's minimum load. | |
 | `dynamo_router_shared_cache_errors_total` | counter | — | Failed shared-cache queries and subscriber errors. Frontend only; carries only `router_id`, like the [routing overhead](#per-request-routing-overhead) metrics. | |
+| `dynamo_router_shared_cache_untracked_total` | counter | none | Objects stored in a vLLM Mooncake pool while the router tracked as many as it can (32 million). Their blocks get no credit until others are removed. Frontend only; carries only `router_id`. | |
 
 ### Active Sequence Synchronization
 

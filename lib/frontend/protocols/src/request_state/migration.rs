@@ -116,6 +116,19 @@ impl MigrationState {
             .take()
     }
 
+    /// Whether an earlier attempt left its lifecycle for this one, and had a worker: it was
+    /// classified and left the router queue.
+    pub fn request_was_dispatched(&self) -> bool {
+        self.inner.get().is_some_and(|inner| {
+            inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .request_lifecycle
+                .as_ref()
+                .is_some_and(|lifecycle| lifecycle.worker().is_some())
+        })
+    }
+
     pub fn store_request_lifecycle(&self, lifecycle: Box<RequestLifecycle>) {
         let replaced = self
             .inner

@@ -20,7 +20,7 @@ Dynamo calls `classify` before it queues a request. It runs synchronously and re
 
 - A classifier works with built-in or [custom worker selection](custom-worker-selection.mdx). Dynamo still enforces eligibility, hard pins and reservations.
 - It runs in the embedded KV router of `dynamo.frontend`, on aggregated routing and, in disaggregated serving, on the prefill hop. There Dynamo classifies, queues and gates a request before remote prefill starts, and the decode hop does not queue it again.
-- In disaggregated serving the prefill hop must use KV routing. When the decode worker set has no prefill worker set to pair with, or the prefill hop uses another router mode, Dynamo serves disaggregated requests without classifying or queueing them and logs a warning. While a paired prefill worker set is still activating, requests fail with a retryable error.
+- In disaggregated serving the prefill hop must use KV routing. When it uses another router mode, Dynamo serves disaggregated requests without classifying or queueing them and logs a warning. While the decode worker set has no prefill worker set to pair with, or that set is still activating, requests fail with a retryable error (HTTP 503), so none reaches a worker unclassified.
 - Standalone selection, including the standalone EPP, does not support a configured classifier.
 
 ## Build the Classifier

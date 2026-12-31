@@ -2,25 +2,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use futures_util::FutureExt;
 use parking_lot::Mutex;
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use dynamo_router_protocol::columns::WorkerInputs;
-use dynamo_router_protocol::worker::WorkerWithDpRank;
+use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_worker_selection::WorkerInputRows;
 
 use super::{
-    AbortCause, ClassificationOverrides, ClassifyEvent, ClassifyRequest, DispatchRecheck,
-    RequestClassifier, RequestClassifierError, RequestInputs, RequestProgress,
-    RequestProgressUpdater,
+    AbortCause, AbortReason, ClassificationOverrides, ClassifyEvent, ClassifyRequest,
+    DispatchRecheck, FinishReason, RequestClassifier, RequestClassifierError, RequestInputs,
+    RequestProgress, RequestProgressUpdater,
 };
 
 /// Why classification did not produce a classified request. The kernel maps each variant
@@ -142,6 +144,67 @@ pub struct RequestClassifierRuntime {
     // Aborted on drop as a backstop for a shutdown token that never fires
     // while `on_event` is stuck.
     delivery: JoinHandle<()>,
+    // Set only for a classifier that asks for ticks.
+    ticker: Option<Ticker>,
+}
+
+/// The task that calls `tick`, and the wake-up time it waits for.
+struct Ticker {
+    wakeup: Arc<watch::Sender<Option<Instant>>>,
+    task: JoinHandle<()>,
+}
+
+/// Tell the ticker when the classifier next wants a tick. The caller holds the classifier lock.
+fn publish_wakeup(classifier: &dyn RequestClassifier, wakeup: &watch::Sender<Option<Instant>>) {
+    match catch_unwind(AssertUnwindSafe(|| classifier.next_wakeup())) {
+        Ok(next) => {
+            wakeup.send_if_modified(|current| std::mem::replace(current, next) != next);
+        }
+        Err(panic) => tracing::error!(
+            panic = %panic_message(panic),
+            "Request classifier panicked while naming its next wake-up"
+        ),
+    }
+}
+
+/// Calls `tick` at the wake-up the classifier asked for, and at least once per `interval`,
+/// until shutdown. A panic in `tick` is logged and the ticks go on.
+async fn run_ticks(
+    classifier: Arc<AsyncMutex<Box<dyn RequestClassifier>>>,
+    interval: Duration,
+    wakeup: Arc<watch::Sender<Option<Instant>>>,
+    shutdown: CancellationToken,
+) {
+    let mut asked = wakeup.subscribe();
+    let mut last = Instant::now();
+    loop {
+        // A wake-up that is not after the last tick was served by it. Without this, a
+        // classifier that keeps naming a past time would tick without pause.
+        let wakeup_at = asked.borrow_and_update().filter(|at| *at > last);
+        let due = wakeup_at
+            .into_iter()
+            .chain(last.checked_add(interval))
+            .min();
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            _ = asked.changed() => continue,
+            _ = tokio::time::sleep_until(due.unwrap_or(last)), if due.is_some() => {}
+        }
+        let mut classifier = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            classifier = classifier.lock() => classifier,
+        };
+        last = Instant::now();
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| classifier.tick())) {
+            tracing::error!(
+                panic = %panic_message(panic),
+                "Request classifier panicked in a tick"
+            );
+        }
+        publish_wakeup(classifier.as_ref(), &wakeup);
+    }
 }
 
 impl RequestClassifierRuntime {
@@ -157,7 +220,24 @@ impl RequestClassifierRuntime {
             let queues = Arc::clone(&gate_queues);
             gate.attach(DispatchRecheck::new(Arc::new(move || queues.wake())));
         }
+        let tick_interval = classifier
+            .tick_interval()
+            .filter(|interval| !interval.is_zero());
+        let first_wakeup = tick_interval.and_then(|_| classifier.next_wakeup());
         let classifier = Arc::new(AsyncMutex::new(classifier));
+        let ticker = tick_interval.map(|interval| {
+            let wakeup = Arc::new(watch::Sender::new(first_wakeup));
+            Ticker {
+                task: tokio::spawn(run_ticks(
+                    Arc::clone(&classifier),
+                    interval,
+                    Arc::clone(&wakeup),
+                    shutdown.clone(),
+                )),
+                wakeup,
+            }
+        });
+        let delivery_wakeup = ticker.as_ref().map(|ticker| Arc::clone(&ticker.wakeup));
         let pending_terminals = Arc::new(PendingTerminals::default());
         let delivery_classifier = Arc::clone(&classifier);
         let delivery_pending = Arc::clone(&pending_terminals);
@@ -182,9 +262,13 @@ impl RequestClassifierRuntime {
                     _ = delivery_shutdown.cancelled() => break,
                     delivered = async {
                         let mut classifier = delivery_classifier.lock().await;
-                        AssertUnwindSafe(classifier.on_event(event))
+                        let delivered = AssertUnwindSafe(classifier.on_event(event))
                             .catch_unwind()
-                            .await
+                            .await;
+                        if let Some(wakeup) = &delivery_wakeup {
+                            publish_wakeup(classifier.as_ref(), wakeup);
+                        }
+                        delivered
                     } => delivered,
                 };
                 if let Err(panic) = delivered {
@@ -212,6 +296,7 @@ impl RequestClassifierRuntime {
             events,
             shutdown,
             delivery,
+            ticker,
         })
     }
 
@@ -279,11 +364,15 @@ impl RequestClassifierRuntime {
             }
             // `classify` is synchronous and runs under the lock; a panic fails this request
             // and the same classifier instance keeps serving.
-            catch_unwind(AssertUnwindSafe(|| {
+            let classified = catch_unwind(AssertUnwindSafe(|| {
                 workers.read(|workers| classifier.classify(request, workers))
-            }))
-            .map_err(|panic| ClassificationError::Panicked(panic_message(panic)))?
-            .map_err(|error| ClassificationError::Failed(Arc::from(error)))?
+            }));
+            if let Some(ticker) = &self.ticker {
+                publish_wakeup(classifier.as_ref(), &ticker.wakeup);
+            }
+            classified
+                .map_err(|panic| ClassificationError::Panicked(panic_message(panic)))?
+                .map_err(|error| ClassificationError::Failed(Arc::from(error)))?
         };
 
         if classified.classification_id != classification_id {
@@ -338,7 +427,9 @@ impl RequestClassifierRuntime {
             runtime: Arc::clone(self),
             request_id: request_id.to_owned(),
             worker: None,
+            legs: None,
             context_tokens: None,
+            finish_reason: None,
             progress_updater,
             phase: LifecyclePhase::Registered,
         })
@@ -422,6 +513,9 @@ impl RequestClassifierRuntime {
 impl Drop for RequestClassifierRuntime {
     fn drop(&mut self) {
         self.delivery.abort();
+        if let Some(ticker) = &self.ticker {
+            ticker.task.abort();
+        }
     }
 }
 
@@ -433,11 +527,21 @@ enum LifecyclePhase {
     Terminal,
 }
 
+/// The two legs of a disaggregated attempt, each reported once.
+struct DisaggregatedLegs {
+    sent_at: Instant,
+    prefill_done: bool,
+    decode_sent: bool,
+}
+
 pub struct RequestLifecycle {
     runtime: Arc<RequestClassifierRuntime>,
     request_id: String,
     worker: Option<WorkerWithDpRank>,
+    /// Set while the attempt is a disaggregated one that was sent.
+    legs: Option<DisaggregatedLegs>,
     context_tokens: Option<usize>,
+    finish_reason: Option<FinishReason>,
     progress_updater: RequestProgressUpdater,
     phase: LifecyclePhase,
 }
@@ -454,21 +558,88 @@ impl std::fmt::Debug for RequestLifecycle {
 }
 
 impl RequestLifecycle {
+    /// The worker last selected for the request, also by an earlier attempt.
+    pub fn worker(&self) -> Option<WorkerWithDpRank> {
+        self.worker
+    }
+
     pub fn selected(&mut self, worker: WorkerWithDpRank) {
         if self.phase == LifecyclePhase::Registered {
             self.worker = Some(worker);
         }
     }
 
+    /// The request went to `worker`, which runs its prefill and its decode.
     pub fn sent(&mut self, worker: WorkerWithDpRank) {
+        self.send(worker, false);
+    }
+
+    /// The prefill leg of a disaggregated request went to `worker`. Report the rest of the
+    /// attempt with [`Self::prefill_done`] and [`Self::decode_sent`].
+    pub fn prefill_sent(&mut self, worker: WorkerWithDpRank) {
+        self.send(worker, true);
+    }
+
+    fn send(&mut self, worker: WorkerWithDpRank, disaggregated: bool) {
         if self.phase != LifecyclePhase::Registered {
             return;
         }
+        let at = Instant::now();
         self.worker = Some(worker);
+        self.legs = disaggregated.then_some(DisaggregatedLegs {
+            sent_at: at,
+            prefill_done: false,
+            decode_sent: false,
+        });
         self.phase = LifecyclePhase::Sent;
         self.runtime.send_event(ClassifyEvent::Sent {
             request_id: self.request_id.clone(),
             worker,
+            disaggregated,
+            at,
+        });
+    }
+
+    /// Whether this attempt has a prefill leg whose end was not reported yet.
+    pub fn awaits_prefill_done(&self) -> bool {
+        self.legs.as_ref().is_some_and(|legs| !legs.prefill_done)
+    }
+
+    /// The prefill leg ended, at `ended_at` when the host recorded it. A time from before this
+    /// attempt was sent belongs to an earlier attempt and is replaced by now. Ignored when the
+    /// attempt does not await it.
+    pub fn prefill_done(&mut self, engine_cached_tokens: Option<usize>, ended_at: Option<Instant>) {
+        let (Some(worker), Some(legs)) = (self.worker, self.legs.as_mut()) else {
+            return;
+        };
+        if std::mem::replace(&mut legs.prefill_done, true) {
+            return;
+        }
+        let at = ended_at
+            .filter(|ended_at| *ended_at >= legs.sent_at)
+            .unwrap_or_else(Instant::now);
+        self.runtime.send_event(ClassifyEvent::PrefillDone {
+            request_id: self.request_id.clone(),
+            worker,
+            engine_cached_tokens,
+            at,
+        });
+    }
+
+    /// The decode leg went to `worker_id`, on `dp_rank` when the router chose the rank.
+    /// Ignored for an attempt that is not disaggregated, and after the first report.
+    pub fn decode_sent(&mut self, worker_id: WorkerId, dp_rank: Option<u32>) {
+        let Some(legs) = self.legs.as_mut() else {
+            return;
+        };
+        if std::mem::replace(&mut legs.decode_sent, true) {
+            return;
+        }
+        self.runtime.send_event(ClassifyEvent::DecodeSent {
+            request_id: self.request_id.clone(),
+            worker_id,
+            dp_rank,
+            at: Instant::now(),
         });
     }
 
@@ -484,6 +655,7 @@ impl RequestLifecycle {
         self.runtime.send_event(ClassifyEvent::Responding {
             request_id: self.request_id.clone(),
             worker,
+            at: Instant::now(),
         });
     }
 
@@ -525,6 +697,14 @@ impl RequestLifecycle {
         self.progress_updater.observe_prompt_tokens(token_ids);
     }
 
+    /// Record the request's metadata before classification when the installed classifier opted
+    /// into [`RequestInputs::METADATA`]. The first attempt's counts.
+    pub fn observe_metadata(&self, metadata: &BTreeMap<String, String>) {
+        if self.phase != LifecyclePhase::Terminal {
+            self.progress_updater.observe_metadata(metadata);
+        }
+    }
+
     /// Supply the original unpadded routing prompt and media hashes before classification.
     /// The iterator is consumed only on the first observation by an opted-in classifier.
     pub fn observe_mm_routing_info(
@@ -560,6 +740,11 @@ impl RequestLifecycle {
         self.progress_updater.observe_output_token_ids(token_ids);
     }
 
+    /// Record why the engine stopped; `Completed` carries the last reason seen.
+    pub fn observe_finish_reason(&mut self, finish_reason: FinishReason) {
+        self.finish_reason = Some(finish_reason);
+    }
+
     /// Write capability for this request's [`RequestProgress`], for what the host observes
     /// after the lifecycle has ended.
     pub fn progress_updater(&self) -> RequestProgressUpdater {
@@ -569,7 +754,9 @@ impl RequestLifecycle {
     pub fn prepare_retry(&mut self) {
         if self.phase != LifecyclePhase::Terminal {
             self.phase = LifecyclePhase::Registered;
+            self.legs = None;
             self.context_tokens = None;
+            self.finish_reason = None;
         }
     }
 
@@ -582,29 +769,52 @@ impl RequestLifecycle {
             return;
         };
         self.phase = LifecyclePhase::Terminal;
+        self.legs = None;
         let context_tokens = self.context_tokens;
+        let finish_reason = self.finish_reason;
+        let at = Instant::now();
         self.runtime
             .finish_request_and_send(std::mem::take(&mut self.request_id), |request_id| {
                 ClassifyEvent::Completed {
                     request_id,
                     worker,
                     context_tokens,
+                    finish_reason,
+                    at,
                 }
             });
     }
 
+    /// End the request without completing it. The event's [`AbortReason`] follows from
+    /// `error`: a cancellation, a passed queue deadline, or any other error, and `Dropped`
+    /// when there is none. A host that knows the reason but has no error calls
+    /// [`Self::abort_without_error`].
     pub fn abort(&mut self, error: Option<Arc<AbortCause>>) {
+        let reason = AbortReason::from_error(error.as_deref());
+        self.end(error, reason);
+    }
+
+    /// End the request for `reason` when the host has no error to report with it.
+    pub fn abort_without_error(&mut self, reason: AbortReason) {
+        self.end(None, reason);
+    }
+
+    fn end(&mut self, error: Option<Arc<AbortCause>>, reason: AbortReason) {
         if self.phase == LifecyclePhase::Terminal {
             return;
         }
         self.phase = LifecyclePhase::Terminal;
+        self.legs = None;
         let worker = self.worker;
+        let at = Instant::now();
         self.runtime
             .finish_request_and_send(std::mem::take(&mut self.request_id), |request_id| {
                 ClassifyEvent::Aborted {
                     request_id,
                     worker,
                     error,
+                    reason,
+                    at,
                 }
             });
     }
@@ -621,7 +831,10 @@ fn terminal_request_id(event: &ClassifyEvent) -> Option<String> {
         ClassifyEvent::Completed { request_id, .. } | ClassifyEvent::Aborted { request_id, .. } => {
             Some(request_id.clone())
         }
-        ClassifyEvent::Sent { .. } | ClassifyEvent::Responding { .. } => None,
+        ClassifyEvent::Sent { .. }
+        | ClassifyEvent::PrefillDone { .. }
+        | ClassifyEvent::DecodeSent { .. }
+        | ClassifyEvent::Responding { .. } => None,
     }
 }
 
@@ -1106,18 +1319,21 @@ mod tests {
     impl RequestClassifier for RecordingClassifier {
         async fn on_event(&mut self, event: ClassifyEvent) {
             let event = match event {
-                ClassifyEvent::Sent { request_id, worker } => {
-                    Some(RecordedEvent::Sent(request_id, worker))
-                }
+                ClassifyEvent::Sent {
+                    request_id, worker, ..
+                } => Some(RecordedEvent::Sent(request_id, worker)),
                 ClassifyEvent::Completed {
                     request_id,
                     worker,
                     context_tokens,
+                    ..
                 } => Some(RecordedEvent::Completed(request_id, worker, context_tokens)),
                 ClassifyEvent::Aborted {
                     request_id, worker, ..
                 } => Some(RecordedEvent::Aborted(request_id, worker)),
-                ClassifyEvent::Responding { .. } => None,
+                ClassifyEvent::PrefillDone { .. }
+                | ClassifyEvent::DecodeSent { .. }
+                | ClassifyEvent::Responding { .. } => None,
             };
             if let Some(event) = event {
                 let _ = self.events.send(event);
@@ -1254,7 +1470,9 @@ mod tests {
                 ClassifyEvent::Aborted { request_id, .. } => {
                     let _ = self.observed.send(format!("aborted:{request_id}"));
                 }
-                ClassifyEvent::Responding { .. } => {}
+                ClassifyEvent::PrefillDone { .. }
+                | ClassifyEvent::DecodeSent { .. }
+                | ClassifyEvent::Responding { .. } => {}
             }
         }
     }
@@ -1365,14 +1583,17 @@ mod tests {
                 return;
             };
             let recorded = match event {
-                ClassifyEvent::Sent { request_id, worker } => {
-                    RecordedEvent::Sent(request_id, worker)
-                }
-                ClassifyEvent::Responding { .. } => return,
+                ClassifyEvent::Sent {
+                    request_id, worker, ..
+                } => RecordedEvent::Sent(request_id, worker),
+                ClassifyEvent::PrefillDone { .. }
+                | ClassifyEvent::DecodeSent { .. }
+                | ClassifyEvent::Responding { .. } => return,
                 ClassifyEvent::Completed {
                     request_id,
                     worker,
                     context_tokens,
+                    ..
                 } => RecordedEvent::Completed(request_id, worker, context_tokens),
                 ClassifyEvent::Aborted {
                     request_id, worker, ..
@@ -1394,6 +1615,7 @@ mod tests {
         let mut lc = none_rt.begin_request("none").unwrap();
         lc.observe_prompt_tokens(&Arc::new(vec![1, 2, 3]));
         lc.observe_output_token_ids(&[4, 5]);
+        lc.observe_metadata(&BTreeMap::from([("tenant".into(), "acme".into())]));
         let classified = none_rt
             .classify_with(
                 request(3, 0).with_request_id("none"),
@@ -1402,6 +1624,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(classified.progress().prompt_tokens(), None);
+        assert!(classified.progress().metadata().is_empty());
         assert!(classified.progress().output_tokens().is_empty());
         assert_eq!(classified.progress().output_token_count(), 0);
 
@@ -1676,5 +1899,231 @@ mod tests {
         assert!(!debug.contains("999002"), "prompt token leaked: {debug}");
         assert!(!debug.contains("999003"), "output token leaked: {debug}");
         assert!(!debug.contains("999004"), "output token leaked: {debug}");
+    }
+
+    struct RawEvents(mpsc::UnboundedSender<ClassifyEvent>);
+
+    #[async_trait]
+    impl RequestClassifier for RawEvents {
+        async fn on_event(&mut self, event: ClassifyEvent) {
+            let _ = self.0.send(event);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn each_attempt_reports_its_own_legs_once() {
+        let step = std::time::Duration::from_millis(10);
+        let (events, mut received) = mpsc::unbounded_channel();
+        let runtime =
+            RequestClassifierRuntime::new(Box::new(RawEvents(events)), CancellationToken::new());
+        let mut lifecycle = runtime.begin_request("r").unwrap();
+        let prefill = WorkerWithDpRank::new(1, 0);
+
+        lifecycle.prefill_sent(prefill);
+        assert!(lifecycle.awaits_prefill_done());
+        tokio::time::advance(step).await;
+        let first_prefill_end = Instant::now();
+        tokio::time::advance(step).await;
+        lifecycle.decode_sent(2, Some(1));
+        lifecycle.decode_sent(3, None);
+        lifecycle.prefill_done(Some(4), Some(first_prefill_end));
+        lifecycle.prefill_done(None, None);
+        assert!(!lifecycle.awaits_prefill_done());
+        lifecycle.observe_finish_reason(FinishReason::Length);
+
+        // The retry's prefill end was not recorded: the recorded one is the first attempt's.
+        lifecycle.prepare_retry();
+        tokio::time::advance(step).await;
+        lifecycle.prefill_sent(prefill);
+        tokio::time::advance(step).await;
+        let retry_prefill_end = Instant::now();
+        lifecycle.prefill_done(None, Some(first_prefill_end));
+        lifecycle.prepare_retry();
+
+        // An attempt that is not disaggregated has no legs.
+        lifecycle.sent(prefill);
+        assert!(!lifecycle.awaits_prefill_done());
+        lifecycle.prefill_done(None, None);
+        lifecycle.decode_sent(2, None);
+        lifecycle.complete();
+
+        let mut seen = Vec::new();
+        while !matches!(seen.last(), Some(ClassifyEvent::Completed { .. })) {
+            seen.push(received.recv().await.unwrap());
+        }
+        assert!(
+            matches!(
+                seen.as_slice(),
+                [
+                    ClassifyEvent::Sent {
+                        disaggregated: true,
+                        ..
+                    },
+                    ClassifyEvent::DecodeSent {
+                        worker_id: 2,
+                        dp_rank: Some(1),
+                        ..
+                    },
+                    ClassifyEvent::PrefillDone {
+                        engine_cached_tokens: Some(4),
+                        ..
+                    },
+                    ClassifyEvent::Sent {
+                        disaggregated: true,
+                        ..
+                    },
+                    ClassifyEvent::PrefillDone { .. },
+                    ClassifyEvent::Sent {
+                        disaggregated: false,
+                        ..
+                    },
+                    ClassifyEvent::Completed {
+                        finish_reason: None,
+                        ..
+                    },
+                ]
+            ),
+            "{seen:?}"
+        );
+        assert_eq!(seen[2].at(), first_prefill_end);
+        assert_eq!(seen[4].at(), retry_prefill_end);
+    }
+
+    #[tokio::test]
+    async fn the_abort_reason_follows_the_error() {
+        use dynamo_error::{DynamoError, ErrorClass, ErrorReason};
+
+        let error = |class, reason: Option<&'static str>| {
+            let mut error = DynamoError::builder().class(class).message("ended");
+            if let Some(reason) = reason {
+                error = error.reason(ErrorReason::new(reason).unwrap());
+            }
+            Some(Arc::new(error.build()) as Arc<AbortCause>)
+        };
+        let (events, mut received) = mpsc::unbounded_channel();
+        let runtime =
+            RequestClassifierRuntime::new(Box::new(RawEvents(events)), CancellationToken::new());
+        for (error, expected) in [
+            (None, AbortReason::Dropped),
+            (error(ErrorClass::Cancelled, None), AbortReason::Cancelled),
+            (
+                error(
+                    ErrorClass::DeadlineExceeded,
+                    Some("router.queue_deadline_exceeded"),
+                ),
+                AbortReason::QueueDeadline,
+            ),
+            // Another deadline, such as a worker's, is an error.
+            (
+                error(ErrorClass::DeadlineExceeded, None),
+                AbortReason::Error,
+            ),
+            (
+                error(ErrorClass::WorkerUnavailable, None),
+                AbortReason::Error,
+            ),
+        ] {
+            runtime.begin_request("r").unwrap().abort(error);
+            let event = received.recv().await.unwrap();
+            assert!(
+                matches!(event, ClassifyEvent::Aborted { reason, .. } if reason == expected),
+                "expected {expected:?}, got {event:?}"
+            );
+        }
+    }
+
+    /// Records its ticks, and names the wake-up the test set. The tick at that time panics.
+    struct Ticking {
+        interval: Option<Duration>,
+        ticks: mpsc::UnboundedSender<Instant>,
+        wakeup: Arc<Mutex<Option<Instant>>>,
+        wakeup_reads: Arc<AtomicU64>,
+    }
+
+    #[async_trait]
+    impl RequestClassifier for Ticking {
+        fn tick_interval(&self) -> Option<Duration> {
+            self.interval
+        }
+
+        fn tick(&mut self) {
+            let now = Instant::now();
+            let _ = self.ticks.send(now);
+            assert!(*self.wakeup.lock() != Some(now), "a tick may fail");
+        }
+
+        fn next_wakeup(&self) -> Option<Instant> {
+            self.wakeup_reads.fetch_add(1, Ordering::Relaxed);
+            *self.wakeup.lock()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ticks_run_at_the_wakeup_asked_for_and_once_per_interval() {
+        let ms = Duration::from_millis;
+        let start = Instant::now();
+        let (ticks, mut ticked) = mpsc::unbounded_channel();
+        let wakeup = Arc::new(Mutex::new(Some(start + ms(300))));
+        let shutdown = CancellationToken::new();
+        let runtime = RequestClassifierRuntime::new(
+            Box::new(Ticking {
+                interval: Some(ms(1_000)),
+                ticks,
+                wakeup: Arc::clone(&wakeup),
+                wakeup_reads: Arc::default(),
+            }),
+            shutdown.clone(),
+        );
+
+        // The wake-up named at install. Its tick panics and keeps naming the same time, which
+        // must neither stop the ticks nor repeat them: the next is one interval later.
+        assert_eq!(ticked.recv().await.unwrap() - start, ms(300));
+        assert_eq!(ticked.recv().await.unwrap() - start, ms(1_300));
+
+        // A classification and an event each move the wake-up.
+        *wakeup.lock() = Some(start + ms(1_500));
+        let mut lifecycle = runtime.begin_request("r").unwrap();
+        runtime
+            .classify_with(
+                request(1, 0).with_request_id("r"),
+                &WorkerInputRows::empty(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ticked.recv().await.unwrap() - start, ms(1_500));
+        *wakeup.lock() = Some(start + ms(1_600));
+        lifecycle.sent(WorkerWithDpRank::new(1, 0));
+        assert_eq!(ticked.recv().await.unwrap() - start, ms(1_600));
+
+        shutdown.cancel();
+        tokio::time::sleep(ms(5_000)).await;
+        assert!(ticked.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_classifier_without_an_interval_is_never_ticked_or_asked() {
+        let (ticks, mut ticked) = mpsc::unbounded_channel();
+        let wakeup_reads = Arc::new(AtomicU64::new(0));
+        let runtime = RequestClassifierRuntime::new(
+            Box::new(Ticking {
+                interval: None,
+                ticks,
+                wakeup: Arc::new(Mutex::new(Some(Instant::now()))),
+                wakeup_reads: Arc::clone(&wakeup_reads),
+            }),
+            CancellationToken::new(),
+        );
+        assert!(runtime.ticker.is_none());
+        let _lifecycle = runtime.begin_request("r").unwrap();
+        runtime
+            .classify_with(
+                request(1, 0).with_request_id("r"),
+                &WorkerInputRows::empty(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(ticked.try_recv().is_err());
+        assert_eq!(wakeup_reads.load(Ordering::Relaxed), 0);
     }
 }

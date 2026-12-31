@@ -19,6 +19,9 @@ pub enum SharedCacheType {
     None,
     /// HiCache L3 shared cache — queries sglang workers via the request plane.
     Hicache,
+    /// Mooncake pool of vLLM's `MooncakeStoreConnector`, read from the Mooncake master's events.
+    #[serde(rename = "vllm_mooncake")]
+    VllmMooncake,
 }
 
 impl fmt::Display for SharedCacheType {
@@ -26,6 +29,7 @@ impl fmt::Display for SharedCacheType {
         match self {
             Self::None => f.write_str("none"),
             Self::Hicache => f.write_str("hicache"),
+            Self::VllmMooncake => f.write_str("vllm_mooncake"),
         }
     }
 }
@@ -37,8 +41,9 @@ impl FromStr for SharedCacheType {
         match s {
             "none" => Ok(Self::None),
             "hicache" => Ok(Self::Hicache),
+            "vllm_mooncake" => Ok(Self::VllmMooncake),
             _ => Err(format!(
-                "unknown shared_cache_type: {s:?}, expected 'none' or 'hicache'"
+                "unknown shared_cache_type: {s:?}, expected 'none', 'hicache', or 'vllm_mooncake'"
             )),
         }
     }

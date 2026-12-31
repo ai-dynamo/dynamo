@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
+
 use super::*;
 use crate::{
     FindBestMatchAdmission,
@@ -145,7 +147,7 @@ impl RoutingHost {
                 .map(Box::new);
         }
         if let Some(lifecycle) = lifecycle.as_mut() {
-            observe_request_inputs(lifecycle, request);
+            observe_request_inputs(lifecycle, request, request.metadata());
         }
 
         let (mut selection, affinity) = match select().await {
@@ -714,14 +716,16 @@ impl RoutingHost {
     }
 }
 
-/// Records an attempt's prompt, and its multimodal routing, on the classifier lifecycle. Call
+/// Records an attempt's prompt, its metadata, and its multimodal routing, on the classifier lifecycle. Call
 /// it on every attempt, a retry included: a retry reconciles the output it replays against
 /// the prompt. Both routing paths that own a lifecycle call it, so a classifier's opt-in
 /// request inputs read the same in aggregated and disaggregated serving.
 pub(crate) fn observe_request_inputs(
     lifecycle: &mut dynamo_scheduler::host::RequestLifecycle,
     request: &PreprocessedRequest,
+    metadata: &BTreeMap<String, String>,
 ) {
+    lifecycle.observe_metadata(metadata);
     lifecycle.observe_prompt_tokens(&request.token_ids);
     if let Some(mm) = &request.mm_routing_info {
         let prompt = mm
@@ -748,5 +752,41 @@ pub(crate) fn observe_request_inputs(
             .is_some_and(|ids| !ids.is_empty())
     {
         lifecycle.observe_mm_routing_info(&[], std::iter::empty());
+    }
+}
+
+/// Records on the classifier lifecycle what a response item says: its tokens, the engine's
+/// usage, and why the engine stopped. Both routing paths that own a lifecycle call it.
+pub(crate) fn observe_response_item(
+    lifecycle: &mut dynamo_scheduler::host::RequestLifecycle,
+    item: &Annotated<LLMEngineOutput>,
+) {
+    let Some(data) = item.data.as_ref() else {
+        return;
+    };
+    lifecycle.observe_output_tokens(data.token_ids.len());
+    // The first choice's token IDs, for a classifier that asked for output tokens.
+    if data.index.unwrap_or(0) == 0 && !data.token_ids.is_empty() {
+        lifecycle.observe_output_token_ids(&data.token_ids);
+    }
+    if let Some(usage) = data.completion_usage.as_ref() {
+        lifecycle.observe_mm_usage(
+            usage.prompt_tokens as usize,
+            usage.completion_tokens as usize,
+        );
+        lifecycle.observe_context_tokens(usage.total_tokens as usize);
+    }
+    match data.finish_reason {
+        Some(FinishReason::EoS | FinishReason::Stop) => {
+            lifecycle.observe_finish_reason(dynamo_admission::FinishReason::Stop)
+        }
+        Some(FinishReason::Length) => {
+            lifecycle.observe_finish_reason(dynamo_admission::FinishReason::Length)
+        }
+        Some(FinishReason::ContentFilter) => {
+            lifecycle.observe_finish_reason(dynamo_admission::FinishReason::ContentFilter)
+        }
+        // These end the request as aborted, see `classify_response_item`.
+        Some(FinishReason::Error(_) | FinishReason::Cancelled) | None => {}
     }
 }

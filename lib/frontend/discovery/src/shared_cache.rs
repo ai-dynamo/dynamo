@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 use dynamo_kv_events::residency::StorageTier;
-use dynamo_kv_hashing::ExternalSequenceBlockHash;
+use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
 use dynamo_kv_indexer::host::{
     KvRouterError, SessionPrefixIndexer, SessionResidencyOwner, SharedCacheBackend,
 };
@@ -128,25 +128,25 @@ impl SglangHicacheMooncakeConfig {
     }
 }
 
-fn tenant_or_default(id: &str) -> &str {
+pub(crate) fn tenant_or_default(id: &str) -> &str {
     if id.is_empty() { "default" } else { id }
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
-struct MooncakeObjectEvent {
-    event_type: String,
+pub(crate) struct MooncakeObjectEvent {
+    pub(crate) event_type: String,
     #[serde(default)]
-    object_key: Option<String>,
+    pub(crate) object_key: Option<String>,
     #[serde(default)]
-    tenant_id: String,
+    pub(crate) tenant_id: String,
     #[serde(default)]
-    group_id: Option<String>,
+    pub(crate) group_id: Option<String>,
     /// `cpu` or `disk`.
     #[serde(default)]
-    medium: Option<String>,
+    pub(crate) medium: Option<String>,
     /// Session that wrote the object (Mooncake `ReplicateConfig.session_ids`), on `stored` only.
     #[serde(default)]
-    session_id: Option<String>,
+    pub(crate) session_id: Option<String>,
 }
 
 /// Session prefix index owner for Mooncake residency: the store is shared, not a worker rank.
@@ -689,7 +689,7 @@ impl HicacheSharedKvCache {
     }
 }
 
-fn parse_mooncake_event_frames(
+pub(crate) fn parse_mooncake_event_frames(
     frames: &[Vec<u8>],
 ) -> anyhow::Result<(u64, Vec<MooncakeObjectEvent>)> {
     let [_, sequence, payload] = frames else {
@@ -712,6 +712,7 @@ impl SharedKvCache for HicacheSharedKvCache {
         tokens: &[u32],
         block_size: u32,
         cache_namespace: Option<&str>,
+        _block_hashes: &[LocalBlockHash],
     ) -> Result<SharedCacheHits, KvRouterError> {
         if cache_namespace
             .filter(|namespace| !namespace.is_empty())
@@ -993,7 +994,7 @@ mod tests {
 
     async fn hits(cache: &HicacheSharedKvCache) -> u32 {
         cache
-            .check_blocks(&[1, 2, 3, 4], 4, None)
+            .check_blocks(&[1, 2, 3, 4], 4, None, &[])
             .await
             .unwrap()
             .total_hits()
@@ -1070,7 +1071,7 @@ mod tests {
             vec![event("stored", "deepseek_v4_c4"), event("stored", "swa")],
         );
         let hits = cache
-            .check_blocks(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None)
+            .check_blocks(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None, &[])
             .await
             .unwrap();
         assert_eq!(hits.ranges(), vec![Range { start: 0, end: 1 }]);
@@ -1083,7 +1084,7 @@ mod tests {
             vec![event("removed", "swa")],
         );
         let hits = cache
-            .check_blocks(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None)
+            .check_blocks(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None, &[])
             .await
             .unwrap();
         assert_eq!(hits.total_hits(), 0);
@@ -1478,7 +1479,7 @@ mod tests {
         );
         assert_eq!(
             cache
-                .check_blocks(&[1, 2, 3, 4], config.page_size, None)
+                .check_blocks(&[1, 2, 3, 4], config.page_size, None, &[])
                 .await
                 .unwrap()
                 .total_hits(),
@@ -1495,7 +1496,7 @@ mod tests {
 
         assert_eq!(
             cache
-                .check_blocks(&[1, 2, 3, 4], 4, None)
+                .check_blocks(&[1, 2, 3, 4], 4, None, &[])
                 .await
                 .unwrap()
                 .total_hits(),
@@ -1539,7 +1540,7 @@ mod tests {
             ],
         );
         let hits = cache
-            .check_blocks(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None)
+            .check_blocks(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None, &[])
             .await
             .unwrap();
 
@@ -1559,7 +1560,7 @@ mod tests {
             }],
         );
         let hits = cache
-            .check_blocks(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None)
+            .check_blocks(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None, &[])
             .await
             .unwrap();
         assert_eq!(hits.total_hits(), 0);
@@ -1614,7 +1615,7 @@ mod tests {
                     &sglang_group_id(hash, &config),
                 ),
             );
-            let hits = cache.check_blocks(&tokens, 4, None).await.unwrap();
+            let hits = cache.check_blocks(&tokens, 4, None, &[]).await.unwrap();
             assert_eq!(hits.total_hits(), sequence as u32);
             // One 4-token page is under the 5-token threshold; two pages clear it.
             let expected = if sequence == 1 { 0 } else { 2 };
@@ -1624,7 +1625,7 @@ mod tests {
         // A worker from an earlier release omits the field and uses SGLang's 256 tokens.
         tx.send(HashMap::from([(1, runtime(Some(5))), (2, runtime(None))]))
             .unwrap();
-        let hits = cache.check_blocks(&tokens, 4, None).await.unwrap();
+        let hits = cache.check_blocks(&tokens, 4, None, &[]).await.unwrap();
         assert_eq!(hits.total_hits(), 2);
         assert_eq!(hits.loadable_beyond(0), 0);
     }
@@ -1778,7 +1779,10 @@ mod tests {
             ),
         );
 
-        let hits = cache.check_blocks(&[1, 2, 3, 4], 4, None).await.unwrap();
+        let hits = cache
+            .check_blocks(&[1, 2, 3, 4], 4, None, &[])
+            .await
+            .unwrap();
         assert_eq!(hits.total_hits(), 1);
         assert!(
             cache
@@ -1818,7 +1822,10 @@ mod tests {
             ],
         );
 
-        let hits = cache.check_blocks(&[1, 2, 3, 4], 4, None).await.unwrap();
+        let hits = cache
+            .check_blocks(&[1, 2, 3, 4], 4, None, &[])
+            .await
+            .unwrap();
         assert_eq!(hits.total_hits(), 1);
         assert!(
             cache
@@ -1840,7 +1847,10 @@ mod tests {
             }],
         );
         assert!(cache.group_states.is_empty());
-        let hits = cache.check_blocks(&[1, 2, 3, 4], 4, None).await.unwrap();
+        let hits = cache
+            .check_blocks(&[1, 2, 3, 4], 4, None, &[])
+            .await
+            .unwrap();
         assert_eq!(hits.total_hits(), 0);
     }
 
@@ -1870,7 +1880,7 @@ mod tests {
         );
         assert_eq!(
             cache
-                .check_blocks(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None)
+                .check_blocks(&[1, 2, 3, 4, 5, 6, 7, 8], 4, None, &[])
                 .await
                 .unwrap()
                 .total_hits(),
@@ -2134,7 +2144,7 @@ mod tests {
     async fn test_check_blocks_skips_mooncake_for_cache_namespace() {
         let cache = HicacheSharedKvCache::new(runtime_watch_with_config(mooncake_config()));
         let hits = cache
-            .check_blocks(&[1, 2, 3, 4, 5, 6, 7, 8], 4, Some("tenant-a"))
+            .check_blocks(&[1, 2, 3, 4, 5, 6, 7, 8], 4, Some("tenant-a"), &[])
             .await
             .unwrap();
 

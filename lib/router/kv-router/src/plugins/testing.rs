@@ -297,6 +297,13 @@ impl SelectionCase {
         }
     }
 
+    /// The blocks of this request that the shared cache holds, as the router's lookup reports
+    /// them.
+    pub fn shared_cache_hits(mut self, hits: dynamo_worker_selection::SharedCacheHits) -> Self {
+        self.request.shared_cache_hits = Some(hits);
+        self
+    }
+
     /// The request ID `RequestInfo::request_id` returns.
     pub fn request_id(mut self, request_id: impl Into<String>) -> Self {
         self.request.mode = ScheduleMode::QueryOnly {
@@ -547,6 +554,24 @@ pub fn registered_classifier(
     Ok(factory(context))
 }
 
+/// Build the classifier that the whole router policy file `policy_yaml` configures, for the
+/// router `context` describes, or `None` when the file has no `request_classifier`. Use it for
+/// a classifier that reads the file's classes (`RequestClassifierParameters::policy_classes`).
+pub fn classifier_from_policy_file(
+    registry: &RouterPluginRegistry,
+    policy_yaml: &str,
+    context: RequestClassifierContext,
+) -> Result<Option<Box<dyn RequestClassifier>>, RequestClassifierRegistryError> {
+    let policy =
+        crate::scheduling::RouterPolicyConfig::from_yaml(policy_yaml).map_err(|source| {
+            RequestClassifierRegistryError::Config {
+                source: Box::new(source),
+            }
+        })?;
+    let factory = registry.resolve_policy_classifier(&policy)?;
+    Ok(factory.map(|factory| factory(context)))
+}
+
 /// Parse `parameters` as the mapping a policy file hands a provider. Empty text is no
 /// parameters, which a provider receives as an empty mapping.
 fn policy_file_parameters(parameters: &str) -> Result<serde_yaml::Value, serde_yaml::Error> {
@@ -578,6 +603,14 @@ pub fn classify_request(
     request
 }
 
+/// `request` with `metadata`, for a classifier that declares `RequestInputs::METADATA`.
+pub fn with_metadata(
+    request: ClassifyRequest,
+    metadata: &std::collections::BTreeMap<String, String>,
+) -> ClassifyRequest {
+    request.with_metadata(metadata)
+}
+
 /// A progress reading fixed at `context_tokens`, as `ClassifyRequest::progress` returns one
 /// for a request the router has not updated.
 pub fn request_progress(context_tokens: usize) -> RequestProgress {
@@ -591,6 +624,32 @@ pub fn request_classifier_context(
     workers: impl Fn() -> Vec<crate::plugins::WorkerInfo> + Send + Sync + 'static,
 ) -> RequestClassifierContext {
     dynamo_admission::host::request_classifier_context(block_size, workers)
+}
+
+/// `context` with the worker pools a classifier reads through
+/// [`RequestClassifierContext::pool`].
+pub fn with_pools(
+    context: RequestClassifierContext,
+    pools: impl Fn(WorkerType) -> Vec<dynamo_admission::PoolWorker> + Send + Sync + 'static,
+) -> RequestClassifierContext {
+    dynamo_admission::host::with_pools(context, pools)
+}
+
+/// `context` with the forward passes that the test sends to `passes`.
+pub fn with_forward_passes(
+    context: RequestClassifierContext,
+    passes: tokio::sync::broadcast::Sender<std::sync::Arc<dynamo_admission::ForwardPass>>,
+) -> RequestClassifierContext {
+    dynamo_admission::host::with_forward_passes(context, move || passes.subscribe())
+}
+
+/// `context` with the time read from `now`, so a test steps the classifier's time and calls
+/// `tick` itself.
+pub fn with_clock(
+    context: RequestClassifierContext,
+    now: impl Fn() -> tokio::time::Instant + Send + Sync + 'static,
+) -> RequestClassifierContext {
+    dynamo_admission::host::with_clock(context, now)
 }
 
 /// A progress reading paired with its host-side updater, for tests that advance a request's
@@ -616,8 +675,8 @@ mod tests {
     // Only the harness names: every other name comes from the plugin API, as in a plugin's
     // own tests, and not from this module's kernel and host imports.
     use super::{
-        CaseWorker, SelectionCase, classify, classify_request, registered_classifier,
-        registered_policy,
+        CaseWorker, SelectionCase, classifier_from_policy_file, classify, classify_request,
+        registered_classifier, registered_policy,
     };
     use crate::plugins::request_classifier::*;
     use crate::plugins::worker_selection::*;
@@ -1123,6 +1182,50 @@ mod tests {
         assert!(matches!(
             registered_classifier(&registry, "absent", "", context()),
             Err(RequestClassifierRegistryError::UnknownType { .. })
+        ));
+    }
+
+    #[test]
+    fn a_classifier_built_from_a_policy_file_reads_its_classes() {
+        struct Targets;
+        impl RequestClassifier for Targets {}
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = RouterPluginRegistry::default();
+        let record = Arc::clone(&seen);
+        registry
+            .register_request_classifier(
+                "targets",
+                Arc::new(move |parameters: &RequestClassifierParameters| {
+                    *record.lock().unwrap() = parameters.policy_classes().to_vec();
+                    let factory: RequestClassifierFactory = Arc::new(|_| Box::new(Targets));
+                    Ok(factory)
+                }),
+            )
+            .unwrap();
+        let build = |policy: &str| {
+            let context = RequestClassifierContext::new(16, Vec::new);
+            classifier_from_policy_file(&registry, policy, context)
+        };
+
+        let classes = "policy_classes:\n  - name: chat\n    quantum: 1\n    slo_ttft_ms: 8000\n    slo_itl_ms: 40\n";
+        let classifier = "request_classifier:\n  type: targets\n";
+        assert!(build(&format!("{classes}{classifier}")).unwrap().is_some());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [PolicyClassTargets {
+                model: None,
+                name: "chat".to_owned(),
+                slo_ttft_ms: std::num::NonZeroU32::new(8000),
+                slo_itl_ms: std::num::NonZeroU32::new(40),
+            }]
+        );
+        assert!(build(classifier).unwrap().is_some());
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(build(classes).unwrap().is_none());
+        assert!(matches!(
+            build("slo_itl_ms: 40"),
+            Err(RequestClassifierRegistryError::Config { .. })
         ));
     }
 }

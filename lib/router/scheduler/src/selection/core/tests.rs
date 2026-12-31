@@ -1457,6 +1457,7 @@ impl SharedKvCache for RecordingSharedCache {
         tokens: &[u32],
         block_size: u32,
         cache_namespace: Option<&str>,
+        _: &[LocalBlockHash],
     ) -> Result<SharedCacheHits, dynamo_kv_indexer::KvRouterError> {
         self.calls.lock().push((
             tokens.to_vec(),
@@ -1634,6 +1635,7 @@ async fn shutdown_interrupts_shared_cache_wait(#[case] shutdown: bool) {
             _: &[u32],
             _: u32,
             _: Option<&str>,
+            _: &[LocalBlockHash],
         ) -> Result<SharedCacheHits, dynamo_kv_indexer::KvRouterError> {
             self.entered.notify_one();
             self.release.notified().await;

@@ -19,6 +19,19 @@ pub struct ShardSizeSnapshot {
     pub block_count: usize,
 }
 
+/// Told of every block that a KV index is told is stored, for a user of the event stream that
+/// needs more than the index keeps. See `Indexer::set_stored_observer`.
+pub trait StoredBlockObserver: Send + Sync {
+    /// `blocks` follow each other after `parent`, or from the start of a prompt without one.
+    /// Each is the router's hash of its tokens and the engine's hash of the block. Called while
+    /// events are applied, so it must be quick and not wait.
+    fn stored(
+        &self,
+        parent: Option<ExternalSequenceBlockHash>,
+        blocks: &mut dyn Iterator<Item = (LocalBlockHash, ExternalSequenceBlockHash)>,
+    );
+}
+
 #[async_trait]
 pub trait KvIndexerInterface {
     /// Find matches for a given sequence of `LocalBlockHash`es.

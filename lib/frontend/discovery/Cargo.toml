@@ -45,11 +45,13 @@ dynamo-decisions = { workspace = true }
 dynamo-protocols = { workspace = true }
 dynamo-tokenizers = { workspace = true }
 futures = { workspace = true }
+indexmap = { workspace = true }
 libc = { workspace = true }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }
 rand = { workspace = true }
 rmp-serde = { workspace = true }
+rustc-hash = "2.1.1"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

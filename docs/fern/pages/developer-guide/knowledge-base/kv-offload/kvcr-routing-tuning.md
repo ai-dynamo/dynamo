@@ -11,7 +11,7 @@ The KV router scores each worker by the prefill work it would have to do. Cached
 |---|---|---|
 | `host_cache_hit_weight` | `0.75` | Prefix blocks the worker holds in host memory |
 | `disk_cache_hit_weight` | `0.25` | Prefix blocks the worker holds on disk |
-| `shared_cache_multiplier` | `0` (`0.5` with `--shared-cache-type hicache`) | Prefix blocks the worker could fetch from a peer through KVCR, and shared-cache hits |
+| `shared_cache_multiplier` | `0` (`0.5` with a `--shared-cache-type` other than `none`) | Prefix blocks the worker could fetch from a peer through KVCR, and shared-cache hits |
 
 `0` ignores those blocks; `1` weights them the same as GPU hits.
 

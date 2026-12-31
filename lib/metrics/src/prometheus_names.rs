@@ -641,6 +641,9 @@ pub mod routing_overhead {
 
     /// Total shared cache failures (query and subscriber failures)
     pub const SHARED_CACHE_ERRORS_TOTAL: &str = "shared_cache_errors_total";
+
+    /// Objects stored in the shared KV cache that the router does not track, because it tracks as many as it can
+    pub const SHARED_CACHE_UNTRACKED_TOTAL: &str = "shared_cache_untracked_total";
 }
 
 /// Router request metrics (component-scoped aggregate histograms + counters)

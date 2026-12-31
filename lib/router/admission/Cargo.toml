@@ -19,6 +19,7 @@ default = []
 testing = []
 
 [dependencies]
+dynamo-error = { workspace = true }
 dynamo-router-protocol = { workspace = true }
 dynamo-session-affinity = { workspace = true }
 dynamo-slot-tracker = { workspace = true }
@@ -28,6 +29,7 @@ async-trait = { workspace = true }
 futures-util = { workspace = true }
 ordered-float = { workspace = true }
 parking_lot = { workspace = true }
+prometheus = { workspace = true }
 rustc-hash = "2.1.1"
 serde = { workspace = true }
 thiserror = { workspace = true }

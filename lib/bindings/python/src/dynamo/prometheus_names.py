@@ -527,6 +527,8 @@ class routing_overhead:
     SHARED_CACHE_QUERY_MS = "overhead_shared_cache_query_ms"
     # Total shared cache failures (query and subscriber failures)
     SHARED_CACHE_ERRORS_TOTAL = "shared_cache_errors_total"
+    # Objects stored in the shared KV cache that the router does not track, because it tracks as many as it can
+    SHARED_CACHE_UNTRACKED_TOTAL = "shared_cache_untracked_total"
 
 
 class task_tracker:

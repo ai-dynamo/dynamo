@@ -204,15 +204,18 @@ Apply a freshness limit and account for unknown requests separately. The budget 
 | `reject_thresholds()` | Router-wide busy thresholds when classification began; `is_configured()` and `has_room()`. |
 | `ingress_at()` | Original router ingress time. |
 | `due_at()` | The classifier's queue deadline, if any. |
+| `expiry_at()` | The classifier's queue expiry, if any. |
 | `sequence_hashes()` | Read-only snapshot of the active-tracking sequence hashes before admission. |
 | `progress().context_tokens()` | Live high-water mark of input plus generated tokens; logical context, not KV occupancy. |
+| `progress().metadata()` | The request's `x-dynamo-meta-*` headers without the prefix, such as a tenant or a service tier, for a classifier whose `required_request_inputs` include `RequestInputs::METADATA`. Dynamo passes on what the caller sent: trust a value only when your gateway sets it and drops the client's own. |
 | `progress().reply_tool_call()` | Whether the reply ended in a tool call (`finish_reason: tool_calls` on any choice). |
 | `progress().reply_single_choice_stop()` | Whether the native chat frontend saw a single-choice `stop` after tool parsing; another finish reason or a later stream error can disqualify it. `None` until a choice finishes. |
 
 | Setter | Effect |
 |---|---|
 | `set_policy_class(name)` | Selects a configured class; an unknown name fails the request. |
-| `set_due_at(instant)` | Sets the queue deadline; it replaces `slo_ttft_ms`, earlier or later. |
+| `set_due_at(instant)` | Sets the queue deadline; it replaces `slo_ttft_ms`, earlier or later. The request is refused then, unless `set_expiry_at` says when. |
+| `set_expiry_at(instant)` | Refuses the request if it is still queued then, without changing its place in the queue. For a wait limit: as a due time, a limit far past the TTFT target would put the request behind every other one. With `set_due_at` as well, that time only orders the request and this one refuses it. A class with controlled delay still refuses it at the time that orders it. |
 | `set_scheduling_cost_tokens(tokens)` | Overrides the queue scheduling cost. |
 | `set_worker_selection_target(worker)` | Sets a soft worker and rank preference, subject to pins and eligibility. |
 | `clear_worker_selection_target()` | Clears that preference. |
@@ -225,6 +228,15 @@ Apply a freshness limit and account for unknown requests separately. The budget 
 - To reject, return a typed `DynamoError`. `ErrorClass::CapacityExhausted` gives HTTP 529, or 429 with `DYN_HTTP_OVERLOAD_STATUS_CODE=429`; `ErrorClass::RateLimited` gives 429.
 - Rows cover every eligible rank, including overloaded ones, in unspecified order. A group only selection supplies, such as `KV_COPY`, reads as `None`. The rows are a snapshot lent for the call; selection takes its own later and can pick another worker.
 - The factory receives a `RequestClassifierContext` with `block_size()` and `workers()`, the registered ranks as `WorkerInfo`, updated as registrations change. `block_size()` can change when a disaggregated prefill worker set is replaced, so read it where you use it, not once in the factory. Each factory-created classifier owns its state, so frontend replicas do not share it.
+- `RequestClassifierParameters::policy_classes()` lists the classes of the policy file with their `slo_ttft_ms` and `slo_itl_ms`, for the root profile and each model's. A classifier that schedules against a target reads it there, so the operator writes it once.
+- `RequestClassifierContext::pool(role)` lists the registered ranks of the model's `Prefill` and `Decode` pools in disaggregated serving, or of its `Aggregated` pool, as `PoolWorker`: the advertised capacity, the context length, the KV blocks in use as the engine last reported, and the block size those counts are in, which can differ between pools. `workers()` covers only the ranks the classifier's own router selects from, which are the prefill workers in disaggregated serving. Each call builds the rows from the router's cached state, so read a pool once per decision.
+- `RequestClassifierContext::forward_passes()` subscribes to what the engines report about each forward pass: requests and tokens scheduled and queued, and how long the pass took. Call it once, in the factory; Dynamo reads the reports only after that call. A worker publishes a pass when its load changed; set [`DYN_FPM_PUBLISH_MODE=full`](../../../../reference/observability/environment-variables.mdx#forward-pass-metrics-publication) on the workers for a classifier that needs every pass. `missed_reports` on a pass counts the reports of that rank that did not arrive before it, and the frontend logs a warning when some are missing. With `DYN_FPM_REQUEST_DETAIL=1` on vLLM workers, `request_detail` also has the prompt tokens computed for each request, by request ID, and the KV loads that requests wait for; it is `None` for other engines.
+- `RequestClassifierContext::metrics()` is a `prometheus::Registry` for the classifier's own metrics. Register them once, in the factory, with the re-exported `prometheus` crate. The frontend serves them at `/metrics` as `dynamo_component_router_plugin_<name>` with `dynamo_namespace`, `dynamo_component` and `model` labels, until the model's router goes away. Give other labels a small, known set of values, never a request, session or tenant ID. In a test, read the registry with `gather()`.
+- `RequestClassifierContext::now()` is the host's time. Read it instead of `Instant::now()`, so that a test can drive it with `plugins::testing::with_clock`.
+
+### Ticks
+
+A classifier that has work no request brings, such as letting a hold expire or sweeping idle state, returns `Some` from `tick_interval`. Dynamo then calls `tick` at least that often, and earlier when `next_wakeup` names an earlier time. It asks `next_wakeup` after each `classify`, `on_event` and `tick`. All of them run under the classifier lock, so keep them short. By default there are no ticks.
 
 ### Sequence Hashes
 
@@ -251,12 +263,16 @@ Each eligible scheduling attempt, including retries, copies `8 * hashes.len()` b
 
 | `ClassifyEvent` | Use |
 |---|---|
-| `Sent` | Record the worker and rank used. |
-| `Responding` | The worker started responding. |
-| `Completed` | Release state; read final context tokens when available. |
-| `Aborted` | Release state after rejection, cancellation or failure. |
+| `Sent` | Record the worker and rank used, and whether they run only the prefill (`disaggregated`). |
+| `PrefillDone` | Disaggregated serving only: the prefill ended; read how many prompt tokens the engine reused, when it says. |
+| `DecodeSent` | Disaggregated serving only: record the decode worker, and its rank when the router chose one. |
+| `Responding` | The first output arrived. |
+| `Completed` | Release state; read the final context tokens and the `finish_reason` when available. |
+| `Aborted` | Release state after rejection, cancellation or failure; `reason` says which. |
 
-In disaggregated serving, an event's `worker` is a prefill worker, including while a decode worker streams the response. The decode worker is not reported, and the `workers` view and a gate's targets are prefill workers. `Sent`, `Responding`, and `Completed` name the prefill worker that received the request. `Aborted` names the prefill worker that was selected, also when dispatch to it failed, and names none when the request failed before selection. No retry is classified again. A retry on a KV-routed prefill hop reports the prefill worker it is sent to. A retry that runs while the decode worker set has no prefill worker set to pair with, or while the prefill hop is not KV-routed, reports no worker of its own, and its final event names the prefill worker of the classified attempt.
+`at()` is when the router saw the transition, on the clock of `ingress_at()`. Events can be delivered late under load, so measure from `at()`: time to first token is `Responding`'s `at()` minus `ingress_at()`. `DecodeSent` and `PrefillDone` come in either order, because some engines start decode before prefill ends; `PrefillDone` then arrives with the first output and carries the earlier time.
+
+In disaggregated serving, an event's `worker` is a prefill worker, including while a decode worker streams the response. Only `DecodeSent` names the decode worker, and the `workers` view and a gate's targets are prefill workers. `Sent`, `Responding`, and `Completed` name the prefill worker that received the request. `Aborted` names the prefill worker that was selected, also when dispatch to it failed, and names none when the request failed before selection. No retry is classified again. A retry on a KV-routed prefill hop reports the prefill worker it is sent to. A retry that runs while the decode worker set has no prefill worker set to pair with, or while the prefill hop is not KV-routed, reports no worker of its own, and its final event names the prefill worker of the classified attempt.
 
 ## Testing Helpers
 
@@ -272,6 +288,7 @@ In disaggregated serving, an event's `worker` is a prefill worker, including whi
 | `SelectionCase::dispatch_head` | Builds the experimental `DispatchHead` a gate sees. |
 | `classify_request`, `classify` | Build a request from length, ID, session and pin, and classify it with no worker rows. |
 | `registered_policy`, `registered_classifier` | Build a registered plugin from YAML parameters, to test that good values load and bad ones fail. |
+| `classifier_from_policy_file` | Build the classifier a whole policy file configures, with the file's classes. |
 
 ## Runtime Configuration
 

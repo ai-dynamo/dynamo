@@ -134,7 +134,7 @@ struct QueuedRequest {
     lifecycle_transfer: Option<Arc<AdmissionLifecycleTransfer>>,
     enqueue_at: Instant,
     /// When the request expires: its explicit deadline, else its class due time when the
-    /// class expires them. It stays fixed through refresh and admission.
+    /// class expires them, or its explicit expiry when that is earlier. It stays fixed through refresh and admission.
     due_at: Option<Instant>,
     /// The request's overlap refresh, for a queue that refreshes after a long wait.
     refresh: RefCell<HeadRefresh>,
@@ -1110,6 +1110,7 @@ impl<
             class_index,
             snapshot,
             due_at: None,
+            expiry_at: None,
             // The final class's budget counts from the original router ingress, so classifier
             // and channel waits spend it; an explicit deadline set later takes precedence.
             class_due_at: self.profile.class(class_index).slo_ttft_due_at(ingress_at),
@@ -1147,6 +1148,7 @@ impl<
             policy_class,
             lane_key,
             due_at,
+            expiry_at,
             scheduling_cost_tokens,
             worker_selection_target,
             // Carried into admission separately from queue placement.
@@ -1193,6 +1195,7 @@ impl<
             metadata.snapshot.scheduling_cost_tokens = cost;
         }
         metadata.due_at = due_at;
+        metadata.expiry_at = expiry_at;
         metadata.lane_key = lane_key;
         Ok(metadata)
     }
@@ -1421,6 +1424,7 @@ mod tests {
             queue_policy: RouterQueuePolicy::Edf,
             quantum,
             slo_ttft_ms: None,
+            slo_itl_ms: None,
             controlled_delay: false,
             busy_thresholds: BusyThresholds::default(),
             request_queue_limit_per_worker: None,
@@ -3143,6 +3147,129 @@ mod tests {
         let stats = queue.class_queue_stats(0).unwrap();
         assert_eq!(stats.received_total, 2);
         assert_eq!(stats.rejected_due_time_passed_total, 1);
+    }
+
+    /// A classifier's wait limit refuses a request at its time, and until then the request keeps
+    /// the place its class budget gives it.
+    #[tokio::test(start_paused = true)]
+    async fn a_classifier_expiry_refuses_a_parked_request_without_reordering_it() {
+        let profile = policy_profile(
+            None,
+            vec![PolicyClassConfig {
+                slo_ttft_ms: NonZeroU32::new(1000),
+                busy_thresholds: BusyThresholds::default()
+                    .with_prefill_busy_threshold_frac(Some(0.0)),
+                ..class("standard", 1)
+            }],
+        );
+        let (queue, slots) = make_queue_with_profile(1, 16, 64, profile);
+        let start = Instant::now();
+        let (active, active_rx) = make_request("active", 64);
+        queue.enqueue(active).await;
+        active_rx.await.unwrap().unwrap();
+
+        let mut receivers = Vec::new();
+        for (request_id, expiry_secs) in [("expires", 5), ("first", 60), ("second", 30)] {
+            let (request, response_rx) = make_request(request_id, 64);
+            let mut classified = queue
+                .build_classify_request(&request, start, WorkerInputs::NONE)
+                .0;
+            let expiry_at = start + Duration::from_secs(expiry_secs);
+            classified.set_expiry_at(expiry_at);
+            assert_eq!(classified.expiry_at(), Some(expiry_at));
+            assert_eq!(classified.due_at(), None);
+            queue
+                .enqueue_admitted_with_block_hashes_and_lease(
+                    request,
+                    None,
+                    None,
+                    None,
+                    Some(classified),
+                    start,
+                )
+                .await;
+            receivers.push(response_rx);
+        }
+        let mut second = receivers.pop().unwrap();
+        let first = receivers.pop().unwrap();
+        assert!(matches!(
+            receivers.pop().unwrap().await.unwrap(),
+            Err(KvSchedulerError::DeadlineExceeded)
+        ));
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert_eq!(queue.pending_count(), 2);
+
+        // "second" expires earlier than "first", which does not move it ahead.
+        slots
+            .mark_prefill_completed(&"active".to_string(), decay_now())
+            .unwrap();
+        slots.free(&"active".to_string(), decay_now()).unwrap();
+        queue.update().await;
+        first.await.unwrap().unwrap();
+        assert!(second.try_recv().is_err());
+    }
+
+    /// With both times set, the due time puts a request ahead of the class's others and does
+    /// not refuse it. The expiry refuses it.
+    #[tokio::test(start_paused = true)]
+    async fn a_due_time_only_orders_a_request_that_also_has_an_expiry() {
+        let profile = policy_profile(
+            None,
+            vec![PolicyClassConfig {
+                queue_policy: RouterQueuePolicy::Wspt,
+                busy_thresholds: BusyThresholds::default()
+                    .with_prefill_busy_threshold_frac(Some(0.0)),
+                ..class("standard", 1)
+            }],
+        );
+        let (queue, slots) = make_queue_with_profile(1, 16, 64, profile);
+        let start = Instant::now();
+        let (active, active_rx) = make_request("active", 64);
+        queue.enqueue(active).await;
+        active_rx.await.unwrap().unwrap();
+
+        let mut receivers = Vec::new();
+        let at = |secs| start + Duration::from_secs(secs);
+        for (request_id, isl, times) in [
+            ("short", 16, None),
+            ("due", 64, Some((1, 60))),
+            ("expires", 64, Some((1, 5))),
+        ] {
+            let (request, response_rx) = make_request(request_id, isl);
+            let mut classified = queue
+                .build_classify_request(&request, start, WorkerInputs::NONE)
+                .0;
+            if let Some((due, expiry)) = times {
+                classified.set_due_at(at(due));
+                classified.set_expiry_at(at(expiry));
+            }
+            queue
+                .enqueue_admitted_with_block_hashes_and_lease(
+                    request,
+                    None,
+                    None,
+                    None,
+                    Some(classified),
+                    start,
+                )
+                .await;
+            receivers.push(response_rx);
+        }
+        let [mut short, due, expires] = <[_; 3]>::try_from(receivers).unwrap();
+        assert!(matches!(
+            expires.await.unwrap(),
+            Err(KvSchedulerError::DeadlineExceeded)
+        ));
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert_eq!(queue.pending_count(), 2, "past its due time, still queued");
+
+        slots
+            .mark_prefill_completed(&"active".to_string(), decay_now())
+            .unwrap();
+        slots.free(&"active".to_string(), decay_now()).unwrap();
+        queue.update().await;
+        due.await.unwrap().unwrap();
+        assert!(short.try_recv().is_err());
     }
 
     #[tokio::test(start_paused = true)]

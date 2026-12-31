@@ -15,7 +15,7 @@
 //! so tier semantics stay aligned across the two surfaces.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::checkpoint_lanes::CheckpointLanes;
 use crate::kv_hints::{KvTransferCandidateSource, KvTransferCandidates};
@@ -26,7 +26,8 @@ use crate::prelude::{
 use crate::{
     CacheOwnerBlockCounts, InlineLowerTierIndexer, KvCacheGroupResidency, KvIndexerMetrics,
     KvRouterError, LowerTierContinuation, LowerTierIndexer, LowerTierMatchDetails, MatchDetails,
-    ThreadPoolIndexer, WireTieredMatchDetails, record_unsupported_residency_event,
+    StoredBlockObserver, ThreadPoolIndexer, WireTieredMatchDetails,
+    record_unsupported_residency_event,
 };
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -45,6 +46,8 @@ pub struct LowerTierIndexers {
     /// Recurrent checkpoint presence by owner and storage tier, with the
     /// lanes that apply its changes.
     checkpoint_lanes: Arc<CheckpointLanes>,
+    /// Told of every stored event, whatever its tier. Set at most once, at router construction.
+    stored_observer: Arc<OnceLock<Arc<dyn StoredBlockObserver>>>,
 }
 
 impl std::fmt::Debug for LowerTierIndexers {
@@ -100,6 +103,26 @@ impl LowerTierIndexers {
                 Arc::new(KvCacheGroupResidency::new()),
                 num_threads,
             )),
+            stored_observer: Arc::default(),
+        }
+    }
+
+    /// Hand every later stored event to `observer`. Only the first observer is kept.
+    pub(crate) fn set_stored_observer(&self, observer: Arc<dyn StoredBlockObserver>) {
+        let _ = self.stored_observer.set(observer);
+    }
+
+    pub(crate) fn observe_stored(&self, event: &RouterEvent) {
+        // An event of one KV cache group names recurrent state, not the tokens of a block.
+        if let Some(observer) = self.stored_observer.get()
+            && event.kv_cache_group.is_none()
+            && let KvCacheEventData::Stored(stored) = &event.event.data
+        {
+            let mut blocks = stored
+                .blocks
+                .iter()
+                .map(|block| (block.tokens_hash, block.block_hash));
+            observer.stored(stored.parent_hash, &mut blocks);
         }
     }
 

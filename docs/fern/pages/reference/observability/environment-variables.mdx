@@ -349,6 +349,13 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   default. Invalid values or a minimum above the maximum log a warning and use both defaults.
 </ParamField>
 
+<ParamField path="DYN_FPM_REQUEST_DETAIL" type="boolean" default="false">
+  vLLM workers add `request_detail` to each frame: the prompt tokens the pass computed for each
+  request, the KV loads that started or finished, and the time the pass ended. It names requests by
+  their request ID. A frame that `on_change` leaves out takes its detail with it, so set
+  `DYN_FPM_PUBLISH_MODE=full` as well for a consumer that follows single requests.
+</ParamField>
+
 ## Forward Pass Metrics tracing
 
 <ParamField path="DYN_FPM_TRACE" type="boolean">

@@ -934,6 +934,7 @@ fn shared_cache_credit_defaults_and_legacy_precedence_apply_to_selection() {
     for (cache_type, legacy, parameters, expected_worker) in [
         ("none", None, "{}", 0),
         ("hicache", None, "{}", 1),
+        ("vllm_mooncake", None, "{}", 1),
         ("hicache", Some(0.0), "{}", 0),
         ("hicache", Some(0.3), "{}", 0),
         ("hicache", Some(0.0), "{shared_cache_multiplier: 0.5}", 1),

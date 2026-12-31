@@ -346,6 +346,9 @@ fn assemble(
             // and the standalone router create RoutingHost, so this covers both.
             let request_metrics =
                 RouterRequestMetrics::from_component(kv_router.client().endpoint.component());
+            if let Some(monitor) = load_context.as_ref().and_then(|context| context.monitor()) {
+                kv_router.attach_load_monitor(monitor);
+            }
             Ok(RoutingHost {
                 inner,
                 policy: RoutingPolicy::Kv(kv_router),

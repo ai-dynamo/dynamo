@@ -1731,7 +1731,7 @@ mod tests {
         assert!(error.contains("expected 'edf', 'fcfs', 'lcfs', or 'wspt'"));
 
         let error = try_config_from_values(&[("DYN_SHARED_CACHE_TYPE", "rdma")]).unwrap_err();
-        assert!(error.contains("expected 'none' or 'hicache'"));
+        assert!(error.contains("expected 'none', 'hicache', or 'vllm_mooncake'"));
 
         let error =
             try_config_from_values(&[("DYN_ROUTER_PREFILL_LOAD_MODEL", "fast")]).unwrap_err();
@@ -1858,7 +1858,7 @@ mod tests {
 
     #[test]
     fn dynamo_env_config_preserves_only_explicit_shared_cache_multipliers() {
-        for cache_type in ["none", "hicache"] {
+        for cache_type in ["none", "hicache", "vllm_mooncake"] {
             let config = config_from_values(&[("DYN_SHARED_CACHE_TYPE", cache_type)]);
             assert_eq!(config.shared_cache_multiplier, None);
             for (value, expected) in [("0", 0.0), ("0.3", 0.3)] {

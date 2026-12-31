@@ -721,6 +721,18 @@ impl KvWorkerMonitor {
         }
     }
 
+    /// The KV blocks in use on a rank, as its engine last reported.
+    pub fn kv_used_blocks(
+        &self,
+        worker: dynamo_router_protocol::worker::WorkerWithDpRank,
+    ) -> Option<u64> {
+        self.worker_load_states
+            .get(&worker.worker_id)?
+            .kv_used_blocks
+            .get(&worker.dp_rank)
+            .copied()
+    }
+
     /// The live thresholds and the switch a KV router flips when its queue takes over
     /// their enforcement.
     #[cfg(test)]

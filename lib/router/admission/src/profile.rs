@@ -72,6 +72,10 @@ pub struct PolicyClassConfig {
     /// deadline by its router ingress plus this budget. Other orders neither sort nor expire
     /// by it.
     pub slo_ttft_ms: Option<NonZeroU32>,
+    /// Inter-token latency target in whole milliseconds, or `None` when the class sets none.
+    /// The queue never reads it: it is there for a request classifier to schedule against, see
+    /// [`PolicyClassTargets`].
+    pub slo_itl_ms: Option<NonZeroU32>,
     /// Controlled delay, EDF classes only: the online router rejects a request still waiting
     /// for admission when its due time passes. That is its explicit deadline, which wins even
     /// when later, else router ingress plus `slo_ttft_ms`. Off by default, when the class
@@ -126,6 +130,17 @@ pub enum AdmissionConfigError {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("unknown policy class {0:?}")]
 pub struct UnknownPolicyClassError(pub String);
+
+/// The service levels of one policy class, as a request classifier reads them: the same targets
+/// the queue orders by, so a classifier needs no copy of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyClassTargets {
+    /// The model whose profile declares the class, or `None` for the file's root profile.
+    pub model: Option<String>,
+    pub name: String,
+    pub slo_ttft_ms: Option<NonZeroU32>,
+    pub slo_itl_ms: Option<NonZeroU32>,
+}
 
 /// One flat set of policy classes, each selected directly by its name.
 #[derive(Debug, Clone, PartialEq)]
@@ -184,6 +199,7 @@ impl PolicyProfile {
             queue_policy: router_queue_policy,
             quantum: 1,
             slo_ttft_ms: None,
+            slo_itl_ms: None,
             controlled_delay: false,
             busy_thresholds: BusyThresholds::default()
                 .with_prefill_busy_threshold_frac(router_queue_threshold),
@@ -216,7 +232,7 @@ impl PolicyProfile {
     /// The same classes with nothing that can hold a request: no busy thresholds
     /// (`decode_busy_threshold_frac` included), no queue limits, no `slo_ttft_ms`, and no
     /// controlled delay. Class names, weights and order are kept, so a request's class still
-    /// resolves.
+    /// resolves, and so is `slo_itl_ms`, which holds nothing.
     pub fn without_queueing(mut self) -> Self {
         for class in &mut self.classes {
             class.busy_thresholds = BusyThresholds::default();
@@ -263,6 +279,7 @@ mod tests {
             queue_policy: RouterQueuePolicy::Edf,
             quantum: 1,
             slo_ttft_ms: None,
+            slo_itl_ms: None,
             controlled_delay: false,
             busy_thresholds: BusyThresholds::default(),
             request_queue_limit_per_worker: None,
@@ -281,6 +298,7 @@ mod tests {
         interactive.raw_isl_token_queue_limit_per_worker = Some(100);
         interactive.cached_token_queue_limit_per_worker = Some(0);
         interactive.slo_ttft_ms = std::num::NonZeroU32::new(500);
+        interactive.slo_itl_ms = NonZeroU32::new(40);
         interactive.controlled_delay = true;
 
         let batch = class("batch");
@@ -304,6 +322,7 @@ mod tests {
                     && class.slo_ttft_ms.is_none()
                     && !class.controlled_delay)
         );
+        assert_eq!(passthrough.class(0).slo_itl_ms, NonZeroU32::new(40));
     }
 
     #[test]

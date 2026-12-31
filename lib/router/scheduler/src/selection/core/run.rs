@@ -828,7 +828,12 @@ impl SelectionCore {
             };
             let started = Instant::now();
             let result = shared_cache
-                .check_blocks(tokens, entry.block_size, prompt.cache_namespace)
+                .check_blocks(
+                    tokens,
+                    entry.block_size,
+                    prompt.cache_namespace,
+                    &normalized.block_hashes,
+                )
                 .instrument(tracing::info_span!("kv_router.shared_cache_check"))
                 .await;
             let elapsed = started.elapsed();

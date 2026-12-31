@@ -41,6 +41,7 @@ fn no_due_metadata(
         class_index,
         snapshot,
         due_at: None,
+        expiry_at: None,
         class_due_at: None,
         arrival_offset_secs,
         lane_key: None,
@@ -118,6 +119,7 @@ fn earliest_due_request_precedes_fcfs_arrival_within_a_class() {
                 class_index: 0,
                 snapshot: QueueSnapshot::new(1, 0),
                 due_at: Some(now + std::time::Duration::from_secs(20)),
+                expiry_at: None,
                 class_due_at: None,
                 arrival_offset_secs: 0.0,
                 lane_key: None,
@@ -135,6 +137,7 @@ fn earliest_due_request_precedes_fcfs_arrival_within_a_class() {
                 class_index: 0,
                 snapshot: QueueSnapshot::new(1, 0),
                 due_at: Some(now + std::time::Duration::from_secs(10)),
+                expiry_at: None,
                 class_due_at: None,
                 arrival_offset_secs: 1.0,
                 lane_key: None,
@@ -178,6 +181,7 @@ fn due_time_order_preserves_sub_millisecond_precision() {
                 class_index: 0,
                 snapshot: QueueSnapshot::new(1, 0),
                 due_at: Some(due_at + std::time::Duration::from_nanos(1)),
+                expiry_at: None,
                 class_due_at: None,
                 arrival_offset_secs: 0.0,
                 lane_key: None,
@@ -195,6 +199,7 @@ fn due_time_order_preserves_sub_millisecond_precision() {
                 class_index: 0,
                 snapshot: QueueSnapshot::new(1, 0),
                 due_at: Some(due_at),
+                expiry_at: None,
                 class_due_at: None,
                 arrival_offset_secs: 1.0,
                 lane_key: None,
@@ -224,6 +229,7 @@ fn deadline_timer_removes_an_expired_blocked_worker_lane() {
                 class_index: 0,
                 snapshot: QueueSnapshot::new(1, 0),
                 due_at: Some(due_at),
+                expiry_at: None,
                 class_due_at: None,
                 arrival_offset_secs: 0.0,
                 lane_key: None,
@@ -268,6 +274,7 @@ fn strict_priority_precedes_earlier_due_request_within_a_class() {
                 class_index: 0,
                 snapshot: QueueSnapshot::new(1, 0),
                 due_at: Some(now + std::time::Duration::from_secs(20)),
+                expiry_at: None,
                 class_due_at: None,
                 arrival_offset_secs: 0.0,
                 lane_key: None,
@@ -285,6 +292,7 @@ fn strict_priority_precedes_earlier_due_request_within_a_class() {
                 class_index: 0,
                 snapshot: QueueSnapshot::new(1, 0),
                 due_at: Some(now + std::time::Duration::from_secs(10)),
+                expiry_at: None,
                 class_due_at: None,
                 arrival_offset_secs: 1.0,
                 lane_key: None,
@@ -327,6 +335,7 @@ fn enqueue_due(
                 class_index: 0,
                 snapshot: QueueSnapshot::new(1, 0),
                 due_at,
+                expiry_at: None,
                 class_due_at,
                 arrival_offset_secs: 0.0,
                 lane_key: None,
@@ -370,6 +379,7 @@ fn edf_orders_by_due_time_then_enqueue_order_and_ignores_priority_modifiers() {
                     class_index: 0,
                     snapshot: QueueSnapshot::new(1, 0),
                     due_at,
+                    expiry_at: None,
                     class_due_at,
                     arrival_offset_secs: 0.0,
                     lane_key: None,
@@ -943,6 +953,7 @@ fn fcfs_and_wspt_do_not_order_by_class_due_times() {
         class_index: 0,
         snapshot: QueueSnapshot::new(tokens, 0),
         due_at,
+        expiry_at: None,
         class_due_at,
         arrival_offset_secs,
         lane_key: None,
@@ -1012,6 +1023,7 @@ fn timed(cost: usize, due_at: Option<Instant>, class_due_at: Option<Instant>) ->
         class_index: 0,
         snapshot: QueueSnapshot::new(cost, 0),
         due_at,
+        expiry_at: None,
         class_due_at,
         arrival_offset_secs: 0.0,
         lane_key: None,
@@ -1047,6 +1059,157 @@ fn drain_all<T>(queue: &mut PolicyQueue<T>) -> Vec<T> {
     std::iter::from_fn(|| queue.pop_next(|_, _, _| true))
         .map(PolicyQueueEntry::into_payload)
         .collect()
+}
+
+/// An explicit expiry refuses a request at its time and leaves its place alone: in an EDF class
+/// it keeps the class due time or goes last, in the other orders the policy score.
+#[test]
+fn an_explicit_expiry_removes_a_request_without_ordering_it() {
+    let now = Instant::now();
+    let at = |s| Some(now + std::time::Duration::from_secs(s));
+    let fcfs =
+        profile("policy_classes:\n  - name: fcfs\n    quantum: 1000\n    queue_policy: fcfs\n");
+    let expiring = |expiry_at, metadata| QueueMetadata {
+        expiry_at,
+        ..metadata
+    };
+
+    for (profile, order) in [
+        (edf_profile(), ["due-5", "class-8", "class-10", "no-due"]),
+        (fcfs, ["due-5", "no-due", "class-10", "class-8"]),
+    ] {
+        let mut queue = PolicyQueue::with_class_budget_expiry(&profile);
+        push(
+            &mut queue,
+            expiring(at(600), timed(1, None, None)),
+            "no-due",
+        );
+        push(&mut queue, timed(1, None, at(10)), "class-10");
+        push(
+            &mut queue,
+            expiring(at(600), timed(1, None, at(8))),
+            "class-8",
+        );
+        push(
+            &mut queue,
+            expiring(at(300), timed(1, None, at(9))),
+            "gone-300",
+        );
+        // With both times, the due time orders the request and the expiry refuses it.
+        push(
+            &mut queue,
+            expiring(at(200), timed(1, at(400), None)),
+            "gone-200",
+        );
+        push(
+            &mut queue,
+            expiring(at(900), timed(1, at(5), None)),
+            "due-5",
+        );
+        queue.assert_indexes_match_entries();
+        assert_eq!(queue.next_expiry(), at(200));
+
+        assert_eq!(
+            take_expired_payloads(&mut queue, 0, at(199).unwrap()),
+            [""; 0]
+        );
+        let mut expired = take_expired_payloads(&mut queue, 0, at(300).unwrap());
+        expired.sort_unstable();
+        assert_eq!(expired, ["gone-200", "gone-300"]);
+        queue.assert_indexes_match_entries();
+        assert_eq!(queue.next_expiry(), at(600));
+        assert_eq!(drain_all(&mut queue), order);
+        queue.assert_indexes_match_entries();
+        assert_eq!(queue.due_entry_count(0), 0);
+    }
+}
+
+/// A request with only one of the two times: a due time orders it and refuses it, an expiry only
+/// refuses it. In a class with head expiry the class due time applies beside an expiry.
+#[test]
+fn a_due_time_or_an_expiry_alone_keeps_its_own_meaning() {
+    let now = Instant::now();
+    let at = |s| Some(now + std::time::Duration::from_secs(s));
+    let fcfs =
+        profile("policy_classes:\n  - name: fcfs\n    quantum: 1000\n    queue_policy: fcfs\n");
+    for (profile, head_expiry) in [
+        (edf_profile(), false),
+        (fcfs, false),
+        (controlled_delay_profile(), true),
+    ] {
+        let mut queue = PolicyQueue::with_class_budget_expiry(&profile);
+        let due_alone = timed(1, at(50), at(10));
+        let expiry_alone = QueueMetadata {
+            expiry_at: at(40),
+            ..timed(1, None, None)
+        };
+        let expiry_and_class_due = QueueMetadata {
+            expiry_at: at(40),
+            ..timed(1, None, at(10))
+        };
+        assert_eq!(queue.enforced_due_at(&due_alone), at(50));
+        assert_eq!(queue.enforced_due_at(&expiry_alone), at(40));
+        assert_eq!(
+            queue.enforced_due_at(&expiry_and_class_due),
+            if head_expiry { at(10) } else { at(40) }
+        );
+
+        push(&mut queue, expiry_alone, "expiry-40");
+        push(&mut queue, due_alone, "due-50");
+        queue.assert_indexes_match_entries();
+        assert_eq!(
+            take_expired_payloads(&mut queue, 0, at(39).unwrap()),
+            [""; 0]
+        );
+        assert_eq!(
+            take_expired_payloads(&mut queue, 0, at(40).unwrap()),
+            ["expiry-40"]
+        );
+        assert_eq!(
+            take_expired_payloads(&mut queue, 0, at(50).unwrap()),
+            ["due-50"]
+        );
+
+        push(&mut queue, expiry_alone, "expiry-40");
+        push(&mut queue, due_alone, "due-50");
+        assert_eq!(drain_all(&mut queue), ["due-50", "expiry-40"]);
+        queue.assert_indexes_match_entries();
+    }
+}
+
+/// A class with head expiry expires its due times at the lane roots and an explicit expiry
+/// from anywhere in a lane.
+#[test]
+fn an_explicit_expiry_applies_beside_controlled_delay() {
+    let now = Instant::now();
+    let at = |s| Some(now + std::time::Duration::from_secs(s));
+    let metadata = |expiry_at, class_due_at| QueueMetadata {
+        expiry_at,
+        ..timed(1, None, class_due_at)
+    };
+    let mut queue = PolicyQueue::with_class_budget_expiry(&controlled_delay_profile());
+    assert_eq!(queue.enforced_due_at(&metadata(at(9), at(1))), at(1));
+    assert_eq!(queue.enforced_due_at(&metadata(at(1), at(9))), at(1));
+
+    push(&mut queue, metadata(None, at(10)), "root-10");
+    push(&mut queue, metadata(at(5), at(20)), "behind-5");
+    push(&mut queue, metadata(at(90), at(15)), "class-15");
+    push(&mut queue, metadata(at(40), at(30)), "kept");
+    queue.assert_indexes_match_entries();
+    assert_eq!(queue.next_expiry(), at(5));
+    assert_eq!(
+        take_expired_payloads(&mut queue, 0, at(5).unwrap()),
+        ["behind-5"]
+    );
+    queue.assert_indexes_match_entries();
+    assert_eq!(queue.next_expiry(), at(10));
+    assert_eq!(
+        take_expired_payloads(&mut queue, 0, at(15).unwrap()),
+        ["root-10", "class-15"]
+    );
+    queue.assert_indexes_match_entries();
+    assert_eq!(drain_all(&mut queue), ["kept"]);
+    queue.assert_indexes_match_entries();
 }
 
 #[test]

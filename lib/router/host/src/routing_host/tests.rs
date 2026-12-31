@@ -88,13 +88,13 @@ fn classify_response_item_separates_terminal_failures_from_healthy_frames() {
     output.finish_reason = Some(FinishReason::Error("decode failed".to_string()));
     assert!(matches!(
         outcome(&output),
-        ResponseItemOutcome::DrainableTerminal
+        ResponseItemOutcome::DrainableTerminal(AbortReason::Error)
     ));
 
     output.finish_reason = Some(FinishReason::Cancelled);
     assert!(matches!(
         outcome(&output),
-        ResponseItemOutcome::DrainableTerminal
+        ResponseItemOutcome::DrainableTerminal(AbortReason::Cancelled)
     ));
 
     output.finish_reason = Some(FinishReason::Length);
@@ -6842,6 +6842,7 @@ async fn check_classifier_token_inputs(multimodal: bool, worker_expands: bool) {
             RequestInputs::PROMPT_TOKENS
                 | RequestInputs::OUTPUT_TOKENS
                 | RequestInputs::MM_ROUTING_INFO
+                | RequestInputs::METADATA
         }
 
         fn classify(
@@ -6854,6 +6855,7 @@ async fn check_classifier_token_inputs(multimodal: bool, worker_expands: bool) {
                 Some(self.expected_prompt.as_slice()),
                 "prompt tokens must be available during classify()"
             );
+            assert_eq!(request.progress().metadata()["tenant"], "acme");
             *self.progress.lock().unwrap() = Some(request.progress().clone());
             Ok(request)
         }
@@ -6886,7 +6888,11 @@ async fn check_classifier_token_inputs(multimodal: bool, worker_expands: bool) {
             }],
         })],
     });
-    let ctx = Context::new(content);
+    let ctx = Context::with_id_and_metadata(
+        content,
+        uuid::Uuid::new_v4().to_string(),
+        [("tenant".to_owned(), "acme".to_owned())].into(),
+    );
 
     let (mut selected, _) = host
         .select_with_affinity(&ctx, RequestPhase::Decode, false, &CleanupBudget::default())

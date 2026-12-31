@@ -149,10 +149,12 @@ from vllm.v1.request import Request, RequestStatus
 from dynamo.common.forward_pass_metrics import (
     ForwardPassMetrics,
     QueuedRequestMetrics,
+    RequestDetail,
     ScheduledRequestMetrics,
     WelfordAccumulator,
     encode,
 )
+from dynamo.common.utils.env import env_bool
 from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.vllm.benchmark_additional_config import get_benchmark_config
 from dynamo.vllm.benchmark_points import (
@@ -170,6 +172,7 @@ from dynamo.vllm.benchmark_points import (
 from dynamo.vllm.kv_groups import kv_group_is_state as _kv_group_is_state
 from dynamo.vllm.kv_groups import kv_group_specs as _kv_group_specs
 from dynamo.vllm.kv_groups import kv_spec_is_state as _kv_spec_is_state
+from dynamo.vllm.request_detail import ENV_FPM_REQUEST_DETAIL, RequestDetailTracker
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -2708,6 +2711,8 @@ _HAS_V1_RESUME_FIELDS = (
 
 class InstrumentedScheduler(AsyncScheduler):
     running: list[Request]
+    # Set when this worker publishes per-request detail.
+    _request_detail: RequestDetailTracker | None = None
 
     def __init__(
         self,
@@ -2742,6 +2747,8 @@ class InstrumentedScheduler(AsyncScheduler):
         self._last_update_time: float = 0.0
         self._bench_last_output_arrival: float = 0.0
         self._prompt_len_per_req: dict[str, int] = {}
+        if env_bool(ENV_FPM_REQUEST_DETAIL):
+            self._request_detail = RequestDetailTracker()
         self._bench_active: bool = False
         self._bench_phase: _BenchPhase = _BenchPhase.IDLE
         self._bench_synchronizer: _BenchmarkSynchronizer | None = None
@@ -2996,6 +3003,11 @@ class InstrumentedScheduler(AsyncScheduler):
         result = super().update_from_output(scheduler_output, model_runner_output)
         if not self._bench_active:
             self._inflight_outputs.pop(id(scheduler_output), None)
+        request_detail = (
+            self._extract_request_detail(scheduler_output)
+            if self._request_detail is not None and not self._bench_active
+            else None
+        )
 
         if scheduler_output.total_num_scheduled_tokens > 0:
             t_sched = self._schedule_times.popleft() if self._schedule_times else 0.0
@@ -3044,6 +3056,7 @@ class InstrumentedScheduler(AsyncScheduler):
                 queued,
                 wall_time,
                 scheduled=scheduled,
+                request_detail=request_detail,
             )
             benchmark_sample = None
             if self._bench_active:
@@ -3111,6 +3124,7 @@ class InstrumentedScheduler(AsyncScheduler):
         queued: QueuedRequestMetrics | None,
         wall_time: float,
         scheduled: ScheduledRequestMetrics | None = None,
+        request_detail: RequestDetail | None = None,
     ) -> ForwardPassMetrics:
         return ForwardPassMetrics(
             worker_id=self._fpm_worker_id,
@@ -3120,7 +3134,21 @@ class InstrumentedScheduler(AsyncScheduler):
                 scheduled if scheduled is not None else self._extract_scheduled(output)
             ),
             queued_requests=queued or QueuedRequestMetrics(),
+            request_detail=request_detail,
         )
+
+    def _extract_request_detail(self, output: SchedulerOutput) -> RequestDetail | None:
+        """Follow the KV loads; the detail of the pass if ``output`` computed one."""
+        assert self._request_detail is not None
+        now = time.time()
+        self._request_detail.observe_loads(
+            chain.from_iterable(self._waiting_queues()),
+            self.finished_recving_kv_req_ids,
+            now,
+        )
+        if output.total_num_scheduled_tokens == 0:
+            return None
+        return self._request_detail.take(output, now)
 
     def _iteration_wall_time(
         self,
@@ -3224,10 +3252,7 @@ class InstrumentedScheduler(AsyncScheduler):
             return scheduled.num_prefill_requests > 0
         return scheduled.num_decode_requests > 0
 
-    def _compute_queued(self) -> QueuedRequestMetrics:
-        """Classify requests across vLLM's waiting queues by their next work."""
-        prefill = WelfordAccumulator()
-        decode_kv = WelfordAccumulator()
+    def _waiting_queues(self) -> tuple[Iterable[Request], ...]:
         waiting_queues: tuple[Iterable[Request], ...] = (
             self.waiting,
             self.kv_holding_waiting,
@@ -3236,7 +3261,13 @@ class InstrumentedScheduler(AsyncScheduler):
         # queue; remove the check once they ship 0.34.
         if hasattr(self, "async_kv_waiting"):
             waiting_queues += (self.async_kv_waiting,)
-        for request in chain.from_iterable(waiting_queues):
+        return waiting_queues
+
+    def _compute_queued(self) -> QueuedRequestMetrics:
+        """Classify requests across vLLM's waiting queues by their next work."""
+        prefill = WelfordAccumulator()
+        decode_kv = WelfordAccumulator()
+        for request in chain.from_iterable(self._waiting_queues()):
             if request.status in (
                 RequestStatus.PREEMPTED,
                 RequestStatus.WAITING_FOR_REMOTE_KVS,

@@ -171,6 +171,7 @@ impl PrefillRouter {
     ) -> Arc<Self> {
         Arc::new(Self {
             binding: arc_swap::ArcSwapOption::empty(),
+            binding_changes: watch::channel(()).0,
             handoff_needs_prefill: std::sync::atomic::AtomicBool::new(false),
             target: parking_lot::Mutex::new(None),
             target_tx: None,
@@ -180,7 +181,7 @@ impl PrefillRouter {
             admission_configured: false,
             queueing_configured: false,
             classifier_runtime: Arc::new(std::sync::OnceLock::new()),
-            classifier_workers: Arc::new(parking_lot::RwLock::new(None)),
+            classifier_pools: Arc::default(),
             provider,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             decode_router_mode,
@@ -320,6 +321,7 @@ impl PrefillRouter {
 
         let router = Arc::new(Self {
             binding: arc_swap::ArcSwapOption::empty(),
+            binding_changes: watch::channel(()).0,
             handoff_needs_prefill: std::sync::atomic::AtomicBool::new(false),
             target: parking_lot::Mutex::new(None),
             target_tx: Some(target_tx),
@@ -329,7 +331,7 @@ impl PrefillRouter {
             admission_configured,
             queueing_configured,
             classifier_runtime: Arc::new(std::sync::OnceLock::new()),
-            classifier_workers: Arc::new(parking_lot::RwLock::new(None)),
+            classifier_pools: Arc::default(),
             provider: provider.clone(),
             cancel_token: cancel_token.clone(),
             decode_router_mode,
@@ -542,16 +544,26 @@ impl PrefillRouter {
                         (Arc::clone(cell), Arc::clone(runtime))
                     } else {
                         let cell = Arc::new(std::sync::atomic::AtomicU32::new(block_size));
-                        let workers_slot = Arc::clone(&context.classifier_workers);
-                        let classifier_ctx = dynamo_admission::host::request_classifier_context(
-                            Arc::clone(&cell),
-                            move || {
-                                let guard = workers_slot.read();
-                                let Some(watch) = guard.as_ref() else {
-                                    return Vec::new();
-                                };
-                                crate::KvRouter::worker_infos_from_configs(&watch.borrow())
-                            },
+                        let own_pool = Arc::clone(&context.classifier_pools);
+                        let pools = Arc::clone(&context.classifier_pools);
+                        let passes = context.classifier_pools.forward_passes.clone();
+                        let classifier_ctx = dynamo_admission::host::with_pools(
+                            dynamo_admission::host::request_classifier_context(
+                                Arc::clone(&cell),
+                                move || own_pool.prefill_infos(),
+                            ),
+                            move |role| pools.read(role),
+                        );
+                        let classifier_ctx = dynamo_admission::host::with_forward_passes(
+                            classifier_ctx,
+                            move || passes.subscribe(),
+                        );
+                        let classifier_ctx = dynamo_admission::host::with_metrics(
+                            classifier_ctx,
+                            context.classifier_pools.metrics.registry(
+                                kv_chooser.client.endpoint.component(),
+                                &context.model_name,
+                            ),
                         );
                         let runtime = plugins
                             .build_request_classifier_runtime(
@@ -567,7 +579,7 @@ impl PrefillRouter {
                     block_size,
                     block_size_cell,
                     runtime,
-                    kv_chooser.workers_with_configs.clone(),
+                    kv_chooser.pool_source(),
                 ));
                 owns_request_classifier = true;
             }
@@ -620,9 +632,13 @@ impl PrefillRouter {
             )
         };
 
-        if let Some((block_size, block_size_cell, runtime, workers)) = pending_classifier_commit {
+        if let Some((block_size, block_size_cell, runtime, pool)) = pending_classifier_commit {
             block_size_cell.store(block_size, Ordering::Release);
-            *context.classifier_workers.write() = Some(workers);
+            *context.classifier_pools.prefill.write() = Some(pool);
+            context
+                .classifier_pools
+                .forward_passes
+                .add_pool(router.endpoint().clone(), load_context.cancellation_token());
             // One task builds a router's bindings, so the first commit sets the runtime and
             // every later one finds its own.
             let _ = context.classifier_runtime.set((block_size_cell, runtime));
@@ -736,7 +752,7 @@ impl PrefillRouter {
                 admission_configured: router_ref.admission_configured,
                 queueing_configured: router_ref.queueing_configured,
                 classifier_runtime: router_ref.classifier_runtime.clone(),
-                classifier_workers: router_ref.classifier_workers.clone(),
+                classifier_pools: router_ref.classifier_pools.clone(),
                 prefill_load_estimator: router_ref.prefill_load_estimator.clone(),
                 session_affinity_ttl: router_ref.session_affinity_ttl,
                 session_affinity_mode: router_ref.session_affinity_mode,
@@ -803,6 +819,7 @@ impl PrefillRouter {
                         .lifecycle
                         .store(PrefillLifecycleState::Active as u8, Ordering::Release);
                     drop(current_target);
+                    router_ref.binding_changes.send_replace(());
                     tracing::info!(
                         model_name = %router_ref.model_name,
                         namespace = %router_ref.namespace,
@@ -851,13 +868,20 @@ impl PrefillRouter {
                 .store(requires_encoder_result(&target.card), Ordering::Release);
         }
         *current = target_id.clone();
-        if target.is_none() && self.admission_configured {
+        if target.is_none() && self.configures_request_classifier() {
             tracing::warn!(
                 model_name = %self.model_name,
                 namespace = %self.namespace,
-                "Prefill target removed while a request classifier or request queueing is \
-                 configured: requests pass through to decode, which neither classifies nor \
-                 queues them, until a prefill target is set"
+                "Prefill target removed while a request classifier is configured: new requests \
+                 are refused until a prefill target is set, because only the prefill hop \
+                 classifies them"
+            );
+        } else if target.is_none() && self.admission_configured {
+            tracing::warn!(
+                model_name = %self.model_name,
+                namespace = %self.namespace,
+                "Prefill target removed while request queueing is configured: requests pass \
+                 through to decode, which does not queue them, until a prefill target is set"
             );
         }
         let reuses_binding = target_id.is_some()
@@ -874,6 +898,7 @@ impl PrefillRouter {
             PrefillLifecycleState::Pending
         };
         self.lifecycle.store(lifecycle as u8, Ordering::Release);
+        self.binding_changes.send_replace(());
         if let Some(target_tx) = &self.target_tx {
             target_tx.send_replace(target);
         }
@@ -990,10 +1015,12 @@ mod tests {
     use super::*;
     use crate::prefill_router::{PrefillRouterLifecycle, provider::TestEndpointProvider};
     use crate::worker_set_target::CommittedWorkerSetTarget;
+    use dynamo_admission::{DispatchDecision, DispatchGate, DispatchHead, DispatchRecheck};
     use dynamo_frontend_protocols::worker::llm_backend::{
         FinishReason, LLMEngineOutput, PreprocessedRequest,
     };
     use dynamo_kv_router::config::KvRouterConfig;
+    use dynamo_kv_router::plugins::request_classifier::RequestClassifierFactory;
     use dynamo_model_card::local_model::runtime_config::{
         DisaggregatedEndpoint, ModelRuntimeConfig,
     };
@@ -1435,6 +1462,30 @@ mod tests {
         };
         let retired_classifier = classifier_runtime(&router.binding().unwrap());
         assert_eq!(classifier_block_size(), Some(64));
+        use dynamo_router_protocol::worker_type::WorkerType;
+        // Each worker the classifier sees in `role`'s pool, with its block size.
+        let pool = |role| {
+            let context = classifier_context.lock().clone().unwrap();
+            let mut pool: Vec<_> = context
+                .pool(role)
+                .iter()
+                .map(|worker| (worker.info().worker().worker_id, worker.block_size()))
+                .collect();
+            pool.sort_unstable();
+            pool
+        };
+        let with_block_size = |size| {
+            let mut pool: Vec<_> = ids.iter().map(|&id| (id, Some(size))).collect();
+            pool.sort_unstable();
+            pool
+        };
+        assert!(router.configures_request_classifier());
+        assert_eq!(pool(WorkerType::Prefill), with_block_size(64));
+        assert_eq!(pool(WorkerType::Aggregated), []);
+        assert_eq!(pool(WorkerType::Decode), []);
+        // Any KV host stands in for the decode host.
+        router.attach_decode_pool(&router.binding().unwrap().router, None);
+        assert_eq!(pool(WorkerType::Decode), with_block_size(64));
         assert_eq!(
             router.available_worker_ids_for(&group_id, &endpoint.id()),
             Some(HashSet::from([ids[0]]))
@@ -1555,6 +1606,9 @@ mod tests {
         assert_eq!(classifiers_built.load(Ordering::Relaxed), 1);
         // The one classifier reads the block size of the binding that serves now.
         assert_eq!(classifier_block_size(), Some(32));
+        // So does its view of the prefill pool. The decode pool did not change.
+        assert_eq!(pool(WorkerType::Prefill), with_block_size(32));
+        assert_eq!(pool(WorkerType::Decode), with_block_size(64));
         assert_eq!(
             router
                 .binding()
@@ -2334,6 +2388,8 @@ mod tests {
         async fn on_event(&mut self, event: ClassifyEvent) {
             let _ = self.0.send(match event {
                 ClassifyEvent::Sent { .. } => "sent",
+                ClassifyEvent::DecodeSent { .. } => "decode_sent",
+                ClassifyEvent::PrefillDone { .. } => "prefill_done",
                 ClassifyEvent::Responding { .. } => "responding",
                 ClassifyEvent::Completed { .. } => "completed",
                 ClassifyEvent::Aborted { .. } => "aborted",
@@ -2641,11 +2697,17 @@ mod tests {
             ),
         }
         if classifier != ClassifierOn::Neither {
-            let mut expected = vec!["classify", "sent"];
+            // Only the prefill hop reports the two legs of an attempt.
+            let (sent, responding): (&[_], &[_]) = if classifier == ClassifierOn::Prefill {
+                (&["sent", "decode_sent"], &["prefill_done", "responding"])
+            } else {
+                (&["sent"], &["responding"])
+            };
+            let mut expected = [&["classify"], sent].concat();
             if !decode_tokens.is_empty() {
-                expected.push("responding");
+                expected.extend(responding);
             }
-            expected.extend(["sent", "responding", "completed"]);
+            expected.extend([sent, responding, &["completed"]].concat());
             let events = tokio::time::timeout(Duration::from_secs(5), async {
                 let mut events = Vec::new();
                 while let Some(event) = seen.recv().await {
@@ -2893,5 +2955,292 @@ mod tests {
 
         worker.shutdown().await.unwrap();
         runtime.shutdown();
+    }
+
+    /// Input length of the request that [`HoldingClassifier`]'s gate holds.
+    const HELD_LEN: usize = 77;
+
+    /// Holds requests of [`HELD_LEN`] tokens in the router queue until it is opened.
+    #[derive(Default)]
+    struct HoldGate {
+        open: std::sync::atomic::AtomicBool,
+        recheck: std::sync::OnceLock<DispatchRecheck>,
+    }
+
+    impl HoldGate {
+        fn open(&self) {
+            self.open.store(true, Ordering::Release);
+            self.recheck.get().expect("gate is attached").notify();
+        }
+    }
+
+    impl DispatchGate for HoldGate {
+        fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
+            if head.info().isl_tokens() == HELD_LEN && !self.open.load(Ordering::Acquire) {
+                DispatchDecision::Hold { until: None }
+            } else {
+                DispatchDecision::Go {
+                    target: None,
+                    backend_priority: None,
+                }
+            }
+        }
+
+        fn attach(&self, recheck: DispatchRecheck) {
+            let _ = self.recheck.set(recheck);
+        }
+    }
+
+    struct HoldingClassifier {
+        gate: Arc<HoldGate>,
+        held_classified: Arc<AtomicUsize>,
+    }
+
+    impl RequestClassifier for HoldingClassifier {
+        fn classify(
+            &mut self,
+            mut request: ClassifyRequest,
+            _workers: dynamo_kv_router::plugins::worker_selection::WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+            // A lane of its own, so that it holds no other request.
+            if request.info().isl_tokens() == HELD_LEN {
+                self.held_classified.fetch_add(1, Ordering::Relaxed);
+                request.set_lane_key("held");
+            }
+            Ok(request)
+        }
+
+        fn dispatch_gate(&self) -> Option<Arc<dyn DispatchGate>> {
+            Some(self.gate.clone())
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_request_queued_for_a_replaced_prefill_target_moves_to_the_new_one() {
+        // The request-plane server is process-global, but other Tokio tests
+        // destroy the runtime that owns its accept loop.
+        const TEST: &str = concat!(
+            module_path!(),
+            "::a_request_queued_for_a_replaced_prefill_target_moves_to_the_new_one"
+        );
+        let test_name = TEST.split_once("::").unwrap().1;
+        if std::env::var("DYNAMO_ROUTING_HOP_TEST").as_deref() != Ok(test_name) {
+            let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", test_name, "--nocapture"])
+                .env("DYNAMO_ROUTING_HOP_TEST", test_name)
+                // The debug routing future exceeds libtest's default 2 MiB stack.
+                .env("RUST_MIN_STACK", (4 * 1024 * 1024).to_string())
+                .env("DYN_TCP_RPC_HOST", "127.0.0.1")
+                .env("DYN_TCP_RPC_PORT", "0")
+                .env("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")
+                .env("DYN_TCP_RESPONSE_STREAM_PORT", "0")
+                .kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(60), child.output())
+                .await
+                .expect("prefill subprocess must finish within its deadline")
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let runtime = Runtime::from_current().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let config = || DistributedConfig {
+            discovery_backend: DiscoveryBackend::KvStore(kv::Selector::File(store.path().into())),
+            nats_config: None,
+            request_plane: RequestPlaneMode::Tcp,
+            response_plane: None,
+            event_transport_kind: EventTransportKind::Zmq,
+        };
+        let namespace = format!("prefill-replaced-{}", uuid::Uuid::new_v4());
+        let mut kv_card = card(Some(RouterConfig::new(
+            RouterMode::KV,
+            KvRouterConfig {
+                use_kv_events: false,
+                ..Default::default()
+            },
+        )));
+        kv_card.kv_cache_block_size = 16;
+        let mut workers = Vec::new();
+        for marker in 0..2 {
+            let drt = DistributedRuntime::new(runtime.clone(), config())
+                .await
+                .unwrap();
+            let endpoint = drt
+                .namespace(namespace.clone())
+                .unwrap()
+                .component("workers")
+                .unwrap()
+                .endpoint("prefill");
+            let worker = endpoint
+                .endpoint_builder()
+                .handler(Ingress::for_engine(Arc::new(PrefillWorker(marker, None))).unwrap())
+                .start_with_registration()
+                .await
+                .unwrap();
+            let model = DiscoverySpec::from_model(
+                namespace.clone(),
+                "workers".into(),
+                "prefill".into(),
+                &kv_card,
+            );
+            drt.discovery().register(model.unwrap()).await.unwrap();
+            workers.push((worker, drt));
+        }
+        let drt = DistributedRuntime::new(runtime.clone(), config())
+            .await
+            .unwrap();
+        let endpoint = drt
+            .namespace(namespace.clone())
+            .unwrap()
+            .component("workers")
+            .unwrap()
+            .endpoint("prefill");
+        let client = endpoint.client().await.unwrap();
+        let mut instances = client.instance_source.as_ref().clone();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            instances.wait_for(|instances| instances.len() == 2),
+        )
+        .await
+        .expect("both prefill workers must be discovered")
+        .unwrap();
+        // Each target admits a pool of one worker.
+        let admissions: Vec<_> = workers
+            .iter()
+            .map(|(worker, _)| watch::channel(vec![worker.instance().id()]))
+            .collect();
+        let target = |pool: usize| {
+            WorkerSetTarget::Committed(CommittedWorkerSetTarget {
+                endpoint: endpoint.clone(),
+                group: endpoint.id().to_string(),
+                generation: pool as u64,
+                card: Arc::new(kv_card.clone()),
+                admitted_ids: admissions[pool].1.clone(),
+                excludes_images: false,
+            })
+        };
+
+        let gate = Arc::new(HoldGate::default());
+        let held_classified = Arc::new(AtomicUsize::new(0));
+        let factory: RequestClassifierFactory = Arc::new({
+            let (gate, held_classified) = (gate.clone(), held_classified.clone());
+            move |_| {
+                Box::new(HoldingClassifier {
+                    gate: gate.clone(),
+                    held_classified: held_classified.clone(),
+                })
+            }
+        });
+        let router = PrefillRouter::new_with_plugins(
+            None,
+            Arc::new(TestEndpointProvider::default()),
+            RouterMode::RoundRobin,
+            false,
+            16,
+            None,
+            crate::plugins::RouterPluginBuilder::new(
+                dynamo_kv_router::plugins::host::RouterPlugins::default()
+                    .with_request_classifier(factory),
+            ),
+            None,
+            None,
+            SessionAffinityMode::Hard,
+            "test-model".into(),
+            namespace,
+            LoadThresholdHandle::new(Default::default()),
+            drt.child_token(),
+            None,
+        );
+        let queued = |binding: &PrefillBinding| {
+            binding
+                .router
+                .kv_router_if_enabled()
+                .unwrap()
+                .pending_count()
+        };
+        let hold_one = || {
+            let router = router.clone();
+            tokio::spawn(async move {
+                let mut held = request();
+                held.token_ids = vec![1; HELD_LEN].into();
+                let mut response = router
+                    .generate(SingleIn::new(held), Arc::new(PrefillWorker(99, None)))
+                    .await?;
+                let worker = response.next().await.unwrap().data.unwrap().token_ids[0];
+                while response.next().await.is_some() {}
+                anyhow::Ok(worker)
+            })
+        };
+
+        router.set_target(Some(target(0)));
+        await_activation(&router, 0).await;
+        let first = router.binding().unwrap();
+
+        let held = hold_one();
+        wait_until("the first pool's queue holds the request", || {
+            queued(&first) == 1
+        })
+        .await;
+        router.set_target(None);
+        let error = tokio::time::timeout(Duration::from_secs(5), held)
+            .await
+            .expect("no pool can serve the request")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            match_error_chain(error.as_ref(), &[ErrorType::WorkerUnavailable], &[]),
+            "{error}"
+        );
+        wait_until("the request leaves the queue", || queued(&first) == 0).await;
+
+        router.set_target(Some(target(0)));
+        let held = hold_one();
+        wait_until("the first pool's queue holds the request", || {
+            queued(&first) == 1
+        })
+        .await;
+        admissions[0].0.send_replace(vec![]);
+        router.set_target(Some(target(1)));
+        await_activation(&router, 1).await;
+        let second = router.binding().unwrap();
+        wait_until("the request moves to the second pool's queue", || {
+            (queued(&first), queued(&second)) == (0, 1)
+        })
+        .await;
+        gate.open();
+        let worker = tokio::time::timeout(Duration::from_secs(5), held)
+            .await
+            .expect("the open gate lets the request go")
+            .unwrap()
+            .unwrap();
+        assert_eq!(worker, 1);
+        assert_eq!(
+            held_classified.load(Ordering::Relaxed),
+            2,
+            "each request is classified once"
+        );
+
+        drop((first, second, router));
+        for (worker, _) in workers {
+            worker.shutdown().await.unwrap();
+        }
+        runtime.shutdown();
+    }
+
+    async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting until {what}"));
     }
 }

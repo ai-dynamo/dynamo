@@ -343,7 +343,7 @@ Configure scoring through [default policy parameters](../../developer-guide/know
 <ParamField path="--shared-cache-type" type="string" default="none">
   **Experimental.** External shared KV-cache implementation.
 
-  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>none</Badge> <Badge intent="note" minimal>hicache</Badge></span>
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>none</Badge> <Badge intent="note" minimal>hicache</Badge> <Badge intent="note" minimal>vllm_mooncake</Badge></span>
 
   Environment variable: `DYN_SHARED_CACHE_TYPE`
 </ParamField>
@@ -756,6 +756,7 @@ The `router` section's values override the matching flags and environment variab
 | `quantum` | yes | Positive integer DRR share, in uncached input tokens. |
 | `queue_policy` | no | `edf` (default), `fcfs` or `wspt`. |
 | `slo_ttft_ms` | no | TTFT budget in whole milliseconds, `1` to `4294967295`; `0` is rejected. |
+| `slo_itl_ms` | no | Inter-token latency target in whole milliseconds, same range. For a request classifier to read; the router's own queue does not use it. |
 | `controlled_delay` | no | `edf` only, default `false`. Rejects a waiting request when its due time passes; `true` with another policy fails startup. |
 | `prefill_busy_threshold_frac` | no | A worker is busy when its active prefill tokens exceed this fraction of `max_num_batched_tokens`. |
 | `decode_busy_threshold_frac` | no | A worker is busy when its active requests' KV blocks exceed this fraction of `total_kv_blocks`. Not enforced in disaggregated serving, where the frontend logs a warning when a policy sets it. |
@@ -774,7 +775,7 @@ The `router` section's values override the matching flags and environment variab
 - A class queues only when it has a busy threshold and every eligible worker is busy, or when a dispatch gate holds the request. Absolute and fractional thresholds combine with OR.
 - The queue key is `(strict_priority, due_at, policy_key)`, where `due_at` is only a classifier's explicit deadline, so a higher strict tier always wins. For `fcfs` and `wspt`, `nvext.agent_hints.strict_priority` selects the tier and `nvext.agent_hints.priority` adjusts order within the policy. `edf` ignores both. The soft `priority` can still affect a backend engine with priority scheduling on.
 - The TTFT budget counts from router ingress and bounds only the wait for admission. It does not limit an admitted request or predict its TTFT.
-- Expired requests count in `dynamo_frontend_router_admission_rejected_total` with `reason="due_time_passed"`. In every class, a classifier's explicit deadline expires a waiting request.
+- Expired requests count in `dynamo_frontend_router_admission_rejected_total` with `reason="due_time_passed"`. In every class, a classifier's explicit deadline or expiry ends a waiting request.
 - `default_policy_family`, `uncached_isl_buckets`, `policy_family` and `cache_bucket` are removed. A profile that sets any of them, even to `null` or an empty value, fails to load and names the field.
 
 ## AIS prefill load model

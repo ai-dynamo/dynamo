@@ -161,6 +161,8 @@ async fn complete(
         .on_event(ClassifyEvent::Sent {
             request_id: request_id.to_owned(),
             worker,
+            disaggregated: false,
+            at: Instant::now(),
         })
         .await;
     classifier
@@ -168,6 +170,8 @@ async fn complete(
             request_id: request_id.to_owned(),
             worker,
             context_tokens: Some(ISL),
+            finish_reason: None,
+            at: Instant::now(),
         })
         .await;
 }

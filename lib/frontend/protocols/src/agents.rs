@@ -23,6 +23,11 @@ pub const HEADER_DYNAMO_SESSION_ID: &str = "x-dynamo-session-id";
 pub(crate) const HEADER_DYNAMO_PARENT_SESSION_ID: &str = "x-dynamo-parent-session-id";
 pub(crate) const HEADER_DYNAMO_SESSION_FINAL: &str = "x-dynamo-session-final";
 
+/// Names one turn, the same on every attempt at it, for a client that is not a known harness.
+pub(crate) const HEADER_DYNAMO_TURN_ID: &str = "x-dynamo-turn-id";
+/// What such a client expects of its session next. An open family, as `x-claude-code-*` is.
+pub(crate) const DYNAMO_HINT_HEADER_PREFIX: &str = "x-dynamo-hint-";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AgentHeaderMapping {
     root_session_header: &'static str,
@@ -151,9 +156,11 @@ const MAX_AGENT_HEADER_BYTES: usize = 32 * 1024;
 fn is_agent_header(name: &str) -> bool {
     name.starts_with("x-claude-code-")
         || name.starts_with("x-codex-")
+        || name.starts_with(DYNAMO_HINT_HEADER_PREFIX)
         || matches!(
             name,
-            "session-id"
+            HEADER_DYNAMO_TURN_ID
+                | "session-id"
                 | HEADER_CODEX_THREAD_ID
                 | "x-openai-subagent"
                 | "x-openai-memgen-request"
@@ -273,6 +280,29 @@ mod tests {
         for (name, value) in &headers {
             assert!(
                 captured.agent_headers[name.as_str()].contains(&value.to_str().unwrap().to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn captures_the_dynamo_turn_id_and_hint_family_but_no_metadata() {
+        let mut headers = HeaderMap::new();
+        headers.insert(HEADER_DYNAMO_SESSION_ID, "run".parse().unwrap());
+        headers.insert("x-dynamo-turn-id", "run:7".parse().unwrap());
+        headers.insert("X-Dynamo-Hint-Next-Think-S", "4.5".parse().unwrap());
+        headers.insert("x-dynamo-hint-compacted", "true".parse().unwrap());
+        headers.insert("x-dynamo-meta-tenant", "acme".parse().unwrap());
+        for context in [
+            agent_context_header_values(&headers).unwrap(),
+            agent_context_header_values_for_session(&headers, "run".into()),
+        ] {
+            assert_eq!(
+                *context.agent_headers,
+                BTreeMap::from([
+                    ("x-dynamo-turn-id".into(), vec!["run:7".into()]),
+                    ("x-dynamo-hint-next-think-s".into(), vec!["4.5".into()]),
+                    ("x-dynamo-hint-compacted".into(), vec!["true".into()]),
+                ])
             );
         }
     }

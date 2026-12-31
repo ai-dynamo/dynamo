@@ -9,16 +9,21 @@
 //! contract type, so a plugin, which does not name this module, cannot call them. This list is
 //! the host contract.
 
+use dynamo_router_protocol::WorkerType;
 use dynamo_router_protocol::session::SessionContext;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_slot_tracker::BusyThresholds;
 use dynamo_tokens::SequenceHash;
 use dynamo_worker_selection::RequestInfo;
 use dynamo_worker_selection::host::CallerHints;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use tokio::sync::broadcast;
 use tokio::time::Instant;
 
 use crate::classifier::{
-    ClassificationOverrides, ClassifyRequest, DispatchHead, RequestClassifierContext,
+    ClassificationOverrides, ClassifyRequest, DispatchHead, ForwardPass, PoolWorker,
+    RequestClassifierContext,
 };
 
 pub use crate::classifier::{AbortCause, RequestProgress, RequestProgressUpdater};
@@ -58,6 +63,44 @@ pub fn request_classifier_context(
     RequestClassifierContext::with_shared_block_size(block_size, workers)
 }
 
+/// `context` with the model's worker pools read from `pools`, for each role the model runs. A
+/// plugin's tests use `dynamo_kv_router::plugins::testing::with_pools`.
+pub fn with_pools(
+    context: RequestClassifierContext,
+    pools: impl Fn(WorkerType) -> Vec<PoolWorker> + Send + Sync + 'static,
+) -> RequestClassifierContext {
+    context.with_pools(pools)
+}
+
+/// `context` with its forward passes subscribed to through `subscribe`. A plugin's tests use
+/// `dynamo_kv_router::plugins::testing::with_forward_passes`.
+pub fn with_forward_passes(
+    context: RequestClassifierContext,
+    subscribe: impl Fn() -> broadcast::Receiver<Arc<ForwardPass>> + Send + Sync + 'static,
+) -> RequestClassifierContext {
+    context.with_forward_passes(subscribe)
+}
+
+/// `context` with the classifier's metrics registered on `metrics`, which the host serves. A
+/// plugin's tests read the registry a context has without this.
+pub fn with_metrics(
+    context: RequestClassifierContext,
+    metrics: prometheus::Registry,
+) -> RequestClassifierContext {
+    context.with_metrics(metrics)
+}
+
+/// `context` with the time read from `now` instead of the tokio clock, for a host that drives
+/// time itself, as a replay does. Such a host also calls the classifier's
+/// `RequestClassifier::tick`. A plugin's tests use
+/// `dynamo_kv_router::plugins::testing::with_clock`.
+pub fn with_clock(
+    context: RequestClassifierContext,
+    now: impl Fn() -> Instant + Send + Sync + 'static,
+) -> RequestClassifierContext {
+    context.with_clock(now)
+}
+
 /// The view of one queue head a dispatch gate reads, over the facts of the queued request.
 /// The queue builds one per head it asks the gate about.
 pub fn dispatch_head<'a>(
@@ -90,6 +133,10 @@ pub trait ClassifyRequestHostExt: sealed::Sealed + Sized {
 
     /// Copy tracking hashes into storage owned by this classification attempt.
     fn with_sequence_hashes(self, hashes: Option<&[SequenceHash]>) -> Self;
+
+    /// The request's metadata, as a classifier that declared `RequestInputs::METADATA` reads
+    /// it. For a request without a lifecycle, which otherwise records it.
+    fn with_metadata(self, metadata: &BTreeMap<String, String>) -> Self;
 
     /// The router-wide busy thresholds read when classification started.
     fn with_busy_thresholds(self, reject: BusyThresholds) -> Self;

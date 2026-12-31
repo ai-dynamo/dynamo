@@ -47,7 +47,7 @@ pub use dynamo_slot_tracker::BusyRanksExt;
 pub use dynamo_slot_tracker::{BusyThresholds, FullRankCounts};
 
 pub use dynamo_admission::{
-    AdmissionConfigError, PolicyClassConfig, PolicyProfile, RouterQueuePolicy,
+    AdmissionConfigError, PolicyClassConfig, PolicyClassTargets, PolicyProfile, RouterQueuePolicy,
     SYNTHETIC_POLICY_CLASS,
 };
 
@@ -217,6 +217,26 @@ impl RouterPolicyConfig {
             .any(|class| class.never_queues())
     }
 
+    /// The targets of every declared class: the root profile's, then each model's in name order.
+    pub(crate) fn policy_class_targets(&self) -> Vec<PolicyClassTargets> {
+        let mut models: Vec<_> = self.models.iter().collect();
+        models.sort_unstable_by_key(|(model, _)| *model);
+        let root = self.root.iter().map(|profile| (None, profile));
+        root.chain(models.into_iter().map(|(model, p)| (Some(model), p)))
+            .flat_map(|(model, profile)| {
+                profile
+                    .classes()
+                    .iter()
+                    .map(move |class| PolicyClassTargets {
+                        model: model.cloned(),
+                        name: class.name.clone(),
+                        slo_ttft_ms: class.slo_ttft_ms,
+                        slo_itl_ms: class.slo_itl_ms,
+                    })
+            })
+            .collect()
+    }
+
     /// Whether this document configures queue policy profiles.
     pub fn has_routing_profiles(&self) -> bool {
         self.root.is_some() || !self.models.is_empty()
@@ -318,6 +338,7 @@ struct RawPolicyClassConfig {
     queue_policy: RouterQueuePolicy,
     quantum: usize,
     slo_ttft_ms: Option<u32>,
+    slo_itl_ms: Option<u32>,
     #[serde(default)]
     controlled_delay: bool,
     prefill_busy_threshold: Option<usize>,
@@ -393,15 +414,20 @@ fn resolve_policy_class(
             )));
         }
     }
-    let slo_ttft_ms = match raw.slo_ttft_ms {
-        None => None,
-        Some(slo_ttft_ms) => Some(NonZeroU32::new(slo_ttft_ms).ok_or_else(|| {
-            RouterPolicyConfigError::Validation(format!(
-                "{location} policy class {:?} slo_ttft_ms must be greater than zero",
-                raw.name
-            ))
-        })?),
+    let positive_ms = |field: &str, value: Option<u32>| {
+        value
+            .map(|value| {
+                NonZeroU32::new(value).ok_or_else(|| {
+                    RouterPolicyConfigError::Validation(format!(
+                        "{location} policy class {:?} {field} must be greater than zero",
+                        raw.name
+                    ))
+                })
+            })
+            .transpose()
     };
+    let slo_ttft_ms = positive_ms("slo_ttft_ms", raw.slo_ttft_ms)?;
+    let slo_itl_ms = positive_ms("slo_itl_ms", raw.slo_itl_ms)?;
 
     if raw.prefill_busy_threshold.is_some() {
         tracing::warn!(
@@ -414,6 +440,7 @@ fn resolve_policy_class(
         queue_policy: raw.queue_policy,
         quantum: raw.quantum,
         slo_ttft_ms,
+        slo_itl_ms,
         controlled_delay: raw.controlled_delay,
         busy_thresholds: BusyThresholds::default()
             .with_prefill_busy_threshold(raw.prefill_busy_threshold)
@@ -1098,6 +1125,59 @@ models:
                 "unexpectedly accepted slo_ttft_ms {malformed}"
             );
         }
+    }
+
+    #[test]
+    fn every_class_of_every_profile_publishes_its_targets() {
+        let config = RouterPolicyConfig::from_yaml(
+            r#"
+default_policy_class: chat
+policy_classes:
+  - name: chat
+    quantum: 4
+    slo_ttft_ms: 8000
+    slo_itl_ms: 40
+  - name: batch
+    quantum: 1
+    slo_itl_ms: 200
+models:
+  small:
+    policy_classes:
+      - name: fast
+        quantum: 1
+        slo_ttft_ms: 500
+  large:
+    policy_classes:
+      - name: plain
+        quantum: 1
+"#,
+        )
+        .unwrap();
+        let target = |model: Option<&str>, name: &str, ttft: u32, itl: u32| PolicyClassTargets {
+            model: model.map(str::to_owned),
+            name: name.to_owned(),
+            slo_ttft_ms: NonZeroU32::new(ttft),
+            slo_itl_ms: NonZeroU32::new(itl),
+        };
+        assert_eq!(
+            config.policy_class_targets(),
+            [
+                target(None, "chat", 8000, 40),
+                target(None, "batch", 0, 200),
+                target(Some("large"), "plain", 0, 0),
+                target(Some("small"), "fast", 500, 0),
+            ]
+        );
+
+        let error = RouterPolicyConfig::from_yaml(
+            "policy_classes:\n  - name: c\n    quantum: 1\n    slo_itl_ms: 0\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("root policy class \"c\" slo_itl_ms must be greater than zero"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -241,9 +241,11 @@ impl QueueSnapshot {
 pub struct QueueMetadata {
     pub class_index: usize,
     pub snapshot: QueueSnapshot,
-    /// Trusted explicit deadline. Every queue policy orders by it ahead of the policy score,
-    /// and it always expires.
+    /// Trusted explicit deadline. Every queue policy orders by it ahead of the policy score. It
+    /// expires too, unless `expiry_at` says when the request does.
     pub due_at: Option<Instant>,
+    /// When the request expires, whatever orders it. No queue policy orders by it.
+    pub expiry_at: Option<Instant>,
     /// Router ingress plus the class's `slo_ttft_ms`, from
     /// [`PolicyClassConfig::slo_ttft_due_at`]. Only an EDF class orders by it, and only for a
     /// request without `due_at`; it expires only in a class that enables controlled delay, in
@@ -345,9 +347,8 @@ impl Drop for PublishedStats {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct QueuePriority {
     strict_priority: u32,
-    /// `DueKey::low` of the ordering due time. Bit 31 (`EXPIRES`) marks an explicit deadline in
-    /// its class's `due_entries`; a class with head expiry indexes none, because its lane roots
-    /// carry every due time that expires. The flag never orders. The key's words are stored flat
+    /// `DueKey::low` of the ordering due time. Bit 31 (`EXPIRES`) marks an entry in its class's
+    /// `due_entries`. The flag never orders. The key's words are stored flat
     /// so the priority stays 24 bytes and an entry stays within one cache line.
     due_low: u32,
     /// `DueKey::high` of the ordering due time.
@@ -370,7 +371,7 @@ impl QueuePriority {
     }
 }
 
-/// Marks an explicit deadline in `QueuePriority::due_low`.
+/// Marks an entry indexed in `due_entries`, in `QueuePriority::due_low`.
 const EXPIRES: u32 = 1 << 31;
 
 /// A due time's offset from the queue's fixed origin: `high` holds the whole seconds and `low`
@@ -447,9 +448,15 @@ impl<T> PolicyQueueEntry<T> {
         self.snapshot
     }
 
-    /// The explicit deadline's key while the entry is indexed for expiry.
-    fn expiry_key(&self) -> Option<DueKey> {
-        self.priority.expires().then_some(self.priority.due())
+    /// The entry's key in its class's `due_entries`, while it is indexed there: its own in
+    /// `expiry_apart`, else its ordering due time.
+    fn expiry_key(&self, expiry_apart: &FxHashMap<u64, DueKey>) -> Option<DueKey> {
+        self.priority.expires().then(|| {
+            expiry_apart
+                .get(&self.enqueue_seq)
+                .copied()
+                .unwrap_or(self.priority.due())
+        })
     }
 
     pub fn payload(&self) -> &T {
@@ -574,12 +581,15 @@ struct PolicyClassQueue<T> {
     /// controlled delay, in a queue built by [`PolicyQueue::with_class_budget_expiry`]. Each
     /// EDF lane's root carries its earliest due time, so the class's overdue entries are the
     /// overdue prefixes of its lanes. Otherwise only explicit deadlines expire, through
-    /// `due_entries`.
+    /// `due_entries`. An explicit expiry goes through `due_entries` in both.
     head_expiry: bool,
-    /// Explicit deadlines of a class without head expiry, earliest first. They can sit behind a
-    /// lane root: in a non-EDF order, or behind an EDF root whose earlier class due time only
-    /// orders the class.
+    /// Explicit expiries, and the explicit deadlines of a class without head expiry, earliest
+    /// first. They can sit behind a lane root: in a non-EDF order, or behind an EDF root whose
+    /// earlier class due time only orders the class.
     due_entries: BTreeSet<(DueKey, u64)>,
+    /// The `due_entries` keys, by enqueue sequence, that differ from their entry's ordering due
+    /// time. Empty unless a classifier sets an expiry.
+    expiry_apart: FxHashMap<u64, DueKey>,
     /// With head expiry, the root of every lane, blocked or not, whose due time is finite.
     expiring_roots: BTreeSet<LaneRoot>,
     /// Lanes the dispatch gate holds. Only a full recheck re-asks them, so a capacity recheck,
@@ -695,10 +705,12 @@ impl<T> PolicyClassQueue<T> {
 
     /// The key of the earliest due time at which an entry of the class expires.
     fn next_due(&self) -> Option<DueKey> {
-        if self.head_expiry {
-            Some(self.expiring_roots.first()?.due)
-        } else {
-            Some(self.due_entries.first()?.0)
+        let indexed = self.due_entries.first().map(|&(due, _)| due);
+        let root = self.expiring_roots.first().map(|root| root.due);
+        // At most one of them is set unless a class with head expiry holds an explicit expiry.
+        match (indexed, root) {
+            (Some(indexed), Some(root)) => Some(indexed.min(root)),
+            (indexed, root) => indexed.or(root),
         }
     }
 
@@ -1279,6 +1291,7 @@ impl<T> PolicyQueue<T> {
                     stats: PublishedStats::default(),
                     deficit: 0,
                     due_entries: BTreeSet::new(),
+                    expiry_apart: FxHashMap::default(),
                     expiring_roots: BTreeSet::new(),
                     gate_held: FxHashSet::default(),
                 })
@@ -1378,12 +1391,16 @@ impl<T> PolicyQueue<T> {
         due.due_at(self.deadline_origin)
     }
 
-    /// The due time at which an entry enqueued with `metadata` would expire: its explicit
-    /// deadline, else its class due time in a class with head expiry.
+    /// The time at which an entry enqueued with `metadata` would expire: its explicit expiry,
+    /// else its explicit deadline. A class with head expiry also expires it at the time that
+    /// orders it there: its explicit deadline, else its class due time.
     pub fn enforced_due_at(&self, metadata: &QueueMetadata) -> Option<Instant> {
-        metadata.due_at.or(metadata
-            .class_due_at
-            .filter(|_| self.classes[metadata.class_index].head_expiry))
+        if self.classes[metadata.class_index].head_expiry {
+            let ordering = metadata.due_at.or(metadata.class_due_at);
+            earliest(ordering, metadata.expiry_at)
+        } else {
+            metadata.expiry_at.or(metadata.due_at)
+        }
     }
 
     pub fn class_count(&self) -> usize {
@@ -1478,6 +1495,7 @@ impl<T> PolicyQueue<T> {
             class_index,
             snapshot,
             due_at,
+            expiry_at,
             class_due_at,
             arrival_offset_secs,
             // Resolved into `lane` by the caller.
@@ -1502,11 +1520,17 @@ impl<T> PolicyQueue<T> {
         };
         let due =
             ordering_due_at.map_or(DueKey::NONE, |due_at| DueKey::new(deadline_origin, due_at));
-        // A class with head expiry finds every expiring due time at its lane roots.
-        let expires = due_at.is_some() && !class.head_expiry;
+        // A class with head expiry finds every expiring due time at its lane roots, but not an
+        // explicit expiry, which does not order the lanes.
+        let indexed_at = expiry_at.or(due_at.filter(|_| !class.head_expiry));
+        let expires = indexed_at.is_some();
         let enqueue_seq = self.next_enqueue_seq;
-        if expires {
-            class.due_entries.insert((due, enqueue_seq));
+        if let Some(indexed_at) = indexed_at {
+            let expiry = DueKey::new(deadline_origin, indexed_at);
+            if expiry != due {
+                class.expiry_apart.insert(enqueue_seq, expiry);
+            }
+            class.due_entries.insert((expiry, enqueue_seq));
         }
         if expires || (class.head_expiry && due != DueKey::NONE) {
             self.expiry_queued = true;
@@ -1554,26 +1578,25 @@ impl<T> PolicyQueue<T> {
     /// An expired entry spends no DRR credit.
     ///
     /// With head expiry they leave from the lane roots, earliest first, in O(log n) each.
-    /// Otherwise they are the class's explicit deadlines, removed with one scan of the class
-    /// and a rebuild of each heap that held one; explicit deadlines are expected to stay rare.
+    /// Explicit expiries, and the explicit deadlines of any other class, are removed with one
+    /// scan of the class and a rebuild of each heap that held one; both are expected to stay
+    /// rare.
     pub fn take_expired(&mut self, class_index: usize, now: Instant) -> Vec<PolicyQueueEntry<T>> {
         let now_key = DueKey::new(self.deadline_origin, now);
+        let indexed = self.classes[class_index]
+            .due_entries
+            .range(..=(now_key, u64::MAX))
+            .map(|&(_, enqueue_seq)| enqueue_seq)
+            .collect();
+        let mut expired = self.take_sequences(class_index, &indexed).0;
         let class = &mut self.classes[class_index];
-        if !class.head_expiry {
-            let expired = class
-                .due_entries
-                .range(..=(now_key, u64::MAX))
-                .map(|&(_, enqueue_seq)| enqueue_seq)
-                .collect();
-            return self.take_sequences(class_index, &expired).0;
-        }
-        let mut expired = Vec::new();
         while let Some(&root) = class.expiring_roots.first()
             && root.due <= now_key
         {
             let entry = class.pop_expiring_root(root.lane);
             subtract_stats(&class.stats.0, entry.snapshot());
             self.pending_count -= 1;
+            remove_due_time(&mut class.due_entries, &mut class.expiry_apart, &entry);
             expired.push(entry);
         }
         if class.ready_is_empty() {
@@ -1620,7 +1643,7 @@ impl<T> PolicyQueue<T> {
         for entry in &removed {
             subtract_stats(&class.stats.0, entry.snapshot());
             self.pending_count -= 1;
-            remove_due_time(&mut class.due_entries, entry);
+            remove_due_time(&mut class.due_entries, &mut class.expiry_apart, entry);
         }
         if class.ready_is_empty() {
             class.deficit = 0;
@@ -1817,7 +1840,7 @@ impl<T> PolicyQueue<T> {
         let entry = class.pop_lane(candidate.lane);
         subtract_stats(&class.stats.0, entry.snapshot());
         self.pending_count -= 1;
-        remove_due_time(&mut class.due_entries, &entry);
+        remove_due_time(&mut class.due_entries, &mut class.expiry_apart, &entry);
         if class.ready_is_empty() {
             class.deficit = 0;
         }
@@ -1847,8 +1870,20 @@ fn take_from_heap<T>(
     root_leaves
 }
 
-fn remove_due_time<T>(due_entries: &mut BTreeSet<(DueKey, u64)>, entry: &PolicyQueueEntry<T>) {
-    if let Some(due) = entry.expiry_key() {
+fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+fn remove_due_time<T>(
+    due_entries: &mut BTreeSet<(DueKey, u64)>,
+    expiry_apart: &mut FxHashMap<u64, DueKey>,
+    entry: &PolicyQueueEntry<T>,
+) {
+    if let Some(due) = entry.expiry_key(expiry_apart) {
+        expiry_apart.remove(&entry.enqueue_seq);
         let removed = due_entries.remove(&(due, entry.enqueue_seq));
         debug_assert!(removed);
     }
@@ -1994,8 +2029,8 @@ impl<T> PolicyQueue<T> {
     }
 
     /// Every index and published total holds exactly what the queued entries imply: each
-    /// explicit deadline of a class without head expiry, and each finite lane root of a class
-    /// with it.
+    /// explicit expiry, each explicit deadline of a class without head expiry, and each finite
+    /// lane root of a class with it.
     pub fn assert_indexes_match_entries(&self) {
         let mut queued = 0;
         for class in &self.classes {
@@ -2010,10 +2045,18 @@ impl<T> PolicyQueue<T> {
             assert_eq!(class.stats.0.load(), totals);
             let indexed = entries
                 .iter()
-                .filter_map(|entry| entry.expiry_key().map(|key| (key, entry.enqueue_seq)))
+                .filter_map(|entry| {
+                    let key = entry.expiry_key(&class.expiry_apart)?;
+                    Some((key, entry.enqueue_seq))
+                })
                 .collect::<BTreeSet<_>>();
             assert_eq!(indexed, class.due_entries);
-            assert!(!class.head_expiry || class.due_entries.is_empty());
+            assert!(
+                class
+                    .expiry_apart
+                    .iter()
+                    .all(|(&seq, &key)| class.due_entries.contains(&(key, seq)))
+            );
             let roots = std::iter::once(None)
                 .chain(class.ready_by_lane.keys().copied().map(Some))
                 .filter_map(|lane| class.expiring_root(lane))
@@ -2087,6 +2130,7 @@ mod tests {
                             class_index: 0,
                             snapshot: QueueSnapshot::new(1, 0),
                             due_at: None,
+                            expiry_at: None,
                             class_due_at: None,
                             arrival_offset_secs: arrival,
                             lane_key: None,
@@ -2156,6 +2200,7 @@ mod tests {
                         class_index: 0,
                         snapshot: QueueSnapshot::new(64, 16),
                         due_at: None,
+                        expiry_at: None,
                         class_due_at: None,
                         arrival_offset_secs: 0.0,
                         lane_key: None,

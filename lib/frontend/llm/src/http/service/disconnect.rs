@@ -740,6 +740,54 @@ mod tests {
         (metrics, guard, context, handle)
     }
 
+    /// The source can end between the HTTP server's two write polls. The end of the reply must
+    /// still reach the client: hyper 1.10.1 kept it in its write buffer.
+    #[tokio::test]
+    async fn test_done_reaches_client_when_source_ends_between_write_polls() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(|| async {
+                let (_metrics, guard, context, handle) = setup_test("late-end", "req-late-end");
+                let mut polls = 0;
+                // One token, then pending with no wake-up, then the end on the next poll.
+                let source = futures::stream::poll_fn(move |_| {
+                    polls += 1;
+                    match polls {
+                        1 => std::task::Poll::Ready(Some(Ok(Event::default().data("token")))),
+                        2 => std::task::Poll::Pending,
+                        _ => std::task::Poll::Ready(None),
+                    }
+                });
+                axum::response::sse::Sse::new(monitor_for_disconnects(
+                    source, context, guard, handle,
+                ))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut received = Vec::new();
+        let complete = tokio::time::timeout(Duration::from_secs(5), async {
+            while !received.ends_with(b"0\r\n\r\n") {
+                assert_ne!(client.read_buf(&mut received).await.unwrap(), 0);
+            }
+        })
+        .await;
+        server.abort();
+
+        let received = String::from_utf8_lossy(&received);
+        assert!(complete.is_ok(), "the reply never ended: {received}");
+        assert!(received.contains("data: [DONE]"), "{received}");
+    }
+
     #[tokio::test]
     #[serial_test::serial(failure_metrics)]
     async fn test_responses_terminal_events_have_no_done_sentinel() {

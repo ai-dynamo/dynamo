@@ -815,10 +815,12 @@ class KvRouterArgGroup(ArgGroup):
                 "[EXPERIMENTAL] KV Router: Type of external shared KV cache to query. "
                 "'none' (default): disabled. "
                 "'hicache': query Mooncake master directly for SGLang L3 (HiCache) state "
-                "using SGLang-compatible Mooncake key derivation."
+                "using SGLang-compatible Mooncake key derivation. "
+                "'vllm_mooncake': follow the Mooncake master's KV events for the pool of "
+                "vLLM's MooncakeStoreConnector. Needs DYN_MOONCAKE_KV_EVENTS_ENDPOINT."
             ),
             arg_type=str,
-            choices=["none", "hicache"],
+            choices=["none", "hicache", "vllm_mooncake"],
             env=self.env,
         )
         add_argument(

@@ -150,6 +150,58 @@ class QueuedRequestMetrics(
     var_decode_kv_tokens: float = 0.0
 
 
+class PrefillProgress(
+    msgspec.Struct,
+    frozen=True,  # type: ignore[call-arg]
+    gc=False,
+):
+    """The prompt tokens of one request in this iteration."""
+
+    # The request ID that Dynamo sent.
+    request_id: str
+
+    # Prompt tokens computed in this iteration.
+    num_tokens: int
+
+    # Prompt tokens in KV before it: cached, loaded or from earlier chunks.
+    num_computed_tokens: int
+
+
+class KvLoad(
+    msgspec.Struct,
+    frozen=True,  # type: ignore[call-arg]
+    gc=False,
+):
+    """A load of KV into the device cache that a request waits for."""
+
+    # The request ID that Dynamo sent.
+    request_id: str
+
+    # Tokens the load brings in.
+    num_tokens: int
+
+    # When the engine saw it start and finish, in Unix seconds.
+    # ``finish_time`` is None while it runs.
+    start_time: float
+    finish_time: float | None = None
+
+
+class RequestDetail(
+    msgspec.Struct,
+    frozen=True,  # type: ignore[call-arg]
+):
+    """What an iteration did for single requests."""
+
+    # Requests with prompt tokens computed in this iteration.
+    prefills: list[PrefillProgress]
+
+    # KV loads that started or finished since the last iteration.
+    kv_loads: list[KvLoad]
+
+    # When the iteration ended, in Unix seconds on the engine's host.
+    end_time: float
+
+
 class ForwardPassMetrics(
     msgspec.Struct,
     frozen=True,  # type: ignore[call-arg]
@@ -201,6 +253,10 @@ class ForwardPassMetrics(
     # step on their own, even if each rank counts its steps: equal ids are
     # read as one iteration.
     iteration_id: int | None = None
+
+    # None for heartbeats, and unless the engine publishes it: vLLM does with
+    # DYN_FPM_REQUEST_DETAIL=1.
+    request_detail: RequestDetail | None = None
 
     def is_idle(self) -> bool:
         """Whether both scheduled and queued work are empty."""

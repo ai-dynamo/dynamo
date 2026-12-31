@@ -44,6 +44,7 @@ pub mod engines;
 pub mod experimental;
 pub mod shared_cache;
 pub mod types;
+mod vllm_mooncake_cache;
 
 #[cfg(test)]
 #[path = "../../../transports/src/test_utils.rs"]

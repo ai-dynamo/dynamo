@@ -560,6 +560,11 @@ impl RequestTracker {
         self.prefill_complete_time.set(Instant::now()).is_ok()
     }
 
+    /// When the router received the prefill result, if it has.
+    pub fn prefill_complete_time(&self) -> Option<Instant> {
+        self.prefill_complete_time.get().copied()
+    }
+
     /// Upper-bound estimation of KV cache transfer latency in seconds.
     /// Computed as `decode_first_token_time - prefill_complete_time`, which captures:
     /// router dispatch overhead + network + KV transfer (NIXL) + one decode forward pass.

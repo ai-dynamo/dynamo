@@ -138,7 +138,10 @@ Successful consumption adds no cleanup wait.
   difference: an error item does not report `Responding`, where decode's monitor reports it
   for any first item. An error that migration can retry parks the lifecycle instead. A
   prefill that finishes the whole request completes the lifecycle directly.
-- No event names a decode worker. `Sent`, `Responding` and `Completed` name the prefill
+- A request that still waits in a binding's queue when another target activates moves to the
+  queue of the new binding, with its classification. When the target is cleared, the request
+  fails with a retryable `WorkerUnavailable`. A request with a selected worker stays.
+- Only `DecodeSent` names a decode worker. `Sent`, `Responding` and `Completed` name the prefill
   worker, also while a decode worker streams the response, and `Aborted` names it when one
   was selected. The classifier's worker view and its gate's targets are prefill workers.
 - A retry is not classified again, and `PrefillRouter` resumes its parked lifecycle on
@@ -149,15 +152,17 @@ Successful consumption adds no cleanup wait.
   Either retry reports no `Sent` or `Responding`, and its `Completed` or `Aborted` names the
   worker of the classified attempt. If that attempt failed before it selected a worker, there
   is no worker to name and a completed retry reports `Aborted` with no cause.
-- Two states classify and queue nothing: no prefill target (the request passes through to
-  decode), and a prefill target that is not KV-routed. A third state loses only the
-  frontend's queue thresholds: a KV-routed prefill target whose card advertises a
+- With no prefill target and a request classifier configured, `PrefillRouter` refuses a request
+  with a retryable `WorkerUnavailable`, because decode would run it unclassified. A retry passes
+  through when an earlier attempt already left the router queue. With request queueing only, the
+  request passes through to decode unqueued.
+- A prefill target that is not KV-routed classifies and queues nothing. Another state loses only
+  the frontend's queue thresholds: a KV-routed prefill target whose card advertises a
   `router_config` that enables no queueing. An advertisement replaces the frontend's router
   settings. Only the policy file carries over, when the advertisement names none, and
   without its `router` section; so the file's policy classes still queue there, and a
   threshold set by a flag does not. The classifier is still installed there. `PrefillRouter`
-  logs the first two when the frontend configures a request classifier or request queueing,
-  and the third when it configures request queueing.
+  logs these states when the frontend configures what they affect.
 - `decode_busy_threshold_frac` is enforced by neither hop: the decode queue is a pass-through
   and the prefill router books no decode load. `ModelWatcher` warns when a policy sets it.
 
@@ -327,7 +332,8 @@ newer booking that reused the same request id and worker.
 - **Pending**: a target is set but its binding is still being built. Fail closed with a
   retryable error; a decode-only worker cannot run the request without the hop.
 - **Untargeted**: no prefill target. Return retryable `WorkerUnavailable` when an encoder
-  handoff or the conditional `media_requires_prefill` rule requires Prefill. Otherwise pass through.
+  handoff, the conditional `media_requires_prefill` rule or a request classifier requires Prefill.
+  Otherwise pass through.
 
 While it builds the binding, and for each prefill dispatch, the hop asks its
 `PrefillEndpointProvider` (the model manager) for the endpoint's runtime-config watch, for the

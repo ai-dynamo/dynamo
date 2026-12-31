@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, OnceLock, Weak},
 };
 
+use anyhow::Context as _;
 use arc_swap::ArcSwap;
 use dashmap::{DashMap, mapref::entry::Entry};
 use dynamo_kv_hints::KvTransferEnforcement;
@@ -50,7 +51,11 @@ use crate::types::{
         videos::OpenAIVideosStreamingEngine,
     },
 };
-use crate::{lora::host::LoraHost, shared_cache::HicacheSharedKvCache};
+use crate::{
+    lora::host::LoraHost,
+    shared_cache::HicacheSharedKvCache,
+    vllm_mooncake_cache::{VllmMooncakeCaches, VllmMooncakeSharedKvCache},
+};
 use dynamo_lora::{LoraFilter, load_estimator::LoadEstimator};
 use dynamo_model_card::{
     local_model::runtime_config::{
@@ -202,6 +207,9 @@ pub struct ModelManager {
     /// Per-endpoint HiCache state and its one Mooncake event subscriber.
     hicache_caches: DashMap<EndpointId, HicacheSharedKvCache>,
 
+    /// Per-endpoint index of a vLLM Mooncake pool, with its one event subscriber.
+    vllm_mooncake_caches: VllmMooncakeCaches,
+
     /// Shared KV-source membership coordinators, scoped by exact serving endpoint.
     /// Weak ownership lets the discovery loop stop when its last consumer goes away.
     kv_source_memberships: DashMap<EndpointId, Weak<KvSourceMembershipCoordinator>>,
@@ -298,6 +306,7 @@ impl ModelManager {
             worker_inventory: Default::default(),
             runtime_configs: DashMap::new(),
             hicache_caches: DashMap::new(),
+            vllm_mooncake_caches: VllmMooncakeCaches::default(),
             kv_source_memberships: DashMap::new(),
             lora: enabled.then(LoraHost::default),
             alias_to_primary: DashMap::new(),
@@ -2140,9 +2149,7 @@ impl ModelManager {
         self.hicache_caches
             .entry(endpoint.id())
             .or_insert_with(|| {
-                let frontend_kv_events_endpoint = std::env::var("DYN_MOONCAKE_KV_EVENTS_ENDPOINT")
-                    .ok()
-                    .filter(|endpoint| !endpoint.is_empty());
+                let frontend_kv_events_endpoint = env_setting("DYN_MOONCAKE_KV_EVENTS_ENDPOINT");
                 let cache = HicacheSharedKvCache::new_with_cancellation_and_endpoint(
                     runtime_configs,
                     endpoint.component().drt().child_token(),
@@ -2152,6 +2159,21 @@ impl ModelManager {
                 cache
             })
             .clone()
+    }
+
+    fn vllm_mooncake_cache_for(
+        &self,
+        endpoint: &Endpoint,
+    ) -> anyhow::Result<Arc<VllmMooncakeSharedKvCache>> {
+        let kv_events_endpoint = env_setting("DYN_MOONCAKE_KV_EVENTS_ENDPOINT").context(
+            "shared cache type vllm_mooncake needs DYN_MOONCAKE_KV_EVENTS_ENDPOINT, the KV event endpoint of the Mooncake master",
+        )?;
+        Ok(self.vllm_mooncake_caches.get_or_start(
+            endpoint.id(),
+            kv_events_endpoint,
+            env_setting("DYN_MOONCAKE_VLLM_KEY_PREFIX"),
+            &endpoint.component().drt().child_token(),
+        ))
     }
 
     pub fn remove_hicache_caches(&self, namespace: &str, component: &str) {
@@ -2446,6 +2468,9 @@ impl ModelManager {
                     Some(Arc::new(
                         self.hicache_cache_for(&endpoint, workers_with_configs.clone()),
                     ))
+                }
+                dynamo_worker_selection::host::SharedCacheType::VllmMooncake => {
+                    Some(self.vllm_mooncake_cache_for(&endpoint)?)
                 }
             }
         } else {
@@ -2827,6 +2852,11 @@ impl ModelManager {
             kv_transfer_constraints,
         })
     }
+}
+
+/// An environment variable's value, with an empty one read as unset.
+fn env_setting(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
 /// A selected prefill worker that is missing from the runtime configs has no KV transfer

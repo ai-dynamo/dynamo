@@ -226,6 +226,41 @@ CPU-tier events reach the router. See
 [Configuration and Tuning](../router/configuration-and-tuning.md)
 for the full router reference.
 
+**Shared Mooncake pool (`MooncakeStoreConnector`, experimental):**
+
+When vLLM workers offload to one Mooncake pool, start the frontend with
+`--shared-cache-type vllm_mooncake` so the router credits blocks that any worker
+can load from the pool.
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `--shared-cache-type vllm_mooncake` | `none` | Track the pool of vLLM's `MooncakeStoreConnector`. |
+| `DYN_MOONCAKE_KV_EVENTS_ENDPOINT` | - (required) | The Mooncake master's KV event endpoint, such as `tcp://mooncake-master.internal:5557`. The master must publish KV events. |
+| `DYN_MOONCAKE_VLLM_KEY_PREFIX` | unset | Count only objects written with this `cache_prefix` of the connector. Set it when several deployments share the pool. When they run different models under one `cache_prefix`, set `<cache_prefix>@<model>`. The model is the last part of the path that vLLM loads: `model` for `org/model`, or the hash of the revision when `HF_HUB_OFFLINE=1` makes vLLM load the snapshot folder. The frontend warns when most objects have another prefix, and names one. |
+
+The pool names a block by vLLM's own hash, which the router learns from the
+workers' KV events. The workers must therefore publish KV events, and share one
+`PYTHONHASHSEED`. A block that was stored before the frontend started counts
+once a worker reports it and the pool stores it again; missed pool events clear
+the router's view of the pool in the same way. When all workers of an endpoint
+stop, the frontend keeps its view for 30 minutes, so that workers that restart
+find it. After that it drops the view and logs that.
+
+That helps only when the pool's memory is outside the workers. When the workers
+lend the pool its memory (`"mode": "embedded"` in the Mooncake configuration),
+the blocks are lost with them, and the kept view can still count those blocks as
+cached. Restart the frontend when all such workers restart.
+
+The frontend keeps the pool's contents in memory. Allow up to 2.2 GB for each 10
+million objects, plus 0.7 GB for blocks the workers reported and the pool does
+not hold. An object is one block's KV from one worker rank, so the number of
+objects is the pool's size divided by the size of an object: 4 TB of 125 KB
+objects is 32 million. The frontend tracks at most that many, which takes about
+7.5 GB. Blocks of further objects get no credit until others are removed.
+Requests are still served, but the router counts those blocks as prefill work.
+`dynamo_router_shared_cache_untracked_total` counts such objects, and the
+frontend logs one warning when the limit is reached.
+
 </Tab>
 <Tab title="SGLang">
 

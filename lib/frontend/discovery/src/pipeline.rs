@@ -282,6 +282,18 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
             .set_decode_routing_host(routing_host.clone())
             .context("install conditional-disagg decode RoutingHost")?;
     }
+    if prefill_router.configures_request_classifier() {
+        let configs = if router_mode.is_kv_routing() {
+            None
+        } else {
+            Some(
+                model_manager
+                    .get_or_create_runtime_config_watcher(&client.endpoint)
+                    .await?,
+            )
+        };
+        prefill_router.attach_decode_pool(&routing_host, configs);
+    }
     let backend_engine: ServiceEngine<_, _> = routing_host;
     Ok(PreprocessedRouting {
         backend_engine,

@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use dynamo_kv_indexer::host::SessionPrefixIndexer;
+use dynamo_kv_indexer::host::{SessionPrefixIndexer, StoredBlockObserver};
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
 use dynamo_router_protocol::identity::RoutingPartitionId;
@@ -38,6 +38,8 @@ pub struct RuntimeIngressArgs<'a> {
     pub kv_source_membership: Option<KvSourceMembershipWatch>,
     pub cancellation_token: CancellationToken,
     pub session_prefix_index: Option<Arc<SessionPrefixIndexer>>,
+    /// Told of every stored event, from the first one the index is given.
+    pub stored_block_observer: Option<Arc<dyn StoredBlockObserver>>,
     /// Router-mode selectors for the remote indexer's request-plane routers.
     pub remote_indexer_selectors: ModeSelectors,
 }
@@ -62,6 +64,7 @@ impl RuntimeIngress {
             kv_source_membership,
             cancellation_token,
             session_prefix_index,
+            stored_block_observer,
             remote_indexer_selectors,
         } = args;
         let component = endpoint.component();
@@ -80,6 +83,16 @@ impl RuntimeIngress {
         } else {
             Indexer::None
         };
+
+        // Before the subscription, which starts with the blocks the workers already hold.
+        if let Some(observer) = stored_block_observer
+            && !(kv_event_source_requirement.should_subscribe()
+                && indexer.set_stored_observer(observer))
+        {
+            tracing::warn!(
+                "The shared KV cache learns its blocks from KV events, which this router does not index; it will find no shared hits"
+            );
+        }
 
         let subscription = if index_required && kv_event_source_requirement.should_subscribe() {
             let membership_watch = kv_source_membership.ok_or_else(|| {

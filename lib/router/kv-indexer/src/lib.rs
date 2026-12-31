@@ -220,7 +220,10 @@ pub use thread_pool::ThreadPoolIndexer;
 pub use thread_pool::{
     ThreadPoolObservationDrain, ThreadPoolObservationSession, ThreadPoolSealedObservation,
 };
-pub use traits::{AnchorCapableSyncIndexer, KvIndexerInterface, ShardSizeSnapshot, SyncIndexer};
+pub use traits::{
+    AnchorCapableSyncIndexer, KvIndexerInterface, ShardSizeSnapshot, StoredBlockObserver,
+    SyncIndexer,
+};
 pub use types::{
     AnchorRef, AnchorTask, ContainsWorkerBlockRequest, DumpRequest, FlushRequest,
     GetWorkersRequest, KvRouterError, MatchDetails, MatchDetailsRequest, MatchRequest,

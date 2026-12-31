@@ -399,6 +399,7 @@ impl Drop for RoutingLoadContext {
 mod tests {
     use super::*;
     use dynamo_model_card::router_config::LoadThresholdConfig;
+    use dynamo_runtime::transports::event_plane::EventPublisher;
     use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
 
     fn snapshot(worker_id: u64, active_decode_blocks: u64) -> SchedulerLoadSnapshot {
@@ -512,6 +513,64 @@ mod tests {
 
         drop(load_context);
         runtime.shutdown();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn the_monitor_reads_back_the_kv_use_an_engine_published() {
+        let runtime = Runtime::from_current().unwrap();
+        let distributed =
+            DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+                .await
+                .unwrap();
+        let endpoint = distributed
+            .namespace(format!("monitor-kv-use-{}", uuid::Uuid::new_v4()))
+            .unwrap()
+            .component("workers".to_string())
+            .unwrap()
+            .endpoint("generate".to_string());
+        endpoint.register_endpoint_instance().await.unwrap();
+        let client = endpoint.client().await.unwrap();
+        let worker_id = client.wait_for_instances().await.unwrap()[0].id();
+        let load_context = RoutingLoadContext::start(
+            client,
+            RouterLoadSource::Decode,
+            LoadThresholdHandle::new(Default::default()),
+            &distributed.child_token(),
+            None,
+        )
+        .await
+        .unwrap();
+        let monitor = load_context.monitor().unwrap();
+        let worker = WorkerWithDpRank::new(worker_id, 0);
+        assert_eq!(monitor.kv_used_blocks(worker), None);
+
+        let publisher = EventPublisher::for_endpoint(&endpoint, crate::load::KV_METRICS_SUBJECT)
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            // Published until seen: the subscription may start after the first messages.
+            while monitor.kv_used_blocks(worker) != Some(40) {
+                publisher
+                    .publish(&crate::load::ActiveLoad {
+                        worker_id,
+                        kv_used_blocks: Some(40),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the monitor must record the published use");
+        assert_eq!(
+            monitor.kv_used_blocks(WorkerWithDpRank::new(worker_id, 1)),
+            None
+        );
+
+        drop(load_context);
+        distributed.shutdown();
     }
 
     #[tokio::test]

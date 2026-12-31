@@ -110,7 +110,7 @@ Session identity is passive metadata. Sending a session ID does not enable stick
 
 ## Captured Agent Headers
 
-Dynamo carries raw coding-agent HTTP headers in `AgentContext.agent_headers` without interpreting them. Capture includes the open `x-claude-code-*` and `x-codex-*` families alongside supported session and subagent headers. Names within those families are not hardcoded: new headers are captured without a Dynamo schema change. Header names and values can change as coding harnesses evolve. Plugin authors and trace consumers own any parsing or normalization between harnesses.
+Dynamo carries raw coding-agent HTTP headers in `AgentContext.agent_headers` without interpreting them. Capture includes the open `x-claude-code-*` and `x-codex-*` families alongside supported session and subagent headers. A client that is not one of these harnesses can send `x-dynamo-turn-id`, the same on every attempt at one turn, and any `x-dynamo-hint-*` header, for example `x-dynamo-hint-compacted: true` on the first request after it compacted its context. Their meaning is up to the plugin that reads them. Names within those families are not hardcoded: new headers are captured without a Dynamo schema change. Header names and values can change as coding harnesses evolve. Plugin authors and trace consumers own any parsing or normalization between harnesses.
 
 Names are lowercase. Values remain strings, including malformed JSON, percent encoding, whitespace, empty values, and repeated values in their received order. Core code only normalizes session identity and the explicit Dynamo terminal marker.
 

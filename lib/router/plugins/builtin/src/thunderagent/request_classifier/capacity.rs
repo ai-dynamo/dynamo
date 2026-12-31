@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use dynamo_kv_router::plugins::request_classifier::RequestClassifierContext;
 use dynamo_kv_router::plugins::*;
+use tokio::time::Instant;
 
 /// Cached per-worker program-retention capacity derived from model deployment cards.
 static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
@@ -87,6 +89,36 @@ impl Default for WorkerCapacitySnapshot {
 /// Supplies a non-blocking cached MDC capacity and discovery snapshot.
 pub trait WorkerCapacityProvider: Send + Sync + 'static {
     fn snapshot(&self) -> Arc<WorkerCapacitySnapshot>;
+
+    /// The time the host runs on. A replay drives it; a live router runs on the real clock.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// The capacities and the clock of the router that hosts the classifier.
+pub(crate) struct HostCapacity(pub(crate) RequestClassifierContext);
+
+impl WorkerCapacityProvider for HostCapacity {
+    fn snapshot(&self) -> Arc<WorkerCapacitySnapshot> {
+        // The host changes the block size when it rebuilds the worker pool.
+        let block_size = u64::from(self.0.block_size());
+        let workers = self.0.workers();
+        let live_workers = workers.iter().map(|worker| worker.worker());
+        let capacities = workers.iter().filter_map(|worker| {
+            let total_kv_blocks = worker.total_kv_blocks()?;
+            let capacity = total_kv_blocks.saturating_mul(block_size);
+            Some((
+                worker.worker(),
+                usize::try_from(capacity).unwrap_or(usize::MAX),
+            ))
+        });
+        Arc::new(WorkerCapacitySnapshot::new(capacities).with_live_workers(live_workers))
+    }
+
+    fn now(&self) -> Instant {
+        self.0.now()
+    }
 }
 
 impl<F> WorkerCapacityProvider for F

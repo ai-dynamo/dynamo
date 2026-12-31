@@ -10,6 +10,7 @@
 mod capacity;
 pub(crate) mod scheduler;
 
+use capacity::HostCapacity;
 pub use capacity::{WorkerCapacityProvider, WorkerCapacitySnapshot};
 
 use std::sync::{Arc, OnceLock};
@@ -36,21 +37,7 @@ const CAPACITY_SNAPSHOT_TTL: Duration = Duration::from_millis(100);
 pub(crate) fn capacity_provider(
     context: RequestClassifierContext,
 ) -> Arc<dyn WorkerCapacityProvider> {
-    Arc::new(move || {
-        // The host changes the block size when it rebuilds the worker pool.
-        let block_size = u64::from(context.block_size());
-        let workers = context.workers();
-        let live_workers = workers.iter().map(|worker| worker.worker());
-        let capacities = workers.iter().filter_map(|worker| {
-            let total_kv_blocks = worker.total_kv_blocks()?;
-            let capacity = total_kv_blocks.saturating_mul(block_size);
-            Some((
-                worker.worker(),
-                usize::try_from(capacity).unwrap_or(usize::MAX),
-            ))
-        });
-        Arc::new(WorkerCapacitySnapshot::new(capacities).with_live_workers(live_workers))
-    })
+    Arc::new(HostCapacity(context))
 }
 
 fn classifier_provider(
@@ -104,8 +91,12 @@ impl WorkerCapacityCache {
         }
     }
 
+    pub(crate) fn now(&self) -> Instant {
+        self.provider.now()
+    }
+
     pub(crate) fn snapshot(&self) -> Arc<WorkerCapacitySnapshot> {
-        let now = Instant::now();
+        let now = self.now();
         let mut cache = self.cached.lock();
         if let Some((taken_at, snapshot)) = cache.as_ref()
             && now.saturating_duration_since(*taken_at) < CAPACITY_SNAPSHOT_TTL
@@ -148,7 +139,7 @@ impl Inner {
             if !state.requests.contains_key(request_id) {
                 return;
             }
-            if !state.on_event(event, &capacities, Instant::now()) {
+            if !state.on_event(event, &capacities, self.capacity_cache.now()) {
                 return;
             }
             debug_enabled.then(|| state.telemetry())
@@ -221,10 +212,11 @@ impl RequestClassifier for ThunderAgentClassifier {
             session.session_final() == Some(true),
         )
         .with_pinned_worker(info.pinned_worker());
+        let now = self.inner.capacity_cache.now();
         self.inner
             .state
             .lock()
-            .register(registration, Instant::now())
+            .register(registration, now)
             .map_err(|error| Box::new(error) as Box<RequestClassifierError>)?;
         // A session's turns wait in their own lane, so a turn the gate holds, or a session
         // bound to a full worker, blocks only that session.
@@ -256,10 +248,8 @@ impl DispatchGate for ThunderAgentGate {
             return DispatchDecision::go(None);
         };
         let capacities = self.inner.capacity_cache.snapshot();
-        self.inner
-            .state
-            .lock()
-            .check(request_id, &capacities, Instant::now())
+        let now = self.inner.capacity_cache.now();
+        self.inner.state.lock().check(request_id, &capacities, now)
     }
 
     fn dispatched(&self, head: &DispatchHead<'_>, target: Option<WorkerWithDpRank>) {
@@ -268,11 +258,12 @@ impl DispatchGate for ThunderAgentGate {
             return;
         };
         let capacities = self.inner.capacity_cache.snapshot();
-        let changed =
-            self.inner
-                .state
-                .lock()
-                .dispatched(request_id, target, &capacities, Instant::now());
+        let now = self.inner.capacity_cache.now();
+        let changed = self
+            .inner
+            .state
+            .lock()
+            .dispatched(request_id, target, &capacities, now);
         if changed {
             self.inner.notify();
         }
@@ -404,6 +395,42 @@ mod tests {
         assert_eq!(provider.snapshot().capacity(worker), Some(3_200));
     }
 
+    #[test]
+    fn the_hold_timeout_runs_on_the_hosts_clock() {
+        let start = Instant::now();
+        let elapsed_s = Arc::new(AtomicUsize::new(0));
+        let host = Arc::clone(&elapsed_s);
+        let context = dynamo_kv_router::plugins::testing::with_clock(
+            RequestClassifierContext::new(1, || {
+                vec![WorkerInfo::new(
+                    WorkerWithDpRank::new(1, 0),
+                    WorkerCapacity::new(None, Some(500)),
+                )]
+            }),
+            move || start + Duration::from_secs(host.load(Ordering::Relaxed) as u64),
+        );
+        let config = config();
+        let timeout = config.resume_timeout_seconds;
+        let mut classifier =
+            ThunderAgentClassifier::new(config, capacity_provider(context)).unwrap();
+        let gate = classifier.dispatch_gate().unwrap();
+        let session = SessionContext::new("a".into(), None, None, None);
+        // The turn never fits, so only the timeout lets it go.
+        classify(&mut classifier, session_request("a1", "a", 900)).unwrap();
+        let forced_at = start + Duration::from_secs_f64(timeout);
+        assert_eq!(
+            gate.check(&head("a1", &session, 900)),
+            DispatchDecision::Hold {
+                until: Some(forced_at)
+            }
+        );
+        elapsed_s.store(timeout as usize, Ordering::Relaxed);
+        assert_eq!(
+            gate.check(&head("a1", &session, 900)),
+            DispatchDecision::go(Some(WorkerWithDpRank::new(1, 0)))
+        );
+    }
+
     #[tokio::test]
     async fn classify_returns_at_once_and_the_gate_decides() {
         // Room for one 200-token turn plus its buffer, not two.
@@ -454,6 +481,8 @@ mod tests {
             .on_event(ClassifyEvent::Sent {
                 request_id: "a1".into(),
                 worker: WorkerWithDpRank::new(1, 0),
+                disaggregated: false,
+                at: Instant::now(),
             })
             .await;
         classifier
@@ -461,6 +490,8 @@ mod tests {
                 request_id: "a1".into(),
                 worker: WorkerWithDpRank::new(1, 0),
                 context_tokens: Some(50),
+                finish_reason: None,
+                at: Instant::now(),
             })
             .await;
         assert!(wakes.load(Ordering::Relaxed) > before);

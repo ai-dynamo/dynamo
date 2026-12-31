@@ -52,7 +52,7 @@ pub use crate::session_prefix_index::{
 };
 pub use crate::session_updates::SessionUpdateSender;
 pub use crate::thread_pool::ThreadPoolIndexer;
-pub use crate::traits::{KvIndexerInterface, SyncIndexer};
+pub use crate::traits::{KvIndexerInterface, StoredBlockObserver, SyncIndexer};
 pub use crate::types::{
     KvRouterError, MatchDetails, RoutingDecisionHashes, WireTieredMatchDetails,
 };

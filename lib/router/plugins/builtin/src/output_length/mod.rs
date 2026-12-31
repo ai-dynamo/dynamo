@@ -230,6 +230,8 @@ mod tests {
                 request_id: request_id.to_owned(),
                 worker: WORKER,
                 context_tokens,
+                finish_reason: None,
+                at: now.into(),
             },
             now,
         );
@@ -262,6 +264,8 @@ mod tests {
                 request_id: "a2".to_owned(),
                 worker: Some(WORKER),
                 error: None,
+                reason: AbortReason::Dropped,
+                at: now.into(),
             },
             now,
         );

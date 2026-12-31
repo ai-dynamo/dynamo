@@ -516,11 +516,31 @@ impl Indexer {
         }
     }
 
+    /// Tell `observer` of every stored event given to this index from now on, before it is
+    /// applied. Only the first observer is kept. Returns false for an index that applies no
+    /// events of its own.
+    pub fn set_stored_observer(&self, observer: Arc<dyn crate::StoredBlockObserver>) -> bool {
+        match self {
+            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                lower_tier.set_stored_observer(observer);
+                true
+            }
+            Self::Remote { .. } | Self::None => false,
+        }
+    }
+
+    fn observe_stored(&self, event: &RouterEvent) {
+        if let Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } = self {
+            lower_tier.observe_stored(event);
+        }
+    }
+
     /// Apply an event without tier dispatch — kept for callers that have
     /// already determined this is a device-tier event. Most callers should
     /// use [`Self::apply_event_routed`]. A group-tagged event still goes to
     /// the presence table, never to the attention tree.
     pub async fn apply_event(&self, mut event: RouterEvent) {
+        self.observe_stored(&event);
         if changes_checkpoints(&event) {
             let (rest, checkpoints) = self.queue_checkpoint_change(event);
             // Waits as the other two paths do: for a clear, and for the
@@ -548,6 +568,7 @@ impl Indexer {
     /// indexes according to the event's reset scope. Failures are logged and
     /// the first one is returned after every tier was attempted.
     pub async fn apply_event_routed(&self, mut event: RouterEvent) -> Result<(), KvRouterError> {
+        self.observe_stored(&event);
         let targets_primary = match event.targets_primary() {
             Ok(targets_primary) => targets_primary,
             Err(_) => {
@@ -744,6 +765,7 @@ impl Indexer {
     /// that lists its owner as hybrid completes once the owner is listed. Unlike
     /// [`Self::apply_event_routed`], the first failure stops the fan-out.
     pub async fn try_apply_event(&self, mut event: RouterEvent) -> Result<(), KvRouterError> {
+        self.observe_stored(&event);
         // Checked before the checkpoint lanes take a tagged event, so that
         // one whose domain does not resolve is counted and not dropped there.
         let targets_primary = match event.targets_primary() {
@@ -1417,6 +1439,18 @@ impl Indexer {
                 lower_tier,
                 ..
             } => Some(primary.track_resident_blocks().with_lower_tier(lower_tier)),
+            Self::Remote { .. } | Self::None => None,
+        }
+    }
+
+    /// Host-pinned block counts of the cache owners attached to workers, as
+    /// [`LowerTierIndexers::cache_owner_block_counts`] describes; `None` without local lower
+    /// tiers. Unlike [`Self::track_resident_blocks`], it starts no tracking.
+    pub fn cache_owner_block_counts(&self) -> Option<crate::CacheOwnerBlockCounts> {
+        match self {
+            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                lower_tier.cache_owner_block_counts()
+            }
             Self::Remote { .. } | Self::None => None,
         }
     }
@@ -2566,6 +2600,64 @@ mod tests {
         .with_kv_cache_group(KvCacheGroupTag {
             kind: KvCacheGroupKind::RecurrentCheckpoint,
         })
+    }
+
+    /// The parent, and the token hash and block hash of each block.
+    type SeenStore = (Option<u64>, Vec<(u64, u64)>);
+
+    #[derive(Default)]
+    struct SeenStores(std::sync::Mutex<Vec<SeenStore>>);
+
+    impl crate::StoredBlockObserver for SeenStores {
+        fn stored(
+            &self,
+            parent: Option<ExternalSequenceBlockHash>,
+            blocks: &mut dyn Iterator<Item = (LocalBlockHash, ExternalSequenceBlockHash)>,
+        ) {
+            self.0.lock().unwrap().push((
+                parent.map(|parent| parent.0),
+                blocks.map(|(tokens, block)| (tokens.0, block.0)).collect(),
+            ));
+        }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn stored_observer_sees_each_block_store_once_on_every_path(
+        #[values(1, 2)] threads: usize,
+    ) {
+        let index = create_indexer(4, threads);
+        let seen = Arc::new(SeenStores::default());
+        assert!(index.set_stored_observer(seen.clone()));
+        let device = store_event(7, 0, 1, &[], &[11, 12], StorageTier::Device);
+        let host = store_event(7, 0, 2, &[11, 12], &[13], StorageTier::HostPinned);
+        let expected: Vec<_> = [&device, &host, &device]
+            .into_iter()
+            .map(|event| {
+                let KvCacheEventData::Stored(stored) = &event.event.data else {
+                    panic!("stored event");
+                };
+                let blocks = stored.blocks.iter();
+                (
+                    stored.parent_hash.map(|parent| parent.0),
+                    blocks
+                        .map(|block| (block.tokens_hash.0, block.block_hash.0))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+
+        index.try_apply_event(device.clone()).await.unwrap();
+        index.apply_event_routed(host).await.unwrap();
+        index.apply_event(device).await;
+        // Recurrent state is not a block's tokens.
+        index
+            .try_apply_event(checkpoint_store(WorkerWithDpRank::new(7, 0), &[99]))
+            .await
+            .unwrap();
+
+        assert_eq!(*seen.0.lock().unwrap(), expected);
+        assert!(!Indexer::None.set_stored_observer(seen));
     }
 
     /// Whether the checkpoint table holds `hash` for `worker` on the device.

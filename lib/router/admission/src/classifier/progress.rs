@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -34,6 +35,7 @@ struct TokenHistory {
     initial_prompt_len: OnceLock<usize>,
     mm: OnceLock<Box<MmRoutingInfo>>,
     output: Mutex<Vec<u32>>,
+    metadata: OnceLock<BTreeMap<String, String>>,
 }
 
 impl fmt::Debug for TokenHistory {
@@ -87,6 +89,7 @@ impl RequestProgress {
                 initial_prompt_len: OnceLock::new(),
                 mm: OnceLock::new(),
                 output: Mutex::new(Vec::new()),
+                metadata: OnceLock::new(),
             })
         });
         let observed = Arc::new(Observed {
@@ -181,6 +184,21 @@ impl RequestProgress {
             .and_then(|tokens| tokens.mm.get())
             .and_then(|mm| mm.block_hashes.get(block))
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// The metadata the request reached the router with: each `x-dynamo-meta-<key>` header under
+    /// its lowercase `<key>`, such as a tenant or a service tier. Empty when the request has
+    /// none or [`RequestInputs::METADATA`] was not requested.
+    ///
+    /// Dynamo passes on what the caller sent. A value that decides what a request may use can
+    /// be trusted only where a gateway in front of Dynamo sets it and drops the client's own.
+    pub fn metadata(&self) -> &BTreeMap<String, String> {
+        static NONE: BTreeMap<String, String> = BTreeMap::new();
+        self.observed
+            .tokens
+            .as_deref()
+            .and_then(|inputs| inputs.metadata.get())
+            .unwrap_or(&NONE)
     }
 
     /// Worker-reported prompt length (if known) and generated token count for a
@@ -283,6 +301,14 @@ impl RequestProgressUpdater {
             let mut output = tokens.output.lock();
             output.clear();
             output.extend_from_slice(replayed);
+        }
+    }
+
+    pub(crate) fn observe_metadata(&self, metadata: &BTreeMap<String, String>) {
+        if let Some(inputs) = self.observed.tokens.as_deref()
+            && inputs.inputs.contains(RequestInputs::METADATA)
+        {
+            inputs.metadata.get_or_init(|| metadata.clone());
         }
     }
 

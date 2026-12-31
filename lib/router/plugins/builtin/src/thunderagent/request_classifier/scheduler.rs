@@ -539,17 +539,20 @@ impl<M> State<M> {
         now: Instant,
     ) -> bool {
         let changed = match event {
-            ClassifyEvent::Sent { request_id, worker }
-                if self
-                    .requests
-                    .get(&request_id)
-                    .is_some_and(|request| request.phase == RequestPhase::Queued) =>
+            ClassifyEvent::Sent {
+                request_id, worker, ..
+            } if self
+                .requests
+                .get(&request_id)
+                .is_some_and(|request| request.phase == RequestPhase::Queued) =>
             {
                 // The host dispatched without asking the gate (a class that never queues):
                 // commit as if it had, with the worker it chose.
                 return self.dispatched(&request_id, Some(worker), capacities, now);
             }
-            ClassifyEvent::Sent { request_id, worker } => self.sent(&request_id, worker),
+            ClassifyEvent::Sent {
+                request_id, worker, ..
+            } => self.sent(&request_id, worker),
             ClassifyEvent::Completed {
                 request_id,
                 context_tokens,
@@ -1438,6 +1441,8 @@ mod tests {
             ClassifyEvent::Sent {
                 request_id: request_id.into(),
                 worker,
+                disaggregated: false,
+                at: Instant::now(),
             },
             caps,
             now,
@@ -1447,6 +1452,8 @@ mod tests {
                 request_id: request_id.into(),
                 worker,
                 context_tokens: Some(tokens),
+                finish_reason: None,
+                at: Instant::now(),
             },
             caps,
             now,
@@ -1480,6 +1487,8 @@ mod tests {
         let sent = |worker| ClassifyEvent::Sent {
             request_id: "a1".into(),
             worker,
+            disaggregated: false,
+            at: Instant::now(),
         };
         assert!(!state.on_event(sent(worker(1)), &caps, now));
         assert!(state.on_event(sent(worker(2)), &caps, now));
@@ -1701,6 +1710,8 @@ mod tests {
         let sent = |request_id: &str| ClassifyEvent::Sent {
             request_id: request_id.into(),
             worker: worker(1),
+            disaggregated: false,
+            at: Instant::now(),
         };
 
         // A class that never queues admits a1 without asking the gate; `Sent` is the first
@@ -1724,6 +1735,8 @@ mod tests {
                 request_id: "a2".into(),
                 worker: None,
                 error: None,
+                reason: AbortReason::Dropped,
+                at: Instant::now(),
             },
             &caps,
             now,
@@ -1803,6 +1816,8 @@ mod tests {
                 request_id: "a1".into(),
                 worker: None,
                 error: None,
+                reason: AbortReason::Dropped,
+                at: Instant::now(),
             },
             &caps,
             now,
@@ -1828,6 +1843,8 @@ mod tests {
                 request_id: "a3".into(),
                 worker: Some(worker(1)),
                 error: None,
+                reason: AbortReason::Dropped,
+                at: Instant::now(),
             },
             &caps,
             now,
@@ -2009,6 +2026,8 @@ mod tests {
                 request_id: "b1".into(),
                 worker: Some(worker(1)),
                 error: None,
+                reason: AbortReason::Dropped,
+                at: Instant::now(),
             },
             &caps,
             now,
@@ -2024,6 +2043,8 @@ mod tests {
                 request_id: "a2".into(),
                 worker: Some(worker(1)),
                 error: None,
+                reason: AbortReason::Dropped,
+                at: Instant::now(),
             },
             &caps,
             now,
@@ -2039,6 +2060,8 @@ mod tests {
             ClassifyEvent::Sent {
                 request_id: "c1".into(),
                 worker: worker(2),
+                disaggregated: false,
+                at: Instant::now(),
             },
             &caps,
             now,

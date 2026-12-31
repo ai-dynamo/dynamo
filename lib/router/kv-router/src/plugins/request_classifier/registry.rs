@@ -11,6 +11,8 @@ use thiserror::Error;
 
 use super::{RequestClassifier, RequestClassifierContext};
 use crate::config::KvRouterConfig;
+use crate::scheduling::RouterPolicyConfig;
+use dynamo_admission::PolicyClassTargets;
 
 /// Creates one classifier per routed model during router construction, not per request.
 pub type RequestClassifierFactory =
@@ -25,15 +27,43 @@ pub type RequestClassifierProvider = Arc<
         + Sync,
 >;
 
-/// YAML parameters passed to a linked request-classifier provider.
+/// YAML parameters passed to a linked request-classifier provider, and what it may read of the
+/// policy file they come from.
 #[derive(Debug, Clone)]
 pub struct RequestClassifierParameters {
     parameters: serde_yaml::Value,
     max_policy_classes: usize,
     has_non_queueing_class: bool,
+    policy_classes: Vec<PolicyClassTargets>,
 }
 
 impl RequestClassifierParameters {
+    /// `parameters` alone, as a file that declares no policy classes gives them.
+    pub(crate) fn new(parameters: serde_yaml::Value) -> Self {
+        Self {
+            parameters,
+            max_policy_classes: 1,
+            has_non_queueing_class: false,
+            policy_classes: Vec::new(),
+        }
+    }
+
+    /// The parameters `policy` gives its classifier.
+    fn from_policy(policy: &RouterPolicyConfig, parameters: serde_yaml::Value) -> Self {
+        Self {
+            parameters,
+            max_policy_classes: policy.max_policy_classes(),
+            has_non_queueing_class: policy.has_non_queueing_class(),
+            policy_classes: policy.policy_class_targets(),
+        }
+    }
+
+    /// Every policy class the file declares, with its `slo_ttft_ms` and `slo_itl_ms`: the root
+    /// profile's classes, then each model's in name order. Empty when it declares none.
+    pub fn policy_classes(&self) -> &[PolicyClassTargets] {
+        &self.policy_classes
+    }
+
     /// Largest number of classes in any one policy profile, including model overrides.
     pub fn max_policy_classes(&self) -> usize {
         self.max_policy_classes
@@ -135,26 +165,33 @@ impl RequestClassifierRegistry {
         else {
             return Ok(None);
         };
-        let Some(classifier) = policy.request_classifier() else {
-            return Ok(None);
-        };
-        self.resolve_type_with(
-            classifier.classifier_type(),
-            classifier.parameters().clone(),
-            policy.max_policy_classes(),
-            policy.has_non_queueing_class(),
-        )
-        .map(Some)
+        self.resolve_policy(policy)
     }
 
-    /// Build the factory for one registered classifier type from `parameters`, the mapping a
-    /// policy file would give it.
+    /// Build the factory for the classifier `policy` configures, if any.
+    pub(crate) fn resolve_policy(
+        &self,
+        policy: &RouterPolicyConfig,
+    ) -> Result<Option<RequestClassifierFactory>, RequestClassifierRegistryError> {
+        policy
+            .request_classifier()
+            .map(|classifier| {
+                self.resolve_type_with(
+                    classifier.classifier_type(),
+                    RequestClassifierParameters::from_policy(
+                        policy,
+                        classifier.parameters().clone(),
+                    ),
+                )
+            })
+            .transpose()
+    }
+
+    /// Build the factory for one registered classifier type from `parameters`.
     pub(crate) fn resolve_type_with(
         &self,
         classifier_type: &str,
-        parameters: serde_yaml::Value,
-        max_policy_classes: usize,
-        has_non_queueing_class: bool,
+        parameters: RequestClassifierParameters,
     ) -> Result<RequestClassifierFactory, RequestClassifierRegistryError> {
         let provider = self.providers.get(classifier_type).ok_or_else(|| {
             RequestClassifierRegistryError::UnknownType {
@@ -162,12 +199,7 @@ impl RequestClassifierRegistry {
                 available: self.available_classifier_types(),
             }
         })?;
-        provider(&RequestClassifierParameters {
-            parameters,
-            max_policy_classes,
-            has_non_queueing_class,
-        })
-        .map_err(|source| RequestClassifierRegistryError::Provider {
+        provider(&parameters).map_err(|source| RequestClassifierRegistryError::Provider {
             classifier_type: classifier_type.to_owned(),
             source,
         })

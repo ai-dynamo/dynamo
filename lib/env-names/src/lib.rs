@@ -542,6 +542,8 @@ pub mod llm {
     pub const DYN_FPM_MIN_PUBLISH_INTERVAL_MS: &str = "DYN_FPM_MIN_PUBLISH_INTERVAL_MS";
     /// Refresh stable on_change load on the next eligible frame or complete DP iteration.
     pub const DYN_FPM_MAX_PUBLISH_INTERVAL_MS: &str = "DYN_FPM_MAX_PUBLISH_INTERVAL_MS";
+    /// Makes vLLM workers add what each pass did for single requests.
+    pub const DYN_FPM_REQUEST_DETAIL: &str = "DYN_FPM_REQUEST_DETAIL";
 
     /// Forward-pass-metrics trace configuration.
     pub mod fpm_trace {
@@ -1171,6 +1173,7 @@ mod tests {
             llm::DYN_FPM_PUBLISH_MODE,
             llm::DYN_FPM_MIN_PUBLISH_INTERVAL_MS,
             llm::DYN_FPM_MAX_PUBLISH_INTERVAL_MS,
+            llm::DYN_FPM_REQUEST_DETAIL,
             llm::DYN_ENABLE_SYSTEMONE_API,
             llm::DYN_SYSTEMONE_MAX_INFLIGHT_BRANCHES,
             llm::DYN_SYSTEMONE_MAX_INPUT_TOKENS,

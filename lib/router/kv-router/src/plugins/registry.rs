@@ -14,7 +14,8 @@ use super::hint_policy::{
 };
 use super::request_classifier::registry::RequestClassifierRegistry;
 use super::request_classifier::{
-    RequestClassifierFactory, RequestClassifierProvider, RequestClassifierRegistryError,
+    RequestClassifierFactory, RequestClassifierParameters, RequestClassifierProvider,
+    RequestClassifierRegistryError,
 };
 use super::worker_selection::WorkerSelectionPolicyFactory;
 use super::worker_selection::config::{WorkerSelectionConfig, WorkerSelectionPolicySelection};
@@ -374,8 +375,18 @@ impl RouterPluginRegistry {
         classifier_type: &str,
         parameters: serde_yaml::Value,
     ) -> Result<RequestClassifierFactory, RequestClassifierRegistryError> {
-        self.request_classifiers
-            .resolve_type_with(classifier_type, parameters, 1, false)
+        self.request_classifiers.resolve_type_with(
+            classifier_type,
+            RequestClassifierParameters::new(parameters),
+        )
+    }
+
+    /// Build the factory for the classifier `policy` configures, if any.
+    pub(crate) fn resolve_policy_classifier(
+        &self,
+        policy: &crate::scheduling::RouterPolicyConfig,
+    ) -> Result<Option<RequestClassifierFactory>, RequestClassifierRegistryError> {
+        self.request_classifiers.resolve_policy(policy)
     }
 
     fn available_policy_types(&self) -> String {

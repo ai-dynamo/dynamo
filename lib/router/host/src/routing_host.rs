@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use dynamo_admission::host::AbortCause;
+use dynamo_admission::{AbortReason, host::AbortCause};
 use dynamo_kv_hashing::routing::TokensWithHashes;
 use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
 use dynamo_router_protocol::worker::WorkerWithDpRank;
@@ -64,7 +64,7 @@ pub use builder::{LlmDispatch, MultimodalCache, RoutingHostBuilder};
 pub(super) use cancellation::cancelled_error;
 use cancellation::{CleanupBudget, DispatchCancellation, StagedKv, await_with_cleanup_policy};
 pub(crate) use hosted::hosted_request;
-pub(crate) use kv::observe_request_inputs;
+pub(crate) use kv::{observe_request_inputs, observe_response_item};
 use kv_selection::{RoutingRequestParts, SelectionOptions, WorkerSelection};
 use occupancy::HostedOccupancy;
 pub(crate) use request_guard::prompt_private_blocks;
@@ -157,13 +157,14 @@ fn monitor_response_stream(
         tokio::pin!(stopped);
 
         // Migration acts on errors only; a shutting-down worker sends its error after the terminal frame.
-        let mut drainable_terminal = false;
+        let mut drainable_terminal: Option<AbortReason> = None;
         let mut pending_terminal: Option<Annotated<LLMEngineOutput>> = None;
         // Armed only while draining: a worker that goes quiet without EOF must not hang us.
         let drain_deadline = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(drain_deadline);
 
-        let completed = loop {
+        // Why the request ended without completing; `None` when it completed.
+        let aborted = loop {
             tokio::select! {
                 biased;
 
@@ -179,16 +180,16 @@ fn monitor_response_stream(
                     } else {
                         tracing::debug!(request_id = context.id(), "Request cancelled, ending stream");
                     }
-                    break false;
+                    break Some(AbortReason::Cancelled);
                 }
 
                 item = response_stream.next() => {
                     let Some(item) = item else {
                         // EOF while draining means no trailing error is coming.
-                        if drainable_terminal {
+                        if drainable_terminal.is_some() {
                             guard.record_migration_failure(None);
                         }
-                        break !drainable_terminal;
+                        break drainable_terminal;
                     };
                     let outcome = classify_response_item(&item);
                     guard.on_item(&item).await;
@@ -208,18 +209,18 @@ fn monitor_response_stream(
                                 .as_ref()
                                 .is_some_and(|error| crate::migration::is_migratable(error));
                             if !migratable || !guard.release_for_retry().await {
-                                guard
-                                    .abort(item.error.as_ref().map(|e| e as &AbortCause))
-                                    .await;
+                                match item.error.as_ref() {
+                                    Some(error) => guard.abort(Some(error)).await,
+                                    None => guard.abort_without_error(AbortReason::Error).await,
+                                }
                             }
                             yield item;
-                            break false;
+                            break Some(AbortReason::Error);
                         }
-                        ResponseItemOutcome::DrainableTerminal => {
+                        ResponseItemOutcome::DrainableTerminal(reason) => {
                             // Armed once: re-arming per frame would let a flood of terminals
                             // postpone the deadline forever.
-                            if !drainable_terminal {
-                                drainable_terminal = true;
+                            if drainable_terminal.replace(reason).is_none() {
                                 drain_deadline.as_mut().reset(tokio::time::Instant::now() + DRAIN_TIMEOUT);
                             }
                             // Only the newest terminal frame can be the last one.
@@ -231,12 +232,12 @@ fn monitor_response_stream(
                             // `is_elapsed()`: a `Sleep` that is never polled never reports elapsed.
                             if tokio::time::Instant::now() >= drain_deadline.deadline() {
                                 guard.record_migration_failure(None);
-                                break false;
+                                break drainable_terminal;
                             }
                         }
                         ResponseItemOutcome::Healthy => {
                             // More data followed, so the withheld frame was not last after all.
-                            drainable_terminal = false;
+                            drainable_terminal = None;
                             if let Some(previous) = pending_terminal.take() {
                                 yield previous;
                             }
@@ -246,21 +247,20 @@ fn monitor_response_stream(
                 }
 
                 // Last arm: a frame that is already available always beats an expired drain.
-                _ = &mut drain_deadline, if drainable_terminal => {
+                _ = &mut drain_deadline, if drainable_terminal.is_some() => {
                     tracing::debug!(
                         request_id = context.id(),
                         "Terminal frame was not followed by an error within {DRAIN_TIMEOUT:?}, ending stream"
                     );
                     guard.record_migration_failure(None);
-                    break false;
+                    break drainable_terminal;
                 }
             }
         };
 
-        if completed {
-            guard.complete().await;
-        } else {
-            guard.abort(None).await;
+        match aborted {
+            None => guard.complete().await,
+            Some(reason) => guard.abort_without_error(reason).await,
         }
         // Released only now: the drain proved it was last, and the booking is already gone.
         if let Some(pending) = pending_terminal.take() {
@@ -423,6 +423,15 @@ impl RoutingHost {
     pub fn kv_router(&self) -> &Arc<KvRouter> {
         self.kv_router_if_enabled()
             .expect("routing host has no KV capability")
+    }
+
+    pub(crate) fn endpoint(&self) -> &dynamo_runtime::component::Endpoint {
+        &self.inner.client.endpoint
+    }
+
+    /// The load monitor of this host's workers, when its load context runs one.
+    pub(crate) fn load_monitor(&self) -> Option<&dynamo_state_sync::load::KvWorkerMonitor> {
+        self.routing_context.as_ref()?.monitor()
     }
 
     pub(crate) fn kv_router_if_enabled(&self) -> Option<&Arc<KvRouter>> {
@@ -813,7 +822,8 @@ pub(crate) enum ResponseItemOutcome {
     /// The stream is healthy and must keep running.
     Healthy,
     /// Terminal by finish reason only; withheld while the stream drains for a trailing error.
-    DrainableTerminal,
+    /// Carries what the finish reason says about why the request ended.
+    DrainableTerminal(AbortReason),
     /// Terminal and carries the error itself. Yielded, and the stream ends.
     Failed,
 }
@@ -822,15 +832,16 @@ pub(crate) fn classify_response_item(item: &Annotated<LLMEngineOutput>) -> Respo
     if item.error.is_some() || item.event.as_deref() == Some("error") {
         return ResponseItemOutcome::Failed;
     }
-    let terminal = item
+    match item
         .data
         .as_ref()
         .and_then(|data| data.finish_reason.as_ref())
-        .is_some_and(|reason| matches!(reason, FinishReason::Error(_) | FinishReason::Cancelled));
-    if terminal {
-        ResponseItemOutcome::DrainableTerminal
-    } else {
-        ResponseItemOutcome::Healthy
+    {
+        Some(FinishReason::Error(_)) => ResponseItemOutcome::DrainableTerminal(AbortReason::Error),
+        Some(FinishReason::Cancelled) => {
+            ResponseItemOutcome::DrainableTerminal(AbortReason::Cancelled)
+        }
+        _ => ResponseItemOutcome::Healthy,
     }
 }
 

@@ -11713,3 +11713,45 @@ def test_power_window_keeps_shadows_unextended_on_other_layouts():
     )
 
     assert stub._bench_power_decode_step(point) == (None, "kvwarm_shadow_headroom")
+
+
+def test_request_detail_is_published_only_when_on_and_covers_empty_steps(
+    heartbeat_scheduler,
+):
+    """A load that ran while nothing was computed is in the next pass's frame."""
+    stub, _, _ = heartbeat_scheduler
+    published = []
+    stub._publisher = SimpleNamespace(
+        HEARTBEAT_INTERVAL=1.0,
+        publish=published.append,
+        set_activity=lambda _: None,
+        set_heartbeat_state=lambda *_: None,
+    )
+    stub.finished_recving_kv_req_ids = set()
+    passed = SimpleNamespace(
+        total_num_scheduled_tokens=8,
+        scheduled_new_reqs=[_make_new_request("r-1a2b3c4d", 24, 16)],
+        scheduled_cached_reqs=_CachedRequestStub(),
+        num_scheduled_tokens={"r-1a2b3c4d": 8},
+    )
+
+    stub.update_from_output(passed, object())
+    assert published.pop().request_detail is None
+
+    stub._request_detail = instrumented_scheduler_module.RequestDetailTracker()
+    request = _make_request(RequestStatus.WAITING_FOR_REMOTE_KVS, 24, 16)
+    request.request_id = "r-1a2b3c4d"
+    request.prefill_stats = None
+    stub.kv_holding_waiting.append(request)
+    stub.update_from_output(SimpleNamespace(total_num_scheduled_tokens=0), object())
+    stub.kv_holding_waiting.clear()
+    request.status = RequestStatus.RUNNING
+    stub.update_from_output(SimpleNamespace(total_num_scheduled_tokens=0), object())
+    assert published == []
+    stub.update_from_output(passed, object())
+
+    detail = published.pop().request_detail
+    assert [(p.request_id, p.num_tokens) for p in detail.prefills] == [("r", 8)]
+    (load,) = detail.kv_loads
+    assert (load.request_id, load.num_tokens) == ("r", 16)
+    assert load.start_time <= load.finish_time <= detail.end_time

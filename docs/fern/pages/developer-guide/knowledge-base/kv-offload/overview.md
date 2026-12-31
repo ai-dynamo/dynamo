@@ -72,7 +72,7 @@ Each engine reports offloaded blocks differently, which decides what the router 
 
 | Engine | Version | GPU | Host memory | Disk | Shared or peer KV |
 |---|---|---|---|---|---|
-| vLLM | vLLM v0.24.0+, Dynamo 1.3.0+ | Per tier | Per tier (`OffloadingConnector` events) | Per tier (experimental) | Through [KV Cache Runner (KVCR)](kvcr.md) |
+| vLLM | vLLM v0.24.0+, Dynamo 1.3.0+ | Per tier | Per tier (`OffloadingConnector` events) | Per tier (experimental) | Through [KV Cache Runner (KVCR)](kvcr.md), or `MooncakeStoreConnector` + Mooncake (`--shared-cache-type vllm_mooncake`) |
 | SGLang | SGLang 0.5.11+ (0.5.13+ with Mooncake), Dynamo 1.2+ | Per tier | Per tier (HiCache events) | - | HiCache + Mooncake (`--shared-cache-type hicache`) |
 | TensorRT-LLM | Dynamo 1.3.0+ | Cached or not, no tier (`--publish-kv-events`) | Same as GPU | - | - |
 

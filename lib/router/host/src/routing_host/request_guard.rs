@@ -12,7 +12,7 @@ use crate::{
     prefill_router::BYPASS_REMOTE_PREFILL_ANNOTATION,
     request_lease::{RequestAttemptLease, RequestAttemptRelease},
 };
-use dynamo_admission::host::AbortCause;
+use dynamo_admission::{AbortReason, host::AbortCause};
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_frontend_protocols::{
     request_state::{
@@ -838,7 +838,7 @@ impl RequestGuard {
         self.observability.observe_response();
         let new_tokens = item.data.as_ref().map_or(0, |data| data.token_ids.len());
         self.touch_request_lease(new_tokens);
-        self.observe_classifier(item, new_tokens);
+        self.observe_classifier(item);
         self.mark_prefill_on_first_tokens(item).await;
         self.materialize_output_hashes(item);
         self.observability.observe_tokens(new_tokens);
@@ -860,29 +860,12 @@ impl RequestGuard {
         }
     }
 
-    fn observe_classifier(&mut self, item: &Annotated<LLMEngineOutput>, new_tokens: usize) {
+    fn observe_classifier(&mut self, item: &Annotated<LLMEngineOutput>) {
         let Some(lifecycle) = self.cleanup.request_lifecycle_mut() else {
             return;
         };
         lifecycle.responding();
-        lifecycle.observe_output_tokens(new_tokens);
-        if let Some(data) = item.data.as_ref()
-            && data.index.unwrap_or(0) == 0
-            && !data.token_ids.is_empty()
-        {
-            lifecycle.observe_output_token_ids(&data.token_ids);
-        }
-        if let Some(usage) = item
-            .data
-            .as_ref()
-            .and_then(|data| data.completion_usage.as_ref())
-        {
-            lifecycle.observe_mm_usage(
-                usage.prompt_tokens as usize,
-                usage.completion_tokens as usize,
-            );
-            lifecycle.observe_context_tokens(usage.total_tokens as usize);
-        }
+        super::observe_response_item(lifecycle, item);
     }
 
     /// The first output tokens mean prefill is over: release the prompt's
@@ -990,6 +973,14 @@ impl RequestGuard {
             lifecycle.abort(
                 cause.map(dynamo_frontend_protocols::request_state::migration::owned_abort_error),
             );
+        }
+        self.cleanup.finish().await;
+    }
+
+    /// As [`Self::abort`], when the host knows why the attempt ended but has no error.
+    pub(super) async fn abort_without_error(&mut self, reason: AbortReason) {
+        if let Some(lifecycle) = self.cleanup.request_lifecycle_mut() {
+            lifecycle.abort_without_error(reason);
         }
         self.cleanup.finish().await;
     }

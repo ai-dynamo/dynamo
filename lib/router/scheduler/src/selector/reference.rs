@@ -141,7 +141,8 @@ fn selection_weights(
         shared_cache_multiplier: kv_router_config.shared_cache_multiplier().unwrap_or(
             match kv_router_config.shared_cache_type() {
                 dynamo_worker_selection::SharedCacheType::None => 0.0,
-                dynamo_worker_selection::SharedCacheType::Hicache => 0.5,
+                dynamo_worker_selection::SharedCacheType::Hicache
+                | dynamo_worker_selection::SharedCacheType::VllmMooncake => 0.5,
             },
         ),
     }
