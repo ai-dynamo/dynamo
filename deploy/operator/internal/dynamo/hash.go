@@ -25,6 +25,7 @@ import (
 	"sort"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	dynamolpx "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/provideroverride"
@@ -83,7 +84,7 @@ func ComputeDGDWorkersSpecHash(dgd *v1beta1.DynamoGraphDeployment) (string, erro
 				spec.Env = workerHashGeneralEnvironment(&spec)
 			}
 			annotations := GetDCDKubeAnnotations(dcd)
-			if compatibility.RolloutStrategyAnnotationsInPlace.Enabled(dgd.Annotations) {
+			if WorkerHashExcludesRolloutStrategy(dgd) {
 				StripDeploymentStrategyAnnotations(annotations)
 				stripWorkerHashDeploymentStrategyAnnotations(&spec)
 			}
@@ -104,6 +105,14 @@ func ComputeDGDWorkersSpecHash(dgd *v1beta1.DynamoGraphDeployment) (string, erro
 
 	hash := sha256.Sum256(data)
 	return hex.EncodeToString(hash[:])[:8], nil
+}
+
+// WorkerHashExcludesRolloutStrategy tells if the worker hash of dgd omits the
+// rollout strategy annotations. This is true for a 1.9.0+ origin, and for an
+// older DGD after the controller migrates its stored hash.
+func WorkerHashExcludesRolloutStrategy(dgd *v1beta1.DynamoGraphDeployment) bool {
+	return compatibility.RolloutStrategyAnnotationsInPlace.Enabled(dgd.Annotations) ||
+		dgd.Annotations[commonconsts.AnnotationWorkerHashExcludesRolloutStrategy] == commonconsts.KubeLabelValueTrue
 }
 
 // stripWorkerHashDeploymentStrategyAnnotations removes rollout strategy keys

@@ -984,6 +984,28 @@ func (v *dynamoGraphDeploymentValidation) validateObjectMetaUpdate(
 		))
 	}
 
+	// Only the configured operator identity records the rollout strategy hash
+	// migration. Like the provider annotation, this check needs a known identity.
+	// No caller can change or remove the marker.
+	newMarker, newMarkerExists := newObjectMeta.Annotations[consts.AnnotationWorkerHashExcludesRolloutStrategy]
+	oldMarker, oldMarkerExists := oldObjectMeta.Annotations[consts.AnnotationWorkerHashExcludesRolloutStrategy]
+	markerPath := annotationsPath.Key(consts.AnnotationWorkerHashExcludesRolloutStrategy)
+	if !oldMarkerExists && newMarkerExists {
+		if v.operatorPrincipal != "" && (v.userInfo == nil || v.userInfo.Username != v.operatorPrincipal) {
+			allErrs = append(allErrs, field.Forbidden(markerPath, "may only be set by the Dynamo operator"))
+		}
+		if newMarker != consts.KubeLabelValueTrue {
+			allErrs = append(allErrs, field.Invalid(markerPath, newMarker, `must be "true"`))
+		}
+	}
+	if oldMarkerExists && (!newMarkerExists || newMarker != oldMarker) {
+		var invalidValue any
+		if newMarkerExists {
+			invalidValue = newMarker
+		}
+		allErrs = append(allErrs, field.Invalid(markerPath, invalidValue, apivalidation.FieldImmutableErrorMsg))
+	}
+
 	// Reserve the initial legacy-provider materialization for the configured operator identity.
 	if !oldProviderExists && newProviderExists && v.operatorPrincipal != "" &&
 		(v.userInfo == nil || v.userInfo.Username != v.operatorPrincipal) {

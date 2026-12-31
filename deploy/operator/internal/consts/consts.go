@@ -328,6 +328,13 @@ const (
 	// AnnotationCurrentWorkerHashV2 stores the active v2 worker generation hash.
 	AnnotationCurrentWorkerHashV2 = "nvidia.com/current-worker-hash-v2"
 
+	// AnnotationWorkerHashExcludesRolloutStrategy marks a DGD that an operator
+	// older than 1.9.0 created and whose worker hash excludes the rollout
+	// strategy annotations. Only the controller sets it, one time, with no
+	// worker rollout. AnnotationCurrentWorkerHash then keeps the active DCD
+	// suffix until the next worker generation completes.
+	AnnotationWorkerHashExcludesRolloutStrategy = "nvidia.com/worker-hash-excludes-rollout-strategy"
+
 	// LegacyWorkerHash is a sentinel value used during migration from pre-rolling-update
 	// operator versions. Legacy worker DCDs (those without a worker hash label) are tagged
 	// with this value so the existing rolling update machinery can manage the transition.

@@ -44,6 +44,7 @@ import (
 	commonController "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	networkingv1beta1 "istio.io/client-go/pkg/apis/networking/v1beta1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1144,7 +1145,41 @@ func (r *DynamoComponentDeploymentReconciler) generateDeployment(ctx context.Con
 
 	kubeDeployment = componentdeployment.Render(opt.dynamoComponentDeployment, metav1.ObjectMeta{Labels: dynamo.GetDCDKubeLabels(opt.dynamoComponentDeployment), Annotations: annotations}, podTemplateSpec, strategy)
 
+	err = r.keepLiveRolloutStrategyTemplateAnnotations(ctx, opt.dynamoComponentDeployment, kubeDeployment)
 	return
+}
+
+// keepLiveRolloutStrategyTemplateAnnotations applies to a DCD that keeps the
+// rollout strategy annotations on its pod template (a pre-1.9.0 origin). For an
+// existing Deployment, it copies the live pod template values of these keys, so a
+// strategy-only edit changes Deployment.Spec.Strategy and does not replace pods.
+func (r *DynamoComponentDeploymentReconciler) keepLiveRolloutStrategyTemplateAnnotations(
+	ctx context.Context,
+	dcd *nvidiacomv1beta1.DynamoComponentDeployment,
+	desired *appsv1.Deployment,
+) error {
+	if desired == nil || compatibility.RolloutStrategyAnnotationsInPlace.Enabled(dynamo.DCDOriginAnnotations(dcd, &dcd.Spec.DynamoComponentDeploymentSharedSpec)) {
+		return nil
+	}
+	live := &appsv1.Deployment{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(desired), live); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	for _, key := range commonconsts.KubeDeploymentStrategyAnnotationKeys() {
+		value, exists := live.Spec.Template.Annotations[key]
+		if !exists {
+			delete(desired.Spec.Template.Annotations, key)
+			continue
+		}
+		if desired.Spec.Template.Annotations == nil {
+			desired.Spec.Template.Annotations = map[string]string{}
+		}
+		desired.Spec.Template.Annotations[key] = value
+	}
+	return nil
 }
 
 func getDeploymentRollingUpdateMaxSurgeAndMaxUnavailable(annotations map[string]string) (intstr.IntOrString, intstr.IntOrString) {
