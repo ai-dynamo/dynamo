@@ -3246,9 +3246,6 @@ mod tests {
         );
     }
 
-    /// The registered lookahead reaches the runtime config the router reads:
-    /// 0 and 1 through `enable_eagle`, wider ones through
-    /// `kv_hash_lookahead_tokens`.
     #[tokio::test]
     async fn build_local_model_publishes_registered_hash_lookahead() {
         for (registered, enable_eagle, kv_hash_lookahead_tokens) in

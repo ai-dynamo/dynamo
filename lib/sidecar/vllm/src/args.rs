@@ -65,7 +65,7 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    use clap::Parser;
+    use clap::{CommandFactory, FromArgMatches, Parser};
     use dynamo_backend_common::structural_tag::StructuralTagFlag;
 
     use super::*;
@@ -156,9 +156,14 @@ mod tests {
 
     #[test]
     fn structural_tags_are_left_to_the_engine_when_the_flag_is_absent() {
-        let options = Args::try_parse_from(["sidecar", "--grpc-endpoint", "worker.example:12345"])
-            .unwrap()
-            .engine_options();
+        // Ignore the environment, which may set these for a real deployment.
+        let matches = Args::command()
+            .mut_arg("vllm_http_endpoint", |arg| arg.env(None))
+            .mut_arg("vllm_rl_world_size", |arg| arg.env(None))
+            .mut_arg("vllm_hash_lookahead_tokens", |arg| arg.env(None))
+            .try_get_matches_from(["sidecar", "--grpc-endpoint", "worker.example:12345"])
+            .unwrap();
+        let options = Args::from_arg_matches(&matches).unwrap().engine_options();
         assert_eq!(options.structural_tag, None);
         assert_eq!(options.http_endpoint, None);
         assert_eq!(options.rl_world_size, None);
