@@ -19,7 +19,11 @@
 //! worker after a capability change. For split serving, the prefill engine
 //! must also support the guide.
 //!
-//! Send one constraint. Omit an empty choice list when using another mode.
+//! Send a nonempty list of literal choices or request JSON object mode.
+//! The frontend sends the same value for object mode and the exact
+//! schema `{"type":"object"}`. LPX sends both as a JSON object constraint.
+//! LPX rejects other schemas, regex, grammars and structural tags, even
+//! if the engine advertises them. Omit the choice list for object mode.
 //! LPX rejects an explicit `backend` (even `""`), `whitespace_pattern` and
 //! `ebnf_full_assistant=true`.
 //!

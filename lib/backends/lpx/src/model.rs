@@ -127,7 +127,12 @@ impl DiscoveredEngine {
                 .map(|guided| {
                     guided
                         .modes()
-                        .filter(|mode| *mode != pb::GuidedDecodingMode::Unspecified)
+                        .filter(|mode| {
+                            matches!(
+                                mode,
+                                pb::GuidedDecodingMode::Choice | pb::GuidedDecodingMode::JsonObject
+                            )
+                        })
                         .collect()
                 })
                 .unwrap_or_default(),

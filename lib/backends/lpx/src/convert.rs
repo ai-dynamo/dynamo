@@ -246,9 +246,14 @@ fn guided_decoding(
         ));
     }
 
-    let advertised = |mode: Mode| engine.guided_modes.contains(&mode);
+    if guided.regex.is_some() || guided.grammar.is_some() || guided.structural_tag.is_some() {
+        return Err(invalid_argument(
+            "LPX guided decoding does not support regex, grammar or structural_tag",
+        ));
+    }
+
     let require = |mode: Mode| {
-        if advertised(mode) {
+        if engine.guided_modes.contains(&mode) {
             Ok(())
         } else {
             Err(invalid_argument(format!(
@@ -257,69 +262,38 @@ fn guided_decoding(
             )))
         }
     };
-
-    // Skip grammar parsing if the engine cannot use the grammar.
-    if guided.grammar.is_some() {
-        require(Mode::EbnfGrammar)?;
-    }
-    guided.validate().map_err(|error| {
-        invalid_argument(
-            error
-                .downcast_ref::<DynamoError>()
-                .and_then(DynamoError::public_message)
-                .unwrap_or("invalid guided decoding options"),
-        )
-    })?;
-
-    let guide = if let Some(choices) = guided.choice {
-        require(Mode::Choice)?;
-        if choices.is_empty() || choices.iter().any(String::is_empty) {
-            return Err(invalid_argument("guided decoding choices must be nonempty"));
+    let guide = match (guided.choice, guided.json) {
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => {
+            return Err(invalid_argument(
+                "LPX guided decoding requires a single constraint",
+            ));
         }
-        Guide::Choice(pb::ChoiceConstraint { choices })
-    } else if let Some(json) = guided.json {
-        // Only the exact schema produced for JSON object mode can omit the schema.
-        if advertised(Mode::JsonObject)
-            && json.as_object().is_some_and(|schema| {
+        (Some(choices), None) => {
+            require(Mode::Choice)?;
+            if choices.is_empty() || choices.iter().any(String::is_empty) {
+                return Err(invalid_argument("guided decoding choices must be nonempty"));
+            }
+            Guide::Choice(pb::ChoiceConstraint { choices })
+        }
+        (None, Some(json)) => {
+            // Dynamo represents JSON object mode with just the object type.
+            // Dropping any additional key could weaken the user's constraint.
+            if !json.as_object().is_some_and(|schema| {
                 schema.len() == 1 && schema.get("type").is_some_and(|kind| kind == "object")
-            })
-        {
+            }) {
+                return Err(invalid_argument(
+                    "LPX guided decoding does not support JSON Schema",
+                ));
+            }
+            require(Mode::JsonObject)?;
             Guide::JsonObject(pb::JsonObjectConstraint {})
-        } else {
-            require(Mode::JsonSchema)?;
-            Guide::JsonSchema(guide_json(json)?)
         }
-    } else if let Some(regex) = guided.regex {
-        require(Mode::Regex)?;
-        if regex.is_empty() {
-            return Err(invalid_argument("guided decoding regex must be nonempty"));
-        }
-        Guide::Regex(regex)
-    } else if let Some(grammar) = guided.grammar {
-        if grammar.is_empty() {
-            return Err(invalid_argument("guided decoding grammar must be nonempty"));
-        }
-        Guide::EbnfGrammar(grammar)
-    } else if let Some(tag) = guided.structural_tag {
-        require(Mode::StructuralTag)?;
-        Guide::StructuralTag(guide_json(tag)?)
-    } else {
-        return Ok(None);
     };
     Ok(Some(pb::GuidedDecoding {
         guide: Some(guide),
         backend: String::new(),
     }))
-}
-
-fn guide_json(value: serde_json::Value) -> Result<String, DynamoError> {
-    match value {
-        serde_json::Value::String(text) if !text.is_empty() => Ok(text),
-        serde_json::Value::Object(_) => Ok(value.to_string()),
-        _ => Err(invalid_argument(
-            "guided decoding requires an object or serialized JSON",
-        )),
-    }
 }
 
 fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {

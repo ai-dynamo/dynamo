@@ -239,10 +239,69 @@ async fn a_choice_uses_the_engine_default_and_preserves_cache_isolation() {
 }
 
 #[tokio::test]
-async fn a_guided_decode_preserves_the_session_and_salt_even_on_rejection() {
-    use pb::GuidedDecodingMode::{Choice, Regex};
+async fn only_object_mode_reaches_an_engine_that_also_offers_schema_and_regex() {
+    use pb::GuidedDecodingMode::{JsonObject, JsonSchema, Regex};
+    let fake = FakeEngine::new(AGG);
+    let mut model = model_with_guide_and_cache_salt(JsonObject);
+    model
+        .generation
+        .as_mut()
+        .unwrap()
+        .guided_decoding
+        .as_mut()
+        .unwrap()
+        .modes
+        .extend([JsonSchema as i32, Regex as i32]);
+    *fake.0.model_info.lock().unwrap() = model;
+    let server = FakeServer::start(fake).await;
+    let engine = discover_and_start(&server, AGG).await;
+    let mut request = request();
+    let send = |request| tokio::time::timeout(Duration::from_secs(5), collect(&engine, request));
+    for options in [
+        GuidedDecodingOptions {
+            json: Some(serde_json::json!({"type":"object","required":["answer"]})),
+            ..Default::default()
+        },
+        GuidedDecodingOptions {
+            regex: Some("A+".into()),
+            ..Default::default()
+        },
+    ] {
+        request.sampling_options.guided_decoding = Some(options);
+        let outputs = send(request.clone()).await.expect("rejection");
+        assert_backend(
+            outputs[0].as_ref().expect_err("unsupported guide"),
+            BackendError::InvalidArgument,
+        );
+    }
+    assert!(server.fake.requests().is_empty());
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(serde_json::json!({"type":"object"})),
+        ..Default::default()
+    });
+    let outputs = send(request).await.expect("completion");
+    assert_eq!(
+        outputs.last().unwrap().as_ref().unwrap().finish_reason,
+        Some(FinishReason::Stop)
+    );
+    let sent = server.fake.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].guided,
+        Some(pb::GuidedDecoding {
+            guide: Some(pb::guided_decoding::Guide::JsonObject(
+                pb::JsonObjectConstraint {}
+            )),
+            ..Default::default()
+        })
+    );
+}
 
-    for mode in [Choice, Regex] {
+#[tokio::test]
+async fn a_guided_decode_preserves_the_session_and_salt_even_on_rejection() {
+    use pb::GuidedDecodingMode::{Choice, JsonObject};
+
+    for mode in [Choice, JsonObject] {
         let fake = FakeEngine::new(DECODE);
         *fake.0.model_info.lock().unwrap() = model_with_guide_and_cache_salt(mode);
         let server = FakeServer::start(fake).await;

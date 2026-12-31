@@ -16,7 +16,9 @@ fn build(request: &PreprocessedRequest) -> Result<pb::GenerateRequest, DynamoErr
 
 #[test]
 fn choices_require_explicit_engine_support_and_keep_the_output_budget() {
-    use pb::GuidedDecodingMode::{Choice, Regex};
+    use pb::GuidedDecodingMode::{
+        Choice, EbnfGrammar, JsonObject, JsonSchema, Regex, StructuralTag,
+    };
 
     let mut request = request();
     request.stop_conditions.max_tokens = Some(1);
@@ -40,8 +42,20 @@ fn choices_require_explicit_engine_support_and_keep_the_output_budget() {
     ] {
         assert!(build_generate_request(&mut request.clone(), "test", &unsupported).is_err());
     }
-    let supported = engine(Some(true), vec![0, Choice as i32, i32::MAX, Regex as i32]);
-    assert_eq!(supported.guided_modes, [Choice, Regex]);
+    let supported = engine(
+        Some(true),
+        vec![
+            0,
+            Choice as i32,
+            i32::MAX,
+            Regex as i32,
+            JsonSchema as i32,
+            JsonObject as i32,
+            StructuralTag as i32,
+            EbnfGrammar as i32,
+        ],
+    );
+    assert_eq!(supported.guided_modes, [Choice, JsonObject]);
     let send = |request: &PreprocessedRequest| {
         build_generate_request(&mut request.clone(), "test", &supported)
     };
@@ -86,7 +100,7 @@ fn choices_require_explicit_engine_support_and_keep_the_output_budget() {
         .guided_decoding
         .as_mut()
         .expect("choice");
-    guided.regex = Some(".*".to_string());
+    guided.json = Some(json!({"type":"object"}));
     assert!(send(&request).is_err());
     for invalid in [vec![], vec![String::new()]] {
         request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
@@ -95,10 +109,9 @@ fn choices_require_explicit_engine_support_and_keep_the_output_budget() {
         });
         assert!(send(&request).is_err());
     }
-    // The shared validator omits an empty list when it counts constraints.
     request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
         choice: Some(vec![]),
-        regex: Some(".*".to_owned()),
+        json: Some(json!({"type":"object"})),
         ..Default::default()
     });
     assert!(send(&request).is_err());
@@ -838,105 +851,30 @@ fn in_band_errors_map_by_code_and_retryability() {
 }
 
 #[test]
-fn each_guide_requires_its_own_advertised_mode() {
+fn a_json_object_requires_its_own_advertised_mode() {
     use pb::GuidedDecodingMode as Mode;
-    use pb::guided_decoding::Guide;
     let mut request = request();
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(json!({"type":"object"})),
+        ..Default::default()
+    });
     let mut engine = discovered(AGG);
-    let object = json!({"type":"object"});
-    let schema = json!({"type":"string","enum":["yes","no"]});
-    let cases = [
-        (
-            Mode::JsonObject,
-            GuidedDecodingOptions {
-                json: Some(object.clone()),
-                ..Default::default()
-            },
-            Guide::JsonObject(pb::JsonObjectConstraint {}),
-        ),
-        (
-            Mode::JsonSchema,
-            GuidedDecodingOptions {
-                json: Some(schema.clone()),
-                ..Default::default()
-            },
-            Guide::JsonSchema(schema.to_string()),
-        ),
-        (
-            Mode::JsonSchema,
-            GuidedDecodingOptions {
-                json: Some(json!(schema.to_string())),
-                ..Default::default()
-            },
-            Guide::JsonSchema(schema.to_string()),
-        ),
-        (
-            Mode::Regex,
-            GuidedDecodingOptions {
-                regex: Some("[a-z]+".into()),
-                ..Default::default()
-            },
-            Guide::Regex("[a-z]+".into()),
-        ),
-        (
-            Mode::EbnfGrammar,
-            GuidedDecodingOptions {
-                grammar: Some("root ::= \"a\"".into()),
-                ..Default::default()
-            },
-            Guide::EbnfGrammar("root ::= \"a\"".into()),
-        ),
-        (
-            Mode::StructuralTag,
-            GuidedDecodingOptions {
-                structural_tag: Some(json!({"type":"structural_tag"})),
-                ..Default::default()
-            },
-            Guide::StructuralTag(json!({"type":"structural_tag"}).to_string()),
-        ),
-    ];
-    for (mode, options, expected) in cases {
-        request.sampling_options.guided_decoding = Some(options);
-        engine.guided_modes = vec![Mode::Choice];
-        assert!(build_generate_request(&mut request.clone(), "test", &engine).is_err());
-        engine.guided_modes = vec![mode];
-        let guided = build_generate_request(&mut request, "test", &engine)
-            .expect("advertised guide")
-            .guided
-            .expect("advertised guide");
-        assert_eq!(guided.guide, Some(expected));
-        assert!(guided.backend.is_empty());
-    }
-    engine.guided_modes = vec![Mode::JsonSchema];
-    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
-        json: Some(object.clone()),
-        ..Default::default()
-    });
-    let guided = build_generate_request(&mut request, "test", &engine)
-        .expect("advertised guide")
-        .guided
-        .expect("advertised guide");
-    assert_eq!(guided.guide, Some(Guide::JsonSchema(object.to_string())));
-    let required = json!({"type":"object","required":["answer"]});
-    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
-        json: Some(required.clone()),
-        ..Default::default()
-    });
-    engine.guided_modes = vec![Mode::JsonObject];
-    assert!(build_generate_request(&mut request.clone(), "test", &engine).is_err());
-    engine.guided_modes.push(Mode::JsonSchema);
-    let sent = build_generate_request(&mut request, "test", &engine).expect("full schema");
-    assert_eq!(
-        sent.guided.expect("guide").guide,
-        Some(Guide::JsonSchema(required.to_string()))
-    );
+    engine.guided_modes = vec![Mode::Choice, Mode::JsonSchema];
+    assert!(build_generate_request(&mut request, "test", &engine).is_err());
 }
 
 #[test]
 fn invalid_guides_fail_even_for_advertised_modes() {
     use pb::GuidedDecodingMode as Mode;
     let mut engine = discovered(AGG);
-    engine.guided_modes = vec![Mode::Choice, Mode::EbnfGrammar];
+    engine.guided_modes = vec![
+        Mode::Choice,
+        Mode::JsonObject,
+        Mode::JsonSchema,
+        Mode::Regex,
+        Mode::EbnfGrammar,
+        Mode::StructuralTag,
+    ];
     let reject = |options, field: &str| {
         let mut request = request();
         request.sampling_options.guided_decoding = Some(options);
@@ -972,11 +910,46 @@ fn invalid_guides_fail_even_for_advertised_modes() {
         },
         "ebnf_full_assistant",
     );
-    reject(
-        GuidedDecodingOptions {
-            grammar: Some("root ::= root root".into()),
-            ..Default::default()
-        },
-        "guided_grammar",
-    );
+    for json in [
+        json!({"type":"object","required":["answer"]}),
+        json!({"type":"object","properties":{}}),
+        json!({"type":"string"}),
+        json!(r#"{"type":"object"}"#),
+        json!({}),
+        json!(true),
+    ] {
+        reject(
+            GuidedDecodingOptions {
+                json: Some(json),
+                ..Default::default()
+            },
+            "JSON Schema",
+        );
+    }
+    for choice in [None, Some(vec!["A".into()])] {
+        reject(
+            GuidedDecodingOptions {
+                regex: Some("A+".into()),
+                choice: choice.clone(),
+                ..Default::default()
+            },
+            "regex",
+        );
+        reject(
+            GuidedDecodingOptions {
+                grammar: Some(r#"root ::= "A""#.into()),
+                choice: choice.clone(),
+                ..Default::default()
+            },
+            "grammar",
+        );
+        reject(
+            GuidedDecodingOptions {
+                structural_tag: Some(json!({"type":"structural_tag"})),
+                choice,
+                ..Default::default()
+            },
+            "structural_tag",
+        );
+    }
 }
