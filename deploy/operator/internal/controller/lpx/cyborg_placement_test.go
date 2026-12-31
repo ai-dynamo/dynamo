@@ -25,12 +25,15 @@ import (
 	grovecommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -225,6 +228,21 @@ func TestLPXCyborgPlacementReportsRefusedPlanOneTime(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
 	require.Equal(t, reported, child.ResourceVersion)
+
+	t.Log("Keep the refusal and warn once during a simultaneous manifest outage")
+	recorder := events.NewFakeRecorder(2)
+	r.recorder = recorder
+	offline := status.Error(codes.Unavailable, "offline")
+	r.modelRegistry = &snapshotFailureRegistry{ModelRegistry: registry, err: offline}
+	for range 2 {
+		checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonFailed)
+		require.Equal(t, ready.Message, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message)
+	}
+	require.Len(t, recorder.Events, 1)
+	require.Contains(t, <-recorder.Events, "Warning ModelExpressRefreshFailed")
+	r.modelRegistry = registry
+	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonFailed)
+	require.True(t, meta.IsStatusConditionFalse(child.Status.Conditions, refreshFailedCondition))
 }
 
 func TestLPXCyborgPlacementDoesNotWaitForDesiredState(t *testing.T) {

@@ -43,5 +43,6 @@ type Build struct {
 	ioFanoutFactor int32
 
 	// checkpoint is the validated source checkpoint that the deployment contract records, or nil.
-	checkpoint *Checkpoint
+	checkpoint     *Checkpoint
+	omitCheckpoint bool
 }

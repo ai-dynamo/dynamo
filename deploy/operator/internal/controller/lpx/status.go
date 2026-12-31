@@ -5,9 +5,12 @@ package lpx
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -20,11 +23,168 @@ import (
 )
 
 const (
-	maxConditionMessageSize = 32768
+	checkpointMismatchCondition       = "CheckpointMismatch"
+	downloadFailedCondition           = "ModelExpressDownloadFailed"
+	checkpointDownloadFailedCondition = "ModelExpressCheckpointDownloadFailed"
+	refreshFailedCondition            = "ModelExpressRefreshFailed"
+	maxConditionMessageSize           = 32768
+	maxEventNoteSize                  = 1024
 	// SchedulingFailed is durable expiry/retry evidence, separate from aggregate Ready.
 	schedulingFailedCondition             = "SchedulingFailed"
 	pipelineRequestDeadlineExceededReason = "LPXSchedulingDeadlineExceeded"
 )
+
+// A PCS write can confirm recovery even if the following child status write failed.
+func clearPublishedCheckpointFailure(deployment *v1alpha1.LPXGraphDeployment, builds, checkpoints string) {
+	last := meta.FindStatusCondition(deployment.Status.Conditions, checkpointDownloadFailedCondition)
+	if last != nil && last.ObservedGeneration == deployment.Generation &&
+		strings.HasPrefix(last.Reason, "CheckpointDownloadFailed:"+builds+":"+checkpoints+":") {
+		meta.RemoveStatusCondition(&deployment.Status.Conditions, checkpointDownloadFailedCondition)
+	}
+}
+
+// Ready also reports live health. Retain the download diagnostic independently
+// while the same inputs are pending, even if a new pass observes a healthy PCS.
+func updateDownloadFailure[T any](
+	deployment *v1alpha1.LPXGraphDeployment, buildDigest, checkpointDigest string,
+	items []T, key func(T) string, pending bool, err error,
+) {
+	conditions := &deployment.Status.Conditions
+	kind, prefix := downloadFailedCondition, "BuildDownloadFailed:"+buildDigest+":"
+	checkpointPrefix := "CheckpointDownloadFailed:" + buildDigest + ":"
+	if checkpointDigest != "" {
+		kind, prefix = checkpointDownloadFailedCondition, checkpointPrefix+checkpointDigest+":"
+	} else if checkpoint := meta.FindStatusCondition(*conditions, checkpointDownloadFailedCondition); checkpoint != nil &&
+		(checkpoint.ObservedGeneration != deployment.Generation || !strings.HasPrefix(checkpoint.Reason, checkpointPrefix)) {
+		meta.RemoveStatusCondition(conditions, checkpointDownloadFailedCondition)
+	}
+
+	if pending {
+		defer appendDownloadFailure(deployment)
+	}
+	last := meta.FindStatusCondition(*conditions, kind)
+	if last != nil && (last.ObservedGeneration != deployment.Generation || !strings.HasPrefix(last.Reason, prefix)) {
+		meta.RemoveStatusCondition(conditions, kind)
+		last = nil
+	}
+	if err == errModelExpressPending || (err == nil && last == nil) {
+		return
+	}
+	failed, _ := errors.AsType[*downloadFailures](err)
+	if !pending && (failed == nil || errors.Is(err, errRefreshFailed)) {
+		meta.RemoveStatusCondition(conditions, kind)
+		return
+	}
+
+	// The digests fix the input order. Store the one-based index of the saved message
+	// and one cause ID per input. At 25 inputs the longest reason is 946 bytes.
+	var ids []string
+	saved, message := 0, ""
+	if last != nil {
+		saved, ids = downloadFailureIDs(last)
+		message = last.Message
+	}
+	if len(ids) != len(items) {
+		ids, saved, message = make([]string, len(items)), 0, ""
+	}
+	var confirmed []string
+	if checkpointDigest == "" {
+		confirmed = deployment.Status.ModelDownload.Builds
+	} else {
+		confirmed = deployment.Status.CheckpointDownload.Checkpoints
+	}
+	for i, item := range items {
+		if ids[i] == "" || slices.Contains(confirmed, key(item)) {
+			ids[i] = "_"
+			if saved == i+1 {
+				saved, message = 0, ""
+			}
+		}
+	}
+	if failed != nil {
+		var changed []error
+		for i, cause := range failed.causes {
+			hash := sha256.Sum256([]byte(prefix + cause.Error()))
+			id := fmt.Sprintf("%x", hash[:15])
+			if index := failed.indices[i]; ids[index] != id {
+				ids[index] = id
+				changed = append(changed, cause)
+			}
+		}
+		failed.warning = errors.Join(changed...)
+		saved = failed.indices[len(failed.indices)-1] + 1
+		message = truncateMessage(failed.causes[len(failed.causes)-1].Error(), maxConditionMessageSize)
+	}
+	if !slices.ContainsFunc(ids, func(id string) bool { return id != "_" }) {
+		meta.RemoveStatusCondition(conditions, kind)
+		return
+	}
+	if saved == 0 {
+		message = "Retrying downloads that previously failed"
+	}
+	meta.SetStatusCondition(conditions, metav1.Condition{
+		Type: kind, Status: metav1.ConditionTrue, ObservedGeneration: deployment.Generation,
+		Reason: prefix + strconv.Itoa(saved) + "," + strings.Join(ids, ","), Message: message,
+	})
+}
+
+func downloadFailureIDs(failure *metav1.Condition) (int, []string) {
+	header, causes, _ := strings.Cut(failure.Reason, ",")
+	saved, err := strconv.Atoi(header[strings.LastIndexByte(header, ':')+1:])
+	if err != nil {
+		return 0, nil
+	}
+	return saved, strings.Split(causes, ",")
+}
+
+func appendDownloadFailure(deployment *v1alpha1.LPXGraphDeployment) {
+	conditions := deployment.Status.Conditions
+	last := meta.FindStatusCondition(conditions, downloadFailedCondition)
+	if last == nil {
+		// A build recheck can delay the next attempt at the same checkpoint.
+		last = meta.FindStatusCondition(conditions, checkpointDownloadFailedCondition)
+	}
+	if last == nil {
+		return
+	}
+	if saved, _ := downloadFailureIDs(last); saved > 0 {
+		ready := meta.FindStatusCondition(conditions, v1alpha1.LPXReadyCondition)
+		ready.Message = truncateMessage(ready.Message+". Last attempt failed with "+last.Message, maxConditionMessageSize)
+	}
+}
+
+func setRefreshCondition(deployment *v1alpha1.LPXGraphDeployment, err error) {
+	condition := metav1.Condition{Type: refreshFailedCondition, ObservedGeneration: deployment.Generation}
+	if err != nil {
+		condition.Status = metav1.ConditionTrue
+		condition.Reason = "RefreshFailed"
+		condition.Message = truncateMessage(err.Error(), maxConditionMessageSize)
+	} else if meta.IsStatusConditionTrue(deployment.Status.Conditions, refreshFailedCondition) {
+		condition.Status = metav1.ConditionFalse
+		condition.Reason = "RefreshSucceeded"
+		condition.Message = "ModelExpress refresh succeeded"
+	} else {
+		return
+	}
+	meta.SetStatusCondition(&deployment.Status.Conditions, condition)
+}
+
+// A refused placement stays first so a long error cannot truncate the refusal.
+func recordGraphOutcome(deployment *v1alpha1.LPXGraphDeployment, refused, err error, waiting bool) {
+	if err != nil {
+		setReadyCondition(deployment, v1beta1.DGDStateFailed, errors.Join(refused, err).Error())
+	} else {
+		deployment.Status.ObservedGeneration = deployment.Generation
+		if refused != nil {
+			setReadyCondition(deployment, v1beta1.DGDStateFailed, refused.Error())
+		} else if waiting && isSchedulingFailedConditionCurrent(deployment) {
+			setSchedulingFailedCondition(deployment, false)
+		}
+	}
+	if isSchedulingFailedConditionCurrent(deployment) {
+		meta.RemoveStatusCondition(&deployment.Status.Conditions, refreshFailedCondition)
+	}
+}
 
 // updateStatus persists the updated status on the deployment.
 func (r *graphReconciler) updateStatus(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, previous *v1alpha1.LPXGraphDeploymentStatus) error {
@@ -67,6 +227,19 @@ func (r *graphReconciler) updateStatus(ctx context.Context, deployment *v1alpha1
 	return nil
 }
 
+func (r *graphReconciler) warnModelExpressFailure(
+	dgd *v1beta1.DynamoGraphDeployment, deployment *v1alpha1.LPXGraphDeployment,
+	previous *v1alpha1.LPXGraphDeploymentStatus, err error,
+) {
+	if batch, ok := errors.AsType[*downloadFailures](err); ok && batch.warning != nil {
+		r.recorder.Eventf(dgd, deployment, "Warning", downloadFailedCondition, "Download", "%s", truncateMessage(batch.warning.Error(), maxEventNoteSize))
+	}
+	refresh := meta.FindStatusCondition(deployment.Status.Conditions, refreshFailedCondition)
+	if refresh != nil && refresh.Status == metav1.ConditionTrue && !meta.IsStatusConditionTrue(previous.Conditions, refreshFailedCondition) {
+		r.recorder.Eventf(dgd, deployment, "Warning", refreshFailedCondition, "Refresh", "%s", truncateMessage(refresh.Message, maxEventNoteSize))
+	}
+}
+
 // setReadyCondition updates the deployment's Ready condition.
 func setReadyCondition(deployment *v1alpha1.LPXGraphDeployment, state v1beta1.DGDState, message string) {
 	meta.SetStatusCondition(&deployment.Status.Conditions, readyCondition(deployment.Generation, state, message))
@@ -82,7 +255,7 @@ func readyCondition(generation int64, state v1beta1.DGDState, message string) me
 	}
 	return metav1.Condition{
 		Type: v1alpha1.LPXReadyCondition, Status: status, ObservedGeneration: generation,
-		Reason: reason, Message: truncateConditionMessage(message),
+		Reason: reason, Message: truncateMessage(message, maxConditionMessageSize),
 	}
 }
 
@@ -97,7 +270,7 @@ func setPipelineRequestReadyCondition(conditions *[]metav1.Condition, generation
 		request := requests[name]
 		// Only receipts for the request's current generation can prove Bound or failure.
 		var status *lpxv1alpha1.LPUPipelineRequestStatus
-		if request.Status != nil && request.Status.ObservedGeneration != nil && *request.Status.ObservedGeneration == request.Generation {
+		if request != nil && request.Status != nil && request.Status.ObservedGeneration != nil && *request.Status.ObservedGeneration == request.Generation {
 			status = request.Status
 		}
 
@@ -133,7 +306,7 @@ func setPipelineRequestReadyCondition(conditions *[]metav1.Condition, generation
 func setPipelineRequestPhaseCondition(conditions *[]metav1.Condition, generation int64, status *lpxv1alpha1.LPUPipelineRequestStatus) {
 	// A missing or stale receipt cannot establish scheduler progress.
 	if status == nil {
-		meta.SetStatusCondition(conditions, readyCondition(generation, v1beta1.DGDStatePending, "LPUPipelineRequest is published"))
+		meta.SetStatusCondition(conditions, readyCondition(generation, v1beta1.DGDStatePending, "Waiting for a current LPX scheduler receipt"))
 		return
 	}
 
@@ -257,15 +430,15 @@ func pipelineRequestDiagnosticMessage(summary string, diagnostics []lpxv1alpha1.
 			break
 		}
 	}
-	return truncateConditionMessage(message.String())
+	return truncateMessage(message.String(), maxConditionMessageSize)
 }
 
-func truncateConditionMessage(message string) string {
-	if len(message) <= maxConditionMessageSize {
+func truncateMessage(message string, limit int) string {
+	if len(message) <= limit {
 		return message
 	}
 	const suffix = "..."
-	last := maxConditionMessageSize - len(suffix)
+	last := limit - len(suffix)
 	for last > 0 && !utf8.ValidString(message[:last]) {
 		last--
 	}

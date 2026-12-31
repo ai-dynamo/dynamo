@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/url"
 	"testing"
+	"time"
 
 	modelpb "github.com/ai-dynamo/modelexpress/modelexpress_client/go/gen/modelexpress/model"
 	"google.golang.org/grpc"
@@ -30,7 +31,7 @@ func normalizeRegistryFixtureBuild(ctx context.Context, registry ModelRegistry, 
 
 type fakeModelServiceClient struct {
 	request       *modelpb.ModelDownloadRequest
-	stream        grpc.ServerStreamingClient[modelpb.ModelStatusUpdate]
+	stream        *fakeModelDownloadStream
 	err           error
 	filesRequests []*modelpb.ModelFilesRequest
 	filesContext  context.Context
@@ -43,7 +44,7 @@ type fakeModelServiceClient struct {
 }
 
 func (c *fakeModelServiceClient) EnsureModelDownloaded(
-	_ context.Context,
+	ctx context.Context,
 	request *modelpb.ModelDownloadRequest,
 	_ ...grpc.CallOption,
 ) (grpc.ServerStreamingClient[modelpb.ModelStatusUpdate], error) {
@@ -51,6 +52,7 @@ func (c *fakeModelServiceClient) EnsureModelDownloaded(
 	if c.err != nil {
 		return nil, c.err
 	}
+	c.stream.ctx = ctx
 	return c.stream, nil
 }
 
@@ -101,15 +103,30 @@ func (c *fakeModelServiceClient) ListModelFiles(
 
 type fakeModelDownloadStream struct {
 	grpc.ClientStream
-	update *modelpb.ModelStatusUpdate
-	err    error
+	ctx     context.Context
+	updates []*modelpb.ModelStatusUpdate
+	delays  []time.Duration
+	err     error
 }
 
 func (s *fakeModelDownloadStream) Recv() (*modelpb.ModelStatusUpdate, error) {
+	if len(s.delays) > 0 {
+		select {
+		case <-s.ctx.Done():
+			return nil, status.FromContextError(s.ctx.Err()).Err()
+		case <-time.After(s.delays[0]):
+			s.delays = s.delays[1:]
+		}
+	}
+	if len(s.updates) > 0 {
+		update := s.updates[0]
+		s.updates = s.updates[1:]
+		return update, nil
+	}
 	if s.err != nil {
 		return nil, s.err
 	}
-	return s.update, nil
+	return nil, io.EOF
 }
 
 type fakeModelFileStream struct {

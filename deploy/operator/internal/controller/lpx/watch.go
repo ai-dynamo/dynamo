@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
@@ -52,6 +53,14 @@ func (r *graphReconciler) setupWithManager(mgr ctrl.Manager) error {
 	// Primary and DGD events are sufficient while Grove is disabled.
 	if !r.runtimeConfig.Gate.Enabled(features.Grove) {
 		return ctrlBuilder.Complete(r)
+	}
+
+	if r.config.Infrastructure.ModelExpressURL != "" {
+		r.modelExpress = newModelExpressQueue()
+		if err := mgr.Add(r.modelExpress); err != nil {
+			return fmt.Errorf("register LPX ModelExpress queue: %w", err)
+		}
+		ctrlBuilder.WatchesRawSource(source.Channel(r.modelExpress.completed, &handler.EnqueueRequestForObject{}))
 	}
 
 	// Do not add ResourceClaim, ResourceClaimTemplate or DeviceClass watches for Cyborg GPU

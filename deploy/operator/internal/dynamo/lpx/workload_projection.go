@@ -89,7 +89,7 @@ func projectModels(intent ModelProjectionInput) ([]*ModelProjection, error) {
 
 	// Only a hybrid build's Cyborg conductor consumes a checkpoint.
 	var checkpoint *Checkpoint
-	if hybrid {
+	if hybrid && !build.omitCheckpoint {
 		checkpoint = build.checkpoint
 	}
 

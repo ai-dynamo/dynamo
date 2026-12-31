@@ -92,7 +92,7 @@ SPDX-License-Identifier: Apache-2.0
   is the follow-up after recording `SchedulingFailed`, because status-only
   LPXGD updates are filtered. Ordinary errors use controller-runtime backoff.
 - Synchronize the desired PCS before any replica write, including scale-down and
-  deadline cleanup. After a PCS write, wait for its watched cache observation. Use
+  deadline cleanup. After a PCS spec write, wait for its cache observation. Use
   the shared scaling predicate to defer Coherent replica writes until Grove's
   observed generation matches the current PCS generation and no rollout is active.
   Completed progress from an older generation does not acknowledge a new spec.
@@ -102,7 +102,7 @@ SPDX-License-Identifier: Apache-2.0
   Continue observing readiness and component status while scaling is deferred.
   The Cyborg fabric-pod placement is the exception to the PCS order: it writes
   the capacity of its PodCliques from observed objects before the PCS write.
-- After writing a PCS, wait for its watched observation before publishing LPRs.
+- After writing the PCS spec, wait for its observation before publishing LPRs.
   An LPR `AlreadyExists` response means wait for observation, not adopt an
   unverified object. Never adopt a foreign resource with the expected name.
 
@@ -228,10 +228,8 @@ SPDX-License-Identifier: Apache-2.0
   operator upgrade that added it rolls each placed workload one time, which was
   accepted because no placed workload existed. A later change of its value
   format rolls the placed workloads again, so it needs a documented migration.
-- A refused plan sets the stored `Ready` to false, so a failed periodic
-  download refresh is then not ignored, also for a workload that runs. After a
-  build change that corrects the plan, the refusal of the earlier build stays
-  in the report until the observed PodCliqueSet has the new build.
+- A refused plan keeps `Ready` false during a download refresh. Report the
+  refusal until the observed PodCliqueSet has the corrected build.
 - The Pod list of the cache can be older than the request cache. After a full
   release and a new plan, two Pods of one rank can thus have one stage number
   until a pass observes the Pod with the earlier shape and removes it.
@@ -337,8 +335,23 @@ SPDX-License-Identifier: Apache-2.0
   `ctrl.Result`; only the outer `Reconcile` converts that pair to a successful retry.
 - Check downloads before acquiring compiler metadata or deriving deadlines.
   Reuse fresh successful observations by build URL across revisions, without
-  renewing `LastCheckedAt`. Check new or expired builds. Only a Ready deployment
-  whose generation has been observed may ignore a failed periodic refresh.
+  renewing `LastCheckedAt`. Check new or expired builds.
+- Check live Grove and pipeline health before using ModelExpress results.
+  Queue all remote downloads, refreshes and manifest reads separately from
+  graph reconciliation. Wake the graph when a batch completes. Retain results
+  for the same child and inputs only, including across status write conflicts.
+  Keep Kubernetes writes on the graph worker. Match the
+  input revision and digests of build URLs and checkpoint keys on the owned PCS.
+  Record the hybrid checkpoints available for adoption from the same snapshot.
+  Compare resolved keys before rendering, and start transfers after validation.
+  Only a successful PCS write confirms publication. Download status can describe
+  a replacement. A pending or failed refresh blocks publication.
+  Keep live readiness, warn the DGD on failure and use the queue's rate
+  limiter across graph wakeups.
+  Set `ModelExpressRefreshFailed` to false on recovery.
+- Read download progress until a terminal result or the RPC deadline. Warn the
+  owning DGD after saving a new failure. Keep the last error in the Pending
+  message until the download succeeds or the selected inputs change.
 - Each build supplies nonempty `lpuUnits`. Runtimes read placement from the
   build, so the operator does not create runtime ConfigMaps.
 
