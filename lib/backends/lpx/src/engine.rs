@@ -229,6 +229,7 @@ impl LLMEngine for LpxEngine {
             total_kv_blocks = ?discovered.total_kv_blocks,
             max_running_requests = ?discovered.max_running_requests,
             reports_load = discovered.load.is_some(),
+            supports_cache_salt = discovered.supports_cache_salt,
             connections,
             "LPX OpenEngine server identified"
         );
@@ -254,7 +255,12 @@ impl LLMEngine for LpxEngine {
                     && ctx.is_stopped()
                 {
                     (
-                        build_handoff_cleanup_request(&request.token_ids, prefill, &request_id)?,
+                        build_handoff_cleanup_request(
+                            &request,
+                            prefill,
+                            &request_id,
+                            &self.discovered,
+                        )?,
                         None,
                         true,
                     )
@@ -266,7 +272,12 @@ impl LLMEngine for LpxEngine {
                 let Some(prefill) = &request.prefill_result else {
                     return Ok(single(Err(error)));
                 };
-                match build_handoff_cleanup_request(&request.token_ids, prefill, &request_id) {
+                match build_handoff_cleanup_request(
+                    &request,
+                    prefill,
+                    &request_id,
+                    &self.discovered,
+                ) {
                     Ok(cleanup) => (cleanup, Some(error), true),
                     Err(cleanup_error) => {
                         tracing::warn!(
