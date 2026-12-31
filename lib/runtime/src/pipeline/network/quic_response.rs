@@ -1840,11 +1840,11 @@ impl QuicResponseClientPool {
             return Ok(connection);
         }
         match self.connect(&key).await {
-            Ok(connection) => {
-                entry.current.store(Some(connection.clone()));
-                let retirement = ClientBundleRetirement::new(&entry, &connection);
+            Ok((bundle, watched)) => {
+                entry.current.store(Some(bundle.clone()));
+                let retirement = ClientBundleRetirement::new(&entry, &bundle, watched);
                 tokio::spawn(retirement.wait_for_close());
-                Ok(connection)
+                Ok(bundle)
             }
             Err(error) => {
                 drop(reconnect);
@@ -1878,7 +1878,10 @@ impl QuicResponseClientPool {
         self.connections.retain(|_, entry| !is_idle_entry(entry));
     }
 
-    async fn connect(&self, key: &ConnectionKey) -> Result<Arc<ClientConnectionBundle>> {
+    async fn connect(
+        &self,
+        key: &ConnectionKey,
+    ) -> Result<(Arc<ClientConnectionBundle>, quinn::Connection)> {
         let address: SocketAddr = key
             .address
             .parse()
@@ -1952,13 +1955,16 @@ impl QuicResponseClientPool {
             total_lanes = BULK_LANES,
             "QUIC response connection bundle and lanes ready"
         );
-        Ok(Arc::new(ClientConnectionBundle {
+        // A lane failure closes all physical connections, so watching one is enough.
+        let watched = connections[0].clone();
+        let bundle = Arc::new(ClientConnectionBundle {
             _endpoints: endpoints.into(),
             connections,
             lanes: lanes.into(),
             contexts,
             healthy,
-        }))
+        });
+        Ok((bundle, watched))
     }
 
     fn client_endpoints(&self, key: &ConnectionKey, count: usize) -> Result<Vec<quinn::Endpoint>> {
@@ -1986,12 +1992,15 @@ struct ClientBundleRetirement {
 }
 
 impl ClientBundleRetirement {
-    fn new(entry: &Arc<ClientPoolEntry>, bundle: &Arc<ClientConnectionBundle>) -> Self {
+    fn new(
+        entry: &Arc<ClientPoolEntry>,
+        bundle: &Arc<ClientConnectionBundle>,
+        connection: quinn::Connection,
+    ) -> Self {
         Self {
             entry: Arc::downgrade(entry),
             bundle: Arc::downgrade(bundle),
-            // A lane failure closes all the physical connections.
-            connection: bundle.connections[0].clone(),
+            connection,
         }
     }
 
@@ -3154,13 +3163,13 @@ mod tests {
             certificate_sha256: server.certificate_sha256.clone(),
             runtime: tokio::runtime::Handle::current().id(),
         };
-        let bundle = pool.connect(&key).await.unwrap();
-        bundle.connections[0].close(CLOSE_CODE_INVARIANT, b"failure before publication");
-        bundle.connections[0].closed().await;
+        let (bundle, watched) = pool.connect(&key).await.unwrap();
+        watched.close(CLOSE_CODE_INVARIANT, b"failure before publication");
+        watched.closed().await;
 
         let entry = Arc::new(ClientPoolEntry::new());
         entry.current.store(Some(bundle.clone()));
-        ClientBundleRetirement::new(&entry, &bundle)
+        ClientBundleRetirement::new(&entry, &bundle, watched)
             .wait_for_close()
             .await;
         assert!(entry.current.load().is_none());
@@ -3179,7 +3188,8 @@ mod tests {
         };
         let old = pool.connection(key.clone()).await.unwrap();
         let entry = pool.connections.get(&key).unwrap().clone();
-        let delayed_retirement = ClientBundleRetirement::new(&entry, &old);
+        let delayed_retirement =
+            ClientBundleRetirement::new(&entry, &old, old.connections[0].clone());
         old.connections[0].close(CLOSE_CODE_INVARIANT, b"old generation failed");
         tokio::time::timeout(Duration::from_secs(1), async {
             while old.is_healthy() {
