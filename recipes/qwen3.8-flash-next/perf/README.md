@@ -8,7 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 Use [the GB300 replay](#gb300-agentic-replay) for the two-node ARM64 deployment.
 The B200 and GB300 Jobs use the same 15% agentic trace but different runtimes and cache paths.
 
-## GB300 agentic replay
+## GB300 Agentic Replay
 
 [Deploy the two TP4 workers and run the smoke test](../README.md#gb300-agentic-deployment)
 before each measurement. Use a fresh frontend and empty worker prefix caches. Keep `NAMESPACE`
@@ -30,7 +30,7 @@ with seed 42, 512-token input blocks, server token counts, streaming, `ignore_eo
 1,200-second request timeout. The measured warm-up had 31 successes and one context
 rejection. The smoke and warm-up requests are excluded from the results.
 
-### Collect results
+### Collect Results
 
 Use the generated name without the `job.batch/` prefix. The Job writes to
 `qwen38fn-gb300/perf/<job-name>/` on the `shared-model-cache` PVC. Before deleting the deployment,
@@ -52,7 +52,7 @@ Read `full/profile_export_aiperf.json` for the measured run. Compare `warmup-eve
 (`dynamo_component_kv_cache_events_applied`). It checks that the router reports zero mismatched
 event sources. Prefix cache hits alone cannot establish event delivery.
 
-### Measured GB300 performance
+### Measured GB300 Performance
 
 The targets are TTFT p50 below 5,000 ms and AIPerf Gen TPS/user p50 of at least 50 tok/s/user.
 Both percentiles cover successful requests. Use `output_token_throughput_per_user.p50` for the
@@ -94,7 +94,7 @@ bash gb300.sh smoke
 bash gb300.sh benchmark
 ```
 
-## B200 replay
+## B200 Replay
 
 The remaining sections apply only to B200. Run these commands from `recipes/qwen3.8-flash-next/perf`. The [AIPerf](https://github.com/ai-dynamo/aiperf)
 Job in [perf.yaml](perf.yaml) covers the B200 variants.
@@ -233,7 +233,7 @@ kubectl wait --for=condition=Complete job/qwen38fn-bench -n ${NAMESPACE} --timeo
 
 Recommended concurrency sweep for B200: C=4, 8, 16, 24, 32.
 
-### Tunable environment variables
+### Tunable Environment Variables
 
 Edit the `env` block on the `Job` to adjust:
 

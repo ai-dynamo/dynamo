@@ -164,7 +164,8 @@ related_benchmarks: []
 maintainer: null
 gaps:
   - Serving containers use upstream vLLM images with GDN/QSA kernels and install ai-dynamo==1.4.2
-    at startup. B200 uses qwen38-flash-next. GB300 pins the ARM64 image by digest.
+    at startup. B200 uses qwen38-flash-next and GB300 uses the ARM64 build. Both images are pinned
+    by digest.
   - GB300 validation covers aggregated text requests only.
   - Disaggregated recipe uses reduced prefill --max-num-seqs 32 (OOM avoidance
     on 260K-token prompts with 4 GPUs); async scheduling is enabled

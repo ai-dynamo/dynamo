@@ -69,7 +69,8 @@ Each target below is a Dynamo + vLLM deployment of [Qwen3.8-Flash-Next](https://
 - **MTP**: built-in Multi-Token Prediction for speculative decoding (3 draft tokens).
 
 This recipe uses the [Inferact NVFP4 quantization](https://huggingface.co/Inferact/Qwen3.8-Flash-Next-NVFP4) (~130 GB VRAM minimum) and a model-specific vLLM image with GDN/QSA kernels.
-B200 uses `vllm/vllm-openai:qwen38-flash-next`. GB300 pins the ARM64 image by digest (`3b0e188ffceb…`).
+Both deployments pin their images by digest. B200 uses `vllm/vllm-openai:qwen38-flash-next`
+(`0aea30240f3e…`) and GB300 uses the ARM64 build (`3b0e188ffceb…`).
 The GB300 benchmark covers text requests only.
 
 <div data-sku="b200">

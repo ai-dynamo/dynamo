@@ -34,7 +34,7 @@ Dynamo + vLLM deployment profiles for the B200 agentic workload (Mooncake trace:
 | ------------------------ | -------------------------------------------- | ------------------------------------------------ | ------------------------------------------------ | ------------------------------------------------ | ------------------------------------------------ |
 | **GPU** (per worker)     | 4x B200                                      | 4x B200 (×2 workers)                             | 4x B200 (×3 workers)                             | 4x B200 prefill + 4x B200 decode                | 8x B200 prefill + 4x B200 decode                |
 | **Total GPUs**           | 4                                            | 8                                                | 12                                               | 8 (1P1D)                                        | 12 (2P1D)                                        |
-| **Nodes**                | 1                                            | 1                                                | 1                                                | 1 (colocated via podAffinity)                    | 1-3 (preferred affinity)                          |
+| **Nodes**                | 1                                            | 1                                                | 1                                                | 1 (colocation preferred)                         | 1–3 (preferred affinity)                          |
 | **Mode**                 | Aggregated                                   | Aggregated (2 replicas)                           | Aggregated (3 replicas)                           | Prefill/decode disaggregated                    | Prefill/decode disaggregated                    |
 | **Framework**            | vLLM                                         | vLLM                                            | vLLM                                            | vLLM                                            | vLLM                                            |
 | **Precision**            | NVFP4 weights                               | NVFP4 weights                                  | NVFP4 weights                                  | NVFP4 weights                                  | NVFP4 weights                                  |
@@ -231,7 +231,7 @@ print(response.choices[0].message.content)
 
 A correct response should describe the visual content of the video frames.
 
-## GB300 agentic deployment
+## GB300 Agentic Deployment
 
 The [eight-GPU deployment](vllm/agg-gb300-agentic-8gpu/deploy.yaml) runs two independent workers.
 Each worker keeps tensor parallelism within one node. The frontend routes text requests using KV events
@@ -251,7 +251,7 @@ from both workers. This target covers aggregated text serving only.
 The lower memory and batch limits leave room for long prefill activations. The B200 settings ran
 out of memory on GB300 during the initial replay.
 
-### GB300 prerequisites
+### GB300 Prerequisites
 
 - Install the [Dynamo platform](../../docs/fern/pages/kubernetes/getting-started/quickstart.mdx) with the `nvidia.com/v1beta1` operator.
   Use nodes labeled `kubernetes.io/arch=arm64` and `nvidia.com/gpu.product=NVIDIA-GB300`.
@@ -416,13 +416,16 @@ No `--quantization` flag is needed — vLLM auto-detects from the checkpoint con
 - **B200 disaggregated throughput** — the disagg recipe (2,641 tok/s) is ~7% faster than 8-GPU
   agg (2,474 tok/s) for this short-output agentic workload (400 OSL, 90% cache reuse). Disagg
   wins more on decode-heavy workloads with longer outputs and lower cache reuse.
-- **Node layout.** Each B200 deployment uses one node. GB300 uses two nodes with TP confined to each node.
+- **Node layout.** The B200 aggregated profiles target one node. B200 disaggregated profiles use
+  preferred pod affinity. The 2P1D profile can place its two prefill workers and one decode worker
+  on one to three nodes. GB300 runs one TP4 worker on each of two nodes.
 - **N-gram offload on NVIDIA only** — the asynchronous host-memory offload currently runs on
   NVIDIA devices only.
 - **B200 vLLM version** — the `qwen38-flash-next` image is built from a vLLM 0.29.0+ development
   branch; it is not aligned with the vLLM release shipped in dynamo's standard container build.
-- **B200 upstream image** — `ai-dynamo` is pip-installed at pod startup rather than baked into the
-  image, which adds ~30s to cold start. Switching to a dynamo-built image will eliminate this.
-- **B200 compile cache** — vLLM compilation and CUDA graph capture are ephemeral (emptyDir). Each
-  cold start pays ~5 minutes for torch.compile + CUDA graph capture. A persistent compile cache
-  (PVC) can reduce restart time to ~30 seconds but was not included due to stability issues.
+- **Upstream images.** Both B200 and GB300 serving containers install `ai-dynamo==1.4.2` with pip
+  at startup. On B200, this adds about 30 seconds to a cold start.
+- **No persistent compile cache.** Both deployments store the vLLM compile cache in `emptyDir`.
+  Replacing a worker pod discards its cache. On B200, compilation and CUDA graph capture take
+  about five minutes on a cold start. A persistent cache can reduce B200 restart time to about
+  30 seconds, but the B200 recipe omits it because of stability issues.
