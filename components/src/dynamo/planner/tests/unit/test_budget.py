@@ -550,6 +550,22 @@ def test_load_budget_holds_when_integer_width_clamp_cannot_reach_band():
     ) == (1, 2, "gpu_budget_guard_hold")
 
 
+@pytest.mark.parametrize(
+    "p_gpu,d_gpu,budget,expected",
+    [
+        (2, 4, 16, (2, 3)),  # 3P + 3D needs 18 GPUs. Drop one added prefill.
+        (2, 2, 9, (2, 2)),  # Only the tolerance-relaxed floor is reachable.
+    ],
+)
+def test_disagg_floor_recovery_fits_rounded_growth(p_gpu, d_gpu, budget, expected):
+    limits = dict(p_gpu=p_gpu, d_gpu=d_gpu, min_gpus=budget, max_gpus=budget)
+    # A stale scale-down must not dictate recovery from the observed counts.
+    p, d, reason = _guard((1, 1), (0, 1), **limits)
+    assert (p, d) == expected
+    assert reason == "gpu_budget_reconcile"
+    assert _guard((p, d), (p, d), **limits) == (p, d, None)
+
+
 def test_load_budget_below_floor_uses_explicit_reconcile_from_current():
     assert _guard(
         (1, 1),

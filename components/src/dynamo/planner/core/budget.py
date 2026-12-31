@@ -432,16 +432,33 @@ def guard_disagg_scaling_budget(
     # observed allocation so a stale down proposal cannot dictate which pool
     # receives recovery capacity (or turn the recovery into churn).
     if not current_in_band:
+        # On floor recovery, keep the rounded growth target until both
+        # legs can be fitted together. The proportional clamp alone may
+        # discard all growth if rounding exceeds a tight ceiling.
+        below_floor = min_gpus >= 0 and current_total < min_gpus - tolerance
         new_p, new_d = proportional_clamp_pair(
             current_p,
             current_d,
             p_gpu,
             d_gpu,
             min_gpus,
-            max_gpus,
+            -1 if below_floor else max_gpus,
             prefill_min_endpoint,
             decode_min_endpoint,
         )
+        if below_floor and max_gpus >= 0 and new_p * p_gpu + new_d * d_gpu > max_gpus:
+            new_p, new_d = fit_directional_budget_pair(
+                current_p,
+                current_d,
+                new_p,
+                new_d,
+                p_gpu,
+                d_gpu,
+                min_gpus,
+                max_gpus,
+                prefill_min_endpoint,
+                decode_min_endpoint,
+            )
         return new_p, new_d, "gpu_budget_reconcile"
 
     p_down = proposed_p < current_p
