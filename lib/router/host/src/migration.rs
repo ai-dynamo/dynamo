@@ -2194,11 +2194,6 @@ mod tests {
             ),
             (ErrorClass::Unavailable, "transport.disconnected", true),
             (ErrorClass::Unavailable, "backend.unavailable", false),
-            (
-                ErrorClass::Unavailable,
-                "backend.encoder_result_missing",
-                true,
-            ),
         ];
 
         for (class, reason, expected) in cases {
@@ -2209,6 +2204,19 @@ mod tests {
                 .build();
             assert_eq!(is_migratable(&error), expected, "reason: {reason}");
         }
+
+        let refusal = DynamoError::encoder_result_missing("missing encoder result");
+        let decoded: DynamoError =
+            serde_json::from_slice(&serde_json::to_vec(&refusal).unwrap()).unwrap();
+        assert_eq!(decoded.reason().as_str(), "backend.unavailable");
+        assert!(is_migratable(&decoded));
+        assert_eq!(
+            migratable_error_in_chain(&decoded)
+                .unwrap()
+                .reason()
+                .as_str(),
+            "backend.encoder_result_missing"
+        );
     }
 
     #[test]

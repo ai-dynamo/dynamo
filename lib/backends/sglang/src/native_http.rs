@@ -781,7 +781,7 @@ mod tests {
         );
         let mut req = canonical_request();
         req.extra_args = Some(
-            json!({crate::generate_format::PAYLOAD_KEY: {"image_data": "http://127.0.0.1/a.png"}}),
+            json!({crate::generate_format::PAYLOAD_KEY: {"image_data": "https://example.test/a.png"}}),
         );
         let error = super::request_with_policy(
             &req,
@@ -796,6 +796,20 @@ mod tests {
             error.public_message(),
             Some(crate::encoder::MEDIA_POLICY_REFUSAL)
         );
+        let remote_enabled = dynamo_model_card::media_config::MediaFetcher {
+            allow_remote_urls: true,
+            ..Default::default()
+        };
+        let allowed = super::request_with_policy(
+            &req,
+            "rid",
+            DisaggregationMode::Aggregated,
+            target(None, None),
+            &remote_enabled,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(allowed.body["image_data"], "https://example.test/a.png");
         req.extra_args = Some(json!({crate::generate_format::PAYLOAD_KEY: {"image_data": inline}}));
         assert!(
             super::request_with_policy(

@@ -340,6 +340,19 @@ mod tests {
             require_encoder_result(&request, true, DisaggregationMode::Aggregated).unwrap_err();
         assert_eq!(error.error_type(), ErrorType::Unavailable);
         require_encoder_result(&request, false, DisaggregationMode::Aggregated).unwrap();
+        request.prefill_result = Some(dynamo_backend_common::PrefillResult {
+            disaggregated_params: json!({}),
+            prompt_tokens_details: None,
+        });
+        require_encoder_result(&request, true, DisaggregationMode::Decode).unwrap();
+        request.prefill_result = None;
+        let error =
+            require_encoder_result(&request, true, DisaggregationMode::Decode).unwrap_err();
+        assert_eq!(error.error_type(), ErrorType::Unavailable);
+        assert_eq!(
+            serde_json::to_value(&error).unwrap()["caused_by"]["reason"],
+            "backend.encoder_result_missing"
+        );
         request.encoder_result = Some(json!({}));
         require_encoder_result(&request, true, DisaggregationMode::Aggregated).unwrap();
         assert!(
