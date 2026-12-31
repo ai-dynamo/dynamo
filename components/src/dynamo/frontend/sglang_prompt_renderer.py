@@ -76,7 +76,6 @@ class JinjaPromptRenderer:
         # Build template kwargs -- single call for rendering + tokenization
         template_kwargs: dict[str, Any] = {
             "add_generation_prompt": True,
-            "tokenize": True,
         }
         if resolved_responses_template is not None:
             template_kwargs["chat_template"] = resolved_responses_template
@@ -92,6 +91,8 @@ class JinjaPromptRenderer:
         )
         if chat_template_kwargs:
             template_kwargs.update(chat_template_kwargs)
+        # The renderer must return token IDs even if the template asks for text.
+        template_kwargs["tokenize"] = True
 
         if (reasoning_effort := request.get("reasoning_effort")) is not None:
             template_kwargs["reasoning_effort"] = reasoning_effort

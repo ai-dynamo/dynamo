@@ -3689,6 +3689,29 @@ class TestParseJsonArrayBuffer:  # FRONTEND.6 — incremental JSON-array buffer 
 
 
 class TestNormalizePromptTokenIds:  # FRONTEND.6 — prompt-token-id normalization
+    @pytest.mark.core
+    @pytest.mark.parametrize("key", ["chat_template_kwargs", "chat_template_args"])
+    def test_jinja_renderer_keeps_token_output(self, key):
+        class TemplateTokenizer:
+            chat_template = "{{ messages[0]['content'] }}"
+
+            def apply_chat_template(self, messages, **kwargs):
+                assert kwargs["enable_thinking"] is False
+                return [1, 2, 3] if kwargs["tokenize"] else "a b c"
+
+        renderer = sglang_prompt_renderer_module.JinjaPromptRenderer(
+            TemplateTokenizer()
+        )
+        options = {"tokenize": False, "enable_thinking": False}
+        result = renderer.render(
+            {key: options},
+            messages=[{"role": "user", "content": "a b c"}],
+            template_tools=None,
+            resolved_responses_template=None,
+        )
+        assert result.token_ids == [1, 2, 3]
+        assert options["tokenize"] is False
+
     def test_batch_encoding_like_object_uses_input_ids(self):
         class FakeBatchEncoding:
             def __init__(self):
