@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: "Qwen3.8-Flash-Next"
-subtitle: "Serve Qwen3.8-Flash-Next with Dynamo and vLLM on B200, aggregated or disaggregated."
+subtitle: "Serve Qwen3.8-Flash-Next with Dynamo and vLLM on B200 or on two four-GPU GB300 nodes."
 ---
 
 This recipe references an upstream third-party vLLM container image. NVIDIA does not publish or distribute this image. Users should review the upstream image’s open-source license and codec terms before use or redistribution.
@@ -11,10 +11,17 @@ import { RecipeStyles } from "@/components/RecipeStyles";
 
 <RecipeStyles />
 
-Each target below is a Dynamo + vLLM deployment of [Qwen3.8-Flash-Next](https://huggingface.co/Inferact/Qwen3.8-Flash-Next-NVFP4) — a multimodal, ultra-sparse Mixture-of-Experts model (125B total / 6B active) with GDN+QSA hybrid attention, a 51B N-gram embedding table offloaded to host RAM, and a 262K-token context (extensible to 1M with YaRN) — with NVFP4 weights, MTP3 speculative decoding, and KV-aware routing. Pick your serving topology; every command on this page updates to match.
+Each target below is a Dynamo + vLLM deployment of [Qwen3.8-Flash-Next](https://huggingface.co/Inferact/Qwen3.8-Flash-Next-NVFP4) — a multimodal, ultra-sparse Mixture-of-Experts model (125B total / 6B active) with GDN+QSA hybrid attention, a 51B N-gram embedding table offloaded to host RAM, and a 262K-token context (extensible to 1M with YaRN) — with NVFP4 weights, MTP3 speculative decoding, and KV-aware routing. Pick your GPU and serving topology; every command on this page updates to match.
 
 <div className="dynamo-target-picker">
 <p className="dynamo-target-picker-title">Choose your deployment target</p>
+<div className="dynamo-target-picker-row">
+<span className="dynamo-target-picker-dim">GPU</span>
+<input type="radio" id="recipe-sku-b200" name="recipe-sku" value="b200" defaultChecked />
+<label htmlFor="recipe-sku-b200">B200</label>
+<input type="radio" id="recipe-sku-gb300" name="recipe-sku" value="gb300" />
+<label htmlFor="recipe-sku-gb300">GB300</label>
+</div>
 <div className="dynamo-target-picker-row">
 <span className="dynamo-target-picker-dim">Topology</span>
 <input type="radio" id="recipe-variant-agg" name="recipe-variant" value="agg" defaultChecked />
@@ -22,7 +29,7 @@ Each target below is a Dynamo + vLLM deployment of [Qwen3.8-Flash-Next](https://
 <input type="radio" id="recipe-variant-disagg" name="recipe-variant" value="disagg" />
 <label htmlFor="recipe-variant-disagg">Disaggregated</label>
 </div>
-<div className="dynamo-target-picker-summary" data-variant="agg">
+<div className="dynamo-target-picker-summary" data-sku="b200" data-variant="agg">
 <span><b>Checkpoint</b> Inferact/Qwen3.8-Flash-Next-NVFP4</span>
 <span><b>Precision</b> NVFP4 weights</span>
 <span><b>GPUs</b> 4x B200 (1 node), 1 replica</span>
@@ -30,7 +37,7 @@ Each target below is a Dynamo + vLLM deployment of [Qwen3.8-Flash-Next](https://
 <span><b>Spec decode</b> MTP3</span>
 <span><b>Routing</b> event-driven KV-aware, prefix caching</span>
 </div>
-<div className="dynamo-target-picker-summary" data-variant="disagg">
+<div className="dynamo-target-picker-summary" data-sku="b200" data-variant="disagg">
 <span><b>Checkpoint</b> Inferact/Qwen3.8-Flash-Next-NVFP4</span>
 <span><b>Precision</b> NVFP4 weights</span>
 <span><b>GPUs</b> 4x B200 prefill + 4x B200 decode (1P1D, colocated)</span>
@@ -38,6 +45,17 @@ Each target below is a Dynamo + vLLM deployment of [Qwen3.8-Flash-Next](https://
 <span><b>Spec decode</b> MTP3</span>
 <span><b>KV transfer</b> NIXL over InfiniBand RDMA (rc_x + rc + cuda_copy + cuda_ipc)</span>
 <span><b>Routing</b> KV-aware</span>
+</div>
+<div className="dynamo-target-picker-summary" data-sku="gb300" data-variant="agg">
+<span><b>Checkpoint</b> Inferact/Qwen3.8-Flash-Next-NVFP4</span>
+<span><b>GPUs</b> 8 × GB300 on 2 ARM64 nodes</span>
+<span><b>Parallelism</b> 2 × TP4 with expert parallelism</span>
+<span><b>Spec decode</b> MTP3</span>
+<span><b>Routing</b> KV events and prefix caching</span>
+<span><b>Agentic concurrency</b> 98</span>
+</div>
+<div className="dynamo-target-picker-summary" data-sku="gb300" data-variant="disagg">
+<span><b>Status</b> No disaggregated GB300 target. Select Aggregated.</span>
 </div>
 </div>
 
@@ -50,7 +68,11 @@ Each target below is a Dynamo + vLLM deployment of [Qwen3.8-Flash-Next](https://
 - **N-gram Embedding**: a 51B lookup memory offloaded to host RAM via `VLLM_PLE_CPU_OFFLOAD=1`.
 - **MTP**: built-in Multi-Token Prediction for speculative decoding (3 draft tokens).
 
-This recipe uses the [Inferact NVFP4 quantization](https://huggingface.co/Inferact/Qwen3.8-Flash-Next-NVFP4) (~130 GB VRAM minimum) and the upstream `vllm/vllm-openai:qwen38-flash-next` image with GDN/QSA kernels.
+This recipe uses the [Inferact NVFP4 quantization](https://huggingface.co/Inferact/Qwen3.8-Flash-Next-NVFP4) (~130 GB VRAM minimum) and a model-specific vLLM image with GDN/QSA kernels.
+B200 uses `vllm/vllm-openai:qwen38-flash-next`. GB300 pins the ARM64 image by digest (`3b0e188ffceb…`).
+The GB300 benchmark covers text requests only.
+
+<div data-sku="b200">
 
 ## Prerequisites
 
@@ -138,3 +160,95 @@ curl -s http://localhost:8000/v1/chat/completions \
 ```
 
 See the [recipe README](https://github.com/ai-dynamo/dynamo/blob/main/recipes/qwen3.8-flash-next/README.md) for full smoke tests including tool calling and image input.
+
+</div>
+
+<div data-sku="gb300" data-variant="agg">
+
+## GB300 Prerequisites
+
+- Install the [Dynamo platform](../../kubernetes/getting-started/quickstart.mdx) with the `nvidia.com/v1beta1` operator.
+  Reserve two ARM64 nodes labeled `nvidia.com/gpu.product=NVIDIA-GB300`. Each TP4 worker needs four
+  NVLink-connected GPUs, 32 CPU cores, 750 GiB of host memory and 20 GiB of ephemeral storage.
+- Allow 12 CPU cores and 48 GiB for the frontend, plus 12 cores and 24 GiB on its node for AIPerf.
+  The download Job requests 4 cores and 8 GiB. All pods tolerate `nvidia.com/gpu` and `kubernetes.io/arch` NoSchedule taints.
+- Use Bash, Python 3, `kubectl`, gzip and a Git LFS checkout of the [Dynamo repository](https://github.com/ai-dynamo/dynamo).
+  Allow access to Docker Hub, the public Hugging Face checkpoint, PyPI and Debian package repositories.
+  The ARM64 image pins the model-specific vLLM build. Serving pods install `ai-dynamo==1.4.2` on startup.
+
+## Deploy
+
+From `recipes/qwen3.8-flash-next`, set `storageClassName` in `model-cache/model-cache-gb300.yaml` to a
+writable ReadWriteMany storage class. Skip namespace and storage creation if reusing them. Allow
+225 GiB free on the `shared-model-cache` claim for a fresh download and results.
+
+```bash
+export NAMESPACE=qwen38fn-gb300
+kubectl create namespace "$NAMESPACE"
+kubectl apply -n "$NAMESPACE" -f model-cache/model-cache-gb300.yaml
+bash gb300.sh download
+```
+
+The [download Job](https://github.com/ai-dynamo/dynamo/blob/main/recipes/qwen3.8-flash-next/model-cache/model-download-gb300.yaml)
+verifies the NVFP4 snapshot and sets up offline lookup under `qwen38fn-gb300/hub` on the PVC.
+Reuse this cache on subsequent deployments.
+
+```bash
+kubectl apply -n "$NAMESPACE" -f vllm/agg-gb300-agentic-8gpu/deploy.yaml
+kubectl wait -n "$NAMESPACE" --for=condition=Ready dgd/qwen38fn-gb300-agg --timeout=90m
+```
+
+## Smoke Test
+
+```bash
+bash gb300.sh smoke
+```
+
+The test waits for model registration and verifies four streaming completions. It sends two long
+prompts, then checks that each repeat reuses cached tokens.
+
+## Benchmark
+
+Start with fresh workers and frontend, run the smoke test once, then run the following commands
+from the same directory.
+
+```bash
+git lfs pull --include="recipes/qwen3.8-flash-next/perf/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl"
+bash gb300.sh benchmark
+```
+
+The helper waits for the pod, streams its logs and checks the Job outcome. It also handles a pod
+that finishes before it becomes ready. AIPerf 0.12.0 warms up with 32 requests at concurrency 24,
+then replays the full 15% agentic trace at concurrency 98. The Job verifies KV store publication
+by both workers and consumption by the router. [Retrieve results and inspect the counters](https://github.com/ai-dynamo/dynamo/blob/main/recipes/qwen3.8-flash-next/perf/README.md#collect-results)
+under `qwen38fn-gb300/perf/<job-name>/` on the `shared-model-cache` PVC before removing the serving graph.
+
+## Measured Performance
+
+| GPUs | Workers | Concurrency | TTFT p50 (ms) | Gen tok/s/user p50 | Output tok/s/GPU |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 8 × GB300 | 2 × TP4 + EP | 98 | 714.12 | 50.97 | 473.03 |
+
+**98 was the highest tested concurrency with TTFT p50 below 5 seconds and AIPerf Gen TPS/user p50
+of at least 50 tok/s/user.** Of 3,541 requests, 3,411 succeeded and 130 exceeded the 262,144-token
+context. There were no other errors. Percentiles cover successful requests. System output per GPU
+is total output divided by eight. The [full results](https://github.com/ai-dynamo/dynamo/blob/main/recipes/qwen3.8-flash-next/perf/README.md#measured-gb300-performance)
+include the higher concurrency points and storage differences between the measured and portable setups.
+
+After collecting results, release the GPUs. This keeps the shared claim and removes the deployment and its two Services.
+
+```bash
+kubectl delete -n "$NAMESPACE" -f vllm/agg-gb300-agentic-8gpu/deploy.yaml
+```
+
+## Configuration
+
+| Setting | GB300 aggregated |
+| --- | --- |
+| [Deployment](https://github.com/ai-dynamo/dynamo/blob/main/recipes/qwen3.8-flash-next/vllm/agg-gb300-agentic-8gpu/deploy.yaml) | One TP4 worker per node with expert parallelism |
+| Runtime | Dynamo 1.4.2 with vLLM `0.1.dev20073+g8e685d198` |
+| Precision and speculation | NVFP4 with three-token MTP and normal acceptance |
+| KV routing | Prefix caching, ZMQ worker events and frontend event consumption |
+| Per worker | 128 sequences, 8,192 batched tokens, GPU memory utilization 0.74 |
+
+</div>

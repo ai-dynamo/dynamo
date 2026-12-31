@@ -205,13 +205,13 @@ Start with the model, runtime, and hardware you need to run. Model cards follow 
     <div className="dynamo-model-tags"><span>vLLM</span><span>2x B200</span><span>Functional</span><span>Text + image + video</span></div>
   <a className="dynamo-card-link" href="qwen4-35b-a3b.mdx" aria-label="Open the Qwen4-35B-A3B recipe">Open recipe</a>
   </div>
-  <div className="dynamo-model-card" data-recipe-card data-provider="qwen" data-runtime="vllm" data-hardware="b200" data-technique="aggregated disaggregated kv-routing spec-decoding expert-parallel" data-workload="agentic long-context-reuse" data-targets="vllm-agg-b200-agentic vllm-agg-b200-agentic-8gpu vllm-agg-b200-agentic-12gpu vllm-disagg-b200-agentic vllm-disagg-b200-agentic-2p1d">
+  <div className="dynamo-model-card" data-recipe-card data-provider="qwen" data-runtime="vllm" data-hardware="b200 gb300" data-technique="aggregated disaggregated kv-routing spec-decoding expert-parallel" data-workload="agentic long-context-reuse" data-targets="vllm-agg-b200-agentic vllm-agg-b200-agentic-8gpu vllm-agg-b200-agentic-12gpu vllm-disagg-b200-agentic vllm-disagg-b200-agentic-2p1d vllm-agg-gb300-agentic-8gpu">
     <div className="dynamo-model-card-top">
       <img className="dynamo-model-logo" src="../../../assets/img/recipes/providers/qwen.webp" alt="" />
       <div><h3>Qwen3.8-Flash-Next</h3><p>Qwen</p></div>
     </div>
-    <p className="dynamo-model-summary">Experimental vLLM recipes for long-context agentic traffic on B200, aggregated or 1P1D disaggregated, with NVFP4 weights, MTP3 speculation, and KV-aware routing.</p>
-    <div className="dynamo-model-tags"><span>vLLM</span><span>4–12x B200</span><span>Agentic · 64K ISL</span></div>
+    <p className="dynamo-model-summary">Experimental vLLM recipes for long-context agentic traffic on B200 (aggregated or disaggregated) and GB300 (aggregated), with NVFP4 weights, MTP3 speculation, and KV-aware routing.</p>
+    <div className="dynamo-model-tags"><span>vLLM</span><span>4–12x B200</span><span>8x GB300</span><span>Agentic · 64K ISL</span></div>
     <a className="dynamo-card-link" href="qwen-3-8-flash-next.mdx" aria-label="Open the Qwen3.8-Flash-Next recipe">Open recipe</a>
   </div>
   <div className="dynamo-model-card" data-recipe-card data-provider="qwen" data-runtime="sglang vllm" data-hardware="gb200 gb300" data-technique="aggregated disaggregated kv-routing spec-decoding" data-workload="agentic-coding long-context-reuse" data-targets="vllm-agg-gb300-chat vllm-agg-gb300-agentic vllm-agg-gb200-chat vllm-agg-gb200-agentic sglang-agg-gb300-chat sglang-disagg-gb300-chat sglang-agg-gb200-chat sglang-disagg-gb200-chat">

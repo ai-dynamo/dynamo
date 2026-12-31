@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# B200 only. GB300 uses model-download-gb300.yaml and a separate pinned cache.
 apiVersion: batch/v1
 kind: Job
 metadata:
