@@ -8,7 +8,7 @@ use anyhow::Result;
 use dynamo_runtime::pipeline::SingleIn;
 use dynamo_worker_selection::host::ConditionalDisaggDecisionInput;
 
-use super::PrefillRouter;
+use super::{PrefillRouter, has_raw_media};
 use crate::encoder_router::{INLINE_ENCODER_FALLBACK, InlineEncoderFallback};
 use crate::routing_host::{RoutePlan, RoutePlanSignals, is_cancelled};
 use dynamo_frontend_protocols::{
@@ -52,13 +52,10 @@ impl PrefillRouter {
         request: &SingleIn<PreprocessedRequest>,
         request_id: &str,
     ) -> Result<Option<ConditionalDisaggDecodeDecision>> {
-        let has_raw_media = request.encoder_result.is_none()
-            && request
-                .multi_modal_data
-                .as_ref()
-                .is_some_and(|media| media.values().any(|items| !items.is_empty()));
+        let has_raw_media = has_raw_media(request);
         if has_raw_media
-            && (self.handoff_needs_prefill.load(Ordering::Acquire)
+            && (self.raw_media_requires_prefill(request)
+                || self.handoff_needs_prefill.load(Ordering::Acquire)
                 || request
                     .get_optional::<InlineEncoderFallback>(INLINE_ENCODER_FALLBACK)
                     .map_err(anyhow::Error::msg)?
@@ -97,6 +94,7 @@ impl PrefillRouter {
             return Ok(None);
         }
 
+        let (routing_token_ids, _) = request.block_mm_routing_info();
         let Some(decode_host) = self.decode_routing_host.get() else {
             tracing::debug!(
                 request_id,
@@ -105,7 +103,6 @@ impl PrefillRouter {
             return Ok(None);
         };
 
-        let (routing_token_ids, _) = request.block_mm_routing_info();
         if routing_token_ids.is_empty() {
             return Ok(None);
         }

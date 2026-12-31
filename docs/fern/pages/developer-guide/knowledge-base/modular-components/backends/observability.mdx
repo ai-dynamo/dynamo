@@ -530,6 +530,8 @@ The transport is backend-agnostic: the same `FpmEventRelay` and `FpmEventSubscri
 
 FPM requires the Dynamo adapter (`dynamo.sglang`) to inject the worker identity and IPC path before engine initialization. This happens automatically when the Dynamo runtime creates the SGLang worker.
 
+FPM is not available with attention context parallelism (effective `attn_cp_size` greater than 1 after SGLang resolves the model and flags), because the supported SGLang versions start a publisher on every context-parallel rank and those ranks bind the same socket. `--enable-prefill-cp` alone does not disable FPM when the effective CP size is 1. When `DYN_FORWARDPASS_METRIC_PORT` or `--fpm-trace` turns FPM on, the worker logs a warning and starts without FPM, so the Planner receives no FPM from it. An explicit `--enable-forward-pass-metrics` fails at startup instead. This restriction remains until Dynamo can verify that SGLang publishes only from context-parallel rank 0.
+
 The Planner subscribes to FPM via the event plane (ZMQ by default, or NATS). See the [Planner Guide](../planner/planner-guide.md) for configuration (`load_adjustment_interval`, `max_num_fpm_samples`, `fpm_sample_bucket_size`).
 
 #### Schema

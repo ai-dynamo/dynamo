@@ -67,6 +67,7 @@ Therefore tensors are transferred as raw bytes as they do over gRPC.
 Triton's JSON model configuration is converted to the same protobuf `ModelConfig` that gRPC returns.
 Therefore Dynamo exposes identical model metadata on either protocol.
 The `--grpc-connect-attempt-timeout-secs <value>`, `--grpc-retry-interval-secs <value>`, and `--grpc-startup-deadline-secs <value>` options also govern the HTTP transport.
+The `--grpc-max-message-size-bytes <value>` option also caps HTTP request and response bodies, so both protocols accept the same payloads.
 The `--grpc-connections <value>` option applies only to gRPC.
 
 Ready models are discovered through Triton's `RepositoryIndex` API.
@@ -102,8 +103,37 @@ A named model that does not meet these requirements fails during sidecar startup
 
 - Each request's text prompts are sent to Triton as one `BYTES` tensor, shaped `[N, 1]` for a batching model and `[N]` otherwise, and Triton returns one `FP32` row per prompt.
 - Ensemble steps (tokenizer, encoder, and so on) that are not named are not registered; pass `--export <model>` to also serve one as a tensor model.
-- Token-ID input is rejected, as are request controls owned by the Triton model:
-  `use_activation`, `add_special_tokens`, `truncate_prompt_tokens`, `truncation_side`, `mm_processor_kwargs`, `cache_salt`, and non-zero `priority` for classify; `dimensions`, `add_special_tokens`, and `truncate_prompt_tokens` for embeddings.
+- Token-ID input is rejected, and so is chat-style `messages` input for embeddings.
+- The sidecar reads `model`, `input`, `user`, `request_id` and `nvext` itself (and `encoding_format` for embeddings).
+  Every other request field the client sets (for example `truncate_prompt_tokens`, `truncation_side`, `add_special_tokens`, `use_activation`, `dimensions`, `cache_salt`, `mm_processor_kwargs`, or a non-zero `priority`) reaches the model only when the model declares an optional input of the same name with `dims: [ 1 ]`; otherwise the request is rejected.
+  A field left at its default, such as `priority: 0`, is unset.
+  The sidecar sends the field's value as a tensor in the text input's shape, one value per prompt, and checks that its JSON type fits the declared type:
+
+  | JSON value       | Declared input type                                   |
+  |------------------|-------------------------------------------------------|
+  | boolean          | `TYPE_BOOL`                                           |
+  | integer          | `TYPE_INT8` to `TYPE_INT64`, `TYPE_UINT8` to `TYPE_UINT64`, within range; `TYPE_FP32`, `TYPE_FP64` |
+  | number           | `TYPE_FP32`, `TYPE_FP64`                              |
+  | string           | `TYPE_STRING`                                         |
+  | object or array  | `TYPE_STRING`, as its JSON text                       |
+
+  A value that does not fit is rejected. When a model has several `TYPE_STRING` inputs, the text input is its one required `TYPE_STRING` input.
+  In an ensemble, map each control input to the step that applies it through `ensemble_scheduling`, and declare it `optional: true` in that step too, for example the tokenizer:
+
+  ```protobuf
+  input [
+    { name: "TEXT"                   data_type: TYPE_STRING dims: [ 1 ] },
+    { name: "truncate_prompt_tokens" data_type: TYPE_INT64  dims: [ 1 ] optional: true },
+    { name: "truncation_side"        data_type: TYPE_STRING dims: [ 1 ] optional: true }
+  ]
+  ensemble_scheduling { step [ {
+    model_name: "tokenizer"
+    input_map { key: "TEXT" value: "TEXT" }
+    input_map { key: "truncate_prompt_tokens" value: "truncate_prompt_tokens" }
+    input_map { key: "truncation_side" value: "truncation_side" }
+    output_map { key: "input_ids" value: "input_ids" }
+  }, ... ] }
+  ```
 - Classify labels come from the output's `label_filename`.
   Triton exposes labels only through its classification extension, which rounds scores, so the sidecar reads probabilities from the raw output and fetches the labels once per model with one extra classification request.
 - Embeddings travel to the frontend as base64 little-endian `FP32`; the frontend returns floats unless the client asks for `encoding_format: "base64"`.

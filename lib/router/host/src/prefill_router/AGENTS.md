@@ -40,8 +40,12 @@ tests in this directory that guard it.
   `x-bypass-remote-prefill` from incoming annotations before any policy runs.
   Guarded by `client_bypass_marker_is_stripped_and_reported` and, on the
   bypassed path, `generate_forwards_bypass_marker_only_to_opted_in_clients`.
-- **The prefill hop never starts the classifier lifecycle.** Do not move
-  lifecycle start into a path the Prefill phase reaches.
+- **`generate` owns the classifier lifecycle; `schedule` and `dispatch` do
+  not.** `generate` starts or resumes it after the second binding check and
+  before `schedule`, reports the prefill worker to it, and gives the plan up
+  if `schedule` booked on another binding. Do not start or read the
+  lifecycle in `schedule`, `dispatch`, or the KV prefill route. Guarded by
+  the tests in `tests/classifier.rs`.
 - **Prefill survives client cancellation**, and decode routing proceeds after
   the client context stops, unless both worker sets advertise
   `DISAGG_PREFILL_CANCEL_ANYTIME_V1` (see `cancellation.rs`). Guarded by

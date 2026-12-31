@@ -65,6 +65,7 @@ pub(super) use cancellation::cancelled_error;
 use cancellation::{CleanupBudget, DispatchCancellation, StagedKv, await_with_cleanup_policy};
 use hosted::HostedBooking;
 pub(crate) use hosted::hosted_request;
+pub(crate) use kv::observe_request_inputs;
 use kv_selection::{RoutingRequestParts, SelectionOptions, WorkerSelection};
 use occupancy::HostedOccupancy;
 pub(crate) use request_guard::prompt_private_blocks;
@@ -80,7 +81,7 @@ pub(crate) fn is_cancelled(error: &Error) -> bool {
     match_error_chain(error.as_ref(), &[ErrorType::Cancelled], &[])
 }
 
-fn classification_failure(error: &Error) -> Option<&KvSchedulerError> {
+pub(crate) fn classification_failure(error: &Error) -> Option<&KvSchedulerError> {
     error.chain().find_map(|cause| {
         let error = cause.downcast_ref::<KvSchedulerError>()?;
         matches!(
@@ -93,7 +94,7 @@ fn classification_failure(error: &Error) -> Option<&KvSchedulerError> {
     })
 }
 
-fn classifier_abort_error(error: &KvSchedulerError) -> Arc<AbortCause> {
+pub(crate) fn classifier_abort_error(error: &KvSchedulerError) -> Arc<AbortCause> {
     match error {
         KvSchedulerError::RequestClassifierFailed(source) => Arc::clone(source),
         _ => owned_abort_error(error),
@@ -104,7 +105,7 @@ fn classifier_abort_error(error: &KvSchedulerError) -> Arc<AbortCause> {
 /// returned by the plugin is an intentional, client-visible decision (flow
 /// control) and passes through with its status; everything else is sanitized
 /// to hide classifier internals from the client and logged for the operator.
-fn classifier_failure_response(request_id: &str, error: &KvSchedulerError) -> Error {
+pub(crate) fn classifier_failure_response(request_id: &str, error: &KvSchedulerError) -> Error {
     if let KvSchedulerError::RequestClassifierFailed(source) = error {
         let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(source.as_ref());
         while let Some(current) = cause {
@@ -391,6 +392,25 @@ impl RoutePlan {
     pub(crate) fn attempt_release(&self) -> Option<RequestAttemptRelease> {
         match &self.booking {
             PlanBooking::Kv { cleanup, .. } => cleanup.attempt_release(),
+            PlanBooking::Hosted(_) => None,
+        }
+    }
+
+    /// The backend priority the KV selection resolved for the request, for a
+    /// caller that carries it to a later stage. `None` for built-in modes.
+    pub(crate) fn backend_priority(&self) -> Option<i32> {
+        match &self.booking {
+            PlanBooking::Kv { selection, .. } => selection.backend_priority,
+            PlanBooking::Hosted(_) => None,
+        }
+    }
+
+    /// Takes the policy class the KV selection resolved for the request, for
+    /// a caller that carries it to a later stage. `None` for built-in modes,
+    /// and on a second call.
+    pub(crate) fn take_policy_class(&mut self) -> Option<String> {
+        match &mut self.booking {
+            PlanBooking::Kv { selection, .. } => selection.policy_class.take(),
             PlanBooking::Hosted(_) => None,
         }
     }
@@ -767,7 +787,9 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
     ///
     /// On the KV plane, `query_instance_id` performs an advisory selection:
     ///    - Returns the best matching worker ID without routing the request
-    ///    - Does NOT update any router local states
+    ///    - Does NOT update any router local states. A worker-selection policy still sees the
+    ///      selection as admitted, not as a preview, so a policy that keeps its own state may
+    ///      update it: `dynamo-sticky-min-load` binds the session to the returned worker.
     ///    - Response includes worker_instance_id and token_data annotations
     ///
     /// The built-in Random and RoundRobin plane has no KV query path: it selects a worker and
@@ -855,7 +877,7 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
     }
 }
 
-enum ResponseItemOutcome {
+pub(crate) enum ResponseItemOutcome {
     /// The stream is healthy and must keep running.
     Healthy,
     /// Terminal by finish reason only; withheld while the stream drains for a trailing error.
@@ -864,7 +886,7 @@ enum ResponseItemOutcome {
     Failed,
 }
 
-fn classify_response_item(item: &Annotated<LLMEngineOutput>) -> ResponseItemOutcome {
+pub(crate) fn classify_response_item(item: &Annotated<LLMEngineOutput>) -> ResponseItemOutcome {
     if item.error.is_some() || item.event.as_deref() == Some("error") {
         return ResponseItemOutcome::Failed;
     }

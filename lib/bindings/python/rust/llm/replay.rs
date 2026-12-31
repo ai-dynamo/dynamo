@@ -1512,12 +1512,15 @@ fn resolve_mocker_capacity(py: Python<'_>, args: &mut MockerConfig) -> PyResult<
         && !args.num_gpu_blocks_is_explicit
     {
         let options = pythonize(py, &args.engine.capacity_estimation_options())?;
+        let options = options.cast::<pyo3::types::PyDict>()?;
+        // mocker_config_from_json already verified the dataset for this replay.
+        options.set_item("resolved", true)?;
         let blocks = py
             .import("dynamo._internal.ais")?
             .call_method(
                 "estimate_canonical_num_gpu_blocks",
                 (pythonize(py, config)?,),
-                Some(options.cast::<pyo3::types::PyDict>()?),
+                Some(options),
             )?
             .extract()?;
         args.num_gpu_blocks = blocks;

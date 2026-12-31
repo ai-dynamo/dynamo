@@ -117,7 +117,7 @@ The frontend's `--no-router-kv-events` only controls whether the router consumes
 
 | Engine | Turn on | Turn off |
 |---|---|---|
-| vLLM | `--kv-events-config '{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557"}'` | `--kv-events-config '{"enable_kv_cache_events": false}'` |
+| vLLM | `--kv-events-config '{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557"}'` | `--kv-events-config '{"enable_kv_cache_events": false}'` or omit `--kv-events-config` |
 | SGLang | `--kv-events-config` with a JSON config | Omit it |
 | TensorRT-LLM | `--publish-kv-events` (the legacy `--publish-events-and-metrics` still works but is deprecated) | Omit it |
 

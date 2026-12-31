@@ -7,7 +7,7 @@ use dynamo_backend_common::engine::RoutingHints;
 use dynamo_backend_common::{FinishReason, GuidedDecodingOptions, MultimodalData, StopReason};
 
 use super::*;
-use crate::convert::{ResponseState, build_generate_request};
+use crate::convert::{ResponseState, build_generate_request, build_handoff_cleanup_request};
 use crate::pb;
 
 fn build(request: &PreprocessedRequest) -> Result<pb::GenerateRequest, DynamoError> {
@@ -153,14 +153,14 @@ fn unsupported_requests_are_rejected_before_dispatch() {
         ),
         (
             |r| {
-                r.multi_modal_data = Some(
+                r.multi_modal_data = Some(std::sync::Arc::new(
                     [(
                         "image_url".to_string(),
                         vec![MultimodalData::RawUrl("data:,".to_string())],
                     )]
                     .into_iter()
                     .collect(),
-                )
+                ))
             },
             "multimodal",
         ),
@@ -180,6 +180,14 @@ fn unsupported_requests_are_rejected_before_dispatch() {
         (
             |r| r.sampling_options.use_beam_search = Some(true),
             "beam search",
+        ),
+        (
+            |r| r.sampling_options.watermarking = Some(false),
+            "watermarking",
+        ),
+        (
+            |r| r.sampling_options.watermarking = Some(true),
+            "watermarking",
         ),
         (
             |r| {
@@ -316,6 +324,53 @@ fn unsupported_requests_are_rejected_before_dispatch() {
             error.to_string().contains(expect),
             "error {error} should mention {expect:?}"
         );
+    }
+}
+
+#[test]
+fn a_decode_leg_carries_both_the_handoff_and_the_cache_salt() {
+    let engine = discovered_with_cache_salt(DECODE, true);
+    for namespace in [None, Some(""), Some("tenant")] {
+        for salt in [None, Some(""), namespace] {
+            let (mut request, kv) = namespaced_decode_request(namespace);
+            request.extra_args = Some(json!({"nvext": {"cache_salt": salt}}));
+            let sent = build_generate_request(&request, "request-1", &engine).expect("accepted");
+            assert_eq!(sent.kv, Some(kv), "{namespace:?}, {salt:?}");
+        }
+    }
+}
+
+#[test]
+fn invalid_or_unsupported_cache_salts_are_rejected_even_for_cleanup() {
+    let unsupported = discovered_with_cache_salt(DECODE, false);
+    let (request, _) = namespaced_decode_request(Some("tenant"));
+    let message = "cache namespace isolation is not supported by lpx-test";
+    assert_salt_error(&request, &unsupported, message);
+
+    let supported = discovered_with_cache_salt(DECODE, true);
+    let mismatch = "extra_args.nvext.cache_salt must match routing.cache_salt";
+    for (namespace, salt) in [
+        (None, json!("tenant")),
+        (None, json!(42)),
+        (Some("other"), json!("tenant")),
+        (Some("tenant"), json!(42)),
+    ] {
+        let (mut request, _) = namespaced_decode_request(namespace);
+        request.extra_args = Some(json!({"nvext": {"cache_salt": salt}}));
+        assert_salt_error(&request, &unsupported, mismatch);
+        assert_salt_error(&request, &supported, mismatch);
+    }
+}
+
+fn assert_salt_error(request: &PreprocessedRequest, engine: &DiscoveredEngine, expected: &str) {
+    let prefill = request.prefill_result.as_ref().unwrap();
+    for result in [
+        build_generate_request(request, "request-1", engine),
+        build_handoff_cleanup_request(request, prefill, "request-1", engine),
+    ] {
+        let error = result.expect_err(expected);
+        assert_backend(&error, BackendError::InvalidArgument);
+        assert_eq!(error.message(), expected);
     }
 }
 

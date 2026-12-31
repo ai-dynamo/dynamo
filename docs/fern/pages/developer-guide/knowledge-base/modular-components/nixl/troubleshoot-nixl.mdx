@@ -86,7 +86,7 @@ nixl_cu13._bindings.nixlNoTelemetryError: NIXL_ERR_NO_TELEMETRY
 Failing 1 request(s) due to KV load failure
 ```
 
-vLLM reads NIXL's statistics after every transfer, and since NIXL 1.4 a false `NIXL_TELEMETRY_ENABLE`, the operator preset, turns them off. Dynamo's `dynamo_nixl_telemetry` vLLM plugin fixes this before the engine starts. If you set `VLLM_PLUGINS`, include `dynamo_nixl_telemetry`, or set `NIXL_TELEMETRY_ENABLE=y`.
+vLLM reads NIXL's statistics after every transfer, and since NIXL 1.4 a false `NIXL_TELEMETRY_ENABLE` turns them off. For workloads created by operator 1.9.0 or later, the operator leaves this variable unset so vLLM can request statistics. Earlier or unknown origins default to `n` where the engine and runtime share a container. Dynamo's `dynamo_nixl_telemetry` vLLM plugin fixes this before the engine starts. If you set `VLLM_PLUGINS`, include `dynamo_nixl_telemetry`, or set `NIXL_TELEMETRY_ENABLE=y`.
 
 </Accordion>
 <Accordion title="Works on one host, fails between hosts">
