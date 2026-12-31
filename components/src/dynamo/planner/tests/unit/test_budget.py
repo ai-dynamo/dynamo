@@ -591,7 +591,6 @@ def test_load_budget_below_floor_recovery_handles_asymmetric_rounding_and_infeas
     assert new_p >= 1 and new_d >= 1
     assert bounds_for_total(new_p * 16 + new_d * 1, 35, 35, 16)[0]
 
-    # When a feasible recovery pair cannot exist, stay at current without crashing.
     assert _guard(
         (1, 1),
         (1, 1),
