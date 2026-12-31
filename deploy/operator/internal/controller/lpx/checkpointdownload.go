@@ -10,11 +10,9 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 )
 
@@ -22,47 +20,31 @@ var emptyCheckpointDigest = downloadDigest(nil, (*lpx.Checkpoint).Key)
 
 const checkpointDownloadPendingMessage = "Waiting for checkpoint downloads to complete"
 
-func (r *graphReconciler) reconcileCheckpointDownloads(
-	ctx context.Context,
-	deployment *v1alpha1.LPXGraphDeployment,
-	checkpoints []*lpx.Checkpoint,
-	refresh bool,
-) (ctrl.Result, error) {
+func (r *graphReconciler) downloadCheckpoints(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, checkpoints []*lpx.Checkpoint) downloadResult {
 	if len(checkpoints) == 0 {
-		// Retain an adoption record without checkpoints; see markBuildCheckpointAdoption.
+		return downloadResult{}
+	}
+	previous := deployment.Status.CheckpointDownload
+	if previous == nil {
+		previous = &v1alpha1.CheckpointDownloadStatus{}
+	}
+	return ensureDownloaded(ctx, checkpoints, previous.Checkpoints, previous.LastCheckedAt, "checkpoint", (*lpx.Checkpoint).Key, r.modelRegistry.EnsureCheckpointDownloaded)
+}
+
+func (d downloadResult) applyCheckpoints(deployment *v1alpha1.LPXGraphDeployment, refresh bool) (ctrl.Result, error) {
+	if d.complete() && len(d.downloaded) == 0 {
+		// Retain the adoption marker for a build without checkpoints.
 		if deployment.Status.CheckpointDownload != nil {
 			deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{}
 		}
-		return ctrl.Result{}, nil
+	} else if !refresh || len(d.downloaded) > 0 {
+		deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{Checkpoints: d.downloaded, LastCheckedAt: d.lastCheckedAt}
 	}
-	var (
-		lastCheckedAt *metav1.Time
-		existing      []string
-	)
-
-	if checkpointDownload := deployment.Status.CheckpointDownload; checkpointDownload != nil {
-		lastCheckedAt = checkpointDownload.LastCheckedAt
-		if lastCheckedAt != nil && time.Since(lastCheckedAt.Time) < modelDownloadRefreshInterval {
-			existing = checkpointDownload.Checkpoints
-		}
+	pending := make([]string, len(d.pending))
+	for i, item := range d.pending {
+		pending[i] = item.key
 	}
-
-	check := checkDownloads(ctx, r.modelExpress, deployment, checkpoints, existing, "checkpoint", (*lpx.Checkpoint).Key, r.modelRegistry.EnsureCheckpointDownloaded)
-	if check == nil {
-		return waitForDownload(deployment, refresh, checkpointDownloadPendingMessage, errModelExpressPending)
-	}
-	downloaded, pending, err := check.downloaded, check.pending, check.err
-	lastCheckedAt = confirmationTime(downloaded, existing, lastCheckedAt, check.started)
-
-	if err != nil || len(pending) > 0 {
-		if !refresh || len(downloaded) > 0 {
-			deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{Checkpoints: downloaded, LastCheckedAt: lastCheckedAt}
-		}
-		return waitForDownload(deployment, refresh, checkpointDownloadPendingMessage+": "+strings.Join(pending, ", "), err)
-	}
-
-	deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{Checkpoints: downloaded, LastCheckedAt: lastCheckedAt}
-	return ctrl.Result{}, nil
+	return d.outcome(deployment, refresh, checkpointDownloadPendingMessage+": "+strings.Join(pending, ", "))
 }
 
 // workloadCheckpoints returns the distinct hybrid build checkpoints in key

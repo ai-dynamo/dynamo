@@ -147,7 +147,7 @@ func TestLPXPublicationFailureReachesDGDThroughSetup(t *testing.T) {
 	require.NoError(t, env.Client().Create(t.Context(), quota))
 	quota.Status = corev1.ResourceQuotaStatus{Hard: quota.Spec.Hard.DeepCopy(), Used: corev1.ResourceList{quotaResource: resource.MustParse("0")}}
 	require.NoError(t, env.Client().Status().Update(t.Context(), quota))
-	t.Log("Hold both ModelExpress workers in open download streams")
+	t.Log("Hold all eight ModelExpress workers in open download streams")
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	server := grpc.NewServer()
@@ -204,20 +204,22 @@ func TestLPXPublicationFailureReachesDGDThroughSetup(t *testing.T) {
 		}}},
 	}
 	var streams []context.Context
-	for _, name := range []string{"slow-a", "slow-b"} {
+	for _, name := range []string{"slow-a", "slow-b", "slow-c", "slow-d", "slow-e", "slow-f", "slow-g", "slow-h"} {
 		slow := source.DeepCopy()
 		slow.Name = name
 		slow.Spec.Components[0].LPX.BuildID = "gs://bucket/" + name
 		require.NoError(t, env.Client().Create(t.Context(), slow))
 		select {
 		case stream := <-download.started:
+			_, hasDeadline := stream.Deadline()
+			require.False(t, hasDeadline)
 			streams = append(streams, stream)
 		case <-time.After(20 * time.Second):
 			t.Fatal("ModelExpress download did not start")
 		}
 	}
 
-	t.Log("Report a file-backed graph's publication failure while both streams remain open")
+	t.Log("Report a file-backed graph's publication failure while all eight streams remain open")
 	require.NoError(t, env.Client().Create(t.Context(), source))
 	key := client.ObjectKeyFromObject(source)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {

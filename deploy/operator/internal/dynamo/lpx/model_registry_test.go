@@ -391,41 +391,38 @@ func TestRegistryEnsureDownloaded(t *testing.T) {
 	}
 }
 
-func TestRegistryDownloadDeadline(t *testing.T) {
-	progress := &modelpb.ModelStatusUpdate{Status: modelpb.ModelStatus_DOWNLOADING}
-	done := &modelpb.ModelStatusUpdate{Status: modelpb.ModelStatus_DOWNLOADED}
-	failed := &modelpb.ModelStatusUpdate{Status: modelpb.ModelStatus_ERROR, Message: new("missing build")}
-	for _, tc := range []struct {
-		name    string
-		stream  fakeModelDownloadStream
-		ready   bool
-		wantErr string
-		elapsed time.Duration
-	}{
-		{name: "success", stream: fakeModelDownloadStream{updates: []*modelpb.ModelStatusUpdate{progress, done}}, ready: true},
-		{name: "late error", stream: fakeModelDownloadStream{updates: []*modelpb.ModelStatusUpdate{progress, progress, failed}, delays: []time.Duration{2 * time.Second, 2 * time.Second, 6*time.Second - time.Millisecond}}, wantErr: "missing build", elapsed: 10*time.Second - time.Millisecond},
-		{name: "no reply", stream: fakeModelDownloadStream{delays: []time.Duration{time.Minute}}, wantErr: "deadline exceeded", elapsed: 10 * time.Second},
-		{name: "still downloading", stream: fakeModelDownloadStream{updates: []*modelpb.ModelStatusUpdate{progress, done}, delays: []time.Duration{2 * time.Second, 9 * time.Second}}, elapsed: 10 * time.Second},
-		{name: "server deadline", stream: fakeModelDownloadStream{updates: []*modelpb.ModelStatusUpdate{progress}, err: status.Error(codes.DeadlineExceeded, "server timeout")}, wantErr: "server timeout"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				t.Log("Read past progress until completion or the caller's deadline")
-				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-				defer cancel()
-				registry := &defaultModelRegistry{mxClient: &fakeModelServiceClient{stream: &tc.stream}}
-				start := time.Now()
-				ready, err := registry.EnsureDownloaded(ctx, mustParseURL(t, "gs://bucket/build"))
-				require.Equal(t, tc.elapsed, time.Since(start))
-				require.Equal(t, tc.ready, ready)
-				if tc.wantErr != "" {
-					require.ErrorContains(t, err, tc.wantErr)
-				} else {
-					require.NoError(t, err)
-				}
-			})
-		})
-	}
+func TestRegistryDownloadStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Log("Read the terminal build error after a minute of progress")
+		progress := &modelpb.ModelStatusUpdate{Status: modelpb.ModelStatus_DOWNLOADING}
+		failed := &modelpb.ModelStatusUpdate{Status: modelpb.ModelStatus_ERROR, Message: new("missing build")}
+		client := &fakeModelServiceClient{stream: &fakeModelDownloadStream{
+			updates: []*modelpb.ModelStatusUpdate{progress, progress, failed},
+			delays:  []time.Duration{0, 30 * time.Second, 30 * time.Second},
+		}}
+		registry := &defaultModelRegistry{mxClient: client}
+		ready, err := registry.EnsureDownloaded(t.Context(), mustParseURL(t, "gs://bucket/build"))
+		require.False(t, ready)
+		require.ErrorContains(t, err, "missing build")
+
+		t.Log("Wait for the pinned checkpoint on the same stream")
+		checkpoint := &Checkpoint{Model: "model", Revision: strings.Repeat("a", 40)}
+		client.stream = &fakeModelDownloadStream{
+			updates: []*modelpb.ModelStatusUpdate{
+				{Status: modelpb.ModelStatus_DOWNLOADING, ResolvedRevision: &checkpoint.Revision},
+				{Status: modelpb.ModelStatus_DOWNLOADED, ResolvedRevision: &checkpoint.Revision},
+			},
+			delays: []time.Duration{0, time.Minute},
+		}
+		ready, err = registry.EnsureCheckpointDownloaded(t.Context(), checkpoint)
+		require.NoError(t, err)
+		require.True(t, ready)
+
+		t.Log("Propagate a timeout from the server after progress")
+		client.stream = &fakeModelDownloadStream{updates: []*modelpb.ModelStatusUpdate{progress}, err: status.Error(codes.DeadlineExceeded, "server timeout")}
+		_, err = registry.EnsureDownloaded(t.Context(), mustParseURL(t, "gs://bucket/build"))
+		require.ErrorContains(t, err, "server timeout")
+	})
 }
 
 func TestRegistryEnsureDownloadedPropagatesTransportFailures(t *testing.T) {

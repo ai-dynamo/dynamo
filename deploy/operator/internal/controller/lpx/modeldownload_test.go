@@ -96,7 +96,7 @@ func TestEnsureModelsDownloaded(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			check := checkDownloads(t.Context(), nil, nil, selected, tt.existing, "model", buildKey, tt.registry.EnsureDownloaded)
+			check := ensureDownloaded(t.Context(), selected, tt.existing, &metav1.Time{Time: time.Now()}, "model", buildKey, tt.registry.EnsureDownloaded)
 			builds, ready, err := check.downloaded, len(check.downloaded) == len(selected), check.err
 			require.NoError(t, err)
 			require.Equal(t, tt.wantReady, ready)
@@ -116,30 +116,22 @@ func testBuildURLs(t *testing.T, dgd *v1beta1.DynamoGraphDeployment, registry lp
 	return builds
 }
 
-func TestEnsureModelsDownloadedSharesDeadlineAcrossBuilds(t *testing.T) {
-	t.Log("Share the deadline between the two remote builds and let the first download fail")
-	dgd := newModelDownloadDGD(modelDownloadTestBuildID, modelDownloadTestLocalBuildID, modelDownloadTestSecondBuildID)
-	registry := newModelDownloadRegistry(t,
-		map[string]bool{modelDownloadTestBuildID: true, modelDownloadTestSecondBuildID: true},
-		map[string]error{modelDownloadTestBuildID: fmt.Errorf("download failed: %w", context.DeadlineExceeded)},
-	)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
-	defer cancel()
-	started := time.Now()
+func TestModelDownloadStopsAtFirstFailure(t *testing.T) {
+	t.Log("Report the first failure without waiting for another build to finish")
+	dgd := newModelDownloadDGD(modelDownloadTestBuildID, modelDownloadTestSecondBuildID)
+	missing := fmt.Errorf("build missing")
+	registry := newModelDownloadRegistry(t, nil, map[string]error{modelDownloadTestBuildID: missing})
+	r := &graphReconciler{modelRegistry: registry}
+	child := &v1alpha1.LPXGraphDeployment{}
+	builds := testBuildURLs(t, dgd, registry)
+	result := r.downloadModels(t.Context(), child, builds)
+	require.ErrorIs(t, result.err, missing)
+	require.Equal(t, []string{modelDownloadTestBuildID}, registry.calls)
 
-	t.Log("Continue checking later builds and retain their completed progress")
-	builds, _, err := ensureDownloaded(ctx, testBuildURLs(t, dgd, registry), nil, "model", buildKey, registry.EnsureDownloaded)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.ErrorContains(t, err, "download failed")
-	require.Equal(t, []string{modelDownloadTestBuildID, modelDownloadTestSecondBuildID}, registry.calls)
-	require.Equal(t, []string{modelDownloadTestSecondBuildID}, builds)
-	require.Zero(t, registry.acquireBuildCalls)
-
-	t.Log("Each download receives a bounded share of the total check budget")
-	require.Len(t, registry.deadlines, 2)
-	for _, deadline := range registry.deadlines {
-		require.WithinDuration(t, started.Add(modelDownloadCheckTimeout/2), deadline, time.Second)
-	}
+	t.Log("Keep a fresh confirmation for a later build on a failed retry")
+	child.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: []string{modelDownloadTestSecondBuildID}, LastCheckedAt: &metav1.Time{Time: time.Now()}}
+	result = r.downloadModels(t.Context(), child, builds)
+	require.Equal(t, child.Status.ModelDownload.Builds, result.downloaded)
 }
 
 func TestLocalLPXModelDownloads(t *testing.T) {
@@ -149,7 +141,7 @@ func TestLocalLPXModelDownloads(t *testing.T) {
 	registry := newModelDownloadRegistry(t, map[string]bool{modelDownloadTestBuildID: true}, nil)
 	r := &graphReconciler{modelRegistry: registry}
 	for range 2 {
-		result, err := r.reconcileModelDownloads(t.Context(), child, testBuildURLs(t, dgd, registry), false)
+		result, err := r.downloadModels(t.Context(), child, testBuildURLs(t, dgd, registry)).applyModels(child, false)
 		require.NoError(t, err)
 		require.Zero(t, result)
 		require.Nil(t, child.Status.ModelDownload)
@@ -158,7 +150,7 @@ func TestLocalLPXModelDownloads(t *testing.T) {
 
 	t.Log("Selecting a remote build still checks its download")
 	dgd.Spec.Components[0].LPX.BuildID = modelDownloadTestBuildID
-	result, err := r.reconcileModelDownloads(t.Context(), child, testBuildURLs(t, dgd, registry), false)
+	result, err := r.downloadModels(t.Context(), child, testBuildURLs(t, dgd, registry)).applyModels(child, false)
 	require.NoError(t, err)
 	require.Zero(t, result)
 	require.Equal(t, []string{modelDownloadTestBuildID}, registry.calls)
@@ -167,7 +159,7 @@ func TestLocalLPXModelDownloads(t *testing.T) {
 
 	t.Log("Returning to a local build clears the remote cache without another download check")
 	dgd.Spec.Components[0].LPX.BuildID = modelDownloadTestLocalBuildID
-	result, err = r.reconcileModelDownloads(t.Context(), child, testBuildURLs(t, dgd, registry), false)
+	result, err = r.downloadModels(t.Context(), child, testBuildURLs(t, dgd, registry)).applyModels(child, false)
 	require.NoError(t, err)
 	require.Zero(t, result)
 	require.Nil(t, child.Status.ModelDownload)
@@ -223,7 +215,7 @@ func TestRunningLPXModelDownloadRefresh(t *testing.T) {
 
 			lpx := &graphReconciler{modelRegistry: registry}
 			for range 2 {
-				result, err := lpx.reconcileModelDownloads(t.Context(), child, testBuildURLs(t, dgd, registry), true)
+				result, err := lpx.downloadModels(t.Context(), child, testBuildURLs(t, dgd, registry)).applyModels(child, true)
 				require.ErrorIs(t, err, tt.err)
 				require.Equal(t, tt.requeue, result.RequeueAfter)
 			}
@@ -245,25 +237,6 @@ func TestRunningLPXModelDownloadRefresh(t *testing.T) {
 	}
 }
 
-func TestEnsureModelsDownloadedCheckTimeout(t *testing.T) {
-	for _, parentTimeout := range []time.Duration{time.Hour, time.Second} {
-		t.Run(parentTimeout.String(), func(t *testing.T) {
-			t.Log("Bound the download RPC by both the check timeout and the caller's deadline")
-			dgd := newModelDownloadDGD(modelDownloadTestBuildID)
-			registry := newModelDownloadRegistry(t, map[string]bool{modelDownloadTestBuildID: true}, nil)
-			started := time.Now()
-			ctx, cancel := context.WithTimeout(t.Context(), parentTimeout)
-			defer cancel()
-
-			downloaded, _, err := ensureDownloaded(ctx, testBuildURLs(t, dgd, registry), nil, "model", buildKey, registry.EnsureDownloaded)
-			require.NoError(t, err)
-			require.Equal(t, []string{modelDownloadTestBuildID}, downloaded)
-			require.Len(t, registry.deadlines, 1)
-			require.WithinDuration(t, started.Add(min(parentTimeout, modelDownloadCheckTimeout)), registry.deadlines[0], 100*time.Millisecond)
-		})
-	}
-}
-
 func TestPartialModelDownloadCache(t *testing.T) {
 	t.Log("Check two builds while only the first one is available")
 	dgd := newModelDownloadDGD(modelDownloadTestBuildID, modelDownloadTestSecondBuildID)
@@ -271,15 +244,14 @@ func TestPartialModelDownloadCache(t *testing.T) {
 	r := &graphReconciler{modelRegistry: registry}
 	child := &v1alpha1.LPXGraphDeployment{}
 	builds := testBuildURLs(t, dgd, registry)
-	result, err := r.reconcileModelDownloads(t.Context(), child, builds, false)
+	result, err := r.downloadModels(t.Context(), child, builds).applyModels(child, false)
 	require.NoError(t, err)
 	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
 	first := child.Status.ModelDownload.LastCheckedAt
-	require.False(t, first.After(registry.firstCheck))
 
 	t.Log("Poll only the pending build without extending the first confirmation")
 	registry.calls = nil
-	result, err = r.reconcileModelDownloads(t.Context(), child, builds, false)
+	result, err = r.downloadModels(t.Context(), child, builds).applyModels(child, false)
 	require.NoError(t, err)
 	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
 	require.Equal(t, []string{modelDownloadTestSecondBuildID}, registry.calls)
@@ -289,7 +261,7 @@ func TestPartialModelDownloadCache(t *testing.T) {
 	child.Status.ModelDownload.LastCheckedAt = &metav1.Time{Time: time.Now().Add(-modelDownloadRefreshInterval)}
 	registry.calls = nil
 	registry.ready[modelDownloadTestSecondBuildID] = true
-	result, err = r.reconcileModelDownloads(t.Context(), child, builds, false)
+	result, err = r.downloadModels(t.Context(), child, builds).applyModels(child, false)
 	require.NoError(t, err)
 	require.Zero(t, result)
 	require.Equal(t, []string{modelDownloadTestBuildID, modelDownloadTestSecondBuildID}, registry.calls)
@@ -297,12 +269,12 @@ func TestPartialModelDownloadCache(t *testing.T) {
 	t.Log("Refresh the expired pair and reuse the first confirmation until the second completes")
 	child.Status.ModelDownload.LastCheckedAt = &metav1.Time{Time: time.Now().Add(-modelDownloadRefreshInterval)}
 	registry.ready[modelDownloadTestSecondBuildID] = false
-	result, err = r.reconcileModelDownloads(t.Context(), child, builds, true)
+	result, err = r.downloadModels(t.Context(), child, builds).applyModels(child, true)
 	require.NoError(t, err)
 	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
 	registry.calls = nil
 	registry.ready[modelDownloadTestSecondBuildID] = true
-	result, err = r.reconcileModelDownloads(t.Context(), child, builds, true)
+	result, err = r.downloadModels(t.Context(), child, builds).applyModels(child, true)
 	require.NoError(t, err)
 	require.Zero(t, result)
 	require.Equal(t, []string{modelDownloadTestSecondBuildID}, registry.calls)
@@ -331,7 +303,7 @@ func TestModelDownloadCacheAcrossRevisions(t *testing.T) {
 			r := &graphReconciler{modelRegistry: registry}
 
 			t.Log("Reuse only fresh matching builds; new or expired builds must be checked successfully")
-			result, err := r.reconcileModelDownloads(t.Context(), child, testBuildURLs(t, dgd, registry), false)
+			result, err := r.downloadModels(t.Context(), child, testBuildURLs(t, dgd, registry)).applyModels(child, false)
 			require.Zero(t, result)
 			if tc.wantCached {
 				require.NoError(t, err)
@@ -350,12 +322,12 @@ func TestModelDownloadCacheAcrossRevisions(t *testing.T) {
 
 type fakeModelDownloadRegistry struct {
 	lpx.ModelRegistry
-	ready             map[string]bool
-	err               map[string]error
-	calls             []string
-	firstCheck        time.Time
-	checkpointCalls   []string
-	deadlines         []time.Time
+	ready map[string]bool
+	err   map[string]error
+	calls []string
+
+	checkpointCalls []string
+
 	acquireBuildCalls int
 }
 
@@ -364,14 +336,9 @@ func (r *fakeModelDownloadRegistry) AcquireBuild(ctx context.Context, id string)
 	return r.ModelRegistry.AcquireBuild(ctx, id)
 }
 
-func (r *fakeModelDownloadRegistry) EnsureDownloaded(ctx context.Context, buildURL url.URL) (bool, error) {
+func (r *fakeModelDownloadRegistry) EnsureDownloaded(_ context.Context, buildURL url.URL) (bool, error) {
 	build := buildURL.String()
-	if r.firstCheck.IsZero() {
-		r.firstCheck = time.Now()
-	}
 	r.calls = append(r.calls, build)
-	deadline, _ := ctx.Deadline()
-	r.deadlines = append(r.deadlines, deadline)
 	return r.ready[build], r.err[build]
 }
 

@@ -249,7 +249,7 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	if errors.Is(err, errRefreshFailed) {
 		refreshErr, err = err, nil
 		setRefreshCondition(deployment, refreshErr)
-	} else if _, download := errors.AsType[*downloadFailures](err); err != nil && !download {
+	} else if _, download := errors.AsType[*downloadFailure](err); err != nil && !download {
 		failure = truncateMessage(err.Error(), maxConditionMessageSize)
 	}
 	return result, err
@@ -296,9 +296,8 @@ func (r *graphReconciler) reconcileWorkloads(
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if r.modelExpress != nil {
-		r.modelExpress.begin(deployment, buildDigest)
-	}
+	clearObsoleteDownloadFailures(deployment, buildDigest)
+
 	// Only a successful PCS write confirms publication. Status can describe a replacement.
 	sameBuilds := pcs != nil && pcs.Annotations[buildsAnnotation] == buildDigest
 	published := sameBuilds && pcs.Annotations[inputRevisionAnnotation] == deployment.Spec.InputRevision &&
@@ -325,39 +324,27 @@ func (r *graphReconciler) reconcileWorkloads(
 			if known {
 				meta.RemoveStatusCondition(&deployment.Status.Conditions, checkpointMismatchCondition)
 			}
-			clearPublishedCheckpointFailure(deployment, buildDigest, expected)
+			meta.RemoveStatusCondition(&deployment.Status.Conditions, checkpointDownloadFailedCondition)
 		}
 	}
 	if !refresh {
 		meta.RemoveStatusCondition(&deployment.Status.Conditions, refreshFailedCondition)
 	}
-	result, err = r.reconcileModelDownloads(ctx, deployment, builds, refresh)
-	updateDownloadFailure(deployment, buildDigest, "", builds, buildKey, !refresh && (result.RequeueAfter > 0 || err == errModelExpressPending), err)
+	prepared := r.queuePreparation(ctx, deployment, dgd, builds, buildDigest, adopt)
+	if prepared == nil {
+		if !refresh {
+			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for ModelExpress to prepare the workload")
+			appendDownloadFailure(deployment)
+		}
+		return ctrl.Result{}, errModelExpressPending
+	}
+
+	result, err = prepared.models.applyModels(deployment, refresh)
+	updateDownloadFailure(deployment, buildDigest, "", refresh, prepared.models)
 	if err != nil || result.RequeueAfter > 0 {
 		return result, err
 	}
-
-	// Resolve and render every workload before deleting the running PCS.
-	var workloads []*lpx.Workload
-	if r.modelExpress != nil && len(builds) != 0 {
-		// Resolve the immutable snapshots in one batch. Rendering, writes and
-		// live health always use the latest observations on the graph worker.
-		input := *deployment
-		resolved := r.modelExpress.lookup(client.ObjectKeyFromObject(deployment), "manifests", func(ctx context.Context, result *modelExpressResult) {
-			result.workloads, result.err = r.resolveWorkloads(ctx, &input, dgd)
-		})
-		if resolved == nil {
-			if !refresh {
-				setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for the LPX compile manifest")
-				appendDownloadFailure(deployment)
-			}
-			return ctrl.Result{}, errModelExpressPending
-		}
-		workloads, err = resolved.workloads, resolved.err
-	} else {
-		workloads, err = r.resolveWorkloads(ctx, deployment, dgd)
-	}
-	if err != nil {
+	if err := prepared.manifestErr; err != nil {
 		if refresh && manifestUnavailable(err) {
 			return ctrl.Result{}, fmt.Errorf("%w: %w", errRefreshFailed, err)
 		}
@@ -366,13 +353,8 @@ func (r *graphReconciler) reconcileWorkloads(
 	}
 
 	// A render failure must not hide a checkpoint change from a later rollback.
-	checkpoints := workloadCheckpoints(workloads)
-	hybridDigest := downloadDigest(checkpoints, (*lpx.Checkpoint).Key)
-	checkpointDigest := hybridDigest
-	if !adopt {
-		checkpoints = nil
-		checkpointDigest = emptyCheckpointDigest
-	}
+	workloads := prepared.workloads
+	hybridDigest, checkpointDigest := prepared.hybridDigest, prepared.checkpointDigest
 	if sameBuilds {
 		if pcs.Annotations[checkpointsAnnotation] == checkpointDigest {
 			refresh = published
@@ -387,20 +369,26 @@ func (r *graphReconciler) reconcileWorkloads(
 		}
 	}
 
-	// Share the rendered identities with capacity management and request publication.
-	desiredPCS, resources, err := r.renderDesiredPodCliqueSet(ctx, deployment, dgd, workloads, pcs)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-
-	// Validate the complete replacement before starting checkpoint transfers.
-	result, err = r.reconcileCheckpointDownloads(ctx, deployment, checkpoints, refresh)
-	updateDownloadFailure(deployment, buildDigest, checkpointDigest, checkpoints, (*lpx.Checkpoint).Key, !refresh && (result.RequeueAfter > 0 || err == errModelExpressPending), err)
+	result, err = prepared.checkpoints.applyCheckpoints(deployment, refresh)
+	updateDownloadFailure(deployment, buildDigest, checkpointDigest, refresh, prepared.checkpoints)
 	if err != nil || result.RequeueAfter > 0 {
 		return result, err
 	}
 
+	// An earlier confirmation can expire while another stream is open.
+	if expires, ok := downloadRefreshAt(&deployment.Status); ok && !expires.After(time.Now()) {
+		if !refresh {
+			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for fresh download confirmations")
+		}
+		return ctrl.Result{RequeueAfter: modelDownloadRequeueAfter}, nil
+	}
 	setRefreshCondition(deployment, nil)
+
+	// Render against current observations before changing any serving workload.
+	desiredPCS, resources, err := r.renderDesiredPodCliqueSet(ctx, deployment, dgd, workloads, pcs)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 
 	// Grove rolls compatible layouts; immutable structure changes replace the PCS.
 	if pcs != nil && !podCliqueSetLayoutMatches(pcs, desiredPCS) {

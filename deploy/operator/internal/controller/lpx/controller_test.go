@@ -3219,73 +3219,22 @@ func TestModelExpressRefreshRequiresPublishedRevision(t *testing.T) {
 	require.Equal(t, int32(1), *child.Status.Components["lpx"].AvailableReplicas)
 }
 
-func TestModelDownloadWarningForNewBatchFailure(t *testing.T) {
+func TestModelDownloadPartialRecovery(t *testing.T) {
+	t.Log("Retry a missing draft build while the target is still downloading")
 	const draft, target = "gs://bucket/draft", "gs://bucket/target"
-	for _, tc := range []struct{ recovered, failed string }{{draft, target}, {target, draft}} {
-		t.Run("recover "+tc.recovered, func(t *testing.T) {
-			dgd := loadTestSpecDecodeDGD(t)
-			dgd.Spec.Components[0].LPX.BuildID, dgd.Spec.Components[1].LPX.BuildID = target, draft
-			child := newLPXTestDeployment(t, dgd)
-			missing := errors.New("target missing")
-			registry := newModelDownloadRegistry(t, nil, map[string]error{target: missing})
-			r := newLPXTestReconciler(t, registry, child, dgd)
-			warnings := r.recorder.(*events.FakeRecorder).Events
-			checkLPXReconcile(t, r, child, missing, v1alpha1.LPXReadyReasonFailed)
-
-			t.Log("The draft also fails while the target repeats its error")
-			registry.err[draft] = errors.New("draft unavailable")
-			for range 2 {
-				checkLPXReconcile(t, r, child, registry.err[draft], v1alpha1.LPXReadyReasonFailed)
-			}
-			require.Len(t, warnings, 2)
-			require.Contains(t, <-warnings, missing.Error())
-			require.Contains(t, <-warnings, registry.err[draft].Error())
-
-			t.Log("The pending retry keeps only the last cause")
-			causes := registry.err
-			registry.err = nil
-			checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
-			ready := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
-			require.Contains(t, ready.Message, missing.Error())
-			require.NotContains(t, ready.Message, "draft unavailable")
-
-			t.Log("One build recovers while the other reports progress")
-			registry.ready = map[string]bool{tc.recovered: true}
-			for range 2 {
-				checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
-				ready = meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
-				if tc.failed == target {
-					require.Contains(t, ready.Message, missing.Error())
-				} else {
-					require.Equal(t, modelDownloadPendingMessage, ready.Message)
-					failure := meta.FindStatusCondition(child.Status.Conditions, downloadFailedCondition)
-					require.NotNil(t, failure)
-					require.Contains(t, failure.Message, "Retrying")
-				}
-			}
-
-			t.Log("After expiry only the recovered build has a new failure")
-			child.Status.ModelDownload.LastCheckedAt = &metav1.Time{Time: time.Now().Add(-modelDownloadRefreshInterval)}
-			require.NoError(t, r.Status().Update(t.Context(), child))
-			registry.ready = nil
-			registry.err = causes
-			checkLPXReconcile(t, r, child, causes[tc.failed], v1alpha1.LPXReadyReasonFailed)
-			require.Len(t, warnings, 1)
-			warning := <-warnings
-			require.Contains(t, warning, causes[tc.recovered].Error())
-			require.NotContains(t, warning, causes[tc.failed].Error())
-
-			t.Log("Only a changed failure should warn after the other build recovers")
-			registry.ready = map[string]bool{tc.recovered: true}
-			delete(registry.err, tc.recovered)
-			checkLPXReconcile(t, r, child, registry.err[tc.failed], v1alpha1.LPXReadyReasonFailed)
-			require.Empty(t, warnings)
-			registry.err[tc.failed] = errors.New("permission denied")
-			checkLPXReconcile(t, r, child, registry.err[tc.failed], v1alpha1.LPXReadyReasonFailed)
-			require.Len(t, warnings, 1)
-			require.Contains(t, <-warnings, "permission denied")
-		})
-	}
+	dgd := loadTestSpecDecodeDGD(t)
+	dgd.Spec.Components[0].LPX.BuildID, dgd.Spec.Components[1].LPX.BuildID = target, draft
+	child := newLPXTestDeployment(t, dgd)
+	missing := errors.New("draft missing")
+	registry := newModelDownloadRegistry(t, nil, map[string]error{draft: missing})
+	r := newLPXTestReconciler(t, registry, child, dgd)
+	checkLPXReconcile(t, r, child, missing, v1alpha1.LPXReadyReasonFailed)
+	registry.err = nil
+	registry.ready = map[string]bool{draft: true}
+	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
+	require.Equal(t, []string{draft}, child.Status.ModelDownload.Builds)
+	require.Equal(t, modelDownloadPendingMessage, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message)
+	require.Nil(t, meta.FindStatusCondition(child.Status.Conditions, downloadFailedCondition))
 }
 
 func TestSelectedLPXColdCacheDownloadsBeforeSnapshot(t *testing.T) {
@@ -3302,16 +3251,14 @@ func TestSelectedLPXColdCacheDownloadsBeforeSnapshot(t *testing.T) {
 	reconciler := newLPXTestReconciler(t, registry, child, dgd)
 	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
 
-	t.Log("Report a failed build once on the DGD and retry without publishing")
+	t.Log("Report a failed build on the DGD and retry without publishing")
 	recorder := &lpxEventRecorder{FakeRecorder: events.NewFakeRecorder(10)}
 	reconciler.recorder = recorder
 	missing := errors.New("no matching objects")
 	failing := &fakeModelDownloadRegistry{ModelRegistry: registry, err: map[string]error{registry.buildURL.String(): missing}}
 	reconciler.modelRegistry = failing
-	for range 2 {
-		_, err := reconciler.Reconcile(t.Context(), request)
-		require.ErrorIs(t, err, missing)
-	}
+	_, err := reconciler.Reconcile(t.Context(), request)
+	require.ErrorIs(t, err, missing)
 	require.NoError(t, reconciler.Get(t.Context(), request.NamespacedName, child))
 	failed := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
 	require.Equal(t, v1alpha1.LPXReadyReasonFailed, failed.Reason)
@@ -3338,10 +3285,11 @@ func TestSelectedLPXColdCacheDownloadsBeforeSnapshot(t *testing.T) {
 	require.NoError(t, reconciler.List(t.Context(), sets))
 	require.Empty(t, sets.Items)
 
-	t.Log("The same failure after progress must not emit another warning")
+	t.Log("Warn again when the retry fails")
 	reconciler.modelRegistry = failing
 	checkLPXReconcile(t, reconciler, child, missing, v1alpha1.LPXReadyReasonFailed)
-	require.Empty(t, recorder.Events)
+	require.Len(t, recorder.Events, 1)
+	require.Contains(t, <-recorder.Events, missing.Error())
 	reconciler.modelRegistry = registry
 
 	t.Log("Complete the download and reconcile the selected deployment again")

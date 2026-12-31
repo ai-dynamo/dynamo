@@ -19,8 +19,6 @@ import (
 	"time"
 
 	modelpb "github.com/ai-dynamo/modelexpress/modelexpress_client/go/gen/modelexpress/model"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 var (
@@ -131,8 +129,8 @@ func (r *defaultModelRegistry) EnsureCheckpointDownloaded(
 	return downloaded, nil
 }
 
-// Read to a terminal status within the caller's deadline. Only a stream
-// that reported progress can end or time out with a pending download.
+// Keep the stream open until the transfer finishes or its owner cancels it.
+// If the server closes after progress, retry without confirming the download.
 func (r *defaultModelRegistry) ensureModelExpressDownload(
 	ctx context.Context,
 	request *modelpb.ModelDownloadRequest,
@@ -154,8 +152,7 @@ func (r *defaultModelRegistry) ensureModelExpressDownload(
 			break
 		}
 		next, recvErr := stream.Recv()
-		if errors.Is(recvErr, io.EOF) || (ctx.Err() == context.DeadlineExceeded &&
-			(errors.Is(recvErr, context.DeadlineExceeded) || status.Code(recvErr) == codes.DeadlineExceeded)) {
+		if errors.Is(recvErr, io.EOF) {
 			break
 		}
 		update, err = next, recvErr

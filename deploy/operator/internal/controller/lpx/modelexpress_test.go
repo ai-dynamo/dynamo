@@ -52,12 +52,12 @@ func waitForModelExpressResult(t *testing.T, queue *modelExpressQueue, child *v1
 
 type blockedCheckpoint struct {
 	lpx.ModelRegistry
-	started chan struct{}
+	started chan context.Context
 	release chan struct{}
 }
 
 func (r *blockedCheckpoint) EnsureCheckpointDownloaded(ctx context.Context, checkpoint *lpx.Checkpoint) (bool, error) {
-	close(r.started)
+	r.started <- ctx
 	select {
 	case <-r.release:
 		return r.ModelRegistry.EnsureCheckpointDownloaded(ctx, checkpoint)
@@ -78,35 +78,36 @@ func TestModelExpressQueueTracksLiveHealth(t *testing.T) {
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonReady)
 	clique := getResource[*grovev1alpha1.PodClique](t, objects, lpxTestAgentCliqueName(selected.workload, 0, 0))
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(clique), clique))
-	blocked := &blockedCheckpoint{ModelRegistry: registry, started: make(chan struct{}), release: make(chan struct{})}
+	blocked := &blockedCheckpoint{ModelRegistry: registry, started: make(chan context.Context, 1), release: make(chan struct{})}
 	r.modelRegistry = blocked
 	r.modelExpress = newModelExpressQueue()
 	registry.calls, registry.checkpointCalls, registry.acquireBuildCalls = nil, nil, 0
 
-	t.Log("Queue a manifest read and lose an Agent before any worker is free")
+	t.Log("Expire both confirmations")
+	old := metav1.NewTime(time.Now().Add(-25 * time.Hour))
+	child.Status.ModelDownload.LastCheckedAt, child.Status.CheckpointDownload.LastCheckedAt = &old, &old
+	require.NoError(t, r.Status().Update(ctx, child))
+
+	t.Log("Queue a refresh and lose an Agent before any worker is free")
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonReady)
 	clique.Status.ReadyReplicas = 0
 	require.NoError(t, r.Update(ctx, clique))
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
 	require.Zero(t, registry.acquireBuildCalls)
 
-	t.Log("Both confirmations expire while the manifest is queued")
-	old := metav1.NewTime(time.Now().Add(-25 * time.Hour))
-	child.Status.ModelDownload.LastCheckedAt, child.Status.CheckpointDownload.LastCheckedAt = &old, &old
-	require.NoError(t, r.Status().Update(ctx, child))
 	clique.Status.ReadyReplicas = clique.Spec.Replicas
 	require.NoError(t, r.Update(ctx, clique))
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonReady)
 	require.Empty(t, registry.calls)
 	startModelExpressWorkers(t, r.modelExpress)
-	waitForModelExpressResult(t, r.modelExpress, child)
-	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonReady)
-	waitForModelExpressResult(t, r.modelExpress, child)
-	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonReady)
 
 	t.Log("Observe pipeline degradation and recovery during a blocked checkpoint refresh")
 	select {
-	case <-blocked.started:
+	case stream := <-blocked.started:
+		_, hasDeadline := stream.Deadline()
+		require.False(t, hasDeadline)
+	case <-r.modelExpress.completed:
+		t.Fatal("the worker returned before checkpoint confirmation")
 	case <-time.After(5 * time.Second):
 		t.Fatal("checkpoint refresh did not start")
 	}
@@ -122,7 +123,7 @@ func TestModelExpressQueueTracksLiveHealth(t *testing.T) {
 	require.NoError(t, r.Update(ctx, request))
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonReady)
 
-	t.Log("Use one result for each operation without restarting the graph")
+	t.Log("Use one result for the build, manifest and checkpoint")
 	close(blocked.release)
 	waitForModelExpressResult(t, r.modelExpress, child)
 	result := checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonReady)
@@ -150,6 +151,32 @@ func TestModelExpressQueueTracksLiveHealth(t *testing.T) {
 	waitForModelExpressResult(t, r.modelExpress, child)
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonReady)
 	require.True(t, meta.IsStatusConditionFalse(child.Status.Conditions, refreshFailedCondition))
+}
+
+func TestModelExpressQueueShutdown(t *testing.T) {
+	t.Log("Stop the manager while a checkpoint stream is still open")
+	child, dgd, base := newLPXCheckpointTestDGD(t, lpx.PipelineHybrid)
+	blocked := &blockedCheckpoint{ModelRegistry: base, started: make(chan context.Context, 1)}
+	r := newLPXCheckpointTestReconciler(t, blocked, child, dgd)
+	r.modelExpress = newModelExpressQueue()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stopped := make(chan error, 1)
+	go func() { stopped <- r.modelExpress.Start(ctx) }()
+	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
+	select {
+	case stream := <-blocked.started:
+		cancel()
+		select {
+		case err := <-stopped:
+			require.NoError(t, err)
+			require.ErrorIs(t, stream.Err(), context.Canceled)
+		case <-time.After(5 * time.Second):
+			t.Fatal("shutdown blocked on the checkpoint stream")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("checkpoint download did not start")
+	}
 }
 
 func TestModelExpressQueueDiscardsSupersededResults(t *testing.T) {
@@ -195,5 +222,5 @@ func TestModelExpressQueueDiscardsSupersededResults(t *testing.T) {
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
 	require.Equal(t, "gs://new/build", registry.calls[len(registry.calls)-1])
 	require.Empty(t, child.Status.ModelDownload.Builds)
-	require.Zero(t, registry.acquireBuildCalls)
+	require.Equal(t, 1, registry.acquireBuildCalls, "only the old manifest was read")
 }

@@ -5,12 +5,10 @@ package lpx
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -34,120 +32,53 @@ const (
 	pipelineRequestDeadlineExceededReason = "LPXSchedulingDeadlineExceeded"
 )
 
-// A PCS write can confirm recovery even if the following child status write failed.
-func clearPublishedCheckpointFailure(deployment *v1alpha1.LPXGraphDeployment, builds, checkpoints string) {
-	last := meta.FindStatusCondition(deployment.Status.Conditions, checkpointDownloadFailedCondition)
-	if last != nil && last.ObservedGeneration == deployment.Generation &&
-		strings.HasPrefix(last.Reason, "CheckpointDownloadFailed:"+builds+":"+checkpoints+":") {
-		meta.RemoveStatusCondition(&deployment.Status.Conditions, checkpointDownloadFailedCondition)
+// Download status can describe a replacement while the PCS still serves the
+// previous build. Keep one diagnostic per stage for the selected inputs.
+func clearObsoleteDownloadFailures(deployment *v1alpha1.LPXGraphDeployment, builds string) {
+	for _, kind := range []string{downloadFailedCondition, checkpointDownloadFailedCondition} {
+		last := meta.FindStatusCondition(deployment.Status.Conditions, kind)
+		if last != nil && (last.ObservedGeneration != deployment.Generation || !strings.HasPrefix(last.Reason, "DownloadFailed:"+builds+":")) {
+			meta.RemoveStatusCondition(&deployment.Status.Conditions, kind)
+		}
 	}
 }
 
-// Ready also reports live health. Retain the download diagnostic independently
-// while the same inputs are pending, even if a new pass observes a healthy PCS.
-func updateDownloadFailure[T any](
-	deployment *v1alpha1.LPXGraphDeployment, buildDigest, checkpointDigest string,
-	items []T, key func(T) string, pending bool, err error,
-) {
+func updateDownloadFailure(deployment *v1alpha1.LPXGraphDeployment, builds, checkpoints string, refresh bool, result downloadResult) {
+	kind := downloadFailedCondition
+	reason := "DownloadFailed:" + builds
+	if checkpoints != "" {
+		kind = checkpointDownloadFailedCondition
+		reason += ":" + checkpoints
+	}
+	// The digests fix the input order. Only the last failed position matters.
+	reasonAt := func(i int) string { return fmt.Sprintf("%s:%d", reason, i) }
 	conditions := &deployment.Status.Conditions
-	kind, prefix := downloadFailedCondition, "BuildDownloadFailed:"+buildDigest+":"
-	checkpointPrefix := "CheckpointDownloadFailed:" + buildDigest + ":"
-	if checkpointDigest != "" {
-		kind, prefix = checkpointDownloadFailedCondition, checkpointPrefix+checkpointDigest+":"
-	} else if checkpoint := meta.FindStatusCondition(*conditions, checkpointDownloadFailedCondition); checkpoint != nil &&
-		(checkpoint.ObservedGeneration != deployment.Generation || !strings.HasPrefix(checkpoint.Reason, checkpointPrefix)) {
-		meta.RemoveStatusCondition(conditions, checkpointDownloadFailedCondition)
-	}
-
-	if pending {
-		defer appendDownloadFailure(deployment)
-	}
-	last := meta.FindStatusCondition(*conditions, kind)
-	if last != nil && (last.ObservedGeneration != deployment.Generation || !strings.HasPrefix(last.Reason, prefix)) {
+	failure, failed := errors.AsType[*downloadFailure](result.err)
+	switch {
+	case refresh || result.complete():
 		meta.RemoveStatusCondition(conditions, kind)
-		last = nil
-	}
-	if err == errModelExpressPending || (err == nil && last == nil) {
-		return
-	}
-	failed, _ := errors.AsType[*downloadFailures](err)
-	if !pending && (failed == nil || errors.Is(err, errRefreshFailed)) {
-		meta.RemoveStatusCondition(conditions, kind)
-		return
-	}
-
-	// The digests fix the input order. Store the one-based index of the saved message
-	// and one cause ID per input. At 25 inputs the longest reason is 946 bytes.
-	var ids []string
-	saved, message := 0, ""
-	if last != nil {
-		saved, ids = downloadFailureIDs(last)
-		message = last.Message
-	}
-	if len(ids) != len(items) {
-		ids, saved, message = make([]string, len(items)), 0, ""
-	}
-	var confirmed []string
-	if checkpointDigest == "" {
-		confirmed = deployment.Status.ModelDownload.Builds
-	} else {
-		confirmed = deployment.Status.CheckpointDownload.Checkpoints
-	}
-	for i, item := range items {
-		if ids[i] == "" || slices.Contains(confirmed, key(item)) {
-			ids[i] = "_"
-			if saved == i+1 {
-				saved, message = 0, ""
-			}
+	case failed:
+		meta.SetStatusCondition(conditions, metav1.Condition{
+			Type: kind, Status: metav1.ConditionTrue, ObservedGeneration: deployment.Generation,
+			Reason: reasonAt(failure.index), Message: truncateMessage(failure.Error(), maxConditionMessageSize),
+		})
+	default:
+		if last := meta.FindStatusCondition(*conditions, kind); last != nil && !slices.ContainsFunc(result.pending, func(p pendingDownload) bool {
+			return last.Reason == reasonAt(p.index)
+		}) {
+			meta.RemoveStatusCondition(conditions, kind)
 		}
+		appendDownloadFailure(deployment)
 	}
-	if failed != nil {
-		var changed []error
-		for i, cause := range failed.causes {
-			hash := sha256.Sum256([]byte(prefix + cause.Error()))
-			id := fmt.Sprintf("%x", hash[:15])
-			if index := failed.indices[i]; ids[index] != id {
-				ids[index] = id
-				changed = append(changed, cause)
-			}
-		}
-		failed.warning = errors.Join(changed...)
-		saved = failed.indices[len(failed.indices)-1] + 1
-		message = truncateMessage(failed.causes[len(failed.causes)-1].Error(), maxConditionMessageSize)
-	}
-	if !slices.ContainsFunc(ids, func(id string) bool { return id != "_" }) {
-		meta.RemoveStatusCondition(conditions, kind)
-		return
-	}
-	if saved == 0 {
-		message = "Retrying downloads that previously failed"
-	}
-	meta.SetStatusCondition(conditions, metav1.Condition{
-		Type: kind, Status: metav1.ConditionTrue, ObservedGeneration: deployment.Generation,
-		Reason: prefix + strconv.Itoa(saved) + "," + strings.Join(ids, ","), Message: message,
-	})
-}
-
-func downloadFailureIDs(failure *metav1.Condition) (int, []string) {
-	header, causes, _ := strings.Cut(failure.Reason, ",")
-	saved, err := strconv.Atoi(header[strings.LastIndexByte(header, ':')+1:])
-	if err != nil {
-		return 0, nil
-	}
-	return saved, strings.Split(causes, ",")
 }
 
 func appendDownloadFailure(deployment *v1alpha1.LPXGraphDeployment) {
 	conditions := deployment.Status.Conditions
 	last := meta.FindStatusCondition(conditions, downloadFailedCondition)
 	if last == nil {
-		// A build recheck can delay the next attempt at the same checkpoint.
 		last = meta.FindStatusCondition(conditions, checkpointDownloadFailedCondition)
 	}
-	if last == nil {
-		return
-	}
-	if saved, _ := downloadFailureIDs(last); saved > 0 {
+	if last != nil {
 		ready := meta.FindStatusCondition(conditions, v1alpha1.LPXReadyCondition)
 		ready.Message = truncateMessage(ready.Message+". Last attempt failed with "+last.Message, maxConditionMessageSize)
 	}
@@ -231,8 +162,8 @@ func (r *graphReconciler) warnModelExpressFailure(
 	dgd *v1beta1.DynamoGraphDeployment, deployment *v1alpha1.LPXGraphDeployment,
 	previous *v1alpha1.LPXGraphDeploymentStatus, err error,
 ) {
-	if batch, ok := errors.AsType[*downloadFailures](err); ok && batch.warning != nil {
-		r.recorder.Eventf(dgd, deployment, "Warning", downloadFailedCondition, "Download", "%s", truncateMessage(batch.warning.Error(), maxEventNoteSize))
+	if failure, ok := errors.AsType[*downloadFailure](err); ok {
+		r.recorder.Eventf(dgd, deployment, "Warning", downloadFailedCondition, "Download", "%s", truncateMessage(failure.Error(), maxEventNoteSize))
 	}
 	refresh := meta.FindStatusCondition(deployment.Status.Conditions, refreshFailedCondition)
 	if refresh != nil && refresh.Status == metav1.ConditionTrue && !meta.IsStatusConditionTrue(previous.Conditions, refreshFailedCondition) {
