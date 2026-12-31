@@ -46,11 +46,30 @@ The frontend includes the following classifiers.
 |---|---|
 | `thunderagent` | Program-aware admission for agent sessions, used with the paired `thunderagent` worker-selection policy. **Experimental.** See [Schedule Agents with ThunderAgent](../../../../use-cases/agents/thunderagent-program-scheduler.md#native-frontend-plugin). |
 | `output_length_prediction` | Predicts each request's output length and forwards it as the backend priority, so engines that order by priority serve the shortest predicted reply first. See [Priority Scheduling](../../../../use-cases/agents/priority-scheduling.mdx#prioritize-short-replies-automatically). |
-| `prefix_primer` | Coalesces concurrent cold-prefix bursts by dispatching the first request as a primer, holding matching siblings until prefill completes (`Responding`) or `max_hold_ms` elapses, and guiding released siblings to the primed worker. See [`prefix-primer.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/router/prefix-primer.yaml). |
-
-The `prefix_primer` classifier uses the resolved class, including `default_policy_class`, for `bypass_classes`. It skips requests requiring uncached prefill and groups requests by their worker restrictions. A confirmed warm prefix does not override a longer cache match. With `guide_to_primed_worker` enabled, the default selector can wait for an eligible primed worker to have capacity. Set it to `false` to let the selector choose among all eligible workers after the hold ends.
+| `prefix_primer` | Sends one request first to warm a shared cold prefix. Matching requests (siblings) wait up to `max_hold_ms` for the primer to return its first successful output token or complete. See [`prefix-primer.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/router/prefix-primer.yaml). |
 
 A custom classifier is a Rust crate compiled into the frontend. See [Write an Admission Control Plugin](custom-admission-control.md).
+
+### Prefix Primer Parameters
+
+The `prefix_primer` classifier groups requests that share a prefix and the same worker restrictions. It checks `bypass_classes` against the resolved policy class, including `default_policy_class` when the request omits the class.
+
+When a request cannot reuse cached prefixes, the scheduler withholds its prefix hashes and the classifier lets it pass through. With `--no-router-assume-kv-reuse`, this applies to every request that uses the frontend default.
+
+Set these options under `request_classifier.parameters`.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `prefix_blocks` | `8` | Number of leading complete KV blocks that identify a shared prefix. Shorter prompts pass through. |
+| `min_uncached_tokens` | `512` | Minimum number of uncached tokens needed to start priming. Prompts shorter than this threshold never wait for a primer. |
+| `max_hold_ms` | `2500` | Maximum time in milliseconds a sibling waits for the primer. Valid range is 1 to 86,400,000 (24 hours). |
+| `warm_ttl_secs` | `30.0` | Seconds the classifier treats a primed prefix as warm. |
+| `max_waiters_per_prefix` | `64` | Maximum number of siblings held per prefix. Additional requests pass through. |
+| `max_tracked_prefixes` | `16384` | Maximum number of distinct prefixes the classifier tracks at once. |
+| `guide_to_primed_worker` | `true` | Guide released siblings and new arrivals with a warm prefix to the worker that primed it. |
+| `bypass_classes` | `[]` | Policy classes that skip priming and waiting, even when selected by default. |
+
+A warm prefix does not override a longer cache match. With `guide_to_primed_worker` enabled, the default selector can still wait for the primed worker to have capacity after the hold ends. Set it to `false` to let the selector choose among all eligible workers.
 
 ## Related Topics
 
