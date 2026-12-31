@@ -292,6 +292,7 @@ impl DistributedRuntime {
             discovery_backend,
             DiscoveryBackend::KvStore(kv::Selector::Memory)
         );
+        let metrics_registry = MetricsRegistry::new();
         // Initialize discovery client based on backend configuration
         let (discovery_client, discovery_metadata) = match discovery_backend {
             DiscoveryBackend::Kubernetes => {
@@ -299,9 +300,10 @@ impl DistributedRuntime {
                 let metadata = Arc::new(tokio::sync::RwLock::new(
                     crate::discovery::DiscoveryMetadata::new(),
                 ));
-                let client = crate::discovery::KubeDiscoveryClient::new(
+                let client = crate::discovery::KubeDiscoveryClient::new_with_metrics(
                     metadata.clone(),
                     runtime.primary_token(),
+                    Some(&metrics_registry),
                 )
                 .await
                 .inspect_err(
@@ -372,7 +374,7 @@ impl DistributedRuntime {
             endpoint_discovery_sources: Arc::new(Mutex::new(HashMap::new())),
             routing_occupancy_states: Arc::new(Mutex::new(HashMap::new())),
             direct_dispatches: Arc::new(parking_lot::Mutex::new(HashMap::new())),
-            metrics_registry: crate::MetricsRegistry::new(),
+            metrics_registry,
             system_health,
             request_plane,
             response_plane,
