@@ -1035,7 +1035,9 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         return encoder_inputs, cache_keys, prechecked_entries
 
     @staticmethod
-    async def _finish_transfer(transfer_future: Awaitable[None]) -> None:
+    async def _finish_transfer(
+        transfer_future: Awaitable[None], request_id: Optional[str]
+    ) -> None:
         """Wait briefly for the embedding read, then release the embeddings.
 
         The worker reports a failure as a normal response, so its stream can end
@@ -1046,8 +1048,9 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
             await asyncio.wait_for(transfer_future, UNREAD_EMBEDDINGS_TIMEOUT_S)
         except asyncio.TimeoutError:
             logger.warning(
-                "Embeddings were not read within %.1fs after the worker finished; "
-                "releasing them",
+                "Request %s: embeddings were not read within %.1fs after the worker "
+                "finished; releasing them",
+                request_id,
                 UNREAD_EMBEDDINGS_TIMEOUT_S,
             )
 
@@ -1313,7 +1316,9 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 yield data
 
             if transfer_future is not None:
-                await self._finish_transfer(transfer_future)
+                await self._finish_transfer(
+                    transfer_future, context.id() if context else None
+                )
 
         except Exception as e:
             logger.error(f"Error processing request: {e}")
