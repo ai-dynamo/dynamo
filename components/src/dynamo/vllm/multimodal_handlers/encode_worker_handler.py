@@ -29,6 +29,7 @@ from dynamo.common.multimodal.image_loader import (
     scope_image_cache_key,
 )
 from dynamo.common.multimodal.media_descriptor import decoded_content_hash_key
+from dynamo.common.multimodal.vllm_image import vllm_rgb
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.time_section import time_and_log_code_section
 from dynamo.runtime import DistributedRuntime
@@ -99,7 +100,7 @@ def _prepare_embedding_transfers(
         tensor.ndim != 3 or tensor.shape[0] != 1 or tensor.shape[2] != first.shape[2]
         for tensor in tensors
     ):
-        raise ValueError(
+        raise RuntimeError(
             "Coalesced embedding transfer requires matching "
             "[1, visual_tokens, hidden] tensors"
         )
@@ -107,7 +108,7 @@ def _prepare_embedding_transfers(
     expected_shape = (1, sum(tensor.shape[1] for tensor in tensors), first.shape[2])
     if combined_embedding is not None:
         if tuple(combined_embedding.shape) != expected_shape:
-            raise ValueError(
+            raise RuntimeError(
                 "Combined Qwen-VL embedding does not match its per-image views: "
                 f"expected={expected_shape}, actual={tuple(combined_embedding.shape)}"
             )
@@ -160,6 +161,7 @@ class EncodeWorkerHandler:
         # so passing one here would ignore the operator's setting.
         self.image_loader = ImageLoader(
             enable_frontend_decoding=enable_frontend_decoding,
+            to_rgb=vllm_rgb,
         )
         self.image_processor = _load_image_processor(self.engine_args)
         self.vision_model = load_vision_model(

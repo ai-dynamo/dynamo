@@ -14,30 +14,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiConnector,
     MultiKVConnectorMetadata,
 )
-
-try:
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl_connector import (
-        NixlConnector,
-        NixlHandshakePayload,
-    )
-except ModuleNotFoundError as exc:
-    if exc.name != "vllm.distributed.kv_transfer.kv_connector.v1.nixl_connector":
-        raise
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
-        NixlConnector,
-        NixlHandshakePayload,
-    )
-
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl import (
+    NixlConnector,
+    NixlHandshakePayload,
+)
 from vllm.v1.core.sched.output import SchedulerOutput
-
-# Optional import for KVBM support
-_DynamoConnector: Optional[Type] = None
-try:
-    from kvbm.vllm_integration.connector.dynamo_connector import DynamoConnector
-
-    _DynamoConnector = DynamoConnector
-except ImportError:
-    pass
 
 # Optional import for LMCache support
 _LMCacheConnectorV1: Optional[Type] = None
@@ -78,10 +59,10 @@ class PdConnectorMetadata(MultiKVConnectorMetadata):
 
 class PdConnector(MultiConnector):
     """
-    A wrapper for using KV offloading Connectors (e.g. KVBM, LMCache, or FlexKV) and NIXL Connector for PD disaggregated serving.
+    A wrapper for using KV offloading Connectors (e.g. LMCache or FlexKV) and NIXL Connector for PD disaggregated serving.
 
     The current logic is:
-    - The first connector must be KVBM, LMCache, or FlexKV and would be used by prefill worker to offload and onboard KV blocks.
+    - The first connector must be LMCache or FlexKV and would be used by prefill worker to offload and onboard KV blocks.
     - The second connector must be NIXL and will be used by decode worker to get KV blocks from prefill worker.
     """
 
@@ -103,9 +84,7 @@ class PdConnector(MultiConnector):
 
         # Build allowed types for first connector
         allowed_first_types = tuple(
-            t
-            for t in (_DynamoConnector, _LMCacheConnectorV1, _FlexKVConnectorV1)
-            if t is not None
+            t for t in (_LMCacheConnectorV1, _FlexKVConnectorV1) if t is not None
         )
         if not isinstance(self._connectors[0], allowed_first_types):
             allowed_names = [t.__name__ for t in allowed_first_types]
@@ -174,13 +153,20 @@ class PdConnector(MultiConnector):
         self,
         request: "Request",
         num_computed_tokens: int,
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         """
         Get the number of matched tokens for the request using the KV offloading connector.
+
+        Records the offloading connector as the request's owner on a hit, as
+        MultiConnector does: the scheduler's later get_loaded_kv_cache_group_ids
+        call looks the request up in _requests_to_connector.
         """
-        return self._connectors[0].get_num_new_matched_tokens(
+        toks, load_async = self._connectors[0].get_num_new_matched_tokens(
             request, num_computed_tokens
         )
+        if toks:
+            self._requests_to_connector[request.request_id] = 0
+        return toks, load_async
 
     def update_state_after_alloc(
         self, request: "Request", blocks: "KVCacheBlocks", num_external_tokens: int

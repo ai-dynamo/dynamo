@@ -53,16 +53,15 @@ func agentRuntimeSidecar(component *dynamov1beta1.DynamoComponentDeploymentShare
 }
 
 // ServesEndpoint reports whether component serves its own endpoint, through a
-// conductor role or through its agent runtime sidecar. Admission accepts an LPX
-// component that does neither only as the shared draft of a target with a
-// conductor role. component must be non-nil.
+// conductor role or through its agent runtime sidecar. component must be non-nil.
 func ServesEndpoint(component *dynamov1beta1.DynamoComponentDeploymentSharedSpec) bool {
 	return component.ComponentRole(dynamov1beta1.ComponentRoleLPXConductor) != nil || agentRuntimeSidecar(component) != nil
 }
 
 // ComponentGroups returns workload membership keyed by serving component name.
-// Each component that serves its own endpoint owns a group. Admission permits
-// a component that does not only when it shares the graph's sole conductor.
+// Each component that serves its own endpoint owns a group. A component that
+// does not is the draft of the graph's first serving component, or owns its
+// group when no component serves; ResolveWorkloads rejects any other mix.
 // Member names are sorted. dgd must be non-nil and have passed admission; it
 // is not mutated.
 func ComponentGroups(dgd *dynamov1beta1.DynamoGraphDeployment) map[string][]string {
@@ -72,10 +71,10 @@ func ComponentGroups(dgd *dynamov1beta1.DynamoGraphDeployment) map[string][]stri
 	for _, component := range components {
 		groupName := component.ComponentName
 
-		// Admission makes the shared conductor unambiguous for agent-only members.
+		// ResolveWorkloads permits at most one target for a member that serves no endpoint.
 		if !ServesEndpoint(component) {
 			for _, targetComponent := range components {
-				if targetComponent.ComponentRole(dynamov1beta1.ComponentRoleLPXConductor) != nil {
+				if ServesEndpoint(targetComponent) {
 					groupName = targetComponent.ComponentName
 					break
 				}

@@ -5,29 +5,38 @@
 mod mooncake_lower_tier;
 #[path = "mooncake_open_loop.rs"]
 mod mooncake_open_loop;
+#[path = "mooncake_recurrent.rs"]
+mod mooncake_recurrent;
 #[path = "mooncake_shared.rs"]
 mod mooncake_shared;
 
 use clap::{Parser, Subcommand};
 use dynamo_bench::kv_router_common::args::CommonArgs;
 use dynamo_bench::kv_router_common::issuer::pin_current_thread_to_cpus;
+use dynamo_bench::kv_router_common::issuer::validate_cpu_partition;
 use dynamo_bench::kv_router_common::replay::{
     generate_replay_artifacts, generate_replay_artifacts_with_args, host_offload_mock_engine_args,
 };
 use dynamo_bench::kv_router_common::sweep::compute_sweep_durations;
-use dynamo_kv_router::indexer::KvIndexerMetrics;
-use dynamo_kv_router::{ConcurrentRadixTreeCompressed, PositionalIndexer, ThreadPoolIndexer};
+use dynamo_kv_indexer::host::{
+    ConcurrentRadixTreeCompressed, Indexer, KvIndexerMetrics, LowerTierIndexers, PositionalIndexer,
+    SideIndexer, ThreadPoolIndexer,
+};
 use mooncake_lower_tier::LowerTierRun;
 use mooncake_open_loop::{
-    OpenLoopConfig, OpenLoopResult, RunProvenance, parse_cpu_list, prepare_mooncake_corpus,
-    prepare_open_loop_trial, run_open_loop, validate_cpu_partition,
+    OpenLoopConfig, OpenLoopResult, RouterRun, RunProvenance, parse_cpu_list,
+    prepare_mooncake_corpus, prepare_open_loop_trial, run_open_loop,
 };
+use mooncake_recurrent::CheckpointPolicy;
 use mooncake_shared::{
     MooncakeBenchmarkConfig, MooncakeIndexerConfig, MooncakeIndexerKind, PreparedMooncakeBenchmark,
     merge_worker_traces, prepare_scaled_benchmark,
 };
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 #[cfg(target_os = "linux")]
 const PRE_RUN_QUIESCENCE_MS: u64 = 5_000;
@@ -163,6 +172,33 @@ struct Args {
     #[clap(long, default_value = "1")]
     benchmark_runs: usize,
 
+    /// Keep live per-rank resident block counts on the event threads, as when a
+    /// selection policy reads `RESIDENT_BLOCKS` (concurrent-radix-tree-compressed only).
+    #[clap(long)]
+    track_resident_blocks: bool,
+
+    /// Also read every resident block counter in a loop from a thread pinned to this
+    /// CPU, as selections do. Implies `--track-resident-blocks`.
+    #[clap(long)]
+    resident_blocks_reader_cpu: Option<usize>,
+
+    /// Make every lookup through the router's `Indexer`, as the scheduler does
+    /// (`find_tiered_matches_ref_with_limit`), instead of calling the backend
+    /// (concurrent-radix-tree-compressed only).
+    #[clap(long)]
+    router_lookup: bool,
+
+    /// Make every worker a hybrid worker, which publishes a state checkpoint on the blocks
+    /// this policy picks. Implies `--router-lookup`.
+    #[clap(long, value_enum)]
+    recurrent_checkpoints: Option<CheckpointPolicy>,
+
+    /// Give the router a predict-on-route side indexer that keeps a routing decision for this
+    /// many seconds, as the frontend's `--router-predicted-ttl-secs` does, and record every
+    /// request on it as a decision to the request's own worker. Implies `--router-lookup`.
+    #[clap(long)]
+    router_predicted_ttl_secs: Option<f64>,
+
     /// Indexer backend to benchmark. Defaults to concurrent-radix-tree-compressed
     /// with `--num-event-workers` event threads.
     #[clap(subcommand)]
@@ -203,6 +239,13 @@ fn validate_args(args: &Args) -> anyhow::Result<()> {
     if args.approx {
         anyhow::bail!("corrected Mooncake replay does not support --approx");
     }
+    if let Some(ttl_secs) = args.router_predicted_ttl_secs
+        && !(ttl_secs.is_finite() && ttl_secs > 0.0)
+    {
+        anyhow::bail!(
+            "--router-predicted-ttl-secs must be a positive number of seconds; got {ttl_secs}"
+        );
+    }
     if args.find_matches_concurrency != 0 {
         anyhow::bail!("corrected Mooncake replay does not support --find-matches-concurrency");
     }
@@ -238,6 +281,15 @@ fn validate_args(args: &Args) -> anyhow::Result<()> {
         {
             anyhow::bail!(
                 "the lower-tier mode needs concurrent-radix-tree-compressed for device matches; got {name}"
+            );
+        }
+        if (args.router_lookup
+            || args.recurrent_checkpoints.is_some()
+            || args.router_predicted_ttl_secs.is_some())
+            && config.kind != MooncakeIndexerKind::ConcurrentRadixTreeCompressed
+        {
+            anyhow::bail!(
+                "--router-lookup, --recurrent-checkpoints and --router-predicted-ttl-secs need concurrent-radix-tree-compressed; got {name}"
             );
         }
     }
@@ -316,6 +368,11 @@ async fn run_open_loop_for_config(
     let metrics = Arc::new(KvIndexerMetrics::new_unregistered());
     let open_config = parse_open_loop_config(args)?;
     pin_current_thread_to_cpus(&open_config.backend_cpus)?;
+    let track_resident_blocks =
+        args.track_resident_blocks || args.resident_blocks_reader_cpu.is_some();
+    if track_resident_blocks && config.kind != MooncakeIndexerKind::ConcurrentRadixTreeCompressed {
+        anyhow::bail!("resident block tracking applies only to concurrent-radix-tree-compressed");
+    }
 
     match config.kind {
         MooncakeIndexerKind::NestedMap => {
@@ -325,7 +382,7 @@ async fn run_open_loop_for_config(
                 args.common.block_size,
                 Some(metrics),
             ));
-            run_backend(config.short_name(), indexer, None, trial, open_config).await
+            run_backend(config.short_name(), indexer, None, None, trial, open_config).await
         }
         MooncakeIndexerKind::ConcurrentRadixTreeCompressed => {
             let indexer = Arc::new(ThreadPoolIndexer::new_with_metrics(
@@ -339,11 +396,88 @@ async fn run_open_loop_for_config(
                 LowerTierRun::crtc(
                     config.num_event_workers,
                     args.common.block_size,
-                    Some(metrics),
+                    Some(Arc::clone(&metrics)),
                     args.lower_tier.kvcr_blocks() > 0,
                 )
             });
-            run_backend(config.short_name(), indexer, lower_tier, trial, open_config).await
+            // As the router assembles `Indexer::Concurrent`: the primary, and a lower tier that
+            // stays empty unless the run has host tiers.
+            let hybrid = args.recurrent_checkpoints.is_some();
+            // As the frontend builds it: the primary's event-thread count, its own metrics.
+            let side = args.router_predicted_ttl_secs.map(|ttl_secs| {
+                SideIndexer::new(
+                    Duration::from_secs_f64(ttl_secs),
+                    args.common.block_size,
+                    config.num_event_workers,
+                    Arc::new(KvIndexerMetrics::new_unregistered()),
+                    CancellationToken::new(),
+                )
+            });
+            let records_decisions = side.is_some();
+            let router = (args.router_lookup || hybrid || records_decisions).then(|| RouterRun {
+                indexer: Indexer::Concurrent {
+                    primary: Arc::clone(&indexer),
+                    lower_tier: match &lower_tier {
+                        Some(lower) => lower.indexers.clone(),
+                        None => LowerTierIndexers::new_with_metrics(
+                            config.num_event_workers,
+                            args.common.block_size,
+                            Some(metrics),
+                        ),
+                    },
+                    approx: side,
+                    primary_records_routing_decisions: false,
+                    session_updates: None,
+                },
+                retain_kv_transfer_chain: lower_tier
+                    .as_ref()
+                    .is_some_and(|lower| lower.options.retain_kv_transfer_chain),
+                hybrid,
+                records_decisions,
+            });
+            let counts = track_resident_blocks.then(|| indexer.bench_track_resident_blocks());
+            let stop = Arc::new(AtomicBool::new(false));
+            let reader = counts
+                .zip(args.resident_blocks_reader_cpu)
+                .map(|(counts, cpu)| {
+                    let stop = stop.clone();
+                    let (pinned_tx, pinned_rx) = std::sync::mpsc::sync_channel(1);
+                    let handle = std::thread::spawn(move || {
+                        let pinned = pin_current_thread_to_cpus(&[cpu]);
+                        let failed = pinned.is_err();
+                        let _ = pinned_tx.send(pinned);
+                        if failed {
+                            return;
+                        }
+                        while !stop.load(Ordering::Relaxed) {
+                            std::hint::black_box(counts.bench_sum());
+                        }
+                    });
+                    (handle, pinned_rx)
+                });
+            // Don't start the trial until the reader is pinned, so a failed pin
+            // aborts here instead of producing a run with no reader.
+            if let Some((_, pinned_rx)) = &reader {
+                pinned_rx.recv().map_err(|_| {
+                    anyhow::anyhow!("resident block reader exited before pinning")
+                })??;
+            }
+            let result = run_backend(
+                config.short_name(),
+                indexer,
+                lower_tier,
+                router,
+                trial,
+                open_config,
+            )
+            .await;
+            stop.store(true, Ordering::Relaxed);
+            if let Some((handle, _)) = reader {
+                handle
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("resident block reader panicked"))?;
+            }
+            result
         }
         MooncakeIndexerKind::RadixTree | MooncakeIndexerKind::BranchShardedCrtc => {
             anyhow::bail!(
@@ -367,18 +501,32 @@ fn quiesce_prepared_heap() {
 #[cfg(not(target_os = "linux"))]
 fn quiesce_prepared_heap() {}
 
-async fn run_backend<T: dynamo_kv_router::indexer::SyncIndexer>(
+async fn run_backend<T: dynamo_kv_indexer::host::SyncIndexer>(
     backend_name: &str,
     indexer: Arc<ThreadPoolIndexer<T>>,
     lower_tier: Option<LowerTierRun<T>>,
+    router: Option<RouterRun>,
     trial: mooncake_open_loop::PreparedOpenLoopTrial,
     open_config: OpenLoopConfig,
 ) -> anyhow::Result<OpenLoopResult> {
     let coordinator_cpus = open_config.backend_cpus.clone();
+    // The fleet's first declaration starts the checkpoint lanes' threads. Declared inside the
+    // run, they would inherit the coordinator's pin to the query-issuer CPU.
+    if let Some(router) = &router {
+        trial.declare_hybrid_fleet(router).await?;
+    }
     if let Some(cpu) = open_config.query_issuer_cpu {
         pin_current_thread_to_cpus(&[cpu])?;
     }
-    let result = run_open_loop(backend_name, indexer, lower_tier, trial, open_config).await;
+    let result = run_open_loop(
+        backend_name,
+        indexer,
+        lower_tier,
+        router,
+        trial,
+        open_config,
+    )
+    .await;
     // Restore the coordinator mask. Otherwise blocking-pool threads spawned while the
     // next sweep or compare cell generates events inherit the single query-issuer CPU.
     let restored = pin_current_thread_to_cpus(&coordinator_cpus);
@@ -421,6 +569,24 @@ fn print_open_loop_result(result: &OpenLoopResult) {
                 .bytes_per_membership
                 .map_or("?".to_string(), |bytes| format!("{bytes:.1}")),
         );
+    }
+    if let Some(router) = &result.router_lookup {
+        println!(
+            "Router lookup: {} of {} lookups credited device blocks | {} blocks credited",
+            router.device_hit_queries, result.total_requests, router.device_blocks,
+        );
+        if let Some(checkpoints) = &router.checkpoints {
+            println!(
+                "Checkpoints: {} stored and {} removed events | {} live on device at the end",
+                checkpoints.stored_events, checkpoints.removed_events, checkpoints.live_memberships,
+            );
+        }
+        if let Some(slots) = router.device_filter_slots {
+            println!("Checkpoint filter: {slots} slots at the end");
+        }
+        if router.records_decisions {
+            println!("Routing decisions: every request recorded on the side indexer");
+        }
     }
     if !result.backend_timing_report.is_empty() {
         println!("{}", result.backend_timing_report);
@@ -531,6 +697,9 @@ async fn prepare_benchmark(
     let mut merged = merge_worker_traces(artifacts, args.common.block_size)?;
     if args.lower_tier.num_host_blocks.is_some() && args.lower_tier.kvcr_blocks() > 0 {
         merged = merged.with_kvcr_layer(args.lower_tier.kvcr_blocks())?;
+    }
+    if let Some(policy) = args.recurrent_checkpoints {
+        merged = merged.with_checkpoint_layer(policy);
     }
     Ok(Some(prepare_scaled_benchmark(
         merged,

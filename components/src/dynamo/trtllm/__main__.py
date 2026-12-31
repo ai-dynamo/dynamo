@@ -9,9 +9,8 @@ if "PYTHONHASHSEED" not in os.environ:
 if __name__ == "__main__":
     from dynamo.common.snapshot.restore_context import maybe_run_restore_standby_mode
 
-    # In restore mode (SNAPSHOT_RESTORE_STANDBY=1), before importing TRT-LLM,
-    # write selected restore-time env vars to snapshot-control/restore-context.json
-    # and exec `sleep infinity` without initializing CUDA or backend/runtime state.
+    # Keep the restore container idle on nodes without the Snapshot restore
+    # proxy, before importing TRT-LLM or initializing CUDA.
     maybe_run_restore_standby_mode()
 
     from dynamo.common.snapshot.lifecycle import is_snapshot_enabled

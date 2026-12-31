@@ -6,7 +6,7 @@ use std::time::Duration;
 use parking_lot::Mutex as ParkingLotMutex;
 use std::sync::Mutex as StdMutex;
 
-use dynamo_kv_router::protocols::StorageTier;
+use dynamo_kv_events::residency::StorageTier;
 
 use crate::common::handoff::HandoffId;
 use crate::common::perf_model::{AisCallback, PerfModel};
@@ -66,7 +66,7 @@ enum CapturedEffect {
 struct CapturedEffects {
     kv: StdMutex<Vec<KvCacheEvent>>,
     kv_tiers: StdMutex<Vec<StorageTier>>,
-    fpm: StdMutex<Vec<ForwardPassSnapshot>>,
+    fpm: StdMutex<Vec<(ForwardPassSnapshot, Option<u64>)>>,
     publication_log: StdMutex<Vec<CapturedEffect>>,
 }
 
@@ -89,11 +89,19 @@ impl KvCacheEventSink for CapturedEffects {
 
 impl FpmSink for CapturedEffects {
     fn publish(&self, snapshot: ForwardPassSnapshot) -> Result<()> {
+        self.publish_with_iteration_id(snapshot, None)
+    }
+
+    fn publish_with_iteration_id(
+        &self,
+        snapshot: ForwardPassSnapshot,
+        iteration_id: Option<u64>,
+    ) -> Result<()> {
         self.publication_log
             .lock()
             .unwrap()
             .push(CapturedEffect::Fpm);
-        self.fpm.lock().unwrap().push(snapshot);
+        self.fpm.lock().unwrap().push((snapshot, iteration_id));
         Ok(())
     }
 }
@@ -161,7 +169,7 @@ fn cache_usage_retains_admission_measurement_without_inventing_missing_counts() 
     let compatibility = CompatibilityState::new(args(1));
     let request_id = Uuid::from_u128(29);
     compatibility.native_request(request(29, 0)).unwrap();
-    let output = |completed| aisimulate_core::engine::Output {
+    let output = |completed| aisim_core::engine::Output {
         request_id,
         token_id: None,
         completed,
@@ -209,7 +217,7 @@ fn cache_usage_retains_admission_measurement_without_inventing_missing_counts() 
     );
     assert_eq!(
         compatibility
-            .output_signal(aisimulate_core::engine::Output {
+            .output_signal(aisim_core::engine::Output {
                 cached_tokens: Some(3),
                 ..output(false)
             })
@@ -234,7 +242,7 @@ fn terminal_cache_usage_preserves_explicit_counts_and_cleans_up() {
             reused_input_tokens: 2,
             cache_tier_attribution: None,
         }]);
-        let output = aisimulate_core::engine::Output {
+        let output = aisim_core::engine::Output {
             request_id,
             token_id: None,
             completed: true,
@@ -245,7 +253,7 @@ fn terminal_cache_usage_preserves_explicit_counts_and_cleans_up() {
         compatibility.native_request(request(30, 0)).unwrap();
         assert_eq!(
             compatibility
-                .output_signal(aisimulate_core::engine::Output {
+                .output_signal(aisim_core::engine::Output {
                     request_id,
                     token_id: None,
                     completed: true,
@@ -334,7 +342,7 @@ async fn noop_cancellation_only_cleans_metadata_when_output_is_discarded() {
         dispatch_command_effects(
             23,
             EngineEffects {
-                by_rank: vec![aisimulate_core::engine::generalized::RankEffects {
+                by_rank: vec![aisim_core::engine::generalized::RankEffects {
                     dp_rank: 0,
                     effects: CommandEffects {
                         result: CommandResult::Noop,
@@ -368,7 +376,7 @@ async fn noop_cancellation_only_cleans_metadata_when_output_is_discarded() {
             }
         );
 
-        let output = compatibility.output_signal(aisimulate_core::engine::Output {
+        let output = compatibility.output_signal(aisim_core::engine::Output {
             request_id,
             token_id: Some(9),
             completed: true,
@@ -402,18 +410,32 @@ async fn two_rank_handles_share_one_group_boundary_and_publish_rank_effects() {
     } = create_grouped_scheduler(args(2), sinks, Some(cancel.clone())).unwrap();
 
     schedulers[0].request_sender().send(request(1, 0)).unwrap();
-    schedulers[1].request_sender().send(request(2, 1)).unwrap();
     let rank0 = tokio::time::timeout(Duration::from_secs(2), rank0_rx.recv())
         .await
         .unwrap()
         .unwrap();
+    // Submit to rank 1 after rank 0 finishes so each pass includes an idle sibling.
+    schedulers[1].request_sender().send(request(2, 1)).unwrap();
     let rank1 = tokio::time::timeout(Duration::from_secs(2), rank1_rx.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(rank0.last().unwrap().uuid, Uuid::from_u128(1));
     assert_eq!(rank1.last().unwrap().uuid, Uuid::from_u128(2));
-    assert!(!effects.fpm.lock().unwrap().is_empty());
+    {
+        let frames = effects.fpm.lock().unwrap();
+        let ids = |rank| {
+            frames
+                .iter()
+                .filter(|(frame, _)| frame.dp_rank == rank && frame.wall_time_secs > 0.0)
+                .map(|(_, id)| id.expect("grouped passes have an iteration ID"))
+                .collect::<Vec<_>>()
+        };
+        let ids0 = ids(0);
+        assert!(ids0.len() >= 2);
+        assert!(ids0.windows(2).all(|ids| ids[0] < ids[1]));
+        assert_eq!(ids0, ids(1));
+    }
 
     cancel.cancel();
     actor.await.unwrap().unwrap();
@@ -968,7 +990,7 @@ async fn applied_midpass_cancellation_publishes_empty_occupancy_immediately() {
     dispatch_command_effects(
         24,
         EngineEffects {
-            by_rank: vec![aisimulate_core::engine::generalized::RankEffects {
+            by_rank: vec![aisim_core::engine::generalized::RankEffects {
                 dp_rank: 0,
                 effects: CommandEffects {
                     result: CommandResult::Applied,
@@ -1033,13 +1055,14 @@ async fn synthetic_midpass_kv_is_deferred_until_completion_before_fpm() {
     )]));
     let mut deferred = vec![DeferredCommandPublication::default()];
     let command_effects = EngineEffects {
-        by_rank: vec![aisimulate_core::engine::generalized::RankEffects {
+        by_rank: vec![aisim_core::engine::generalized::RankEffects {
             dp_rank: 0,
             effects: CommandEffects {
                 result: CommandResult::Applied,
                 lifecycle_events: Vec::new(),
                 kv_events: vec![KvEvent {
-                    tier: aisimulate_core::engine::KvEventTier::Device,
+                    tier: aisim_core::engine::KvEventTier::Device,
+                    domain: aisim_core::engine::KvEventDomain::Worker,
                     event_id: 1,
                     dp_rank: 0,
                     data: KvEventData::Removed {
@@ -1090,6 +1113,7 @@ async fn synthetic_midpass_kv_is_deferred_until_completion_before_fpm() {
         Vec::new(),
         &mut deferred[0].kv,
         ForwardPassMetrics::default(),
+        Some(17),
     );
     dispatch.publish_metrics(
         deferred[0]
@@ -1106,6 +1130,7 @@ async fn synthetic_midpass_kv_is_deferred_until_completion_before_fpm() {
         ]
     );
     assert_eq!(metrics_rx.borrow().active_decode_blocks, 0);
+    assert_eq!(effects.fpm.lock().unwrap()[0].1, None);
 }
 
 #[test]
@@ -1184,10 +1209,9 @@ async fn closed_output_receiver_cancels_request_and_releases_native_kv() {
         )
     });
     assert_eq!(drained.gpu_cache_usage_perc, 0.0);
-    assert_eq!(
-        effects.fpm.lock().unwrap().len(),
-        1,
-        "output delivery failure must cancel at the same boundary before a decode pass starts"
+    assert!(
+        matches!(effects.fpm.lock().unwrap().as_slice(), [(frame, None)] if frame.wall_time_secs > 0.0),
+        "the single-rank prefill must publish one unnumbered pass before cancellation"
     );
 
     cancel.cancel();

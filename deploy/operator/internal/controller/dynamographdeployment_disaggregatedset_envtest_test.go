@@ -14,6 +14,7 @@ import (
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	disaggregatedset "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/disaggregatedset"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
@@ -24,10 +25,12 @@ import (
 	apiMeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	disaggregatedsetv1 "sigs.k8s.io/lws/api/disaggregatedset/v1"
 	leaderworkersetv1 "sigs.k8s.io/lws/api/leaderworkerset/v1"
 	disaggregatedsetutils "sigs.k8s.io/lws/pkg/utils/disaggregatedset"
@@ -45,17 +48,33 @@ var _ = Describe("DisaggregatedSet envtest semantics", func() {
 		reconciler := newEnvtestDSReconcilers()
 
 		By("creating the initial DisaggregatedSet")
-		_, current := reconcileCurrentDGDProgram(ctx, reconciler, dgd.Name, dgd.Namespace)
+		pending, current := reconcileCurrentDGDProgram(ctx, reconciler, dgd.Name, dgd.Namespace)
+		Expect(pending.Status.Components["prefill"].RuntimeNamespace).To(BeEmpty())
+		Expect(pending.Status.Components["decode"].RuntimeNamespace).To(BeEmpty())
 		initialDS := fetchTypedDisaggregatedSet(ctx, current)
 		initialRevision := disaggregatedsetutils.ComputeRevision(initialDS.Spec.Roles)
 		Expect(initialDS.Spec.Roles).To(HaveLen(2))
+
+		By("publishing the completed worker namespace without changing any workload")
+		markDisaggregatedSetReady(ctx, current)
+		ready, current := reconcileCurrentDGDProgram(ctx, reconciler, dgd.Name, dgd.Namespace)
+		Expect(ready.Status.State).To(Equal(nvidiacomv1beta1.DGDStateSuccessful))
+		workerHash := initialDS.Spec.Roles[0].Spec.LeaderWorkerTemplate.WorkerTemplate.Labels[consts.KubeLabelDynamoWorkerHash]
+		Expect(workerHash).NotTo(BeEmpty())
+		runtimeNamespace := current.Namespace + "-" + current.Name + "-" + workerHash
+		Expect(ready.Status.Components["prefill"].RuntimeNamespace).To(Equal(runtimeNamespace))
+		Expect(ready.Status.Components["decode"].RuntimeNamespace).To(Equal(runtimeNamespace))
+		current = persistWorkloadProgramStatus(ctx, current, ready.Status)
+		Expect(fetchTypedDisaggregatedSet(ctx, current).Spec).To(Equal(initialDS.Spec))
 
 		By("updating graph-level metadata and reconciling again")
 		current.Spec.Labels["e2e.dynamo/metadata"] = "updated"
 		current.Spec.Annotations["e2e.dynamo/metadata"] = "updated"
 		Expect(k8sClient.Update(ctx, current)).To(Succeed())
 
-		_, current = reconcileCurrentDGDProgram(ctx, reconciler, dgd.Name, dgd.Namespace)
+		pending, current = reconcileCurrentDGDProgram(ctx, reconciler, dgd.Name, dgd.Namespace)
+		Expect(pending.Status.Components["prefill"].RuntimeNamespace).To(Equal(runtimeNamespace))
+		Expect(pending.Status.Components["decode"].RuntimeNamespace).To(Equal(runtimeNamespace))
 		updatedDS := fetchTypedDisaggregatedSet(ctx, current)
 		updatedRevision := disaggregatedsetutils.ComputeRevision(updatedDS.Spec.Roles)
 		Expect(updatedRevision).NotTo(Equal(initialRevision))
@@ -67,6 +86,17 @@ var _ = Describe("DisaggregatedSet envtest semantics", func() {
 			Expect(role.Spec.LeaderWorkerTemplate.WorkerTemplate.Labels).To(HaveKeyWithValue("e2e.dynamo/metadata", "updated"))
 			Expect(role.Spec.LeaderWorkerTemplate.WorkerTemplate.Annotations).To(HaveKeyWithValue("e2e.dynamo/metadata", "updated"))
 		}
+
+		By("switching both published bindings only after the updated revision completes")
+		markDisaggregatedSetReady(ctx, current)
+		ready, current = reconcileCurrentDGDProgram(ctx, reconciler, dgd.Name, dgd.Namespace)
+		Expect(ready.Status.State).To(Equal(nvidiacomv1beta1.DGDStateSuccessful))
+		updatedHash := updatedDS.Spec.Roles[0].Spec.LeaderWorkerTemplate.WorkerTemplate.Labels[consts.KubeLabelDynamoWorkerHash]
+		Expect(updatedHash).NotTo(Equal(workerHash))
+		updatedNamespace := current.Namespace + "-" + current.Name + "-" + updatedHash
+		Expect(ready.Status.Components["prefill"].RuntimeNamespace).To(Equal(updatedNamespace))
+		Expect(ready.Status.Components["decode"].RuntimeNamespace).To(Equal(updatedNamespace))
+		Expect(fetchTypedDisaggregatedSet(ctx, current).Spec).To(Equal(updatedDS.Spec))
 	})
 
 	It("coalesces sequential restart across both DS roles and completes", func() {
@@ -154,7 +184,7 @@ var _ = Describe("DisaggregatedSet envtest semantics", func() {
 			Expect(k8sClient.Update(ctx, current)).To(Succeed())
 
 			By("failing the DS write and persisting the returned restart status")
-			conflictingClient := &dsRestartWriteConflictClient{Client: k8sClient, failWrite: true}
+			conflictingClient := &restartWriteConflictClient{Client: k8sClient, gvk: disaggregatedSetGVK, failWrite: true}
 			reconciler.Client = conflictingClient
 			program := reconciler.newDisaggregatedSetProgram()
 			result, err := program.Reconcile(ctx, workloadProgramRequest{DGD: current})
@@ -218,7 +248,47 @@ var _ = Describe("DisaggregatedSet envtest semantics", func() {
 		_, current = reconcileCurrentDGDProgram(ctx, reconciler, dgd.Name, dgd.Namespace)
 
 		Expect(current.Annotations[consts.KubeAnnotationWorkloadProvider]).To(Equal(consts.WorkloadProviderComponent))
-		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: disaggregatedSetName(current), Namespace: current.Namespace}, newDisaggregatedSetObject()))).To(BeTrue())
+		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: disaggregatedset.Name(current), Namespace: current.Namespace}, newDisaggregatedSetObject()))).To(BeTrue())
+	})
+
+	It("fails the graph while a non-DisaggregatedSet DCD reports a crash-looping container", func() {
+		ctx := context.Background()
+		dgd := newEnvtestDSHappyPathDGD("demo-ds-frontend-crash-loop")
+		dgd.Spec.Components = append(dgd.Spec.Components, nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+			ComponentName:          "frontend",
+			ComponentType:          nvidiacomv1beta1.ComponentTypeFrontend,
+			RuntimeVersionOverride: "1.0.0",
+			PodTemplate:            envtestDSTestPodTemplate(),
+		})
+		Expect(k8sClient.Create(ctx, dgd)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, dgd) })
+		reconciler := newEnvtestDSReconcilers()
+
+		By("converging the DisaggregatedSet roles and lowering the frontend to a DCD")
+		_, current := reconcileCurrentDGDProgram(ctx, reconciler, dgd.Name, dgd.Namespace)
+		markDisaggregatedSetReady(ctx, current)
+		dcds := ownedEnvtestCutoverDCDs(ctx, current)
+		Expect(dcds).To(HaveLen(1))
+
+		By("reporting a crash loop from the frontend DCD's current generation")
+		frontend := &dcds[0]
+		frontend.Status.ObservedGeneration = frontend.Generation
+		frontend.Status.Conditions = []metav1.Condition{{
+			Type:               nvidiacomv1beta1.DynamoComponentDeploymentConditionTypeAvailable,
+			Status:             metav1.ConditionFalse,
+			Reason:             dcdReasonContainerCrashLooping,
+			Message:            "pod frontend-a container main restarted 2 times, last exit code 1",
+			LastTransitionTime: metav1.Now(),
+		}}
+		Expect(k8sClient.Status().Update(ctx, frontend)).To(Succeed())
+
+		By("failing the graph with the frontend's diagnosis")
+		result, _ := reconcileCurrentDGDProgram(ctx, reconciler, dgd.Name, dgd.Namespace)
+		Expect(result.Status.State).To(Equal(nvidiacomv1beta1.DGDStateFailed))
+		ready := apiMeta.FindStatusCondition(result.Status.Conditions, "Ready")
+		Expect(ready).NotTo(BeNil())
+		Expect(ready.Reason).To(Equal(string(reasonComponentCrashLooping)))
+		Expect(ready.Message).To(Equal("Component frontend is crash-looping: pod frontend-a container main restarted 2 times, last exit code 1"))
 	})
 
 	It("does not rewrite API-defaulted stable Services on a no-op reconcile", func() {
@@ -340,7 +410,7 @@ var _ = Describe("DisaggregatedSet envtest semantics", func() {
 		Expect(eligibility.Reason).To(Equal("UnsupportedIntent"))
 		Expect(eligibility.Message).To(ContainSubstring("scalingAdapter"))
 		Expect(ownedEnvtestCutoverDCDs(ctx, current)).To(BeEmpty())
-		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: disaggregatedSetName(current), Namespace: current.Namespace}, newDisaggregatedSetObject())).To(Succeed())
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: disaggregatedset.Name(current), Namespace: current.Namespace}, newDisaggregatedSetObject())).To(Succeed())
 	})
 
 	It("rejects mixed DS and single-node DCD workers without changing existing workloads", func() {
@@ -364,7 +434,7 @@ var _ = Describe("DisaggregatedSet envtest semantics", func() {
 		rollingUpdateCtx := dynamo.RollingUpdateContext{}
 		normalized, err := dynamo.NormalizeDynamoGraphDeploymentComponents(current, nil, nil, rollingUpdateCtx)
 		Expect(err).NotTo(HaveOccurred())
-		selection, reason := selectDisaggregatedSetComponents(current)
+		selection, reason := disaggregatedset.Select(current)
 		Expect(reason).To(BeEmpty())
 		componentRenderer := newDCDWorkloadRenderer(
 			k8sClient,
@@ -420,18 +490,50 @@ var _ = Describe("DisaggregatedSet envtest semantics", func() {
 	})
 })
 
-type dsRestartWriteConflictClient struct {
+// restartWriteConflictClient fails non-dry-run writes of one workload kind so
+// tests can persist the restart status chosen before a failed first write.
+type restartWriteConflictClient struct {
 	client.Client
+	gvk       schema.GroupVersionKind
 	failWrite bool
 }
 
-func (c *dsRestartWriteConflictClient) Patch(ctx context.Context, object client.Object, patch client.Patch, options ...client.PatchOption) error {
-	patchOptions := &client.PatchOptions{}
-	for _, option := range options {
-		option.ApplyToPatch(patchOptions)
+// injectConflict rejects real writes of the selected workload kind while
+// allowing dry runs and unrelated resources to reach the underlying client.
+func (c *restartWriteConflictClient) injectConflict(object client.Object, dryRun []string) error {
+	if !c.failWrite || len(dryRun) > 0 {
+		return nil
 	}
-	if c.failWrite && object.GetObjectKind().GroupVersionKind() == disaggregatedSetGVK && len(patchOptions.DryRun) == 0 {
-		return apierrors.NewConflict(disaggregatedsetv1.Resource("disaggregatedsets"), object.GetName(), fmt.Errorf("injected restart write conflict"))
+	gvk, err := apiutil.GVKForObject(object, c.Scheme())
+	if err != nil || gvk != c.gvk {
+		return nil
+	}
+	return apierrors.NewConflict(schema.GroupResource{Group: gvk.Group, Resource: gvk.Kind}, object.GetName(), fmt.Errorf("injected restart write conflict"))
+}
+
+func (c *restartWriteConflictClient) Create(ctx context.Context, object client.Object, options ...client.CreateOption) error {
+	createOptions := &client.CreateOptions{}
+	createOptions.ApplyOptions(options)
+	if err := c.injectConflict(object, createOptions.DryRun); err != nil {
+		return err
+	}
+	return c.Client.Create(ctx, object, options...)
+}
+
+func (c *restartWriteConflictClient) Update(ctx context.Context, object client.Object, options ...client.UpdateOption) error {
+	updateOptions := &client.UpdateOptions{}
+	updateOptions.ApplyOptions(options)
+	if err := c.injectConflict(object, updateOptions.DryRun); err != nil {
+		return err
+	}
+	return c.Client.Update(ctx, object, options...)
+}
+
+func (c *restartWriteConflictClient) Patch(ctx context.Context, object client.Object, patch client.Patch, options ...client.PatchOption) error {
+	patchOptions := &client.PatchOptions{}
+	patchOptions.ApplyOptions(options)
+	if err := c.injectConflict(object, patchOptions.DryRun); err != nil {
+		return err
 	}
 	return c.Client.Patch(ctx, object, patch, options...)
 }
@@ -488,7 +590,7 @@ func fetchTypedDisaggregatedSet(
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
 ) *disaggregatedsetv1.DisaggregatedSet {
 	raw := newDisaggregatedSetObject()
-	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: disaggregatedSetName(dgd), Namespace: dgd.Namespace}, raw)).To(Succeed())
+	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: disaggregatedset.Name(dgd), Namespace: dgd.Namespace}, raw)).To(Succeed())
 	typed := &disaggregatedsetv1.DisaggregatedSet{}
 	Expect(runtime.DefaultUnstructuredConverter.FromUnstructured(raw.Object, typed)).To(Succeed())
 	return typed
@@ -499,7 +601,7 @@ func markDisaggregatedSetReady(
 	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
 ) {
 	ds := newDisaggregatedSetObject()
-	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: disaggregatedSetName(dgd), Namespace: dgd.Namespace}, ds)).To(Succeed())
+	Expect(k8sClient.Get(ctx, types.NamespacedName{Name: disaggregatedset.Name(dgd), Namespace: dgd.Namespace}, ds)).To(Succeed())
 	typedDS := &disaggregatedsetv1.DisaggregatedSet{}
 	Expect(runtime.DefaultUnstructuredConverter.FromUnstructured(ds.Object, typedDS)).To(Succeed())
 	revision := disaggregatedsetutils.ComputeRevision(typedDS.Spec.Roles)
