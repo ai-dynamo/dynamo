@@ -5,6 +5,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use dynamo_mocker::common::perf_model::PerfModel;
 use dynamo_mocker::common::protocols::{
@@ -244,7 +245,7 @@ fn replay_paths_equal(left: &Path, right: &Path) -> bool {
 
 /// Replays offline the workload AISim's traffic builder makes from `traffic`.
 #[pyfunction]
-#[pyo3(signature = (traffic, *, extra_engine_args=None, prefill_engine_args=None, decode_engine_args=None, router_config=None, ais_perf_config=None, num_workers=1, num_prefill_workers=1, num_decode_workers=1, router_mode="round_robin", report_jsonl_path=None, model_name=None, sla_ttft_ms=None, sla_itl_ms=None, sla_e2e_ms=None, capture_per_request=false, capture_planner_details=true, scaling_policy=None, capture_telemetry=false, telemetry_sample_interval_ms=1_000.0, telemetry_callback=None, telemetry_jsonl_path=None, kv_event_lag_ms=None, deterministic=false, conversation_affinity=None))]
+#[pyo3(signature = (traffic, *, extra_engine_args=None, prefill_engine_args=None, decode_engine_args=None, router_config=None, ais_perf_config=None, num_workers=1, num_prefill_workers=1, num_decode_workers=1, router_mode="round_robin", report_jsonl_path=None, model_name=None, sla_ttft_ms=None, sla_itl_ms=None, sla_e2e_ms=None, capture_per_request=false, capture_planner_details=true, scaling_policy=None, capture_telemetry=false, telemetry_sample_interval_ms=1_000.0, telemetry_callback=None, telemetry_jsonl_path=None, kv_event_lag_ms=None, deterministic=false, conversation_affinity=None, users_schedule=None, refusal_log_path=None, overlap_refresh_after_s=None, handoff_latency_ms=0.0))]
 #[allow(clippy::too_many_arguments)]
 pub fn run_mocker_offline_replay(
     py: Python<'_>,
@@ -273,10 +274,41 @@ pub fn run_mocker_offline_replay(
     kv_event_lag_ms: Option<f64>,
     deterministic: bool,
     conversation_affinity: Option<&Bound<'_, PyAny>>,
+    users_schedule: Option<PathBuf>,
+    refusal_log_path: Option<PathBuf>,
+    overlap_refresh_after_s: Option<f64>,
+    handoff_latency_ms: f64,
 ) -> PyResult<OfflineReplayResult> {
     let conversation_affinity = conversation_affinity
         .map(pythonize::depythonize::<dynamo_mocker::replay::ConversationAffinityConfig>)
         .transpose()?;
+    if router_mode != "kv_router"
+        && (users_schedule.is_some()
+            || refusal_log_path.is_some()
+            || overlap_refresh_after_s.is_some())
+    {
+        return Err(PyValueError::new_err(
+            "users_schedule, refusal_log_path and overlap_refresh_after_s only support \
+             router_mode='kv_router'",
+        ));
+    }
+    if !handoff_latency_ms.is_finite() || handoff_latency_ms < 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "handoff_latency_ms must be finite and non-negative, got {handoff_latency_ms}"
+        )));
+    }
+    let overlap_refresh_after = overlap_refresh_after_s
+        .map(Duration::try_from_secs_f64)
+        .transpose()
+        .map_err(|error| PyValueError::new_err(format!("overlap_refresh_after_s: {error}")))?;
+    let scope = ReplayScope {
+        conversation_affinity,
+        users: users_schedule,
+        refusal_log: refusal_log_path,
+        overlap_refresh_after,
+        handoff_latency_ms,
+        ..Default::default()
+    };
     run_offline_traffic(
         py,
         pythonize::depythonize(traffic)?,
@@ -304,11 +336,12 @@ pub fn run_mocker_offline_replay(
         telemetry_jsonl_path,
         kv_event_lag_ms,
         deterministic,
-        conversation_affinity,
+        scope,
     )
 }
 
-/// The offline replay behind every offline entry: `traffic` is a traffic payload.
+/// The offline replay behind every offline entry: `traffic` is a traffic payload, and `scope`
+/// has the settings that this function does not take on their own.
 #[allow(clippy::too_many_arguments)]
 fn run_offline_traffic(
     py: Python<'_>,
@@ -337,9 +370,11 @@ fn run_offline_traffic(
     telemetry_jsonl_path: Option<PathBuf>,
     kv_event_lag_ms: Option<f64>,
     deterministic: bool,
-    conversation_affinity: Option<dynamo_mocker::replay::ConversationAffinityConfig>,
+    scope: ReplayScope,
 ) -> PyResult<OfflineReplayResult> {
-    if conversation_affinity.is_some() && (router_mode != "kv_router" || scaling_policy.is_some()) {
+    if scope.conversation_affinity.is_some()
+        && (router_mode != "kv_router" || scaling_policy.is_some())
+    {
         return Err(PyValueError::new_err(
             "conversation_affinity requires offline kv_router replay with fixed workers",
         ));
@@ -441,14 +476,13 @@ fn run_offline_traffic(
     };
     let scope = ReplayScope {
         kv_event_lag_ms,
-        conversation_affinity,
-        router_controls: None,
         router_plugins: Some(dynamo_router_host::plugins::router_plugin_registry()),
         determinism: if deterministic {
             ReplayDeterminism::CanonicalV1
         } else {
             ReplayDeterminism::Random
         },
+        ..scope
     };
     let report_result = if let Some(callback) = scaling_policy {
         let router_controls = ReplayRouterControls::new();
@@ -746,7 +780,10 @@ pub fn run_mocker_trace_replay(
             telemetry_jsonl_path,
             Some(kv_event_lag_ms),
             deterministic,
-            conversation_affinity,
+            ReplayScope {
+                conversation_affinity,
+                ..Default::default()
+            },
         )
         .and_then(|result| Py::new(py, result))
         .map(Py::into_any);
@@ -1160,7 +1197,7 @@ pub fn run_mocker_synthetic_trace_replay(
             telemetry_jsonl_path,
             Some(kv_event_lag_ms),
             false,
-            None,
+            ReplayScope::default(),
         )
         .and_then(|result| Py::new(py, result))
         .map(Py::into_any);

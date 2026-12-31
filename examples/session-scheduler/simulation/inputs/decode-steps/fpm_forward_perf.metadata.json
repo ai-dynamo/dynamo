@@ -1,0 +1,12 @@
+{
+ "schema_name": "aic_fpm_forward_perf",
+ "schema_version": 7,
+ "coordinate_system": "iteration_totals_balanced_v1",
+ "measurement_policy": "dynamo_native_single_sample_v1",
+ "system": "b300_sxm",
+ "backend": "vllm",
+ "backend_version": "0.32.0",
+ "parquet_sha256": "4f9f6274c85139fe31cb194625612b3a5077a955077ea42266588f74b1f11604",
+ "row_count": 56824,
+ "note": "Prefill rows: as in prefill-steps. Decode rows: mean time of a decode step, fitted to live runs: DeepSeek-V4.1-Flash on GB200, tensor parallel 4, a development build of vLLM 0.35.0. Above a batch of 256 they are extrapolated. The model, GPU and engine version named here are labels that AISimulate needs."
+}

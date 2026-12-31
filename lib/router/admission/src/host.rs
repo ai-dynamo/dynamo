@@ -23,7 +23,7 @@ use tokio::time::Instant;
 
 use crate::classifier::{
     ClassificationOverrides, ClassifyRequest, DispatchHead, ForwardPass, PoolWorker,
-    RequestClassifierContext,
+    RequestClassifierContext, RequestInputs,
 };
 
 pub use crate::classifier::{AbortCause, RequestProgress, RequestProgressUpdater};
@@ -137,6 +137,10 @@ pub trait ClassifyRequestHostExt: sealed::Sealed + Sized {
     /// The request's metadata, as a classifier that declared `RequestInputs::METADATA` reads
     /// it. For a request without a lifecycle, which otherwise records it.
     fn with_metadata(self, metadata: &BTreeMap<String, String>) -> Self;
+
+    /// Starts the request's progress with the `inputs` its classifier declared, and returns the
+    /// host's way to fill it. For a request without a lifecycle, which otherwise does both.
+    fn with_progress(self, inputs: RequestInputs) -> (Self, RequestProgressUpdater);
 
     /// The router-wide busy thresholds read when classification started.
     fn with_busy_thresholds(self, reject: BusyThresholds) -> Self;

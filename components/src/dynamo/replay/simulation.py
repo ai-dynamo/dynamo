@@ -51,10 +51,17 @@ _REPLAY_SPEC_API_VERSION = 1
 
 @dataclass(frozen=True)
 class DynamoReplayRunnerFactory:
-    """Serializable factory for the current Dynamo offline replay composition."""
+    """Serializable factory for the current Dynamo offline replay composition.
+
+    ``users_schedule``, ``refusal_log_path`` and ``overlap_refresh_after_s`` work as
+    in :func:`dynamo.replay.api.run_traffic_replay`.
+    """
 
     trace_block_size: int = 512
     benchmark_granularity: int = 8
+    users_schedule: str | None = None
+    refusal_log_path: str | None = None
+    overlap_refresh_after_s: float | None = None
 
     def capabilities(self) -> RunnerCapabilities:
         """Advertise the backend/topology and Dynamo hook support."""
@@ -130,6 +137,9 @@ class DynamoReplayRunnerFactory:
             capabilities=self.capabilities(),
             trace_block_size=self.trace_block_size,
             benchmark_granularity=self.benchmark_granularity,
+            users_schedule=self.users_schedule,
+            refusal_log_path=self.refusal_log_path,
+            overlap_refresh_after_s=self.overlap_refresh_after_s,
         )
 
 
@@ -141,6 +151,9 @@ class DynamoReplayRunner:
     capabilities: RunnerCapabilities
     trace_block_size: int = 512
     benchmark_granularity: int = 8
+    users_schedule: str | None = None
+    refusal_log_path: str | None = None
+    overlap_refresh_after_s: float | None = None
 
     def run(
         self,
@@ -201,6 +214,9 @@ class DynamoReplayRunner:
                 "decode_engine_args": self._engine_args(deployment, "decode"),
                 "num_prefill_workers": deployment.num_prefill_workers,
                 "num_decode_workers": deployment.num_decode_workers,
+                "handoff_latency_ms": _handoff_latency_ms(
+                    deployment.prefill_engine_args
+                ),
             }
         # The router's perf config, resolved as run_trace_replay resolves its
         # router_ais_perf_model keyword.
@@ -239,10 +255,13 @@ class DynamoReplayRunner:
                 if output_requirements.capture_telemetry
                 else None
             ),
-            # Trace replays use ordinal request ids and the canonical router
-            # seed, so a candidate's score depends only on its configuration
-            # and the trace.
-            deterministic=is_trace,
+            # Trace and users replays use ordinal request ids and the canonical
+            # router seed, so a candidate's score depends only on its
+            # configuration and the workload.
+            deterministic=is_trace or self.users_schedule is not None,
+            users_schedule=self.users_schedule,
+            refusal_log_path=self.refusal_log_path,
+            overlap_refresh_after_s=self.overlap_refresh_after_s,
             sla_ttft_ms=sla.get("sla_ttft_ms"),
             sla_itl_ms=sla.get("sla_itl_ms"),
             sla_e2e_ms=sla.get("sla_e2e_ms"),
@@ -546,6 +565,16 @@ def _float_value(value: JSONValue, name: str) -> float:
 
 def _optional_float(value: JSONValue, name: str) -> float | None:
     return _float_value(value, name) if value is not None else None
+
+
+def _handoff_latency_ms(prefill_engine_args: Any) -> float:
+    """The fixed time of every prefill-to-decode hand-off, which AISim's compiler
+    writes to the prefill engine and takes out of the engine config."""
+
+    if not isinstance(prefill_engine_args, Mapping):
+        return 0.0
+    latency_ms = prefill_engine_args.get("kv_transfer_latency_ms")
+    return _optional_float(latency_ms, "kv_transfer_latency_ms") or 0.0
 
 
 def _with_named_source_and_load(spec: ReplaySpec) -> ReplaySpec:

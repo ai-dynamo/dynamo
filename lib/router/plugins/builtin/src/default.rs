@@ -117,6 +117,7 @@ pub fn default_factory() -> WorkerSelectionPolicyFactory {
             context.worker_type(),
             PolicyParameters::from(context.selection_config()),
             Preset::Default,
+            context.selection_seed(),
         )
     })
 }
@@ -126,6 +127,7 @@ fn policy_for_role(
     role: WorkerType,
     parameters: PolicyParameters,
     preset: Preset,
+    seed: Option<u64>,
 ) -> WorkerSelectionPolicy {
     let parameters = role_parameters(&config, role, parameters);
     runtime_policy(
@@ -133,7 +135,7 @@ fn policy_for_role(
         parameters,
         preset,
         role.default_selector_label(),
-        None,
+        seed.map(|seed| Arc::new(Mutex::new(fastrand::Rng::with_seed(seed)))),
     )
 }
 

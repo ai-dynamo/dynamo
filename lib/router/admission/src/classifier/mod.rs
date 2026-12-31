@@ -248,14 +248,17 @@ impl crate::host::ClassifyRequestHostExt for ClassifyRequest {
         self
     }
 
-    fn with_metadata(mut self, metadata: &BTreeMap<String, String>) -> Self {
-        let (progress, updater) = RequestProgress::new_with_inputs(
-            self.progress.context_tokens(),
-            RequestInputs::METADATA,
-        );
-        updater.observe_metadata(metadata);
+    fn with_metadata(self, metadata: &BTreeMap<String, String>) -> Self {
+        let (request, progress) = self.with_progress(RequestInputs::METADATA);
+        progress.observe_metadata(metadata);
+        request
+    }
+
+    fn with_progress(mut self, inputs: RequestInputs) -> (Self, RequestProgressUpdater) {
+        let (progress, updater) =
+            RequestProgress::new_with_inputs(self.progress.context_tokens(), inputs);
         self.progress = progress;
-        self
+        (self, updater)
     }
 
     fn with_busy_thresholds(mut self, reject: BusyThresholds) -> Self {

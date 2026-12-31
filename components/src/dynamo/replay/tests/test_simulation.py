@@ -202,6 +202,7 @@ def test_trace_runner_sends_the_engine_stack_traffic(
     }
     assert {name: seen[name] for name in workers} == workers
     assert seen["deterministic"] is True
+    assert seen["users_schedule"] is None
     assert seen["router_mode"] == "kv_router"
     assert seen["planner_config"] == {"mode": "agg"}
     assert seen["benchmark_granularity"] == 8
@@ -620,6 +621,28 @@ def test_unnamed_synthetic_workload_keeps_independent_turns(synthetic_call) -> N
         "power_w": None,
         "power_coverage": None,
     }
+
+
+def test_users_replay_settings_reach_the_replay(synthetic_call) -> None:
+    settings = {
+        "users_schedule": "schedule.json",
+        "refusal_log_path": "refusals.jsonl",
+        "overlap_refresh_after_s": 10.0,
+    }
+    deployment = _disagg_deployment()
+    deployment.prefill_engine_args["kv_transfer_latency_ms"] = 110
+    spec = ReplaySpec(
+        backend_deployment=deployment,
+        workload={"isl": 512, "osl": 128, "num_request_ratio": 1.0},
+        goal={"target": "throughput"},
+        concurrency=1,
+    )
+
+    simulation.DynamoReplayRunnerFactory(**settings).create(0).run(spec)
+
+    assert {name: synthetic_call[name] for name in settings} == settings
+    assert synthetic_call["handoff_latency_ms"] == 110.0
+    assert synthetic_call["deterministic"] is True
 
 
 @pytest.mark.parametrize(

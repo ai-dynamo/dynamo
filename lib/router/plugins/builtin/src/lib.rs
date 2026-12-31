@@ -4,7 +4,7 @@
 //! Router plugins Dynamo ships.
 //!
 //! Routing hosts always link the default through `default_registry`. The optional custom catalog
-//! adds the named default, `kvcr`, two-tier, SITA, and ThunderAgent
+//! adds the named default, `kvcr`, two-tier, SITA, ThunderAgent and session-scheduler
 //! providers through `register`. The default itself uses the same public candidate inputs and scorer/picker
 //! dispatch as external policies. Sequence tracking, eligibility, and admission remain in
 //! dynamo-kv-router.
@@ -57,6 +57,7 @@ pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginR
     thunderagent::register(registry)?;
     duru::register(registry)?;
     output_length::register(registry)?;
+    dynamo_session_scheduler::register(registry)?;
     Ok(())
 }
 
@@ -117,6 +118,24 @@ worker_selection:
                 partition,
             ));
         }
+    }
+
+    /// The session scheduler resolves by name as a request classifier and as a decode picker.
+    #[test]
+    fn resolves_the_session_scheduler_policy_file() {
+        let policy = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../session-scheduler/tests/data/unit-policy.yaml"
+        ))
+        .unwrap();
+        let (config, resolved) = resolve(&format!(
+            "{policy}\nworker_selection:\n  decode:\n    type: session-scheduler\n"
+        ));
+        assert!(resolved.unwrap().is_some());
+        let mut registry = default_registry();
+        register(&mut registry).unwrap();
+        let plugins = registry.resolve_plugins(&config).unwrap();
+        assert!(plugins.request_classifier().is_some());
     }
 
     #[test]

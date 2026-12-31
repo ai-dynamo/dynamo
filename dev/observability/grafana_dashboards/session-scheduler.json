@@ -1,0 +1,1946 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "links": [],
+  "panels": [
+    {
+      "type": "row",
+      "title": "Attainment (router-side, from the turn counters)",
+      "collapsed": false,
+      "id": 1,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Offered turns, 5m window",
+      "description": "On-time turns over every turn sent in the last 5m, per tier and class, against the tier's goal. The clock starts when the turn was first sent. A turn refused and never served is late. Turns a blocked client never sent are not counted.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 2,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            },
+            "spanNulls": true
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_on_time_total{tier=~\"$tier\",policy_class=~\"$policy_class\"}[5m]))) / sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_offered_total{tier=~\"$tier\",policy_class=~\"$policy_class\"}[5m])))",
+          "legendFormat": "offered {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (tier, policy_class) (dynamo_component_router_plugin_session_scheduler_attainment_target_ratio{tier=~\"$tier\",policy_class=~\"$policy_class\"})",
+          "legendFormat": "target {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Offered turns, 1h window",
+      "description": "On-time turns over every turn sent in the last 1h, per tier and class, against the tier's goal. The clock starts when the turn was first sent. A turn refused and never served is late. Turns a blocked client never sent are not counted.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 3,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            },
+            "spanNulls": true
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_on_time_total{tier=~\"$tier\",policy_class=~\"$policy_class\"}[1h]))) / sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_offered_total{tier=~\"$tier\",policy_class=~\"$policy_class\"}[1h])))",
+          "legendFormat": "offered {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (tier, policy_class) (dynamo_component_router_plugin_session_scheduler_attainment_target_ratio{tier=~\"$tier\",policy_class=~\"$policy_class\"})",
+          "legendFormat": "target {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Admitted turns, 5m window",
+      "description": "On-time turns of admitted families over all their turns in the last 5m. The clock starts when the turn was sent, or when its family was let in if that is later. A refused turn is late.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 4,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            },
+            "spanNulls": true
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_admitted_on_time_total{tier=~\"$tier\",policy_class=~\"$policy_class\"}[5m]))) / sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_admitted_total{tier=~\"$tier\",policy_class=~\"$policy_class\"}[5m])))",
+          "legendFormat": "admitted {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (tier, policy_class) (dynamo_component_router_plugin_session_scheduler_attainment_target_ratio{tier=~\"$tier\",policy_class=~\"$policy_class\"})",
+          "legendFormat": "target {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Admitted turns, 1h window",
+      "description": "On-time turns of admitted families over all their turns in the last 1h. The clock starts when the turn was sent, or when its family was let in if that is later. A refused turn is late.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 5,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            },
+            "spanNulls": true
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_admitted_on_time_total{tier=~\"$tier\",policy_class=~\"$policy_class\"}[1h]))) / sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_admitted_total{tier=~\"$tier\",policy_class=~\"$policy_class\"}[1h])))",
+          "legendFormat": "admitted {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (tier, policy_class) (dynamo_component_router_plugin_session_scheduler_attainment_target_ratio{tier=~\"$tier\",policy_class=~\"$policy_class\"})",
+          "legendFormat": "target {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Offered and admitted families (since start)",
+      "description": "Share of families whose own on-time share meets the tier's goal, since the scheduler started: of all families, and of admitted ones. Families have no per-event counter, so these are run-to-date gauges.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 6,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 17
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            },
+            "spanNulls": true
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (namespace, pod, tier, policy_class, view) (dynamo_component_router_plugin_session_scheduler_session_attainment_ratio{tier=~\"$tier\",policy_class=~\"$policy_class\"})",
+          "legendFormat": "{{view}} {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (tier, policy_class) (dynamo_component_router_plugin_session_scheduler_attainment_target_ratio{tier=~\"$tier\",policy_class=~\"$policy_class\"})",
+          "legendFormat": "target {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Offered and served turns per second",
+      "description": "Turn rates behind the attainment ratios: a ratio over few turns is noisy.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 7,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 17
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (rate(dynamo_component_router_plugin_session_scheduler_turns_offered_total{tier=~\"$tier\",policy_class=~\"$policy_class\"}[5m])))",
+          "legendFormat": "offered {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (rate(dynamo_component_router_plugin_session_scheduler_turns_served_total{tier=~\"$tier\",policy_class=~\"$policy_class\"}[5m])))",
+          "legendFormat": "served {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class, state) (dynamo_component_router_plugin_session_scheduler_unfinished_turns{tier=~\"$tier\",policy_class=~\"$policy_class\",state=\"late\"}))",
+          "legendFormat": "no first token, past the target {{tier}}/{{policy_class}} (count)",
+          "range": true,
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Latency (router-side)",
+      "collapsed": false,
+      "id": 8,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 25
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "TTFT from first offer: p50 and p95, 5m",
+      "description": "histogram_quantile over 5 minutes of ttft_seconds. The buckets include each class's target, so the share over target is exact at that edge.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 9,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 26
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le, tier, policy_class) (max by (namespace, pod, tier, policy_class, le) (rate(dynamo_component_router_plugin_session_scheduler_ttft_seconds_bucket{tier=~\"$tier\",policy_class=~\"$policy_class\"}[5m]))))",
+          "legendFormat": "p50 {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum by (le, tier, policy_class) (max by (namespace, pod, tier, policy_class, le) (rate(dynamo_component_router_plugin_session_scheduler_ttft_seconds_bucket{tier=~\"$tier\",policy_class=~\"$policy_class\"}[5m]))))",
+          "legendFormat": "p95 {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "ITL (mean per turn): p50 and p95, 5m",
+      "description": "histogram_quantile over 5 minutes of itl_seconds. The buckets include each class's target, so the share over target is exact at that edge.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 10,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 26
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le, tier, policy_class) (max by (namespace, pod, tier, policy_class, le) (rate(dynamo_component_router_plugin_session_scheduler_itl_seconds_bucket{tier=~\"$tier\",policy_class=~\"$policy_class\"}[5m]))))",
+          "legendFormat": "p50 {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum by (le, tier, policy_class) (max by (namespace, pod, tier, policy_class, le) (rate(dynamo_component_router_plugin_session_scheduler_itl_seconds_bucket{tier=~\"$tier\",policy_class=~\"$policy_class\"}[5m]))))",
+          "legendFormat": "p95 {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "TTFT forecast accuracy: actual / forecast, p50 and p95",
+      "description": "Actual TTFT from dispatch over the TTFT the gate forecast at dispatch. 1 is exact; above 1 the gate was optimistic and may admit late turns, below 1 it holds turns it could have sent.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 11,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 34
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le, tier, policy_class) (max by (namespace, pod, tier, policy_class, le) (rate(dynamo_component_router_plugin_session_scheduler_ttft_forecast_ratio_bucket{tier=~\"$tier\",policy_class=~\"$policy_class\"}[15m]))))",
+          "legendFormat": "p50 {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum by (le, tier, policy_class) (max by (namespace, pod, tier, policy_class, le) (rate(dynamo_component_router_plugin_session_scheduler_ttft_forecast_ratio_bucket{tier=~\"$tier\",policy_class=~\"$policy_class\"}[15m]))))",
+          "legendFormat": "p95 {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "TTFT forecast within 0.8x to 1.25x",
+      "description": "Share of first tokens whose actual TTFT was within 0.8 and 1.25 of the forecast, 15 minutes.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 12,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 34
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            },
+            "spanNulls": true
+          },
+          "min": 0,
+          "max": 1
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "(sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (rate(dynamo_component_router_plugin_session_scheduler_ttft_forecast_ratio_bucket{tier=~\"$tier\",policy_class=~\"$policy_class\",le=\"1.25\"}[15m]))) - sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (rate(dynamo_component_router_plugin_session_scheduler_ttft_forecast_ratio_bucket{tier=~\"$tier\",policy_class=~\"$policy_class\",le=\"0.8\"}[15m])))) / sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (rate(dynamo_component_router_plugin_session_scheduler_ttft_forecast_ratio_count{tier=~\"$tier\",policy_class=~\"$policy_class\"}[15m])))",
+          "legendFormat": "{{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Seats and waits",
+      "collapsed": false,
+      "id": 13,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 42
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Seats, lobby and parked",
+      "description": "Family seats, top-level sessions waiting for a seat, and sessions paused after a rotation, per tier.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 14,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 43
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (namespace, pod, tier) (dynamo_component_router_plugin_session_scheduler_seated_sessions{tier=~\"$tier\"})",
+          "legendFormat": "seated {{tier}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (namespace, pod, tier) (dynamo_component_router_plugin_session_scheduler_lobby_sessions{tier=~\"$tier\"})",
+          "legendFormat": "waiting {{tier}}",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (namespace, pod, tier) (dynamo_component_router_plugin_session_scheduler_parked_sessions{tier=~\"$tier\"})",
+          "legendFormat": "parked {{tier}}",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (namespace, pod, tier) (dynamo_component_router_plugin_session_scheduler_refused_families{tier=~\"$tier\"})",
+          "legendFormat": "refused {{tier}}",
+          "range": true,
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Wait for a seat: p50, p95 (15m) and the oldest waiter now",
+      "description": "Waits of sessions seated in the last 15 minutes, and the longest current wait. The oldest waiter shows starvation before any seat is granted.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 15,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 43
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le, tier) (max by (namespace, pod, tier, le) (rate(dynamo_component_router_plugin_session_scheduler_wait_for_seat_seconds_bucket{tier=~\"$tier\"}[15m]))))",
+          "legendFormat": "p50 {{tier}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum by (le, tier) (max by (namespace, pod, tier, le) (rate(dynamo_component_router_plugin_session_scheduler_wait_for_seat_seconds_bucket{tier=~\"$tier\"}[15m]))))",
+          "legendFormat": "p95 {{tier}}",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (namespace, pod, tier) (dynamo_component_router_plugin_session_scheduler_lobby_oldest_wait_seconds{tier=~\"$tier\"})",
+          "legendFormat": "oldest now {{tier}}",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (tier) (dynamo_component_router_plugin_session_scheduler_wait_limit_seconds{tier=~\"$tier\"})",
+          "legendFormat": "limit {{tier}}",
+          "range": true,
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Wait between turns: p50, p95 (15m)",
+      "description": "A later turn's wait from first offer to dispatch: near 0 while seated, the cycle-back time after a rotation.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 16,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 51
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.5, sum by (le, tier, policy_class) (max by (namespace, pod, tier, policy_class, le) (rate(dynamo_component_router_plugin_session_scheduler_wait_between_turns_seconds_bucket{tier=~\"$tier\",policy_class=~\"$policy_class\"}[15m]))))",
+          "legendFormat": "p50 {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "histogram_quantile(0.95, sum by (le, tier, policy_class) (max by (namespace, pod, tier, policy_class, le) (rate(dynamo_component_router_plugin_session_scheduler_wait_between_turns_seconds_bucket{tier=~\"$tier\",policy_class=~\"$policy_class\"}[15m]))))",
+          "legendFormat": "p95 {{tier}}/{{policy_class}}",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (tier) (dynamo_component_router_plugin_session_scheduler_wait_limit_seconds{tier=~\"$tier\"})",
+          "legendFormat": "limit {{tier}}",
+          "range": true,
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Refusals, starved and never-served families",
+      "description": "Refusals per second by reason; waiters past their wait limit (starved, now); units with a refused turn and no served turn (since start).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 17,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 51
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier, reason) (max by (namespace, pod, tier, policy_class, reason) (rate(dynamo_component_router_plugin_session_scheduler_refusals_total{tier=~\"$tier\",policy_class=~\"$policy_class\"}[5m])))",
+          "legendFormat": "refusals/s {{tier}} {{reason}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (namespace, pod, tier) (dynamo_component_router_plugin_session_scheduler_starved_families{tier=~\"$tier\"})",
+          "legendFormat": "starved {{tier}}",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (namespace, pod, tier) (dynamo_component_router_plugin_session_scheduler_never_served_families{tier=~\"$tier\"})",
+          "legendFormat": "never served {{tier}}",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier, reason) (max by (namespace, pod, tier, reason) (increase(dynamo_component_router_plugin_session_scheduler_refused_with_room_total{tier=~\"$tier\"}[5m])))",
+          "legendFormat": "refused with room free {{tier}} {{reason}} (5m)",
+          "range": true,
+          "refId": "D"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier, state) (max by (namespace, pod, tier, state) (increase(dynamo_component_router_plugin_session_scheduler_waits_over_limit_total{tier=~\"$tier\"}[5m])))",
+          "legendFormat": "waits over the limit {{tier}} {{state}} (5m)",
+          "range": true,
+          "refId": "E"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Seat events per second",
+      "description": "Seats granted, released and lobby leaves, by reason.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 18,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 59
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "stacking": {
+              "mode": "normal"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier, event, reason) (max by (namespace, pod, tier, event, reason) (rate(dynamo_component_router_plugin_session_scheduler_seat_events_total{tier=~\"$tier\"}[5m]))) > 0",
+          "legendFormat": "{{tier}} {{event}} {{reason}}",
+          "range": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Rotations per second",
+      "description": "Rotations by why and by the stopping point they came at.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 19,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 59
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "stacking": {
+              "mode": "normal"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (reason, stop) (max by (namespace, pod, reason, stop) (rate(dynamo_component_router_plugin_session_scheduler_rotations_total[5m]))) > 0",
+          "legendFormat": "{{reason}} at {{stop}}",
+          "range": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Holds",
+      "collapsed": false,
+      "id": 20,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 67
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "New holds per second, by reason",
+      "description": "behind_earlier = queue order; kv_budget = KV; ttft = TTFT forecast; decode = decode compute; prefill_rho = rate rule; livecap, protect_cap, family_cap = caps.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 21,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 68
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "stacking": {
+              "mode": "normal"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (reason) (max by (namespace, pod, tier, reason) (rate(dynamo_component_router_plugin_session_scheduler_holds_total{tier=~\"$tier\"}[5m]))) > 0",
+          "legendFormat": "{{reason}}",
+          "range": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Sessions held now, by reason",
+      "description": "Waiting sessions by the reason of their latest hold.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 22,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 68
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "stacking": {
+              "mode": "normal"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier, reason) (max by (namespace, pod, tier, reason) (dynamo_component_router_plugin_session_scheduler_held_sessions{tier=~\"$tier\"})) > 0",
+          "legendFormat": "{{tier}} {{reason}}",
+          "range": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Turns held now although their family has a seat, by reason",
+      "description": "forecast = the decode workers' limits; max_num_seqs = the engines' own limit; kv_budget = KV; family_cap = the family's share of turns (also in the panel above).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 32,
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 76
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "stacking": {
+              "mode": "normal"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier, policy_class, reason) (max by (namespace, pod, tier, policy_class, reason) (dynamo_component_router_plugin_session_scheduler_held_turns{tier=~\"$tier\", policy_class=~\"$policy_class\"})) > 0",
+          "legendFormat": "{{tier}} {{policy_class}} {{reason}}",
+          "range": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Throughput",
+      "collapsed": false,
+      "id": 23,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 84
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Output tokens per second: all, and on time",
+      "description": "Output tokens of served turns, and of turns on time from when they were sent.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 24,
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 85
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier) (max by (namespace, pod, tier, policy_class) (rate(dynamo_component_router_plugin_session_scheduler_output_tokens_total{tier=~\"$tier\",policy_class=~\"$policy_class\"}[5m])))",
+          "legendFormat": "all {{tier}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier) (max by (namespace, pod, tier, policy_class) (rate(dynamo_component_router_plugin_session_scheduler_on_time_tokens_total{tier=~\"$tier\",policy_class=~\"$policy_class\"}[5m])))",
+          "legendFormat": "on time {{tier}}",
+          "range": true,
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "KV",
+      "collapsed": false,
+      "id": 25,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 93
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "TOTAL KV booked by the scheduler",
+      "description": "What seated sessions book of the pool that keeps seated context. A session paused after a rotation books nothing.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 26,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 94
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "stacking": {
+              "mode": "normal"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier, state) (max by (namespace, pod, tier, state) (dynamo_component_router_plugin_session_scheduler_kv_booked_tokens{tier=~\"$tier\"}))",
+          "legendFormat": "{{tier}} {{state}}",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (namespace, pod, state) (dynamo_component_router_plugin_session_scheduler_kv_budget_tokens{state=\"total\"})",
+          "legendFormat": "budget for seats",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (namespace, pod) (dynamo_component_router_plugin_session_scheduler_kv_pool_tokens) > 0",
+          "legendFormat": "pool size in the policy",
+          "range": true,
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Drift check: engine vs booking",
+      "description": "kv_drift_engine_tokens (what the engines report in use) against kv_drift_booked_tokens (what the scheduler books), with the drift alarm and the no-DRAM flag. With a shared pool the check does not run and only the flag shows. Live vLLM reports only the KV of active requests, so the engines read low.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 27,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 94
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (namespace, pod) (dynamo_component_router_plugin_session_scheduler_kv_drift_engine_tokens)",
+          "legendFormat": "engine or index",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (namespace, pod) (dynamo_component_router_plugin_session_scheduler_kv_drift_booked_tokens)",
+          "legendFormat": "booked",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (namespace, pod) (dynamo_component_router_plugin_session_scheduler_kv_drift_alarm)",
+          "legendFormat": "drift alarm",
+          "range": true,
+          "refId": "C"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (namespace, pod) (dynamo_component_router_plugin_session_scheduler_kv_no_dram)",
+          "legendFormat": "no DRAM",
+          "range": true,
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Paused sessions coming back per second",
+      "description": "Sessions paused after a rotation whose next turn came back. What the engine then recomputes shows in dynamo_component_router_kv_worker_reused_tokens_total.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 28,
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 102
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "stacking": {
+              "mode": "normal"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier) (max by (namespace, pod, tier) (rate(dynamo_component_router_plugin_session_scheduler_parked_returns_total{tier=~\"$tier\"}[15m])))",
+          "legendFormat": "{{tier}}",
+          "range": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "row",
+      "title": "Decode workers",
+      "collapsed": false,
+      "id": 29,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 110
+      },
+      "panels": []
+    },
+    {
+      "type": "timeseries",
+      "title": "Turns on decode workers, by tier",
+      "description": "On workers the tiers share, and on workers set aside for the class that gives way.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 30,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 111
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "stacking": {
+              "mode": "normal"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum by (tier, state) (max by (namespace, pod, tier, state) (dynamo_component_router_plugin_session_scheduler_decode_turns{tier=~\"$tier\"}))",
+          "legendFormat": "{{tier}} {{state}}",
+          "range": true,
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Forecast wait for a decode slot",
+      "description": "How long a new turn of the class would wait for a decode slot now.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "id": 31,
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 111
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 0,
+            "stacking": {
+              "mode": "none"
+            },
+            "spanNulls": true
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "max by (policy_class) (dynamo_component_router_plugin_session_scheduler_decode_slot_wait_seconds{policy_class=~\"$policy_class\"})",
+          "legendFormat": "{{policy_class}}",
+          "range": true,
+          "refId": "A"
+        }
+      ]
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": [
+    "dynamo",
+    "router",
+    "session-scheduler",
+    "m1"
+  ],
+  "templating": {
+    "list": [
+      {
+        "current": {
+          "text": "default",
+          "value": "default"
+        },
+        "hide": 0,
+        "includeAll": false,
+        "label": "Data source",
+        "multi": false,
+        "name": "datasource",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "regex": "",
+        "skipUrlSync": false,
+        "type": "datasource"
+      },
+      {
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(dynamo_component_router_plugin_session_scheduler_turns_offered_total, tier)",
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "label": "tier",
+        "name": "tier",
+        "options": [],
+        "query": {
+          "qryType": 1,
+          "query": "label_values(dynamo_component_router_plugin_session_scheduler_turns_offered_total, tier)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "regex": "",
+        "type": "query"
+      },
+      {
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "datasource": {
+          "type": "prometheus",
+          "uid": "${datasource}"
+        },
+        "definition": "label_values(dynamo_component_router_plugin_session_scheduler_turns_offered_total, policy_class)",
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "label": "policy_class",
+        "name": "policy_class",
+        "options": [],
+        "query": {
+          "qryType": 1,
+          "query": "label_values(dynamo_component_router_plugin_session_scheduler_turns_offered_total, policy_class)",
+          "refId": "PrometheusVariableQueryEditor-VariableQuery"
+        },
+        "refresh": 2,
+        "regex": "",
+        "type": "query"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "",
+  "title": "Dynamo Session Scheduler",
+  "uid": "dynamo-session-scheduler",
+  "version": 1,
+  "weekStart": ""
+}

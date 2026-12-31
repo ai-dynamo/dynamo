@@ -15,8 +15,10 @@ use dynamo_router_protocol::WorkerType;
 use dynamo_scheduler::host::RouterPrefillLoadModel;
 use std::collections::HashSet;
 use std::marker::PhantomData;
+use std::path::PathBuf;
+use std::time::Duration;
 
-use super::{KvReplayMetadata, KvRouterPlacement};
+use super::{KvReplayMetadata, KvRouterPlacement, ReplayClients};
 use crate::common::protocols::MockerConfig;
 use crate::replay::offline::extensions::kv_events::{
     NoRouterEventObservation, RouterEventBatch, RouterEventObservation,
@@ -123,6 +125,12 @@ pub(in crate::replay) struct KvReplayComposition<O = RouterEventObservation> {
     router_controls: Option<ReplayRouterControls>,
     /// Captured from [`crate::replay::ReplayScope`] at construction.
     router_plugins: Option<RouterPluginRegistry>,
+    /// Captured from [`crate::replay::ReplayScope`] at construction.
+    users: Option<PathBuf>,
+    /// Captured from [`crate::replay::ReplayScope`] at construction.
+    refusal_log: Option<PathBuf>,
+    /// Captured from [`crate::replay::ReplayScope`] at construction.
+    overlap_refresh_after: Option<Duration>,
     observation: PhantomData<O>,
 }
 
@@ -150,6 +158,9 @@ impl KvReplayComposition {
             kv_event_lag_ms: scope.kv_event_lag_ms,
             router_controls: scope.router_controls,
             router_plugins: scope.router_plugins,
+            users: scope.users,
+            refusal_log: scope.refusal_log,
+            overlap_refresh_after: scope.overlap_refresh_after,
             observation: PhantomData,
         }
     }
@@ -181,6 +192,9 @@ impl KvReplayComposition {
             kv_event_lag_ms: scope.kv_event_lag_ms,
             router_controls: scope.router_controls,
             router_plugins: scope.router_plugins,
+            users: scope.users,
+            refusal_log: scope.refusal_log,
+            overlap_refresh_after: scope.overlap_refresh_after,
             observation: PhantomData,
         }
     }
@@ -207,12 +221,19 @@ impl KvReplayComposition {
             kv_event_lag_ms: self.kv_event_lag_ms,
             router_controls: self.router_controls,
             router_plugins: self.router_plugins,
+            users: self.users,
+            refusal_log: self.refusal_log,
+            overlap_refresh_after: self.overlap_refresh_after,
             observation: PhantomData,
         }
     }
 }
 
 impl<O> KvReplayComposition<O> {
+    fn clients(&self) -> Result<ReplayClients> {
+        ReplayClients::new(self.users.as_deref(), self.refusal_log.as_deref())
+    }
+
     fn register_router_control(&self, worker_type: WorkerType, placement: &KvRouterPlacement) {
         if let Some(controls) = &self.router_controls {
             controls.register(worker_type, placement.selector_control());
@@ -263,7 +284,9 @@ impl<O: ReplayEngineObservation<Batch = RouterEventBatch>> ReplayComposition
             self.router_plugins.as_ref(),
         )?
         .with_kv_event_lag_ms(self.kv_event_lag_ms)?
-        .with_conversation_affinity(self.conversation_affinity)?;
+        .with_conversation_affinity(self.conversation_affinity)?
+        .with_clients(self.clients()?)
+        .with_overlap_refresh_after(self.overlap_refresh_after);
         self.register_router_control(WorkerType::Aggregated, &placement);
         Ok(placement)
     }
@@ -313,8 +336,10 @@ impl<O: ReplayEngineObservation<Batch = RouterEventBatch>> ReplayComposition
         )
         .context("constructing prefill KV Router placement")?
         .with_kv_event_lag_ms(self.kv_event_lag_ms)?
-        .with_conversation_affinity(self.conversation_affinity)?;
-        let decode = KvRouterPlacement::new_with_selector_seed(
+        .with_conversation_affinity(self.conversation_affinity)?
+        .with_clients(self.clients()?)
+        .with_overlap_refresh_after(self.overlap_refresh_after);
+        let mut decode = KvRouterPlacement::new_with_selector_seed(
             decode_args,
             Some(derive_decode_router_config(decode_args, router_config)),
             None,
@@ -326,6 +351,7 @@ impl<O: ReplayEngineObservation<Batch = RouterEventBatch>> ReplayComposition
         .context("constructing decode KV Router placement")?
         .with_kv_event_lag_ms(self.kv_event_lag_ms)?
         .with_conversation_affinity(self.conversation_affinity)?;
+        prefill.share_classifier_with(&mut decode)?;
         self.register_router_control(WorkerType::Prefill, &prefill);
         self.register_router_control(WorkerType::Decode, &decode);
         Ok((prefill, decode))
@@ -454,6 +480,9 @@ pub(in crate::replay) fn derive_decode_router_config(
     config.router_assume_kv_reuse = false;
     config.router_track_prefill_tokens = false;
     config.router_prefill_load_model = RouterPrefillLoadModel::None;
+    // As the frontend does for a decode set: a decode request is routed at once, so the busy
+    // limits of its policy class have no effect.
+    config.disable_queueing = true;
     config
 }
 
@@ -483,6 +512,25 @@ mod tests {
             encoder: None,
             requests: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_decode_router_never_queues_on_a_class_busy_limit() {
+        let policy = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            policy.path(),
+            "policy_classes: [{name: only, quantum: 1, decode_busy_threshold_frac: 0.35}]\n\
+             default_policy_class: only\n",
+        )
+        .unwrap();
+        let args = MockerConfig::from_value(serde_json::json!({})).unwrap();
+        let config = Some(KvRouterConfig {
+            router_policy_config: Some(policy.path().display().to_string()),
+            ..KvRouterConfig::default()
+        });
+        let queues = |config: KvRouterConfig| config.queueing_enabled(None).unwrap();
+        assert!(queues(derive_prefill_router_config(&args, config.clone())));
+        assert!(!queues(derive_decode_router_config(&args, config)));
     }
 
     #[test]

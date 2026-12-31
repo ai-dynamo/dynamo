@@ -76,6 +76,7 @@ zip = { version = "9.1.3", default-features = false, features = ["deflate-flate2
 tokio-timerfd = "0.2"
 
 [dev-dependencies]
+async-trait = { workspace = true }
 dynamo-kv-router = { workspace = true, features = ["metrics"] }
 rstest = "0.18.2"
 tempfile = { workspace = true }

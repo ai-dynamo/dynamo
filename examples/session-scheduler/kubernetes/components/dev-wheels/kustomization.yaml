@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# For development only. Runs a stock vLLM image and installs your Dynamo wheels from the
+# model-cache volume each time a container starts.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+configMapGenerator:
+- name: session-scheduler-dev-wheels
+  files:
+  - start.sh
+generatorOptions:
+  disableNameSuffixHash: true
+patches:
+- path: patch-dgd.yaml

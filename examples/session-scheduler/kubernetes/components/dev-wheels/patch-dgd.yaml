@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Each command is the one in deploy.yaml, with start.sh in front.
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: session-scheduler
+spec:
+  components:
+  - name: Frontend
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+          command: [/bin/bash, /opt/dev-wheels/start.sh, python3, -m, dynamo.frontend]
+          volumeMounts:
+          - {name: dev-wheels, mountPath: /opt/dev-wheels, readOnly: true}
+        volumes:
+        - name: dev-wheels
+          configMap: {name: session-scheduler-dev-wheels}
+  - name: PrefillWorker
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+          command: [/bin/bash, /opt/dev-wheels/start.sh, /bin/bash, /opt/session-scheduler/start-prefill.sh]
+          volumeMounts:
+          - {name: dev-wheels, mountPath: /opt/dev-wheels, readOnly: true}
+        - name: state-agent
+          command: [/bin/bash, /opt/dev-wheels/start.sh, /bin/bash, -c]
+          volumeMounts:
+          - {name: model-cache, mountPath: /model-cache}
+          - {name: dev-wheels, mountPath: /opt/dev-wheels, readOnly: true}
+        volumes:
+        - name: dev-wheels
+          configMap: {name: session-scheduler-dev-wheels}
+  - name: DecodeWorker
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+          command: [/bin/bash, /opt/dev-wheels/start.sh, python3, -m, dynamo.vllm]
+          volumeMounts:
+          - {name: dev-wheels, mountPath: /opt/dev-wheels, readOnly: true}
+        volumes:
+        - name: dev-wheels
+          configMap: {name: session-scheduler-dev-wheels}

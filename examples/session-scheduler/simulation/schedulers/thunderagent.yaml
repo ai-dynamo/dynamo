@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# ThunderAgent as its guide sets it up, with its default parameters.
+# (docs/fern/pages/use-cases/agents/thunderagent-program-scheduler.md)
+# acting_token_weight was tried at .01 and at the default, 1. The default gives more output on target
+# over cases a and b (seeds 53 and 59, tiers weighted 2, 1 and 0.5), though many wait for the 30 minutes
+# after which it lets a turn go anyway. Output on target is the session scheduler's goal,
+# not ThunderAgent's. Its authors have not reviewed this setup.
+# It has no tiers or targets, so all users have one class. Its guide covers aggregated serving. Here
+# it runs on the prefill workers, where Dynamo classifies a request, and decode workers are chosen
+# by the router's default. The guide's session affinity is left out, because the replay does not
+# combine it with a classifier. ThunderAgent sends a session back to its worker without it.
+
+default_policy_class: all
+policy_classes:
+  - {name: all, quantum: 1}  # quantum is required. With one class it has no effect
+request_classifier:
+  type: thunderagent
+worker_selection:
+  prefill: thunderagent

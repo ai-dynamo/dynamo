@@ -69,7 +69,7 @@ request-trace-s3 = ["dynamo-llm/request-trace-s3"]
 # former AIC crate surface. The `python` feature is required for
 # AicEngineBuilder; this extension supplies the interpreter, so the dependency
 # must not enable `extension-module`.
-aisim-core = { version = "=0.15.0-dev.202612010000000115", optional = true, features = ["python"] }
+aisim-core = { git = "https://github.com/callanjfox/aisim", rev = "c3a377dfa16fdf39eb665ebc069bf1d45005a42f", optional = true, features = ["python"] }
 dynamo-runtime = { path = "../../runtime" }
 dynamo-pool-relay = { path = "../../global/pool-relay" }
 dynamo-discovery = { path = "../../frontend/discovery" }

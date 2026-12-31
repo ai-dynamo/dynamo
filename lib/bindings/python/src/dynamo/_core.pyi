@@ -2244,7 +2244,7 @@ class KvRouterConfig:
                 The index neither holds nor restores KV cache, so a match is a routing hint rather than a guarantee that the blocks are still resident.
                 The index retains at most 16,384 least-recently-used sessions and opportunistically reclaims unreferenced logical leaves.
             shared_cache_multiplier: Deprecated; set this in the default policy parameters. Omitted values use the policy default (0.5 when shared cache is enabled).
-            shared_cache_type: External shared KV cache type, "none" or "hicache" (default: "none").
+            shared_cache_type: External shared KV cache type, "none", "hicache", or "vllm_mooncake" (default: "none").
             conditional_disagg_enabled: Enable conditional-disagg bypass from prefill to decode (default: False).
             conditional_disagg_media_requires_prefill: Keep media without block routing metadata on remote prefill.
             conditional_disagg_policy: Conditional-disagg policy, one of "isl_bounding", "prefill_load", or "isl_or_load" (default: "isl_bounding").
@@ -2976,6 +2976,10 @@ def run_mocker_offline_replay(
     kv_event_lag_ms: Optional[float] = None,
     deterministic: bool = False,
     conversation_affinity: Optional[Dict[str, Any]] = None,
+    users_schedule: Optional[str | os.PathLike[str]] = None,
+    refusal_log_path: Optional[str | os.PathLike[str]] = None,
+    overlap_refresh_after_s: Optional[float] = None,
+    handoff_latency_ms: float = 0.0,
 ) -> _OfflineReplayResult:
     """Replay offline the workload AISim's traffic builder makes from ``traffic``.
 
@@ -2983,8 +2987,26 @@ def run_mocker_offline_replay(
     (``aisim.runner.materialize_runtime_traffic``), so both stacks replay the
     same requests. The traffic carries its cap on the requests in flight and
     its ``max_sim_time_ms``; a ``kv_capacity_fraction`` load is sized from the
-    workers' KV capacity. The other arguments work as in
+    workers' KV capacity. The arguments that are not below work as in
     ``run_mocker_trace_replay``.
+
+    ``users_schedule`` is a ``schedule.json`` of AISim's closed-loop users, which
+    replaces the workload of ``traffic``. Each user plays its sessions one after
+    another until the schedule's horizon, and sends a request that the router
+    refuses again after 2 s, then after twice the last wait up to 30 s.
+
+    ``refusal_log_path`` gets one JSON line per offer, refusal and retry of a
+    request. It needs a router policy file with a ``request_classifier``.
+
+    ``overlap_refresh_after_s`` reads the cached prefix of a request that waited
+    this long in the router queue again as it leaves, as a live router does after
+    ``DYN_ROUTER_OVERLAP_REFRESH_AFTER_SECS``. ``None`` keeps what it was when the
+    request arrived.
+
+    ``handoff_latency_ms`` is a fixed time that every prefill-to-decode hand-off
+    takes on top of its size-based transfer.
+
+    All but the last need ``router_mode="kv_router"``.
     """
     ...
 

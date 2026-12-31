@@ -1,0 +1,8 @@
+{"t": 60, "session": "cp000000000000:made-up:session:root", "family": "cp000000000000:made-up:session:root", "tier": "gold", "event": "seat", "why": "admit", "waited_s": 0.0, "let_in_t": 60}
+{"t": 65, "session": "cp000001000000:made-up:session:root", "family": "cp000001000000:made-up:session:root", "tier": "silver", "event": "seat", "why": "admit", "waited_s": 0.0, "let_in_t": 65}
+{"t": 75, "session": "cp000000000000:made-up:session:helper", "family": "cp000000000000:made-up:session:root", "tier": "gold", "event": "seat", "why": "parent", "waited_s": 0.0, "let_in_t": 75}
+{"t": 120, "session": "cp000001000000:made-up:session:root", "family": "cp000001000000:made-up:session:root", "tier": "silver", "event": "unseat", "why": "cycle", "seated_s": 55.0, "turns": 2}
+{"t": 250, "session": "cp000002000000:made-up:session:root", "family": "cp000002000000:made-up:session:root", "tier": "silver", "event": "seat", "why": "admit", "waited_s": 60.0, "let_in_t": 250}
+{"t": 299, "session": "cp000005000000:made-up:session:root", "family": "cp000005000000:made-up:session:root", "tier": "bronze", "event": "seat", "why": "admit", "waited_s": 229.0, "let_in_t": 299}
+{"t": 400, "session": "cp000004000000:made-up:session:root", "family": "cp000004000000:made-up:session:root", "tier": "silver", "event": "seat", "why": "admit", "waited_s": 200.0, "let_in_t": 400}
+{"t": 429, "session": "cp000001000000:made-up:session:root", "family": "cp000001000000:made-up:session:root", "tier": "silver", "event": "seat", "why": "admit", "waited_s": 304.0, "let_in_t": 429}

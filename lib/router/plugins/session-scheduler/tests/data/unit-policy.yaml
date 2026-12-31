@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# The policy the unit tests run on: 8 s / 40 ms, no shared pool, no early refusal. Not a policy to
+# deploy; see policies/ for those.
+policy_classes:
+  - name: standard
+    queue_policy: edf
+    quantum: 4
+    slo_ttft_ms: 8000
+    slo_itl_ms: 40
+  - name: best_effort
+    queue_policy: edf
+    quantum: 1
+    slo_itl_ms: 200
+default_policy_class: standard
+
+request_classifier:
+  type: session-scheduler
+  parameters:
+    tier_order: [gold, silver, bronze]
+    tiers:
+      gold:   {on_time: 0.9, when_full: protect, max_wait_s: 600}
+      silver: {on_time: 0.7, when_full: cycle, max_wait_s: 600}
+      bronze: {class: best_effort, when_full: share, max_wait_s: 3600}
+    engine_and_cache: {budget_tokens: 8192, long_prefill_tokens: 1024, adaptive: true}
+    advanced:
+      rate_thresholds: {standard: 0.75}
+      rotation_admission_tiers: []
+      admit_below: 0.8
+    speed_table:
+      prefill_tokens: [0.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0, 32768.0]
+      prefill_s: [0.028151, 0.031279, 0.038151, 0.044097, 0.053791, 0.07592, 0.100301, 0.162999, 0.346389, 0.612054, 1.19294]
+      prefix_weight: 0.0124
+      decode_batch: [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0]
+      decode_context: [1024.0, 4096.0, 16384.0, 32768.0, 65536.0, 131072.0, 262144.0, 524288.0, 1048576.0]
+      decode_s: [
+        0.010239, 0.01015, 0.010159, 0.010215, 0.010608, 0.010579, 0.010586, 0.010673, 0.010882,
+        0.010753, 0.0107, 0.010682, 0.01074, 0.010834, 0.010931, 0.011065, 0.011289, 0.011723,
+        0.011924, 0.011823, 0.011875, 0.011863, 0.012112, 0.012204, 0.012414, 0.01285, 0.013719,
+        0.014776, 0.014703, 0.014833, 0.014892, 0.015013, 0.015235, 0.015671, 0.016534, 0.018255,
+        0.019407, 0.019506, 0.019502, 0.019627, 0.019841, 0.020275, 0.02114, 0.022864, 0.022864,
+        0.023995, 0.024149, 0.024264, 0.024442, 0.024849, 0.025709, 0.027431, 0.027431, 0.027431,
+        0.029734, 0.030034, 0.030366, 0.030822, 0.031692, 0.033407, 0.033407, 0.033407, 0.033407,
+        0.036351, 0.037014, 0.037817, 0.038656, 0.038656, 0.038656, 0.038656, 0.038656, 0.038656,
+        0.04251, 0.044249, 0.04479, 0.04479, 0.04479, 0.04479, 0.04479, 0.04479, 0.04479
+      ]

@@ -11,6 +11,7 @@
 *.[Tt][Gg][Zz]      binary
 *.[Gg][Zz]          binary
 *.mp4               binary
+*.parquet           binary
 *.woff2             binary -eol
 
 # Exclude test data files from linguist language detection

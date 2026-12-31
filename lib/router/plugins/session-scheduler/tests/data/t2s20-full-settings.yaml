@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Every setting the 2 s / 20 ms policy ran with when it was tuned, written out, without the step
+# table. The short policy file must resolve to these.
+default_class: standard
+admission:
+  identity: {default_tier: bronze}
+  tenant_tiers:
+    gold: {kv_reserve: 0.3, floor_seats: 2}
+    silver: {floor_seats: 1}
+    bronze: {gate_share: 0.25}
+  targets:
+    gold: {standard: 0.9}
+    silver: {standard: 0.7}
+  checks:
+    kv_aware:
+      hot_share: 0.9
+      total_headroom: 0.95
+      shared_pool: {capacity_tokens: 610000000, load_tokens_per_s: 50000}
+    compute_budget:
+      queue_model: {budget_tokens: 65536, long_prefill_tokens: 8192, adaptive: false}
+      decode_headroom: 0.9
+      rate_rule:
+        thresholds: {standard: 0.95, best_effort: 0.85}
+  rotation_admission:
+    tiers:
+      silver: {max_cycle_wait_s: 180}
+    admit_below: 0.9
+  fairness:
+    tier_order: [gold, silver, bronze]
+    within_tier:
+      gold: {preset: protect}
+      silver: {preset: cycle, cycle_stops: 8, max_wait_between_turns_s: 180, min_seat_s: 120}
+      bronze: {preset: share}
+    wait_limit_s: {gold: 180, silver: 180, bronze: 3600}
+    batch_yield:
+      class: best_effort
+      watch: [standard]
+  sessions: {idle_end_s: 86400}

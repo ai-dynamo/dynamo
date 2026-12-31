@@ -388,9 +388,8 @@ the Python replay API. Both use the existing offline replay
 path for every trace format, including ordinary Dynamo, Mooncake, and
 Mooncake-delta traces. No connector configuration is required.
 
-For AgentX graphs, G2 requires vLLM, one aggregated worker or one prefill plus
-one decode worker, attention DP=1 on every role, static worker pools, and no
-speculative decoding (`engine.aic_nextn` and
+For AgentX graphs, G2 requires vLLM, attention DP=1 on every role, static worker
+pools, and no speculative decoding (`engine.aic_nextn` and
 `engine.timing_model.config.speculation` unset,
 `engine.decode_speedup_ratio=1.0`). Tensor parallelism may exceed one. These AgentX limits
 also apply when a Dynamo trace contains agent context but `agentic_lanes` is
@@ -429,6 +428,32 @@ G1 hits, completed G2 restores, and P/D admission. HBM-only reports may omit the
 host field. `g2_domains` reports shared capacity. This support is
 `functional_only`; it does not establish performance equivalence with a
 hardware offload recipe.
+
+### Request classifiers and closed-loop users
+
+Offline KV-router replay runs the `request_classifier` of a router policy file, with its dispatch
+gate and ticks, on simulated time. A classifier that declares prompt or output tokens gets them: the
+prompt's token IDs, and one output token for each decode pass of the reply. The simulated engines
+write no text, so each output token ID is 0. Only the count means something. Multimodal tokens are not
+simulated: a classifier that declares them runs, gets none, and no warning says so. Replay rejects
+`conversation_affinity` together with a classifier. Online replay supports no request classifier.
+
+This needs an AISimulate with the closed-loop users client, wake-ups and engine passes. No published
+version has them yet. Until one does, build Dynamo with the AISimulate revision that `Cargo.toml` names.
+
+`dynamo.replay.api.run_traffic_replay` takes these settings for such a replay, and
+`DynamoReplayRunnerFactory` takes the first three:
+
+| Setting | Meaning |
+|---------|---------|
+| `users_schedule` | Path of a users schedule (`schedule.json`) of AISimulate's closed-loop client. It replaces the workload. A user sends a request that the router refuses again after 2 s, then after twice the last wait up to 30 s, until the schedule's horizon. Without a schedule, a refused request ends as rejected. |
+| `refusal_log_path` | File for one JSON line per offer, refusal and retry of a request. |
+| `overlap_refresh_after_s` | Read the cached prefix of a request again as it leaves the router queue, if it waited at least this long. A live router does this after 10 s. The default keeps the prefix read at arrival. |
+| `handoff_latency_ms` | Fixed time that every prefill-to-decode hand-off takes on top of its size-based transfer. The runner factory reads it from the prefill engine's `kv_transfer_latency_ms`. |
+
+Set `shared_cache_type` of the router to `vllm_mooncake` to route on a `cluster_shared` host tier as
+a live router does on a Mooncake pool: its blocks count for every worker, not for the one that
+stored them.
 
 ## Engine and Adapter Rules
 

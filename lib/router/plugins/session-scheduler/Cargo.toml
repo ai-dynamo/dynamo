@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "dynamo-session-scheduler"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Session scheduler: a router request classifier, dispatch gate and decode picker that seats agent sessions by tenant tier"
+
+[dependencies]
+ahash = "0.8"
+async-trait.workspace = true
+dynamo-error = { workspace = true }
+dynamo-kv-router = { workspace = true }
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml = "0.9.34"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+dynamo-admission = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }

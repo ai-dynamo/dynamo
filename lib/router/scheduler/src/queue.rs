@@ -292,9 +292,8 @@ impl QueueEligibility {
         }
         if self.exclusive
             && let Some(target) = affinity_target
-            && eligibility.affinity_target_is_eligible(&workers, target)
         {
-            eligibility = eligibility.with_affinity_target(target);
+            eligibility = eligibility.with_eligible_affinity_target(&workers, target);
         }
         handle(
             &workers,

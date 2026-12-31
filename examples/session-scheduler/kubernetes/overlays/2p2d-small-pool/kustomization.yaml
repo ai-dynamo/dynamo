@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Case C: 2 prefill and 2 decode workers. The shared KV pool is kept very small, about
+# 170 GB, to test the scheduler when KV is short. Do not copy this size.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../base
+components:
+- ../../../../../recipes/kustomize/components/dynamo-openapi
+- ../../components/gke-rdma
+patches:
+- path: patch-dgd.yaml
+configMapGenerator:
+- name: session-scheduler-prefill
+  behavior: merge
+  files:
+  - mooncake.json
+- name: session-scheduler-policy
+  behavior: merge
+  files:
+  - policy.yaml
+generatorOptions:
+  disableNameSuffixHash: true
+images:
+- name: dynamo-session-scheduler
+  newName: my-registry/dynamo-session-scheduler
+  newTag: my-tag
+sortOptions:
+  order: fifo

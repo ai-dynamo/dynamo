@@ -1,0 +1,1540 @@
+{
+  "_copyright": "SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. SPDX-License-Identifier: Apache-2.0",
+  "made_with": "run_suite.py, and then check_expected.py --update, on 2026-12-31",
+  "build": {
+    "scheduler": "a development build with the scheduler code of this version",
+    "aisimulate": "commit c3a377dfa of https://github.com/callanjfox/aisim"
+  },
+  "seeds": [
+    53,
+    59
+  ],
+  "weights": {
+    "gold": 2,
+    "silver": 1,
+    "bronze": 0.5
+  },
+  "fields": {
+    "minutes": "Minutes of the run that are scored. The figures under whole_run are for the whole run instead",
+    "offered_turns": "Share of all turns that met the targets, timed from when they were first sent. Refused turns are in it",
+    "admitted_turns": "The same for users who have a seat, timed from when they got it or later. The goals are for this one: gold 0.90, silver 0.70",
+    "turns_owed": "Turns that users would have sent by then on a system without waits. The shares above do not hold them",
+    "new_users": "Users that first came in the scored minutes",
+    "refused_at_first": "New users that got a 429 before their first seat",
+    "never_let_in": "New users that never got a seat",
+    "wait_from_first_try_s": "Seconds from a new user's first try to its seat: median, p90 and longest. Users that never got a seat are left out",
+    "longest_in_line_s": "Longest time in line before a seat, the first one or a later one. The time in which a user is refused does not count",
+    "longest_in_line_x_limit": "The same as a multiple of the wait limit. 1.0 is the promise",
+    "seated_over_1_1x_limit": "Times that a user got a seat later than 1.1 times the limit",
+    "refused_after_served": "Users that were refused after they had been served",
+    "weighted_on_time_tokens_s": "Output tokens a second of turns that met their targets, weighted by tier as under weights",
+    "weighted_all_tokens_s": "The same for all turns, met or not",
+    "all_tokens_s": "Output tokens a second, each counted once"
+  },
+  "cells": {
+    "b-s53": {
+      "minutes": "15-75",
+      "tiers": {
+        "gold": {
+          "on_time": {
+            "users": 206,
+            "turns_sent": 9898,
+            "offered_turns": 0.993,
+            "admitted_turns": 0.995,
+            "turns_owed": 0,
+            "all_tokens_s": 2876.005
+          },
+          "promises": {
+            "new_users": 106,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              2.17,
+              13.078
+            ],
+            "whole_run": {
+              "new_users": 294,
+              "never_let_in": 0,
+              "longest_in_line_s": 13.078,
+              "longest_in_line_x_limit": 0.073,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "silver": {
+          "on_time": {
+            "users": 1558,
+            "turns_sent": 65849,
+            "offered_turns": 0.923,
+            "admitted_turns": 0.935,
+            "turns_owed": 9582,
+            "all_tokens_s": 19318.804
+          },
+          "promises": {
+            "new_users": 749,
+            "refused_at_first": 722,
+            "never_let_in": 29,
+            "wait_from_first_try_s": [
+              512.404,
+              1904.319,
+              4239.53
+            ],
+            "whole_run": {
+              "new_users": 2193,
+              "never_let_in": 220,
+              "longest_in_line_s": 217.164,
+              "longest_in_line_x_limit": 1.206,
+              "seated_over_1_1x_limit": 47,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "bronze": {
+          "on_time": {
+            "users": 244,
+            "turns_sent": 4692,
+            "offered_turns": 1.0,
+            "admitted_turns": 1.0,
+            "turns_owed": 11774,
+            "all_tokens_s": 1221.116
+          },
+          "promises": {
+            "new_users": 34,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              166.0,
+              317.653,
+              518.041
+            ],
+            "whole_run": {
+              "new_users": 285,
+              "never_let_in": 2,
+              "longest_in_line_s": 1624.549,
+              "longest_in_line_x_limit": 0.451,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        }
+      },
+      "output": {
+        "all_tokens_s": 23415.926,
+        "weighted_all_tokens_s": 25681.372,
+        "weighted_on_time_tokens_s": 24442.584
+      }
+    },
+    "b-s59": {
+      "minutes": "15-75",
+      "tiers": {
+        "gold": {
+          "on_time": {
+            "users": 211,
+            "turns_sent": 9899,
+            "offered_turns": 0.994,
+            "admitted_turns": 0.995,
+            "turns_owed": 0,
+            "all_tokens_s": 2754.406
+          },
+          "promises": {
+            "new_users": 108,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              1.431,
+              7.347
+            ],
+            "whole_run": {
+              "new_users": 299,
+              "never_let_in": 0,
+              "longest_in_line_s": 14.164,
+              "longest_in_line_x_limit": 0.079,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "silver": {
+          "on_time": {
+            "users": 1523,
+            "turns_sent": 71367,
+            "offered_turns": 0.941,
+            "admitted_turns": 0.952,
+            "turns_owed": 15589,
+            "all_tokens_s": 19166.365
+          },
+          "promises": {
+            "new_users": 720,
+            "refused_at_first": 700,
+            "never_let_in": 23,
+            "wait_from_first_try_s": [
+              755.128,
+              2909.764,
+              5174.033
+            ],
+            "whole_run": {
+              "new_users": 2201,
+              "never_let_in": 212,
+              "longest_in_line_s": 296.794,
+              "longest_in_line_x_limit": 1.649,
+              "seated_over_1_1x_limit": 182,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "bronze": {
+          "on_time": {
+            "users": 251,
+            "turns_sent": 5572,
+            "offered_turns": 1.0,
+            "admitted_turns": 1.0,
+            "turns_owed": 10790,
+            "all_tokens_s": 1498.696
+          },
+          "promises": {
+            "new_users": 38,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              83.692,
+              174.094,
+              269.517
+            ],
+            "whole_run": {
+              "new_users": 281,
+              "never_let_in": 3,
+              "longest_in_line_s": 1600.482,
+              "longest_in_line_x_limit": 0.445,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        }
+      },
+      "output": {
+        "all_tokens_s": 23419.466,
+        "weighted_all_tokens_s": 25424.524,
+        "weighted_on_time_tokens_s": 24351.152
+      }
+    },
+    "a-s53": {
+      "minutes": "15-75",
+      "tiers": {
+        "gold": {
+          "on_time": {
+            "users": 53,
+            "turns_sent": 2554,
+            "offered_turns": 0.986,
+            "admitted_turns": 0.986,
+            "turns_owed": 0,
+            "all_tokens_s": 792.221
+          },
+          "promises": {
+            "new_users": 28,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "whole_run": {
+              "new_users": 79,
+              "never_let_in": 0,
+              "longest_in_line_s": 1.901,
+              "longest_in_line_x_limit": 0.011,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "silver": {
+          "on_time": {
+            "users": 452,
+            "turns_sent": 20313,
+            "offered_turns": 0.986,
+            "admitted_turns": 0.986,
+            "turns_owed": 0,
+            "all_tokens_s": 6089.378
+          },
+          "promises": {
+            "new_users": 245,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              0.0,
+              13.486
+            ],
+            "whole_run": {
+              "new_users": 649,
+              "never_let_in": 0,
+              "longest_in_line_s": 13.486,
+              "longest_in_line_x_limit": 0.075,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "bronze": {
+          "on_time": {
+            "users": 1779,
+            "turns_sent": 71109,
+            "offered_turns": 1.0,
+            "admitted_turns": 1.0,
+            "turns_owed": 44667,
+            "all_tokens_s": 18943.42
+          },
+          "promises": {
+            "new_users": 416,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              552.482,
+              1093.957,
+              1952.349
+            ],
+            "whole_run": {
+              "new_users": 2312,
+              "never_let_in": 0,
+              "longest_in_line_s": 2514.01,
+              "longest_in_line_x_limit": 0.698,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        }
+      },
+      "output": {
+        "all_tokens_s": 25825.019,
+        "weighted_all_tokens_s": 17145.53,
+        "weighted_on_time_tokens_s": 16943.155
+      }
+    },
+    "a-s59": {
+      "minutes": "15-75",
+      "tiers": {
+        "gold": {
+          "on_time": {
+            "users": 55,
+            "turns_sent": 2514,
+            "offered_turns": 0.988,
+            "admitted_turns": 0.988,
+            "turns_owed": 0,
+            "all_tokens_s": 554.769
+          },
+          "promises": {
+            "new_users": 28,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              0.0,
+              11.46
+            ],
+            "whole_run": {
+              "new_users": 83,
+              "never_let_in": 0,
+              "longest_in_line_s": 11.46,
+              "longest_in_line_x_limit": 0.064,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "silver": {
+          "on_time": {
+            "users": 434,
+            "turns_sent": 19983,
+            "offered_turns": 0.987,
+            "admitted_turns": 0.987,
+            "turns_owed": 0,
+            "all_tokens_s": 5675.504
+          },
+          "promises": {
+            "new_users": 220,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              0.0,
+              3.595
+            ],
+            "whole_run": {
+              "new_users": 628,
+              "never_let_in": 0,
+              "longest_in_line_s": 7.13,
+              "longest_in_line_x_limit": 0.04,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "bronze": {
+          "on_time": {
+            "users": 1860,
+            "turns_sent": 69232,
+            "offered_turns": 1.0,
+            "admitted_turns": 1.0,
+            "turns_owed": 35581,
+            "all_tokens_s": 19517.79
+          },
+          "promises": {
+            "new_users": 489,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              192.385,
+              962.18,
+              1912.965
+            ],
+            "whole_run": {
+              "new_users": 2403,
+              "never_let_in": 1,
+              "longest_in_line_s": 2535.744,
+              "longest_in_line_x_limit": 0.704,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        }
+      },
+      "output": {
+        "all_tokens_s": 25748.063,
+        "weighted_all_tokens_s": 16543.938,
+        "weighted_on_time_tokens_s": 16389.561
+      }
+    },
+    "b-wait600-s53": {
+      "minutes": "15-75",
+      "tiers": {
+        "gold": {
+          "on_time": {
+            "users": 206,
+            "turns_sent": 9894,
+            "offered_turns": 0.989,
+            "admitted_turns": 0.991,
+            "turns_owed": 0,
+            "all_tokens_s": 2879.074
+          },
+          "promises": {
+            "new_users": 106,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              1.823,
+              13.29
+            ],
+            "whole_run": {
+              "new_users": 294,
+              "never_let_in": 0,
+              "longest_in_line_s": 13.744,
+              "longest_in_line_x_limit": 0.076,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "silver": {
+          "on_time": {
+            "users": 1568,
+            "turns_sent": 65172,
+            "offered_turns": 0.925,
+            "admitted_turns": 0.937,
+            "turns_owed": 8879,
+            "all_tokens_s": 19281.595
+          },
+          "promises": {
+            "new_users": 746,
+            "refused_at_first": 636,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              639.198,
+              1415.21,
+              3023.912
+            ],
+            "whole_run": {
+              "new_users": 2206,
+              "never_let_in": 210,
+              "longest_in_line_s": 641.619,
+              "longest_in_line_x_limit": 1.069,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "bronze": {
+          "on_time": {
+            "users": 247,
+            "turns_sent": 5079,
+            "offered_turns": 1.0,
+            "admitted_turns": 1.0,
+            "turns_owed": 11340,
+            "all_tokens_s": 1310.674
+          },
+          "promises": {
+            "new_users": 38,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              126.334,
+              294.876,
+              521.862
+            ],
+            "whole_run": {
+              "new_users": 290,
+              "never_let_in": 1,
+              "longest_in_line_s": 1646.375,
+              "longest_in_line_x_limit": 0.457,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        }
+      },
+      "output": {
+        "all_tokens_s": 23471.343,
+        "weighted_all_tokens_s": 25695.08,
+        "weighted_on_time_tokens_s": 24385.247
+      }
+    },
+    "b-wait600-s59": {
+      "minutes": "15-75",
+      "tiers": {
+        "gold": {
+          "on_time": {
+            "users": 211,
+            "turns_sent": 9895,
+            "offered_turns": 0.991,
+            "admitted_turns": 0.992,
+            "turns_owed": 0,
+            "all_tokens_s": 2754.879
+          },
+          "promises": {
+            "new_users": 108,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              2.124,
+              12.104
+            ],
+            "whole_run": {
+              "new_users": 299,
+              "never_let_in": 0,
+              "longest_in_line_s": 18.991,
+              "longest_in_line_x_limit": 0.106,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "silver": {
+          "on_time": {
+            "users": 1547,
+            "turns_sent": 71237,
+            "offered_turns": 0.894,
+            "admitted_turns": 0.904,
+            "turns_owed": 14133,
+            "all_tokens_s": 19290.038
+          },
+          "promises": {
+            "new_users": 720,
+            "refused_at_first": 645,
+            "never_let_in": 3,
+            "wait_from_first_try_s": [
+              795.474,
+              2732.699,
+              5516.679
+            ],
+            "whole_run": {
+              "new_users": 2182,
+              "never_let_in": 201,
+              "longest_in_line_s": 640.141,
+              "longest_in_line_x_limit": 1.067,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "bronze": {
+          "on_time": {
+            "users": 249,
+            "turns_sent": 5316,
+            "offered_turns": 1.0,
+            "admitted_turns": 1.0,
+            "turns_owed": 10813,
+            "all_tokens_s": 1442.14
+          },
+          "promises": {
+            "new_users": 36,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              35.228,
+              682.741,
+              878.348
+            ],
+            "whole_run": {
+              "new_users": 282,
+              "never_let_in": 2,
+              "longest_in_line_s": 1740.947,
+              "longest_in_line_x_limit": 0.484,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        }
+      },
+      "output": {
+        "all_tokens_s": 23487.057,
+        "weighted_all_tokens_s": 25520.866,
+        "weighted_on_time_tokens_s": 23618.648
+      }
+    },
+    "burst-silver-30-s53": {
+      "minutes": "15-75",
+      "tiers": {
+        "gold": {
+          "on_time": {
+            "users": 53,
+            "turns_sent": 2542,
+            "offered_turns": 0.982,
+            "admitted_turns": 0.982,
+            "turns_owed": 0,
+            "all_tokens_s": 789.651
+          },
+          "promises": {
+            "new_users": 28,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "whole_run": {
+              "new_users": 78,
+              "never_let_in": 0,
+              "longest_in_line_s": 0.874,
+              "longest_in_line_x_limit": 0.005,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "silver": {
+          "on_time": {
+            "users": 638,
+            "turns_sent": 36002,
+            "offered_turns": 0.971,
+            "admitted_turns": 0.976,
+            "turns_owed": 0,
+            "all_tokens_s": 9871.708
+          },
+          "promises": {
+            "new_users": 430,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              1.387,
+              21.739,
+              26.205
+            ],
+            "whole_run": {
+              "new_users": 795,
+              "never_let_in": 0,
+              "longest_in_line_s": 26.205,
+              "longest_in_line_x_limit": 0.146,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "bronze": {
+          "on_time": {
+            "users": 1697,
+            "turns_sent": 53582,
+            "offered_turns": 1.0,
+            "admitted_turns": 1.0,
+            "turns_owed": 61324,
+            "all_tokens_s": 14093.599
+          },
+          "promises": {
+            "new_users": 337,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              73.463,
+              967.361,
+              1609.06
+            ],
+            "whole_run": {
+              "new_users": 2167,
+              "never_let_in": 0,
+              "longest_in_line_s": 2322.302,
+              "longest_in_line_x_limit": 0.645,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        }
+      },
+      "output": {
+        "all_tokens_s": 24754.958,
+        "weighted_all_tokens_s": 18497.81,
+        "weighted_on_time_tokens_s": 18178.13
+      }
+    },
+    "burst-silver-30-s59": {
+      "minutes": "15-75",
+      "tiers": {
+        "gold": {
+          "on_time": {
+            "users": 55,
+            "turns_sent": 2498,
+            "offered_turns": 0.984,
+            "admitted_turns": 0.984,
+            "turns_owed": 0,
+            "all_tokens_s": 555.756
+          },
+          "promises": {
+            "new_users": 28,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              0.0,
+              4.838
+            ],
+            "whole_run": {
+              "new_users": 83,
+              "never_let_in": 0,
+              "longest_in_line_s": 4.838,
+              "longest_in_line_x_limit": 0.027,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "silver": {
+          "on_time": {
+            "users": 641,
+            "turns_sent": 36973,
+            "offered_turns": 0.962,
+            "admitted_turns": 0.967,
+            "turns_owed": 0,
+            "all_tokens_s": 10517.161
+          },
+          "promises": {
+            "new_users": 421,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.417,
+              31.823,
+              105.423
+            ],
+            "whole_run": {
+              "new_users": 815,
+              "never_let_in": 0,
+              "longest_in_line_s": 105.423,
+              "longest_in_line_x_limit": 0.586,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "bronze": {
+          "on_time": {
+            "users": 1722,
+            "turns_sent": 47227,
+            "offered_turns": 1.0,
+            "admitted_turns": 1.0,
+            "turns_owed": 57609,
+            "all_tokens_s": 13176.46
+          },
+          "promises": {
+            "new_users": 351,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              66.084,
+              854.585,
+              1623.997
+            ],
+            "whole_run": {
+              "new_users": 2209,
+              "never_let_in": 0,
+              "longest_in_line_s": 2754.262,
+              "longest_in_line_x_limit": 0.765,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        }
+      },
+      "output": {
+        "all_tokens_s": 24249.377,
+        "weighted_all_tokens_s": 18216.903,
+        "weighted_on_time_tokens_s": 17803.584
+      }
+    },
+    "c-s53": {
+      "minutes": "15-75",
+      "tiers": {
+        "gold": {
+          "on_time": {
+            "users": 53,
+            "turns_sent": 2629,
+            "offered_turns": 0.967,
+            "admitted_turns": 0.967,
+            "turns_owed": 0,
+            "all_tokens_s": 824.712
+          },
+          "promises": {
+            "new_users": 28,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              0.0,
+              3.226
+            ],
+            "whole_run": {
+              "new_users": 79,
+              "never_let_in": 0,
+              "longest_in_line_s": 3.226,
+              "longest_in_line_x_limit": 0.018,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "silver": {
+          "on_time": {
+            "users": 456,
+            "turns_sent": 20834,
+            "offered_turns": 0.969,
+            "admitted_turns": 0.97,
+            "turns_owed": 0,
+            "all_tokens_s": 6244.53
+          },
+          "promises": {
+            "new_users": 249,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              0.0,
+              4.672
+            ],
+            "whole_run": {
+              "new_users": 654,
+              "never_let_in": 0,
+              "longest_in_line_s": 23.118,
+              "longest_in_line_x_limit": 0.128,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "bronze": {
+          "on_time": {
+            "users": 1782,
+            "turns_sent": 64891,
+            "offered_turns": 1.0,
+            "admitted_turns": 1.0,
+            "turns_owed": 51220,
+            "all_tokens_s": 17452.251
+          },
+          "promises": {
+            "new_users": 419,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              2374.278,
+              2667.588,
+              3210.722
+            ],
+            "whole_run": {
+              "new_users": 2214,
+              "never_let_in": 312,
+              "longest_in_line_s": 4527.122,
+              "longest_in_line_x_limit": 1.258,
+              "seated_over_1_1x_limit": 11,
+              "refused_after_served": 0
+            }
+          }
+        }
+      },
+      "output": {
+        "all_tokens_s": 24521.492,
+        "weighted_all_tokens_s": 16620.079,
+        "weighted_on_time_tokens_s": 16174.274
+      }
+    },
+    "c-s59": {
+      "minutes": "15-75",
+      "tiers": {
+        "gold": {
+          "on_time": {
+            "users": 56,
+            "turns_sent": 2556,
+            "offered_turns": 0.98,
+            "admitted_turns": 0.98,
+            "turns_owed": 0,
+            "all_tokens_s": 577.412
+          },
+          "promises": {
+            "new_users": 29,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              0.0,
+              0.24
+            ],
+            "whole_run": {
+              "new_users": 83,
+              "never_let_in": 0,
+              "longest_in_line_s": 4.071,
+              "longest_in_line_x_limit": 0.023,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "silver": {
+          "on_time": {
+            "users": 438,
+            "turns_sent": 20477,
+            "offered_turns": 0.976,
+            "admitted_turns": 0.976,
+            "turns_owed": 0,
+            "all_tokens_s": 5843.499
+          },
+          "promises": {
+            "new_users": 224,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              0.0,
+              4.759
+            ],
+            "whole_run": {
+              "new_users": 634,
+              "never_let_in": 0,
+              "longest_in_line_s": 11.969,
+              "longest_in_line_x_limit": 0.066,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "bronze": {
+          "on_time": {
+            "users": 1836,
+            "turns_sent": 61944,
+            "offered_turns": 1.0,
+            "admitted_turns": 1.0,
+            "turns_owed": 43697,
+            "all_tokens_s": 17703.649
+          },
+          "promises": {
+            "new_users": 466,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              2351.195,
+              2445.254,
+              2840.165
+            ],
+            "whole_run": {
+              "new_users": 2279,
+              "never_let_in": 349,
+              "longest_in_line_s": 4341.445,
+              "longest_in_line_x_limit": 1.206,
+              "seated_over_1_1x_limit": 6,
+              "refused_after_served": 0
+            }
+          }
+        }
+      },
+      "output": {
+        "all_tokens_s": 24124.56,
+        "weighted_all_tokens_s": 15850.147,
+        "weighted_on_time_tokens_s": 15513.144
+      }
+    },
+    "leaves-s53": {
+      "minutes": "15-60",
+      "tiers": {
+        "gold": {
+          "on_time": {
+            "users": 170,
+            "turns_sent": 6864,
+            "offered_turns": 0.993,
+            "admitted_turns": 0.994,
+            "turns_owed": 515,
+            "all_tokens_s": 2660.18
+          },
+          "promises": {
+            "new_users": 75,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              1.44,
+              6.679
+            ],
+            "whole_run": {
+              "new_users": 287,
+              "never_let_in": 0,
+              "longest_in_line_s": 11.695,
+              "longest_in_line_x_limit": 0.065,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "silver": {
+          "on_time": {
+            "users": 1338,
+            "turns_sent": 50369,
+            "offered_turns": 0.951,
+            "admitted_turns": 0.962,
+            "turns_owed": 7583,
+            "all_tokens_s": 19453.209
+          },
+          "promises": {
+            "new_users": 559,
+            "refused_at_first": 524,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              355.927,
+              1416.014,
+              3848.143
+            ],
+            "whole_run": {
+              "new_users": 2202,
+              "never_let_in": 110,
+              "longest_in_line_s": 239.037,
+              "longest_in_line_x_limit": 1.328,
+              "seated_over_1_1x_limit": 50,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "bronze": {
+          "on_time": {
+            "users": 240,
+            "turns_sent": 4161,
+            "offered_turns": 1.0,
+            "admitted_turns": 1.0,
+            "turns_owed": 9278,
+            "all_tokens_s": 1459.313
+          },
+          "promises": {
+            "new_users": 30,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              215.853,
+              311.398,
+              342.639
+            ],
+            "whole_run": {
+              "new_users": 288,
+              "never_let_in": 0,
+              "longest_in_line_s": 1731.149,
+              "longest_in_line_x_limit": 0.481,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        }
+      },
+      "output": {
+        "all_tokens_s": 23572.702,
+        "weighted_all_tokens_s": 25503.226,
+        "weighted_on_time_tokens_s": 24675.127
+      }
+    },
+    "leaves-s59": {
+      "minutes": "15-60",
+      "tiers": {
+        "gold": {
+          "on_time": {
+            "users": 169,
+            "turns_sent": 6807,
+            "offered_turns": 0.994,
+            "admitted_turns": 0.995,
+            "turns_owed": 123,
+            "all_tokens_s": 2626.304
+          },
+          "promises": {
+            "new_users": 74,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              0.266,
+              4.79
+            ],
+            "whole_run": {
+              "new_users": 296,
+              "never_let_in": 0,
+              "longest_in_line_s": 8.408,
+              "longest_in_line_x_limit": 0.047,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "silver": {
+          "on_time": {
+            "users": 1306,
+            "turns_sent": 54496,
+            "offered_turns": 0.961,
+            "admitted_turns": 0.971,
+            "turns_owed": 11333,
+            "all_tokens_s": 19218.623
+          },
+          "promises": {
+            "new_users": 536,
+            "refused_at_first": 511,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              473.152,
+              1989.192,
+              5354.877
+            ],
+            "whole_run": {
+              "new_users": 2188,
+              "never_let_in": 99,
+              "longest_in_line_s": 238.019,
+              "longest_in_line_x_limit": 1.322,
+              "seated_over_1_1x_limit": 71,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "bronze": {
+          "on_time": {
+            "users": 240,
+            "turns_sent": 4844,
+            "offered_turns": 1.0,
+            "admitted_turns": 1.0,
+            "turns_owed": 8610,
+            "all_tokens_s": 1721.956
+          },
+          "promises": {
+            "new_users": 28,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              82.207,
+              162.076,
+              227.171
+            ],
+            "whole_run": {
+              "new_users": 284,
+              "never_let_in": 2,
+              "longest_in_line_s": 1497.701,
+              "longest_in_line_x_limit": 0.416,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        }
+      },
+      "output": {
+        "all_tokens_s": 23566.882,
+        "weighted_all_tokens_s": 25332.208,
+        "weighted_on_time_tokens_s": 24523.533
+      }
+    },
+    "long-stay-1140-s53": {
+      "minutes": "30-105",
+      "tiers": {
+        "gold": {
+          "on_time": {
+            "users": 237,
+            "turns_sent": 11868,
+            "offered_turns": 0.994,
+            "admitted_turns": 0.996,
+            "turns_owed": 0,
+            "all_tokens_s": 2511.724
+          },
+          "promises": {
+            "new_users": 137,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              5.682,
+              62.278
+            ],
+            "whole_run": {
+              "new_users": 294,
+              "never_let_in": 0,
+              "longest_in_line_s": 62.278,
+              "longest_in_line_x_limit": 0.346,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "silver": {
+          "on_time": {
+            "users": 846,
+            "turns_sent": 62625,
+            "offered_turns": 0.904,
+            "admitted_turns": 0.904,
+            "turns_owed": 30385,
+            "all_tokens_s": 17588.056
+          },
+          "promises": {
+            "new_users": 0,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              null,
+              null,
+              null
+            ],
+            "whole_run": {
+              "new_users": 1140,
+              "never_let_in": 294,
+              "longest_in_line_s": 282.938,
+              "longest_in_line_x_limit": 1.572,
+              "seated_over_1_1x_limit": 172,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "bronze": {
+          "on_time": {
+            "users": 278,
+            "turns_sent": 6653,
+            "offered_turns": 1.0,
+            "admitted_turns": 1.0,
+            "turns_owed": 13479,
+            "all_tokens_s": 1378.65
+          },
+          "promises": {
+            "new_users": 68,
+            "refused_at_first": 0,
+            "never_let_in": 11,
+            "wait_from_first_try_s": [
+              31.228,
+              273.129,
+              575.718
+            ],
+            "whole_run": {
+              "new_users": 290,
+              "never_let_in": 15,
+              "longest_in_line_s": 1822.318,
+              "longest_in_line_x_limit": 0.506,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        }
+      },
+      "output": {
+        "all_tokens_s": 21478.429,
+        "weighted_all_tokens_s": 23300.829,
+        "weighted_on_time_tokens_s": 21490.323
+      }
+    },
+    "long-stay-1140-s59": {
+      "minutes": "30-105",
+      "tiers": {
+        "gold": {
+          "on_time": {
+            "users": 236,
+            "turns_sent": 12498,
+            "offered_turns": 0.994,
+            "admitted_turns": 0.997,
+            "turns_owed": 0,
+            "all_tokens_s": 2747.984
+          },
+          "promises": {
+            "new_users": 142,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              4.417,
+              43.031
+            ],
+            "whole_run": {
+              "new_users": 299,
+              "never_let_in": 0,
+              "longest_in_line_s": 43.032,
+              "longest_in_line_x_limit": 0.239,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "silver": {
+          "on_time": {
+            "users": 821,
+            "turns_sent": 61171,
+            "offered_turns": 0.922,
+            "admitted_turns": 0.922,
+            "turns_owed": 31661,
+            "all_tokens_s": 17442.175
+          },
+          "promises": {
+            "new_users": 0,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              null,
+              null,
+              null
+            ],
+            "whole_run": {
+              "new_users": 1140,
+              "never_let_in": 319,
+              "longest_in_line_s": 295.172,
+              "longest_in_line_x_limit": 1.64,
+              "seated_over_1_1x_limit": 112,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "bronze": {
+          "on_time": {
+            "users": 263,
+            "turns_sent": 6092,
+            "offered_turns": 1.0,
+            "admitted_turns": 1.0,
+            "turns_owed": 12965,
+            "all_tokens_s": 1326.699
+          },
+          "promises": {
+            "new_users": 49,
+            "refused_at_first": 0,
+            "never_let_in": 3,
+            "wait_from_first_try_s": [
+              102.748,
+              438.948,
+              536.961
+            ],
+            "whole_run": {
+              "new_users": 274,
+              "never_let_in": 9,
+              "longest_in_line_s": 2773.081,
+              "longest_in_line_x_limit": 0.77,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        }
+      },
+      "output": {
+        "all_tokens_s": 21516.858,
+        "weighted_all_tokens_s": 23601.493,
+        "weighted_on_time_tokens_s": 22058.757
+      }
+    },
+    "gold-near-limit-s53": {
+      "minutes": "15-60",
+      "tiers": {
+        "gold": {
+          "on_time": {
+            "users": 1088,
+            "turns_sent": 46559,
+            "offered_turns": 0.992,
+            "admitted_turns": 0.994,
+            "turns_owed": 45,
+            "all_tokens_s": 18130.288
+          },
+          "promises": {
+            "new_users": 456,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              5.762,
+              244.276
+            ],
+            "whole_run": {
+              "new_users": 1784,
+              "never_let_in": 1,
+              "longest_in_line_s": 420.803,
+              "longest_in_line_x_limit": 2.338,
+              "seated_over_1_1x_limit": 123,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "silver": {
+          "on_time": {
+            "users": 423,
+            "turns_sent": 10525,
+            "offered_turns": 0.883,
+            "admitted_turns": 0.899,
+            "turns_owed": 10184,
+            "all_tokens_s": 4132.231
+          },
+          "promises": {
+            "new_users": 180,
+            "refused_at_first": 179,
+            "never_let_in": 40,
+            "wait_from_first_try_s": [
+              2499.774,
+              3660.0,
+              4616.651
+            ],
+            "whole_run": {
+              "new_users": 702,
+              "never_let_in": 168,
+              "longest_in_line_s": 905.496,
+              "longest_in_line_x_limit": 5.031,
+              "seated_over_1_1x_limit": 450,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "bronze": {
+          "on_time": {
+            "users": 240,
+            "turns_sent": 3622,
+            "offered_turns": 1.0,
+            "admitted_turns": 1.0,
+            "turns_owed": 9460,
+            "all_tokens_s": 1283.002
+          },
+          "promises": {
+            "new_users": 30,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              137.957,
+              451.585,
+              548.225
+            ],
+            "whole_run": {
+              "new_users": 283,
+              "never_let_in": 0,
+              "longest_in_line_s": 1517.613,
+              "longest_in_line_x_limit": 0.422,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        }
+      },
+      "output": {
+        "all_tokens_s": 23545.521,
+        "weighted_all_tokens_s": 41034.308,
+        "weighted_on_time_tokens_s": 40166.148
+      }
+    },
+    "gold-near-limit-s59": {
+      "minutes": "15-60",
+      "tiers": {
+        "gold": {
+          "on_time": {
+            "users": 1084,
+            "turns_sent": 52548,
+            "offered_turns": 0.994,
+            "admitted_turns": 0.995,
+            "turns_owed": 18,
+            "all_tokens_s": 19485.908
+          },
+          "promises": {
+            "new_users": 467,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              0.0,
+              3.219,
+              54.22
+            ],
+            "whole_run": {
+              "new_users": 1845,
+              "never_let_in": 17,
+              "longest_in_line_s": 272.25,
+              "longest_in_line_x_limit": 1.512,
+              "seated_over_1_1x_limit": 143,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "silver": {
+          "on_time": {
+            "users": 323,
+            "turns_sent": 7192,
+            "offered_turns": 0.892,
+            "admitted_turns": 0.912,
+            "turns_owed": 14361,
+            "all_tokens_s": 2835.059
+          },
+          "promises": {
+            "new_users": 146,
+            "refused_at_first": 145,
+            "never_let_in": 58,
+            "wait_from_first_try_s": [
+              2082.605,
+              3671.51,
+              5444.32
+            ],
+            "whole_run": {
+              "new_users": 672,
+              "never_let_in": 256,
+              "longest_in_line_s": 719.388,
+              "longest_in_line_x_limit": 3.997,
+              "seated_over_1_1x_limit": 338,
+              "refused_after_served": 0
+            }
+          }
+        },
+        "bronze": {
+          "on_time": {
+            "users": 237,
+            "turns_sent": 3923,
+            "offered_turns": 1.0,
+            "admitted_turns": 1.0,
+            "turns_owed": 9253,
+            "all_tokens_s": 1351.533
+          },
+          "promises": {
+            "new_users": 25,
+            "refused_at_first": 0,
+            "never_let_in": 0,
+            "wait_from_first_try_s": [
+              145.143,
+              244.909,
+              351.253
+            ],
+            "whole_run": {
+              "new_users": 278,
+              "never_let_in": 2,
+              "longest_in_line_s": 1564.246,
+              "longest_in_line_x_limit": 0.435,
+              "seated_over_1_1x_limit": 0,
+              "refused_after_served": 0
+            }
+          }
+        }
+      },
+      "output": {
+        "all_tokens_s": 23672.5,
+        "weighted_all_tokens_s": 42482.641,
+        "weighted_on_time_tokens_s": 41836.716
+      }
+    }
+  }
+}

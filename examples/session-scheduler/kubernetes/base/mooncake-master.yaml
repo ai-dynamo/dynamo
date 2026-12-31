@@ -1,0 +1,67 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# The Mooncake master holds the metadata of the shared KV pool and publishes its KV
+# events. KV blocks never pass through it: they move between prefill workers over RDMA.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mooncake-master
+spec:
+  selector:
+    app: mooncake-master
+  ports:
+  - {name: rpc, port: 50051}
+  - {name: metadata, port: 8080}
+  - {name: kv-events, port: 19997}
+  - {name: metrics, port: 9003}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mooncake-master
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: mooncake-master
+  template:
+    metadata:
+      labels:
+        app: mooncake-master
+    spec:
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      tolerations:
+      - {key: kubernetes.io/arch, operator: Exists, effect: NoSchedule}
+      - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+      containers:
+      - name: main
+        image: dynamo-session-scheduler
+        command: [mooncake_master]
+        args:
+        - --rpc_port=50051
+        - --enable_http_metadata_server=true
+        - --http_metadata_server_host=0.0.0.0
+        - --http_metadata_server_port=8080
+        - --allocation_strategy=local_first
+        - --default_kv_lease_ttl=10000
+        - --eviction_high_watermark_ratio=0.90
+        - --eviction_ratio=0.05
+        - --enable_metric_reporting=true
+        - --metrics_port=9003
+        - --enable_kv_events=true
+        - --kv_events_backend_id=mooncake-master
+        - --kv_events_bind_endpoint=tcp://*:19997
+        - --kv_events_emit_object_key=true
+        - --kv_events_queue_capacity=0
+        - --kv_events_model_name=deepseek-ai/DeepSeek-V4.1-Flash-1214
+        - --kv_events_block_size=128
+        readinessProbe:
+          tcpSocket: {port: 50051}
+          periodSeconds: 5
+        resources:
+          requests: {cpu: "4", memory: 16Gi}
+          limits: {cpu: "16", memory: 64Gi}

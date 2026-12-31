@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# The parts of a policy that the scorer reads.
+policy_classes:
+  - {name: standard, slo_ttft_ms: 2000, slo_itl_ms: 20}
+  - {name: best_effort, slo_itl_ms: 100}
+default_policy_class: standard
+request_classifier:
+  type: session-scheduler
+  parameters:
+    tier_order: [gold, silver, bronze]
+    tiers:
+      gold:   {on_time: 0.9, when_full: protect, max_wait_s: 180}
+      silver: {on_time: 0.7, when_full: cycle, max_wait_s: 180, cycle_stops: 8, min_seat_s: 120}
+      bronze: {class: best_effort, when_full: share, max_wait_s: 3600}

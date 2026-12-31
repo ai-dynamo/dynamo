@@ -1,0 +1,35 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: session-scheduler
+spec:
+  components:
+  # Names every component and container so that the merge keeps their order.
+  - name: Frontend
+  - name: PrefillWorker
+    podTemplate:
+      metadata:
+        annotations: &annotations
+          networking.gke.io/default-interface: eth0
+          networking.gke.io/interfaces: '[{"interfaceName":"eth0","network":"default"},{"interfaceName":"eth1","network":"rdma-0"},{"interfaceName":"eth2","network":"rdma-1"},{"interfaceName":"eth3","network":"rdma-2"},{"interfaceName":"eth4","network":"rdma-3"}]'
+      spec:
+        containers:
+        - name: main
+          resources: &resources
+            limits:
+              networking.gke.io.networks/rdma-0: "1"
+              networking.gke.io.networks/rdma-1: "1"
+              networking.gke.io.networks/rdma-2: "1"
+              networking.gke.io.networks/rdma-3: "1"
+        - name: state-agent
+  - name: DecodeWorker
+    podTemplate:
+      metadata:
+        annotations: *annotations
+      spec:
+        containers:
+        - name: main
+          resources: *resources

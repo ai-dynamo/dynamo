@@ -359,6 +359,21 @@ impl<'a> RoutingEligibility<'a> {
         false
     }
 
+    /// Restricts selection to `target` while it is eligible, as the queue does for a selector
+    /// that keeps to its affinity target. Otherwise selection stays as it was. For a host that
+    /// selects outside the queue, such as offline replay.
+    pub fn with_eligible_affinity_target<C: WorkerConfigLike>(
+        self,
+        workers: &HashMap<WorkerId, C>,
+        target: WorkerAffinityTarget,
+    ) -> Self {
+        if self.affinity_target_is_eligible(workers, target) {
+            self.with_affinity_target(target)
+        } else {
+            self
+        }
+    }
+
     pub(crate) fn affinity_target_is_eligible<C: WorkerConfigLike>(
         &self,
         workers: &HashMap<WorkerId, C>,
@@ -862,6 +877,32 @@ mod tests {
             ranks,
             vec![WorkerWithDpRank::new(8, 4), WorkerWithDpRank::new(8, 5)]
         );
+    }
+
+    #[test]
+    fn an_affinity_target_restricts_selection_only_while_it_is_eligible() {
+        let served = TestWorkerConfig {
+            dp_start: 2,
+            dp_size: 2,
+            ..Default::default()
+        };
+        let workers = HashMap::from([(7, served), (8, TestWorkerConfig::default())]);
+        let constraints = RoutingConstraints::default();
+        let ranks = |target: WorkerAffinityTarget| {
+            let mut ranks = Vec::new();
+            RoutingEligibility::new(None, None, None, &constraints)
+                .with_eligible_affinity_target(&workers, target)
+                .for_each_eligible_worker_rank(&workers, |worker, _| ranks.push(worker));
+            ranks
+        };
+
+        assert_eq!(
+            ranks(WorkerAffinityTarget::new(7, Some(3))),
+            [WorkerWithDpRank::new(7, 3)]
+        );
+        // A rank that the worker does not serve, and an unknown worker.
+        assert_eq!(ranks(WorkerAffinityTarget::new(7, Some(9))).len(), 3);
+        assert_eq!(ranks(WorkerAffinityTarget::new(9, None)).len(), 3);
     }
 
     #[test]

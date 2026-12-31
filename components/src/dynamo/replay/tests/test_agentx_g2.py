@@ -414,7 +414,12 @@ def test_snapshot_warmup_waits_for_g2_and_retains_cache(tmp_path, run_replay, sc
     assert phases["lanes"][0]["warmup_completed"] == 10
     quiescent = max(row["quiescent_at_ms"] for row in phases["requests"])
     assert phases["profile_start_ms"] >= quiescent
-    if scope:
+    if scope == "cluster_shared":
+        # As with vLLM's Mooncake connector, the finished primer keeps all its GPU blocks
+        # until its D2H ends at 202 ms, so the ten other warmup passes run after it.
+        assert phases["profile_start_ms"] == pytest.approx(222)
+    elif scope:
+        # The ten other passes run beside the primer's D2H, which the barrier waits for.
         assert phases["profile_start_ms"] > quiescent
         assert phases["profile_start_ms"] == pytest.approx(202)
     assert all(row["agentic_phase"] == "profile" for row in warm["per_request"])

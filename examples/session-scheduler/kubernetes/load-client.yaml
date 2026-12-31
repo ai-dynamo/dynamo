@@ -1,0 +1,79 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Plays the users of a case against the frontend. docs/run-a-case-on-a-cluster.md has the steps.
+#
+# The pod installs the client, waits for the file /data/start, plays the schedule with four processes,
+# writes the file /data/done, and stays up so that you can copy the records.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: load-client
+spec:
+  accessModes: [ReadWriteOnce]
+  # Leave this out only if your cluster has a default class: `kubectl get storageclass` marks it.
+  # Without either, the volume stays Pending.
+  # storageClassName: <storage-class>
+  resources:
+    requests: {storage: 20Gi}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: load-client
+  labels: {app: load-client}
+spec:
+  restartPolicy: Never
+  # The taints of GB200 nodes. The client needs no GPU and runs on x86 or Arm.
+  tolerations:
+  - {key: kubernetes.io/arch, operator: Exists, effect: NoSchedule}
+  - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+  containers:
+  - name: main
+    image: python:3.12
+    workingDir: /data
+    command: [/bin/bash, -c]
+    args:
+    - |
+      set -e
+      python3 -m pip install --quiet "aiperf @ git+https://github.com/callanjfox/aiperf@$CLIENT_COMMIT"
+      echo "client installed, waiting for /data/start"
+      until [ -f start ]; do sleep 2; done
+      mkdir -p client
+      # Every process must have read the schedule by then.
+      START_AT=$(( ($(date +%s) + 180) * 1000 ))
+      pids=()
+      for i in 0 1 2 3; do
+        aiperf session-replay run schedule/schedule.json \
+          --url "$FRONTEND" --model "$MODEL" \
+          --hint-noise "$HINT_NOISE" \
+          --read-timeout-seconds 7200 \
+          --shard $i/4 --start-at $START_AT \
+          --output-prefix client/run.$i \
+          --metrics-port 940$i --metrics-policy policy.yaml --metrics-per-agent > client/run.$i.log 2>&1 &
+        pids+=($!)
+      done
+      failed=0
+      for pid in "${pids[@]}"; do wait $pid || failed=$((failed + 1)); done
+      echo "$failed of 4 processes failed" | tee done
+      exec sleep infinity
+    env:
+    # The session-scheduler branch.
+    - {name: CLIENT_COMMIT, value: c6bf23d7a3cfd38a5f331de17d82db382840a918}
+    - {name: FRONTEND, value: "http://session-scheduler-frontend:8000"}
+    - {name: MODEL, value: deepseek-ai/DeepSeek-V4.1-Flash-1214}
+    # Exact hints, as in the simulation. The client's own default is 0.2.
+    - {name: HINT_NOISE, value: "0"}
+    ports:
+    - {name: metrics-0, containerPort: 9400}
+    - {name: metrics-1, containerPort: 9401}
+    - {name: metrics-2, containerPort: 9402}
+    - {name: metrics-3, containerPort: 9403}
+    resources:
+      requests: {cpu: "4", memory: 16Gi}
+      limits: {memory: 32Gi}
+    volumeMounts:
+    - {name: data, mountPath: /data}
+  volumes:
+  - name: data
+    persistentVolumeClaim: {claimName: load-client}

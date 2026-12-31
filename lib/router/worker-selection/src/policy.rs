@@ -144,6 +144,7 @@ pub struct WorkerSelectionPolicyContext<'a> {
     selection_config: &'a SelectionConfig,
     worker_type: WorkerType,
     partition: RoutingPartitionRef<'a>,
+    selection_seed: Option<u64>,
 }
 
 impl<'a> WorkerSelectionPolicyContext<'a> {
@@ -156,7 +157,22 @@ impl<'a> WorkerSelectionPolicyContext<'a> {
             selection_config,
             worker_type,
             partition,
+            selection_seed: None,
         }
+    }
+
+    /// Set [`Self::selection_seed`]. For a host that has to repeat a run, such as offline
+    /// replay.
+    pub fn with_selection_seed(mut self, seed: Option<u64>) -> Self {
+        self.selection_seed = seed;
+        self
+    }
+
+    /// A seed for the policy's random choices, such as tie-breaks and samples. With one, two runs
+    /// of the same input have to select the same workers, although the candidates come in no
+    /// fixed order. `None` in a live router: the policy then draws from an unseeded source.
+    pub fn selection_seed(&self) -> Option<u64> {
+        self.selection_seed
     }
 
     /// The scoring and sampling settings of the model this partition serves. They can differ

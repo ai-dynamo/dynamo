@@ -17,7 +17,7 @@ A classifier is a Rust plugin linked into the frontend. Its `classify` call read
 - Set a soft target worker, or clear it. This is the same preference that soft [session affinity](session-affinity.mdx) sets. Hard pins and caller eligibility constraints stay authoritative.
 - Set the priority forwarded to the backend engine. The router's own queue order does not change.
 - Put the request in its own lane within its class, keyed for example by session ID, so a held request blocks only that lane.
-- Observe each request's lifecycle through events: sent, responding, completed and aborted.
+- Observe each request's lifecycle through events: sent, prefill done, sent to decode, responding, completed and aborted.
 
 `classify` runs under a router-wide lock and must not wait. **Experimental.** A classifier that needs to hold a request until something else happens, such as a turn finishing, returns a dispatch gate. The router queues the request at once and asks the gate before each dispatch.
 
@@ -40,11 +40,12 @@ request_classifier:
 
 One classifier runs per frontend process. `type` selects a registered classifier, and an optional `parameters` mapping is validated by that classifier at startup. Unknown types and invalid parameters stop startup. Without a `request_classifier` block, requests pass through unchanged.
 
-The frontend ships two classifiers:
+The frontend ships these classifiers, among others:
 
 | Type | What it does |
 |---|---|
 | `thunderagent` | Program-aware admission for agent sessions, used with the paired `thunderagent` worker-selection policy. **Experimental.** See [Schedule Agents with ThunderAgent](../../../../use-cases/agents/thunderagent-program-scheduler.md#native-frontend-plugin). |
+| `session-scheduler` | Gives agent sessions seats by tenant tier and keeps each promised tier on target under overload. It also places decode turns. **Experimental.** See the [session scheduler example](https://github.com/ai-dynamo/dynamo/blob/main/examples/session-scheduler/README.md). |
 | `output_length_prediction` | Predicts each request's output length and forwards it as the backend priority, so engines that order by priority serve the shortest predicted reply first. See [Priority Scheduling](../../../../use-cases/agents/priority-scheduling.mdx#prioritize-short-replies-automatically). |
 
 A custom classifier is a Rust crate compiled into the frontend. See [Write an Admission Control Plugin](custom-admission-control.md).

@@ -1,0 +1,383 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# The cells of the short and the comprehensive simulation suite. run_suite.py reads this file.
+#
+# A cell is runnable when everything it needs is available and all its inputs have a checksum in
+# inputs.sha256. The runner works that out, so there is no state to keep up to date here: set
+# `available: true` when something lands.
+
+# What a cell can need besides its inputs. `run_suite.py --have <need>` says that your build has it.
+needs:
+  give-up:
+    available: false
+    text: A public setting for clients that stop retrying after a 429. Users retry until the end.
+  worker-loss:
+    available: false
+    text: A public setting that takes a worker away during a run and brings it back.
+
+# Policies: the example's own policy file with some values replaced. Every path must exist in the
+# base file, except those under `advanced` and the settings a `cycle` tier adds.
+policies:
+  wait-600:
+    base: ../kubernetes/base/policy.yaml
+    set:
+      &margin
+      request_classifier.parameters.advanced.admit_below: 0.9
+      request_classifier.parameters.tiers.silver.max_wait_s: 600
+  wait-300:
+    base: ../kubernetes/base/policy.yaml
+    set: {<<: *margin, request_classifier.parameters.tiers.silver.max_wait_s: 300}
+  wait-180:
+    base: ../kubernetes/base/policy.yaml
+    set: {<<: *margin, request_classifier.parameters.tiers.silver.max_wait_s: 180}
+  wait-120:
+    base: ../kubernetes/base/policy.yaml
+    set: {<<: *margin, request_classifier.parameters.tiers.silver.max_wait_s: 120}
+  wait-180-longer-turns:
+    base: ../kubernetes/base/policy.yaml
+    set:
+      <<: *margin
+      request_classifier.parameters.tiers.silver.max_wait_s: 180
+      request_classifier.parameters.tiers.silver.cycle_stops: 16
+      request_classifier.parameters.tiers.silver.min_seat_s: 300
+  wait-180-small-pool:
+    base: ../kubernetes/overlays/2p2d-small-pool/policy.yaml
+    set: {<<: *margin, request_classifier.parameters.tiers.silver.max_wait_s: 180}
+  wait-180-4p4d:
+    base: ../kubernetes/overlays/4p4d/policy.yaml
+    set: {<<: *margin, request_classifier.parameters.tiers.silver.max_wait_s: 180}
+  wait-180-8s-40ms:
+    base: ../kubernetes/base/policy.yaml
+    set:
+      <<: *margin
+      request_classifier.parameters.tiers.silver.max_wait_s: 180
+      policy_classes.0.slo_ttft_ms: 8000
+      policy_classes.0.slo_itl_ms: 40
+      policy_classes.0.queue_policy: edf
+  wait-180-gold-cycle:
+    base: ../kubernetes/base/policy.yaml
+    set:
+      <<: *margin
+      request_classifier.parameters.tiers.silver.max_wait_s: 180
+      request_classifier.parameters.tiers.gold.when_full: cycle
+      request_classifier.parameters.tiers.gold.max_wait_s: 180
+      request_classifier.parameters.tiers.gold.cycle_stops: 8
+      request_classifier.parameters.tiers.gold.min_seat_s: 120
+
+  # Agents without tiers or targets. The one tier is the example's bronze. So none of the session
+  # scheduler's promises is in use. The pool holds 1,525M tokens.
+  one-tier:
+    base: ../kubernetes/base/policy.yaml
+    set:
+      <<: *margin
+      request_classifier.parameters.tier_order: [agents]
+      request_classifier.parameters.tiers:
+        agents: {class: best_effort, when_full: share, max_wait_s: 3600}
+      request_classifier.parameters.engine_and_cache.capacity_tokens: 1525000000
+      # All of the GPU KV budget, as there is no other tier to leave room for. This is the default for
+      # a policy without goals now. It was 0.25, and we changed it after seeing results with that, so
+      # show those beside it.
+      request_classifier.parameters.advanced.tiers: {agents: {gate_share: 1}}
+
+# The other schedulers that can run the same cells, with their policy file and the policy class of
+# each user: its tier, or one class for all. A row with `settings` replaces values in that file: the
+# `*-duru-defaults` rows and the agents without tiers do. The other rows use the file as it is, apart
+# from the cell's targets for policy-classes and its step times for Duru.
+schedulers:
+  policy-classes: {policy: schedulers/policy-classes.yaml, user_class: tier}
+  thunderagent: {policy: schedulers/thunderagent.yaml, user_class: all}
+  duru: {policy: schedulers/duru.yaml, user_class: all}
+
+# The simulated deployment. The model, GPU and engine version are labels that AISimulate needs: it
+# accepts only versions it knows for a GPU. The step tables carry the same labels, but were measured
+# on another deployment, which README.md names.
+# A value that starts with "@" is a file in the inputs folder. All prefill workers share the KV pool
+# under host_offload. Every size has it, because a comparison without one says nothing useful here.
+engine:
+  mode: disaggregated
+  model: deepseek-ai/DeepSeek-V4-Pro
+  hardware: b300_sxm
+  backend: vllm
+  backend_version: 0.32.0
+  context_length: 1048576
+  fpm_profile: "@engine-profile.json"
+  kv_transfer:
+    bytes_per_token: 4444
+    timing_mode: destination_missing
+    latency_ms: 110
+  workers:
+    prefill:
+      parallelism:
+        # Each side has its own block, so that a size can set the two worker counts apart.
+        {replicas: 2, tensor: 4, pipeline: 1, attention_data: 1, moe_tensor: 1, moe_expert: 4}
+      scheduler:
+        max_batched_tokens: 65536
+        max_sequences: 256
+        long_prefill_token_threshold: 8192
+        pass_request_detail: true  # As DYN_FPM_REQUEST_DETAIL=1 does on a vLLM worker
+      kv_cache:
+        block_size: 64
+        bytes_per_token: 4444
+        prefix_caching: true
+        capacity: {type: fixed, blocks: 794240}
+        host_offload:
+          scope: cluster_shared
+          num_host_blocks: 9530054
+          d2h_bandwidth_gbps: 16.0
+          h2d_bandwidth_gbps: 16.0
+          shared_d2h_bandwidth_gbps: 32.0
+          shared_h2d_bandwidth_gbps: 32.0
+          latency_to_first_byte_ms: 200.0
+      timing:
+        type: default
+        estimation_mode: fpm_interpolation
+        fallback_policy: deny
+        estimator_config:
+          fpm_interpolation:
+            fpm_parquet_path: "@prefill-steps/fpm_forward_perf.parquet"
+            method: direct
+    decode:
+      parallelism:
+        {replicas: 2, tensor: 4, pipeline: 1, attention_data: 1, moe_tensor: 1, moe_expert: 4}
+      scheduler:
+        max_batched_tokens: 8192
+        max_sequences: 384
+        long_prefill_token_threshold: 8192
+        pass_request_detail: true
+        decode_queue_holds_kv: true  # As vLLM does
+      kv_cache:
+        block_size: 64
+        bytes_per_token: 4444
+        prefix_caching: true
+        capacity: {type: fixed, blocks: 1033920}
+      timing:
+        type: default
+        estimation_mode: fpm_interpolation
+        fallback_policy: deny
+        estimator_config:
+          fpm_interpolation:
+            fpm_parquet_path: "@decode-steps/fpm_forward_perf.parquet"
+            method: direct
+# The prefill step table reads 12 % faster than the deployment, so prefill steps take this much longer.
+prefill_time_factor: 1.12
+# The router reads a request's cached prefix again if it waited this long, as a live router does.
+overlap_refresh_after_s: 10
+engine_inputs:
+  - engine-profile.json
+  - prefill-steps/fpm_forward_perf.parquet
+  - decode-steps/fpm_forward_perf.parquet
+speed_table: speed-table.yaml
+
+# Deployment sizes: values replaced in `engine`.
+sizes:
+  2p2d: {}
+  2p2d-small-pool:
+    workers.prefill.kv_cache.host_offload.num_host_blocks: 2343398
+  4p4d:
+    workers.prefill.parallelism.replicas: 4
+    workers.decode.parallelism.replicas: 4
+    workers.prefill.kv_cache.host_offload.num_host_blocks: 19060108
+    workers.prefill.kv_cache.host_offload.shared_d2h_bandwidth_gbps: 64.0
+    workers.prefill.kv_cache.host_offload.shared_h2d_bandwidth_gbps: 64.0
+  # Eight GPUs: one prefill and one decode worker, with a pool of 1,525M tokens. GPU KV is cut to
+  # 12.8M tokens in all, so that the agents at work need about 1.3 times as much. All of their KV fits
+  # in the pool.
+  1p1d-small-cache:
+    workers.prefill.parallelism.replicas: 1
+    workers.decode.parallelism.replicas: 1
+    workers.prefill.kv_cache.capacity.blocks: 100000
+    workers.decode.kv_cache.capacity.blocks: 100000
+    workers.prefill.kv_cache.host_offload.num_host_blocks: 23825135
+    workers.prefill.kv_cache.host_offload.shared_d2h_bandwidth_gbps: 16.0
+    workers.prefill.kv_cache.host_offload.shared_h2d_bandwidth_gbps: 16.0
+
+# Each row is one cell per seed, named <row>-s<seed>.
+#   case      what the traffic asks of the deployment (see README.md)
+#   users     most users at once
+#   wait_s    silver's wait limit, also set by the policy
+#   client    what a user does other than work and retry
+#   schedule  folder in the inputs: schedules/<schedule>-s<seed>
+#   hours     simulated length, 2 unless given
+#   schedulers   who runs the row, all unless given. The others do not read what `[m1]` rows change.
+#   settings  values replaced in the other schedulers' policy files
+#   short, comprehensive   the seeds in each suite. The short suite has only cells whose schedule,
+#             speed table and settings exist
+defaults: {size: 2p2d, wait_s: 180, policy: wait-180, client: retries, hours: 2}
+cells:
+  # Load, as a multiple of case B's 1,200 users: 0.67x, 1x, 1.33x, 1.5x and 2x. The short suite
+  # should use 2x. It uses 1.33x until the schedule for 2x exists.
+  - {name: b-800, case: B, users: 800, schedule: b-800, comprehensive: [53, 59, 61, 67]}
+  - {name: b, case: B, users: 1200, schedule: b-1200, short: [59], comprehensive: [53, 59, 61, 67]}
+  - {name: b-1600, case: B, users: 1600, schedule: b-1600, short: [59], comprehensive: [53, 59, 61, 67]}
+  - {name: b-1800, case: B, users: 1800, schedule: b-1800, comprehensive: [53, 59, 61, 67]}
+  - {name: b-2400, case: B, users: 2400, schedule: b-2400, comprehensive: [53, 59, 61, 67]}
+  - {name: a, case: A, users: 1663, schedule: a-1663, short: [59], comprehensive: [53, 59, 61, 67]}
+  # Cases a and b with Duru's own acting_token_weight, 1. duru.yaml has 0.5, which we picked by output on
+  # target. The three settings that fit Duru to the deployment stay. Show these rows beside a and b.
+  - &duru_defaults
+    name: a-duru-defaults
+    case: A
+    users: 1663
+    schedule: a-1663
+    schedulers: [duru]
+    settings: {duru: {request_classifier.parameters.thunderagent: {}}}
+    short: [59]
+    comprehensive: [53, 59, 61, 67]
+  - {<<: *duru_defaults, name: b-duru-defaults, case: B, users: 1200, schedule: b-1200}
+
+  # Wait limits
+  - {name: b-wait600, case: B, users: 1200, schedule: b-1200, wait_s: 600, policy: wait-600, schedulers: [m1], short: [59], comprehensive: [53, 59, 61, 67]}
+  - {name: b-wait300, case: B, users: 1200, schedule: b-1200, wait_s: 300, policy: wait-300, schedulers: [m1], comprehensive: [53, 59]}
+  - {name: b-wait120, case: B, users: 1200, schedule: b-1200, wait_s: 120, policy: wait-120, schedulers: [m1], comprehensive: [53, 59]}
+  - {name: b-longer-turns, case: B, users: 1200, schedule: b-1200, policy: wait-180-longer-turns, schedulers: [m1], comprehensive: [53, 59]}
+
+  # Bursts: a group of users of one tier arrives within a minute, 30 or 120 minutes in
+  - {name: burst-silver-30, case: A, users: 1663, schedule: a-1663-silver-burst-30, short: [59], comprehensive: [53, 59, 61, 67]}
+  - {name: burst-silver-120, case: A, users: 1663, schedule: a-1663-silver-burst-120, hours: 3, comprehensive: [53, 59, 61, 67]}
+  - {name: burst-gold-30, case: A, users: 1663, schedule: a-1663-gold-burst-30, short: [59], comprehensive: [53, 59, 61, 67]}
+  - {name: burst-gold-120, case: A, users: 1663, schedule: a-1663-gold-burst-120, hours: 3, comprehensive: [53, 59, 61, 67]}
+
+  # A rush: case B with its first 1,200 users arriving within 2, 30 or 60 minutes. Case B itself is the
+  # 10 minute one. The mix of tiers and the rules for sessions are the same, but the users are drawn
+  # again, so compare the schedulers within a row, and rows only by their shape over time.
+  - {name: rush-2, case: B, users: 1200, schedule: b-1200-arrive-2, short: [59], comprehensive: [53, 59, 61, 67]}
+  - {name: rush-30, case: B, users: 1200, schedule: b-1200-arrive-30, comprehensive: [53, 59, 61, 67]}
+  - {name: rush-60, case: B, users: 1200, schedule: b-1200-arrive-60, comprehensive: [53, 59, 61, 67]}
+
+  # Size of the shared KV pool
+  - {name: c, case: C, users: 1663, schedule: a-1663, size: 2p2d-small-pool, policy: wait-180-small-pool, short: [59], comprehensive: [53, 59, 61, 67]}
+
+  # Twice the workers and users
+  - {name: a-4p4d, case: A, users: 3326, schedule: a-3326, size: 4p4d, policy: wait-180-4p4d, short: [59], comprehensive: [53, 59, 61, 67]}
+
+  # Looser targets
+  - {name: a-8s-40ms, case: A, users: 1663, schedule: a-1663, policy: wait-180-8s-40ms, comprehensive: [53, 59, 61, 67]}
+  - {name: b-8s-40ms, case: B, users: 1200, schedule: b-1200, policy: wait-180-8s-40ms, short: [59], comprehensive: [53, 59, 61, 67]}
+  - {name: b-1600-8s-40ms, case: B, users: 1600, schedule: b-1600, policy: wait-180-8s-40ms, comprehensive: [53, 59, 61, 67]}
+
+  # Clients that leave, pause or give up
+  - {name: gives-up-wait600, case: B, users: 1200, schedule: b-1200, wait_s: 600, policy: wait-600, client: "20 % of refused families stop retrying at their first 429; the user returns 120 s later as a new family", needs: [give-up], schedulers: [m1], comprehensive: [53, 59]}
+  - {name: gives-up, case: B, users: 1200, schedule: b-1200, client: "20 % of refused families stop retrying at their first 429; the user returns 120 s later as a new family", needs: [give-up], comprehensive: [53, 59]}
+  - {name: leaves, case: B, users: 1200, schedule: b-1200-leave-both, client: "20 % of gold and silver stays end without a word", short: [59], comprehensive: [53, 59]}
+  - {name: leaves-silver, case: B, users: 1200, schedule: b-1200-leave-silver, client: "20 % of silver stays end without a word", comprehensive: [53, 59]}
+  - {name: leaves-gold, case: B, users: 1200, schedule: b-1200-leave-gold, client: "20 % of gold stays end without a word", comprehensive: [53, 59]}
+  - {name: leaves-long, case: B, users: 1200, schedule: b-long-leave-both, client: "long stays; 20 % of gold and silver stays end without a word", comprehensive: [53, 59]}
+  - {name: leaves-long-silver, case: B, users: 1200, schedule: b-long-leave-silver, client: "long stays; 20 % of silver stays end without a word", comprehensive: [53, 59]}
+  - {name: leaves-long-gold, case: B, users: 1200, schedule: b-long-leave-gold, client: "long stays; 20 % of gold stays end without a word", comprehensive: [53, 59]}
+  - {name: leaves-gold-near-limit, case: B, users: 1200, schedule: b-gold-near-limit-leave, client: "gold nearly fills the seats; 20 % of stays end without a word", comprehensive: [53, 59]}
+  - {name: long-stay-1140, case: B, users: 1200, schedule: b-long-1140, client: "1,140 silver families stay to the end", comprehensive: [53, 59]}
+  - {name: long-stay-1520, case: B, users: 1200, schedule: b-long-1520, client: "1,520 silver families stay to the end", comprehensive: [53, 59]}
+  - {name: long-breaks-1140, case: B, users: 1200, schedule: b-long-1140-breaks, client: "1,140 long-staying silver families that take longer breaks", comprehensive: [53, 59]}
+  - {name: long-breaks-1520, case: B, users: 1200, schedule: b-long-1520-breaks, client: "1,520 long-staying silver families that take longer breaks", comprehensive: [53, 59]}
+
+  # Gold near and over what fits
+  - {name: gold-near-limit, case: B, users: 1200, schedule: b-gold-near-limit, comprehensive: [53, 59]}
+  - {name: e-protect, case: E, schedule: e, comprehensive: [53, 59]}
+  - {name: e-cycle, case: E, schedule: e, policy: wait-180-gold-cycle, schedulers: [m1], comprehensive: [53, 59]}
+  - {name: f-protect, case: F, schedule: f, comprehensive: [53, 59]}
+  - {name: f-cycle, case: F, schedule: f, policy: wait-180-gold-cycle, schedulers: [m1], comprehensive: [53, 59]}
+
+  # Wrong client hints (output length and next turn)
+  - {name: b-hints-off-by-20, case: B, users: 1200, schedule: b-1200-hints-20, schedulers: [m1], comprehensive: [53, 59, 61, 67]}
+  - {name: b-hints-off-by-50, case: B, users: 1200, schedule: b-1200-hints-50, schedulers: [m1], short: [59], comprehensive: [53, 59, 61, 67]}
+  - {name: b-no-hints, case: B, users: 1200, schedule: b-1200-no-hints, schedulers: [m1], comprehensive: [53, 59, 61, 67]}
+  - {name: a-hints-off-by-20, case: A, users: 1663, schedule: a-1663-hints-20, schedulers: [m1], comprehensive: [53, 59, 61, 67]}
+  - {name: a-hints-off-by-50, case: A, users: 1663, schedule: a-1663-hints-50, schedulers: [m1], comprehensive: [53, 59, 61, 67]}
+  - {name: a-no-hints, case: A, users: 1663, schedule: a-1663-no-hints, schedulers: [m1], comprehensive: [53, 59, 61, 67]}
+
+  # Wrong speed table: the scheduler expects steps to be faster or slower than they are
+  - {name: speed-table-20-fast, case: B, users: 1200, schedule: b-1200, speed_table: speed-table-20-fast.yaml, schedulers: [m1, duru], comprehensive: [53, 59, 61, 67]}
+  - {name: speed-table-10-fast, case: B, users: 1200, schedule: b-1200, speed_table: speed-table-10-fast.yaml, schedulers: [m1, duru], comprehensive: [53, 59, 61, 67]}
+  - {name: speed-table-10-slow, case: B, users: 1200, schedule: b-1200, speed_table: speed-table-10-slow.yaml, schedulers: [m1, duru], comprehensive: [53, 59, 61, 67]}
+  - {name: speed-table-20-slow, case: B, users: 1200, schedule: b-1200, speed_table: speed-table-20-slow.yaml, schedulers: [m1, duru], comprehensive: [53, 59, 61, 67]}
+
+  # Workers that go away and come back
+  - {name: loses-decode-worker, case: B, users: 1200, schedule: b-1200, needs: [worker-loss], comprehensive: [53, 59, 61, 67]}
+  - {name: loses-prefill-worker, case: B, users: 1200, schedule: b-1200, needs: [worker-loss], comprehensive: [53, 59, 61, 67]}
+  - {name: loses-all-prefill, case: B, users: 1200, schedule: b-1200, needs: [worker-loss], comprehensive: [53, 59, 61, 67]}
+
+  # Longer runs
+  - {name: a-4h, case: A, users: 1663, schedule: a-1663-4h, hours: 4, comprehensive: [53, 59, 61, 67]}
+  - {name: b-4h, case: B, users: 1200, schedule: b-1200-4h, hours: 4, comprehensive: [53, 59, 61, 67]}
+  - {name: a-24h, case: A, users: 1663, schedule: a-1663-24h, hours: 24, comprehensive: [53, 59, 61, 67]}
+  - {name: b-24h, case: B, users: 1200, schedule: b-1200-24h, hours: 24, comprehensive: [53, 59, 61, 67]}
+
+  # Agents without tiers: a fixed list of agent runs, played until all are done. Report them with
+  # `experience.py agents`. The figure to read first is turns finished an hour with all slots full,
+  # which they are for more than 5 hours. make_agent_runs.py makes the inputs.
+  # 96 agents that wait for their tools, 5 minutes at most, with more KV between them than the GPUs hold.
+  - &agents
+    name: more-agents-than-cache
+    case: none
+    users: 96
+    schedule: agents-96-longer
+    size: 1p1d-small-cache
+    policy: one-tier
+    wait_s: 3600
+    hours: 1000
+    settings:
+      policy-classes: &one_class
+        default_policy_class: agents
+        policy_classes: [{name: agents, quantum: 1, queue_policy: fcfs}]
+      duru: {request_classifier.parameters.thunderagent: {}}
+    short: [59]
+    comprehensive: [53, 59]
+  # 48 agents, half of the runs with up to 40 requests and half with 233 to 618.
+  - &small_and_large
+    <<: *agents
+    name: small-and-large-agents
+    users: 48
+    schedule: agents-48-small-large-longer
+  # The same runs one at a time, to measure slowdown against. One scheduler is enough: nothing waits.
+  - {<<: *agents, name: small-and-large-agents-alone, users: 1, schedule: agents-48-small-large-longer-alone, schedulers: [policy-classes]}
+  # Normal routing with Duru's queue threshold, to tell Duru's gain from the threshold's.
+  - <<: *small_and_large
+    name: small-and-large-agents-with-queue
+    schedulers: [policy-classes]
+    settings:
+      policy-classes:
+        <<: *one_class
+        policy_classes:
+          - {name: agents, quantum: 1, queue_policy: fcfs, prefill_busy_threshold_frac: 16.0}
+    short: []
+  # An idle agent counts for 1 % of its KV. By default it counts in full, against the GPUs only.
+  - &light_idle
+    <<: *agents
+    name: more-agents-than-cache-light-idle
+    schedulers: [thunderagent, duru]
+    settings:
+      thunderagent: {request_classifier.parameters: {acting_token_weight: 0.01}}
+      duru: {request_classifier.parameters.thunderagent: {acting_token_weight: 0.01}}
+    short: []
+  - {<<: *light_idle, name: small-and-large-agents-light-idle, users: 48, schedule: agents-48-small-large-longer}
+  # Duru shares out one worker for each prefill worker, though the work it measures includes decode. Here
+  # it counts the decode worker too, with its default weight for idle agents and with the light one. This
+  # is our choice for this layout, made after seeing results with the defaults.
+  - &two_workers
+    <<: *agents
+    name: more-agents-than-cache-two-workers
+    schedulers: [duru]
+    settings:
+      duru: &counts_decode
+        request_classifier.parameters.capacity_override: 2
+        request_classifier.parameters.thunderagent: {}
+    short: []
+    comprehensive: [53]
+  - {<<: *two_workers, name: small-and-large-agents-two-workers, users: 48, schedule: agents-48-small-large-longer}
+  - &two_workers_light_idle
+    <<: *two_workers
+    name: more-agents-than-cache-two-workers-light-idle
+    settings:
+      duru:
+        <<: *counts_decode
+        request_classifier.parameters.thunderagent: {acting_token_weight: 0.01}
+  - {<<: *two_workers_light_idle, name: small-and-large-agents-two-workers-light-idle, users: 48, schedule: agents-48-small-large-longer}
+
+# Tests that are planned but have no traffic, tables or settings yet, so they are not cells.
+not_defined:
+  - {suite: short, test: Traffic from another source}
+  - {suite: short, test: Another model}
+  - {suite: comprehensive, test: Traffic from two or more other sources}
+  - {suite: comprehensive, test: One or two other models}
+  - {suite: comprehensive, test: A very small KV pool}

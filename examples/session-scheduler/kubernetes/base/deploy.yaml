@@ -1,0 +1,324 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: session-scheduler
+  annotations:
+    nvidia.com/dynamo-discovery-backend: kubernetes
+    nvidia.com/dynamo-kube-discovery-mode: container
+spec:
+  env:
+  - {name: DYN_REQUEST_PLANE, value: tcp}
+  - {name: DYN_EVENT_PLANE, value: zmq}
+  - {name: HF_HOME, value: /model-cache}
+  - {name: HF_HUB_OFFLINE, value: "1"}
+  - {name: TRANSFORMERS_OFFLINE, value: "1"}
+  components:
+  - name: Frontend
+    type: frontend
+    replicas: 1
+    podTemplate:
+      spec:
+        nodeSelector:
+          kubernetes.io/arch: arm64
+        tolerations:
+        - {key: kubernetes.io/arch, operator: Exists, effect: NoSchedule}
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+        containers:
+        - name: main
+          image: dynamo-session-scheduler
+          command: [python3, -m, dynamo.frontend]
+          args:
+          - --router-mode
+          - kv
+          - --router-policy-config
+          - /etc/session-scheduler/policy.yaml
+          - --shared-cache-type
+          - vllm_mooncake
+          - --migration-limit
+          - "3"
+          - --http-port
+          - "8000"
+          env:
+          # Admit only this deployment's workers, not those of a longer name that starts the same.
+          - {name: DYN_NAMESPACE_PREFIX_STRICT, value: "true"}
+          - {name: DYN_MOONCAKE_KV_EVENTS_ENDPOINT, value: "tcp://mooncake-master:19997"}
+          # The cache_prefix in start-prefill.sh.
+          - {name: DYN_MOONCAKE_VLLM_KEY_PREFIX, value: session-scheduler-example}
+          startupProbe:
+            httpGet: {path: /v1/models, port: 8000}
+            periodSeconds: 10
+            failureThreshold: 180
+          readinessProbe:
+            httpGet: {path: /v1/models, port: 8000}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: "8", memory: 32Gi, ephemeral-storage: 20Gi}
+            limits: {cpu: "16", memory: 64Gi}
+          volumeMounts:
+          - {name: model-cache, mountPath: /model-cache}
+          - {name: policy, mountPath: /etc/session-scheduler, readOnly: true}
+        volumes:
+        - name: model-cache
+          persistentVolumeClaim: {claimName: model-cache}
+        - name: policy
+          configMap: {name: session-scheduler-policy}
+
+  - name: PrefillWorker
+    type: prefill
+    replicas: 2
+    sharedMemorySize: 64Gi
+    podTemplate:
+      metadata:
+        labels:
+          session-scheduler-example/gpu-worker: "true"
+      spec:
+        nodeSelector:
+          kubernetes.io/arch: arm64
+        tolerations:
+        - {key: kubernetes.io/arch, operator: Exists, effect: NoSchedule}
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  session-scheduler-example/gpu-worker: "true"
+              topologyKey: kubernetes.io/hostname
+        terminationGracePeriodSeconds: 60
+        containers:
+        - name: main
+          image: dynamo-session-scheduler
+          command: [/bin/bash, /opt/session-scheduler/start-prefill.sh]
+          args:
+          - --disaggregation-mode
+          - prefill
+          - --model
+          - deepseek-ai/DeepSeek-V4.1-Flash-1214
+          - --revision
+          - 1589ebaad349c28fa53ee02584ff0b48c1728522
+          - --tokenizer-revision
+          - 1589ebaad349c28fa53ee02584ff0b48c1728522
+          - --served-model-name
+          - deepseek-ai/DeepSeek-V4.1-Flash-1214
+          - --tokenizer-mode
+          - deepseek_v41
+          - --tensor-parallel-size
+          - "4"
+          - --distributed-executor-backend
+          - mp
+          - --max-model-len
+          - "1048576"
+          - --gpu-memory-utilization
+          - "0.90"
+          - --max-num-seqs
+          - "96"
+          - --max-num-batched-tokens
+          - "65536"
+          - --long-prefill-token-threshold
+          - "8192"
+          - --enable-prefix-caching
+          - --kv-cache-metrics
+          - --kv-events-config
+          - '{"enable_kv_cache_events": true, "publisher": "zmq", "topic": "kv-events", "endpoint": "tcp://*:20081"}'
+          - --model-loader-extra-config
+          - '{"enable_multithread_load": true, "num_threads": 16}'
+          env:
+          - {name: DYN_SYSTEM_PORT, value: "9090"}
+          - {name: CONTAINER_NAME, value: main}
+          - {name: DYN_KUBE_DISCOVERY_MODE, value: container}
+          - name: POD_IP
+            valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          - name: POD_INDEX
+            valueFrom: {fieldRef: {fieldPath: "metadata.labels['grove.io/podclique-pod-index']"}}
+          # Load and timing of every engine step, with each request's share of it.
+          - {name: DYN_FORWARDPASS_METRIC_PORT, value: "20480"}
+          - {name: DYN_FPM_PUBLISH_MODE, value: full}
+          - {name: DYN_FPM_REQUEST_DETAIL, value: "1"}
+          # Avoids pauses from Python garbage collection.
+          - {name: DYN_VLLM_FREEZE_GC_AFTER_INIT, value: "true"}
+          - {name: PYTHONHASHSEED, value: "0"}
+          - {name: VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES, value: "1"}
+          - {name: VLLM_ENGINE_READY_TIMEOUT_S, value: "3600"}
+          # What to do with a request whose KV is gone when it loads: fail or recompute.
+          - {name: KV_LOAD_FAILURE_POLICY, value: fail}
+          - {name: MOONCAKE_CONFIG_PATH, value: /opt/session-scheduler/mooncake.json}
+          # Fetch KV through the network card of the same name on the other worker.
+          - {name: MC_ENABLE_DEST_DEVICE_AFFINITY, value: "true"}
+          # TCP is left out so that a broken RDMA path fails instead of running slowly.
+          - {name: UCX_TLS, value: "rc,ud,self,cuda_copy,cuda_ipc"}
+          - {name: UCX_NET_DEVICES, value: "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:1"}
+          - {name: UCX_RNDV_THRESH, value: "4096"}
+          - {name: UCX_ZCOPY_THRESH, value: "4096"}
+          - {name: UCX_RNDV_SCHEME, value: get_zcopy}
+          - {name: UCX_MEMTYPE_CACHE, value: "n"}
+          - {name: UCX_IB_ALLOC, value: "mmap,heap"}
+          resources:
+            # 4 GPU processes lend 100 GiB each to the pool. The worker itself needs up to about
+            # 370 GiB while it loads the model, so check that both fit before raising the pool.
+            requests: {nvidia.com/gpu: "4", cpu: "10", memory: 780Gi, ephemeral-storage: 20Gi}
+            limits: {nvidia.com/gpu: "4", cpu: "32", memory: 800Gi}
+          securityContext:
+            # The runtime image's own user is not root, and would not get these capabilities.
+            runAsUser: 0
+            capabilities:
+              add: [IPC_LOCK, SYS_RESOURCE]
+          startupProbe:
+            httpGet: {path: /live, port: 9090}
+            periodSeconds: 10
+            failureThreshold: 400
+          livenessProbe:
+            httpGet: {path: /live, port: 9090}
+            periodSeconds: 20
+            failureThreshold: 6
+          volumeMounts:
+          - {name: model-cache, mountPath: /model-cache}
+          - {name: prefill-config, mountPath: /opt/session-scheduler, readOnly: true}
+        # Tracks which KV blocks each prefill worker holds on its GPUs. Pod 0 runs it for all.
+        - name: state-agent
+          image: dynamo-session-scheduler
+          command: [/bin/bash, -c]
+          args:
+          - |
+            : "${POD_INDEX:?is empty. This deployment needs Grove}"
+            [ "$POD_INDEX" = 0 ] || exec sleep infinity
+            export DYN_NAMESPACE="${DYN_NAMESPACE}${DYN_NAMESPACE_WORKER_SUFFIX:+-$DYN_NAMESPACE_WORKER_SUFFIX}"
+            exec python3 -m dynamo.kv_state_agent --max-slots "$STATE_AGENT_SLOTS"
+          env:
+          # One slot per prefill worker.
+          - {name: STATE_AGENT_SLOTS, value: "2"}
+          - {name: DYN_SYSTEM_PORT, value: "9091"}
+          - {name: CONTAINER_NAME, value: state-agent}
+          - {name: DYN_COMPONENT, value: kv_state_agent}
+          - {name: DYN_DISCOVERY_BACKEND, value: kubernetes}
+          - {name: DYN_KUBE_DISCOVERY_MODE, value: container}
+          - {name: DYN_HEALTH_CHECK_ENABLED, value: "false"}
+          # spec.env reaches only each component's main container.
+          - {name: DYN_REQUEST_PLANE, value: tcp}
+          - {name: DYN_EVENT_PLANE, value: zmq}
+          - name: DYN_NAMESPACE
+            valueFrom: {fieldRef: {fieldPath: "metadata.labels['nvidia.com/dynamo-namespace']"}}
+          - name: DYN_NAMESPACE_WORKER_SUFFIX
+            valueFrom: {fieldRef: {fieldPath: "metadata.labels['nvidia.com/dynamo-worker-hash']"}}
+          - name: POD_INDEX
+            valueFrom: {fieldRef: {fieldPath: "metadata.labels['grove.io/podclique-pod-index']"}}
+          - name: POD_NAME
+            valueFrom: {fieldRef: {fieldPath: metadata.name}}
+          - name: POD_NAMESPACE
+            valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+          - name: POD_UID
+            valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+          - name: POD_IP
+            valueFrom: {fieldRef: {fieldPath: status.podIP}}
+          resources:
+            requests: {cpu: "2", memory: 8Gi}
+            limits: {cpu: "4", memory: 8Gi}
+        volumes:
+        - name: model-cache
+          persistentVolumeClaim: {claimName: model-cache}
+        - name: prefill-config
+          configMap: {name: session-scheduler-prefill}
+
+  - name: DecodeWorker
+    type: decode
+    replicas: 2
+    sharedMemorySize: 64Gi
+    podTemplate:
+      metadata:
+        labels:
+          session-scheduler-example/gpu-worker: "true"
+      spec:
+        nodeSelector:
+          kubernetes.io/arch: arm64
+        tolerations:
+        - {key: kubernetes.io/arch, operator: Exists, effect: NoSchedule}
+        - {key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  session-scheduler-example/gpu-worker: "true"
+              topologyKey: kubernetes.io/hostname
+        terminationGracePeriodSeconds: 60
+        containers:
+        - name: main
+          image: dynamo-session-scheduler
+          command: [python3, -m, dynamo.vllm]
+          args:
+          - --disaggregation-mode
+          - decode
+          - --model
+          - deepseek-ai/DeepSeek-V4.1-Flash-1214
+          - --revision
+          - 1589ebaad349c28fa53ee02584ff0b48c1728522
+          - --tokenizer-revision
+          - 1589ebaad349c28fa53ee02584ff0b48c1728522
+          - --served-model-name
+          - deepseek-ai/DeepSeek-V4.1-Flash-1214
+          - --tokenizer-mode
+          - deepseek_v41
+          - --tensor-parallel-size
+          - "4"
+          - --distributed-executor-backend
+          - mp
+          - --max-model-len
+          - "1048576"
+          - --gpu-memory-utilization
+          - "0.90"
+          # The engine's own limit stays high. The session scheduler decides how many
+          # requests each decode worker runs.
+          - --max-num-seqs
+          - "384"
+          - --max-num-batched-tokens
+          - "8192"
+          - --enable-prefix-caching
+          - --kv-cache-metrics
+          - --kv-events-config
+          - '{"enable_kv_cache_events": true, "publisher": "zmq", "topic": "kv-events", "endpoint": "tcp://*:20081"}'
+          - --kv-transfer-config
+          - '{"kv_connector": "NixlConnector", "kv_role": "kv_both", "kv_load_failure_policy": "$(KV_LOAD_FAILURE_POLICY)"}'
+          - --model-loader-extra-config
+          - '{"enable_multithread_load": true, "num_threads": 16}'
+          env:
+          - {name: DYN_SYSTEM_PORT, value: "9090"}
+          - {name: CONTAINER_NAME, value: main}
+          - {name: DYN_KUBE_DISCOVERY_MODE, value: container}
+          - {name: DYN_FORWARDPASS_METRIC_PORT, value: "20480"}
+          - {name: DYN_FPM_PUBLISH_MODE, value: full}
+          - {name: DYN_FPM_REQUEST_DETAIL, value: "1"}
+          - {name: DYN_VLLM_FREEZE_GC_AFTER_INIT, value: "true"}
+          - {name: PYTHONHASHSEED, value: "0"}
+          - {name: VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES, value: "1"}
+          - {name: VLLM_ENGINE_READY_TIMEOUT_S, value: "3600"}
+          - {name: KV_LOAD_FAILURE_POLICY, value: fail}
+          - {name: UCX_TLS, value: "rc,ud,self,cuda_copy,cuda_ipc"}
+          - {name: UCX_NET_DEVICES, value: "mlx5_0:1,mlx5_1:1,mlx5_2:1,mlx5_3:1"}
+          - {name: UCX_RNDV_THRESH, value: "4096"}
+          - {name: UCX_ZCOPY_THRESH, value: "4096"}
+          - {name: UCX_RNDV_SCHEME, value: get_zcopy}
+          - {name: UCX_MEMTYPE_CACHE, value: "n"}
+          - {name: UCX_IB_ALLOC, value: "mmap,heap"}
+          resources:
+            requests: {nvidia.com/gpu: "4", cpu: "8", memory: 96Gi, ephemeral-storage: 20Gi}
+            limits: {nvidia.com/gpu: "4", cpu: "32", memory: 400Gi}
+          securityContext:
+            # The runtime image's own user is not root, and would not get these capabilities.
+            runAsUser: 0
+            capabilities:
+              add: [IPC_LOCK, SYS_RESOURCE]
+          startupProbe:
+            httpGet: {path: /live, port: 9090}
+            periodSeconds: 10
+            failureThreshold: 400
+          livenessProbe:
+            httpGet: {path: /live, port: 9090}
+            periodSeconds: 20
+            failureThreshold: 6
+          volumeMounts:
+          - {name: model-cache, mountPath: /model-cache}
+        volumes:
+        - name: model-cache
+          persistentVolumeClaim: {claimName: model-cache}

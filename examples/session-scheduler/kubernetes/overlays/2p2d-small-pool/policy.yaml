@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Session scheduling for DeepSeek-V4.1-Flash on GB200: 2 prefill and 2 decode workers (TP4), decode
+# --max-num-seqs 384, Mooncake pool. Targets 2 s / 20 ms.
+
+# --- Promises -------------------------------------------------------------------------------
+policy_classes:
+  - name: standard
+    slo_ttft_ms: 2000
+    slo_itl_ms: 20
+    # Router queue settings, not promises.
+    queue_policy: wspt
+    quantum: 4
+  - name: best_effort
+    slo_itl_ms: 100
+    # Router queue settings, not promises.
+    queue_policy: edf
+    quantum: 1
+default_policy_class: standard
+
+request_classifier:
+  type: session-scheduler
+  parameters:
+    # tier_order: every tier once, best first. The first is served first, the last gives way first.
+    # on_time: the share of turns that must meet the class's targets.
+    # when_full: protect (keeps its seats), cycle (families take turns) or share.
+    # max_wait_s: the longest wait before a 429, and on a cycle tier the longest wait between turns.
+    # On a cycle tier, cycle_stops (8) and min_seat_s (120) set what a family runs before it gives
+    # its seat to a waiting one. They are not minimums: once a family has waited half of max_wait_s,
+    # the next stopping point is enough.
+    # Every limit is per family: a session and its sub-agents.
+    tier_order: [gold, silver, bronze]
+    tiers:
+      gold:   {on_time: 0.9, when_full: protect, max_wait_s: 180}
+      silver: {on_time: 0.7, when_full: cycle, max_wait_s: 180}
+      bronze: {class: best_effort, when_full: share, max_wait_s: 3600}
+
+    # --- Engine and cache facts ---------------------------------------------------------------
+    # TODO: read these from the workers and from Mooncake. Until then, set them by hand.
+    engine_and_cache:
+      capacity_tokens: 150000000    # the pool holds about 164M and evicts from about 147M: see docs/deployment.md
+      load_tokens_per_s: 50000      # KV load from the pool into a prefill worker
+      budget_tokens: 65536          # prefill --max-num-batched-tokens
+      long_prefill_tokens: 8192     # prefill --long-prefill-token-threshold
+      adaptive: false               # prefill --long-prefill-token-threshold-adaptive
+    # Path on the router's disk: absolute, or relative to the router's working directory.
+    speed_table: /etc/session-scheduler/speed-table.yaml
+
+# --- Router worker selection, not promises ----------------------------------------------------
+worker_selection:
+  prefill:
+    type: kvcr
+    parameters: {shared_cache_multiplier: 0.75}
+  decode:
+    type: session-scheduler
+    parameters: {}

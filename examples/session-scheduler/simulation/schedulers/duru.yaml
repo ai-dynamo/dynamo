@@ -1,0 +1,40 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Duru with four settings that are not its defaults: prefill_busy_threshold_frac, prefill_budget,
+# calibration_path and thunderagent.acting_token_weight. prefill_budget and calibration_path describe the
+# deployment. The threshold and the weight are our choices, made after we had seen results. Duru's
+# authors have not reviewed any of them.
+# (docs/fern/pages/reference/components/frontend-configuration.mdx, Built-In Policies)
+# It supports one class, and has no tiers or targets. It runs on the prefill workers, as ThunderAgent
+# does here.
+
+default_policy_class: all
+policy_classes:
+  # Duru orders the requests that wait in the router, and simulated engines ignore the priority it can
+  # send instead. A new request waits while every prefill worker has more than this many times its
+  # max_batched_tokens to read. By default there is no such limit. On case b, seed 59, the values 4, 16,
+  # 64 and none were level. Against 1.0, the value of the router's guide, 16 left fewer users waiting 10
+  # minutes or more and slowed users more evenly, on cases a and b with seeds 53 and 59.
+  - {name: all, quantum: 1, queue_policy: fcfs, prefill_busy_threshold_frac: 16.0}
+request_classifier:
+  type: duru
+  parameters:
+    # The most prompt tokens one step takes from a request that runs alone: the prefill workers'
+    # max_batched_tokens. The default is 512.
+    prefill_budget: 65536
+    # Our choice, not the authors'. By default an idle session counts as much as a running one for up
+    # to 30 minutes, against the GPU KV of the prefill workers only. Here idle KV also fits in a shared
+    # pool, which no setting can tell Duru, and with the default 42 to 46 % of the users waited 10
+    # minutes or more for a turn. Of .01, .5 and 1, this one gives the most output on target over cases
+    # a and b together (seeds 53 and 59, tiers weighted 2, 1 and 0.5). Output on target is the session
+    # scheduler's goal. By Duru's own goal, an equal slowdown, .01 is better than .5 in both cases.
+    # The rows of suites.yaml with `settings` for Duru do not use this value: the `*-duru-defaults`
+    # rows and the agents without tiers have the default, 1, and the `*-light-idle` rows .01.
+    # The `*-two-workers` rows also set capacity_override.
+    thunderagent:
+      acting_token_weight: 0.5
+    # The runner sets calibration_path: step times made from the cell's speed table. By default Duru
+    # uses a fixed cost per token.
+worker_selection:
+  prefill: duru

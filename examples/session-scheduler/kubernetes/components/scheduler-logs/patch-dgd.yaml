@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: session-scheduler
+spec:
+  components:
+  - name: Frontend
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+          env:
+          - {name: DYN_SESSION_SCHEDULER_LOG_DIR, value: /scheduler-logs}
+          volumeMounts:
+          - {name: scheduler-logs, mountPath: /scheduler-logs}
+        volumes:
+        # Gone with the pod. Copy the logs before you delete the deployment.
+        - name: scheduler-logs
+          emptyDir: {}

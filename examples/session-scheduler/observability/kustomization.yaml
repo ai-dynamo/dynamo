@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Makes a ConfigMap of the dashboard. The Grafana sidecar loads ConfigMaps with this label.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: monitoring
+configMapGenerator:
+- name: grafana-session-scheduler-dashboard
+  files:
+  - session-scheduler-dashboard.json
+  options:
+    labels:
+      grafana_dashboard: "1"
+generatorOptions:
+  disableNameSuffixHash: true

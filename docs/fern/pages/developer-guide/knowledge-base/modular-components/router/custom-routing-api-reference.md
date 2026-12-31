@@ -42,6 +42,7 @@ Build a policy with `WorkerSelectionPolicy::new`, or `WorkerSelectionPolicy::new
 |---|---|
 | `worker_type()` | The pool's role: `WorkerType::Aggregated`, `WorkerType::Prefill`, `WorkerType::Decode` or `WorkerType::Encode`. |
 | `partition()` | The model and routing group the policy is built for. |
+| `selection_seed()` | Seed for tie-breaks and samples, set by a deterministic offline replay. With one, the same input has to select the same workers, although candidates come in no fixed order. `None` in a live router. |
 | `selection_config()` | That model's scoring and sampling settings, such as `context.selection_config().router_temperature()`; a worker's model card can replace the frontend's. |
 
 The context describes the partition; each stage reads the request through `WorkerSelectionRequest`.

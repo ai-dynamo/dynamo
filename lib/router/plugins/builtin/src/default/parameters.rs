@@ -161,6 +161,7 @@ pub(crate) fn register(
                         context.worker_type(),
                         parameters.resolve(context.selection_config()),
                         preset,
+                        context.selection_seed(),
                     )
                 }))
             }),

@@ -17,6 +17,7 @@ use dynamo_kv_indexer::host::RouterHintSourceMetadata;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::RouterPluginRegistry;
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
+use dynamo_kv_router::plugins::request_classifier::RequestClassifierFactory;
 use dynamo_kv_router::plugins::worker_selection::WorkerInputs;
 use dynamo_router_protocol::WorkerType;
 use dynamo_router_protocol::identity::{
@@ -236,22 +237,22 @@ pub(super) fn replay_slots(
 }
 
 pub(super) fn replay_selector(config: &KvRouterConfig) -> anyhow::Result<DefaultWorkerSelector> {
+    if config.request_classifier_config()?.is_some() {
+        anyhow::bail!("online replay does not support request_classifier plugins");
+    }
     replay_selector_with_seed(config, WorkerType::Aggregated, None, None)
 }
 
 /// The selector of one replay worker pool. A worker-selection policy that `config` selects for
 /// `worker_type` resolves from `router_plugins` (the policies Dynamo ships when `None`) and is
-/// built by its registered factory. Otherwise the selector runs Dynamo's default, which
-/// `selector_seed` seeds.
+/// built by its registered factory. Otherwise the selector runs Dynamo's default. `selector_seed`
+/// seeds either.
 pub(super) fn replay_selector_with_seed(
     config: &KvRouterConfig,
     worker_type: WorkerType,
     router_plugins: Option<&RouterPluginRegistry>,
     selector_seed: Option<u64>,
 ) -> anyhow::Result<DefaultWorkerSelector> {
-    if config.request_classifier_config()?.is_some() {
-        anyhow::bail!("offline replay does not support request_classifier plugins");
-    }
     let selection_config = SelectionConfig::from(config);
     if config
         .selected_worker_selection_policy_instance_for(worker_type)?
@@ -265,6 +266,7 @@ pub(super) fn replay_selector_with_seed(
             "replay",
             factory,
             worker_type,
+            selector_seed,
         ));
     }
 
@@ -272,6 +274,18 @@ pub(super) fn replay_selector_with_seed(
         Some(seed) => DefaultWorkerSelector::new_seeded(Some(selection_config), "replay", seed),
         None => DefaultWorkerSelector::new(Some(selection_config), "replay"),
     })
+}
+
+/// The factory of the request classifier that `config` names, resolved from `router_plugins`, or
+/// from the plugins Dynamo ships when `None`.
+pub(super) fn replay_request_classifier(
+    config: &KvRouterConfig,
+    router_plugins: Option<&RouterPluginRegistry>,
+) -> anyhow::Result<Option<RequestClassifierFactory>> {
+    if config.request_classifier_config()?.is_none() {
+        return Ok(None);
+    }
+    Ok(replay_plugins(router_plugins)?.resolve_request_classifier(config)?)
 }
 
 fn replay_plugins(
@@ -379,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn replay_selector_rejects_request_classifier() {
+    fn online_replay_rejects_a_request_classifier() {
         let policy = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(policy.path(), "request_classifier: {type: test}").unwrap();
         let config = KvRouterConfig {
@@ -392,7 +406,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("offline replay does not support request_classifier")
+                .contains("online replay does not support request_classifier")
         );
     }
 

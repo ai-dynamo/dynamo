@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# A small pool evicts KV while requests wait for it, so compute it again instead of
+# failing the request.
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: session-scheduler
+spec:
+  components:
+  - name: Frontend
+  - name: PrefillWorker
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+          env:
+          - {name: KV_LOAD_FAILURE_POLICY, value: recompute}
+        - name: state-agent
+  - name: DecodeWorker
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+          env:
+          - {name: KV_LOAD_FAILURE_POLICY, value: recompute}

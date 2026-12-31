@@ -1,0 +1,63 @@
+{
+ "schema_version": 1,
+ "model": "deepseek-ai/DeepSeek-V4-Pro",
+ "model_revision": "b5968e9190ef611bbf34a7229255be88a0e937c1",
+ "architecture": "DeepseekV4ForCausalLM",
+ "context_length": 1048576,
+ "num_experts": 384,
+ "provenance": "Stand-in that points the simulated workers at measured step tables. The model, GPU and engine version named here are labels that AISimulate needs.",
+ "deployments": [
+  {
+   "system": "b300_sxm",
+   "backend": "vllm",
+   "backend_version": "0.32.0",
+   "tp": 4,
+   "dp": 1,
+   "moe_tp": 1,
+   "moe_ep": 4,
+   "gemm_quant_mode": "fp8_block",
+   "moe_quant_mode": "w4a8_mxfp4_mxfp8",
+   "fmha_quant_mode": "bfloat16",
+   "comm_quant_mode": "half",
+   "kv_cache_dtype": "fp8",
+   "worker_type": "prefill",
+   "resources": {
+    "weights_bytes": 204868000000,
+    "activations_bytes": 4000000000,
+    "runtime_overhead_bytes": 2000000000,
+    "comm_overhead_bytes": 1000000000,
+    "kv_bytes_per_token": 4444,
+    "cache_layout": "linear",
+    "max_num_tokens": 131072,
+    "max_batch_size": 256,
+    "provenance": "Stand-in values. The simulation sets the number of GPU KV blocks itself."
+   }
+  },
+  {
+   "system": "b300_sxm",
+   "backend": "vllm",
+   "backend_version": "0.32.0",
+   "tp": 4,
+   "dp": 1,
+   "moe_tp": 1,
+   "moe_ep": 4,
+   "gemm_quant_mode": "fp8_block",
+   "moe_quant_mode": "w4a8_mxfp4_mxfp8",
+   "fmha_quant_mode": "bfloat16",
+   "comm_quant_mode": "half",
+   "kv_cache_dtype": "fp8",
+   "worker_type": "decode",
+   "resources": {
+    "weights_bytes": 204868000000,
+    "activations_bytes": 4000000000,
+    "runtime_overhead_bytes": 2000000000,
+    "comm_overhead_bytes": 1000000000,
+    "kv_bytes_per_token": 4444,
+    "cache_layout": "linear",
+    "max_num_tokens": 131072,
+    "max_batch_size": 512,
+    "provenance": "Stand-in values. The simulation sets the number of GPU KV blocks itself."
+   }
+  }
+ ]
+}

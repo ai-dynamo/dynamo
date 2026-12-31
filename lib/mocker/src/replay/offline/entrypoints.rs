@@ -68,10 +68,6 @@ fn validate_agentic_host_offload(
     // These entrypoints are offline. Apply the AgentX G2 deployment contract
     // to every active role, including a P/D role whose own G2 is disabled.
     anyhow::ensure!(
-        roles.iter().all(|(workers, _)| *workers == 1),
-        "agentic host offload requires one aggregated worker or one prefill and one decode worker"
-    );
-    anyhow::ensure!(
         !scaling_enabled,
         "agentic host offload requires static worker pools without a scaling policy"
     );
@@ -358,7 +354,7 @@ fn run_disaggregated_with_capture_options(
         ReplayTopology::Disaggregated {
             prefill: worker_pool(config.num_prefill_workers, &config.prefill_args),
             decode: worker_pool(config.num_decode_workers, &config.decode_args),
-            handoff_latency_ms: 0.0,
+            handoff_latency_ms: crate::replay::replay_scope().handoff_latency_ms,
         },
         engine,
         router_mode,
@@ -936,14 +932,9 @@ mod agentic_host_offload_tests {
         }
         for roles in [
             vec![(2, &offloaded)],
-            vec![(2, &offloaded), (1, &offloaded)],
-            vec![(1, &offloaded), (2, &offloaded)],
+            vec![(2, &offloaded), (3, &offloaded)],
         ] {
-            let error = validate_agentic_host_offload(&input, &roles, false).unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                "agentic host offload requires one aggregated worker or one prefill and one decode worker"
-            );
+            validate_agentic_host_offload(&input, &roles, false).unwrap();
         }
         let error = validate_agentic_host_offload(&input, &[(1, &offloaded)], true).unwrap_err();
         assert_eq!(
@@ -954,8 +945,10 @@ mod agentic_host_offload_tests {
 
     #[test]
     fn native_execution_entrypoints_apply_the_agentic_g2_guard() {
+        let mut offloaded = args(Some("cluster_shared"));
+        offloaded.dp_size = 2;
         let error = run_aggregated(
-            args(Some("cluster_shared")),
+            offloaded,
             None,
             None,
             agentic_input(),
@@ -971,7 +964,7 @@ mod agentic_host_offload_tests {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "agentic host offload requires one aggregated worker or one prefill and one decode worker"
+            "agentic host offload requires attention DP=1 on every role"
         );
 
         let mut decode = args(None);

@@ -597,6 +597,94 @@ The approximate cache tracks likely-cached blocks when the router does not consu
 | `dynamo_component_router_approximate_lru_messages_per_request` | histogram | — | LRU queue messages per request, per 1-second interval. | Experimental |
 | `dynamo_component_router_approximate_lru_mutation_wait_seconds` | histogram | — | Mean LRU queue wait per command, per 1-second interval. | Experimental |
 
+### Router Plugin Metrics
+
+A request classifier plugin registers its own metrics on `RequestClassifierContext::metrics`. The router serves them on the same port as its other metrics, named `dynamo_component_router_plugin_<name>`, with the `dynamo_namespace`, `dynamo_component`, and `model` labels. The labels in the tables below are the plugin's own.
+
+#### Session Scheduler
+
+Exported by the `session-scheduler` request classifier on the frontend that runs it. `tier` is a configured tier and `policy_class` a policy class of the router policy; any other value is `unknown`. Series for the configured tiers and classes exist from startup. The TTFT, ITL, and wait clocks are the router's: they start at the turn's first offer to the router (a retry after a refusal keeps the refused turn's first offer).
+
+| Metric | Type | Labels | Description | Status |
+|---|---|---|---|---|
+| `dynamo_component_router_plugin_session_scheduler_turns_offered_total` | counter | `tier`, `policy_class` | Turns offered: counted when served, or at their first refusal if refused first. A refusal and its served retry are one turn. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_turns_served_total` | counter | `tier`, `policy_class` | Turns served (finished). | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_turns_on_time_total` | counter | `tier`, `policy_class` | Served turns on time from their first offer: TTFT and mean ITL within the class's service level. Over `turns_offered_total` it is the offered-turns view. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_turns_admitted_total` | counter | `tier`, `policy_class` | Turns of admitted families: counted when served, or at their first refusal once the family was let in. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_turns_admitted_on_time_total` | counter | `tier`, `policy_class` | Admitted turns on time, clocked from when the turn was sent, or from when its family was let in if that is later. Over `turns_admitted_total` it is the admitted-turns view. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_sessions_total` | counter | `tier`, `policy_class` | Fairness units (families: a session and its sub-agents) first seen. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_refusals_total` | counter | `tier`, `policy_class`, `reason` | Turn attempts refused. `reason`: `wait_limit`; `no_capacity` (a new family refused early) for the tiers that refuse early. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_output_tokens_total` | counter | `tier`, `policy_class` | Output tokens of served turns. `rate()` is throughput. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_goodput_tokens_total` | counter | `tier`, `policy_class` | Output tokens of on-time turns of pairs with an attainment target. `rate()` is goodput. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_on_time_tokens_total` | counter | `tier`, `policy_class` | Output tokens of turns on time from their first offer, every tier. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_refused_with_room_total` | counter | `tier`, `reason` | Turn attempts refused while their KV fitted in the KV budgets. Same reasons as `refusals_total`. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_waits_over_limit_total` | counter | `tier`, `state` | Waits that ended in service past the tier's wait limit. `state`: `for_seat`, `between_turns`. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_seat_events_total` | counter | `tier`, `event`, `reason` | Seat events. `event`: `seat` (granted), `unseat` (released), `leave` (left the lobby). `reason` names the rule, for example `admit`, `fit_at_limit`, `idle_return`, `parent`, `child`, `idle_end`, `session_final`, `idle_yield`, `idle_headroom`, `idle_long`, a rotation (`cycle`, `rotate_out`, `family_parked`), `expire`, `overdue`, `cancel`, `no_request`. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_retry_place_kept_total` | counter | `tier` | Seats taken by a retry that kept its queue place. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_holds_total` | counter | `tier`, `reason` | New holds of waiting sessions. `reason`: `behind_earlier` (queue order), `kv_budget` (KV), `ttft` (TTFT forecast), `decode` (decode compute), `livecap`, `prefill_rho` (prefill use), `protect_cap`, `family_cap`. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_rotations_total` | counter | `reason`, `stop` | Rotations. `reason`: `slice`, `slice_floor`, `gone`, `share`, `yield`; `stop`: `hint`, `gap`, `max_requests`, `idle`. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_parked_returns_total` | counter | `tier` | Parked sessions whose next turn came back. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_booking_shrinks_total` | counter | `reason` | Sessions whose booked context shrank to a shorter prompt. `reason`: `hint` (`x-dynamo-hint-compacted: true`) or `halved` (the prompt fell below half the booking). | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_decode_over_limit_total` | counter | none | Times a decode rank's turns in flight (the larger of the router's placed count and the engine's scheduled plus queued requests) went over the rank's running-request limit: the engine's `max_num_seqs` from its runtime config. Counted whether or not the plugin holds at the limit. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_ttft_seconds` | histogram | `tier`, `policy_class` | TTFT of served turns, from first offer to first token. Buckets 0.25 to 600 s, plus each class's TTFT target. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_itl_seconds` | histogram | `tier`, `policy_class` | Mean ITL of each served turn with more than one output token. Buckets 0.01 to 0.5 s, plus each class's ITL target. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_wait_for_seat_seconds` | histogram | `tier` | A top-level session's wait for its seat, from the start of its wait (kept across refused retries). Buckets 1 to 3600 s, plus each tier's wait limit. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_wait_between_turns_seconds` | histogram | `tier`, `policy_class` | A later turn's wait, from its first offer to its dispatch: near 0 for a seated session, the time to cycle back for a rotated one. Same buckets as the seat wait. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_ttft_forecast_ratio` | histogram | `tier`, `policy_class` | Actual TTFT from dispatch over the TTFT forecast the gate read at dispatch. Above 1 the forecast was low. Buckets 0.25 to 4. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_seated_sessions` | gauge | `tier` | Family seats now. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_lobby_sessions` | gauge | `tier` | Top-level sessions waiting now. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_parked_sessions` | gauge | `tier` | Top-level sessions paused after a rotation now. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_refused_families` | gauge | `tier` | Families refused at the door now, whose clients still retry. They are not in `lobby_sessions` or `parked_sessions`. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_refused_oldest_wait_seconds` | gauge | `tier` | The longest time since the first refusal of a family in `refused_families`. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_lobby_oldest_wait_seconds` | gauge | `tier` | The longest current wait of a top-level waiter. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_starved_families` | gauge | `tier` | Top-level waiters whose wait, kept across refused retries, passed the tier's wait limit. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_wait_limit_seconds` | gauge | `tier` | The tier's wait limit from the policy. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_unfinished_turns` | gauge | `tier`, `policy_class`, `state` | Turns with no first token yet. `state`: `on_time` (within the TTFT target) or `late` (past it). | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_held_sessions` | gauge | `tier`, `reason` | Waiting sessions by the reason of their latest hold (same reasons as `holds_total`). | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_held_turns` | gauge | `tier`, `policy_class`, `reason` | Turns of families with a seat that the gate holds now. `reason`: `forecast` or `max_num_seqs` (no free decode slot, by the scheduler's or the engines' limit), `kv_budget` or `family_cap`. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_kv_booked_tokens` | gauge | `tier`, `state` | TOTAL KV the scheduler books now. `state`: `seated`. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_kv_budget_tokens` | gauge | `state` | KV the scheduler may book. `state`: `hot` (decode GPU KV for turns in flight), `total` (seated families). | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_kv_pool_tokens` | gauge | none | The shared KV pool's size as the policy gives it; 0 without one. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_decode_turns` | gauge | `tier`, `state` | Turns on decode workers. `state`: `shared`, or `set_aside` for workers kept for the class that gives way. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_decode_slot_wait_seconds` | gauge | `policy_class` | The forecast wait of a new turn for a decode slot. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_decode_limit_turns` | gauge | `policy_class` | Turns on decode up to which a turn of the class may join. The class that gives way counts every turn against it, the others only the turns of classes that do not give way. 0 while no limit is known. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_prefill_use_ratio` | gauge | `policy_class` | Share of the prefill workers' time that the class and the classes above it took in the last 2 minutes, by the forecast cost of the turns sent. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_prefill_use_limit_ratio` | gauge | `policy_class` | The prefill use over which a new session of the class waits (`rate_thresholds`). Tiers on `protect` and tiers under their floor are not held by it. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_session_attainment_ratio` | gauge | `tier`, `policy_class`, `view` | Share of families meeting the pair's target since the scheduler started. `view`: `offered_families`, `admitted_families`. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_attainment_target_ratio` | gauge | `tier`, `policy_class` | The pair's attainment target from the policy. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_never_served_families` | gauge | `tier` | Fairness units with a refused turn and no served turn since the scheduler started. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_kv_drift_engine_tokens` | gauge | none | What the KV drift check reads: KV in use in the seated-context pool. Not exported with a shared pool. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_kv_drift_booked_tokens` | gauge | none | What it compares that with: the TOTAL booking. Not exported with a shared pool. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_kv_drift_ratio` | gauge | none | (read KV - booking) / pool KV. Positive when the engines hold more than the scheduler books. Not exported with a shared pool, whose KV the engines do not report. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_kv_drift_alarm` | gauge | none | 1 while the drift is over 20% of the pool. Not exported with a shared pool, whose KV the engines do not report. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_kv_no_dram` | gauge | none | 1 while the seated-context pool reports HBM but no DRAM, so seats book HBM alone. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_turn_table_usage_ratio` | gauge | none | Turns tracked as a share of the turn table's cap (`MAX_TURNS`); at 1 new turns are refused with a 429. | Experimental |
+
+Attainment over a window comes from the counters, for example offered turns over 5 minutes: `sum by (tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_on_time_total[5m])) / sum by (tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_offered_total[5m]))`.
+
+#### Session Scheduler Rotation Admission
+
+Rotation admission (`advanced.rotation_admission_tiers`, by default the `cycle` tiers) admits a new family into a tier's rotation only while the projected wait to get a seat back stays under the tier's limit. The two histograms of returning families are recorded whenever the plugin runs. The rest have values only for tiers that use rotation admission, and the counters of those tiers start at zero. The tier's seats are `seated_sessions`, and refusals here also count in `refusals_total`. Buckets of the wait histograms: 15, 30, 60, 120, 300, 600, 900, 1200, 1800 and 3600 seconds, plus the wait limit of each tier that uses rotation admission.
+
+| Metric | Type | Labels | Description | Status |
+|---|---|---|---|---|
+| `dynamo_component_router_plugin_session_scheduler_cycle_back_wait_seconds` | histogram | `tier` | Wait of an admitted family to get its seat back after a rotation parked it, from its next request to its seat. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_returning_member_wait_seconds` | histogram | `tier`, `lease` | Wait to a seat of an idle member coming back; `lease` is `within` (inside its lease) or `after` (readmitted after it). | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_projected_cycle_wait_seconds` | gauge | `tier` | The gate's projected cycle-back wait for one more family, before correction; `+Inf` while nothing turns over. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_wait_forecast_correction_ratio` | gauge | `tier` | What the projected wait is multiplied by before a new family is judged, from how wrong it was for recent families. 1 while it is not corrected. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_new_family_wait_seconds` | histogram | `tier` | The wait of a new family from joining the line to its seat. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_new_families_seated_total` | counter | `tier`, `outcome` | New families that got their seat, or gave up after the wait limit: `met` within the limit, `missed` past it. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_max_cycle_wait_seconds` | gauge | `tier` | The tier's wait limit (`max_wait_s`), for alerts that compare a wait quantile with it. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_rotation_families` | gauge | `tier` | Families in the rotation, idle members weighted by their expected return. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_rotation_slice_seconds` | gauge | `tier` | Seats over the seat turnover rate while backlogged: how long a family holds a seat per slice. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_rotation_idle_members` | gauge | `tier` | Idle members holding a lease. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_rotation_admission_closed` | gauge | `tier` | `1` while new families are refused because of the forecast. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_returning_family_longest_wait_seconds` | gauge | `tier` | Longest wait now of a family that lost its seat and is back in line; 0 without one. From half the tier's limit, new families are refused whatever the forecast says. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_rotation_bound_broken` | gauge | `tier` | `1` while the projection without any newcomer is over the bound. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_rotation_families_admitted_total` | counter | `tier`, `kind` | Families the gate admitted; `kind` is `new` or `lapsed` (back after its lease). | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_rotation_refusals_total` | counter | `tier`, `kind` | Families refused at the gate with HTTP 429 `no_capacity`, by `kind` (`new` or `lapsed`); each retry counts again. The same refusals are in `refusals_total{reason="no_capacity"}`. | Experimental |
+| `dynamo_component_router_plugin_session_scheduler_rotation_lease_expiries_total` | counter | `tier`, `reason` | Idle members that lost membership; `reason` is `expiry`. | Experimental |
+
 ### Availability by Configuration
 
 Not all router metrics appear in every deployment. This matrix shows which groups are **registered** and **populated** in each configuration.

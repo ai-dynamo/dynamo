@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Lets the Mooncake master pull from a private registry. The Dynamo operator finds the secret
+# for the frontend and the workers by itself, but it does not manage this Deployment.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+- target: {kind: Deployment, name: mooncake-master}
+  patch: |-
+    - op: add
+      path: /spec/template/spec/imagePullSecrets
+      value: [{name: registry-credentials}]

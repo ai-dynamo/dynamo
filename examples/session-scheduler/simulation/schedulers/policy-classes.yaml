@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Dynamo's policy classes, without a session scheduler: one queue per tier, on the prefill workers.
+# The runner sends each user's tier as its class, and gives the classes the cell's targets.
+
+default_policy_class: bronze
+policy_classes:
+  # quantum: the prompt tokens a class may release per round. The shares are 8:2:1.
+  # prefill_busy_threshold_frac: a class waits while every prefill worker is this full. The lower
+  # tiers stop first, which leaves room for the higher ones.
+  # There is no decode threshold: the router ignores it in disaggregated serving.
+  - {name: gold, quantum: 8000, queue_policy: edf, prefill_busy_threshold_frac: 1.0}
+  - {name: silver, quantum: 2000, queue_policy: edf, prefill_busy_threshold_frac: 0.95}
+  - {name: bronze, quantum: 1000, queue_policy: edf, prefill_busy_threshold_frac: 0.85}

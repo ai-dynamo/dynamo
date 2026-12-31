@@ -12,7 +12,9 @@ mod router_shared;
 mod validate;
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::common::protocols::{DirectRequest, MockerConfig};
 use dynamo_kv_router::plugins::RouterPluginRegistry;
@@ -195,14 +197,29 @@ pub struct ReplayScope {
     /// Registry in which each offline KV-router placement registers its selector, so the host can
     /// change router policy parameters during the replay. `None` registers nothing.
     pub router_controls: Option<ReplayRouterControls>,
-    /// Registry a worker-selection policy named in the router config resolves from. `None`
-    /// offers the policies Dynamo ships.
+    /// Registry that the plugins named in the router config resolve from: worker-selection
+    /// policies and the request classifier. `None` offers those Dynamo ships.
     pub router_plugins: Option<RouterPluginRegistry>,
     /// Request identity and KV-router selection semantics of offline replays that do not pass
     /// their own [`ReplayCaptureOptions`]. [`ReplayDeterminism::CanonicalV1`] assigns ordinal
     /// request IDs and seeds every KV-router selector, so two replays of the same input and
-    /// configuration produce the same report. A configured worker-selection policy is not seeded.
+    /// configuration produce the same report. A configured worker-selection policy gets the seed
+    /// in its context, and the replay thread's `fastrand` generator is seeded for other plugins.
     pub determinism: ReplayDeterminism,
+    /// A users schedule of AISim's closed-loop client (`schedule.json`), which replaces the
+    /// offline replay's traffic: each user plays its sessions one after another until the
+    /// schedule's horizon, and sends a refused request again after a backoff.
+    pub users: Option<PathBuf>,
+    /// File for one JSON line per offer, refusal and retry of a request, as its client sees
+    /// them. Offline KV-router replay with a request classifier only.
+    pub refusal_log: Option<PathBuf>,
+    /// Read the cached prefix of a request again as it leaves the router queue, if it waited at
+    /// least this long, as the live router does after `DYN_ROUTER_OVERLAP_REFRESH_AFTER_SECS`.
+    /// `None` keeps what it was when the request arrived. Offline KV-router replay only.
+    pub overlap_refresh_after: Option<Duration>,
+    /// Fixed time that every prefill-to-decode hand-off of an offline replay takes, on top of
+    /// its size-based transfer.
+    pub handoff_latency_ms: f64,
 }
 
 thread_local! {
@@ -213,6 +230,10 @@ thread_local! {
             router_controls: None,
             router_plugins: None,
             determinism: ReplayDeterminism::Random,
+            users: None,
+            refusal_log: None,
+            overlap_refresh_after: None,
+            handoff_latency_ms: 0.0,
         })
     };
 }

@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use aisim_core::replay::{TrafficBuildOptions, TrafficSpec, build_traffic};
+use aisim_core::replay::{ReplayRuntimeInput, TrafficBuildOptions, TrafficSpec, build_traffic};
 use anyhow::{Result, bail};
 use dynamo_kv_router::config::KvRouterConfig;
 
@@ -19,7 +19,8 @@ use super::{
 use crate::common::protocols::{DirectRequest, MockerConfig};
 use crate::engine_adapter::replay_role_config;
 use crate::loadgen::{
-    AgenticTrace, Trace, TraceFileFormat, WekaResolvedTimestampBasis, load_weka_agentic_graph,
+    AgenticTrace, AgenticUsers, Trace, TraceFileFormat, WekaResolvedTimestampBasis, WorkloadDriver,
+    load_weka_agentic_graph,
 };
 use crate::scheduler::RouterEventVisibility;
 
@@ -105,15 +106,32 @@ pub fn simulate_offline_traffic(
         ReplayRouterMode::KvRouter => options,
     };
     let max_sim_time_ms = max_sim_time_ms.or(traffic.max_sim_time_ms());
-    let built = build_traffic(traffic, &options)?;
-    let max_in_flight = built.max_in_flight;
+    let (input, max_in_flight, weka_basis) = match crate::replay::replay_scope().users {
+        Some(schedule) => {
+            let driver = WorkloadDriver::new_agentic_users(
+                AgenticUsers::load(&schedule)?,
+                options.engine_block_size,
+                options.replay_hashes,
+            )?;
+            // The users set the load, so nothing caps it.
+            (ReplayRuntimeInput::Workload(driver), None, None)
+        }
+        None => {
+            let built = build_traffic(traffic, &options)?;
+            (
+                built.input,
+                built.max_in_flight,
+                built.weka_nested_timestamp_basis,
+            )
+        }
+    };
     let report = match target {
         OfflineReplayTarget::Aggregated { args, num_workers } => {
             crate::replay::offline::run_aggregated(
                 *args,
                 router_config,
                 prefill_load_estimator,
-                built.input,
+                input,
                 num_workers,
                 max_in_flight,
                 router_mode,
@@ -128,7 +146,7 @@ pub fn simulate_offline_traffic(
             *config,
             router_config,
             prefill_load_estimator,
-            built.input,
+            input,
             max_in_flight,
             router_mode,
             record_per_request,
@@ -138,7 +156,7 @@ pub fn simulate_offline_traffic(
             telemetry,
         )?,
     };
-    Ok((report, built.weka_nested_timestamp_basis))
+    Ok((report, weka_basis))
 }
 
 fn load_trace_from_file(
@@ -2285,6 +2303,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_handoff_latency_delays_every_reply() {
+        let e2e_ms = |handoff_latency_ms| {
+            let scope = crate::replay::ReplayScope {
+                handoff_latency_ms,
+                ..Default::default()
+            };
+            let report = crate::replay::with_replay_scope(scope, || {
+                simulate_trace_requests_disagg_with_router_mode_and_runtime_observers(
+                    disagg_test_config(),
+                    None,
+                    None,
+                    vec![prompt_request(1, 0, 0.0, 2)],
+                    1.0,
+                    ReplayRouterMode::KvRouter,
+                    true,
+                    SlaThresholds::default(),
+                    ReplayRuntimeObservers::default(),
+                )
+            });
+            let report = report.unwrap().unwrap();
+            record(&report, 1).e2e_latency_ms.unwrap()
+        };
+        let delay_ms = e2e_ms(110.0) - e2e_ms(0.0);
+        assert!((delay_ms - 110.0).abs() < 1e-6, "{delay_ms}");
+    }
+
     /// The smallest pool in which an SGLang destination accepts the 8-token prompt of the
     /// handoff conformance fixture: its 2 blocks plus 128 blocks for the 512 decode tokens
     /// SGLang reserves per handoff by default.
@@ -2538,6 +2583,33 @@ mod tests {
         assert_eq!(repeat_route.best_available_overlap_blocks, Some(2));
         assert_eq!(repeat_route.selected_overlap_blocks, Some(2));
         assert_eq!(repeat_route.reported_overlap_tokens, Some(8));
+    }
+
+    /// Read as a shared cache, the pool is every worker's, so A's repeat follows load, as it does
+    /// without G2, and still loads its two blocks.
+    #[test]
+    fn a_shared_pool_draws_the_repeat_to_no_worker() {
+        let host_offload = NativeHostOffloadConfig::new(64)
+            .with_bandwidths(0.0, 0.0)
+            .cluster_shared("test-kv-layout");
+        let config = KvRouterConfig {
+            shared_cache_type: "vllm_mooncake".parse().unwrap(),
+            ..Default::default()
+        };
+        let report = replay_with_router_config(
+            host_offload_args(Some(host_offload)),
+            Some(config),
+            evicted_prefix_requests(),
+            2,
+        );
+        let repeat_route = route(&report, 4);
+        assert_eq!(
+            repeat_route.logical_worker_id,
+            route(&report, 2).logical_worker_id
+        );
+        assert_eq!(repeat_route.selected_overlap_blocks, Some(0));
+        let repeat = record(&report, 4);
+        assert_eq!(repeat.first_admission_host_reused_input_tokens, Some(8));
     }
 
     /// `evicted_prefix_requests` on ranks whose G2 and KVCR-owned memory each

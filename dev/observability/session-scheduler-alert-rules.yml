@@ -1,0 +1,135 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example Prometheus alert rules for the session scheduler request classifier (M1). Load them with
+# rule_files in prometheus.yml. Thresholds are examples: the attainment rules read each (tier, policy_class)
+# target from the plugin's own attainment_target_ratio gauge, so they follow the policy file. Metrics are
+# described in the Metrics Catalog (Router Plugin Metrics) and in "Monitoring M1" in the session scheduler docs.
+#
+# The inner max counts each series once if two jobs scrape the same frontend. It keeps namespace, pod and every
+# label the metric sets itself: leave one out and different series are taken for copies.
+groups:
+  - name: dynamo-session-scheduler
+    rules:
+      # Slow burn: a promised pair's on-time share of offered turns below its target over an hour, with
+      # enough turns for the ratio to mean something.
+      - alert: SessionSchedulerAttainmentBelowTarget
+        expr: |
+          (
+            sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_on_time_total[1h])))
+              / sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_offered_total[1h])))
+          )
+          < on (tier, policy_class) group_left
+            max by (tier, policy_class) (dynamo_component_router_plugin_session_scheduler_attainment_target_ratio)
+          and on (tier, policy_class)
+            sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_offered_total[1h]))) > 50
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.tier }}/{{ $labels.policy_class }} on-time share {{ $value | humanizePercentage }} over 1 h is below its target"
+      # Fast burn: the 5-minute share of offered turns far below target (15 points), held for 10 minutes.
+      - alert: SessionSchedulerAttainmentFastBurn
+        expr: |
+          (
+            sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_on_time_total[5m])))
+              / sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_offered_total[5m])))
+          )
+          < on (tier, policy_class) group_left ()
+            (max by (tier, policy_class) (dynamo_component_router_plugin_session_scheduler_attainment_target_ratio) - 0.15)
+          and on (tier, policy_class)
+            sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_offered_total[5m]))) > 20
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.tier }}/{{ $labels.policy_class }} on-time share {{ $value | humanizePercentage }} over 5 min is far below target"
+      # Admitted turns late: the on-time share of the turns of admitted families below target means the gate admits more than
+      # the pool serves on time (the forecast or a cap is off), not that the tier waits.
+      - alert: SessionSchedulerAdmittedTurnsLate
+        expr: |
+          (
+            sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_admitted_on_time_total[30m])))
+              / sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_admitted_total[30m])))
+          )
+          < on (tier, policy_class) group_left
+            max by (tier, policy_class) (dynamo_component_router_plugin_session_scheduler_attainment_target_ratio)
+          and on (tier, policy_class)
+            sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (increase(dynamo_component_router_plugin_session_scheduler_turns_admitted_total[30m]))) > 50
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.tier }}/{{ $labels.policy_class }}: admitted turns are late ({{ $value | humanizePercentage }} on time)"
+      # Starvation: a tier has waiters past their wait limit (kept across refused retries).
+      - alert: SessionSchedulerStarvedFamilies
+        expr: max by (tier) (dynamo_component_router_plugin_session_scheduler_starved_families) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} {{ $labels.tier }} families have waited past their wait limit"
+      # Never served: families refused and never served grew in the last hour.
+      - alert: SessionSchedulerNeverServedGrowing
+        expr: max by (namespace, pod, tier) (delta(dynamo_component_router_plugin_session_scheduler_never_served_families[1h])) > 5
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.tier }}: {{ $value }} more families refused and never served in the last hour"
+      # Forecast bias: the gate's TTFT forecast is off by half or more for 30 minutes. Optimistic (p50 actual /
+      # forecast above 1.5) admits late turns; pessimistic (below 0.67) holds turns that would have been on time.
+      - alert: SessionSchedulerTtftForecastBias
+        expr: |
+          histogram_quantile(0.5, sum by (le, tier, policy_class) (max by (namespace, pod, tier, policy_class, le) (rate(dynamo_component_router_plugin_session_scheduler_ttft_forecast_ratio_bucket[30m])))) > 1.5
+          or
+          histogram_quantile(0.5, sum by (le, tier, policy_class) (max by (namespace, pod, tier, policy_class, le) (rate(dynamo_component_router_plugin_session_scheduler_ttft_forecast_ratio_bucket[30m])))) < 0.67
+        for: 30m
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.tier }}/{{ $labels.policy_class }}: median actual / forecast TTFT is {{ $value }}"
+      # TTFT over target: more than 10% of a class's turns over its TTFT target in 15 minutes. The ttft_seconds
+      # buckets carry each class's target as an edge; set le to the class's target in seconds (8 for M1 standard).
+      - alert: SessionSchedulerTtftOverTarget
+        expr: |
+          1 - (
+            sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (rate(dynamo_component_router_plugin_session_scheduler_ttft_seconds_bucket{policy_class="standard", le="8"}[15m])))
+              / sum by (tier, policy_class) (max by (namespace, pod, tier, policy_class) (rate(dynamo_component_router_plugin_session_scheduler_ttft_seconds_count{policy_class="standard"}[15m])))
+          ) > 0.10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.tier }}/standard: {{ $value | humanizePercentage }} of turns over the 8 s TTFT target"
+      # KV booking drifted from what the engines report in use.
+      - alert: SessionSchedulerKvDrift
+        expr: max(dynamo_component_router_plugin_session_scheduler_kv_drift_alarm) == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Session scheduler KV booking and engine-reported KV differ by more than the alarm threshold"
+      # Seats book HBM alone: the seated-context pool reports no DRAM (a KVCR tier not registered).
+      - alert: SessionSchedulerNoDram
+        expr: max(dynamo_component_router_plugin_session_scheduler_kv_no_dram) == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The seated-context pool reports HBM but no DRAM: seats book HBM alone"
+      # The turn table nears its cap: at 1 new turns are refused with a 429 (C12).
+      - alert: SessionSchedulerTurnTableNearCap
+        expr: max(dynamo_component_router_plugin_session_scheduler_turn_table_usage_ratio) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The session scheduler's turn table is {{ $value | humanizePercentage }} of its cap; at 100% new turns get a 429"
+      # The plugin exports nothing: not installed, or the router lost its metrics registry.
+      - alert: SessionSchedulerMetricsAbsent
+        expr: absent(dynamo_component_router_plugin_session_scheduler_turns_offered_total)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No session scheduler metrics are scraped"

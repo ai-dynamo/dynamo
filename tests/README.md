@@ -109,6 +109,9 @@ Prefer API responses, structured response fields, metrics, or direct test helper
   Missing declarations and unbounded requirements fail these checks. Current
   containers stage AISimulate through `requirements.aisimulate.txt`; the former
   AIC cap in the `mocker` extra and planner requirements is obsolete.
+  **On this branch these checks fail, as they should.** AISimulate is pinned to a commit of
+  a fork until a release has the closed-loop users client. `generate_aisimulate_schema.py`
+  in `deploy/operator/hack` stops for the same reason.
 - `components/src/dynamo/profiler/tests/unit/test_replay_bench_imports.py` executes
   the replay benchmark module with AISimulate imports blocked. It checks that
   importing the module succeeds and that an AIC comparison requires AISimulate

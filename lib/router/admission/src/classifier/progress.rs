@@ -278,7 +278,7 @@ impl RequestProgressUpdater {
     /// Record prompt token IDs on the first attempt. On a retry, treat the replay suffix
     /// past the initial prompt as authoritative for output tokens (replacing any tokens
     /// observed before a discarded attempt) without mutating [`RequestProgress::prompt_tokens`].
-    pub(crate) fn observe_prompt_tokens(&self, token_ids: &Arc<Vec<u32>>) {
+    pub fn observe_prompt_tokens(&self, token_ids: &Arc<Vec<u32>>) {
         let Some(tokens) = self.observed.tokens.as_deref() else {
             return;
         };
@@ -304,7 +304,8 @@ impl RequestProgressUpdater {
         }
     }
 
-    pub(crate) fn observe_metadata(&self, metadata: &BTreeMap<String, String>) {
+    /// Record the request's metadata when [`RequestInputs::METADATA`] was requested.
+    pub fn observe_metadata(&self, metadata: &BTreeMap<String, String>) {
         if let Some(inputs) = self.observed.tokens.as_deref()
             && inputs.inputs.contains(RequestInputs::METADATA)
         {
@@ -343,7 +344,7 @@ impl RequestProgressUpdater {
 
     /// Append streamed primary-choice output token IDs when [`RequestInputs::OUTPUT_TOKENS`]
     /// was requested.
-    pub(crate) fn observe_output_token_ids(&self, token_ids: &[u32]) {
+    pub fn observe_output_token_ids(&self, token_ids: &[u32]) {
         if token_ids.is_empty() {
             return;
         }

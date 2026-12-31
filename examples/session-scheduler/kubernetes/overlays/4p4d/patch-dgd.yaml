@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: session-scheduler
+spec:
+  components:
+  - name: Frontend
+  - name: PrefillWorker
+    replicas: 4
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+        - name: state-agent
+          env:
+          - {name: STATE_AGENT_SLOTS, value: "4"}
+  - name: DecodeWorker
+    replicas: 4

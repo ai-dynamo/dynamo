@@ -626,6 +626,10 @@ def run_traffic_replay(
     kv_event_lag_ms: float | None = None,
     planner_warmup_observations: "Sequence[TrafficObservation] | None" = None,
     deterministic: bool = False,
+    users_schedule: str | os.PathLike[str] | None = None,
+    refusal_log_path: str | os.PathLike[str] | None = None,
+    overlap_refresh_after_s: float | None = None,
+    handoff_latency_ms: float = 0.0,
 ) -> ReplayReport:
     """Replay offline the workload AISim's traffic builder makes from ``traffic``.
 
@@ -638,6 +642,10 @@ def run_traffic_replay(
     ``ais_perf_config`` is the router's resolved perf config, and the engine
     args already carry their timing model: :func:`run_trace_replay` documents
     the keywords that resolve to them, and the remaining arguments.
+
+    ``users_schedule``, ``refusal_log_path``, ``overlap_refresh_after_s`` and
+    ``handoff_latency_ms`` are documented at
+    :func:`dynamo._core.run_mocker_offline_replay`.
     """
     native_kwargs = {
         "extra_engine_args": extra_engine_args,
@@ -659,6 +667,10 @@ def run_traffic_replay(
         "capture_planner_details": capture_planner_details,
         "kv_event_lag_ms": kv_event_lag_ms,
         "deterministic": deterministic,
+        "users_schedule": users_schedule,
+        "refusal_log_path": refusal_log_path,
+        "overlap_refresh_after_s": overlap_refresh_after_s,
+        "handoff_latency_ms": handoff_latency_ms,
         **_telemetry_kwargs(telemetry_options),
     }
     execution_model = traffic.get("execution_model")

@@ -3,17 +3,25 @@
 
 use crate::replay::default_selector::{DefaultWorkerSelector, DefaultWorkerSelectorControl};
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use dynamo_admission::host::ClassifyRequestHostExt;
 use dynamo_admission::host::{
     BlockReason, LaneCheck, LaneKey, PolicyClassConfig, PolicyProfile, PolicyQueue, QueueLane,
-    QueueMetadata, QueueSnapshot, RecheckScope,
+    QueueMetadata, QueueSnapshot, RecheckScope, dispatch_head,
+};
+use dynamo_admission::{
+    AbortReason, ClassificationOverrides, DispatchDecision, DispatchGate, DispatchHead,
+    RequestInputs,
 };
 use dynamo_kv_events::event::{KvCacheEventData, RouterEvent};
+use dynamo_kv_events::residency::StorageTier;
 use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
 use dynamo_kv_hints::KvTransferSourceChoice;
@@ -32,46 +40,57 @@ use dynamo_kv_router::plugins::worker_selection::WorkerCapacity;
 use dynamo_kv_router::scheduling::BusyThresholdsExt;
 use dynamo_kv_router::tracking_hash::tracking_hash_context;
 use dynamo_router_protocol::WorkerType;
+use dynamo_router_protocol::columns::{WorkerInfo, WorkerInputs};
 use dynamo_router_protocol::identity::RoutingPartitionRef;
 use dynamo_router_protocol::session::SessionContext;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_scheduler::host::{
     CacheHitWeights, OverlapAnalysis, OverlapSignals, RoutingConstraints, ScheduleMode,
     SchedulingContext, SchedulingRequest, TrackingHashAlgorithm, TrackingHashContext,
-    TrackingHashScope, WorkerCapacityExt, WorkerSelectionInput, WorkerSelector,
+    TrackingHashScope, WorkerCapacityExt, WorkerInfoExt, WorkerSelectionInput, WorkerSelector,
+    classify_inputs,
 };
+use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_session_affinity::host::{
     AcquireStep, AffinityError, AffinityLease, AffinityTarget, Hold, SessionAffinity,
     SessionAffinityConfig, subagent_group_affinity_id,
 };
+use dynamo_slot_tracker::BusyThresholds;
 use dynamo_slot_tracker::host::{
     ActiveSequencesMultiWorker, BusyRanksExt, PrefillLoadHint, SequenceRequest, WorkerDpRange,
     WorkerLoadProjection,
 };
 use dynamo_tokens::SequenceHash;
-use dynamo_worker_selection::host::CallerHints;
-use rustc_hash::FxHashMap;
+use dynamo_worker_selection::SharedCacheHits;
+use dynamo_worker_selection::host::{CallerHints, SharedCacheType, request_info};
+use parking_lot::Mutex;
+use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::common::protocols::DirectRequest;
-use crate::common::protocols::MockerConfig;
+use crate::common::protocols::{G2Scope, MockerConfig};
 use crate::replay::offline::extensions::kv_events::RouterEventBatch;
 use crate::replay::router_shared::{
     ReplayNoopPublisher, ReplayWorkerConfig, replay_cache_owner, replay_cache_owner_hint_source,
-    replay_role, replay_router_config, replay_selector_with_seed, replay_slots,
-    replay_worker_config, request_cache_salt, salted_request_hashes,
+    replay_request_classifier, replay_role, replay_router_config, replay_selector_with_seed,
+    replay_slots, replay_worker_config, request_cache_salt, salted_request_hashes,
 };
 use crate::replay::{
     ConversationAffinityConfig, ConversationAffinityMode, ReplayPrefillLoadEstimator,
 };
 use aisim_core::replay::loadgen::{ReplayRequestHashes, ReplayRequestPayload};
 use aisim_core::replay::{
-    KvFetchAction, KvHints, Placement, PlacementCacheSample, PlacementDecision, PlacementEffects,
-    PlacementPolicy, ProviderSpec, ReplayAdmissionMetadata, WorkerTopology,
+    DECODE_POOL_WORKER_BASE, ForwardPassSnapshot, KvFetchAction, KvHints, Placement,
+    PlacementCacheSample, PlacementDecision, PlacementEffects, PlacementPolicy, ProviderSpec,
+    ReplayAdmissionMetadata, ReplaySchedulerMetricsSnapshot, WorkerTopology,
 };
 
+mod classifier;
+mod client;
 mod composition;
+use classifier::{ReplayClassifier, ReplayGate, SharedReplayClassifier};
+use client::{ClientRequest, Refusal, ReplayClients};
 pub(in crate::replay) use composition::{KvReplayComposition, RoundRobinReplayComposition};
 
 #[derive(Clone, Copy)]
@@ -530,29 +549,97 @@ impl SyncReplayIndexer {
 
 struct PendingRequest {
     uuid: Uuid,
+    /// `uuid` as text. The dispatch gate is asked about a held head again and again.
+    request_id: String,
     token_seq: Option<Vec<SequenceHash>>,
     isl_tokens: usize,
     /// Tiered overlap scored by the configured router (G1 plus weighted G2 hits).
     overlap: OverlapSignals,
+    /// What the engines' shared pool holds of the prompt, if they have one.
+    shared_cache_hits: Option<SharedCacheHits>,
     track_prefill_tokens: bool,
     expected_output_tokens: Option<u32>,
     priority_jump: f64,
     strict_priority: u32,
     policy_class: Option<String>,
     session_id: Option<String>,
-    /// Authored local hashes for affinity refresh, session-prefix lookup and the
-    /// approximate index's routing decision.
+    session_context: Option<SessionContext>,
+    /// The request's metadata. A request without client headers has none.
+    metadata: BTreeMap<String, String>,
+    /// The prompt's token ids, for a classifier that reads them.
+    prompt_tokens: Option<Arc<Vec<u32>>>,
+    /// Authored local hashes for affinity refresh, session-prefix lookup, a client's retry and
+    /// the approximate index's routing decision.
     /// Active-load hashes can be keyed/randomized, so cannot substitute for these.
     block_hashes: Option<Vec<LocalBlockHash>>,
     affinity_id: Option<String>,
     affinity_hold: Option<Hold>,
-    /// From arrival: unlike production, replay never refreshes a queued request's candidates.
+    /// From arrival, or from the last [`OfflineReplayRouter::read_overlap_again`].
     kv_transfer_candidates: Option<KvTransferCandidates>,
+    /// Prompt and reply: the context the request leaves when it completes.
+    context_tokens: usize,
+    /// What the request classifier set.
+    classified: ClassificationOverrides,
+    /// When the request entered the queue.
+    queued_at: Instant,
+    /// The dispatch gate's last `Go` target, taken when the request leaves the queue.
+    gate_target: Cell<Option<WorkerWithDpRank>>,
 }
 
 impl PendingRequest {
-    fn request_id(&self) -> String {
-        self.uuid.to_string()
+    fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    fn policy_class(&self) -> Option<&str> {
+        self.classified
+            .policy_class
+            .as_deref()
+            .or(self.policy_class.as_deref())
+    }
+
+    fn caller_hints(&self) -> CallerHints {
+        CallerHints {
+            expected_output_tokens: self.expected_output_tokens,
+            priority_jump: self.priority_jump,
+            strict_priority: self.strict_priority,
+        }
+    }
+
+    /// The worker that the classifier or its gate chose, which a selector may leave.
+    fn classified_target(&self) -> Option<WorkerAffinityTarget> {
+        self.gate_target
+            .get()
+            .map(Into::into)
+            .or(self.classified.worker_selection_target.flatten())
+    }
+
+    /// Whether the classifier's deadline has passed.
+    fn is_overdue(&self, now: Instant) -> bool {
+        let ClassificationOverrides {
+            due_at, expiry_at, ..
+        } = self.classified;
+        expiry_at.or(due_at).is_some_and(|at| at <= now)
+    }
+
+    /// Shows the request to `ask` as the dispatch gate sees the head of the `class` queue.
+    fn as_head<R>(&self, class: &str, ask: impl FnOnce(&DispatchHead<'_>) -> R) -> R {
+        let caller_hints = self.caller_hints();
+        let info = request_info(
+            Some(&self.request_id),
+            self.isl_tokens,
+            self.session_context.as_ref(),
+            None,
+            &caller_hints,
+        );
+        ask(&dispatch_head(info, class, self.queued_at))
+    }
+
+    /// Take back what [`Self::scheduling_request`] moved into `scheduling`.
+    fn take_back(&mut self, scheduling: &mut SchedulingRequest) {
+        self.token_seq = scheduling.token_seq.take();
+        self.overlap = std::mem::take(&mut scheduling.overlap);
+        self.kv_transfer_candidates = scheduling.kv_transfer_candidates.take();
     }
 
     /// Build the selector input, moving `token_seq` and the KV fetch candidates
@@ -563,7 +650,7 @@ impl PendingRequest {
     ) -> SchedulingRequest {
         SchedulingRequest {
             mode: ScheduleMode::Tracked {
-                request_id: self.request_id(),
+                request_id: self.request_id.clone(),
             },
             token_seq: self.token_seq.take(),
             isl_tokens: self.isl_tokens,
@@ -573,17 +660,14 @@ impl PendingRequest {
             worker_loads,
             track_prefill_tokens: self.track_prefill_tokens,
             router_config_override: None,
-            caller_hints: CallerHints {
-                expected_output_tokens: self.expected_output_tokens,
-                priority_jump: self.priority_jump,
-                strict_priority: self.strict_priority,
-            },
-            policy_class: self.policy_class.clone(),
-            session_context: self
-                .session_id
-                .clone()
-                .map(|session_id| SessionContext::new(session_id, None, None, None)),
-            affinity_target: self.affinity_hold.as_ref().and_then(Hold::target),
+            caller_hints: self.caller_hints(),
+            policy_class: self.policy_class().map(str::to_owned),
+            session_context: self.session_context.clone(),
+            affinity_target: self
+                .affinity_hold
+                .as_ref()
+                .and_then(Hold::target)
+                .or_else(|| self.classified_target()),
             pinned_worker: self
                 .affinity_hold
                 .as_ref()
@@ -595,9 +679,159 @@ impl PendingRequest {
                 }),
             allowed_worker_ids: None,
             routing_constraints: RoutingConstraints::default(),
-            shared_cache_hits: None,
+            shared_cache_hits: self.shared_cache_hits.clone(),
             resp_tx: None,
         }
+    }
+}
+
+/// Whether the router reads the engines' host tier as one shared cache: `shared_cache_type`
+/// names the pool, and the engines have one `cluster_shared` host tier.
+fn reads_shared_pool(
+    config: &KvRouterConfig,
+    args: &MockerConfig,
+    worker_type: WorkerType,
+) -> bool {
+    if config.shared_cache_type != SharedCacheType::VllmMooncake
+        || worker_type == WorkerType::Decode
+    {
+        return false;
+    }
+    let is_shared = args
+        .native_host_offload
+        .as_ref()
+        .is_some_and(|host| host.scope == G2Scope::ClusterShared);
+    if !is_shared {
+        tracing::warn!(
+            "shared_cache_type is vllm_mooncake, but the simulated engines have no cluster_shared \
+             host tier: the router sees no shared pool"
+        );
+    }
+    is_shared
+}
+
+/// The worker or rank whose room decides whether `request` can go: its affinity hold's, or under
+/// an exclusive selector the classifier's choice while that is registered. `None` is any worker.
+fn capacity_target(
+    request: &PendingRequest,
+    exclusive: bool,
+    workers: &HashMap<WorkerId, ReplayWorkerConfig>,
+    dp_size: u32,
+) -> Option<WorkerAffinityTarget> {
+    let hold = request.affinity_hold.as_ref().and_then(Hold::target);
+    hold.or_else(|| {
+        request.classified_target().filter(|target| {
+            exclusive
+                && workers.contains_key(&target.worker_id)
+                && target.dp_rank.is_none_or(|rank| rank < dp_size)
+        })
+    })
+}
+
+/// One pick from the queue: which lane heads may go now, as the live queue's dispatch pass
+/// answers it. The gate is asked first, then capacity on the target that the gate named.
+struct DrainPass<'a> {
+    gate: Option<&'a dyn DispatchGate>,
+    gate_recheck_at: &'a Cell<Option<Instant>>,
+    slots: &'a ActiveSequencesMultiWorker<ReplayNoopPublisher>,
+    workers: &'a HashMap<WorkerId, ReplayWorkerConfig>,
+    dp_size: u32,
+    exclusive: bool,
+    decay_now: Instant,
+    /// Most completions find an empty queue, which asks nothing, so the loads are read at the
+    /// first question.
+    worker_loads: Option<FxHashMap<WorkerWithDpRank, WorkerLoadProjection>>,
+    /// Per class, the answer that its heads without a target share.
+    class_room: &'a mut [Option<bool>],
+}
+
+impl DrainPass<'_> {
+    /// Lets the gate choose the keyed lane that runs next.
+    fn prepare(&mut self, pending: &PolicyQueue<PendingRequest>) -> Option<(usize, LaneKey)> {
+        let gate = self.gate?;
+        let head_of = |key: LaneKey, request_id: &str| {
+            (0..pending.class_count()).find_map(|class_index| {
+                pending
+                    .keyed_head(class_index, key)
+                    .filter(|(_, request)| request.request_id == request_id)
+                    .map(|(class, request)| (class_index, class, request))
+            })
+        };
+        let mut chosen = None;
+        gate.prepare(
+            &|key, request_id| head_of(key, request_id).is_some(),
+            &mut |key, request_id, target| {
+                let Some((class_index, class, request)) = head_of(key, request_id) else {
+                    return false;
+                };
+                let previous = request.gate_target.replace(target);
+                let fits = self.room(class_index, class, request) == LaneCheck::Dispatch;
+                request.gate_target.set(previous);
+                if fits {
+                    chosen = Some((class_index, key));
+                }
+                fits
+            },
+        );
+        chosen
+    }
+
+    fn check(
+        &mut self,
+        class_index: usize,
+        class: &PolicyClassConfig,
+        request: &PendingRequest,
+    ) -> LaneCheck {
+        if let Some(gate) = self.gate {
+            match request.as_head(&class.name, |head| gate.check(head)) {
+                DispatchDecision::Go { target, .. } => request.gate_target.set(target),
+                DispatchDecision::Hold { until } => {
+                    // A deadline that has passed would ask again at once, without end.
+                    let recheck_at = [self.gate_recheck_at.get(), until]
+                        .into_iter()
+                        .flatten()
+                        .filter(|at| *at > self.decay_now)
+                        .min();
+                    self.gate_recheck_at.set(recheck_at);
+                    return LaneCheck::Blocked(BlockReason::Gate);
+                }
+            }
+        }
+        self.room(class_index, class, request)
+    }
+
+    fn room(
+        &mut self,
+        class_index: usize,
+        class: &PolicyClassConfig,
+        request: &PendingRequest,
+    ) -> LaneCheck {
+        if !class.queueing_enabled() {
+            return LaneCheck::Dispatch;
+        }
+        let target = capacity_target(request, self.exclusive, self.workers, self.dp_size);
+        let shared = |room: bool| {
+            if room {
+                LaneCheck::Dispatch
+            } else {
+                LaneCheck::Blocked(BlockReason::SharedCapacity)
+            }
+        };
+        if target.is_none()
+            && let Some(room) = self.class_room[class_index]
+        {
+            return shared(room);
+        }
+        let worker_loads = self
+            .worker_loads
+            .get_or_insert_with(|| self.slots.project_worker_loads(None, self.decay_now));
+        let room =
+            !OfflineReplayRouter::target_workers_busy(worker_loads, self.workers, class, target);
+        if target.is_none() {
+            self.class_room[class_index] = Some(room);
+            return shared(room);
+        }
+        LaneCheck::from(room)
     }
 }
 
@@ -608,6 +842,10 @@ pub(crate) struct OfflineReplayRouter {
     profile: PolicyProfile,
     worker_config_template: ReplayWorkerConfig,
     workers_with_configs: HashMap<WorkerId, ReplayWorkerConfig>,
+    /// What this placement adds to a simulated worker's number to get its id. Prefill and decode
+    /// workers are both numbered from 0. A plugin that classifies requests and picks their decode
+    /// worker has to tell them apart, as it can in a live router.
+    worker_id_base: WorkerId,
     slots: Arc<ActiveSequencesMultiWorker<ReplayNoopPublisher>>,
     selector: DefaultWorkerSelector,
     pending: PolicyQueue<PendingRequest>,
@@ -630,6 +868,27 @@ pub(crate) struct OfflineReplayRouter {
     /// The role computes KV copy sources, as resolved for the live router.
     sends_kv_fetch_hints: bool,
     kv_transfer_gate_warned: bool,
+    /// The engines share one host pool that the router reads as a shared cache.
+    shared_pool: bool,
+    /// The worker inputs whose resources a live router of this role starts, fixed at startup:
+    /// the selection's and its hint policies', and not the request classifier's.
+    prepare_inputs: WorkerInputs,
+    /// The cached prefix of a request that waited this long is read again as it leaves the
+    /// queue. `None` keeps what it was at arrival.
+    overlap_refresh_after: Option<Duration>,
+    worker_type: WorkerType,
+    /// The request classifier, in an aggregated or a prefill placement that has one. A decode
+    /// placement shares it to report what happens to the requests there.
+    classifier: Option<SharedReplayClassifier>,
+    gate: Option<ReplayGate>,
+    /// The earliest hold deadline that a held head asked for.
+    gate_recheck_at: Option<Instant>,
+    /// The worker set changed, so the gate is asked about every held head again.
+    gate_recheck_all: bool,
+    clients: ReplayClients,
+    /// Requests that the replay cancels in prefill. A prefill route ends the same way at the KV
+    /// hand-off, but only a cancel asks `cancel_pending` first.
+    cancelled_in_prefill: FxHashSet<Uuid>,
 }
 
 pub(in crate::replay) struct KvRouterPlacement {
@@ -670,6 +929,10 @@ impl KvRouterPlacement {
         config: Option<ConversationAffinityConfig>,
     ) -> Result<Self> {
         if let Some(config) = config {
+            anyhow::ensure!(
+                self.router.classifier.is_none(),
+                "offline replay supports conversation affinity or a request classifier, not both"
+            );
             config.validate()?;
             self.router.affinity = Some((
                 config,
@@ -685,6 +948,31 @@ impl KvRouterPlacement {
     /// Runtime parameter handle for this placement's worker selector.
     pub(in crate::replay) fn selector_control(&self) -> DefaultWorkerSelectorControl {
         self.router.selector.runtime_control()
+    }
+
+    /// Reports the requests of this prefill placement's classifier from `decode` too.
+    fn share_classifier_with(&self, decode: &mut Self) -> Result<()> {
+        if self.router.classifier.is_none() {
+            return Ok(());
+        }
+        decode.router.classifier = self.router.classifier.clone();
+        // The classifier has one clock, so both routers count replay time from one instant.
+        decode.router.decay_time_epoch = self.router.decay_time_epoch;
+        decode
+            .router
+            .offset_worker_ids(DECODE_POOL_WORKER_BASE as WorkerId)?;
+        decode.router.publish_workers();
+        Ok(())
+    }
+
+    fn with_clients(mut self, clients: ReplayClients) -> Self {
+        self.router.clients = clients;
+        self
+    }
+
+    fn with_overlap_refresh_after(mut self, after: Option<Duration>) -> Self {
+        self.router.overlap_refresh_after = after;
+        self
     }
 
     fn placement(&self, admission: WorkerAdmission) -> Placement {
@@ -775,6 +1063,7 @@ impl<Request: PlacementRequestView> PlacementPolicy<Request> for KvRouterPlaceme
         session_id: Option<String>,
         now_ms: f64,
     ) -> Result<PlacementEffects> {
+        self.router.set_classifier_time(now_ms);
         let request_metadata = request.metadata();
         let effective_max_output_tokens = request_metadata.effective_max_output_tokens();
         let max_output_tokens = metadata
@@ -809,12 +1098,22 @@ impl<Request: PlacementRequestView> PlacementPolicy<Request> for KvRouterPlaceme
     }
 
     fn observe(&mut self, observation: RouterEventBatch, now_ms: f64) -> Result<Vec<Placement>> {
+        self.router.set_classifier_time(now_ms);
         let effects = self.router.on_kv_events_at(observation.0, now_ms)?;
         Ok(self.placements(effects.admissions))
     }
 
     fn dispatch_committed(&mut self, request_id: Uuid, now_ms: f64) -> Result<()> {
         self.router.advance_affinity_clock(now_ms)?;
+        self.router.set_classifier_time(now_ms);
+        if let Some(classifier) = &self.router.classifier {
+            let mut classifier = classifier.lock();
+            if self.router.worker_type == WorkerType::Decode {
+                classifier.decode_sent(request_id);
+            } else {
+                classifier.sent(request_id);
+            }
+        }
         let Some((_, table)) = &self.router.affinity else {
             return Ok(());
         };
@@ -830,6 +1129,11 @@ impl<Request: PlacementRequestView> PlacementPolicy<Request> for KvRouterPlaceme
         self.router.advance_affinity_clock(now_ms)?;
         self.router.affinity_staged.remove(&request_id);
         self.router.affinity_active.remove(&request_id);
+        self.router.set_classifier_time(now_ms);
+        self.router.cancelled_in_prefill.remove(&request_id);
+        if let Some(classifier) = &self.router.classifier {
+            classifier.lock().aborted(request_id, AbortReason::Error);
+        }
         self.router.needs_drain |= self
             .router
             .slots
@@ -839,6 +1143,10 @@ impl<Request: PlacementRequestView> PlacementPolicy<Request> for KvRouterPlaceme
     }
 
     fn advance_clock(&mut self, now_ms: f64) -> Result<Vec<Placement>> {
+        if self.router.classifies() {
+            let admissions = self.router.advance_classifier(now_ms)?;
+            return Ok(self.placements(admissions));
+        }
         if self.router.affinity.is_none() && !self.router.needs_drain {
             return Ok(Vec::new());
         }
@@ -848,16 +1156,7 @@ impl<Request: PlacementRequestView> PlacementPolicy<Request> for KvRouterPlaceme
         let mut admissions = Vec::new();
         for mut request in waiting {
             if self.router.acquire_affinity(&mut request)? {
-                if let Some(hashes) = &request.block_hashes {
-                    let tiered = self.router.indexer.find_matches_for_hashes(hashes.clone());
-                    request.overlap = OverlapAnalysis::new(
-                        &CacheHitWeights::from(&self.router.config),
-                        self.router.block_size,
-                        &tiered,
-                    )
-                    .signals();
-                    request.kv_transfer_candidates = tiered.into_kv_transfer_candidates();
-                }
+                self.router.read_overlap_again(&mut request);
                 let effects = self.router.enqueue_or_admit(request, now_ms)?;
                 admissions.extend(effects.admissions);
             } else {
@@ -879,13 +1178,72 @@ impl<Request: PlacementRequestView> PlacementPolicy<Request> for KvRouterPlaceme
         Ok(self.placements(effects.admissions))
     }
 
+    fn prefill_started(
+        &mut self,
+        request_id: Uuid,
+        reused_input_tokens: usize,
+        _now_ms: f64,
+    ) -> Result<Vec<Placement>> {
+        if let Some(classifier) = &self.router.classifier {
+            classifier
+                .lock()
+                .prefill_started(request_id, reused_input_tokens);
+        }
+        Ok(Vec::new())
+    }
+
     fn prefill_completed(&mut self, request_id: Uuid, now_ms: f64) -> Result<Vec<Placement>> {
         let effects = self.router.on_prefill_completed(request_id, now_ms)?;
         Ok(self.placements(effects.admissions))
     }
 
+    fn decode_first_token(&mut self, request_id: Uuid, now_ms: f64) -> Result<()> {
+        self.router.set_classifier_time(now_ms);
+        if let Some(classifier) = &self.router.classifier {
+            classifier.lock().responding(request_id);
+        }
+        Ok(())
+    }
+
     fn pending_count(&self) -> usize {
         self.router.pending_count()
+    }
+
+    fn next_wakeup_ms(&self) -> Option<f64> {
+        self.router.next_wakeup_ms()
+    }
+
+    fn take_abandoned(&mut self) -> Vec<Uuid> {
+        self.router.clients.take_given_up()
+    }
+
+    fn wants_pass_metrics(&self) -> bool {
+        self.router.classifies()
+    }
+
+    fn pass_metrics(
+        &mut self,
+        worker_id: usize,
+        dp_rank: u32,
+        pass: &ForwardPassSnapshot,
+        now_ms: f64,
+    ) {
+        self.router.set_classifier_time(now_ms);
+        if let Some(classifier) = &self.router.classifier {
+            // AISim offsets the id of a decode worker as the classifier's view does.
+            let worker = WorkerWithDpRank::new(worker_id as WorkerId, dp_rank);
+            classifier.lock().record_pass(worker, pass);
+        }
+    }
+
+    fn wants_engine_gauges(&self) -> bool {
+        self.router.classifies()
+    }
+
+    fn engine_gauges(&mut self, gauges: &[ReplaySchedulerMetricsSnapshot], _now_ms: f64) {
+        if let Some(classifier) = &self.router.classifier {
+            classifier.lock().record_kv_use(gauges);
+        }
     }
 
     fn worker_ready(&mut self, worker: WorkerTopology, _now_ms: f64) -> Result<Vec<Placement>> {
@@ -941,6 +1299,12 @@ impl OfflineReplayRouter {
         worker_type: WorkerType,
         router_plugins: Option<&RouterPluginRegistry>,
     ) -> Result<Self> {
+        if let Some(seed) = selector_seed {
+            // For a plugin that draws from the thread's generator: a replay runs it here. The
+            // order in which the queue visits its lanes follows their keys.
+            fastrand::seed(seed);
+            LaneKey::use_fixed_keys();
+        }
         let config = replay_router_config(args, router_config);
         let mut indexer = SyncReplayIndexer::new(args.block_size as u32);
         if config.enable_session_prefix_index {
@@ -974,7 +1338,10 @@ impl OfflineReplayRouter {
             reads_kv_index && config.supports_kv_transfer_chain_retention();
         // Replay feeds no decode-pool KV events to the router (see `RouterEventObservation`),
         // so a decode role has no copy sources to compute.
-        let sends_kv_fetch_hints = role.computes_copy_sources && worker_type != WorkerType::Decode;
+        // A shared pool has no peer to fetch from: each engine loads from the pool itself.
+        let shared_pool = reads_shared_pool(&config, args, worker_type);
+        let sends_kv_fetch_hints =
+            role.computes_copy_sources && worker_type != WorkerType::Decode && !shared_pool;
         if !config.use_kv_events {
             config.validate().map_err(anyhow::Error::msg)?;
             anyhow::ensure!(
@@ -1003,6 +1370,7 @@ impl OfflineReplayRouter {
             profile: profile.clone(),
             worker_config_template,
             workers_with_configs,
+            worker_id_base: 0,
             slots,
             selector,
             pending: PolicyQueue::new(&profile),
@@ -1023,10 +1391,308 @@ impl OfflineReplayRouter {
             kv_transfer_chain_supported,
             sends_kv_fetch_hints,
             kv_transfer_gate_warned: false,
+            shared_pool,
+            prepare_inputs: role.inputs,
+            overlap_refresh_after: None,
+            worker_type,
+            classifier: None,
+            gate: None,
+            gate_recheck_at: None,
+            gate_recheck_all: false,
+            clients: ReplayClients::default(),
+            cancelled_in_prefill: FxHashSet::default(),
         };
         router.refresh_kv_transfer_chain();
         router.refresh_cache_owners();
+        // As in the live router, the pool that a request enters first classifies it.
+        if worker_type != WorkerType::Decode
+            && let Some(factory) = replay_request_classifier(&router.config, router_plugins)?
+        {
+            let (classifier, gate) = ReplayClassifier::new(
+                &factory,
+                router.decay_time_epoch,
+                worker_type,
+                router.block_size,
+                router.worker_infos(),
+            )?;
+            router.classifier = Some(Arc::new(Mutex::new(classifier)));
+            router.gate = gate;
+        }
         Ok(router)
+    }
+
+    /// Whether requests are classified here, and not in the prefill placement before.
+    fn classifies(&self) -> bool {
+        self.classifier.is_some() && self.worker_type != WorkerType::Decode
+    }
+
+    fn set_classifier_time(&self, now_ms: f64) {
+        if let Some(classifier) = &self.classifier {
+            classifier.lock().advance_clock(self.decay_now(now_ms));
+        }
+    }
+
+    /// The registered ranks as the classifier sees them, in id order.
+    fn worker_infos(&self) -> Vec<WorkerInfo> {
+        let mut ranks: Vec<_> = self
+            .workers_with_configs
+            .iter()
+            .flat_map(|(&id, config)| {
+                (0..self.dp_size).map(move |rank| (WorkerWithDpRank::new(id, rank), config))
+            })
+            .collect();
+        ranks.sort_unstable_by_key(|(worker, _)| *worker);
+        ranks
+            .into_iter()
+            .map(|(worker, config)| WorkerInfo::of(worker, config))
+            .collect()
+    }
+
+    /// The id under which this placement knows simulated worker `worker_id`.
+    fn placement_worker_id(&self, worker_id: usize) -> WorkerId {
+        worker_id as WorkerId + self.worker_id_base
+    }
+
+    /// Adds `base` to the id of every worker, before the first request.
+    fn offset_worker_ids(&mut self, base: WorkerId) -> Result<()> {
+        self.worker_id_base = base;
+        for (id, config) in std::mem::take(&mut self.workers_with_configs) {
+            self.slots
+                .unregister_worker(id)
+                .map_err(anyhow::Error::from)?;
+            self.slots
+                .upsert_worker(WorkerDpRange::new(id + base, 0, self.dp_size))?;
+            self.workers_with_configs.insert(id + base, config);
+        }
+        self.refresh_cache_owners();
+        Ok(())
+    }
+
+    /// Shows the classifier a changed worker set.
+    fn publish_workers(&mut self) {
+        let Some(classifier) = &self.classifier else {
+            return;
+        };
+        classifier
+            .lock()
+            .set_workers(self.worker_type, self.block_size, self.worker_infos());
+        self.gate_recheck_all = true;
+        self.needs_drain |= self.classifies();
+    }
+
+    /// Reads the request's cached prefix again.
+    fn read_overlap_again(&self, request: &mut PendingRequest) {
+        let Some(hashes) = &request.block_hashes else {
+            return;
+        };
+        let mut tiered = self.indexer.find_matches_for_hashes(hashes.clone());
+        request.shared_cache_hits = self.take_pool_hits(&mut tiered);
+        request.overlap = OverlapAnalysis::new(
+            &CacheHitWeights::from(&self.config),
+            self.block_size,
+            &tiered,
+        )
+        .signals();
+        request.kv_transfer_candidates = tiered.into_kv_transfer_candidates();
+    }
+
+    /// Reads the cached prefix of a request that leaves the queue again if it waited long, as
+    /// the live queue does for its head. Its place in the queue does not change.
+    fn refresh_overlap(&self, request: &mut PendingRequest, now: Instant) {
+        let waited = now.saturating_duration_since(request.queued_at);
+        if self
+            .overlap_refresh_after
+            .is_some_and(|after| waited >= after)
+        {
+            self.read_overlap_again(request);
+        }
+    }
+
+    /// Moves the host tier of a lookup under [`Self::shared_pool`] to what the shared pool
+    /// holds, as the live router's shared cache client reports it: block positions that every
+    /// rank can load. The simulated pool reports a block to each rank as the run beyond that
+    /// rank's device prefix, so a pool block that every rank has on device counts as held.
+    fn take_pool_hits(&self, tiered: &mut TieredMatchDetails) -> Option<SharedCacheHits> {
+        if !self.shared_pool {
+            return None;
+        }
+        let host = tiered.lower_tier.remove(&StorageTier::HostPinned);
+        // As in production, a selection that does not read the cache has no shared cache client.
+        if !self.prepare_inputs.contains(WorkerInputs::CACHE) {
+            return None;
+        }
+        let device = &tiered.device.overlap_scores.scores;
+        let hits = host.map(|host| host.hits).unwrap_or_default();
+        let ranks = self.workers_with_configs.keys().flat_map(|&worker_id| {
+            (0..self.dp_size).map(move |rank| WorkerWithDpRank::new(worker_id, rank))
+        });
+        let mut runs: Vec<Range<u32>> = ranks
+            .map(|rank| {
+                let start = device.get(&rank).copied().unwrap_or(0);
+                let held = hits.get(&rank).copied().unwrap_or(0);
+                start..start.saturating_add(u32::try_from(held).unwrap_or(u32::MAX))
+            })
+            .collect();
+        let everywhere = runs.iter().map(|run| run.start).min().unwrap_or(0);
+        runs.retain(|run| !run.is_empty());
+        if !runs.is_empty() && everywhere > 0 {
+            runs.push(0..everywhere);
+        }
+        runs.sort_unstable_by_key(|run| run.start);
+        let mut merged: Vec<Range<u32>> = Vec::with_capacity(runs.len());
+        for run in runs {
+            match merged.last_mut() {
+                Some(last) if run.start <= last.end => last.end = last.end.max(run.end),
+                _ => merged.push(run),
+            }
+        }
+        Some(SharedCacheHits::from_ranges(merged))
+    }
+
+    /// Runs the request classifier on `pending`, which the router receives at `now_ms`. `None`
+    /// when it refuses the request.
+    fn classify(
+        &mut self,
+        mut pending: PendingRequest,
+        now_ms: f64,
+    ) -> Result<Option<PendingRequest>> {
+        self.clients.sends(&pending, now_ms)?;
+        let Some(shared) = self.classifier.clone().filter(|_| self.classifies()) else {
+            return Ok(Some(pending));
+        };
+        let mut classifier = shared.lock();
+        let decay_now = self.decay_now(now_ms);
+        let inputs = classifier.worker_inputs();
+        let loads = if inputs == WorkerInputs::NONE {
+            FxHashMap::default()
+        } else {
+            self.slots
+                .project_worker_loads(pending.token_seq.as_deref(), decay_now)
+        };
+        let mut scheduling = pending.scheduling_request(loads);
+        let (request, rows) = {
+            let eligibility = scheduling.eligibility();
+            classify_inputs(
+                &self.workers_with_configs,
+                &scheduling,
+                eligibility,
+                eligibility,
+                decay_now,
+                BusyThresholds::default(),
+                inputs,
+            )
+        };
+        pending.take_back(&mut scheduling);
+        let (request, progress) = request.with_progress(classifier.request_inputs());
+        progress.observe_metadata(&pending.metadata);
+        if let Some(prompt) = &pending.prompt_tokens {
+            progress.observe_prompt_tokens(prompt);
+        }
+        let classified = classifier.classify(
+            pending.uuid,
+            pending.context_tokens,
+            progress,
+            request,
+            &rows,
+        );
+        drop(classifier);
+        let Some(classified) = classified else {
+            self.clients.refused(pending, Refusal::Classify, now_ms)?;
+            return Ok(None);
+        };
+        let classified = classified.into_queue_inputs();
+        // The live queue refuses these. They are errors in the plugin, so the replay stops.
+        anyhow::ensure!(
+            classified.scheduling_cost_tokens != Some(0),
+            "the request classifier set a scheduling cost of zero"
+        );
+        if let Some(class) = &classified.policy_class {
+            anyhow::ensure!(
+                self.profile.resolve_class_index_strict(class).is_some(),
+                "the request classifier set unknown policy class {class:?}"
+            );
+        }
+        pending.classified = classified;
+        Ok(Some(pending))
+    }
+
+    /// What the classifier and the clients do at `now_ms` without an engine event: a due tick,
+    /// a retry, an expiry, or a head that the gate now lets go.
+    fn advance_classifier(&mut self, now_ms: f64) -> Result<Vec<WorkerAdmission>> {
+        self.set_classifier_time(now_ms);
+        if let Some(classifier) = &self.classifier {
+            classifier.lock().tick_if_due(self.pending_count() > 0);
+        }
+        let mut admissions = Vec::new();
+        let due = self.clients.take_due(now_ms);
+        if !due.is_empty() {
+            self.apply_due_kv_events(now_ms)?;
+        }
+        for mut request in due {
+            // The same turn, sent again: the router knows nothing of the attempt before.
+            request.classified = ClassificationOverrides::default();
+            request.gate_target.set(None);
+            self.read_overlap_again(&mut request);
+            if let Some(request) = self.classify(request, now_ms)? {
+                admissions.extend(self.enqueue_or_admit(request, now_ms)?.admissions);
+            }
+        }
+        let decay_now = self.decay_now(now_ms);
+        let is_due = |at: Option<Instant>| at.is_some_and(|at| at <= decay_now);
+        if self.needs_drain
+            || is_due(self.pending.next_expiry())
+            || is_due(self.gate_recheck_at)
+            || self.gate.as_ref().is_some_and(ReplayGate::wants_recheck)
+        {
+            self.apply_due_kv_events(now_ms)?;
+            admissions.extend(self.drain_pending(decay_now)?);
+        }
+        Ok(admissions)
+    }
+
+    /// When [`Self::advance_classifier`] next has something to do.
+    fn next_wakeup_ms(&self) -> Option<f64> {
+        if !self.classifies() {
+            return None;
+        }
+        let tick = self
+            .classifier
+            .as_ref()
+            .and_then(|classifier| classifier.lock().next_tick(self.pending_count() > 0));
+        [tick, self.pending.next_expiry(), self.gate_recheck_at]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|at| self.replay_ms(at))
+            .into_iter()
+            .chain(self.clients.next_send_ms())
+            .reduce(f64::min)
+    }
+
+    /// Refuses the queued requests whose deadline has passed.
+    fn refuse_overdue(&mut self, decay_now: Instant) -> Result<()> {
+        if self.pending.next_expiry().is_none_or(|at| at > decay_now) {
+            return Ok(());
+        }
+        for class_index in 0..self.pending.class_count() {
+            let mut overdue = self.pending.take_expired(class_index, decay_now);
+            // The queue returns them by lane, in no fixed order.
+            overdue.sort_unstable_by_key(|entry| entry.payload().uuid);
+            for entry in overdue {
+                self.refuse_expired(entry.into_payload(), decay_now)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn refuse_expired(&mut self, request: PendingRequest, decay_now: Instant) -> Result<()> {
+        if let Some(classifier) = &self.classifier {
+            classifier
+                .lock()
+                .aborted(request.uuid, AbortReason::QueueDeadline);
+        }
+        self.clients
+            .refused(request, Refusal::Expired, self.replay_ms(decay_now))
     }
 
     fn advance_affinity_clock(&self, now_ms: f64) -> Result<()> {
@@ -1161,8 +1827,11 @@ impl OfflineReplayRouter {
     ) -> Result<RouterEffects> {
         self.apply_due_kv_events(now_ms)?;
         self.advance_affinity_clock(now_ms)?;
-        let mut pending =
+        let pending =
             self.build_pending_request(request, max_output_tokens, replay_hashes, session_id)?;
+        let Some(mut pending) = self.classify(pending, now_ms)? else {
+            return Ok(RouterEffects::default());
+        };
         if !self.acquire_affinity(&mut pending)? {
             self.affinity_waiting.push_back(pending);
             return Ok(RouterEffects::default());
@@ -1176,40 +1845,57 @@ impl OfflineReplayRouter {
         now_ms: f64,
     ) -> Result<RouterEffects> {
         let decay_now = self.decay_now(now_ms);
+        if pending.is_overdue(decay_now) {
+            self.refuse_expired(pending, decay_now)?;
+            return Ok(RouterEffects::default());
+        }
         let class_index = self
             .profile
-            .resolve_class_index(pending.policy_class.as_deref())
+            .resolve_class_index(pending.policy_class())
             .map_err(dynamo_scheduler::host::KvSchedulerError::from)?;
         let class = self.profile.class(class_index);
-        let should_queue = class.queueing_enabled()
-            && (self.pending.has_backlog(class_index)
-                || Self::request_workers_busy(
-                    &self.slots.project_worker_loads(None, decay_now),
-                    &self.workers_with_configs,
-                    class,
-                    &pending,
-                ));
+        let target = self.capacity_target(&pending);
+        // A dispatch gate sees every request of a class that can queue.
+        let should_queue = (self.gate.is_some() && !class.never_queues())
+            || class.queueing_enabled()
+                && (self.pending.has_backlog(class_index)
+                    || Self::target_workers_busy(
+                        &self.slots.project_worker_loads(None, decay_now),
+                        &self.workers_with_configs,
+                        class,
+                        target,
+                    ));
 
         if should_queue {
-            let snapshot = self.snapshot_for(&mut pending);
+            let mut snapshot = self.snapshot_for(&mut pending);
+            if let Some(cost) = pending.classified.scheduling_cost_tokens {
+                snapshot.scheduling_cost_tokens = cost;
+            }
             let metadata = QueueMetadata {
                 class_index,
                 snapshot,
-                due_at: None,
-                expiry_at: None,
-                // Replay requests carry no explicit deadline. A class budget counts from the
-                // virtual time the request reaches the scheduler, as the live router counts it
-                // from scheduler ingress, after any affinity wait.
+                // Only a request classifier sets an explicit deadline.
+                due_at: pending.classified.due_at,
+                expiry_at: pending.classified.expiry_at,
+                // A class budget counts from the virtual time the request reaches the scheduler,
+                // as the live router counts it from scheduler ingress, after any affinity wait.
                 class_due_at: class.slo_ttft_due_at(decay_now),
                 arrival_offset_secs: now_ms.max(0.0) / 1000.0,
-                lane_key: None,
+                lane_key: pending.classified.lane_key,
             };
+            pending.queued_at = decay_now;
             let priority_jump = pending.priority_jump;
             let strict_priority = pending.strict_priority;
             // As in the live router, a session's requests wait in their own lane, so a
             // session bound to a busy rank holds only itself; a sessionless request bound to a
             // rank by its affinity hold waits in that rank's lane.
             let lane = match pending.session_id.as_deref() {
+                // With a classifier only the lane it chose keeps a request apart.
+                _ if self.classifies() => match (pending.classified.lane_key, target) {
+                    (Some(key), _) => QueueLane::Keyed(key),
+                    (None, Some(target)) => QueueLane::Affinity(target),
+                    (None, None) => QueueLane::Shared,
+                },
                 Some(session) => QueueLane::Keyed(LaneKey::new(session)),
                 None => pending
                     .affinity_hold
@@ -1235,6 +1921,11 @@ impl OfflineReplayRouter {
                 )
                 .map_err(|(rejection, _)| anyhow::Error::new(rejection))?;
             self.needs_drain |= self.affinity.is_some();
+            if self.gate.is_some() {
+                return Ok(RouterEffects {
+                    admissions: self.drain_pending(decay_now)?,
+                });
+            }
             return Ok(RouterEffects::default());
         }
 
@@ -1271,7 +1962,10 @@ impl OfflineReplayRouter {
     }
 
     pub(crate) fn on_kv_events(&mut self, events: Vec<RouterEvent>) -> Result<RouterEffects> {
-        self.indexer.apply_events(events)?;
+        // As in production, a role whose policies do not read the KV index has none.
+        if self.prepare_inputs.reads_kv_index() {
+            self.indexer.apply_events(events)?;
+        }
         Ok(RouterEffects::default())
     }
 
@@ -1302,6 +1996,12 @@ impl OfflineReplayRouter {
         self.slots
             .mark_prefill_completed(&uuid.to_string(), decay_now)
             .map_err(anyhow::Error::from)?;
+        self.set_classifier_time(now_ms);
+        if let Some(classifier) = &self.classifier
+            && self.classifies()
+        {
+            classifier.lock().prefill_completed(uuid);
+        }
         Ok(RouterEffects {
             admissions: self.drain_pending(decay_now)?,
         })
@@ -1320,6 +2020,19 @@ impl OfflineReplayRouter {
         self.slots
             .free(&uuid.to_string(), decay_now)
             .map_err(anyhow::Error::from)?;
+        self.clients.forget(uuid);
+        self.set_classifier_time(now_ms);
+        if let Some(classifier) = &self.classifier {
+            let mut classifier = classifier.lock();
+            if self.cancelled_in_prefill.remove(&uuid) {
+                classifier.aborted(uuid, AbortReason::Cancelled);
+            } else if self.worker_type == WorkerType::Prefill {
+                // The KV hand-off. The decode placement reports the rest.
+                classifier.prefill_completed(uuid);
+            } else {
+                classifier.completed(uuid);
+            }
+        }
         Ok(RouterEffects {
             admissions: self.drain_pending(decay_now)?,
         })
@@ -1330,17 +2043,27 @@ impl OfflineReplayRouter {
         let before = self.pending_count();
         self.affinity_waiting.retain(|request| request.uuid != uuid);
         self.pending.retain(|request| request.uuid != uuid);
-        self.pending_count() != before
+        self.clients.forget(uuid);
+        let was_pending = self.pending_count() != before;
+        if let Some(classifier) = &self.classifier {
+            if was_pending || !self.classifies() {
+                classifier.lock().aborted(uuid, AbortReason::Cancelled);
+            } else if self.worker_type == WorkerType::Prefill {
+                // The end of its prefill route comes next.
+                self.cancelled_in_prefill.insert(uuid);
+            }
+        }
+        was_pending
     }
 
     pub(crate) fn pending_count(&self) -> usize {
-        self.pending.pending_count() + self.affinity_waiting.len()
+        self.pending.pending_count() + self.affinity_waiting.len() + self.clients.waiting_count()
     }
 
     /// Register a new worker with the router without disturbing existing slot state.
     /// `router_hint` is as in [`Self::new_with_selector_seed`].
     pub(crate) fn add_worker(&mut self, worker_id: usize, router_hint: bool) -> Result<()> {
-        let wid = worker_id as WorkerId;
+        let wid = self.placement_worker_id(worker_id);
         if self
             .workers_with_configs
             .insert(
@@ -1360,6 +2083,7 @@ impl OfflineReplayRouter {
         }
         self.refresh_kv_transfer_chain();
         self.refresh_cache_owners();
+        self.publish_workers();
         Ok(())
     }
 
@@ -1392,17 +2116,18 @@ impl OfflineReplayRouter {
     /// Stale slot and indexer state is harmless — the selector and
     /// `all_workers_busy` both skip workers absent from `workers_with_configs`.
     pub(crate) fn remove_worker(&mut self, worker_id: usize) -> Result<()> {
-        let wid = worker_id as WorkerId;
+        let wid = self.placement_worker_id(worker_id);
         self.workers_with_configs.remove(&wid);
         self.refresh_kv_transfer_chain();
         self.refresh_cache_owners();
+        self.publish_workers();
         Ok(())
     }
 
     /// Drop the retained topology/cache state after the engine confirms that
     /// the draining worker no longer owns any request lifecycle state.
     pub(crate) fn finalize_worker_removal(&mut self, worker_id: usize) -> Result<()> {
-        let wid = worker_id as WorkerId;
+        let wid = self.placement_worker_id(worker_id);
         self.slots
             .unregister_worker(wid)
             .map_err(anyhow::Error::from)?;
@@ -1486,6 +2211,13 @@ impl OfflineReplayRouter {
         self.decay_time_epoch + Duration::from_secs_f64(now_ms.max(0.0) / 1000.0)
     }
 
+    /// The replay time of `at`, the inverse of [`Self::decay_now`].
+    fn replay_ms(&self, at: Instant) -> f64 {
+        at.saturating_duration_since(self.decay_time_epoch)
+            .as_secs_f64()
+            * 1000.0
+    }
+
     fn build_pending_request<Request: PlacementRequestView>(
         &self,
         request_view: &Request,
@@ -1508,6 +2240,8 @@ impl OfflineReplayRouter {
             .ok_or_else(|| anyhow!("offline replay requires requests to have stable UUIDs"))?;
         let (priority_jump, strict_priority) = request.router_priorities();
         let retain_hashes = self.affinity.is_some()
+            || self.classifies()
+            || self.overlap_refresh_after.is_some()
             || self.indexer.approximate.is_some()
             || (self.indexer.session_prefix_index.is_some() && session_id.is_some());
         let mut block_hashes = None;
@@ -1522,7 +2256,7 @@ impl OfflineReplayRouter {
             )),
             (replay_hashes, _) => replay_hashes,
         };
-        let (tiered, token_seq) = match replay_hashes {
+        let (mut tiered, token_seq) = match replay_hashes {
             Some(replay_hashes) => {
                 let local_hashes =
                     crate::loadgen::local_block_hashes(replay_hashes.local_block_hashes);
@@ -1581,6 +2315,7 @@ impl OfflineReplayRouter {
                 (tiered, token_seq)
             }
         };
+        let shared_cache_hits = self.take_pool_hits(&mut tiered);
         let overlap = OverlapAnalysis::new(
             &CacheHitWeights::from(&self.config),
             self.block_size,
@@ -1589,25 +2324,65 @@ impl OfflineReplayRouter {
         .signals();
         // Lookups retain candidates only while hints are on.
         let kv_transfer_candidates = tiered.into_kv_transfer_candidates();
-
-        Ok(PendingRequest {
-            uuid,
-            token_seq,
-            isl_tokens: input_length,
-            overlap,
-            track_prefill_tokens: self.config.router_track_prefill_tokens,
-            expected_output_tokens: Some(
+        let client = request
+            .replay_context
+            .as_ref()
+            .and_then(ClientRequest::read);
+        let reads_prompt = self.classifies()
+            && self.classifier.as_ref().is_some_and(|classifier| {
+                let inputs = classifier.lock().request_inputs();
+                inputs.contains(RequestInputs::PROMPT_TOKENS)
+            });
+        let prompt_tokens = reads_prompt
+            .then(|| request_view.prompt_tokens_for_placement())
+            .transpose()?
+            .map(|tokens| Arc::new(tokens.into_owned()));
+        // Only the client knows how long the reply will be, and it may not say.
+        let expected_output_tokens = match &client {
+            Some(client) => client.expected_output_tokens,
+            None => Some(
                 u32::try_from(max_output_tokens)
                     .context("max_output_tokens does not fit into u32")?,
             ),
+        };
+        let client = client.unwrap_or_default();
+        let policy_class = client
+            .policy_class()
+            .map(str::to_owned)
+            .or_else(|| request.policy_class.clone());
+        let session_context = client.session.or_else(|| {
+            session_id.map(|session_id| SessionContext::new(session_id, None, None, None))
+        });
+        let session_id = session_context
+            .as_ref()
+            .map(|session| session.session_id().to_owned());
+
+        Ok(PendingRequest {
+            uuid,
+            request_id: uuid.to_string(),
+            token_seq,
+            isl_tokens: input_length,
+            overlap,
+            shared_cache_hits,
+            track_prefill_tokens: self.config.router_track_prefill_tokens,
+            expected_output_tokens,
             priority_jump,
             strict_priority,
-            policy_class: request.policy_class.clone(),
+            policy_class,
             affinity_id: self.affinity_id(request, session_id.as_deref())?,
             affinity_hold: None,
             session_id,
+            session_context,
+            metadata: client.metadata,
+            prompt_tokens,
             block_hashes,
             kv_transfer_candidates,
+            // A prefill leg is placed with an output of one token, but the request that the
+            // classifier follows ends with the whole reply.
+            context_tokens: input_length.saturating_add(request.effective_max_output_tokens()),
+            classified: ClassificationOverrides::default(),
+            queued_at: self.decay_time_epoch,
+            gate_target: Cell::new(None),
         })
     }
 
@@ -1635,7 +2410,13 @@ impl OfflineReplayRouter {
             candidates.routing_snapshot = self.indexer.routing_snapshot.clone();
         }
         let mut scheduling_request = request.scheduling_request(worker_loads);
-        let eligibility = scheduling_request.eligibility();
+        let mut eligibility = scheduling_request.eligibility();
+        if self.selector_is_exclusive()
+            && let Some(target) = scheduling_request.affinity_target
+        {
+            eligibility =
+                eligibility.with_eligible_affinity_target(&self.workers_with_configs, target);
+        }
         // Best and selected overlap use the same weighted, rounded blocks as
         // the production router's overlap metric.
         let best_available_overlap_blocks = scheduling_request
@@ -1664,7 +2445,15 @@ impl OfflineReplayRouter {
             selection.kv_transfer_source,
             scheduling_request.kv_transfer_candidates.as_ref(),
         )?;
-        let request_id = request.request_id();
+        if let Some(classifier) = &self.classifier {
+            let mut classifier = classifier.lock();
+            if self.classifies() {
+                classifier.selected(request.uuid, selection.worker);
+            } else {
+                classifier.decode_selected(request.uuid, selection.worker);
+            }
+        }
+        let request_id = request.request_id.clone();
         let prefill_load_hint = self.prefill_load_hint_for(
             request.isl_tokens,
             selection.cached_tokens,
@@ -1723,8 +2512,10 @@ impl OfflineReplayRouter {
     }
 
     fn scheduler_id(&self, worker: WorkerWithDpRank) -> Result<usize> {
-        usize::try_from(worker.worker_id)
-            .ok()
+        worker
+            .worker_id
+            .checked_sub(self.worker_id_base)
+            .and_then(|worker_id| usize::try_from(worker_id).ok())
             .and_then(|worker_id| worker_id.checked_mul(self.dp_size as usize))
             .and_then(|base| base.checked_add(worker.dp_rank as usize))
             .ok_or_else(|| anyhow!("scheduler id of {worker:?} does not fit into usize"))
@@ -1750,47 +2541,60 @@ impl OfflineReplayRouter {
 
     fn drain_pending(&mut self, decay_now: Instant) -> Result<Vec<WorkerAdmission>> {
         self.needs_drain = false;
+        self.refuse_overdue(decay_now)?;
+        let gate = self.gate.clone();
+        let gate_is_due = gate.as_ref().is_some_and(|gate| {
+            let is_past_deadline = self.gate_recheck_at.is_some_and(|at| at <= decay_now);
+            gate.take_recheck() || self.gate_recheck_all || is_past_deadline
+        });
+        // As in the live queue, a free worker does not reopen a lane that the gate holds.
+        self.pending.recheck_blocked_lanes(if gate_is_due {
+            self.gate_recheck_at = None;
+            RecheckScope::All
+        } else {
+            RecheckScope::Capacity
+        });
+        self.gate_recheck_all = false;
+        let gate_recheck_at = Cell::new(self.gate_recheck_at);
+        let exclusive = self.selector_is_exclusive();
         let mut admissions = Vec::new();
-        // Replay has no dispatch gate: capacity is the only reason a lane blocks.
-        self.pending.recheck_blocked_lanes(RecheckScope::Capacity);
         let mut class_room: Vec<Option<bool>> = vec![None; self.pending.class_count()];
         loop {
-            // Most completions find an empty queue, which never consults the
-            // predicate, so only snapshot worker loads once one is needed.
-            let mut worker_loads = None;
-            let slots = &self.slots;
-            let workers = &self.workers_with_configs;
             // Every head without an affinity target asks the same question of the same loads,
             // so each class answers it once per pass rather than once per session lane.
             class_room.fill(None);
-            let Some(popped) = self.pending.pop_next(|class_index, class, request| {
-                let unconstrained = request
-                    .affinity_hold
-                    .as_ref()
-                    .and_then(Hold::target)
-                    .is_none();
-                let shared = |room: bool| {
-                    if room {
-                        LaneCheck::Dispatch
-                    } else {
-                        LaneCheck::Blocked(BlockReason::SharedCapacity)
-                    }
-                };
-                if unconstrained && let Some(room) = class_room[class_index] {
-                    return shared(room);
-                }
-                let worker_loads =
-                    worker_loads.get_or_insert_with(|| slots.project_worker_loads(None, decay_now));
-                let room = !Self::request_workers_busy(worker_loads, workers, class, request);
-                if unconstrained {
-                    class_room[class_index] = Some(room);
-                    return shared(room);
-                }
-                LaneCheck::from(room)
-            }) else {
+            let mut pass = DrainPass {
+                gate: gate.as_ref().map(|gate| gate.gate.as_ref()),
+                gate_recheck_at: &gate_recheck_at,
+                slots: &self.slots,
+                workers: &self.workers_with_configs,
+                dp_size: self.dp_size,
+                exclusive,
+                decay_now,
+                worker_loads: None,
+                class_room: &mut class_room,
+            };
+            if let Some((class_index, key)) = pass.prepare(&self.pending) {
+                self.pending.wake_keyed_head(class_index, key);
+            }
+            let Some(popped) = self
+                .pending
+                .pop_next(|class_index, class, request| pass.check(class_index, class, request))
+            else {
                 break;
             };
-            let request = popped.into_payload();
+            let class_index = popped.class_index();
+            let mut request = popped.into_payload();
+            if let Some(gate) = &gate {
+                let target = request.gate_target.take();
+                request.as_head(&self.profile.class(class_index).name, |head| {
+                    gate.gate.dispatched(head, target);
+                });
+                if let Some(target) = target {
+                    request.classified.worker_selection_target = Some(Some(target.into()));
+                }
+            }
+            self.refresh_overlap(&mut request, decay_now);
             let uuid = request.uuid;
             let outcome = self.admit_request(request, decay_now)?;
             admissions.push(WorkerAdmission {
@@ -1802,17 +2606,32 @@ impl OfflineReplayRouter {
                 kv_fetch_source: outcome.kv_fetch_source,
             });
         }
+        self.gate_recheck_at = gate_recheck_at.get();
 
         Ok(admissions)
     }
 
-    fn request_workers_busy(
+    /// Whether the selector keeps a request on its affinity target while that is eligible.
+    fn selector_is_exclusive(&self) -> bool {
+        WorkerSelector::<ReplayWorkerConfig>::uses_exclusive_affinity_target(&self.selector)
+    }
+
+    fn capacity_target(&self, request: &PendingRequest) -> Option<WorkerAffinityTarget> {
+        capacity_target(
+            request,
+            self.selector_is_exclusive(),
+            &self.workers_with_configs,
+            self.dp_size,
+        )
+    }
+
+    fn target_workers_busy(
         worker_loads: &FxHashMap<WorkerWithDpRank, WorkerLoadProjection>,
         workers: &HashMap<WorkerId, ReplayWorkerConfig>,
         class: &PolicyClassConfig,
-        request: &PendingRequest,
+        target: Option<WorkerAffinityTarget>,
     ) -> bool {
-        match request.affinity_hold.as_ref().and_then(Hold::target) {
+        match target {
             Some(target) => {
                 workers
                     .get(&target.worker_id)
@@ -1845,12 +2664,10 @@ impl OfflineReplayRouter {
     }
 
     fn snapshot_for(&self, request: &mut PendingRequest) -> QueueSnapshot {
-        let scheduling_request = request.scheduling_request(FxHashMap::default());
+        let mut scheduling_request = request.scheduling_request(FxHashMap::default());
         let cached_tokens = SchedulingContext::new(&scheduling_request, &self.workers_with_configs)
             .best_cached_tokens();
-        request.token_seq = scheduling_request.token_seq;
-        request.overlap = scheduling_request.overlap;
-        request.kv_transfer_candidates = scheduling_request.kv_transfer_candidates;
+        request.take_back(&mut scheduling_request);
         QueueSnapshot::new(request.isl_tokens, cached_tokens)
     }
 
@@ -1893,6 +2710,9 @@ impl OfflineReplayRouter {
 }
 
 #[cfg(test)]
+mod classifier_tests;
+
+#[cfg(test)]
 mod tests {
     use std::io::Write;
     use std::sync::Arc;
@@ -1921,7 +2741,7 @@ mod tests {
         KvReplayMetadata, KvRouterPlacement, OfflineReplayRouter, ReplayRequestHashes,
         RouterEventBatch, SyncReplayIndexer, WorkerAdmission,
     };
-    use crate::common::protocols::{DirectRequest, MockerConfig};
+    use crate::common::protocols::{DirectRequest, MockerConfig, NativeHostOffloadConfig};
     use crate::replay::ReplayPrefillLoadEstimator;
     use crate::replay::router_shared::replay_cache_owner;
     use aisim_core::replay::{
@@ -2572,6 +3392,41 @@ mod tests {
             },
             storage_tier,
         )
+    }
+
+    #[test]
+    fn a_seed_reaches_a_configured_selection_policy() {
+        let mut policy = NamedTempFile::new().unwrap();
+        write!(
+            policy,
+            "worker_selection: {{aggregated: {{type: dynamo-default-cost-fn}}}}"
+        )
+        .unwrap();
+        let picks = |seed| {
+            let config = KvRouterConfig {
+                router_policy_config: Some(policy.path().display().to_string()),
+                router_temperature: 1.0,
+                ..Default::default()
+            };
+            let mut router = OfflineReplayRouter::new_with_selector_seed(
+                &replay_args(),
+                Some(config),
+                None,
+                &[false; 8],
+                Some(seed),
+                WorkerType::Aggregated,
+                None,
+            )
+            .unwrap();
+            let mut pick = |number| {
+                let request = request(number, 7);
+                let effects = router.on_request_arrival(&request, None, 0.0).unwrap();
+                effects.admissions[0].worker_idx
+            };
+            (1..=32).map(&mut pick).collect::<Vec<_>>()
+        };
+        assert_eq!(picks(7), picks(7));
+        assert_ne!(picks(7), picks(8));
     }
 
     #[test]
@@ -4403,6 +5258,54 @@ policy_classes:
     /// simulation adapter sends to replay.
     fn router_config_json(value: Value) -> KvRouterConfig {
         serde_json::from_value(value).unwrap()
+    }
+
+    /// A live router starts its KV index and its shared cache client for the worker selection's
+    /// inputs, whatever the request classifier reads.
+    #[rstest::rstest]
+    #[case::default_selection("", true)]
+    #[case::thunderagent(
+        "request_classifier: {type: thunderagent}\nworker_selection: {aggregated: thunderagent}\n",
+        false
+    )]
+    #[case::duru(
+        "request_classifier: {type: duru}\nworker_selection: {aggregated: duru}\n",
+        false
+    )]
+    fn cached_prefixes_reach_only_a_selection_that_reads_the_cache(
+        #[case] policy_yaml: &str,
+        #[case] reads_cache: bool,
+        #[values(StorageTier::Device, StorageTier::HostPinned)] tier: StorageTier,
+    ) {
+        let policy = NamedTempFile::new().unwrap();
+        std::fs::write(policy.path(), policy_yaml).unwrap();
+        let mut config = KvRouterConfig {
+            shared_cache_type: "vllm_mooncake".parse().unwrap(),
+            ..router_config()
+        };
+        if !policy_yaml.is_empty() {
+            config.router_policy_config = Some(policy.path().display().to_string());
+        }
+        let mut args = replay_args();
+        args.native_host_offload =
+            Some(NativeHostOffloadConfig::new(64).cluster_shared("test-kv-layout"));
+        let mut placement = seeded_placement(&args, config, 1, false);
+        PlacementPolicy::<DirectRequest>::observe(
+            &mut placement,
+            RouterEventBatch(vec![target_prefix(0, 0, tier)]),
+            0.0,
+        )
+        .unwrap();
+        let target = kv_fetch_target(1);
+        let router = &mut placement.router;
+        let pending = router
+            .build_pending_request(&target, target.max_output_tokens, None, None)
+            .unwrap();
+        let on_pool = pending
+            .shared_cache_hits
+            .is_some_and(|hits| hits.hits_beyond(0) > 0);
+        let on_device = !pending.overlap.tier_overlap_blocks.device.is_empty();
+        assert_eq!(on_pool || on_device, reads_cache);
     }
 
     #[rstest::rstest]

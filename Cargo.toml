@@ -51,6 +51,7 @@ members = [
     "lib/global/view-receiver",
     "lib/router/plugins/catalog",
     "lib/router/plugins/builtin",
+    "lib/router/plugins/session-scheduler",
     "lib/frontend/generate-format",
     "lib/frontend/generate-format-catalog",
     "lib/backends/sglang",
@@ -104,10 +105,11 @@ keywords = ["llm", "genai", "inference", "nvidia", "distributed"]
 
 [workspace.dependencies]
 dynamo-router-policies = { path = "lib/router/plugins/builtin", version = "1.9.0" }
+dynamo-session-scheduler = { path = "lib/router/plugins/session-scheduler", version = "1.9.0" }
 dynamo-generate-format = { path = "lib/frontend/generate-format", version = "1.9.0" }
 dynamo-generate-format-catalog = { path = "lib/frontend/generate-format-catalog", version = "1.9.0" }
-# Published separately by https://github.com/ai-dynamo/aisimulate.
-aisim-core = { version = "=0.15.0-dev.202612010000000115" }
+# A fork of https://github.com/ai-dynamo/aisimulate, until a release has the closed-loop users client.
+aisim-core = { git = "https://github.com/callanjfox/aisim", rev = "c3a377dfa16fdf39eb665ebc069bf1d45005a42f" }
 
 # Local crates
 dynamo-pipeline = { path = "lib/pipeline", version = "1.9.0" }

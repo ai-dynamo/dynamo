@@ -22,8 +22,8 @@ pub struct DefaultWorkerSelector {
     worker_type: &'static str,
     policy: Arc<Mutex<WorkerSelectionPolicy>>,
     rng: Option<Arc<Mutex<fastrand::Rng>>>,
-    /// Factory and worker role of a configured policy; `None` runs Dynamo's default.
-    configured: Option<(WorkerSelectionPolicyFactory, WorkerType)>,
+    /// Factory, worker role and seed of a configured policy; `None` runs Dynamo's default.
+    configured: Option<(WorkerSelectionPolicyFactory, WorkerType, Option<u64>)>,
 }
 impl DefaultWorkerSelector {
     pub fn new(config: Option<SelectionConfig>, worker_type: &'static str) -> Self {
@@ -59,22 +59,25 @@ impl DefaultWorkerSelector {
         }
     }
     /// Run the policy `factory` builds for the `role` pool instead of Dynamo's default. The
-    /// factory builds it as it does for a live router, so no replay seed reaches it.
+    /// factory builds it as it does for a live router, with `seed` as the context's
+    /// [`selection_seed`](WorkerSelectionPolicyContext::selection_seed).
     pub fn with_policy_factory(
         config: SelectionConfig,
         worker_type: &'static str,
         factory: WorkerSelectionPolicyFactory,
         role: WorkerType,
+        seed: Option<u64>,
     ) -> Self {
         let partition = RoutingPartitionRef::new("replay", "default");
         Self {
-            policy: Arc::new(Mutex::new(factory(WorkerSelectionPolicyContext::new(
-                &config, role, partition,
-            )))),
+            policy: Arc::new(Mutex::new(factory(
+                WorkerSelectionPolicyContext::new(&config, role, partition)
+                    .with_selection_seed(seed),
+            ))),
             kv_router_config: config,
             worker_type,
             rng: None,
-            configured: Some((factory, role)),
+            configured: Some((factory, role, seed)),
         }
     }
     /// Handle that reads and updates this selector's runtime parameters from another owner.
@@ -109,11 +112,12 @@ impl DefaultWorkerSelector {
 impl Clone for DefaultWorkerSelector {
     fn clone(&self) -> Self {
         match &self.configured {
-            Some((factory, role)) => Self::with_policy_factory(
+            Some((factory, role, seed)) => Self::with_policy_factory(
                 self.kv_router_config.clone(),
                 self.worker_type,
                 factory.clone(),
                 *role,
+                *seed,
             ),
             None => Self::with_rng(
                 self.kv_router_config.clone(),

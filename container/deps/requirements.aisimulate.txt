@@ -2,5 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Published AISimulate wheel staged into planner and framework runtime wheelhouses.
-# Keep in sync with the aisim-core pins in Cargo.toml and lib/bindings/python/Cargo.toml.
+# NOT in sync on this branch. Cargo.toml, lib/bindings/python/Cargo.toml, pyproject.toml and
+# benchmarks/pyproject.toml pin a commit of a fork, because no release has the closed-loop users
+# client. The wheel builder reads this file and takes published wheels only, so a Git URL cannot go here.
+# The planner, SGLang and TensorRT-LLM images use this wheel. They do not build from this branch: their
+# installers refuse it beside the ai-dynamo wheel, which requires the fork. The vLLM runtime image does
+# not use this file.
+# When a release has the client, pin that release here and in those four files.
 aisim==0.15.0.dev202612010000000115

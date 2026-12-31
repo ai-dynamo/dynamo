@@ -1,0 +1,12 @@
+{
+ "schema_name": "aic_fpm_forward_perf",
+ "schema_version": 7,
+ "coordinate_system": "iteration_totals_balanced_v1",
+ "measurement_policy": "dynamo_native_single_sample_v1",
+ "system": "b300_sxm",
+ "backend": "vllm",
+ "backend_version": "0.32.0",
+ "parquet_sha256": "e3d515c6b225eb3171d7c0e85abe513c6268492ba9585796d0ca3186949a8c8a",
+ "row_count": 53240,
+ "note": "Median time of a prefill step, fitted to the passes of live workers: DeepSeek-V4.1-Flash on GB200, tensor parallel 4, a development build of vLLM 0.35.0. The model, GPU and engine version named here are labels that AISimulate needs."
+}

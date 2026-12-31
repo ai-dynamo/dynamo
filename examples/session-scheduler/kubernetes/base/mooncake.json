@@ -1,0 +1,9 @@
+{
+  "metadata_server": "http://mooncake-master:8080/metadata",
+  "master_server_address": "mooncake-master:50051",
+  "protocol": "rdma",
+  "device_name": "mlx5_0,mlx5_1,mlx5_2,mlx5_3",
+  "mode": "embedded",
+  "global_segment_size": "100GB",
+  "local_buffer_size": "4GB"
+}

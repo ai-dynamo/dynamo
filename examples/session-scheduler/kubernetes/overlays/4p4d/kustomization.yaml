@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Case 4+4: 4 prefill and 4 decode workers, about 1.7 TB of shared KV pool.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../base
+components:
+- ../../../../../recipes/kustomize/components/dynamo-openapi
+- ../../components/gke-rdma
+patches:
+- path: patch-dgd.yaml
+configMapGenerator:
+- name: session-scheduler-policy
+  behavior: merge
+  files:
+  - policy.yaml
+generatorOptions:
+  disableNameSuffixHash: true
+images:
+- name: dynamo-session-scheduler
+  newName: my-registry/dynamo-session-scheduler
+  newTag: my-tag
+sortOptions:
+  order: fifo

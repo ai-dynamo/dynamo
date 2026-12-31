@@ -1,0 +1,6 @@
+{"t": 100, "session": "cp000002000000:made-up:session:root", "parent": null, "reason": "no_capacity", "gate": "rotation", "tier": "silver", "kind": "new"}
+{"t": 110, "session": "cp000003000000:made-up:session:root", "parent": null, "reason": "no_capacity", "gate": "rotation", "tier": "silver", "kind": "new"}
+{"t": 130, "session": "cp000002000000:made-up:session:root", "parent": null, "reason": "no_capacity", "gate": "rotation", "tier": "silver", "kind": "new"}
+{"t": 140, "session": "cp000003000000:made-up:session:root", "parent": null, "reason": "no_capacity", "gate": "rotation", "tier": "silver", "kind": "new"}
+{"t": 200, "session": "cp000003000000:made-up:session:root", "parent": null, "reason": "no_capacity", "gate": "rotation", "tier": "silver", "kind": "new"}
+{"t": 320, "session": "cp000003000000:made-up:session:root", "parent": null, "reason": "no_capacity", "gate": "rotation", "tier": "silver", "kind": "new"}

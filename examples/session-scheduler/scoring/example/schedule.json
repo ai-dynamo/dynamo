@@ -1,0 +1,70 @@
+{
+ "horizon_s": 600,
+ "templates": "templates.jsonl",
+ "scenario": {
+  "ttft": 0.5,
+  "itl": 0.03
+ },
+ "plan": [
+  {
+   "tier": "gold",
+   "cls": "standard",
+   "entries": [
+    {
+     "tmpl": 0,
+     "at_s": 60
+    }
+   ]
+  },
+  {
+   "tier": "silver",
+   "cls": "standard",
+   "entries": [
+    {
+     "tmpl": 1,
+     "at_s": 65
+    }
+   ]
+  },
+  {
+   "tier": "silver",
+   "cls": "standard",
+   "entries": [
+    {
+     "tmpl": 2,
+     "at_s": 100
+    }
+   ]
+  },
+  {
+   "tier": "silver",
+   "cls": "standard",
+   "entries": [
+    {
+     "tmpl": 3,
+     "at_s": 110
+    }
+   ]
+  },
+  {
+   "tier": "silver",
+   "cls": "standard",
+   "entries": [
+    {
+     "tmpl": 4,
+     "at_s": 200
+    }
+   ]
+  },
+  {
+   "tier": "bronze",
+   "cls": "best_effort",
+   "entries": [
+    {
+     "tmpl": 5,
+     "at_s": 70
+    }
+   ]
+  }
+ ]
+}
