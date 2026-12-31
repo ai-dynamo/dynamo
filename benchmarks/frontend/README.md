@@ -146,6 +146,11 @@ recycled:
 | `frontend` | Restart only the frontend pod between runs. |
 | `graph` (default) | Redeploy the entire DGD graph between run groups. |
 
+For a pre-deployed DGD, the readiness check after a reset or tokenizer
+change first tries the configured endpoint. If a frontend restart breaks
+a local port-forward, the check falls back to the DGD Service from inside
+the cluster.
+
 ---
 
 ## CLI Reference
