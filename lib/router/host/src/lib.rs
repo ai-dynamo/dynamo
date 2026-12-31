@@ -50,7 +50,7 @@ use dynamo_runtime::{
 };
 use dynamo_scheduler::host::{
     BookingHandle, CacheHitEstimates, CacheHitWeights, KvSchedulerError, OverlapAnalysis,
-    OverloadedWorkerProvider, PotentialLoad, PrefillLoadEstimator, PromptView,
+    OverloadedWorkerProvider, PotentialLoad, PrefillLoadEstimator, PrefillLookup, PromptView,
     RejectThresholdsProvider, RouterConfigOverride, RoutingConstraints, Selected,
     SelectionAdmission, SelectionError, SelectionOperation, SelectionOutcome, SelectionRun,
     SessionBinding, SharedKvCache, TrackingHashAlgorithm, TrackingHashContext, TrackingHashScope,
@@ -1627,7 +1627,8 @@ impl KvRouter {
         lora_policy: Option<dynamo_lora::policy::RequestPolicy>,
         needs_uncached_prefill: bool,
     ) -> anyhow::Result<AdmittedFindBestMatchOutcome> {
-        let start = Instant::now();
+        // A reused lookup predates admission. Count the comparison once, even on fallback.
+        let start = PrefillLookup::comparison_started().unwrap_or_else(Instant::now);
         if update_states && context_id.is_none() {
             anyhow::bail!("context_id must be provided if update_states is true");
         }

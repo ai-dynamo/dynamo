@@ -21,15 +21,31 @@ pub struct PrefillLookup {
     track_blocks: bool,
 }
 
+struct Comparison {
+    started: Instant,
+    lookup: std::cell::RefCell<Option<Box<PrefillLookup>>>,
+}
+
 tokio::task_local! {
-    static LOOKUP: std::cell::RefCell<Option<Box<PrefillLookup>>>;
+    static COMPARISON: Comparison;
 }
 
 impl PrefillLookup {
-    pub async fn dispatch<F: Future>(self: Box<Self>, dispatch: F) -> F::Output {
-        LOOKUP
-            .scope(std::cell::RefCell::new(Some(self)), dispatch)
-            .await
+    /// Scope the comparison to prefill admission, including a fallback without a winner.
+    pub async fn dispatch_comparison<F: Future>(
+        started: Instant,
+        lookup: Option<Box<Self>>,
+        dispatch: F,
+    ) -> F::Output {
+        let comparison = Comparison {
+            started,
+            lookup: std::cell::RefCell::new(lookup),
+        };
+        COMPARISON.scope(comparison, dispatch).await
+    }
+
+    pub fn comparison_started() -> Option<Instant> {
+        COMPARISON.try_with(|comparison| comparison.started).ok()
     }
 
     pub(super) fn take(
@@ -38,9 +54,9 @@ impl PrefillLookup {
         tokens: usize,
     ) -> Option<(run::PreparedSelectionInputs, LookupTimings)> {
         // Partition keys and worker IDs can coincide across embedded routers.
-        let saved = LOOKUP
-            .try_with(|cell| {
-                cell.borrow_mut().take_if(|saved| {
+        let saved = COMPARISON
+            .try_with(|comparison| {
+                comparison.lookup.borrow_mut().take_if(|saved| {
                     std::ptr::eq(saved.entry.as_ref(), entry)
                         && saved.inputs.isl_tokens == tokens
                         && saved.inputs.block_hashes == hashes

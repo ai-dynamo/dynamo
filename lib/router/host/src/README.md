@@ -50,8 +50,10 @@ is reserved in advance.
 
 The original route remains the fallback for a single group, incompatible settings,
 pins, session affinity, migration retries with excluded workers, custom policies,
-conditional disaggregation, multimodal and adapter requests. Comparison uses a
-shared 50 ms timeout, then falls back to the original route. The timeout cannot
+conditional disaggregation, multimodal and adapter requests. Native Generate and
+structured responses stay on the selected WorkerSet so the frontend can use its
+format and decode worker configuration. Comparison uses a shared 50 ms timeout,
+then falls back to the original route. The timeout cannot
 preempt synchronous hashing or scoring. Request cancellation still stops routing.
 The feature is off by default.
 

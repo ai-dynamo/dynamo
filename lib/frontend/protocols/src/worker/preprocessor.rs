@@ -405,7 +405,7 @@ pub struct PreprocessedRequest {
     #[serde(skip)]
     pub continuation: Option<Arc<dyn RequestContinuation>>,
 
-    /// Keep a native Generate request on the WorkerSet selected for its format.
+    /// Keep the selected WorkerSet when the request format or response parser depends on it.
     /// Frontend-only so the routing constraint survives retries without reaching workers.
     #[builder(default)]
     #[serde(skip)]

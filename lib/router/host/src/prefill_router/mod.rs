@@ -20,7 +20,9 @@ use dynamo_runtime::{
     },
     protocols::{EndpointId, annotated::Annotated},
 };
-use dynamo_scheduler::host::{PrefillLoadEstimator, RouterConfigOverride, RoutingConstraints};
+use dynamo_scheduler::host::{
+    PrefillLoadEstimator, PrefillLookup, RouterConfigOverride, RoutingConstraints,
+};
 use dynamo_worker_selection::host::ConditionalDisaggPolicy;
 use futures::{StreamExt, stream};
 
@@ -1054,6 +1056,7 @@ impl PrefillRouter {
 
         // Comparison is optional. Bound the total wait for all groups together.
         const COMPARISON_BUDGET: std::time::Duration = std::time::Duration::from_millis(50);
+        let comparison_started = compare.then(std::time::Instant::now);
         let choice = if compare {
             tokio::select! {
                 biased;
@@ -1133,7 +1136,7 @@ impl PrefillRouter {
 
         let mut selected_prefill_worker = None;
         let prefill_result = async {
-            // Only the lookup path needs the task-local wrapper. Keep the second
+            // Only the comparison path needs the task-local wrapper. Keep the second
             // dispatch future out of the common path's stack frame.
             let dispatch = || {
                 router.dispatch_prefill(
@@ -1145,8 +1148,15 @@ impl PrefillRouter {
                     &mut selected_prefill_worker,
                 )
             };
-            let dispatched = match lookup.flatten() {
-                Some(lookup) => lookup.dispatch(Box::pin(dispatch())).await?,
+            let dispatched = match comparison_started {
+                Some(started) => {
+                    PrefillLookup::dispatch_comparison(
+                        started,
+                        lookup.flatten(),
+                        Box::pin(dispatch()),
+                    )
+                    .await?
+                }
                 None => dispatch().await?,
             };
             // A lifecycle resumed on a binding without the classifier keeps the classified

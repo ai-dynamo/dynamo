@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::plugins::RouterPluginBuilder;
-use dynamo_scheduler::host::{PrefillLookup, PromptView};
+use dynamo_scheduler::host::PromptView;
 use dynamo_worker_selection::{SelectionConfig, WorkerSelectionPolicy};
 
 // Scratch belongs to a synchronous walk. Never hold it across an await or
@@ -479,6 +479,10 @@ mod tests {
         let second = build(&provider, "pool-b").await;
         let (a, b) = (&first.kv, &second.kv);
         let (entry, peer) = (&first.router, &second.router);
+        let mut structured = inference_request();
+        structured.preserve_selected_worker_set = true;
+        assert!(!entry.compare_groups(&structured));
+        assert!(!peer.compare_groups(&structured));
         let left = [11, 12, 13, 14, 15];
         let right = [21, 22, 23, 24, 25];
         for (router, tokens) in [(a, &left), (b, &right)] {

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import time
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Generator
@@ -244,7 +245,7 @@ def test_native_generate_keeps_the_selected_workerset_during_prefill_routing(
                 )
             stack.enter_context(worker)
 
-    def complete(prompt: list[int]) -> tuple[int, int]:
+    def complete(prompt: list[int], *, timeout: float = 10) -> tuple[int, int]:
         response = send_request(
             f"{base_url}/v1/completions",
             {
@@ -253,7 +254,7 @@ def test_native_generate_keeps_the_selected_workerset_during_prefill_routing(
                 "max_tokens": 1,
                 **router_nvext_extra_body(["worker_id"]),
             },
-            timeout=10,
+            timeout=timeout,
         )
         assert response.status_code == 200, response.text
         workers = require_router_worker_id(response.json())
@@ -308,6 +309,17 @@ def test_native_generate_keeps_the_selected_workerset_during_prefill_routing(
         )
         assert assert_native_stream(native, prompt_tokens=len(prompts[0])) == native_ids
 
-        # These unbound OpenAI requests can still use the warmer pair's prefill and decode.
+        # A comparison that exceeds 50 ms falls back to the initially selected pair.
+        # Use a fresh warm prefix on each retry so a fallback cannot warm both pairs.
+        deadline = time.monotonic() + 10
+        observed = []
         for prompt in prompts[1:]:
-            assert complete(prompt) == ordinary_pair
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            observed.append(complete(prompt, timeout=remaining))
+            if observed[-1] == ordinary_pair:
+                break
+        assert (
+            ordinary_pair in observed
+        ), f"Expected {ordinary_pair}, observed {observed}"
