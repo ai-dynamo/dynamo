@@ -335,16 +335,16 @@ impl PickBookings {
     /// Release the plans of a pick that fails after selection.
     async fn abandon(prefill: Option<RoutePlan>, decode: RoutePlan) {
         if let Some(plan) = prefill {
-            plan.abort(None).await;
+            bounded_release("abandoned prefill plan", plan.abort(None)).await;
         }
-        decode.abort(None).await;
+        bounded_release("abandoned decode plan", decode.abort(None)).await;
     }
 
     /// Release the prefill plan of a pick whose decode selection failed, with
     /// that failure as the cause.
     async fn abandon_prefill(prefill: Option<RoutePlan>, cause: &anyhow::Error) {
         if let Some(plan) = prefill {
-            plan.abort(Some(cause)).await;
+            bounded_release("abandoned prefill plan", plan.abort(Some(cause))).await;
         }
     }
 
@@ -376,8 +376,27 @@ impl PickBookings {
     /// first.
     async fn release_prefill(&self, reservation_id: &str) {
         if let Some((_, booking)) = self.prefill.remove(reservation_id) {
-            booking.release().await;
+            bounded_release("prefill booking", booking.release()).await;
         }
+    }
+}
+
+/// Wait up to [`BOOKKEEPING_TIMEOUT`] for a booking release to be
+/// acknowledged. The release starts on the first poll, before its first
+/// await: the scheduler release and any approximate-LRU release are already
+/// queued, and only their acknowledgements are awaited. So when the wait times
+/// out, the booking is still released; the EPP stops waiting and goes on
+/// with the response callback, instead of blocking it on a stalled lane.
+async fn bounded_release(what: &str, release: impl Future<Output = ()>) {
+    if tokio::time::timeout(BOOKKEEPING_TIMEOUT, release)
+        .await
+        .is_err()
+    {
+        tracing::warn!(
+            booking = what,
+            timeout_secs = BOOKKEEPING_TIMEOUT.as_secs(),
+            "Booking release was not acknowledged in time; it is released without waiting"
+        );
     }
 }
 
@@ -3535,6 +3554,20 @@ mod tests {
         assert!(!holds_a_booking(&fixture.decode_host).await);
 
         fixture.runtime.shutdown();
+    }
+
+    /// A release whose acknowledgement never arrives stops the wait at
+    /// `BOOKKEEPING_TIMEOUT`, so the response callback goes on.
+    #[tokio::test(start_paused = true)]
+    async fn an_unacknowledged_release_stops_waiting_at_the_bookkeeping_timeout() {
+        let started = tokio::time::Instant::now();
+        let waited = tokio::time::timeout(
+            2 * BOOKKEEPING_TIMEOUT,
+            bounded_release("stalled", std::future::pending()),
+        )
+        .await;
+        assert!(waited.is_ok(), "the release wait must be bounded");
+        assert_eq!(started.elapsed(), BOOKKEEPING_TIMEOUT);
     }
 
     /// A failed decode selection releases the pick's prefill booking before
