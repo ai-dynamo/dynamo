@@ -20,6 +20,7 @@ from typing import Any, Mapping, Sequence
 from ..model_tests.families import model_case_profile, model_profile
 from . import CONTRACT_VERSION
 from .bfcl_capture import FAILURES_FILE, TRACE_FILE
+from .bfcl_executor_client import BFCLExecutorClient, executor_session
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_PROFILES = ROOT / "profiles.json"
@@ -902,7 +903,38 @@ def _run_bfcl(
     args: argparse.Namespace, config: Mapping[str, Any], result: dict[str, Any]
 ) -> None:
     try:
-        _run_bfcl_evaluation(args, config, result)
+        executor_socket = os.environ.get("DYNAMO_BFCL_EXECUTOR_SOCKET")
+        if executor_socket and not args.dry_run:
+            try:
+                if args.api_key and args.api_key != "dummy":
+                    raise ValueError(
+                        "BFCL socket execution supports only an unauthenticated loopback endpoint"
+                    )
+                request = {
+                    "image": str(config["image"]),
+                    "preflight_sha256": hashlib.sha256(
+                        BFCL_PREFLIGHT_SCRIPT.encode()
+                    ).hexdigest(),
+                    "capture_sha256": hashlib.sha256(
+                        (ROOT / "bfcl_capture.py").read_bytes()
+                    ).hexdigest(),
+                    "output_dir": str(Path(args.output_dir).resolve()),
+                    "cases": _bfcl_cases(config),
+                    "model": args.model,
+                    "base_url": args.base_url,
+                    "native_calling": bool(config.get("native_calling", True)),
+                    "parallelism": config["parallelism"],
+                    "timeout_seconds": config["timeout_seconds"],
+                }
+                with executor_session(executor_socket, request) as executor:
+                    result["provenance"]["executor"] = "unix-socket"
+                    _run_bfcl_evaluation(args, config, result, executor=executor)
+            except (OSError, ValueError) as exc:
+                result["execution_status"] = "error"
+                result["error"] = f"BFCL evaluator session failed: {exc}"
+                result["summary"]["score"] = None
+        else:
+            _run_bfcl_evaluation(args, config, result)
     finally:
         # Keep evidence paths on early returns and generation/evaluator failures.
         for key, filename in (
@@ -915,7 +947,11 @@ def _run_bfcl(
 
 
 def _run_bfcl_evaluation(
-    args: argparse.Namespace, config: Mapping[str, Any], result: dict[str, Any]
+    args: argparse.Namespace,
+    config: Mapping[str, Any],
+    result: dict[str, Any],
+    *,
+    executor: BFCLExecutorClient | None = None,
 ) -> None:
     output_dir = Path(args.output_dir)
     cases = _bfcl_cases(config)
@@ -943,12 +979,15 @@ def _run_bfcl_evaluation(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired(command, config["timeout_seconds"])
-        completed = _run_command(
-            command,
-            timeout=remaining,
-            log_path=output_dir / f"command-{index:02d}.log",
-            env=environment,
-        )
+        if executor is None:
+            completed = _run_command(
+                command,
+                timeout=remaining,
+                log_path=output_dir / f"command-{index:02d}.log",
+                env=environment,
+            )
+        else:
+            completed = executor.run_phase(("preflight", "generate", "evaluate")[index])
         log_parts.append(str(output_dir / f"command-{index:02d}.log"))
         if completed.returncode != 0:
             result["execution_status"] = "error"
