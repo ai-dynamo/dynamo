@@ -217,6 +217,9 @@ pub async fn build(
             block_size,
             Some(kv_indexer_metrics),
         );
+        if kv_router_config.kv_index_partial_tails {
+            lower_tier.enable_partial_tails();
+        }
         let session_updates = session_prefix_index.map(|index| {
             SessionUpdateSender::for_concurrent(index, Arc::clone(&primary), lower_tier.clone())
         });
@@ -237,6 +240,9 @@ pub async fn build(
         None,
     );
     let lower_tier = LowerTierIndexers::new_with_metrics(1, block_size, Some(kv_indexer_metrics));
+    if kv_router_config.kv_index_partial_tails {
+        lower_tier.enable_partial_tails();
+    }
     let session_updates = session_prefix_index
         .map(|index| SessionUpdateSender::for_legacy(index, primary.clone(), lower_tier.clone()));
     Ok(Indexer::Single {
@@ -336,6 +342,51 @@ mod tests {
     use dynamo_kv_indexer::host::KvIndexerInterface;
     use dynamo_router_protocol::worker::WorkerWithDpRank;
     use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+
+    /// `kv_index_partial_tails` must reach the index the frontend builds, for
+    /// both event-driven lane counts: the ZMQ listener accepts tail stores
+    /// only for an index that has a tail index.
+    #[tokio::test]
+    async fn built_indexer_indexes_partial_tails_when_enabled() {
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+            .await
+            .unwrap();
+        for router_event_threads in [1, 2] {
+            for kv_index_partial_tails in [false, true] {
+                let component = drt
+                    .namespace(format!(
+                        "test-ns-partial-tails-{router_event_threads}-{kv_index_partial_tails}"
+                    ))
+                    .unwrap()
+                    .component("router")
+                    .unwrap();
+                let config = KvRouterConfig {
+                    use_kv_events: true,
+                    kv_index_partial_tails,
+                    router_event_threads,
+                    ..Default::default()
+                };
+                let no_selectors: ModeSelectors = Arc::new(|_| None);
+                let indexer = build(
+                    &component,
+                    &config,
+                    4,
+                    None,
+                    CancellationToken::new(),
+                    None,
+                    no_selectors,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    indexer.indexes_partial_tails(),
+                    kv_index_partial_tails,
+                    "threads={router_event_threads}"
+                );
+            }
+        }
+    }
 
     /// With `router_predicted_ttl_secs` set, a routing decision must predict
     /// the routed hybrid worker's checkpoint on the index the frontend builds

@@ -185,7 +185,8 @@ impl PartialTailIndex {
     /// `tokens` and `options` are the request's, as hashed for `tiered`;
     /// multimodal requests are not credited, so `block_mm_infos` is ignored.
     /// The unit hashes of one block window are computed once per request and
-    /// unit, and only for a window some rank with tails starts at.
+    /// unit, and only for a window some rank with tails starts at. They are
+    /// computed without the lock, so tail writers do not wait on hashing.
     pub fn credit(
         &self,
         tiered: &mut TieredMatchDetails,
@@ -193,19 +194,15 @@ impl PartialTailIndex {
         block_size: u32,
         options: BlockHashOptions<'_>,
     ) {
-        let ranks = self.ranks.read();
-        if ranks.is_empty() || block_size == 0 {
+        if block_size == 0 {
             return;
         }
-        let options = BlockHashOptions {
-            block_mm_infos: None,
-            ..options
-        };
         let block = block_size as usize;
         // The engine always computes the final prompt token.
         let reusable = tokens.len().saturating_sub(1);
-        let mut windows: FxHashMap<(usize, u32), Vec<LocalBlockHash>> = FxHashMap::default();
-        for (&(worker, tier), rank) in ranks.iter() {
+        // (rank, tier, anchor, window start, unit, at most this many units)
+        let mut walks = Vec::new();
+        for (&(worker, tier), rank) in self.ranks.read().iter() {
             let Some((matched_blocks, anchor)) = full_block_anchor(tiered, worker) else {
                 continue;
             };
@@ -218,18 +215,37 @@ impl PartialTailIndex {
             let max_units = (block / unit)
                 .saturating_sub(1)
                 .min((reusable - start) / unit);
-            if max_units == 0 {
-                continue;
+            if max_units > 0 {
+                walks.push((worker, tier, anchor, start, rank.unit, max_units));
             }
-            let unit_hashes = windows.entry((start, rank.unit)).or_insert_with(|| {
+        }
+        if walks.is_empty() {
+            return;
+        }
+        let options = BlockHashOptions {
+            block_mm_infos: None,
+            ..options
+        };
+        let mut windows: FxHashMap<(usize, u32), Vec<LocalBlockHash>> = FxHashMap::default();
+        for &(_, _, _, start, unit, _) in &walks {
+            windows.entry((start, unit)).or_insert_with(|| {
                 let end = tokens.len().min(start + block + options.lookahead());
-                compute_block_hash_for_seq(&tokens[start..end], rank.unit, options)
+                compute_block_hash_for_seq(&tokens[start..end], unit, options)
             });
+        }
+        let ranks = self.ranks.read();
+        for (worker, tier, anchor, start, unit, max_units) in walks {
+            // A rank cleared or restarted with another unit since the first
+            // read is skipped.
+            let Some(rank) = ranks.get(&(worker, tier)).filter(|rank| rank.unit == unit) else {
+                continue;
+            };
+            let unit_hashes = &windows[&(start, unit)];
             let matched = rank.walk(anchor, &unit_hashes[..max_units.min(unit_hashes.len())]);
             if matched > 0 {
                 tiered
                     .partial_tail_tokens
-                    .insert((worker, tier), matched * unit);
+                    .insert((worker, tier), matched * unit as usize);
             }
         }
     }
@@ -438,7 +454,9 @@ mod tests {
     fn a_tail_below_an_unpublished_parent_is_not_credited() {
         let index = PartialTailIndex::new();
         let tokens = prompt();
-        index.apply_event(&tail_store(A, Some(999), &tokens[10..12], &[12]));
+        // The tokens are the first unit after the matched block, so only the
+        // parent tells this tail apart from one stored below block 100.
+        index.apply_event(&tail_store(A, Some(999), &tokens[8..10], &[12]));
         let credit = credited(&index, device_match(&[(A, 1, 100)]), &tokens);
         assert!(credit.is_empty());
     }
@@ -579,9 +597,9 @@ mod tests {
 
     /// A recorded event stream of full blocks, root and chained tails,
     /// removals and a clear, replayed through the router's indexer: the
-    /// predicted tail tokens at each probe, and a ranking that flips when the
-    /// longer tail loses a unit. Replayed with the option off, the stream
-    /// gives what it gives without its tail events.
+    /// predicted tail tokens at each probe, including when the longer tail
+    /// loses a unit. Replayed with the option off, the stream gives what it
+    /// gives without its tail events.
     #[tokio::test]
     async fn replayed_tail_stream_predicts_tail_tokens_and_is_inert_when_off() {
         let tokens = prompt();
@@ -609,7 +627,8 @@ mod tests {
         assert_eq!(tails[&(B, StorageTier::Device)], 4);
         assert!(!tails.contains_key(&(A, StorageTier::Device)));
 
-        // A loses its second unit: the walk stops after one, and B ranks first.
+        // A loses its second unit: the walk stops after one, so B now holds
+        // the longer matched tail.
         for event in probe_after_removal.clone() {
             on.apply_event_routed(event).await.unwrap();
         }

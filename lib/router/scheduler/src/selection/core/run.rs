@@ -859,6 +859,7 @@ impl SelectionCore {
         // A multimodal prompt gets no tail credit: its block metadata is per
         // full block, so its unit hashes cannot be reproduced.
         if allow_cache_credit
+            && entry.indexer.indexes_partial_tails()
             && let Some((tokens, block_mm_infos)) = prompt.routing_tokens_and_mm_infos()
             && block_mm_infos.is_none_or(|infos| infos.iter().all(Option::is_none))
         {

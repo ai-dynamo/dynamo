@@ -1054,6 +1054,8 @@ struct SelectionObservation {
     cache_owner: Vec<(WorkerId, Option<u64>, Option<u64>)>,
     /// Per row: worker, advertised `max_num_seqs`.
     max_num_seqs: Vec<(WorkerId, Option<u64>)>,
+    /// Per row: worker, effective overlap in weighted blocks.
+    effective_overlap_blocks: Vec<(WorkerId, f64)>,
 }
 
 impl dynamo_worker_selection::WorkerPicker for CapturingPicker {
@@ -1093,6 +1095,20 @@ impl dynamo_worker_selection::WorkerPicker for CapturingPicker {
                 .map(|row| {
                     let info = input.info(row).expect("row in range");
                     (info.worker().worker_id, info.max_num_seqs())
+                })
+                .collect(),
+            effective_overlap_blocks: (0..input.len())
+                .map(|row| {
+                    let info = input.info(row).expect("row in range");
+                    let cache = input.cache().expect("CACHE inputs requested");
+                    (
+                        info.worker().worker_id,
+                        cache
+                            .get(row)
+                            .expect("row in range")
+                            .accounting_cache_estimate()
+                            .0,
+                    )
                 })
                 .collect(),
         });
@@ -1166,6 +1182,113 @@ async fn picker_reads_cache_owner_occupancy() {
     let mut seen = observed.lock()[0].cache_owner.clone();
     seen.sort_unstable();
     assert_eq!(seen, [(1, Some(2), Some(1024)), (2, None, Some(1024))]);
+    core.shutdown();
+}
+
+/// With `partial_tails` on, a select credits each worker's matched sub-block
+/// tail: two workers share a full block, the one with the longer tail has the
+/// larger effective overlap, and the order flips once that tail is removed.
+#[tokio::test]
+async fn select_credits_partial_tails_and_the_order_flips_when_a_tail_is_removed() {
+    use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData, KvCacheStoreData, RouterEvent};
+    use dynamo_kv_hashing::ExternalSequenceBlockHash;
+    use dynamo_kv_hashing::routing::{
+        BlockHashOptions, compute_block_hash_for_seq, compute_seq_hash_for_block,
+    };
+    use dynamo_kv_indexer::testing::{remove_event, stored_blocks_with_sequence_hashes};
+    use dynamo_kv_indexer::{IndexerConfig, IndexerPolicy};
+
+    const BLOCK: u32 = 8;
+    const UNIT: u32 = 2;
+    // One full block, three tail units, and the final token.
+    let tokens: Vec<u32> = (0..15).collect();
+    let (factory, observed) = capturing_policy_factory();
+    let core = core_with(
+        test_config(true),
+        SelectionHost::default(),
+        Some(factory),
+        WorkerType::Aggregated,
+        None,
+    );
+    core.index_registry.set_indexer_policy(
+        IndexerPolicy::from_config(&IndexerConfig {
+            use_kv_events: true,
+            index_partial_tails: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    for id in [1, 2] {
+        core.upsert_worker(WorkerRequest {
+            block_size: Some(BLOCK),
+            ..worker_with_kv_events(id)
+        })
+        .await
+        .unwrap();
+    }
+    let entry = core.entry(&default_key()).unwrap();
+    assert!(entry.indexer.indexes_partial_tails());
+
+    let full = compute_block_hash_for_seq(&tokens[..8], BLOCK, BlockHashOptions::default());
+    let tail = |worker_id, hashes: &[u64]| {
+        let tail_tokens = &tokens[8..8 + UNIT as usize * hashes.len()];
+        RouterEvent::new(
+            worker_id,
+            KvCacheEvent {
+                event_id: 2,
+                data: KvCacheEventData::Stored(KvCacheStoreData {
+                    parent_hash: Some(ExternalSequenceBlockHash(
+                        compute_seq_hash_for_block(&full)[0],
+                    )),
+                    start_position: None,
+                    blocks: stored_blocks_with_sequence_hashes(
+                        &compute_block_hash_for_seq(tail_tokens, UNIT, BlockHashOptions::default()),
+                        hashes,
+                    ),
+                }),
+                dp_rank: 0,
+            },
+        )
+        .with_partial_tail_unit(std::num::NonZeroU32::new(UNIT).unwrap())
+    };
+    for (id, tail_hashes) in [(1, &[11][..]), (2, &[21, 22][..])] {
+        let full_store = store_event(id, 0, 1, &[], &[full[0].0], StorageTier::Device);
+        entry.indexer.apply_event_routed(full_store).await.unwrap();
+        entry
+            .indexer
+            .apply_event_routed(tail(id, tail_hashes))
+            .await
+            .unwrap();
+    }
+    entry.indexer.dump_events().await.unwrap();
+
+    let select = || {
+        let mut request = select_request();
+        request.prompt.token_ids = Some(tokens.clone());
+        request
+    };
+    let overlap = |observation: &SelectionObservation| {
+        let mut rows = observation.effective_overlap_blocks.clone();
+        rows.sort_by_key(|(worker_id, _)| *worker_id);
+        rows
+    };
+    core.select(select()).await.unwrap();
+    // One full block plus 2 or 4 of 8 tail tokens.
+    assert_eq!(overlap(&observed.lock()[0]), [(1, 1.25), (2, 1.5)]);
+
+    entry
+        .indexer
+        .apply_event_routed(remove_event(
+            2,
+            3,
+            0,
+            vec![ExternalSequenceBlockHash(21), ExternalSequenceBlockHash(22)],
+        ))
+        .await
+        .unwrap();
+    entry.indexer.dump_events().await.unwrap();
+    core.select(select()).await.unwrap();
+    assert_eq!(overlap(&observed.lock()[1]), [(1, 1.25), (2, 1.0)]);
     core.shutdown();
 }
 

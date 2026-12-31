@@ -274,7 +274,7 @@ def test_load_aware_cli_applies_no_cache_load_balancing_preset() -> None:
     KvRouterArgGroup().add_arguments(parser)
 
     with pytest.warns(FutureWarning, match="deprecated"):
-        args = parser.parse_args(["--load-aware"])
+        args = parser.parse_args(["--load-aware", "--kv-index-partial-tails"])
 
     assert args.load_aware is True
     config = KvRouterConfigBase.from_cli_args(args)
