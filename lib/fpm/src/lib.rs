@@ -809,7 +809,7 @@ mod tests {
         // Stamping the same ID reproduces msgspec's bytes, so Python decodes a
         // stamped frame as it decodes the engine's.
         assert_eq!(stamp_worker_id(PYTHON_PASS, "w").unwrap(), PYTHON_PASS);
-        assert!(stamp_worker_id(b"not msgpack", "w").is_err());
+        assert!(stamp_worker_id(b"\x81", "w").is_err());
         assert!(stamp_worker_id(&rmp_serde::to_vec_named(&[1]).unwrap(), "w").is_err());
     }
 

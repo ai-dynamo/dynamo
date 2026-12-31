@@ -4,7 +4,7 @@
 use tonic_v14 as tonic;
 
 use std::collections::HashSet;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -1456,13 +1456,13 @@ fn fpm_sources(
             "{DYN_FORWARDPASS_METRIC_PORT}={base_port:?} must be a port that leaves room for local data-parallel ranks {ranks:?}"
         ))
     };
-    let base_port: u16 = base_port.trim().parse().map_err(|_| invalid())?;
+    let base_port: NonZeroU16 = base_port.trim().parse().map_err(|_| invalid())?;
     ranks
         .clone()
         .map(|rank| {
             let port = u16::try_from(rank)
                 .ok()
-                .and_then(|rank| base_port.checked_add(rank))
+                .and_then(|rank| base_port.get().checked_add(rank))
                 .ok_or_else(invalid)?;
             Ok(zmq_connect_endpoint(
                 &format!("tcp://*:{port}"),
@@ -1658,7 +1658,7 @@ mod tests {
                 "tcp://10.0.0.7:20383".to_string(),
             ])
         );
-        for invalid in ["", "port", "70000", "65535"] {
+        for invalid in ["", "0", "port", "70000", "65535"] {
             let error = fpm_sources(Some(invalid), &(0..2), &remote).unwrap_err();
             assert_eq!(
                 error.error_type(),

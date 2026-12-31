@@ -43,6 +43,7 @@ while [[ $# -gt 0 ]]; do
             echo "  VLLM_REASONING_PARSER   vLLM reasoning parser (default: none); pair with DYN_REASONING_PARSER"
             echo "  DYN_REASONING_PARSER    Dynamo frontend reasoning parser (default: unset)"
             echo "  DYNAMO_SIDECAR_BIN      Require this absolute native binary path (no fallback)"
+            echo "  DYN_FORWARDPASS_METRIC_PORT  Publish forward-pass metrics for Planner (default: off)"
             exit 0
             ;;
         *)
@@ -70,6 +71,13 @@ if [[ -z "$GPU_MEM_ARGS" ]]; then
     GPU_MEM_ARGS="--kv-cache-memory-bytes $DEFAULT_KV_CACHE_BYTES --gpu-memory-utilization 0.01"
 fi
 
+FPM_ARGS=()
+if [[ -n "${DYN_FORWARDPASS_METRIC_PORT:-}" ]]; then
+    DYN_FORWARDPASS_METRIC_PORT=$(fpm_base_port "$DYN_FORWARDPASS_METRIC_PORT" 0)
+    export DYN_FORWARDPASS_METRIC_PORT
+    FPM_ARGS=(--scheduler-cls dynamo.vllm.instrumented_scheduler.InstrumentedScheduler)
+fi
+
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
 print_launch_banner "Launching vLLM Native-gRPC Sidecar (1 GPU)" "$MODEL" "$HTTP_PORT" \
     "vLLM HTTP:  http://127.0.0.1:${VLLM_RS_HTTP_PORT}" \
@@ -91,6 +99,7 @@ vllm-rs serve "$MODEL" \
     -- \
     --enforce-eager \
     --max-num-seqs "$MAX_CONCURRENT_SEQS" \
+    "${FPM_ARGS[@]}" \
     $GPU_MEM_ARGS \
     "${EXTRA_ARGS[@]}" &
 

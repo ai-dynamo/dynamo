@@ -42,6 +42,7 @@ while [[ $# -gt 0 ]]; do
             echo "  VLLM_PD_GRPC_PORT       PD vLLM gRPC port (default: 30011)"
             echo "  VLLM_ENCODER_GPU        Encoder GPU index (default: 0)"
             echo "  VLLM_PD_GPU             PD GPU index (default: 1)"
+            echo "  DYN_FORWARDPASS_METRIC_PORT  Publish FPM for PD on this port (default: off)"
             exit 0
             ;;
         *)
@@ -86,6 +87,14 @@ if [[ -z "$GPU_MEM_ARGS" ]]; then
     GPU_MEM_ARGS="--kv-cache-memory-bytes $DEFAULT_KV_CACHE_BYTES --gpu-memory-utilization 0.01"
 fi
 
+FPM_ARGS=()
+PD_FPM_ENV=()
+if [[ -n "${DYN_FORWARDPASS_METRIC_PORT:-}" ]]; then
+    DYN_FORWARDPASS_METRIC_PORT=$(fpm_base_port "$DYN_FORWARDPASS_METRIC_PORT" 0)
+    FPM_ARGS=(--scheduler-cls dynamo.vllm.instrumented_scheduler.InstrumentedScheduler)
+    PD_FPM_ENV=("DYN_FORWARDPASS_METRIC_PORT=$DYN_FORWARDPASS_METRIC_PORT")
+fi
+
 ENCODER_EC_CONFIG="{\"ec_connector\":\"ECExampleConnector\",\"ec_role\":\"ec_producer\",\"ec_connector_extra_config\":{\"shared_storage_path\":\"${EC_SHARED_STORAGE_PATH}\"}}"
 CONSUMER_EC_CONFIG="{\"ec_connector\":\"ECExampleConnector\",\"ec_role\":\"ec_consumer\",\"ec_connector_extra_config\":{\"shared_storage_path\":\"${EC_SHARED_STORAGE_PATH}\"}}"
 
@@ -99,6 +108,7 @@ python -m dynamo.frontend &
 
 # Encoder-only vLLM has no KV cache, so GPU_MEM_ARGS is inapplicable.
 # ENCODER_GPU_MEMORY_UTILIZATION sets --gpu-memory-utilization independently.
+env -u DYN_FORWARDPASS_METRIC_PORT \
 CUDA_VISIBLE_DEVICES="$VLLM_ENCODER_GPU" \
 vllm-rs serve "$MODEL" \
     --host 127.0.0.1 \
@@ -117,6 +127,7 @@ vllm-rs serve "$MODEL" \
     "${EXTRA_ARGS[@]}" &
 
 # shellcheck disable=SC2086 # GPU_MEM_ARGS intentionally expands into multiple flags.
+env "${PD_FPM_ENV[@]}" \
 CUDA_VISIBLE_DEVICES="$VLLM_PD_GPU" \
 vllm-rs serve "$MODEL" \
     --host 127.0.0.1 \
@@ -128,14 +139,17 @@ vllm-rs serve "$MODEL" \
     --enforce-eager \
     --max-num-seqs "$MAX_CONCURRENT_SEQS" \
     --ec-transfer-config "$CONSUMER_EC_CONFIG" \
+    "${FPM_ARGS[@]}" \
     $GPU_MEM_ARGS \
     "${EXTRA_ARGS[@]}" &
 
+env -u DYN_FORWARDPASS_METRIC_PORT \
 DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT1:-8081}" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "127.0.0.1:${VLLM_ENCODER_GRPC_PORT}" \
     --disaggregation-mode encode &
 
+env "${PD_FPM_ENV[@]}" \
 DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT2:-8082}" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "127.0.0.1:${VLLM_PD_GRPC_PORT}" \

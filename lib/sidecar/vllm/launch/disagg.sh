@@ -95,6 +95,7 @@ PREFILL_FPM_ARGS=()
 DECODE_FPM_ENV=()
 PREFILL_FPM_ENV=()
 if [[ -n "${DYN_FORWARDPASS_METRIC_PORT:-}" ]]; then
+    DYN_FORWARDPASS_METRIC_PORT=$(fpm_base_port "$DYN_FORWARDPASS_METRIC_PORT" 1)
     DECODE_FPM_PORT="$DYN_FORWARDPASS_METRIC_PORT"
     PREFILL_FPM_PORT=$((DYN_FORWARDPASS_METRIC_PORT + 1))
     DECODE_FPM_ARGS=(--scheduler-cls dynamo.vllm.instrumented_scheduler.InstrumentedScheduler)

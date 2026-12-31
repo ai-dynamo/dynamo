@@ -43,6 +43,7 @@ while [[ $# -gt 0 ]]; do
             echo "  VLLM_DECODE_NIXL_SIDE_CHANNEL_PORT   Decode NIXL port (default: 5602)"
             echo "  VLLM_PREFILL_KV_EVENT_PORT   Prefill KV event port (default: 20081)"
             echo "  VLLM_PREFILL_KV_REPLAY_PORT  Prefill KV event replay port (default: 20181)"
+            echo "  DYN_FORWARDPASS_METRIC_PORT  Publish FPM for decode on this port, prefill on the next (default: off)"
             exit 0
             ;;
         *)
@@ -94,6 +95,16 @@ if [[ -z "$GPU_MEM_ARGS" ]]; then
     GPU_MEM_ARGS="--kv-cache-memory-bytes $DEFAULT_KV_CACHE_BYTES --gpu-memory-utilization 0.01"
 fi
 
+FPM_ARGS=()
+DECODE_FPM_ENV=()
+PREFILL_FPM_ENV=()
+if [[ -n "${DYN_FORWARDPASS_METRIC_PORT:-}" ]]; then
+    DYN_FORWARDPASS_METRIC_PORT=$(fpm_base_port "$DYN_FORWARDPASS_METRIC_PORT" 1)
+    FPM_ARGS=(--scheduler-cls dynamo.vllm.instrumented_scheduler.InstrumentedScheduler)
+    DECODE_FPM_ENV=("DYN_FORWARDPASS_METRIC_PORT=$DYN_FORWARDPASS_METRIC_PORT")
+    PREFILL_FPM_ENV=("DYN_FORWARDPASS_METRIC_PORT=$((DYN_FORWARDPASS_METRIC_PORT + 1))")
+fi
+
 ENCODER_EC_CONFIG="{\"ec_connector\":\"ECExampleConnector\",\"ec_role\":\"ec_producer\",\"ec_connector_extra_config\":{\"shared_storage_path\":\"${EC_SHARED_STORAGE_PATH}\"}}"
 CONSUMER_EC_CONFIG="{\"ec_connector\":\"ECExampleConnector\",\"ec_role\":\"ec_consumer\",\"ec_connector_extra_config\":{\"shared_storage_path\":\"${EC_SHARED_STORAGE_PATH}\"}}"
 
@@ -108,6 +119,7 @@ python -m dynamo.frontend &
 
 # Encoder-only vLLM has no KV cache, so GPU_MEM_ARGS is inapplicable.
 # ENCODER_GPU_MEMORY_UTILIZATION sets --gpu-memory-utilization independently.
+env -u DYN_FORWARDPASS_METRIC_PORT \
 CUDA_VISIBLE_DEVICES="$VLLM_ENCODER_GPU" \
 vllm-rs serve "$MODEL" \
     --host 127.0.0.1 \
@@ -126,6 +138,7 @@ vllm-rs serve "$MODEL" \
     "${EXTRA_ARGS[@]}" &
 
 # shellcheck disable=SC2086 # GPU_MEM_ARGS intentionally expands into multiple flags.
+env "${PREFILL_FPM_ENV[@]}" \
 CUDA_VISIBLE_DEVICES="$VLLM_PREFILL_GPU" \
 VLLM_NIXL_SIDE_CHANNEL_PORT="$VLLM_PREFILL_NIXL_SIDE_CHANNEL_PORT" \
 vllm-rs serve "$MODEL" \
@@ -140,10 +153,12 @@ vllm-rs serve "$MODEL" \
     --ec-transfer-config "$CONSUMER_EC_CONFIG" \
     --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}' \
     --kv-events-config "{\"publisher\":\"zmq\",\"topic\":\"kv-events\",\"endpoint\":\"tcp://*:${VLLM_PREFILL_KV_EVENT_PORT}\",\"replay_endpoint\":\"tcp://*:${VLLM_PREFILL_KV_REPLAY_PORT}\",\"enable_kv_cache_events\":true}" \
+    "${FPM_ARGS[@]}" \
     $GPU_MEM_ARGS \
     "${EXTRA_ARGS[@]}" &
 
 # shellcheck disable=SC2086 # GPU_MEM_ARGS intentionally expands into multiple flags.
+env "${DECODE_FPM_ENV[@]}" \
 CUDA_VISIBLE_DEVICES="$VLLM_DECODE_GPU" \
 VLLM_NIXL_SIDE_CHANNEL_PORT="$VLLM_DECODE_NIXL_SIDE_CHANNEL_PORT" \
 vllm-rs serve "$MODEL" \
@@ -156,19 +171,23 @@ vllm-rs serve "$MODEL" \
     --enforce-eager \
     --max-num-seqs "$MAX_CONCURRENT_SEQS" \
     --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}' \
+    "${FPM_ARGS[@]}" \
     $GPU_MEM_ARGS \
     "${EXTRA_ARGS[@]}" &
 
+env -u DYN_FORWARDPASS_METRIC_PORT \
 DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT1:-8081}" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "127.0.0.1:${VLLM_ENCODER_GRPC_PORT}" \
     --disaggregation-mode encode &
 
+env "${DECODE_FPM_ENV[@]}" \
 DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT2:-8082}" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "127.0.0.1:${VLLM_DECODE_GRPC_PORT}" \
     --disaggregation-mode decode &
 
+env "${PREFILL_FPM_ENV[@]}" \
 DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT3:-8083}" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "127.0.0.1:${VLLM_PREFILL_GRPC_PORT}" \

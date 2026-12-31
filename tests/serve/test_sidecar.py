@@ -219,8 +219,7 @@ class SidecarConfig(EngineConfig):
     engine_args: dict | None = None
     chat_template: str | None = None
     payload_fixture: str | None = None
-    # After the payloads, every worker of these components must publish fresh
-    # forward-pass metrics under its discovery instance ID.
+    # Components whose FPM is checked after the test payloads run.
     fpm_components: tuple[str, ...] = ()
 
 
@@ -471,6 +470,49 @@ sidecar_configs = {
         )
         for topology in ("e_pd", "e_p_d")
     },
+    **{
+        f"vllm_image_{topology}": SidecarConfig(
+            name=f"vllm_image_{topology}",
+            directory=vllm_sidecar_dir,
+            script_name=f"disagg_multimodal_{topology}.sh",
+            model="Qwen/Qwen2-VL-2B-Instruct",
+            gpu_env=_on_first_gpu(
+                "VLLM_ENCODER_GPU", "VLLM_PD_GPU", "VLLM_PREFILL_GPU", "VLLM_DECODE_GPU"
+            ),
+            port_env={
+                "DYN_FORWARDPASS_METRIC_PORT": (
+                    2 if topology == "epd" else 1,
+                    DynamoPortRange.FPM,
+                )
+            },
+            fpm_components=("prefill", "backend")
+            if topology == "epd"
+            else ("backend",),
+            marks=[
+                pytest.mark.vllm,
+                pytest.mark.multimodal,
+                pytest.mark.gpu_1,
+                pytest.mark.nightly,
+                pytest.mark.timeout(1800),
+                pytest.mark.requested_vllm_kv_cache_bytes(1119388000),
+            ],
+            timeout=1200,
+            health_check_workers=True,
+            health_check_worker_count=3 if topology == "epd" else 2,
+            env={
+                "PYTHONUNBUFFERED": "1",
+                "DYN_COMPONENT": "backend",
+                "DYN_ENDPOINT": "generate",
+                "DYN_REQUEST_PLANE": "tcp",
+                "DYN_FPM_PUBLISH_MODE": "on_change",
+                "DYN_FPM_MIN_PUBLISH_INTERVAL_MS": "10",
+                "DYN_FPM_MAX_PUBLISH_INTERVAL_MS": "500",
+                "MAX_MODEL_LEN": "2048",
+            },
+            request_payloads=make_encoder_image_payloads(split=topology == "epd"),
+        )
+        for topology in ("e_pd", "epd")
+    },
     # Migration coverage only; KV-routing payloads run for vLLM and SGLang.
     "trtllm_kv_router": SidecarConfig(
         name="trtllm_kv_router",
@@ -548,6 +590,11 @@ sidecar_configs = {
             "PYTHONUNBUFFERED": "1",
             "DYN_REQUEST_PLANE": "tcp",
             "MAX_MODEL_LEN": "2048",
+            "DYN_COMPONENT": "backend",
+            "DYN_ENDPOINT": "generate",
+            "DYN_FPM_PUBLISH_MODE": "on_change",
+            "DYN_FPM_MIN_PUBLISH_INTERVAL_MS": "10",
+            "DYN_FPM_MAX_PUBLISH_INTERVAL_MS": "500",
         },
         # disagg.sh launches decode as worker 1 and prefill as worker 2.
         request_payloads=_disaggregated_payloads(
