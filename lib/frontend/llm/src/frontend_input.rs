@@ -29,9 +29,9 @@ pub use self::engine_config::EngineConfig;
 pub(crate) use self::extension::FrontendRouteExtension;
 pub(crate) use self::frontend_core::{
     FrontendCore, FrontendCoreConfig, FrontendHandle, InputLifecycle, SystemRoutes,
-    admin_api_enabled_from_env, default_admin_host, default_admin_port, default_rl_port,
-    log_http_response, rl_routes, spawn_admin_listener, spawn_admin_on_listener, spawn_rl_listener,
-    system_trace_layer,
+    admin_api_enabled_from_env, admit_inference, default_admin_host, default_admin_port,
+    default_rl_port, log_http_response, rl_routes, spawn_admin_listener, spawn_admin_on_listener,
+    spawn_rl_listener, system_trace_layer,
 };
 pub(crate) use self::route_doc::RouteDoc;
 
@@ -1043,7 +1043,7 @@ mod tests {
 
         async fn run(self: Box<Self>, host: InputHost) -> anyhow::Result<()> {
             let lifecycle = host.lifecycle();
-            let permit = lifecycle.acquire_inflight();
+            let permit = admit_inference(lifecycle.observer()).unwrap();
             let stop = lifecycle.shutdown_token();
             let _ = self.tokens.send((lifecycle.drain_token(), stop.clone()));
             let _ = self.release.await;

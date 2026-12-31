@@ -21,8 +21,9 @@ use super::frontend_extension::{
 };
 use crate::frontend_input::{
     FrontendCore, FrontendCoreConfig, FrontendHandle, SystemRoutes, admin_api_enabled_from_env,
-    default_admin_host, default_admin_port, default_rl_port, log_http_response, rl_routes,
-    spawn_admin_listener, spawn_admin_on_listener, spawn_rl_listener, system_trace_layer,
+    admit_inference, default_admin_host, default_admin_port, default_rl_port, log_http_response,
+    rl_routes, spawn_admin_listener, spawn_admin_on_listener, spawn_rl_listener,
+    system_trace_layer,
 };
 use crate::grpc::service::kserve::{
     has_kserve_ready_model, is_kserve_model_ready, is_named_kserve_model_ready,
@@ -253,20 +254,9 @@ async fn track_inflight_inference(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let state = &readiness.state;
-
-    // Requests rejected during draining should not extend the drain window.
-    if !state.is_ready() {
+    let Some(permit) = admit_inference(&readiness.state.service_observer) else {
         return readiness.rejection(&request);
-    }
-
-    let permit = state.acquire_inflight();
-    // Close the race where shutdown starts after the readiness check but
-    // before this request is counted as inflight.
-    if !state.is_ready() {
-        drop(permit);
-        return readiness.rejection(&request);
-    }
+    };
 
     let response = next.run(request).await;
     track_inflight_response(response, permit)

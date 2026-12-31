@@ -116,13 +116,6 @@ impl InputLifecycle {
         &self.observer
     }
 
-    /// Take the in-flight permit for one request, and hold it until the request is
-    /// done. The host's drain waits for every permit; a request that holds none is
-    /// invisible to that wait and is cut as soon as the drain starts.
-    pub(crate) fn acquire_inflight(&self) -> InflightPermit {
-        self.observer.acquire_inflight()
-    }
-
     /// Cancelled as soon as graceful shutdown begins (phase 1).
     pub(crate) fn drain_token(&self) -> CancellationToken {
         self.drain_token.clone()
@@ -586,9 +579,30 @@ pub(crate) async fn spawn_rl_listener(
     Ok(())
 }
 
+pub(crate) fn admit_inference(observer: &Arc<ServiceObserver>) -> Option<InflightPermit> {
+    if !observer.is_ready() {
+        return None;
+    }
+    let permit = observer.acquire_inflight();
+    // Reject if the drain began before the request was counted.
+    observer.is_ready().then_some(permit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_tracks_work_until_the_permit_is_dropped() {
+        let observer = Arc::new(ServiceObserver::default());
+        let permit = admit_inference(&observer).unwrap();
+        assert_eq!(observer.inflight_count(), 1);
+        observer.start_draining();
+        assert!(admit_inference(&observer).is_none());
+        assert_eq!(observer.inflight_count(), 1);
+        drop(permit);
+        assert_eq!(observer.inflight_count(), 0);
+    }
 
     #[tokio::test]
     async fn an_input_exit_after_the_drain_keeps_the_remaining_grace() {
