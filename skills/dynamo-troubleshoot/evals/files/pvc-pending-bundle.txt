@@ -1,0 +1,129 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Synthetic Dynamo Debug Bundle Test Fixture (Offline Eval)
+# Bundle schema: scripts/collect_dynamo_debug_bundle.py --namespace dynamo-demo
+# Synthetic test data only; not collected from a live cluster.
+
+=== context.txt ===
+$ kubectl config current-context
+
+RETURN_CODE=0
+
+STDOUT
+demo-cluster-synthetic
+
+STDERR
+
+=== namespace.txt ===
+$ kubectl get namespace dynamo-demo -o yaml
+
+RETURN_CODE=0
+
+STDOUT
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dynamo-demo
+status:
+  phase: Active
+
+STDERR
+
+=== nodes.txt ===
+$ kubectl get nodes -o wide
+
+RETURN_CODE=0
+
+STDOUT
+NAME          STATUS   ROLES    AGE   VERSION   INTERNAL-IP   EXTERNAL-IP   OS-IMAGE             KERNEL-VERSION       CONTAINER-RUNTIME
+gpu-node-01   Ready    worker   42d   v1.31.4   10.0.1.11     <none>        Ubuntu 22.04.5 LTS   5.15.0-119-generic   containerd://1.7.20
+gpu-node-02   Ready    worker   42d   v1.31.4   10.0.1.12     <none>        Ubuntu 22.04.5 LTS   5.15.0-119-generic   containerd://1.7.20
+
+STDERR
+
+=== storageclass.txt ===
+$ kubectl get storageclass
+
+RETURN_CODE=0
+
+STDOUT
+NAME                   PROVISIONER             RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+local-nvme (default)   rancher.io/local-path   Delete          WaitForFirstConsumer   false                  42d
+
+STDERR
+
+=== pvc.txt ===
+$ kubectl get pvc -n dynamo-demo -o wide
+
+RETURN_CODE=0
+
+STDOUT
+NAME          STATUS    VOLUME   CAPACITY   ACCESS MODES   STORAGECLASS     VOLUMEATTRIBUTESCLASS   AGE
+model-cache   Pending                                      placeholder-sc   <unset>                 14m
+
+STDERR
+
+=== jobs.txt ===
+$ kubectl get jobs -n dynamo-demo -o wide
+
+RETURN_CODE=0
+
+STDOUT
+NAME             STATUS    COMPLETIONS   DURATION   AGE   CONTAINERS       IMAGES
+model-download   Running   0/1           14m        14m   model-download   nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.0.0
+
+STDERR
+
+=== pods.txt ===
+$ kubectl get pods -n dynamo-demo -o wide
+
+RETURN_CODE=0
+
+STDOUT
+NAME                   READY   STATUS    RESTARTS   AGE   IP       NODE
+model-download-7b4c9   0/1     Pending   0          14m   <none>   <none>
+
+STDERR
+
+=== events.txt ===
+$ kubectl get events -n dynamo-demo --sort-by=.lastTimestamp
+
+RETURN_CODE=0
+
+STDOUT
+LAST SEEN   TYPE      REASON               OBJECT                              MESSAGE
+14m         Normal    SuccessfulCreate     job/model-download                  Created pod: model-download-7b4c9
+2m          Warning   ProvisioningFailed   persistentvolumeclaim/model-cache   storageclass.storage.k8s.io "placeholder-sc" not found
+1m          Warning   FailedScheduling     pod/model-download-7b4c9            0/2 nodes are available: pod has unbound immediate PersistentVolumeClaims. preemption: 0/2 nodes are available: 2 Preemption is not helpful for scheduling.
+
+STDERR
+
+=== describe_pod_model-download-7b4c9.txt ===
+$ kubectl describe pod model-download-7b4c9 -n dynamo-demo
+
+RETURN_CODE=0
+
+STDOUT
+Name:             model-download-7b4c9
+Namespace:        dynamo-demo
+Status:           Pending
+Controlled By:    Job/model-download
+Containers:
+  model-download:
+    Image:        nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.0.0
+    Environment:
+      HF_TOKEN: <redacted>
+    Mounts:
+      /model-cache from model-cache (rw)
+Volumes:
+  model-cache:
+    Type:         PersistentVolumeClaim (a reference to a PersistentVolumeClaim in the same namespace)
+    ClaimName:    model-cache
+    ReadOnly:     false
+Events:
+  Type     Reason            Age                 From               Message
+  ----     ------            ----                ----               -------
+  Warning  FailedScheduling  62s (x12 over 14m)  default-scheduler  0/2 nodes are available: pod has unbound immediate PersistentVolumeClaims.
+
+STDERR

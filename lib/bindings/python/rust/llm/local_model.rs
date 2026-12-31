@@ -4,15 +4,15 @@
 use std::collections::{HashMap, HashSet};
 
 use super::*;
+use dynamo_model_card::local_model::runtime_config::DisaggregatedEndpoint as RsDisaggregatedEndpoint;
+use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig as RsModelRuntimeConfig;
+use dynamo_model_card::local_model::runtime_config::StructuralTagConfig as RsStructuralTagConfig;
+use dynamo_model_card::local_model::runtime_config::TokenizerBackend as RsTokenizerBackend;
+use dynamo_model_card::tensor_model::TensorModelConfig;
 use dynamo_runtime::protocols::EndpointId;
 use dynamo_scheduler::host::{
     KvTransferEnforcement as RsKvTransferEnforcement, RoutingConstraints as RsRoutingConstraints,
 };
-use llm_rs::local_model::runtime_config::DisaggregatedEndpoint as RsDisaggregatedEndpoint;
-use llm_rs::local_model::runtime_config::ModelRuntimeConfig as RsModelRuntimeConfig;
-use llm_rs::local_model::runtime_config::StructuralTagConfig as RsStructuralTagConfig;
-use llm_rs::local_model::runtime_config::TokenizerBackend as RsTokenizerBackend;
-use llm_rs::protocols::tensor::TensorModelConfig;
 use pyo3::exceptions::PyValueError;
 
 fn validate_model_runtime_config(config: &RsModelRuntimeConfig) -> PyResult<()> {
@@ -189,6 +189,11 @@ impl ModelRuntimeConfig {
     }
 
     #[setter]
+    fn set_hash_lookahead_tokens(&mut self, lookahead_tokens: u32) {
+        self.inner.set_hash_lookahead_tokens(lookahead_tokens);
+    }
+
+    #[setter]
     fn set_taints(&mut self, taints: HashSet<String>) {
         self.inner.taints = taints;
     }
@@ -313,8 +318,18 @@ impl ModelRuntimeConfig {
         Ok(dict.into())
     }
 
-    fn get_engine_specific(&self, key: &str) -> PyResult<Option<String>> {
-        self.inner.get_engine_specific(key).map_err(to_pyerr)
+    /// The value stored under `key` as a Python object, or `None` when the key
+    /// is not set.
+    fn get_engine_specific(&self, py: Python<'_>, key: &str) -> PyResult<Option<Py<PyAny>>> {
+        self.inner
+            .runtime_data
+            .get(key)
+            .map(|value| {
+                pythonize::pythonize(py, value)
+                    .map(Bound::unbind)
+                    .map_err(to_pyerr)
+            })
+            .transpose()
     }
 
     #[pyo3(signature = (structural_tag=None))]
@@ -363,6 +378,11 @@ impl ModelRuntimeConfig {
     #[getter]
     fn enable_eagle(&self) -> bool {
         self.inner.enable_eagle
+    }
+
+    #[getter]
+    fn hash_lookahead_tokens(&self) -> u32 {
+        self.inner.hash_lookahead_tokens()
     }
 
     #[getter]

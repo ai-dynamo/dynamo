@@ -9,7 +9,7 @@
 
 pub use crate::booking::SchedulerBookingDescriptor;
 pub use crate::busy::{BusyRanksExt, BusyThresholds, RankLoad};
-pub use crate::decode_progress::{DecodeProgress, DecodeProgressUpdate};
+pub use crate::decode_progress::{DecodeProgress, DecodeProgressUpdate, PartialDecodeProgress};
 pub use crate::multi_worker::{
     ActiveSequencesMultiWorker, LocalWorkerLoad, NoopSequencePublisher,
     ReplicaRequestLeaseObserver, SchedulerLoadSnapshot, SequenceError, SequencePublishQueueError,
@@ -22,7 +22,7 @@ pub use crate::wire::{
     SchedulerGroup, SchedulerLoad,
 };
 
-// What the frontend host (lib/llm) names beyond the lists above.
+// What the frontend host (lib/frontend/llm) names beyond the lists above.
 pub use crate::multi_worker::{ReplicaWorkerPolicy, active_request_expiry_duration};
 pub use crate::single::RequestId;
 pub use crate::topology::MAX_DATA_PARALLEL_RANKS_PER_WORKER;

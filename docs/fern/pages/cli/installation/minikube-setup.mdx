@@ -5,6 +5,10 @@ title: Minikube Setup
 subtitle: Sets up a local Minikube cluster with GPU support and Istio for running the Dynamo Kubernetes Platform.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 Don't have a Kubernetes cluster? No problem! You can set up a local development environment using Minikube. This guide walks through the set up of everything you need to run Dynamo Kubernetes Platform locally.
 
 <Steps toc={true}>

@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from importlib.metadata import PackageNotFoundError, version
+
 import pytest
+from packaging.version import Version
 
 from tests.utils.multimodal import (
     MmCase,
@@ -27,6 +30,29 @@ class SGLangMmRoutingPayload(CachedTokensChatPayload):
             self.min_avg_kv_hit_rate = 0.0
 
 
+def _sglang_at_least(minimum: str) -> bool:
+    try:
+        return Version(version("sglang")) >= Version(minimum)
+    except PackageNotFoundError:
+        return False
+
+
+def _xfail_mm_routing_namespace():
+    # SGLang 1.0.0 salts each multimodal request's cache namespace from its
+    # media identities (sgl-project/sglang#47120), and its KV events do not
+    # carry the caller namespace until sgl-project/sglang#52712, which missed
+    # 1.0.0. The router sees no overlap until ai-dynamo/dynamo#17082 lands on
+    # an engine with that change.
+    return pytest.mark.xfail(
+        _sglang_at_least("1.0.0"),
+        reason=(
+            "Waiting on upstream: sgl-project/sglang#52712 (after 1.0.0) "
+            "and ai-dynamo/dynamo#17082."
+        ),
+        strict=False,
+    )
+
+
 # pd = multimodal prefill+decode on one GPU, no separate encode worker.
 SGLANG_TOPOLOGY_SCRIPTS: dict[str, str] = {
     "agg_router": "agg_multimodal_router.sh",
@@ -44,7 +70,7 @@ SGLANG_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             # Filler 120 produces about six routing blocks, so the expected
             # cache-hit-rate ceiling is approximately 0.83; threshold 0.7.
             "agg_router": TopologyConfig(
-                marks=[pytest.mark.pre_merge],
+                marks=[pytest.mark.pre_merge, _xfail_mm_routing_namespace()],
                 timeout_s=400,
                 profiled_vram_gib=11.5,  # 10.5 GiB peak with the Mamba cap
                 requested_sglang_kv_tokens=8192,

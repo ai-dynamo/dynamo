@@ -33,7 +33,7 @@ impl std::fmt::Debug for ZmqDirectIngress {
 
 impl ZmqDirectIngress {
     /// The listener registry; `None` until the core attaches this ingress.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "http", feature = "peer-recovery"))]
     pub(crate) fn listeners(&self) -> Option<&Arc<WorkerRegistry>> {
         self.listeners.get()
     }
@@ -116,6 +116,8 @@ impl KvEventIngress for ZmqDirectIngress {
                     && previous.replay_endpoint == record.replay_endpoint
                     && previous.engine_owned_mm_identity.unwrap_or(false)
                         == record.engine_owned_mm_identity.unwrap_or(false)
+                    && previous.mm_request_cache_scope.unwrap_or(false)
+                        == record.mm_request_cache_scope.unwrap_or(false)
                     && previous.idempotent_stores.unwrap_or(false)
                         == record.idempotent_stores.unwrap_or(false)
                 {
@@ -153,6 +155,7 @@ impl KvEventIngress for ZmqDirectIngress {
                     block_size,
                     record.replay_endpoint.clone(),
                     record.engine_owned_mm_identity.unwrap_or(false),
+                    record.mm_request_cache_scope.unwrap_or(false),
                     record.idempotent_stores.unwrap_or(false),
                 )
                 .await
@@ -176,17 +179,10 @@ impl KvEventIngress for ZmqDirectIngress {
             }
             return;
         }
-        remove_worker_from_index(registry, record).await;
-    }
-}
-
-/// No listeners for `record` (events disabled or a remote primary): drop what
-/// an approximate or side index recorded for the worker.
-async fn remove_worker_from_index(registry: &WorkerRegistry, record: &WorkerCatalogRecord) {
-    if let Some(indexer) = registry
-        .get_indexer(&record.key())
-        .map(|entry| entry.indexer.clone())
-    {
-        indexer.remove_worker(record.worker_id).await;
+        // No listeners for `record` (events disabled or a remote primary): drop what
+        // an approximate or side index recorded for the worker.
+        registry
+            .remove_worker_blocks(record.worker_id, &record.key())
+            .await;
     }
 }

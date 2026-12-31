@@ -589,7 +589,7 @@ def test_conditional_disagg_config_cli_lowers_to_router_kwargs() -> None:
                 "--router-conditional-disagg-config",
                 '{"policy":"isl_or_load","eff_isl_threshold":4096,'
                 '"eff_isl_ratio_threshold":0.8,"prefill_busy_threshold":16,'
-                '"decode_busy_threshold":0.9}',
+                '"decode_busy_threshold":0.9,"media_requires_prefill":true}',
             ]
         )
     )
@@ -597,6 +597,7 @@ def test_conditional_disagg_config_cli_lowers_to_router_kwargs() -> None:
     kwargs = config.kv_router_kwargs()
 
     assert kwargs["conditional_disagg_enabled"] is True
+    assert kwargs["conditional_disagg_media_requires_prefill"] is True
     assert kwargs["conditional_disagg_policy"] == "isl_or_load"
     assert kwargs["conditional_disagg_eff_isl_threshold"] == 4096
     assert kwargs["conditional_disagg_eff_isl_ratio_threshold"] == 0.8
@@ -679,6 +680,7 @@ def test_conditional_disagg_prefill_load_errors_without_busy_threshold() -> None
         ("[]", "must be a JSON object"),
         ('{"unknown":1}', "unknown field"),
         ('{"policy":1}', "policy must be a string"),
+        ('{"media_requires_prefill":1}', "media_requires_prefill must be a boolean"),
         ('{"eff_isl_threshold":"4096"}', "eff_isl_threshold must be an integer"),
         (
             '{"eff_isl_ratio_threshold":"0.8"}',
@@ -1060,7 +1062,7 @@ def test_session_affinity_max_entries_cli_and_environment(
         return config
 
     monkeypatch.delenv("DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES", raising=False)
-    assert parse([]).session_affinity_max_entries == 65_536
+    assert parse([]).session_affinity_max_entries == 131_072
 
     monkeypatch.setenv("DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES", "1000000")
     assert parse([]).session_affinity_max_entries == 1_000_000

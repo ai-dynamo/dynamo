@@ -23,9 +23,10 @@ ARG TARGETARCH
 
 # Superset of the build dependencies required by all sidecar crates:
 # aws-lc-sys/ring need cmake and a C toolchain (plus perl); bindgen needs
-# libclang; tonic-build (build.rs) needs protoc, and libprotobuf-dev supplies
-# the well-known protos the engine .proto files import. utoipa-swagger-ui
-# downloads its pinned web asset through the system curl binary.
+# libclang; tonic-build in the build scripts of dynamo-llm, modelexpress-common
+# and etcd-client needs protoc, with libprotobuf-dev for the well-known protos.
+# utoipa-swagger-ui downloads its pinned web asset through the system curl
+# binary.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
@@ -91,9 +92,10 @@ ARG FAST_RELEASE_PROFILE=false
 # intermediate layer retains only the installed binaries and metadata.
 #
 # One `cargo build` for all four compiles the shared tree once. Separate
-# `cargo build -p` calls resolve features per package, so each one recompiled
-# dynamo-llm and most of its dependencies. The SGLang and TRT-LLM manifests
-# enable the vLLM sidecar's `mm-routing` so their SBOMs match their binaries.
+# `cargo build -p` calls resolve features per package, so a shared crate is
+# compiled again for each feature set. None of the four sidecars depends on
+# dynamo-llm. The SGLang, TRT-LLM and LPX manifests enable the vLLM sidecar's
+# `mm-routing` so their SBOMs match their binaries.
 #
 # sharing=private: cargo's .package-cache lock lives in $CARGO_HOME, outside
 # these mounts, so two builds must not write one mount at once. A concurrent
@@ -179,6 +181,11 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     && apt-get install -y --no-install-recommends --only-upgrade \
         apt \
         apt-utils \
+        dbus \
+        dbus-bin \
+        dbus-daemon \
+        dbus-session-bus-common \
+        dbus-system-bus-common \
         dirmngr \
         gnupg \
         gnupg-utils \
@@ -190,10 +197,16 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         gpgv \
         keyboxd \
         libapt-pkg6.0t64 \
+        libc-bin \
+        libc-dev-bin \
+        libc6 \
+        libc6-dev \
+        libdbus-1-3 \
         libglib2.0-0t64 \
         libgnutls30t64 \
         libperl5.38t64 \
         libssl3t64 \
+        locales \
         openssh-client \
         openssh-server \
         openssh-sftp-server \
@@ -239,10 +252,12 @@ RUN --mount=type=bind,from=runtime-base,target=/tmp/runtime-root \
     --mount=type=bind,from=sidecar-builder,source=/out/rust-licenses,target=/tmp/rust-licenses \
     mkdir -p /legal \
     && python3 -m compliance.generators \
-        --ecosystem rust,dpkg \
+        --ecosystem rust,dpkg,native \
         --site-packages /tmp/sidecar-site \
         --dpkg-root /tmp/runtime-root \
         --rust-licenses-dir /tmp/rust-licenses \
+        --native-yaml /src/container/compliance/native_packages.yaml \
+        --native-image dynamo-sidecar \
         --output-dir /legal \
         --policy /src/container/compliance/policy/licenses.toml \
         --subtract-sbom /src/container/compliance/base_sboms/ubuntu@7291df36-${TARGETARCH}.cdx.json \
@@ -263,17 +278,17 @@ COPY --from=licenses /legal/ /
 FROM scratch AS sidecar-binaries
 COPY --from=sidecar-builder /out/bin/ /
 
-# ---- CI-only: live image integration test -----------------------------------
-# The live image test runs inside the upstream engine image, independently of
-# Dynamo's shared runtime. Keep test dependencies out of production artifacts.
-FROM builder-base AS trtllm-image-test-builder
+# ---- CI-only: mocker parity tests --------------------------------------------
+# Each binary runs inside its engine's upstream image; see
+# lib/mocker/servers/parity/run.py.
+FROM builder-base AS mocker-parity-test-builder
 ARG TARGETARCH
-RUN --mount=type=cache,id=dynamo-sidecar-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,id=dynamo-sidecar-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=locked \
-    bash lib/sidecar/trtllm/ci/build.sh
+RUN --mount=type=cache,id=dynamo-sidecar-cargo-registry-${TARGETARCH},target=/usr/local/cargo/registry,sharing=private \
+    --mount=type=cache,id=dynamo-sidecar-cargo-git-${TARGETARCH},target=/usr/local/cargo/git,sharing=private \
+    bash lib/mocker/servers/parity/build.sh
 
-FROM scratch AS sidecar-trtllm-image-tests
-COPY --from=trtllm-image-test-builder /out/tests/ /
+FROM scratch AS mocker-parity-tests
+COPY --from=mocker-parity-test-builder /out/tests/ /
 
 # ---- shipped runtime ---------------------------------------------------------
 FROM runtime-base AS runtime

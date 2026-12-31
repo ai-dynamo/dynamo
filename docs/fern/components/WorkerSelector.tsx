@@ -39,6 +39,20 @@ const COMMANDS: Record<Hardware, Partial<Record<Backend, string>>> = {
   },
 };
 
+export function toMarkdown(): string {
+  const sections: string[] = [];
+  for (const hardware of HARDWARES) {
+    sections.push(`**${hardware.label}**`);
+    for (const backend of BACKENDS) {
+      const command = COMMANDS[hardware.id][backend.id];
+      if (command) {
+        sections.push(`**${backend.label}**`, ["```bash", command, "```"].join("\n"));
+      }
+    }
+  }
+  return sections.join("\n\n");
+}
+
 function ChoiceRow<T extends string>({
   label,
   options,

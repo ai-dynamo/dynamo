@@ -12,10 +12,14 @@ model:
 status: experimental  # Day-0
 artifacts:
   recipe_specific_images:
+  - nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.0-kimi-k3-post.1
   - nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.5.1-kimi-k3-post.1
   - nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.5.0-kimi-k3-dev.1
   - nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.5.0-kimi-k3-dev.1
   recipe_specific_image_periods:
+  - image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.0-kimi-k3-post.1
+    source_revision: d7c536fa7dbd9f3a38bbaa22ec42f79e81483469
+    source_kind: deploy-asset
   - image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.5.1-kimi-k3-post.1
     source_revision: 22031aba1fb33524370a26150e9fd7a7751d9fef
     source_kind: github-release
@@ -183,6 +187,44 @@ targets:
   expected_performance:
     available: true
     summary: 62.0 output tok/s/GPU, 77.6 user tok/s P50, TTFT P50 4793 ms at concurrency 18 (1P1D, 15% agentic trace subset, synthetic acc_len=4.05)
+- id: sglang-disagg-gb300-certified
+  recommended: false
+  hardware:
+    gpu: GB300
+    count: 16
+  runtime:
+    framework: sglang
+    image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
+  model:
+    hf_id: moonshotai/Kimi-K3
+    revision: 0352df43ab9ad7b90c37b473adbcdda2d4a7a66b
+    precision: MXFP4 experts, FP8 KV cache
+  topology: disaggregated
+  techniques:
+  - disaggregated-prefill-decode
+  - load-aware-routing
+  - mxfp4
+  - fp8-kv-cache
+  - dspark-speculative-decoding
+  - pd-kv-transfer
+  workload:
+    type: agentic-trace-replay
+    traffic: Mooncake agentic trace, 64K median ISL / 400 median OSL, 90% KV cache hit, concurrency 18
+    sla: 50 user output tok/s, TTFT P50 <= 5 s
+  deploy:
+    asset: recipes/certified/kimi-k3/sglang/disagg-gb300-agentic/deploy.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/kimi-k3/perf/perf.yaml
+  expected_performance:
+    available: true
+    summary: 49.1 output tok/s/GPU, 62.5 user tok/s P50, TTFT P50 718 ms at concurrency 18 (1P1D, each role TP8 over two nodes, 15% agentic trace subset, real DSpark verification)
+  badge: nvidia-certified
+  certification:
+    source: nim-factory
+    ref: 01MA1JFZ6KAGTNB9B34HCPJ447
+    image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
+    date: "2026-12-17"
 - id: sglang-agg-gb200
   recommended: false
   hardware:
@@ -237,3 +279,5 @@ targets:
     summary: 29.3 output tok/s/GPU, 77.9 user tok/s P50, TTFT P50 3090 ms at concurrency 24 (2P1D, 15% agentic trace subset, synthetic acc_len=4.05)
 related_benchmarks: []
 maintainer: null
+gaps:
+- The GB300 Certified target accepts text and image input only; video is not supported.

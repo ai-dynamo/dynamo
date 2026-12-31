@@ -180,6 +180,29 @@ async def test_audio_loader_enforces_decoded_sample_limit(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code", [1, 2, 17], ids=["bad-content", "system", "allocation"]
+)
+async def test_audio_loader_distinguishes_soundfile_host_errors(code, monkeypatch):
+    clip = io.BytesIO()
+    sf.write(clip, np.zeros(16, dtype=np.float32), 16000, format="WAV")
+    url = "data:audio/wav;base64," + base64.b64encode(clip.getvalue()).decode()
+    loader = trt_audio.AudioLoader(1024, UrlValidationPolicy.from_env())
+    error = sf.LibsndfileError(code)
+    monkeypatch.setattr(sf, "SoundFile", MagicMock(side_effect=error))
+
+    if code == 1:
+        with pytest.raises(HttpStatusError) as excinfo:
+            await loader.load_audio_batch([{"Url": url}])
+        assert excinfo.value.status == 400
+        assert excinfo.value.__cause__ is error
+    else:
+        with pytest.raises(sf.LibsndfileError) as excinfo:
+            await loader.load_audio_batch([{"Url": url}])
+        assert excinfo.value is error
+
+
+@pytest.mark.asyncio
 async def test_load_audio_batch_limits_concurrency_and_preserves_order(
     monkeypatch,
 ) -> None:
