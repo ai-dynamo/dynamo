@@ -4812,3 +4812,15 @@ class TestRemainingFurionReviewRegressions:
         # was cleared; its new candidate must still be discoverable.
         SglangStreamingPostProcessor._candidate_index_add(index, "x")
         assert SglangStreamingPostProcessor._candidates_containing(index, "x") == {"x"}
+
+    def test_pruned_state_ancestor_links_are_restored(self):
+        index = [[[-1, 0, {}, None, None]], {}]
+        processor = SglangStreamingPostProcessor
+        processor._candidate_index_add(index, "1z>0z>")
+        processor._candidate_index_add(index, "z>0z>")
+        processor._candidate_index_remove(index, "1z>0z>")
+        processor._candidate_index_add(index, "1z>")
+        assert processor._candidates_containing(index, "z>") == {
+            "1z>",
+            "z>0z>",
+        }

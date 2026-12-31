@@ -6501,6 +6501,24 @@ class SglangStreamingPostProcessor:
             return
         end_states = []
         last = 0
+
+        def restore_ancestors(state: int) -> None:
+            # Pruning detaches a state from its suffix-link parent. When
+            # such a state gains a live descendant, restore its ancestor
+            # links so candidate traversal can reach the descendant.
+            while state > 0:
+                parent = states[state][0]
+                if parent < 0:
+                    return
+                siblings = states[parent][4]
+                if siblings is not None and state in siblings:
+                    return
+                if siblings is None:
+                    states[parent][4] = {state}
+                else:
+                    siblings.add(state)
+                state = parent
+
         for char in marker:
             current = len(states)
             states.append([0, states[last][1] + 1, {}, marker, None])
@@ -6532,6 +6550,7 @@ class SglangStreamingPostProcessor:
                             clone_parent[4] = {clone}
                         else:
                             clone_parent[4].add(clone)
+                    restore_ancestors(states[clone][0])
                     while parent != -1 and states[parent][2].get(char) == target:
                         states[parent][2][char] = clone
                         parent = states[parent][0]
@@ -6546,6 +6565,7 @@ class SglangStreamingPostProcessor:
                 link_state[4] = {current}
             else:
                 link_state[4].add(current)
+            restore_ancestors(link)
             last = current
         candidate_states[marker] = end_states
 
