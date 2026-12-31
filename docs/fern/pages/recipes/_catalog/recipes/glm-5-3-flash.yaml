@@ -228,6 +228,41 @@ targets:
     ref: 01MA429XVGPRGQ8MTPJ1B47YTN
     image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
     date: "2026-12-18"
+- id: vllm-disagg-gb300
+  badge: community
+  maintainer: '@hrittikhere'
+  recommended: false
+  hardware:
+    gpu: GB300
+    count: 8
+  runtime:
+    framework: vllm
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+  model:
+    hf_id: zai-org/GLM-5.3-Flash
+    revision: 46a050bec13002ad29ee795c16e61cf4fa3c4a9c
+    precision: FP8
+  topology: disaggregated
+  techniques:
+  - disaggregated-prefill-decode
+  - kv-aware-routing
+  - nixl-ucx
+  - fp8
+  - bf16-kv-cache
+  - mnnvl
+  - prefix-caching
+  workload:
+    type: agentic
+    traffic: 64K/400 Mooncake agentic trace with 90% KV reuse, 3,493 requests at concurrency 56
+    sla: TTFT p50 < 5000ms and Gen TPS/user p50 >= 50
+  deploy:
+    asset: recipes/glm-5.3-flash/vllm/disagg-gb300-agentic/deploy.yaml
+  benchmark:
+    tool: AIPerf
+    asset: recipes/glm-5.3-flash/vllm/disagg-gb300-agentic/perf/kustomization.yaml
+  expected_performance:
+    available: true
+    summary: At concurrency 56, vLLM met both targets on 8 GB300 GPUs with 207.42 ms TTFT p50, 82.83 Gen tok/s/user p50 and 541.51 output tok/s/GPU. Of 3,493 measured requests, 3,492 succeeded and one returned no output content. There were no context rejections or other failures. The server classified all completion tokens as reasoning in 10 successful responses. This replay measures serving performance only.
 related_benchmarks: []
 maintainer: null
 gaps:

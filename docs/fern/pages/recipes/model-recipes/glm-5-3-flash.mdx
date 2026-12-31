@@ -2,16 +2,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: "GLM-5.3-Flash"
-subtitle: "Serve GLM-5.3-Flash with Dynamo and SGLang on B200 and GB200, including a certified GB200 disaggregated target, or vLLM on GB200 and H200."
+subtitle: "Serve GLM-5.3-Flash with Dynamo and SGLang on B200 and GB200, including a certified GB200 disaggregated target, or vLLM on GB200, GB300 and H200."
 ---
 
-This recipe references an upstream third-party vLLM container image. NVIDIA does not publish or distribute this image. Users should review the upstream image’s open-source license and codec terms before use or redistribution.
+The GB200 and H200 vLLM profiles reference an upstream third-party container image. NVIDIA does not publish or distribute this image. Users should review the upstream image’s open-source license and codec terms before use or redistribution.
 
 import { RecipeStyles } from "@/components/RecipeStyles";
 
 <RecipeStyles />
 
-Deploy Z.AI's GLM-5.3-Flash with NVIDIA Dynamo using SGLang or vLLM. The SGLang B200 and GB200 recipes use a pinned NVFP4 checkpoint, FP8 KV cache, EAGLE ReplaySSM speculative decoding, and HiCache CPU offload. Choose single-node B200 or GB200 TP4 aggregated serving, or GB200 disaggregated serving with two TP4/EP4 prefill workers plus one TP4 decode worker, KV events, and Mooncake NVLink transfer. The vLLM targets use an FP8 checkpoint with BF16 KV cache on GB200 or H200. The **GB200 Certified** target is SGLang disaggregated serving with only [Dynamo Enterprise Support](../../enterprise/overview.mdx) images pinned to release 1.8.0, and NIM Factory certified it. Pick your framework, GPU architecture, and serving topology.
+Deploy Z.AI's GLM-5.3-Flash with NVIDIA Dynamo using SGLang or vLLM. The SGLang B200 and GB200 recipes use a pinned NVFP4 checkpoint, FP8 KV cache, EAGLE ReplaySSM speculative decoding, and HiCache CPU offload. Choose single-node B200 or GB200 TP4 aggregated serving, or GB200 disaggregated serving with two TP4/EP4 prefill workers plus one TP4 decode worker, KV events, and Mooncake NVLink transfer. The vLLM targets use an FP8 checkpoint with BF16 KV cache on GB200 or H200. On GB300, one TP4 prefill worker and one TP4 decode worker use FP8 KV cache. The **GB200 Certified** target is SGLang disaggregated serving with only [Dynamo Enterprise Support](../../enterprise/overview.mdx) images pinned to release 1.8.0, and NIM Factory certified it. Pick your framework, GPU architecture, and serving topology.
 
 <div className="dynamo-target-picker">
 <p className="dynamo-target-picker-title">Choose your deployment target</p>
@@ -30,6 +30,8 @@ Deploy Z.AI's GLM-5.3-Flash with NVIDIA Dynamo using SGLang or vLLM. The SGLang 
 <label htmlFor="recipe-sku-h200">H200</label>
 <input type="radio" id="recipe-sku-gb200" name="recipe-sku" value="gb200" defaultChecked />
 <label htmlFor="recipe-sku-gb200">GB200 <span className="dynamo-target-picker-hint">Recommended</span></label>
+<input type="radio" id="recipe-sku-gb300" name="recipe-sku" value="gb300" />
+<label htmlFor="recipe-sku-gb300">GB300</label>
 <input type="radio" id="recipe-sku-gb200-certified" name="recipe-sku" value="gb200-certified" />
 <label htmlFor="recipe-sku-gb200-certified">GB200 <span className="dynamo-target-picker-hint">Certified</span></label>
 </div>
@@ -103,7 +105,7 @@ Deploy Z.AI's GLM-5.3-Flash with NVIDIA Dynamo using SGLang or vLLM. The SGLang 
 <span>For B200, select Aggregated. For SGLang disaggregated serving, select GB200.</span>
 </div>
 <div className="dynamo-target-picker-summary" data-recipe-framework="vllm" data-sku="b200">
-<span>For B200, select SGLang and Aggregated. The vLLM recipes target GB200 and H200.</span>
+<span>For B200, select SGLang and Aggregated. The vLLM recipes target GB200, GB300 and H200.</span>
 </div>
 <div className="dynamo-target-picker-summary" data-recipe-framework="sglang" data-sku="h200">
 <span>SGLang recipes are available for B200 aggregated serving and GB200 aggregated/disaggregated serving. Choose vLLM for H200.</span>
@@ -122,9 +124,33 @@ Deploy Z.AI's GLM-5.3-Flash with NVIDIA Dynamo using SGLang or vLLM. The SGLang 
 <div className="dynamo-target-picker-summary" data-recipe-framework="vllm" data-sku="gb200-certified">
 <span>The certified target uses SGLang. Select SGLang and Disaggregated.</span>
 </div>
+<div className="dynamo-target-picker-summary" data-recipe-framework="vllm" data-sku="gb300" data-variant="disagg">
+<span><b>Checkpoint</b> zai-org/GLM-5.3-Flash</span>
+<span><b>Precision</b> FP8 weights + FP8 KV cache</span>
+<span><b>GPUs</b> 4x GB300 prefill + 4x GB300 decode</span>
+<span><b>Parallelism</b> TP4 prefill / TP4 decode</span>
+<span><b>Routing</b> KV-aware with prefill events</span>
+<span><b>KV transfer</b> NIXL/UCX with CUDA IPC enabled</span>
+<span><b>Speculation</b> None</span>
+<span><b>Context</b> Up to 1,048,576 tokens</span>
+</div>
+<div className="dynamo-target-picker-summary" data-recipe-framework="vllm" data-sku="gb300" data-variant="agg">
+<span><b>Status</b> Select Disaggregated for the GB300 vLLM recipe.</span>
+</div>
+<div className="dynamo-target-picker-summary" data-recipe-framework="sglang" data-sku="gb300">
+<span><b>Status</b> Select vLLM and Disaggregated for GB300.</span>
+</div>
 </div>
 
 ## Prerequisites
+
+<div data-recipe-framework="vllm" data-sku="gb300" data-variant="disagg">
+
+- 2 ARM64 nodes in one NVLink domain with four GB300 GPUs each. Place one worker per node. The [Dynamo platform](../../kubernetes/getting-started/quickstart.mdx) needs the beta operator, discovery and event services, NVIDIA DRA and IMEX.
+- A dedicated namespace with a 500 GiB ReadWriteMany PVC named `shared-model-cache`. The [GB300 guide](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/vllm/disagg-gb300-agentic/README.md) lists CPU and memory requests.
+- Access to `zai-org/GLM-5.3-Flash` at revision `46a050bec13002ad29ee795c16e61cf4fa3c4a9c`. If authentication is required, provide `HF_TOKEN` in `hf-token-secret` for the download Job.
+
+</div>
 
 <div data-recipe-framework="vllm" data-sku="gb200">
 
@@ -178,6 +204,8 @@ The `nscale` overlay selects amd64 nodes and `nvidia.com/gpu.product=NVIDIA-B200
 
 </div>
 
+<div data-sku="b200 gb200 h200 gb200-certified">
+
 Create the namespace and token secret:
 
 ```bash
@@ -192,11 +220,13 @@ kubectl create secret generic hf-token-secret \
 Match storage, scheduling, registry access, and resource claims to your cluster. For SGLang, edit the Kustomize sources or use a private cluster overlay; regenerate manifests instead of editing the generated copies.
 </Warning>
 
+</div>
+
 ## Deploy
 
-<div data-recipe-framework="vllm">
+<div data-recipe-framework="vllm" data-sku="gb200 h200">
 
-All four vLLM targets read the checkpoint from the `model-cache` PVC with `HF_HUB_OFFLINE=1`. Create and populate the PVC with the recipe's [storage manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/model-cache/model-cache.yaml) and [model-download job](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/model-cache/model-download.yaml):
+The GB200 and H200 vLLM targets read the checkpoint from the `model-cache` PVC with `HF_HUB_OFFLINE=1`. Create and populate the PVC with the recipe's [storage manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/model-cache/model-cache.yaml) and [model-download job](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/model-cache/model-download.yaml):
 
 ```bash
 kubectl apply -f recipes/glm-5.3-flash/model-cache/model-cache.yaml -n ${NAMESPACE}
@@ -207,6 +237,19 @@ kubectl wait --for=condition=Complete job/model-download -n ${NAMESPACE} --timeo
 </div>
 
 Apply the manifest or Kustomize overlay for your target. Run these commands from the repository root.
+
+<div data-recipe-framework="vllm" data-sku="gb300" data-variant="disagg">
+
+Set `NAMESPACE` to the prepared namespace. The [manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/vllm/disagg-gb300-agentic/deploy.yaml) creates a ComputeDomain and the graph. Omit the download only if the cache has the complete pinned revision and its `refs/main` points to that revision.
+
+```bash
+export NAMESPACE=your-namespace
+PROFILE=recipes/glm-5.3-flash/vllm/disagg-gb300-agentic
+bash "$PROFILE/run.sh" download &&
+  kubectl create -n "$NAMESPACE" -f "$PROFILE/deploy.yaml"
+```
+
+</div>
 
 <div data-recipe-framework="vllm" data-sku="h200" data-variant="agg">
 
@@ -319,7 +362,21 @@ First worker launch loads the model and captures CUDA graphs and can take tens o
 
 ## Smoke Test
 
+<div data-recipe-framework="vllm" data-sku="gb300" data-variant="disagg">
+
+Run the [smoke test](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/vllm/disagg-gb300-agentic/README.md#smoke-test) from the same shell. It waits for the graph, checks placement and model discovery, then submits a repeated prefix from the frontend Pod. Check prefill KV event publication and frontend consumption before benchmarking.
+
+```bash
+bash "$PROFILE/run.sh" smoke
+```
+
+</div>
+
+<div data-sku="b200 gb200 h200 gb200-certified">
+
 Send a test request to verify the deployment serves traffic. First forward the frontend port for your target:
+
+</div>
 
 <div data-recipe-framework="vllm" data-sku="h200" data-variant="agg">
 
@@ -353,9 +410,9 @@ kubectl port-forward svc/glm53-flash-disagg-gb200-frontend 8000:8000 -n ${NAMESP
 
 </div>
 
-<div data-recipe-framework="vllm">
+<div data-recipe-framework="vllm" data-sku="gb200 h200">
 
-All vLLM targets serve under the same model name, `zai-org/GLM-5.3-Flash`:
+The GB200 and H200 vLLM targets serve under the same model name, `zai-org/GLM-5.3-Flash`:
 
 ```bash
 curl http://localhost:8000/v1/chat/completions \
@@ -443,6 +500,19 @@ The SGLang workers use the `glm45` reasoning parser and `glm47` tool-call parser
 
 ## Benchmark
 
+<div data-recipe-framework="vllm" data-sku="gb300" data-variant="disagg">
+
+Use the [GB300 vLLM benchmark](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/perf/README.md#gb300-vllm-disaggregated) for trace staging, results and cleanup. AIPerf warms up with 56 requests and replays 3,493 requests at total concurrency 56. The input filter excludes 48 source records. The vLLM profile uses no speculation.
+
+```bash
+git lfs pull --include='recipes/kimi-k2.6/perf/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl'
+bash "$PROFILE/run.sh" benchmark
+```
+
+At concurrency 56, vLLM met both targets on 8 GB300 GPUs with 207.42 ms TTFT p50, 82.83 Gen tok/s/user p50 and 541.51 output tok/s/GPU. Of 3,493 measured requests, 3,492 succeeded and one returned no output content. There were no context rejections or other failures. The server classified all completion tokens as reasoning in 10 successful responses. This replay measures serving performance only.
+
+</div>
+
 <div data-recipe-framework="sglang" data-sku="b200 gb200">
 
 Use the [AIPerf benchmark guide](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/perf/README.md) and [benchmark manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/perf/perf.yaml) for agentic text trace replay.
@@ -491,21 +561,21 @@ Z.ai does not publish GPQA Diamond or OCRBench v2 references for this model. Vid
 
 ### vLLM
 
-All four vLLM targets serve the same FP8-quantized GLM-5.3-Flash checkpoint on vLLM with BF16 KV cache. The GB200 aggregated target and both H200 targets enable prefix caching. The H200 targets add MTP7 speculative decoding, DeepGEMM, and FLASHMLA_SPARSE attention. The GB200 targets use MNNVL for TP4 collectives.
+The vLLM targets serve the same FP8-quantized GLM-5.3-Flash checkpoint. GB200 and H200 use BF16 KV cache. GB300 uses FP8 KV cache for the specialized decoder. The GB300 profile, the GB200 aggregated target and both H200 targets enable prefix caching. The H200 targets add MTP7 speculative decoding, DeepGEMM, and FLASHMLA_SPARSE attention. The GB200 targets use MNNVL for TP4 collectives.
 
-| | GB200 Aggregated | GB200 Disaggregated | H200 Aggregated | H200 Disaggregated |
-|---|---|---|---|---|
-| **Topology** | DynamoGraphDeployment | DynamoGraphDeployment, 1P1D | DynamoGraphDeployment | DynamoGraphDeployment, 1P1D |
-| **GPUs** | 4x GB200 | 4x GB200 prefill + 4x GB200 decode | 8x H200 | 8x H200 prefill + 8x H200 decode |
-| **Parallelism** | TP4 | TP4 prefill / TP4 decode | TP8 | TP8 prefill / TP8 decode |
-| **Precision** | FP8 checkpoint + BF16 KV | FP8 checkpoint + BF16 KV | FP8 checkpoint + BF16 KV | FP8 checkpoint + BF16 KV |
-| **Speculation** | None | None | MTP7 | MTP7 on prefill and decode |
-| **Maximum context** | 1,048,576 | 1,048,576 | 1,048,576 | 1,048,576 |
-| **Maximum sequences** | 256 | 32 prefill / 256 decode | 32 | 16 prefill / 128 decode |
-| **Maximum batched tokens** | 8,192 | 16,384 prefill / 8,192 decode | 8,192 | 8,192 prefill / 2,048 decode |
-| **GPU memory utilization** | 0.92 | 0.92 prefill / 0.92 decode | 0.80 | 0.80 prefill / 0.85 decode |
-| **KV transfer** | N/A | NIXL/UCX over TCP | N/A | NIXL with GPU buffers and RDMA resources |
-| **Routing** | KV-aware | KV-aware | Round-robin | KV-aware |
+| | GB200 Aggregated | GB200 Disaggregated | H200 Aggregated | H200 Disaggregated | GB300 Disaggregated |
+|---|---|---|---|---|---|
+| **Topology** | DynamoGraphDeployment | DynamoGraphDeployment, 1P1D | DynamoGraphDeployment | DynamoGraphDeployment, 1P1D | 1 prefill + 1 decode on arm64 |
+| **GPUs** | 4x GB200 | 4x GB200 prefill + 4x GB200 decode | 8x H200 | 8x H200 prefill + 8x H200 decode | 4x GB300 prefill + 4x GB300 decode |
+| **Parallelism** | TP4 | TP4 prefill / TP4 decode | TP8 | TP8 prefill / TP8 decode | TP4 prefill / TP4 decode |
+| **Precision** | FP8 checkpoint + BF16 KV | FP8 checkpoint + BF16 KV | FP8 checkpoint + BF16 KV | FP8 checkpoint + BF16 KV | FP8 checkpoint + FP8 KV |
+| **Speculation** | None | None | MTP7 | MTP7 on prefill and decode | None |
+| **Maximum context** | 1,048,576 | 1,048,576 | 1,048,576 | 1,048,576 | 1,048,576 |
+| **Maximum sequences** | 256 | 32 prefill / 256 decode | 32 | 16 prefill / 128 decode | 32 prefill / 256 decode |
+| **Maximum batched tokens** | 8,192 | 16,384 prefill / 8,192 decode | 8,192 | 8,192 prefill / 2,048 decode | 16,384 prefill / 8,192 decode |
+| **GPU memory utilization** | 0.92 | 0.92 prefill / 0.92 decode | 0.80 | 0.80 prefill / 0.85 decode | 0.92 prefill / 0.92 decode |
+| **KV transfer** | N/A | NIXL/UCX over TCP | N/A | NIXL with GPU buffers and RDMA resources | NIXL/UCX with MNNVL CUDA IPC |
+| **Routing** | KV-aware | KV-aware | Round-robin | KV-aware | KV-aware with prefill events |
 
 ### SGLang
 
@@ -562,6 +632,7 @@ No controlled feature benchmark is linked to this recipe. Browse the [Feature Be
 
 ## Source
 
+- [GB300 vLLM disaggregated deployment](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/vllm/disagg-gb300-agentic/deploy.yaml) and [benchmark overlay](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/vllm/disagg-gb300-agentic/perf/kustomization.yaml)
 - Source README: [recipes/glm-5.3-flash/README.md](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/README.md)
 - vLLM aggregated GB200: [deploy.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/vllm/agg-gb200-agentic/deploy.yaml)
 - vLLM disaggregated GB200: [deploy.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/vllm/disagg-gb200-agentic/deploy.yaml)
