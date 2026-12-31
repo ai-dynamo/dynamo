@@ -15,10 +15,11 @@ TensorRT-LLM recipes.
 | Backend | Hardware | Deployment modes | Speculative decoding |
 |---|---|---|---|
 | vLLM | H100, H200, B200, GB200 | Aggregate and selected 1P/1D disaggregated | MTP, DFlash, DSpark; NVFP4 on H100/H200 and BF16 on B200/GB200 |
+| vLLM | GB300 | Disaggregated 1P1D | BF16 target and NVFP4 DSpark draft, seven speculative tokens |
 | TensorRT-LLM | H100, H200, B200, GB200 | Aggregate | None, MTP; NVFP4 on H100/H200 and BF16 on B200/GB200 |
 
 The NVFP4 recipes are organized as `vllm/{agg,disagg}-{hardware}-{specdec}` and
-`trtllm/agg-{hardware}[-{specdec}]`. B200 and GB200 recipes use BF16 weights
+`trtllm/agg-{hardware}[-{specdec}]`. B200, GB200 and GB300 recipes use BF16 target weights
 and include `-bf16` in the recipe directory and Kubernetes resource names.
 
 ## Repository layout
@@ -32,6 +33,12 @@ and include `-bf16` in the recipe directory and Kubernetes resource names.
 
 See [vLLM recipes](vllm/README.md) and [TensorRT-LLM recipes](trtllm/README.md)
 for the complete per-platform inventory and runtime configuration.
+
+## GB300 quick start
+
+Follow the [GB300 deployment and benchmark guide](vllm/disagg-gb300-dspark-bf16/README.md)
+for two nodes in one NVLink domain. Use the dedicated download Job for the
+NVFP4 draft. The setup below covers H100, H200, B200 and GB200.
 
 ## Prerequisites
 

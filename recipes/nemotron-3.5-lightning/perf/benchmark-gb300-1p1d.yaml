@@ -1,0 +1,79 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# Run through gb300-1p1d.sh to bind the trace, runner and live worker addresses.
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: lightning-gb300-1p1d-perf-
+spec:
+  activeDeadlineSeconds: 10800
+  backoffLimit: 0
+  template:
+    spec:
+      containers:
+        - name: perf
+          image: nvcr.io/nvidia/ai-dynamo/aiperf:0.12.0
+          command:
+            - python3
+            - -u
+            - /input/benchmark.py
+          env:
+            - name: AIPERF_HTTP_CONNECTION_LIMIT
+              value: '1024'
+            - name: AIPERF_HTTP_SO_RCVTIMEO
+              value: '120'
+            - name: AIPERF_SERVICE_PROFILE_CONFIGURE_TIMEOUT
+              value: '3600'
+            - name: AIPERF_DATASET_CONFIGURATION_TIMEOUT
+              value: '3600'
+            - name: HF_HOME
+              value: /shared-model-cache/lightning-gb300-1p1d
+            - name: HF_HUB_OFFLINE
+              value: '1'
+            - name: TRANSFORMERS_OFFLINE
+              value: '1'
+            - name: HF_MODULES_CACHE
+              value: /tmp/hf_modules
+          imagePullPolicy: IfNotPresent
+          resources:
+            limits:
+              cpu: '32'
+              memory: 64Gi
+            requests:
+              cpu: '4'
+              memory: 32Gi
+          volumeMounts:
+            - name: input
+              mountPath: /input
+              readOnly: true
+            - name: shared-model-cache
+              mountPath: /shared-model-cache
+              readOnly: true
+            - name: shared-model-cache
+              mountPath: /artifacts
+              subPath: lightning-gb300-1p1d/results
+      restartPolicy: Never
+      volumes:
+        - name: input
+          configMap:
+            name: lightning-1p1d-input
+        - name: shared-model-cache
+          persistentVolumeClaim:
+            claimName: shared-model-cache
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
