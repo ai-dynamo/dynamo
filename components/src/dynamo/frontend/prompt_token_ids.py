@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Corrections and truncation for tokenized frontend prompts."""
@@ -78,11 +78,13 @@ def truncate_prompt_token_ids(
     truncation = template_kwargs.get("truncation")
     if truncation not in (True, "longest_first", "only_first"):
         return prompt_token_ids
-    limit = template_kwargs.get("max_length") or getattr(
-        tokenizer, "model_max_length", None
-    )
-    if not limit or len(prompt_token_ids) <= limit:
+    limit = template_kwargs.get("max_length")
+    if limit is None:
+        limit = getattr(tokenizer, "model_max_length", None)
+    if limit is None or len(prompt_token_ids) <= limit:
         return prompt_token_ids
+    if limit == 0:
+        return []
     if getattr(tokenizer, "truncation_side", "right") == "left":
         return prompt_token_ids[-limit:]
     return prompt_token_ids[:limit]
