@@ -101,8 +101,13 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::{Arc, LazyLock};
 
+pub mod annotated;
 #[cfg(feature = "http")]
 pub mod http;
+pub mod maybe_error;
+
+pub use annotated::{Annotated, AnnotationsProvider};
+pub use maybe_error::MaybeError;
 
 /// Environment variable that sets the HTTP status of an overload rejection. Defined here, outside the `http` feature, so that `http::overload_status_code` and the `dynamo-runtime` environment registry name the same string.
 pub const DYN_HTTP_OVERLOAD_STATUS_CODE: &str = "DYN_HTTP_OVERLOAD_STATUS_CODE";
@@ -714,7 +719,7 @@ where
 ///
 /// `DynamoError` is a serializable semantic error that:
 /// - Carries an [`ErrorClass`] for categorization
-/// - Is serializable for network transmission via `Annotated`
+/// - Is serializable for network transmission via [`Annotated`]
 /// - Can be created from any [`std::error::Error`]
 ///
 /// # Display

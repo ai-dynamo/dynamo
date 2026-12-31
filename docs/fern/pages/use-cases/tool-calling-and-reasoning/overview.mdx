@@ -1,7 +1,7 @@
 ---
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-title: Overview
+title: "Tool Calling & Reasoning"
 subtitle: How Dynamo turns raw model output into OpenAI-compatible tool_calls and reasoning_content
 ---
 

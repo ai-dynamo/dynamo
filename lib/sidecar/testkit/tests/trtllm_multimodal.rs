@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use tonic_v14 as tonic;
+
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -25,13 +28,13 @@ use support::{FixtureConfig, ProcessFixture, SidecarFixture};
 fn image_request() -> PreprocessedRequest {
     let mut request = request("mocker-model", vec![11, 22, 33], 1);
     request.stop_conditions.max_tokens = None;
-    request.multi_modal_data = Some(HashMap::from([(
+    request.multi_modal_data = Some(Arc::new(HashMap::from([(
         "image_url".into(),
         vec![
             MultimodalData::RawUrl("https://example.com/first.png".into()),
             MultimodalData::RawUrl("data:image/png;base64,aW1hZ2U=".into()),
         ],
-    )]));
+    )])));
     request.multi_modal_uuids = Some(HashMap::from([(
         "image_url".into(),
         vec![Some("first".into()), None],
@@ -41,13 +44,13 @@ fn image_request() -> PreprocessedRequest {
 
 fn video_request() -> PreprocessedRequest {
     let mut req = image_request();
-    req.multi_modal_data = Some(HashMap::from([(
+    req.multi_modal_data = Some(Arc::new(HashMap::from([(
         "video_url".into(),
         vec![
             MultimodalData::RawUrl("https://example.com/first.mp4".into()),
             MultimodalData::RawUrl("data:video/mp4;base64,dmlkZW8=".into()),
         ],
-    )]));
+    )])));
     req.multi_modal_uuids = Some(HashMap::from([(
         "video_url".into(),
         vec![Some("first-video".into()), None],
@@ -82,7 +85,7 @@ fn advertise_media(fixture: &Fixture, modalities: &[&str]) {
         supports_text_input: Some(true),
         supports_token_ids_input: Some(true),
         extra: Some(
-            dynamo_sidecar_common::json_to_struct(
+            dynamo_backend_common::transport::json_to_struct_v14(
                 serde_json::json!({"trtllm_supported_modalities": modalities}),
                 "test capabilities",
             )
@@ -154,7 +157,7 @@ async fn formatter_regrouped_tool_media_reaches_openengine_in_rendered_order() {
     use dynamo_preprocessor::OpenAIPreprocessor;
 
     let model_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
+        .join("../../frontend/llm/tests/data/sample-models/mock-llama-3.1-8b-instruct");
     let mut card = ModelDeploymentCard::load_from_disk(model_path, None).unwrap();
     let root = tempfile::tempdir().unwrap();
     let config = root.path().join("config.json");
@@ -301,7 +304,7 @@ async fn malformed_advertisement_keeps_explicitly_supported_images() {
         .as_mut()
         .unwrap()
         .extra = Some(
-        dynamo_sidecar_common::json_to_struct(
+        dynamo_backend_common::transport::json_to_struct_v14(
             serde_json::json!({"trtllm_supported_modalities": ["image", 7]}),
             "test capabilities",
         )
@@ -593,10 +596,10 @@ async fn text_only_audio_preserves_whisper_task_prompt_with_empty_token_ids() {
     ] {
         let mut req = request("mocker-model", vec![], 16);
         req.extra_args = Some(serde_json::json!({"formatted_prompt": prompt}));
-        req.multi_modal_data = Some(HashMap::from([(
+        req.multi_modal_data = Some(Arc::new(HashMap::from([(
             "audio_url".into(),
             vec![MultimodalData::RawUrl(uri.into())],
-        )]));
+        )])));
         let ctx = mock_context();
         let handle = control.request(ctx.id(), RequestPlan::default());
         fixture.respond(ctx.id(), vec![finished()]);
@@ -729,7 +732,7 @@ async fn check_remote_url_policy(allow_remote: bool) {
     ] {
         let inline = matches!(&media, MultimodalData::RawUrl(url) if url.starts_with("data:"));
         let mut req = image_request();
-        req.multi_modal_data = Some(HashMap::from([(key.into(), vec![media])]));
+        req.multi_modal_data = Some(Arc::new(HashMap::from([(key.into(), vec![media])])));
         req.multi_modal_uuids = None;
         let ctx = mock_context();
         let handle = control.request(ctx.id(), RequestPlan::default());

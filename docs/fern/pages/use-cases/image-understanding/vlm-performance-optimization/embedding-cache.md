@@ -67,7 +67,7 @@ Dynamo then partitions its image embedding caches by affinity scope and
 bypasses them when a request has no valid scope.
 </Note>
 
-See the backend-specific documentation ([vLLM](../../../developer-guide/knowledge-base/modular-components/backends/vllm/multimodal.md#embedding-cache), [TRT-LLM](../../../developer-guide/knowledge-base/modular-components/backends/tensorrt-llm/multimodal.md#embedding-cache)) for more details.
+See the backend-specific documentation ([vLLM](../../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx#embedding-cache), [TRT-LLM](../../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx#embedding-cache)) for more details.
 
 ## How It Works
 

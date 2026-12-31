@@ -61,8 +61,9 @@
 //! This module follows the stability of the plugin API ([`super`]), except
 //! [`SelectionCase::dispatch_head`], which follows the experimental dispatch gate.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+pub use dynamo_admission::RequestProgressUpdater;
 use dynamo_admission::host::ClassifyRequestHostExt;
 use dynamo_admission::{
     ClassifyRequest, DispatchHead, RequestClassifier, RequestClassifierContext,
@@ -75,9 +76,9 @@ use dynamo_router_protocol::identity::RoutingPartitionRef;
 use dynamo_router_protocol::session::SessionContext;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_scheduler::host::{
-    AccountingAttribution, CacheHitWeights, KvSchedulerError, OverlapAnalysis, OverlapSignals,
-    RoutingConstraints, ScheduleMode, SchedulingRequest, WorkerConfigLike, WorkerSelectionInput,
-    WorkerSelector, classify_inputs, dispatch_head_of,
+    CacheHitWeights, KvSchedulerError, OverlapAnalysis, OverlapSignals, RoutingConstraints,
+    ScheduleMode, SchedulingRequest, WorkerConfigLike, WorkerSelectionInput, WorkerSelector,
+    classify_inputs, dispatch_head_of,
 };
 use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::{BusyThresholds, WorkerLoadProjection};
@@ -96,23 +97,40 @@ use crate::plugins::worker_selection::{
 };
 
 /// The signals one worker reports in a [`SelectionCase`]. Every value starts at zero or
-/// unreported; set the ones the policy under test reads.
+/// unreported (with an observed idle load projection); set the ones the policy under test reads.
 ///
 /// The cache estimate a policy reads (`WorkerCacheInput::accounting_cache_estimate`) follows
 /// from the three overlap tiers as it does in the router: the device blocks plus each lower
 /// tier at its default cache weight, and that many blocks of tokens.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct CaseWorker {
     device_overlap_blocks: usize,
     host_overlap_blocks: usize,
     disk_overlap_blocks: usize,
-    load: WorkerLoadProjection,
+    load: Option<WorkerLoadProjection>,
     max_num_batched_tokens: Option<u64>,
     total_kv_blocks: Option<u64>,
+    max_num_seqs: Option<u64>,
+    taints: HashSet<String>,
+}
+
+impl Default for CaseWorker {
+    fn default() -> Self {
+        Self {
+            device_overlap_blocks: 0,
+            host_overlap_blocks: 0,
+            disk_overlap_blocks: 0,
+            load: Some(WorkerLoadProjection::default()),
+            max_num_batched_tokens: None,
+            total_kv_blocks: None,
+            max_num_seqs: None,
+            taints: HashSet::new(),
+        }
+    }
 }
 
 impl CaseWorker {
-    /// A worker with no cached prefix, no load, and no advertised capacity.
+    /// A worker with no cached prefix, an observed idle load, and no advertised capacity.
     pub fn new() -> Self {
         Self::default()
     }
@@ -141,19 +159,28 @@ impl CaseWorker {
     /// Requests in flight on this worker (`WorkerInputs::LOAD` and
     /// `WorkerInputs::ACTIVE_REQUESTS`).
     pub fn active_requests(mut self, requests: usize) -> Self {
-        self.load.active_requests = requests;
+        self.load.get_or_insert_default().active_requests = requests;
         self
     }
 
     /// Prompt tokens this worker has yet to prefill (`WorkerInputs::LOAD`).
     pub fn active_prefill_tokens(mut self, tokens: usize) -> Self {
-        self.load.active_prefill_tokens = tokens;
+        self.load.get_or_insert_default().active_prefill_tokens = tokens;
         self
     }
 
     /// KV blocks this worker's in-flight requests hold (`WorkerInputs::LOAD`).
     pub fn active_decode_blocks(mut self, blocks: usize) -> Self {
-        self.load.active_decode_blocks = blocks;
+        self.load.get_or_insert_default().active_decode_blocks = blocks;
+        self
+    }
+
+    /// Omit the host's load observation for this worker so `WorkerLoadInput::is_available()`
+    /// returns `false`. The last call wins: a load builder (`active_requests`,
+    /// `active_prefill_tokens`, `active_decode_blocks`) called after this one makes the worker
+    /// observed again, with the other load values at zero.
+    pub fn without_load_observation(mut self) -> Self {
+        self.load = None;
         self
     }
 
@@ -168,12 +195,26 @@ impl CaseWorker {
         self.total_kv_blocks = Some(blocks);
         self
     }
+
+    /// Maximum concurrent sequences the worker advertises, as `WorkerInfo` reports it.
+    pub fn max_num_seqs(mut self, max_num_seqs: u64) -> Self {
+        self.max_num_seqs = Some(max_num_seqs);
+        self
+    }
+
+    /// Add a routing taint advertised by this worker.
+    pub fn taint(mut self, taint: impl Into<String>) -> Self {
+        self.taints.insert(taint.into());
+        self
+    }
 }
 
-/// The worker registration the router reads capacity from: one data-parallel rank.
+/// The worker registration the router reads capacity and taints from: one data-parallel rank.
 struct CaseWorkerConfig {
     max_num_batched_tokens: Option<u64>,
     total_kv_blocks: Option<u64>,
+    max_num_seqs: Option<u64>,
+    taints: HashSet<String>,
 }
 
 impl WorkerConfigLike for CaseWorkerConfig {
@@ -192,6 +233,14 @@ impl WorkerConfigLike for CaseWorkerConfig {
     fn total_kv_blocks(&self) -> Option<u64> {
         self.total_kv_blocks
     }
+
+    fn max_num_seqs(&self) -> Option<u64> {
+        self.max_num_seqs
+    }
+
+    fn taints(&self) -> &HashSet<String> {
+        &self.taints
+    }
 }
 
 /// Why a [`SelectionCase`] selected no worker.
@@ -209,8 +258,9 @@ pub enum SelectionCaseError {
 
 /// One selection: a request and the workers a policy may pick from.
 ///
-/// Each worker is one data-parallel rank. Every worker added is eligible; the case models no
-/// overload, taint, or LoRA narrowing, which the router applies before a policy runs.
+/// Each worker is one data-parallel rank. Every worker added is eligible unless
+/// `pinned_worker`, `allowed_worker_ids`, or `required_taint` narrows the set; the case models
+/// no overload or LoRA narrowing, which the router applies before a policy runs.
 pub struct SelectionCase {
     request: SchedulingRequest,
     workers: HashMap<WorkerId, CaseWorkerConfig>,
@@ -226,8 +276,6 @@ impl SelectionCase {
                 mode: ScheduleMode::QueryOnly { request_id: None },
                 token_seq: None,
                 isl_tokens,
-                lora_name: None,
-                accounting_attribution: AccountingAttribution::default(),
                 caller_hints: Default::default(),
                 affinity_target: None,
                 pinned_worker: None,
@@ -292,6 +340,42 @@ impl SelectionCase {
         self
     }
 
+    /// Restrict selection to these worker IDs, as the router's `allowed_worker_ids` constraint
+    /// narrows eligibility before a policy runs.
+    pub fn allowed_worker_ids(mut self, worker_ids: impl IntoIterator<Item = WorkerId>) -> Self {
+        self.request.allowed_worker_ids = Some(worker_ids.into_iter().collect());
+        self
+    }
+
+    /// Require every eligible worker to carry `taint`.
+    pub fn required_taint(mut self, taint: impl Into<String>) -> Self {
+        self.request
+            .routing_constraints
+            .required_taints
+            .insert(taint.into());
+        self
+    }
+
+    /// Prefer workers carrying `taint` with `weight`, exposed to components declaring
+    /// `WorkerInputs::PREFERRED_TAINT` via `preferred_taint_multiplier()`.
+    pub fn preferred_taint(mut self, taint: impl Into<String>, weight: f32) -> Self {
+        self.request
+            .routing_constraints
+            .preferred_taints
+            .insert(taint.into(), weight);
+        self
+    }
+
+    /// Per-request router temperature override, as
+    /// `WorkerSelectionRequest::router_temperature_override` returns it.
+    pub fn router_temperature_override(mut self, temperature: f64) -> Self {
+        self.request
+            .router_config_override
+            .get_or_insert_default()
+            .router_temperature = Some(temperature);
+        self
+    }
+
     /// Add worker `worker_id`, or replace its signals when the case already has it.
     pub fn worker(mut self, worker_id: WorkerId, worker: CaseWorker) -> Self {
         self.set_worker(worker_id, worker);
@@ -341,12 +425,14 @@ impl SelectionCase {
             rank,
             signals.effective_overlap_blocks.get(&rank).copied(),
         );
-        self.request.worker_loads.insert(rank, worker.load);
+        set_rank(&mut self.request.worker_loads, rank, worker.load);
         self.workers.insert(
             worker_id,
             CaseWorkerConfig {
                 max_num_batched_tokens: worker.max_num_batched_tokens,
                 total_kv_blocks: worker.total_kv_blocks,
+                max_num_seqs: worker.max_num_seqs,
+                taints: worker.taints,
             },
         );
     }
@@ -354,8 +440,9 @@ impl SelectionCase {
     /// Run `classifier` on this case. The request it classifies and the worker rows it reads
     /// are both built from the case, as the router builds both from one request: the case's
     /// request ID, session, and pinned worker are the request's, the rows hold the workers
-    /// that pin admits with the input groups the classifier declares, and the request's cached
-    /// tokens are the best cache estimate among those workers.
+    /// that the pin, `allowed_worker_ids`, and `required_taint` admit with the input groups
+    /// the classifier declares, and the request's cached tokens are the best cache estimate
+    /// among those workers.
     pub fn classify<C: RequestClassifier + ?Sized>(
         &self,
         classifier: &mut C,
@@ -404,7 +491,7 @@ impl SelectionCase {
     }
 }
 
-/// Set `rank`'s entry in one of the request's per-rank overlap maps, or clear it.
+/// Set `rank`'s entry in one of the request's per-rank maps, or clear it.
 fn set_rank<V>(map: &mut FxHashMap<WorkerWithDpRank, V>, rank: WorkerWithDpRank, value: Option<V>) {
     match value {
         Some(value) => {
@@ -495,6 +582,21 @@ pub fn classify_request(
 /// for a request the router has not updated.
 pub fn request_progress(context_tokens: usize) -> RequestProgress {
     dynamo_admission::host::request_progress(context_tokens).0
+}
+
+/// A classifier context whose block size the test changes by storing to `block_size`, as a
+/// host does that keeps one classifier while its worker pool is rebuilt with another size.
+pub fn request_classifier_context(
+    block_size: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    workers: impl Fn() -> Vec<crate::plugins::WorkerInfo> + Send + Sync + 'static,
+) -> RequestClassifierContext {
+    dynamo_admission::host::request_classifier_context(block_size, workers)
+}
+
+/// A progress reading paired with its host-side updater, for tests that advance a request's
+/// observed context tokens while it is in flight.
+pub fn request_progress_pair(context_tokens: usize) -> (RequestProgress, RequestProgressUpdater) {
+    dynamo_admission::host::request_progress(context_tokens)
 }
 
 /// Run `classifier` on `request` with no worker rows, as the router does for a classifier that
@@ -802,6 +904,8 @@ mod tests {
                 assert_eq!(worker.worker(), PINNED);
                 assert_eq!(worker.max_num_batched_tokens(), Some(4096));
                 assert_eq!(worker.total_kv_blocks(), Some(1000));
+                assert_eq!(worker.max_num_seqs(), Some(128));
+                assert_eq!(request.router_temperature_override(), Some(0.25));
                 Ok(0)
             }
         }
@@ -814,16 +918,92 @@ mod tests {
             .affinity_target(PINNED)
             .expected_output_tokens(64)
             .priority(2.5, 3)
+            .router_temperature_override(0.25)
             .worker(29, CaseWorker::new())
             .worker(
                 41,
                 CaseWorker::new()
                     .max_num_batched_tokens(4096)
-                    .total_kv_blocks(1000),
+                    .total_kv_blocks(1000)
+                    .max_num_seqs(128),
             )
             .select(&policy)
             .unwrap();
         assert_eq!(selected, PINNED);
+    }
+
+    #[test]
+    fn a_case_applies_allowed_workers_taints_and_unobserved_load() {
+        struct ObservedWorker {
+            load_available: bool,
+            preferred_taint_multiplier: Option<f64>,
+        }
+
+        struct RecordSelection {
+            seen: Arc<Mutex<HashMap<WorkerId, ObservedWorker>>>,
+        }
+
+        impl WorkerPicker for RecordSelection {
+            fn required_worker_inputs(&self) -> WorkerInputs {
+                WorkerInputs::LOAD | WorkerInputs::PREFERRED_TAINT
+            }
+
+            fn pick(
+                &self,
+                _request: &WorkerSelectionRequest<'_>,
+                input: WorkerInputView<'_>,
+            ) -> Result<usize, WorkerSelectionPolicyError> {
+                let loads = input.load().expect("declared LOAD");
+                let mut seen = self.seen.lock().unwrap();
+                for (row, candidate) in input.candidates().iter().enumerate() {
+                    seen.insert(
+                        candidate.worker().worker_id,
+                        ObservedWorker {
+                            load_available: loads[row].is_available(),
+                            preferred_taint_multiplier: candidate.preferred_taint_multiplier(),
+                        },
+                    );
+                }
+                Ok(0)
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(HashMap::new()));
+        let policy = WorkerSelectionPolicy::new(
+            "test",
+            Vec::new(),
+            Box::new(RecordSelection {
+                seen: Arc::clone(&seen),
+            }),
+        );
+
+        SelectionCase::new(16, 16)
+            .allowed_worker_ids([1, 2, 4])
+            .required_taint("gpu")
+            .preferred_taint("fast", 1.0)
+            .worker(1, CaseWorker::new().taint("gpu").taint("fast"))
+            .worker(2, CaseWorker::new().taint("gpu").without_load_observation())
+            .worker(3, CaseWorker::new().taint("gpu"))
+            .worker(4, CaseWorker::new())
+            .select(&policy)
+            .unwrap();
+
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[&1].load_available, "worker 1 has an observed load");
+        assert!(
+            recorded[&1]
+                .preferred_taint_multiplier
+                .is_some_and(|m| m < 1.0),
+            "preferred taint lowers the multiplier"
+        );
+        assert!(
+            !recorded[&2].load_available,
+            "worker 2 has no load observation"
+        );
+        assert_eq!(recorded[&2].preferred_taint_multiplier, Some(1.0));
+        assert!(!recorded.contains_key(&3), "excluded by allowed_worker_ids");
+        assert!(!recorded.contains_key(&4), "excluded by required_taint");
     }
 
     #[test]

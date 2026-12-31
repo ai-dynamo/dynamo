@@ -23,7 +23,11 @@ from aisim.sweeper.provider import (
 )
 
 from dynamo.aisimulate.domains import ContinuousDomain, expand_domain
-from dynamo.common.ais_perf_model import AIS_OLD_INPUTS_REMOVE_IN, router_perf_config
+from dynamo.common.ais_perf_model import (
+    AIS_OLD_INPUTS_REMOVE_IN,
+    config_to_dict,
+    router_perf_config,
+)
 from dynamo.common.configuration.utils import Deprecated
 
 from .config import (
@@ -156,7 +160,7 @@ def _ais_perf_config_from_candidate(
         request_sample.setdefault(prefix + field, 1)
     request_sample.setdefault(role + "_block_size", None)
     resolver = ForwardPassEstimatorResolver(SearchSpace.model_validate(request_space))
-    return resolver._request(request_sample, role).to_dict()
+    return config_to_dict(resolver._request(request_sample, role))
 
 
 def _ais_perf_config_from_prediction(
@@ -227,7 +231,7 @@ def _ais_perf_config_from_prediction(
             "kind": speculation["kind"],
             "params": {"num_speculative_tokens": speculation["num_speculative_tokens"]},
         }
-    return ForwardPassPerfModelConfig(**config).to_dict()
+    return config_to_dict(ForwardPassPerfModelConfig(**config))
 
 
 class DynamoRouterSweepConfigProvider:

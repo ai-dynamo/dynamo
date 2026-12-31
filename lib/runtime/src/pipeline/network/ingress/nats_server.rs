@@ -8,7 +8,6 @@
 //! a unified multiplexed approach consistent with TCP server.
 
 use super::*;
-use crate::config::HealthStatus;
 use crate::pipeline::network::ingress::push_endpoint::PushEndpoint;
 use crate::{SystemHealth, protocols::EndpointId};
 use anyhow::Result;
@@ -24,10 +23,8 @@ use tokio_util::sync::CancellationToken;
 /// endpoints, getting the service group dynamically from the component registry
 /// for each endpoint registration.
 pub struct NatsMultiplexedServer {
-    nats_client: async_nats::Client,
     component_registry: crate::component::Registry,
     handlers: Arc<DashMap<(EndpointId, u64), EndpointTask>>,
-    cancellation_token: CancellationToken,
 }
 
 struct EndpointTask {
@@ -49,15 +46,13 @@ impl NatsMultiplexedServer {
     /// * `component_registry` - Component registry to get service groups from
     /// * `cancellation_token` - Token for graceful shutdown
     pub fn new(
-        nats_client: async_nats::Client,
+        _nats_client: async_nats::Client,
         component_registry: crate::component::Registry,
-        cancellation_token: CancellationToken,
+        _cancellation_token: CancellationToken,
     ) -> Arc<Self> {
         Arc::new(Self {
-            nats_client,
             component_registry,
             handlers: Arc::new(DashMap::new()),
-            cancellation_token,
         })
     }
 }

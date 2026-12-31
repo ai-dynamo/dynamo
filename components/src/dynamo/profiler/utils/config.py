@@ -119,6 +119,11 @@ class DgdPlannerComponentConfig(Component):
                         workingDir=f"{get_workspace_dir()}/components/src/dynamo/planner",
                         command=["python3", "-m", "dynamo.planner"],
                         args=[],
+                        # AISim in the planner can download data from Hugging Face;
+                        # optional, so a namespace without the secret still deploys.
+                        envFrom=[
+                            {"secretRef": {"name": "hf-token-secret", "optional": True}}
+                        ],
                     )
                 ]
             )
@@ -343,12 +348,16 @@ def clamp_total_gpus_to_budget(
     )
 
 
-def _get_per_instance_gpus(worker_component: Component) -> int | None:
-    """Derive per-instance GPU count from worker CLI args (TP x PP).
+def _get_per_instance_gpus(
+    worker_component: Component,
+    *,
+    data_parallel_uses_worker_gpu_count: bool = False,
+) -> int | None:
+    """Derive per-instance GPU count from worker CLI parallelism args.
 
-    Data-parallel workers are independent replicas, so multinode placement
-    must be based on the GPUs required by a single instance rather than the
-    total GPUs consumed across all replicas.
+    Data-parallel workers are independent replicas by default. Backends whose
+    runtime manages DP ranks within one worker can instead use the caller's
+    authoritative physical worker GPU count.
     """
     args: list[str] | None = None
     main_container = get_main_container(worker_component)
@@ -398,8 +407,15 @@ def _get_per_instance_gpus(worker_component: Component) -> int | None:
                 pass
             continue
 
-        if _match_flag(arg, next_arg, DP_FLAGS) is not None:
+        dp_value = _match_flag(arg, next_arg, DP_FLAGS)
+        if dp_value is not None:
             saw_parallelism_flag = True
+            if data_parallel_uses_worker_gpu_count:
+                try:
+                    if int(dp_value) > 1:
+                        return None
+                except ValueError:
+                    pass
 
     if not saw_parallelism_flag:
         return None
@@ -408,10 +424,20 @@ def _get_per_instance_gpus(worker_component: Component) -> int | None:
 
 
 def set_multinode_config(
-    worker_component: Component, gpu_count: int, num_gpus_per_node: int
+    worker_component: Component,
+    gpu_count: int,
+    num_gpus_per_node: int,
+    *,
+    data_parallel_uses_worker_gpu_count: bool = False,
 ) -> None:
     """Set multinode configuration based on per-instance GPU placement needs."""
-    effective_gpu_count = _get_per_instance_gpus(worker_component) or gpu_count
+    effective_gpu_count = (
+        _get_per_instance_gpus(
+            worker_component,
+            data_parallel_uses_worker_gpu_count=data_parallel_uses_worker_gpu_count,
+        )
+        or gpu_count
+    )
 
     if effective_gpu_count <= num_gpus_per_node:
         # Single node: remove multinode configuration if present
@@ -503,11 +529,18 @@ def setup_worker_component_resources(
     worker_component: Component,
     gpu_count: int,
     num_gpus_per_node: Optional[int] = None,
+    *,
+    data_parallel_uses_worker_gpu_count: bool = False,
 ) -> None:
     """Set worker GPU resources on the v1beta1 main container."""
     # Handle multinode configuration if num_gpus_per_node is provided
     if num_gpus_per_node is not None:
-        set_multinode_config(worker_component, gpu_count, num_gpus_per_node)
+        set_multinode_config(
+            worker_component,
+            gpu_count,
+            num_gpus_per_node,
+            data_parallel_uses_worker_gpu_count=data_parallel_uses_worker_gpu_count,
+        )
 
     main_container = get_main_container(worker_component)
     if main_container.resources is None:

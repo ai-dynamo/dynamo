@@ -3,9 +3,8 @@
 
 //! Wraps Dynamo's KV-aware router for use from the ext_proc server.
 //!
-//! This is the native-Rust equivalent of the CGO bridge in
-//! `lib/bindings/c/src/lib.rs`. Instead of crossing a C FFI boundary, the
-//! ext_proc server calls these types directly as async Rust.
+//! The ext_proc server calls these types directly as async Rust; no FFI boundary
+//! sits between it and the router.
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -36,7 +35,6 @@ use dynamo_runtime::namespace::{NamespaceFilter, NamespacePrefixMode};
 use dynamo_runtime::pipeline::RouterMode;
 use dynamo_runtime::{DistributedRuntime, Runtime};
 use dynamo_scheduler::host::{RouterConfigOverride, RoutingConstraints};
-use dynamo_tokenizers::Encoding;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -98,15 +96,6 @@ static TOKENIZE_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
 #[error("tokenization was cancelled: the EPP is shutting down")]
 struct TokenizationCancelled;
 
-/// The encoding's token ids, taking the buffer when the encoder already holds
-/// one, as the frontend's preprocessor does.
-fn into_token_ids(encoding: Encoding) -> Vec<u32> {
-    match encoding {
-        Encoding::Sp(token_ids) => token_ids,
-        encoding => encoding.token_ids().to_vec(),
-    }
-}
-
 /// Render the chat template and tokenize the prompt on the blocking pool, as
 /// the frontend's preprocessor tokenizes: a long prompt takes tens of
 /// milliseconds of CPU, which would otherwise hold an async worker that
@@ -145,7 +134,7 @@ async fn render_and_tokenize(
         };
         // Take the ids here, so a large encoding is freed on this thread
         // rather than on the async worker.
-        encoding.map(|encoding| (into_token_ids(encoding), timings))
+        encoding.map(|encoding| (encoding.into_token_ids(), timings))
     })
     .await
     .map_err(tokenization_join_error)?
@@ -287,7 +276,7 @@ impl Router {
         let bootstrap = init_preprocessor(&drt, &namespace_filter, namespace_prefix_mode).await?;
         let block_size = bootstrap.card.kv_cache_block_size;
         let model_name = bootstrap.card.display_name.clone();
-        let enable_eagle = bootstrap.card.runtime_config.enable_eagle;
+        let lookahead_tokens = bootstrap.card.runtime_config.hash_lookahead_tokens();
         let actual_namespace = &bootstrap.actual_namespace;
 
         // TODO(epp-rolling-namespace): Rebind both routers when the active
@@ -312,7 +301,7 @@ impl Router {
                 bootstrap.card.worker_type,
                 WORKER_TYPE_DECODE,
                 Some(model_name.clone()),
-                enable_eagle,
+                lookahead_tokens,
             )
             .await?;
 
@@ -805,7 +794,7 @@ impl Router {
 ///
 /// Negative priorities are clamped to `0.0` so a low-priority hint never
 /// pushes a request behind FCFS arrivals (matches the standalone preprocessor
-/// in `lib/preprocessor/src/lib.rs`). Falls back to the deprecated
+/// in `lib/frontend/preprocessor/src/lib.rs`). Falls back to the deprecated
 /// `latency_sensitivity` alias for callers still on the old field name.
 /// Returns `0.0` when `nvext` is absent. Shared by the chat and completion
 /// paths since both carry the same `nvext` block.
@@ -832,7 +821,7 @@ fn extract_strict_priority(nvext: Option<&NvExt>) -> u32 {
 ///
 /// A request carrying `required_taints` must reach the same hard
 /// placement check the replaced shared/FFI preprocessing applied
-/// (`lib/preprocessor/src/lib.rs`); dropping this here would let a request
+/// (`lib/frontend/preprocessor/src/lib.rs`); dropping this here would let a request
 /// with a hard constraint land on a worker that does not satisfy it.
 /// Returns an empty (no-op) `RoutingConstraints` when absent. Shared by the
 /// chat and completion paths since both carry the same `nvext` block.
@@ -1950,7 +1939,7 @@ mod tests {
         let card = ModelDeploymentCard::load_from_disk(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../../lib/llm/tests/data/sample-models/TinyLlama_v1.1"
+                "/../../../lib/frontend/llm/tests/data/sample-models/TinyLlama_v1.1"
             ),
             None,
         )
@@ -2156,7 +2145,7 @@ mod tests {
         let mdc = ModelDeploymentCard::load_from_disk(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../../lib/llm/tests/data/sample-models/TinyLlama_v1.1"
+                "/../../../lib/frontend/llm/tests/data/sample-models/TinyLlama_v1.1"
             ),
             None,
         )
@@ -2244,7 +2233,7 @@ mod tests {
         let mdc = ModelDeploymentCard::load_from_disk(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../../lib/llm/tests/data/sample-models/TinyLlama_v1.1"
+                "/../../../lib/frontend/llm/tests/data/sample-models/TinyLlama_v1.1"
             ),
             None,
         )
@@ -3083,7 +3072,7 @@ mod tests {
         let mdc = ModelDeploymentCard::load_from_disk(
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../../lib/llm/tests/data/sample-models/TinyLlama_v1.1"
+                "/../../../lib/frontend/llm/tests/data/sample-models/TinyLlama_v1.1"
             ),
             None,
         )
@@ -3275,7 +3264,7 @@ mod tests {
                 Some(role),
                 role.as_str(),
                 None,
-                false,
+                0,
                 None,
                 None,
             )

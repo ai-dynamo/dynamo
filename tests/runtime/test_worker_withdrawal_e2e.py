@@ -90,7 +90,7 @@ def test_withdrawal_survives_stale_discovery_and_healthy_probes(
 ):
     model_path = (
         Path(__file__).resolve().parents[2]
-        / "lib/llm/tests/data/sample-models/TinyLlama_v1.1"
+        / "lib/frontend/llm/tests/data/sample-models/TinyLlama_v1.1"
     )
     namespace = f"withdrawal-{uuid4().hex}"
     live, delayed = tmp_path / "live", tmp_path / "delayed"

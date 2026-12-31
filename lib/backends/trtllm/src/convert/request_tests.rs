@@ -3,6 +3,8 @@
 
 //! Building an OpenEngine `GenerateRequest` from a Dynamo request.
 
+use prost_types_v14 as prost_types;
+
 use std::collections::HashMap;
 
 use super::*;
@@ -82,12 +84,12 @@ fn request_maps_sampling_stop_and_output_fields() {
 fn text_input_model_receives_the_formatted_audio_prompt() {
     let mut req = request();
     req.token_ids = Arc::new(Vec::new());
-    req.multi_modal_data = Some(HashMap::from([(
+    req.multi_modal_data = Some(Arc::new(HashMap::from([(
         "audio_url".to_string(),
         vec![MultimodalData::RawUrl(
             "https://example.com/audio.wav".to_string(),
         )],
-    )]));
+    )])));
     let task_prompt = "<|startoftranscript|><|fr|><|translate|><|notimestamps|>";
     req.extra_args = Some(json!({"formatted_prompt": task_prompt}));
     let mut model_limits = all_media_limits(4096).expect("limits");
@@ -190,7 +192,7 @@ fn inline_media_conversion_preserves_the_payload_allocation() {
                 _ => unreachable!(),
             };
             let mut req = request();
-            req.multi_modal_data = Some(HashMap::from([(key.to_string(), vec![item])]));
+            req.multi_modal_data = Some(Arc::new(HashMap::from([(key.to_string(), vec![item])])));
 
             let proto = build_generate_request(req, "req", "model", image_video_limits(4096), AGG)
                 .expect("inline media request");
@@ -206,7 +208,7 @@ fn inline_media_conversion_preserves_the_payload_allocation() {
 #[test]
 fn mixed_media_follow_prompt_order() {
     let mut req = request();
-    req.multi_modal_data = Some(HashMap::from([
+    req.multi_modal_data = Some(Arc::new(HashMap::from([
         (
             "image_url".to_string(),
             vec![
@@ -227,7 +229,7 @@ fn mixed_media_follow_prompt_order() {
                 "data:audio/wav;base64,YXVkaW8=".to_string(),
             )],
         ),
-    ]));
+    ])));
     req.multi_modal_uuids = Some(HashMap::from([
         (
             "image_url".to_string(),
@@ -309,7 +311,7 @@ fn mixed_media_without_a_complete_unique_order_is_rejected() {
     };
 
     let mut req = request();
-    req.multi_modal_data = Some(mixed_media());
+    req.multi_modal_data = Some(Arc::new(mixed_media()));
     let error = build_generate_request(req.clone(), "req", "model", image_video_limits(4096), AGG)
         .expect_err("mixed legacy request has lost its order");
     assert!(error.to_string().contains("requires multi_modal_order"));
@@ -446,7 +448,7 @@ fn mixed_media_image_hints_follow_modality_indices_and_preserve_video_uuids() {
         &mut req,
         ["https://example.com/a.png", "https://example.com/b.png"],
     );
-    req.multi_modal_data.as_mut().unwrap().insert(
+    Arc::make_mut(req.multi_modal_data.as_mut().unwrap()).insert(
         "video_url".into(),
         vec![MultimodalData::RawUrl(
             "https://example.com/video.mp4".into(),
@@ -571,12 +573,12 @@ fn media_requires_the_loaded_models_advertised_capability() {
         ("audio_url", "audio"),
     ] {
         let mut req = request();
-        req.multi_modal_data = Some(HashMap::from([(
+        req.multi_modal_data = Some(Arc::new(HashMap::from([(
             key.to_string(),
             vec![MultimodalData::RawUrl(
                 "https://example.com/media".to_string(),
             )],
-        )]));
+        )])));
         for model_limits in [None, limits(4096)] {
             let error = build_generate_request(req.clone(), "req", "model", model_limits, AGG)
                 .expect_err("a text-only or unknown model must reject media")
@@ -614,12 +616,12 @@ fn images_reject_unknown_or_overridden_engine_windows() {
 #[test]
 fn image_video_models_reject_audio() {
     let mut req = request();
-    req.multi_modal_data = Some(HashMap::from([(
+    req.multi_modal_data = Some(Arc::new(HashMap::from([(
         "audio_url".to_string(),
         vec![MultimodalData::RawUrl(
             "https://example.com/audio.wav".to_string(),
         )],
-    )]));
+    )])));
     let error = build_generate_request(req, "req", "model", image_video_limits(4096), AGG)
         .expect_err("a model without audio support must reject audio");
     assert!(
@@ -633,12 +635,12 @@ fn image_video_models_reject_audio() {
 #[test]
 fn unsupported_media_modalities_and_sources_are_rejected() {
     let mut req = request();
-    req.multi_modal_data = Some(HashMap::from([(
+    req.multi_modal_data = Some(Arc::new(HashMap::from([(
         "future_media".to_string(),
         vec![MultimodalData::RawUrl(
             "https://example.com/media".to_string(),
         )],
-    )]));
+    )])));
     let error = build_generate_request(req, "req", "model", all_media_limits(4096), AGG)
         .expect_err("unsupported modalities must be rejected");
     assert!(
@@ -653,10 +655,10 @@ fn unsupported_media_modalities_and_sources_are_rejected() {
     assert!(error.to_string().contains("http, https, or data URI"));
 
     let mut req = request();
-    req.multi_modal_data = Some(HashMap::from([(
+    req.multi_modal_data = Some(Arc::new(HashMap::from([(
         "image_url".to_string(),
         vec![MultimodalData::UuidOnly("cached-image".to_string())],
-    )]));
+    )])));
     let error = build_generate_request(req, "req", "model", image_limits(4096), AGG)
         .expect_err("OpenEngine cannot resolve a source-less UUID");
     assert!(
@@ -761,6 +763,12 @@ fn top_k_all_tokens_is_left_unset() {
 fn unsupported_request_controls_are_rejected() {
     // Controls the OpenEngine contract can neither forward nor faithfully honor:
     // reject rather than fail open.
+    for enabled in [false, true] {
+        assert_rejected(
+            |r| r.sampling_options.watermarking = Some(enabled),
+            "watermarking",
+        );
+    }
     assert_rejected(
         |r| r.sampling_options.include_stop_str_in_output = Some(true),
         "include_stop_str_in_output",
@@ -1071,7 +1079,7 @@ fn prefill_request_is_marked_context_only() {
 #[test]
 fn mixed_media_is_preserved_across_prefill_and_decode_requests() {
     let mut req = request();
-    req.multi_modal_data = Some(HashMap::from([
+    req.multi_modal_data = Some(Arc::new(HashMap::from([
         (
             "image_url".to_string(),
             vec![MultimodalData::RawUrl(
@@ -1084,7 +1092,7 @@ fn mixed_media_is_preserved_across_prefill_and_decode_requests() {
                 "data:video/mp4;base64,dmlkZW8=".to_string(),
             )],
         ),
-    ]));
+    ])));
     req.multi_modal_uuids = Some(HashMap::from([
         ("image_url".to_string(), vec![Some("image-id".to_string())]),
         ("video_url".to_string(), vec![Some("video-id".to_string())]),
@@ -1184,4 +1192,105 @@ fn prefill_result_on_a_non_decode_worker_is_rejected() {
             "unexpected error for {mode}: {error}"
         );
     }
+}
+
+#[test]
+fn encode_and_consume_preserve_context_media_identity_and_opaque_bytes() {
+    let mut source = request();
+    add_images(&mut source, ["https://example.com/image.png"]);
+    source.multi_modal_uuids = Some(HashMap::from([(
+        "image_url".into(),
+        vec![Some("caller-owned".into())],
+    )]));
+    let encoded =
+        build_encode_request(source.clone(), "encode", "model", image_limits(4096)).unwrap();
+    assert_eq!(encoded.media.len(), 1);
+    assert_eq!(encoded.media[0].uuid, "caller-owned");
+    let tokens = pb::TokenIds {
+        ids: source.token_ids.to_vec(),
+    };
+    assert_eq!(
+        encoded.input,
+        Some(pb::encode_request::Input::TokenIds(tokens.clone()))
+    );
+    source.encoder_result = Some(json!({"opaque_state":"AP8A"}));
+    for mode in [AGG, PREFILL] {
+        let consumed = build_generate_request(
+            source.clone(),
+            "consumer",
+            "model",
+            image_limits(4096),
+            mode,
+        )
+        .unwrap();
+        assert_eq!(
+            consumed.input,
+            Some(pb::generate_request::Input::TokenIds(tokens.clone()))
+        );
+        assert_eq!(encoded.media, consumed.media);
+        assert_eq!(consumed.encoded_media.unwrap().opaque_state, [0, 255, 0]);
+    }
+    assert!(build_encode_request(request(), "encode", "model", image_limits(4096)).is_err());
+    assert!(build_encode_request(source, "encode", "model", image_limits(4096)).is_err());
+}
+
+#[test]
+fn decode_with_kv_does_not_reconsume_the_encoder_reference() {
+    let mut source = request();
+    add_images(&mut source, ["https://example.com/image.png"]);
+    source.encoder_result = Some(json!({"opaque_state":"AQID"}));
+    source.prefill_result = Some(dynamo_backend_common::PrefillResult {
+        disaggregated_params: crate::disagg::session_to_json(fake_session()).unwrap(),
+        prompt_tokens_details: None,
+    });
+    let wire = build_generate_request(
+        source,
+        "d",
+        "model",
+        image_limits(4096),
+        DisaggregationMode::Decode,
+    )
+    .unwrap();
+    assert!(wire.encoded_media.is_none());
+    assert_eq!(wire.kv.unwrap().session, Some(fake_session()));
+}
+
+#[test]
+fn the_prompt_codec_writes_the_message_prost_writes() {
+    use dynamo_backend_common::transport::v14::encode_prompt_request;
+    use pb::generate_request::Input;
+    use prost_v14::Message;
+
+    // `sampling` follows the input (field 4), so prost writes the prompt before it. The codec
+    // writes every other field, then the prompt, each as prost writes it.
+    let token_ids = pb::GenerateRequest {
+        request_id: "request-1".to_string(),
+        input: Some(Input::TokenIds(pb::TokenIds {
+            ids: vec![1, 300, 70_000],
+        })),
+        sampling: Some(Default::default()),
+        ..Default::default()
+    };
+    let rest = pb::GenerateRequest {
+        input: None,
+        ..token_ids.clone()
+    };
+    let prompt = pb::GenerateRequest {
+        input: token_ids.input.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        encode_prompt_request::<TokenIdsPrompt>(token_ids.clone()),
+        [rest.encode_to_vec(), prompt.encode_to_vec()].concat()
+    );
+
+    // A text prompt is left to prost.
+    let text = pb::GenerateRequest {
+        input: Some(Input::Prompt("hello".to_string())),
+        ..token_ids
+    };
+    assert_eq!(
+        encode_prompt_request::<TokenIdsPrompt>(text.clone()),
+        text.encode_to_vec()
+    );
 }

@@ -14,8 +14,8 @@
 //! `KvSessionRef.attributes_struct`. It checks only the envelope: the engine
 //! validates the producer contract, as it does for its own request plane.
 
+use dynamo_backend_common::transport::json_to_struct_v14;
 use dynamo_backend_common::{DynamoError, PrefillResult};
-use dynamo_sidecar_common::json_to_struct;
 use serde_json::{Map, Value};
 
 use crate::client::invalid_argument;
@@ -57,7 +57,7 @@ pub(crate) fn decode_session(prefill: &PrefillResult) -> Result<pb::KvSessionRef
         // The engine finds the producer through `remote_host` and `remote_port`.
         endpoints: Vec::new(),
         dp_rank: 0,
-        attributes_struct: Some(json_to_struct(params, "vLLM kv_transfer_params")?),
+        attributes_struct: Some(json_to_struct_v14(params, "vLLM kv_transfer_params")?),
     })
 }
 

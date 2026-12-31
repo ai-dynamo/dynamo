@@ -29,6 +29,7 @@ import {
   type ModelEaBuild,
 } from "./releases.data";
 import { UpgradePanelStyles } from "./UpgradePanel";
+import { VersionedLink } from "./VersionedLink";
 
 interface StableTagEntry {
   kind: "stable";
@@ -250,9 +251,9 @@ function StableCard({ entry }: { entry: StableTagEntry }) {
           <span className="dynref-tg-key">Release</span>
           <span className="dynref-tg-val">
             {release?.notesHref ? (
-              <a className="dynref-tg-link" href={release.notesHref}>
+              <VersionedLink className="dynref-tg-link" href={release.notesHref}>
                 {CURRENT_VERSION} release notes
-              </a>
+              </VersionedLink>
             ) : (
               CURRENT_VERSION
             )}
@@ -271,12 +272,12 @@ function StableCard({ entry }: { entry: StableTagEntry }) {
       </div>
       {stats && (
         <div className="dynref-tg-chips">
-          <a className="dynref-up-read" href={`/dynamo/dev/reference/releases/deprecations#${anchor}`}>
+          <VersionedLink className="dynref-up-read" href={`/dynamo/reference/releases/deprecations#${anchor}`}>
             {stats.breaking} breaking changes
-          </a>
-          <a className="dynref-up-read" href={`/dynamo/dev/reference/releases/known-issues#${anchor}`}>
+          </VersionedLink>
+          <VersionedLink className="dynref-up-read" href={`/dynamo/reference/releases/known-issues#${anchor}`}>
             {stats.knownIssues} known issues
-          </a>
+          </VersionedLink>
         </div>
       )}
     </>
