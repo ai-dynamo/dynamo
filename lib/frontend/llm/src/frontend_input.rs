@@ -114,6 +114,7 @@ pub(crate) struct InputSetup {
     rl_worker_discovery: bool,
     in_process_model_name: InProcessModelName,
     system_routes: SystemRoutesMode,
+    runtime_ownership: RuntimeOwnership,
 }
 
 impl Default for InputSetup {
@@ -126,6 +127,7 @@ impl Default for InputSetup {
             rl_worker_discovery: true,
             in_process_model_name: InProcessModelName::Display,
             system_routes: SystemRoutesMode::None,
+            runtime_ownership: RuntimeOwnership::default(),
         }
     }
 }
@@ -280,6 +282,7 @@ async fn start_models(
     engine_config: &EngineConfig,
     plugins: RouterPluginBuilder,
     setup: &InputSetup,
+    model_cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let catalog = core.catalog();
     let in_process_name = |model: &LocalModel| match setup.in_process_model_name {
@@ -293,7 +296,7 @@ async fn start_models(
             prefill_load_estimator,
         } => {
             if dynamo_lora::lora_serving_enabled() {
-                let _controller_handle = catalog.start_lora_controller(runtime.primary_token());
+                let _controller_handle = catalog.start_lora_controller(model_cancel.clone());
             }
 
             let namespace_filter = NamespaceFilter::from_namespace_and_prefix(
@@ -325,10 +328,7 @@ async fn start_models(
             tracing::debug!("Waiting for remote model");
             let discovery_stream = runtime
                 .discovery()
-                .list_and_watch(
-                    namespace_filter.model_query(),
-                    Some(runtime.primary_token()),
-                )
+                .list_and_watch(namespace_filter.model_query(), Some(model_cancel))
                 .await?;
 
             // The watcher reports each change after mutating the catalog. The
@@ -461,6 +461,7 @@ pub(crate) async fn run_frontend_input(
 
     let mut setup = InputSetup::default();
     input.configure(model, &mut setup)?;
+    setup.runtime_ownership = runtime_ownership;
 
     // Checked here, like TLS below, so a bad call fails before the trace sinks start.
     if matches!(setup.system_routes, SystemRoutesMode::None) && !route_extensions.is_empty() {
@@ -593,7 +594,19 @@ async fn host_and_run(
     let _graceful_task = setup
         .graceful_shutdown
         .then(|| runtime.register_graceful_task());
-    start_models(&core, runtime, &engine_config, plugins, &setup).await?;
+    let model_cancel = match setup.runtime_ownership {
+        RuntimeOwnership::Owned => runtime.primary_token(),
+        RuntimeOwnership::Shared => background_cancel.clone(),
+    };
+    start_models(
+        &core,
+        runtime,
+        &engine_config,
+        plugins,
+        &setup,
+        model_cancel,
+    )
+    .await?;
 
     if setup.publish_frontend_load && dynamo_state_sync::load::serving_load_publishing_enabled() {
         let observer = frontend.lifecycle().observer().clone();
