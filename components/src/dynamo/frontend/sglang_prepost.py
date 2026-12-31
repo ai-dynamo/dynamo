@@ -6591,6 +6591,16 @@ class SglangStreamingPostProcessor:
                 found.add(candidate)
             children = states[state][4]
             if children:
+                live = {
+                    child
+                    for child in children
+                    if states[child][3] is not None or states[child][4]
+                }
+                if len(live) != len(children):
+                    # Drop pruned retired states so later queries do not
+                    # rescan them.
+                    states[state][4] = live or None
+                    children = live
                 stack.extend(children)
         return found
 
@@ -7271,6 +7281,15 @@ class SglangStreamingPostProcessor:
                     )
                 )
                 cursor = partition_span[1]
+                last = index + 1
+                continue
+            if not spelling.strip() and (
+                cursor >= len(text) or not text[cursor].isspace()
+            ):
+                # Cleanup erased this whitespace-only (or empty) special:
+                # it contributes no text, so resolve it as zero-width
+                # instead of consuming the bounded full-decode budget.
+                offsets.add((pending_len + cursor, pending_len + cursor, spelling))
                 last = index + 1
                 continue
             # The bounded context distorted the slice (cleanup or a
