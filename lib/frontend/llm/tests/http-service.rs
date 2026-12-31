@@ -1069,10 +1069,19 @@ async fn test_http_service() {
 
 /// Wait for the HTTP service to be ready by checking its health endpoint
 async fn wait_for_service_ready(port: u16) {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
     let start = tokio::time::Instant::now();
     let timeout = tokio::time::Duration::from_secs(5);
     loop {
-        match reqwest::get(&format!("http://localhost:{}/health", port)).await {
+        match client
+            .get(format!("http://localhost:{}/health", port))
+            .send()
+            .await
+        {
             Ok(_) => break,
             Err(_) if start.elapsed() < timeout => {
                 tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
@@ -2661,6 +2670,7 @@ async fn test_anthropic_pre_commit_backend_error_keeps_its_classification() {
 
 #[tokio::test]
 async fn first_output_rejections_count_capacity_but_not_rate_limits() {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
     for error_type in [
         DynamoErrorType::WorkerOverloaded,
         DynamoErrorType::RateLimited,
@@ -2692,7 +2702,7 @@ async fn first_output_rejections_count_capacity_but_not_rate_limits() {
                 };
                 let response = timeout(
                     std::time::Duration::from_secs(5),
-                    reqwest::Client::new()
+                    client
                         .post(format!("http://localhost:{port}/v1/{path}"))
                         .json(&body)
                         .send(),
