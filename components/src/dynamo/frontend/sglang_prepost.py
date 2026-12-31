@@ -2187,6 +2187,8 @@ class SglangStreamingPostProcessor:
                     )
                     offset += len(text)
                 delta_text = "".join(text for text, _ in glm_parts)
+            if finish_reason:
+                self._parsers_finished = True
             glm_deltas = self._glm_output.parse(
                 delta_text,
                 finish_reason,

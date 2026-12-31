@@ -8928,6 +8928,9 @@ class TestGlmNativeOutput:
             json.loads(call["arguments"])["city"] for call in assembled.values()
         ] == list(calls)
         assert choices[-1]["finish_reason"] == ("tool_calls" if calls else "stop")
+        later = post.process_output({"token_ids": [], "finish_reason": "stop"})
+        assert later["delta"] == {}
+        assert later["finish_reason"] == "stop"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("delimiter_gate", [True, False])
@@ -9254,6 +9257,5 @@ def test_native_glm_discard_pending_on_interruption(
     tail = "</thi" if stream and empty_finish else "r</thi"
     assert choice["delta"].get("reasoning_content", "") == (tail if drain else "")
     assert not choice["delta"].get("content")
-    if not drain:
-        later = post.process_output({"token_ids": [], "finish_reason": "stop"})
-        assert later["delta"] == {}
+    later = post.process_output({"token_ids": [], "finish_reason": "stop"})
+    assert later["delta"] == {}
