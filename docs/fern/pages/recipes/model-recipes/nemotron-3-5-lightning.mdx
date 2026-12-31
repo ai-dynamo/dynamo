@@ -232,12 +232,17 @@ kubectl wait --for=condition=Complete job/model-download-bf16 -n ${NAMESPACE} --
 
 <div data-sku="gb300" data-variant="vllm-disagg">
 
-Run from the repository root. Set `storageClassName` in the PVC manifest or skip the first command that applies the PVC if you already have `shared-model-cache`. Follow the [two-node placement example](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3.5-lightning/vllm/disagg-gb300-dspark-bf16/README.md#deploy) to prepare a private Kustomization in `SITE` with a different hostname for each worker. The download Job pins the BF16 target and the NVFP4 draft in an isolated cache directory.
+Run from the repository root. Set `storageClassName` in the PVC manifest or skip the first command that applies the PVC if you already have `shared-model-cache`. The download Job pins the BF16 target and the NVFP4 draft in an isolated cache directory.
 
 ```bash
-RECIPE=recipes/nemotron-3.5-lightning
+export RECIPE=recipes/nemotron-3.5-lightning
 kubectl apply -n "$NAMESPACE" -f "$RECIPE/model-cache/model-cache.yaml"
 bash "$RECIPE/gb300-1p1d.sh" download
+```
+
+In the same shell, follow the [two-node placement example](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3.5-lightning/vllm/disagg-gb300-dspark-bf16/README.md#deploy) to prepare a private Kustomization in `SITE` with a different hostname for each worker. Then validate and apply it:
+
+```bash
 kubectl apply -n "$NAMESPACE" --dry-run=server -k "${SITE:?Set SITE to your GB300 Kustomization directory}"
 kubectl apply -n "$NAMESPACE" -k "$SITE"
 ```
