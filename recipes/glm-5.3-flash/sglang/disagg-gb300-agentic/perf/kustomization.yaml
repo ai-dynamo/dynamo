@@ -1,0 +1,66 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../../perf
+  - service.yaml
+patches:
+  - patch: |-
+      apiVersion: batch/v1
+      kind: Job
+      metadata:
+        name: glm53-flash-bench
+      spec:
+        activeDeadlineSeconds: 21600
+        template:
+          spec:
+            securityContext:
+              fsGroup: 1000
+              fsGroupChangePolicy: OnRootMismatch
+            affinity:
+              podAffinity:
+                requiredDuringSchedulingIgnoredDuringExecution:
+                  - labelSelector:
+                      matchLabels:
+                        nvidia.com/dynamo-component-type: frontend
+                        nvidia.com/dynamo-graph-deployment-name: glm53-flash-sglang-disagg-gb300
+                    topologyKey: kubernetes.io/hostname
+            containers:
+              - name: aiperf
+                resources:
+                  requests:
+                    cpu: "8"
+                    memory: 32Gi
+                env:
+                  - name: TARGET_MODEL
+                    value: RadixArk/GLM-5.3-Flash-NVFP4
+                  - name: TOKENIZER
+                    value: RadixArk/GLM-5.3-Flash-NVFP4
+                  - name: TOKENIZER_REVISION
+                    value: f46cf340d35a22d0d83d0c1dac8957cf2b1bcd35
+                  - name: INFERENCE_URL
+                    value: http://glm53-bench:8000/v1/chat/completions
+                  - name: CONCURRENCY
+                    value: "128"
+                  - name: AIPERF_HTTP_CONNECTION_LIMIT
+                    value: "1024"
+                  - name: POD_UID
+                    valueFrom:
+                      fieldRef:
+                        fieldPath: metadata.uid
+                  - name: ARTIFACT_DIR
+                    value: /model-cache/aiperf-artifacts/gb300-sglang-pd-c128-$(POD_UID)

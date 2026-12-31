@@ -18,7 +18,72 @@ the trace at the same concurrency (default `64`). Results are saved on the
 reuse; it does not send images or video. Benchmark warmup is routed normally and
 does not guarantee that every worker receives a warmup request.
 
+## GB300 SGLang Disaggregated
+
+Deploy the [GB300 SGLang profile](../sglang/disagg-gb300-agentic/README.md) in a dedicated namespace
+and run its smoke test first. The [benchmark overlay](../sglang/disagg-gb300-agentic/perf/kustomization.yaml)
+reuses `perf.yaml`, selects the same model and tokenizer revision as the workers,
+and directs a CPU-only Job to the frontend. Reserve 8 additional CPU cores and
+32 GiB of memory on the frontend node. Provide network access to PyPI and a writable `shared-model-cache` PVC.
+AIPerf 0.13.0 streams chat responses with server token counts, `ignore_eos=true`
+and a 1,024-connection limit per HTTP pool.
+
+Run from the repository root with `NAMESPACE` set. Use this overlay once per
+deployment and start with fresh workers and router state for repeat measurements.
+
+```bash
+PROFILE=recipes/glm-5.3-flash/sglang/disagg-gb300-agentic
+git lfs pull --include='recipes/kimi-k2.6/perf/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl'
+bash "$PROFILE/run.sh" benchmark
+```
+
+The script checks the [trace checksum](#trace-and-load-settings) inside the cluster.
+It waits for Job completion or failure, then prints the logs. To follow the run
+live after the Pod starts, use `kubectl logs -n "$NAMESPACE" -f job/glm53-flash-bench`.
+
+One warmup burst of 128 requests precedes the measured replay at total concurrency
+128. The 500,000-token input limit excludes 48 of the 3,541 source records.
+The output cap trims 37 of the 3,493 retained requests to 12,000 tokens.
+The decode worker uses real EAGLE verification. Keep simulated acceptance disabled.
+
+The two targets are time to first token (TTFT) p50 below 5,000 ms and AIPerf
+Gen TPS/user p50 of at least 50 tok/s. Read `time_to_first_token.p50` and
+`output_token_throughput_per_user.p50` from `profile_export_aiperf.json`.
+Divide `output_token_throughput.avg` by 12 to include all prefill and decode GPUs.
+
+### Measured Performance on GB300 with SGLang
+
+| GPUs | Concurrency | TTFT p50 (ms) | Gen tok/s/user p50 | Output tok/s | Output tok/s/GPU |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 12 | 128 | 571.79 | 55.44 | 6,786.47 | 565.54 |
+
+The run met both targets. All 3,493 measured requests succeeded with no context rejections or other errors. The server classified all completion tokens as reasoning in 2,556 successful responses. This replay measures serving performance only.
+Both medians use all 3,493 successful requests.
+Across 228 samples in the middle 80% of the replay, median concurrency was 128 at the frontend and 128 at the client.
+
+Copy the artifacts while the helper Pod is running. Check the profiling phase
+in `phase_manifest.json` and classify errors in `profile_export.jsonl`. Count
+context rejections separately from the 48 records filtered before submission.
+
+```bash
+POD_UID=$(kubectl -n "$NAMESPACE" get pod -l job-name=glm53-flash-bench -o jsonpath='{.items[0].metadata.uid}')
+RESULT_DIR=$(mktemp -d "./gb300-sglang-pd.XXXXXXXX")
+kubectl cp -n "$NAMESPACE" "glm53-perf-helper:/model-cache/aiperf-artifacts/gb300-sglang-pd-c128-$POD_UID" "$RESULT_DIR"
+ls "$RESULT_DIR/profile_export_aiperf.json"
+```
+
+After checking the copied results, remove the benchmark resources. The commands
+keep the PVC and model weights. If a Job fails, save its logs and artifacts
+before removing the failed Job and helper Pod. Run the same cleanup before retrying.
+
+```bash
+kubectl delete -n "$NAMESPACE" -k "$PROFILE/perf"
+kubectl delete -n "$NAMESPACE" -f "$PROFILE/perf/helper.yaml"
+```
+
 ## Select a target
+
+The remaining steps apply to the B200 and GB200 overlays.
 
 Update `INFERENCE_URL` and the DGD name in the Job's frontend pod-affinity selector:
 

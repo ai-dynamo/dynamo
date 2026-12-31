@@ -8,29 +8,37 @@ Recipes for [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash), a mix
 ## SGLang
 
 Deploy GLM-5.3-Flash with NVIDIA Dynamo and SGLang using the B200 and GB200 Kustomize
-overlays. These recipes use `RadixArk/GLM-5.3-Flash-NVFP4` at revision
+overlays or the standalone GB300 disaggregated manifest. These recipes use `RadixArk/GLM-5.3-Flash-NVFP4` at revision
 `f46cf340d35a22d0d83d0c1dac8957cf2b1bcd35`.
 
-| Setting | B200 Aggregated | GB200 Aggregated | GB200 Disaggregated |
-| --- | --- | --- | --- |
-| GPUs | 4x B200 on one node | 4x GB200 | 12x GB200: 8 prefill + 4 decode |
-| CPU architecture | amd64 | arm64 | arm64 |
-| Workers | 1x TP4 | 1x TP4 | 2x prefill TP4/EP4 + 1x decode TP4 |
-| GPUs per worker Pod | 4 | 4 | 4 |
-| Weight / KV precision | NVFP4 / FP8 E4M3 | NVFP4 / FP8 E4M3 | NVFP4 / FP8 E4M3 |
-| Routing | Round-robin | Round-robin | KV-aware, worker KV events |
-| Speculative decoding | EAGLE, 3 steps / 4 draft tokens, ReplaySSM | Same | Same, decode only |
-| HiCache CPU capacity | 100 GB per TP rank; ~400 GB per worker Pod | Same | 100 GB per prefill TP rank; ~400 GB per prefill Pod; none on decode |
-| Host memory request / limit per worker Pod | 448 GiB / 448 GiB | 448 GiB / 448 GiB | Prefill: 448 GiB / 448 GiB; decode: 256 GiB request, no explicit limit |
-| Static memory fraction | 0.70 | 0.70 | Prefill 0.70 / decode 0.82 |
-| Maximum running requests | 64 | 64 | Prefill 64 / decode 128 per worker |
-| Maximum decode CUDA graph batch size | 64 | 64 | 128 on decode |
-| KV transfer | Not applicable | Not applicable | Mooncake over NVLink with MNNVL |
-| ComputeDomain | None | Created by overlay | Created by overlay |
-| Overlay | `nscale` | `gb200` | `gb200` |
-| Input modalities | Text, images, video | Text, images, video | Text, images |
+| Setting | B200 Aggregated | GB200 Aggregated | GB200 Disaggregated | GB300 Disaggregated |
+| --- | --- | --- | --- | --- |
+| GPUs | 4x B200 on one node | 4x GB200 | 12x GB200: 8 prefill + 4 decode | 12x GB300 (8 prefill + 4 decode) |
+| CPU architecture | amd64 | arm64 | arm64 | arm64 |
+| Workers | 1x TP4 | 1x TP4 | 2x prefill TP4/EP4 + 1x decode TP4 | 2x prefill TP4/EP4 + 1x decode TP4 |
+| GPUs per worker Pod | 4 | 4 | 4 | 4 |
+| Weight / KV precision | NVFP4 / FP8 E4M3 | NVFP4 / FP8 E4M3 | NVFP4 / FP8 E4M3 | NVFP4 / FP8 E4M3 |
+| Routing | Round-robin | Round-robin | KV-aware, worker KV events | KV-aware with worker KV events |
+| Speculative decoding | EAGLE, 3 steps / 4 draft tokens, ReplaySSM | Same | Same, decode only | EAGLE, 3 steps / 4 draft tokens, ReplaySSM on decode only |
+| HiCache CPU capacity | 100 GB per TP rank; ~400 GB per worker Pod | Same | 100 GB per prefill TP rank; ~400 GB per prefill Pod; none on decode | 100 GB per prefill TP rank (~400 GB per prefill Pod), none on decode |
+| Host memory request / limit per worker Pod | 448 GiB / 448 GiB | 448 GiB / 448 GiB | Prefill: 448 GiB / 448 GiB; decode: 256 GiB request, no explicit limit | 448 GiB prefill / 256 GiB decode requested, no explicit limits |
+| Chunked prefill size | 16,384 tokens | 16,384 tokens | 16,384 tokens | 16,384 tokens |
+| Static memory fraction | 0.70 | 0.70 | Prefill 0.70 / decode 0.82 | Prefill 0.70 / decode 0.82 |
+| Maximum running requests | 64 | 64 | Prefill 64 / decode 128 per worker | 64 per prefill worker / 128 decode |
+| Maximum decode CUDA graph batch size | 64 | 64 | 128 on decode | 128 on decode |
+| KV transfer | Not applicable | Not applicable | Mooncake over NVLink with MNNVL | Mooncake over NVLink with MNNVL |
+| ComputeDomain | None | Created by overlay | Created by overlay | Created by `deploy.yaml` |
+| Overlay | `nscale` | `gb200` | `gb200` | Portable manifest |
+| Input modalities | Text, images, video | Text, images, video | Text, images | Text, images |
 
 Video input is unavailable in the SGLang disaggregated recipe because frontend decoding is unsupported on this path and the runtime image omits SGLang's video decoder dependencies.
+
+### GB300 SGLang Disaggregated
+
+Run [the 3-node profile](sglang/disagg-gb300-agentic/README.md) with
+two TP4/EP4 prefill workers and one TP4 decode worker. Each prefill worker uses HiCache. The decode worker verifies EAGLE proposals with ReplaySSM. Mooncake transfers KV blocks over multi-node NVLink.
+Use the [GB300 agentic replay](perf/README.md#gb300-sglang-disaggregated) for this target.
+The following setup steps cover the B200 and GB200 Kustomize overlays.
 
 ### SGLang Prerequisites
 
@@ -78,7 +86,7 @@ kubectl apply -f recipes/glm-5.3-flash/sglang/model-cache/model-cache.yaml -n "$
 
 The download Job uses `hf-token-secret` when present; provide `HF_TOKEN` there
 if the checkpoint requires authentication. Download the exact revision before
-starting any of the three deployments:
+starting any of the overlay deployments:
 
 ```bash
 kubectl apply -f recipes/glm-5.3-flash/sglang/model-cache/model-download.yaml -n "$NAMESPACE"
@@ -182,7 +190,7 @@ python3 scripts/kustomize-matrix.py check "$RECIPE/.kustomize-matrix.yaml"
 
 ### Changes from the Source Configurations
 
-- All three recipes use canonical worker cache names, exec-form commands, and
+- The three overlay recipes use canonical worker cache names, exec-form commands, and
   the standard beta worker security context. All workers enable multimodal
   processing and `--mm-enable-dp-encoder`. Aggregated workers enable frontend
   media decoding; disaggregated workers omit `--frontend-decoding`.
@@ -197,7 +205,7 @@ python3 scripts/kustomize-matrix.py check "$RECIPE/.kustomize-matrix.yaml"
 
 ### Synthetic Acceptance
 
-Real speculative verification is the default for all three targets. To use
+All targets use real speculative verification by default. The synthetic component applies to the B200 and GB200 overlays. To use
 synthetic acceptance on B200 or GB200, select a target below
 and compose its optional component. The component sets
 `SGLANG_SIMULATE_ACC_LEN=2.5657`, `SGLANG_SIMULATE_ACC_METHOD=match-expected`,
@@ -309,5 +317,5 @@ kubectl apply -f recipes/glm-5.3-flash/vllm/${MODE}-${SKU}-agentic/deploy.yaml -
 ## Benchmarking
 
 Use the [AIPerf benchmark recipe](perf/README.md) for agentic text trace replay against
-the SGLang B200 and GB200 deployments. It includes trace staging, target selection,
+the SGLang B200 and GB200 deployments and the [GB300 SGLang disaggregated profile](perf/README.md#gb300-sglang-disaggregated). It includes trace staging, target selection,
 concurrency settings, and artifact retrieval.
