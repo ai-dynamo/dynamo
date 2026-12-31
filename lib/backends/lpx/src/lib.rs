@@ -12,6 +12,20 @@
 //! of prefill/decode disaggregation, where a vLLM worker runs prefill and the
 //! engine pulls its KV cache over NIXL. An LPU-only engine serves aggregated
 //! requests.
+//!
+//! # Guided decoding
+//!
+//! LPX logs the guide modes from model discovery at startup. Restart the
+//! worker after a capability change. For split serving, the prefill engine
+//! must also support the guide.
+//!
+//! Send one constraint. Omit an empty choice list when using another mode.
+//! LPX rejects an explicit `backend` (even `""`), `whitespace_pattern` and
+//! `ebnf_full_assistant=true`.
+//!
+//! OpenEngine cannot use `require_reasoning` to delay a guide. A Qwen3
+//! response can start with JSON. For a direct answer, include
+//! `"chat_template_kwargs": {"enable_thinking": false}` in the chat request.
 
 mod client;
 mod convert;

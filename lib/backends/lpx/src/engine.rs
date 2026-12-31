@@ -230,6 +230,7 @@ impl LLMEngine for LpxEngine {
             max_running_requests = ?discovered.max_running_requests,
             reports_load = discovered.load.is_some(),
             supports_cache_salt = discovered.supports_cache_salt,
+            guided_modes = ?discovered.guided_modes,
             connections,
             "LPX OpenEngine server identified"
         );

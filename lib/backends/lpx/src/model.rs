@@ -44,7 +44,7 @@ pub(crate) struct DiscoveredEngine {
     pub(crate) served_model_name: String,
     pub(crate) served_model_aliases: Vec<String>,
     pub(crate) context_length: u32,
-    pub(crate) guided_modes: Vec<i32>,
+    pub(crate) guided_modes: Vec<pb::GuidedDecodingMode>,
     pub(crate) kv_block_size: Option<u32>,
     pub(crate) total_kv_blocks: Option<u64>,
     pub(crate) max_running_requests: Option<u64>,
@@ -124,7 +124,12 @@ impl DiscoveredEngine {
             guided_modes: generation
                 .guided_decoding
                 .filter(|guided| guided.supported == Some(true))
-                .map(|guided| guided.modes)
+                .map(|guided| {
+                    guided
+                        .modes()
+                        .filter(|mode| *mode != pb::GuidedDecodingMode::Unspecified)
+                        .collect()
+                })
                 .unwrap_or_default(),
             kv_block_size,
             // Counted in `kv_block_size` blocks, so meaningless without one.

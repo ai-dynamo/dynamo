@@ -246,7 +246,7 @@ fn guided_decoding(
         ));
     }
 
-    let advertised = |mode: Mode| engine.guided_modes.contains(&(mode as i32));
+    let advertised = |mode: Mode| engine.guided_modes.contains(&mode);
     let require = |mode: Mode| {
         if advertised(mode) {
             Ok(())

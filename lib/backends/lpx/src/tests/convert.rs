@@ -28,7 +28,7 @@ fn choices_require_explicit_engine_support_and_keep_the_output_budget() {
         model.generation = Some(pb::GenerationCapabilities {
             guided_decoding: Some(pb::GuidedDecodingCapabilities {
                 supported,
-                modes: vec![mode as i32],
+                modes: vec![0, mode as i32, i32::MAX],
             }),
             ..Default::default()
         });
@@ -43,9 +43,8 @@ fn choices_require_explicit_engine_support_and_keep_the_output_budget() {
         assert!(build_generate_request(&mut request.clone(), "test", &unsupported).is_err());
     }
     let mut supported = engine(Some(true), choice);
-    supported
-        .guided_modes
-        .push(pb::GuidedDecodingMode::Regex as i32);
+    assert_eq!(supported.guided_modes, [choice]);
+    supported.guided_modes.push(pb::GuidedDecodingMode::Regex);
     let send = |request: &PreprocessedRequest| {
         build_generate_request(&mut request.clone(), "test", &supported)
     };
@@ -901,9 +900,9 @@ fn each_guide_requires_its_own_advertised_mode() {
     ];
     for (mode, options, expected) in cases {
         request.sampling_options.guided_decoding = Some(options);
-        engine.guided_modes = vec![Mode::Choice as i32];
+        engine.guided_modes = vec![Mode::Choice];
         assert!(build_generate_request(&mut request.clone(), "test", &engine).is_err());
-        engine.guided_modes = vec![mode as i32];
+        engine.guided_modes = vec![mode];
         let guided = build_generate_request(&mut request, "test", &engine)
             .expect("advertised guide")
             .guided
@@ -911,7 +910,7 @@ fn each_guide_requires_its_own_advertised_mode() {
         assert_eq!(guided.guide, Some(expected));
         assert!(guided.backend.is_empty());
     }
-    engine.guided_modes = vec![Mode::JsonSchema as i32];
+    engine.guided_modes = vec![Mode::JsonSchema];
     request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
         json: Some(object.clone()),
         ..Default::default()
@@ -926,9 +925,9 @@ fn each_guide_requires_its_own_advertised_mode() {
         json: Some(required.clone()),
         ..Default::default()
     });
-    engine.guided_modes = vec![Mode::JsonObject as i32];
+    engine.guided_modes = vec![Mode::JsonObject];
     assert!(build_generate_request(&mut request.clone(), "test", &engine).is_err());
-    engine.guided_modes.push(Mode::JsonSchema as i32);
+    engine.guided_modes.push(Mode::JsonSchema);
     let sent = build_generate_request(&mut request, "test", &engine).expect("full schema");
     assert_eq!(
         sent.guided.expect("guide").guide,
@@ -940,7 +939,7 @@ fn each_guide_requires_its_own_advertised_mode() {
 fn invalid_guides_fail_even_for_advertised_modes() {
     use pb::GuidedDecodingMode as Mode;
     let mut engine = discovered(AGG);
-    engine.guided_modes = vec![Mode::Choice as i32, Mode::EbnfGrammar as i32];
+    engine.guided_modes = vec![Mode::Choice, Mode::EbnfGrammar];
     let reject = |options, field: &str| {
         let mut request = request();
         request.sampling_options.guided_decoding = Some(options);
