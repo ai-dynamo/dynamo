@@ -58,6 +58,8 @@ while [[ $# -gt 0 ]]; do
             echo "  MAX_MODEL_LEN                   Maximum model length (default: 4096)"
             echo "  MAX_CONCURRENT_SEQS             Maximum concurrent sequences (default: 2)"
             echo "  DEFAULT_KV_CACHE_BYTES          KV cache cap when not profiling (default: 1119388000)"
+            echo "  DYN_FORWARDPASS_METRIC_PORT     Publish forward-pass metrics for Planner: decode"
+            echo "                                  on this port, prefill on the next (default: off)"
             exit 0
             ;;
         *)
@@ -120,6 +122,17 @@ if [[ -z "$GPU_MEM_ARGS" ]]; then
     GPU_MEM_ARGS="--kv-cache-memory-bytes $DEFAULT_KV_CACHE_BYTES --gpu-memory-utilization 0.01"
 fi
 
+# Forward-pass metrics (FPM): each engine runs Dynamo's InstrumentedScheduler,
+# which publishes on its own port, and its sidecar relays them to Planner.
+FPM_ARGS=()
+DECODE_FPM_ENV=()
+PREFILL_FPM_ENV=()
+if [[ -n "${DYN_FORWARDPASS_METRIC_PORT:-}" ]]; then
+    FPM_ARGS=(--scheduler-cls dynamo.vllm.instrumented_scheduler.InstrumentedScheduler)
+    DECODE_FPM_ENV=("DYN_FORWARDPASS_METRIC_PORT=$DYN_FORWARDPASS_METRIC_PORT")
+    PREFILL_FPM_ENV=("DYN_FORWARDPASS_METRIC_PORT=$((DYN_FORWARDPASS_METRIC_PORT + 1))")
+fi
+
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
 print_launch_banner "Launching vLLM Native-gRPC Sidecar Disaggregated Serving + LoRA (2 GPUs)" "$MODEL" "$HTTP_PORT" \
     "Decode:      GPU ${VLLM_DECODE_GPU}, gRPC 127.0.0.1:${VLLM_DECODE_GRPC_PORT}" \
@@ -142,6 +155,7 @@ echo ""
 python -m dynamo.frontend &
 
 # shellcheck disable=SC2086 # GPU_MEM_ARGS intentionally expands into multiple flags.
+env "${DECODE_FPM_ENV[@]}" \
 CUDA_VISIBLE_DEVICES="$VLLM_DECODE_GPU" \
 VLLM_NIXL_SIDE_CHANNEL_PORT="$VLLM_DECODE_NIXL_SIDE_CHANNEL_PORT" \
 vllm-rs serve "$MODEL" \
@@ -157,10 +171,12 @@ vllm-rs serve "$MODEL" \
     --max-loras "$MAX_LORAS" \
     --max-lora-rank "$MAX_LORA_RANK" \
     --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}' \
+    "${FPM_ARGS[@]}" \
     $GPU_MEM_ARGS \
     "${EXTRA_ARGS[@]}" &
 
 # shellcheck disable=SC2086 # GPU_MEM_ARGS intentionally expands into multiple flags.
+env "${PREFILL_FPM_ENV[@]}" \
 CUDA_VISIBLE_DEVICES="$VLLM_PREFILL_GPU" \
 VLLM_NIXL_SIDE_CHANNEL_PORT="$VLLM_PREFILL_NIXL_SIDE_CHANNEL_PORT" \
 vllm-rs serve "$MODEL" \
@@ -177,14 +193,17 @@ vllm-rs serve "$MODEL" \
     --max-lora-rank "$MAX_LORA_RANK" \
     --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}' \
     --kv-events-config "{\"publisher\":\"zmq\",\"topic\":\"kv-events\",\"endpoint\":\"${VLLM_PREFILL_KV_EVENT_ENDPOINT}\"${KV_REPLAY_CONFIG},\"enable_kv_cache_events\":true}" \
+    "${FPM_ARGS[@]}" \
     $GPU_MEM_ARGS \
     "${EXTRA_ARGS[@]}" &
 
+env "${DECODE_FPM_ENV[@]}" \
 DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT1:-8081}" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "127.0.0.1:${VLLM_DECODE_GRPC_PORT}" \
     --disaggregation-mode decode &
 
+env "${PREFILL_FPM_ENV[@]}" \
 DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT2:-8082}" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "127.0.0.1:${VLLM_PREFILL_GRPC_PORT}" \
