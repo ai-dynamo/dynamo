@@ -406,9 +406,11 @@ def create_parsers(
                 or request.get("chat_template_args")
                 or {}
             )
-            # The XPU SGLang 0.5.11 detector lacks this parser option.
-            if template_kwargs.get("force_nonempty_content") is True and not (
-                _callable_accepts_kwarg(
+            # Keep unfinished reasoning out of forced JSON tool recovery.
+            # The XPU SGLang 0.5.11 detector also lacks this parser option.
+            if template_kwargs.get("force_nonempty_content") is True and (
+                isinstance(tool_call_parser, JsonArrayParser)
+                or not _callable_accepts_kwarg(
                     ReasoningParser.DetectorMap["glm45"], "force_nonempty_content"
                 )
             ):
@@ -1315,7 +1317,7 @@ class SglangStreamingPostProcessor:
         # prefix; it keeps its identity when the text is released.
         self._pending_stop_markers: list[tuple[int, str]] = []
         self._locally_finished = False
-        self._reasoning_finished = False
+        self._parsers_finished = False
         self._local_stop_reason: str | None = None
         # Decode context, decoded IDs, stop text and hidden stop-token count.
         self._local_stop_boundary: tuple[list[int], list[int], str, int] | None = None
@@ -1841,7 +1843,7 @@ class SglangStreamingPostProcessor:
             engine_response.get("aborted")
             or (finish_reason != "length" and not stop_terminated)
         ):
-            self._reasoning_finished = True
+            self._parsers_finished = True
         generated_ids = token_ids
         if stop_terminated:
             token_ids = self._strip_matched_stop_token_ids(list(token_ids), stop_reason)
@@ -2268,6 +2270,12 @@ class SglangStreamingPostProcessor:
                 }
             return None
 
+        # Drain the parsers in order, once. The reasoning tail can itself
+        # be a partial tool delimiter, even on a finish with no new tokens.
+        finish_parsers = bool(finish_reason) and not self._parsers_finished
+        if finish_parsers:
+            self._parsers_finished = True
+
         # -- Reasoning parsing --
         reasoning_text = None
         normal_text = delta_text
@@ -2278,12 +2286,9 @@ class SglangStreamingPostProcessor:
             )
             # A possible delimiter prefix may be held until the final chunk,
             # even when the finish arrives without tokens.
-            if (
-                finish_reason
-                and not self._reasoning_finished
-                and (flush := getattr(self.reasoning_parser, "parse_stream_end", None))
+            if finish_parsers and (
+                flush := getattr(self.reasoning_parser, "parse_stream_end", None)
             ):
-                self._reasoning_finished = True
                 last_reasoning, last_text = flush()
                 reasoning_text = (reasoning_text or "") + (last_reasoning or "")
                 normal_text += last_text or ""
@@ -2296,6 +2301,7 @@ class SglangStreamingPostProcessor:
                 normal_text, markers, finish_reason
             )
 
+        tool_calls: list[ToolCallItem] = []
         if self.tool_call_parser and parser_text:
             # Accumulate raw text for finish-time re-parse.
             self._tool_text_parts.append(parser_text)
@@ -2313,14 +2319,25 @@ class SglangStreamingPostProcessor:
                 # enforced. Hold it for finish-time recovery, not answer text.
                 content_text = ""
 
-            for tc in tool_calls:
-                idx = tc.tool_index
-                if idx not in self._tool_call_ids:
-                    self._tool_call_ids[idx] = self._tool_call_id(tc.name or "", idx)
-                if tc.name:
-                    self._tool_call_names[idx] = tc.name
-                if tc.parameters:
-                    self._tool_call_args.setdefault(idx, []).append(tc.parameters)
+        if (
+            finish_parsers
+            and self.tool_call_parser
+            and not self._is_json_array_parser
+            and self._tool_text_parts
+            and hasattr(self.tool_call_parser, "parse_stream_end")
+        ):
+            tail, calls = self.tool_call_parser.parse_stream_end()
+            content_text += tail
+            tool_calls.extend(calls)
+
+        for tc in tool_calls:
+            idx = tc.tool_index
+            if idx not in self._tool_call_ids:
+                self._tool_call_ids[idx] = self._tool_call_id(tc.name or "", idx)
+            if tc.name:
+                self._tool_call_names[idx] = tc.name
+            if tc.parameters:
+                self._tool_call_args.setdefault(idx, []).append(tc.parameters)
 
         # -- Assemble delta --
         delta: dict[str, Any] = {}
