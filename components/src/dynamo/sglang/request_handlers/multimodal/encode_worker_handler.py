@@ -6,7 +6,7 @@ import importlib
 import json
 import logging
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterator, Awaitable, Dict, Optional
 from urllib.parse import urlparse
 
 import numpy as np
@@ -82,6 +82,10 @@ from dynamo.sglang.request_handlers.multimodal.nvdec_video_decoder import (
 )
 
 logger = logging.getLogger(__name__)
+
+# How long to wait for the embedding read once the worker's stream has ended.
+# The read is normally done by then, so this only covers a late notification.
+UNREAD_EMBEDDINGS_TIMEOUT_S = 5.0
 
 try:
     import cupy as array_module
@@ -1030,6 +1034,23 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
 
         return encoder_inputs, cache_keys, prechecked_entries
 
+    @staticmethod
+    async def _finish_transfer(transfer_future: Awaitable[None]) -> None:
+        """Wait briefly for the embedding read, then release the embeddings.
+
+        The worker reports a failure as a normal response, so its stream can end
+        without a read, and a nixl-read transfer completes only when it is read.
+        Cancelling the wait drops the operation, which deregisters the buffer.
+        """
+        try:
+            await asyncio.wait_for(transfer_future, UNREAD_EMBEDDINGS_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Embeddings were not read within %.1fs after the worker finished; "
+                "releasing them",
+                UNREAD_EMBEDDINGS_TIMEOUT_S,
+            )
+
     @_nvtx.range_decorator("mm:enc:generate", color="blue")
     async def generate(
         self, raw_request: Dict[str, Any], context: Context
@@ -1292,7 +1313,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 yield data
 
             if transfer_future is not None:
-                await transfer_future
+                await self._finish_transfer(transfer_future)
 
         except Exception as e:
             logger.error(f"Error processing request: {e}")
