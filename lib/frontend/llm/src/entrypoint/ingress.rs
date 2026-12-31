@@ -6,8 +6,9 @@
 use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 
 use async_trait::async_trait;
-use dynamo_discovery::{ModelManager, engines::make_echo_engine};
+use dynamo_discovery::{CommittedCatalog, ModelManager, engines::make_echo_engine};
 use dynamo_http_server::lifecycle::InflightPermit;
+use dynamo_kv_router::plugins::host::RouterPlugins;
 use dynamo_metrics::request::{Endpoint, ErrorType, InflightGuard};
 use dynamo_model_card::local_model::{LocalModel, LocalModelBuilder};
 use dynamo_runtime::{
@@ -33,9 +34,14 @@ pub use dynamo_frontend_protocols::{
 };
 pub use dynamo_runtime::CancellationToken;
 
+pub use crate::frontend_input::extension::{
+    FrontendExtensionContext, FrontendRouteExtension, FrontendRouteSet,
+};
+
 use super::EngineConfig;
 use crate::frontend_input::{
-    FrontendHandle, FrontendInput, InputHost, InputSetup, admit_inference, run_frontend_input,
+    FrontendHandle, FrontendInput, InProcessModelName, InputHost, InputSetup, admit_inference,
+    run_frontend_input,
 };
 
 /// A transport that owns its listeners and wire protocol, not discovery or routing.
@@ -43,33 +49,123 @@ pub trait IngressTransport: Send + 'static {
     fn name(&self) -> &'static str;
 
     /// Select the catalog engines the host should build for this transport.
-    fn engine_requirements(&self) -> EngineRequirements;
+    fn engine_requirements(&self) -> EngineRequirements {
+        EngineRequirements::standard()
+    }
+
+    /// Configure the host services this transport needs before discovery starts.
+    fn requirements(&self) -> anyhow::Result<IngressRequirements> {
+        Ok(IngressRequirements::new(self.engine_requirements()))
+    }
 
     /// Serve until the transport exits or the host signals stop. Use the context
     /// to admit requests, and keep admitted responses alive through delivery.
     fn run(self, context: IngressContext) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
 
+/// Host features selected by a transport.
+#[non_exhaustive]
+pub struct IngressRequirements {
+    pub engines: EngineRequirements,
+    pub system_routes: IngressSystemRoutes,
+    pub model_name: IngressModelName,
+    pub enable_rl_worker_discovery: bool,
+    pub(crate) enable_chat_engine_factory: bool,
+}
+
+impl IngressRequirements {
+    pub fn new(engines: EngineRequirements) -> Self {
+        Self {
+            engines,
+            system_routes: IngressSystemRoutes::None,
+            model_name: IngressModelName::Display,
+            enable_rl_worker_discovery: true,
+            enable_chat_engine_factory: true,
+        }
+    }
+}
+
+/// Name used for in-process model registration; discovery names are unaffected.
+#[derive(Clone, Copy)]
+pub enum IngressModelName {
+    Display,
+    Service,
+}
+
+/// A point-in-time model readiness view without access to the catalog or engines.
+pub struct IngressReadiness<'a>(pub(crate) &'a CommittedCatalog);
+
+impl IngressReadiness<'_> {
+    /// Registered request names (including aliases) and their serving readiness.
+    pub fn models(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.0
+            .request_models()
+            .map(|(name, model)| (name, model.is_ready_to_serve()))
+    }
+}
+
+pub type IngressReadinessPredicate = Arc<dyn Fn(IngressReadiness<'_>) -> bool + Send + Sync>;
+
+/// Placement of the host's HTTP system routes and optional route extensions.
+#[non_exhaustive]
+pub enum IngressSystemRoutes {
+    None,
+    /// Serve a plaintext companion on this address; by default any ready model suffices.
+    HostServed {
+        address: SocketAddr,
+        readiness: Option<IngressReadinessPredicate>,
+    },
+}
+
 /// Run a custom transport. The optional plaintext companion listener serves
-/// host health, liveness and metrics. Exiting the runner shuts down the supplied runtime.
+/// host health, liveness and metrics, overriding the transport's route placement.
+/// Exiting the runner shuts down the supplied runtime.
 pub async fn run_ingress(
     transport: impl IngressTransport,
     runtime: DistributedRuntime,
     engine: EngineConfig,
     system_listener: Option<SocketAddr>,
 ) -> anyhow::Result<()> {
+    run_ingress_with_extensions(transport, runtime, engine, system_listener, Vec::new()).await
+}
+
+/// Run a custom transport with additional routes on its system listener.
+pub async fn run_ingress_with_extensions(
+    transport: impl IngressTransport,
+    runtime: DistributedRuntime,
+    engine: EngineConfig,
+    system_listener: Option<SocketAddr>,
+    route_extensions: Vec<FrontendRouteExtension>,
+) -> anyhow::Result<()> {
     dynamo_frontend_protocols::parser_version::validate_parser_environment()?;
-    let requirements = transport.engine_requirements();
+    run_ingress_with_plugins(
+        transport,
+        runtime,
+        engine,
+        system_listener,
+        RouterPlugins::default(),
+        route_extensions,
+    )
+    .await
+}
+
+pub(crate) async fn run_ingress_with_plugins(
+    transport: impl IngressTransport,
+    runtime: DistributedRuntime,
+    engine: EngineConfig,
+    system_listener: Option<SocketAddr>,
+    plugins: RouterPlugins,
+    route_extensions: Vec<FrontendRouteExtension>,
+) -> anyhow::Result<()> {
     run_frontend_input(
         Adapter {
             transport,
-            requirements,
             system_listener,
         },
         runtime,
         engine,
-        Default::default(),
-        Vec::new(),
+        plugins,
+        route_extensions,
         Default::default(),
     )
     .await
@@ -115,7 +211,6 @@ pub async fn run_local_echo_ingress(
 
 struct Adapter<T> {
     transport: T,
-    requirements: EngineRequirements,
     system_listener: Option<SocketAddr>,
 }
 
@@ -126,15 +221,42 @@ impl<T: IngressTransport> FrontendInput for Adapter<T> {
     }
 
     fn configure(&self, _config: &LocalModel, setup: &mut InputSetup) -> anyhow::Result<()> {
+        let requirements = self.transport.requirements()?;
         setup
-            .require_engines(self.requirements.clone())
-            .enable_chat_engine_factory();
-        if let Some(address) = self.system_listener {
-            setup.host_system_routes(address.ip().to_string(), address.port(), |catalog| {
-                catalog
-                    .request_models()
-                    .any(|(_, model)| model.is_ready_to_serve())
+            .require_engines(requirements.engines)
+            .in_process_model_name(match requirements.model_name {
+                IngressModelName::Display => InProcessModelName::Display,
+                IngressModelName::Service => InProcessModelName::Service,
             });
+        if requirements.enable_chat_engine_factory {
+            setup.enable_chat_engine_factory();
+        }
+        if !requirements.enable_rl_worker_discovery {
+            setup.disable_rl_worker_discovery();
+        }
+        let system_routes = self
+            .system_listener
+            .map_or(requirements.system_routes, |address| {
+                IngressSystemRoutes::HostServed {
+                    address,
+                    readiness: None,
+                }
+            });
+        match system_routes {
+            IngressSystemRoutes::None => {}
+            IngressSystemRoutes::HostServed { address, readiness } => {
+                setup.host_system_routes(
+                    address.ip().to_string(),
+                    address.port(),
+                    move |catalog| {
+                        let view = IngressReadiness(catalog);
+                        match &readiness {
+                            Some(predicate) => predicate(view),
+                            None => view.models().any(|(_, ready)| ready),
+                        }
+                    },
+                );
+            }
         }
         Ok(())
     }
@@ -143,7 +265,7 @@ impl<T: IngressTransport> FrontendInput for Adapter<T> {
         self.transport
             .run(IngressContext {
                 frontend: host.frontend(),
-                requirements: Arc::new(self.requirements),
+                requirements: Arc::new(host.engine_requirements().clone()),
             })
             .await
     }
@@ -157,6 +279,10 @@ pub struct IngressContext {
 }
 
 impl IngressContext {
+    pub(crate) fn frontend(&self) -> &Arc<FrontendHandle> {
+        &self.frontend
+    }
+
     /// Primary model names and current transport-independent availability, sorted by name.
     pub fn models(&self) -> Vec<(String, bool)> {
         self.frontend.catalog().registered_model_readiness()

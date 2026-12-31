@@ -1,17 +1,20 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use async_trait::async_trait;
+use std::sync::Arc;
+
 use dynamo_discovery::EngineRequirements;
 use dynamo_kv_router::plugins::host::RouterPlugins;
-use dynamo_model_card::local_model::LocalModel;
+use dynamo_model_card::request_template::RequestTemplate;
 use dynamo_runtime::DistributedRuntime;
 
 use crate::{
-    entrypoint::EngineConfig,
-    frontend_input::{
-        FrontendInput, FrontendRouteExtension, InProcessModelName, InputHost, InputSetup,
-        run_frontend_input,
+    entrypoint::{
+        EngineConfig,
+        ingress::{
+            FrontendRouteExtension, IngressContext, IngressModelName, IngressRequirements,
+            IngressSystemRoutes, IngressTransport, run_ingress_with_plugins,
+        },
     },
     grpc::service::kserve::{GrpcTuningConfig, KserveTransport, has_kserve_ready_model},
 };
@@ -39,55 +42,66 @@ pub(crate) async fn run_with_options(
     plugins: RouterPlugins,
     route_extensions: Vec<FrontendRouteExtension>,
 ) -> anyhow::Result<()> {
-    run_frontend_input(
-        GrpcInput,
+    let model = engine_config.local_model();
+    let input = GrpcInput {
+        port: model.http_port(),
+        metrics_port: model
+            .http_metrics_port()
+            .unwrap_or(DEFAULT_HTTP_METRICS_PORT),
+        request_template: model.request_template(),
+    };
+    run_ingress_with_plugins(
+        input,
         distributed_runtime,
         engine_config,
+        None,
         plugins,
         route_extensions,
-        Default::default(),
     )
     .await
 }
 
 /// The KServe gRPC server as a frontend input.
-struct GrpcInput;
+struct GrpcInput {
+    port: u16,
+    metrics_port: u16,
+    request_template: Option<RequestTemplate>,
+}
 
-#[async_trait]
-impl FrontendInput for GrpcInput {
+impl IngressTransport for GrpcInput {
     fn name(&self) -> &'static str {
         "grpc"
     }
 
-    fn configure(&self, config: &LocalModel, setup: &mut InputSetup) -> anyhow::Result<()> {
+    fn requirements(&self) -> anyhow::Result<IngressRequirements> {
         anyhow::ensure!(
             !dynamo_runtime::config::env_is_truthy("DYN_ENABLE_RL"),
             "RL worker discovery is not supported by the KServe gRPC frontend"
         );
-        let template = config.request_template();
-        setup
-            .require_engines(EngineRequirements::standard())
-            .host_system_routes(
-                "0.0.0.0",
-                config
-                    .http_metrics_port()
-                    .unwrap_or(DEFAULT_HTTP_METRICS_PORT),
-                move |catalog| has_kserve_ready_model(catalog, template.as_ref()),
-            )
-            .in_process_model_name(InProcessModelName::Service)
-            .disable_rl_worker_discovery();
-        Ok(())
+        let template = self.request_template.clone();
+        let mut requirements = IngressRequirements::new(EngineRequirements::standard());
+        requirements.system_routes = IngressSystemRoutes::HostServed {
+            address: ([0, 0, 0, 0], self.metrics_port).into(),
+            readiness: Some(Arc::new(move |view| {
+                has_kserve_ready_model(view.0, template.as_ref())
+            })),
+        };
+        requirements.model_name = IngressModelName::Service;
+        requirements.enable_rl_worker_discovery = false;
+        requirements.enable_chat_engine_factory = false;
+        Ok(requirements)
     }
 
-    async fn run(self: Box<Self>, host: InputHost) -> anyhow::Result<()> {
+    async fn run(self, context: IngressContext) -> anyhow::Result<()> {
+        let frontend = context.frontend();
         let transport = KserveTransport::new(
-            &host.frontend(),
+            frontend,
             "0.0.0.0".to_string(),
-            host.config().http_port(),
-            host.config().request_template(),
+            self.port,
+            self.request_template,
             GrpcTuningConfig::from_env(),
         );
-        transport.run(host.lifecycle().shutdown_token()).await
+        transport.run(frontend.lifecycle().shutdown_token()).await
     }
 }
 
