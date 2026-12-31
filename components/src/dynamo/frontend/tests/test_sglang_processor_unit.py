@@ -1889,6 +1889,7 @@ class _InlineSglangPreprocessPool:
         ("glm47", "glm45", False),
         ("glm47", "glm45", True),
         ("ling3", "ling3", False),
+        ("xing4_0", "xing4_0", False),
     ],
 )
 @pytest.mark.parametrize("separate_reasoning", [False, True])
@@ -1942,9 +1943,9 @@ def test_glm_tool_decoder_only_receives_answer(
     use_pool,
 ):
     """Reasoning and literal markers must not create or erase forced tool calls."""
-    # GLM infers thinking from the rendered prompt. Ling3 uses the template default.
-    ling3 = reasoning_parser == "ling3"
-    request = _glm_request({}, {} if ling3 else {"enable_thinking": False})
+    # GLM infers thinking from the rendered prompt. Other parsers use the template default.
+    template_force = reasoning_parser != "glm45"
+    request = _glm_request({}, {} if template_force else {"enable_thinking": False})
     if force_nonempty_content:
         request["chat_template_kwargs"]["force_nonempty_content"] = True
     request["tool_choice"] = (
@@ -1974,7 +1975,7 @@ def test_glm_tool_decoder_only_receives_answer(
         # Bare JSON is a valid answer. An explicit opener disambiguates reasoning.
         text = "<think>" + reasoning if tool_choice == "named" else reasoning
         pieces = [text, ""]
-        if force_nonempty_content or ling3:
+        if force_nonempty_content or template_force:
             finish_reason = "length"
     if combined_chunk:
         pieces = ["".join(pieces)]
@@ -1994,7 +1995,7 @@ def test_glm_tool_decoder_only_receives_answer(
             "_w_tool_call_parser_name": tool_parser,
             "_w_reasoning_parser_name": reasoning_parser,
             "_w_exclude_tools_when_tool_choice_none": True,
-            "_w_template_force_reasoning": ling3,
+            "_w_template_force_reasoning": template_force,
             "_w_default_thinking_mode": None,
             "_w_prompt_renderer": None,
             "_w_structural_tag_mode": "off",

@@ -433,11 +433,11 @@ def create_parsers(
             **reasoning_kwargs,
             **_parser_tokenizer_kwargs(ReasoningParser, tokenizer),
         )
-        if reasoning_parser_name.lower() == "ling3" and isinstance(
+        if reasoning_parser_name.lower() in ("ling3", "xing4_0") and isinstance(
             tool_call_parser, JsonArrayParser
         ):
-            # Ling3 promotes unfinished reasoning to content by default. SGLang's
-            # wrapper only forwards true, so opt out on this request's detector.
+            # Both detectors promote unfinished reasoning to content by default.
+            # SGLang only forwards true, so opt out on this request's detector.
             detector = type(reasoning_parser.detector)
             if _callable_accepts_kwarg(detector, "force_nonempty_content"):
                 reasoning_parser.detector = detector(
@@ -2296,8 +2296,6 @@ class SglangStreamingPostProcessor:
             reasoning_text, normal_text = self._parse_reasoning_delta(
                 delta_text, finish_reason
             )
-            # A possible delimiter prefix may be held until the final chunk,
-            # even when the finish arrives without tokens.
             if finish_parsers and (
                 flush := getattr(self.reasoning_parser, "parse_stream_end", None)
             ):
