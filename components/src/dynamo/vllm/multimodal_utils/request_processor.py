@@ -383,21 +383,26 @@ def _handoff_expected_image_tokens(
     return expected_tokens
 
 
-def _check_image_token_count_match(expected_tokens: int, actual_tokens: int) -> None:
-    """Raise on prefill when expected and real image token counts disagree.
+def _check_image_token_count_match(
+    expected_tokens: int,
+    actual_tokens: int,
+    request_id: Optional[str] = None,
+) -> None:
+    """Raise a server error on prefill when image token counts disagree.
 
     ``actual_tokens`` comes from prefill's expanded ``prompt_token_ids`` and
-    ``expected_tokens`` from the handoff's predicted grid. Sending decode a
-    mismatched grid can return silent garbage with HTTP 200 instead of failing.
+    ``expected_tokens`` from the handoff's predicted grid. Raises ``RuntimeError``
+    (not ``ValueError``) so callers surface a 5xx server error, not a client 400.
     """
     if expected_tokens != actual_tokens:
         logger.error(
-            "Prefill handoff image token mismatch: prompt has %d image tokens "
-            "but handoff metadata expects %d",
+            "Prefill handoff image token mismatch (request_id=%s): prompt has "
+            "%d image tokens but handoff metadata expects %d",
+            request_id,
             actual_tokens,
             expected_tokens,
         )
-        raise MissingMultimodalHandoffError(
+        raise RuntimeError(
             f"Prefill prompt has {actual_tokens} image tokens but handoff "
             f"metadata expects {expected_tokens}; refusing to send "
             f"mismatched image metadata to decode"
@@ -819,6 +824,7 @@ class VllmMultimodalRequestProcessor:
         multi_modal_data: Optional[dict[str, Any]],
         prompt_token_ids: list[int],
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
+        request_id: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
         """Build the model-specific multimodal portion of a P/D handoff."""
         if not multi_modal_data:
@@ -836,7 +842,9 @@ class VllmMultimodalRequestProcessor:
                 else None
             )
             if expected_tokens is not None and actual_tokens is not None:
-                _check_image_token_count_match(expected_tokens, actual_tokens)
+                _check_image_token_count_match(
+                    expected_tokens, actual_tokens, request_id
+                )
             return embedding_params
         return {"expanded_prompt_token_ids": prompt_token_ids}
 

@@ -3,6 +3,7 @@
 
 import asyncio
 import base64
+import logging
 import threading
 from io import BytesIO
 from types import SimpleNamespace
@@ -2733,12 +2734,14 @@ def _patch_qwen_grid_defaults(monkeypatch):
     )
 
 
-_SMALL_TWO_IMAGES = {
-    "image": [
-        Image.new("RGB", (56, 56)),  # grid [1, 4, 4] -> 4 tokens
-        Image.new("RGB", (112, 112)),  # grid [1, 8, 8] -> 16 tokens
-    ]
-}
+@pytest.fixture
+def small_two_images():
+    return {
+        "image": [
+            Image.new("RGB", (56, 56)),  # grid [1, 4, 4] -> 4 tokens
+            Image.new("RGB", (112, 112)),  # grid [1, 8, 8] -> 16 tokens
+        ]
+    }
 
 
 def _make_qwen_handoff_processor(monkeypatch, tokenizer=None):
@@ -2752,7 +2755,7 @@ def _make_qwen_handoff_processor(monkeypatch, tokenizer=None):
 
 @pytest.mark.parametrize("image_token_id", [151655, 777777])
 def test_qwen_prefill_handoff_token_check_mixed_keys_and_images(
-    monkeypatch, image_token_id
+    monkeypatch, small_two_images, image_token_id
 ):
     """Only image placeholder tokens count, summed across all images."""
     # Mix image tokens with text, vision-boundary markers, and video tokens so a
@@ -2775,24 +2778,23 @@ def test_qwen_prefill_handoff_token_check_mixed_keys_and_images(
     )
 
     handoff = processor.build_prefill_handoff(
-        multi_modal_data=_SMALL_TWO_IMAGES,
+        multi_modal_data=small_two_images,
         prompt_token_ids=prompt_token_ids,
     )
     assert handoff["embeddings_shape"] == [20, 2048]
 
-    # Same keys, but one image token short of prefill's 20 -> fail on prefill.
     short_prompt = prompt_token_ids[:2] + prompt_token_ids[3:]
-    assert short_prompt.count(image_token_id) == 19
-    with pytest.raises(mod.MissingMultimodalHandoffError) as exc_info:
+    with pytest.raises(RuntimeError) as exc_info:
         processor.build_prefill_handoff(
-            multi_modal_data=_SMALL_TWO_IMAGES,
+            multi_modal_data=small_two_images,
             prompt_token_ids=short_prompt,
         )
+    assert type(exc_info.value) is RuntimeError
     assert "19" in str(exc_info.value) and "20" in str(exc_info.value)
 
 
 def test_qwen_prefill_handoff_token_check_caches_token_id_per_instance(
-    monkeypatch,
+    monkeypatch, small_two_images
 ):
     """Cached token id is per processor instance and looked up once."""
     convert_a = MagicMock(return_value=151655)
@@ -2806,11 +2808,11 @@ def test_qwen_prefill_handoff_token_check_caches_token_id_per_instance(
 
     for _ in range(2):
         assert proc_a.build_prefill_handoff(
-            multi_modal_data=_SMALL_TWO_IMAGES,
+            multi_modal_data=small_two_images,
             prompt_token_ids=[151655] * 20,
         )["embeddings_shape"] == [20, 2048]
         assert proc_b.build_prefill_handoff(
-            multi_modal_data=_SMALL_TWO_IMAGES,
+            multi_modal_data=small_two_images,
             prompt_token_ids=[777777] * 20,
         )["embeddings_shape"] == [20, 2048]
 
@@ -2824,7 +2826,7 @@ def test_qwen_prefill_handoff_token_check_caches_token_id_per_instance(
 )
 def test_check_image_token_count_match(expected_tokens, actual_tokens, raises):
     if raises:
-        with pytest.raises(mod.MissingMultimodalHandoffError):
+        with pytest.raises(RuntimeError):
             mod._check_image_token_count_match(expected_tokens, actual_tokens)
     else:
         assert (
@@ -2865,28 +2867,47 @@ def _raise_tokenizer_unavailable():
     ],
 )
 def test_qwen_prefill_handoff_token_check_skips_when_tokenizer_unavailable(
-    monkeypatch, engine_client
+    monkeypatch, small_two_images, engine_client
 ):
     """skip_tokenizer_init / absent client skips rather than failing valid runs."""
     processor = _make_qwen_handoff_processor(monkeypatch)
     processor.engine_client = engine_client
     handoff = processor.build_prefill_handoff(
-        multi_modal_data=_SMALL_TWO_IMAGES,
+        multi_modal_data=small_two_images,
         prompt_token_ids=[999999] * 5,
     )
     assert handoff["embeddings_shape"] == [20, 2048]
 
 
-def test_qwen_prefill_handoff_token_check_skips_empty_prompt_ids(monkeypatch):
+def test_qwen_prefill_handoff_token_check_skips_empty_prompt_ids(
+    monkeypatch, small_two_images
+):
     """Empty prompt_token_ids (e.g. prompt_embeds path) has no counts to compare."""
     processor = _make_qwen_handoff_processor(
         monkeypatch,
         tokenizer=SimpleNamespace(convert_tokens_to_ids=lambda token: 151655),
     )
     handoff = processor.build_prefill_handoff(
-        multi_modal_data=_SMALL_TWO_IMAGES, prompt_token_ids=[]
+        multi_modal_data=small_two_images, prompt_token_ids=[]
     )
     assert handoff["embeddings_shape"] == [20, 2048]
+
+
+def test_qwen_prefill_handoff_token_check_logs_request_id(
+    monkeypatch, caplog, small_two_images
+):
+    """Mismatch error log carries request_id and raises server-side RuntimeError."""
+    processor = _make_qwen_handoff_processor(
+        monkeypatch,
+        tokenizer=SimpleNamespace(convert_tokens_to_ids=lambda token: 151655),
+    )
+    with caplog.at_level(logging.ERROR), pytest.raises(RuntimeError):
+        processor.build_prefill_handoff(
+            multi_modal_data=small_two_images,
+            prompt_token_ids=[151655] * 18,
+            request_id="req-token-check-1",
+        )
+    assert "req-token-check-1" in caplog.text
 
 
 def test_qwen_handoff_computes_grid_for_pil_images():
