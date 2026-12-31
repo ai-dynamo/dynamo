@@ -419,8 +419,8 @@ Applicability and provenance are separate:
 
 ## BFCL flow
 
-BFCL uses the NeMo Evaluator `26.03` image pinned by OCI digest. The image runs
-as short-lived Docker containers on the verifier host. This suite requires a
+BFCL uses the NeMo Evaluator `26.03` image pinned by OCI digest. By default, it runs
+as short-lived Docker containers on the verifier host. This mode requires a
 Linux Docker host with a running daemon, host networking, and pull access to the
 image specified in `e2e_verifier/profiles.json`. Preflight checks the image's
 installed dataset and fixed case IDs before generation.
@@ -446,6 +446,43 @@ also appear in `bfcl-http-failures.jsonl`; authorization headers are excluded.
 The observer preserves the evaluator's requests and exceptions. A generation
 error still prevents evaluation and yields no numeric score. Captured responses
 are public API output, not pre-parser backend generations.
+
+### Optional Unix-socket evaluator
+
+Controllers without a Docker daemon can use `e2e_verifier/bfcl_executor_server.py`
+packaged alongside `cli.py` and `bfcl_capture.py` in the pinned BFCL image. The
+controller and evaluator must share their network namespace, a private writable
+socket directory, and `/data/artifacts`. Give the evaluator dedicated writable
+`/results` scratch space and a writable selection file at
+`/opt/venv/lib/python3.12/site-packages/test_case_ids_to_generate.json`.
+
+Start the server inside that evaluator image, then opt in on the controller:
+
+```bash
+DYNAMO_BFCL_EXECUTOR_SOCKET=/bfcl-executor/executor.sock \
+  python3 -m benchmarks.tool_calling.e2e_verifier \
+  --suite bfcl --profile qualification \
+  --base-url http://127.0.0.1:8000/v1 --model served-model \
+  --runtime dynamo-vllm --api-key dummy \
+  --output-dir /data/artifacts/jobs/example/bfcl
+```
+
+This mode accepts only unauthenticated loopback endpoints. One connection owns
+the preflight, generation, and evaluation phases; disconnect or timeout stops
+its evaluator processes. Each phase publishes its logs and results before the
+controller applies the existing case-ID, coverage, and score checks. The
+evaluator needs the artifact directory, not controller databases or credentials.
+Use a fresh suite output directory so results from an earlier attempt cannot
+satisfy a later run's coverage checks.
+Without the environment variable, Docker execution remains unchanged.
+
+Case additions within the supported categories and the image's installed,
+prefix-aligned dataset need only a profile update: case counts and selection
+hashes are computed from that profile. Changing the evaluator image or dataset,
+the preflight script, the HTTP capture script, or the server's supported
+categories requires a new evaluator image. The session checks the image identity
+and script hashes before running any phase; profile-only changes do not alter
+those compatibility hashes.
 
 ## Result contract
 

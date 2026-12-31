@@ -77,8 +77,10 @@ check_untyped_defs = true
 [tool.pytest.ini_options]
 markers = [
     "unit: unit tests",
+    "integration: tests exercising multiple components or local services",
     "gpu_0: tests requiring no GPU",
     "pre_merge: tests suitable for pre-merge validation",
+    "timeout: test timeout in seconds (pytest-timeout plugin)",
 ]
 addopts = [
     "-ra",
