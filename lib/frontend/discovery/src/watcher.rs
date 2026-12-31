@@ -22,9 +22,9 @@ use dynamo_runtime::{
 };
 use dynamo_scheduler::host::PrefillLoadEstimator;
 
-use crate::WorkerSet;
 use crate::types::experimental::frames::{Frame, FrameResponse};
 use crate::types::generic::realtime::{DynamoRealtimeClientEvent, RealtimeServerEvent};
+use crate::{EngineKind, EngineRequirements, WorkerSet};
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedEmbeddingRequest;
 use dynamo_frontend_protocols::{
@@ -50,8 +50,7 @@ use dynamo_model_card::{
     local_model::NativeParserOverrides,
     local_model::runtime_config::{
         DISAGG_PREFILL_CANCEL_ANYTIME_V1, SGLANG_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
-        TokenizerBackend, VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
-        VLLM_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
+        TokenizerBackend, VLLM_QWEN_VIDEO_PROCESSOR_CONTRACT_RUNTIME_KEY,
     },
     model_card::ModelDeploymentCard,
     model_type::{ModelInput, ModelType},
@@ -204,10 +203,13 @@ fn supports_generate_capability(card: &ModelDeploymentCard, capability: &str) ->
     )
 }
 
-fn supports_enabled_engine_generate(card: &ModelDeploymentCard, capabilities: &[&str]) -> bool {
-    capabilities
+fn supports_required_generate(
+    card: &ModelDeploymentCard,
+    requirements: &EngineRequirements,
+) -> bool {
+    requirements
         .iter()
-        .any(|capability| supports_generate_capability(card, capability))
+        .any(|kind| matches!(kind, EngineKind::Generate(capability) if supports_generate_capability(card, capability)))
 }
 
 #[derive(Debug, Clone)]
@@ -239,10 +241,7 @@ pub struct ModelWatcher {
     /// Frontend-level tokenizer fallback override for discovered model cards.
     tokenizer_fallback_enabled: Option<bool>,
     native_parser_overrides: NativeParserOverrides,
-    /// Worker capabilities accepted by the frontend's engine-native Generate routes.
-    /// Keep raw pipelines out of default-off and backend-mismatched paths.
-    generate_engine_capabilities: Vec<&'static str>,
-    systemone_enabled: bool,
+    engine_requirements: EngineRequirements,
     plugins: RouterPluginBuilder,
 }
 
@@ -356,8 +355,7 @@ impl ModelWatcher {
             tokenizer_backend: None,
             tokenizer_fallback_enabled: None,
             native_parser_overrides: NativeParserOverrides::default(),
-            generate_engine_capabilities: Vec::new(),
-            systemone_enabled: false,
+            engine_requirements: EngineRequirements::standard(),
             plugins,
         }
     }
@@ -386,19 +384,8 @@ impl ModelWatcher {
         self.tokenizer_fallback_enabled = enabled;
     }
 
-    pub fn set_generate_engine_capabilities(&mut self, capabilities: Vec<&'static str>) {
-        self.generate_engine_capabilities = capabilities;
-    }
-
-    pub fn set_systemone_enabled(&mut self, enabled: bool) {
-        self.systemone_enabled = enabled;
-    }
-    /// Compatibility wrapper for callers that enable the vLLM Generate route.
-    pub fn set_generate_engine_enabled(&mut self, enabled: bool) {
-        self.generate_engine_capabilities = enabled
-            .then_some(VLLM_INFERENCE_V1_GENERATE_CAPABILITY)
-            .into_iter()
-            .collect();
+    pub fn set_engine_requirements(&mut self, requirements: EngineRequirements) {
+        self.engine_requirements = requirements;
     }
 
     fn apply_tokenizer_overrides(&self, card: &mut ModelDeploymentCard) {
@@ -475,7 +462,9 @@ impl ModelWatcher {
         // The reserved representative and canonical MDC/cache identity stay unchanged.
         spec.encoder_policy.project(card);
 
-        let native_parser_overrides = (self.chat_engine_factory.is_none()
+        let requires = |kind| self.engine_requirements.contains(kind);
+        let native_parser_overrides = (requires(EngineKind::Chat)
+            && self.chat_engine_factory.is_none()
             && card.model_input == ModelInput::Tokens
             && should_validate_parser_version(card))
         .then_some(&self.native_parser_overrides);
@@ -483,7 +472,9 @@ impl ModelWatcher {
         if let Some(overrides) = native_parser_overrides {
             overrides.apply_parser_names(&mut card.runtime_config);
         }
-        validate_card_parser_version(card, self.chat_engine_factory.is_some())?;
+        if requires(EngineKind::Chat) {
+            validate_card_parser_version(card, self.chat_engine_factory.is_some())?;
+        }
 
         validate_policy_worker_role(card, &self.plugins)?;
 
@@ -534,10 +525,12 @@ impl ModelWatcher {
         worker_set.set_input_policy(crate::chat_input::ChatInputPolicy::from_card(card));
         worker_set.set_excludes_images(spec.excludes_images);
         let mut tokenizer = None;
-        check_unified_family_tokens(card, &mut tokenizer)?;
+        if requires(EngineKind::Chat) {
+            check_unified_family_tokens(card, &mut tokenizer)?;
+        }
         let allocator_trim = worker_set.initialize_allocator_trim_on_teardown();
         worker_set.set_lifecycle_cancellation(cancellation.clone());
-        if card.model_type.supports_images() {
+        if requires(EngineKind::Images) && card.model_type.supports_images() {
             worker_set.image_edit_admission = Some(Arc::new(
                 super::image_edits::ImageEditAdmission::new(admitted_ids.clone()),
             ));
@@ -615,7 +608,7 @@ impl ModelWatcher {
             &router_config,
         );
 
-        let worker_decision = self.systemone_enabled
+        let worker_decision = requires(EngineKind::Decision)
             && matches!(
                 card.decision_profile(),
                 Some((
@@ -623,7 +616,7 @@ impl ModelWatcher {
                     _
                 ))
             );
-        if self.systemone_enabled
+        if requires(EngineKind::Decision)
             && card
                 .runtime_config
                 .runtime_data
@@ -680,13 +673,18 @@ impl ModelWatcher {
             // they rely on a Python chat_engine_factory for tokenization.
             // When a chat_engine_factory handles chat and no completions are
             // needed, only the parser-family check can require a tokenizer.
-            let needs_local_chat_pipeline =
-                card.model_type.supports_chat() && self.chat_engine_factory.is_none();
-            let needs_local_completions_pipeline = card.model_type.supports_completions();
+            let wants_chat = requires(EngineKind::Chat) && card.model_type.supports_chat();
+            let wants_completions =
+                requires(EngineKind::Completions) && card.model_type.supports_completions();
+            let needs_local_chat_pipeline = wants_chat && self.chat_engine_factory.is_none();
             let needs_systemone_preprocessor =
-                self.systemone_enabled && card.supports_decisions() && !worker_decision;
-            let needs_local_tokenizer =
-                needs_local_chat_pipeline || needs_local_completions_pipeline;
+                requires(EngineKind::Decision) && card.supports_decisions() && !worker_decision;
+            let needs_generate_pipeline = needs_systemone_preprocessor
+                || supports_required_generate(card, &self.engine_requirements);
+            if !wants_chat && !wants_completions && !needs_generate_pipeline {
+                return Ok(PreparedWorkerSet::new(worker_set, card.clone()));
+            }
+            let needs_local_tokenizer = needs_local_chat_pipeline || wants_completions;
             let tokenizer = if needs_local_tokenizer && card.has_tokenizer() {
                 Some(
                     tokenizer
@@ -725,10 +723,7 @@ impl ModelWatcher {
 
             // Routing is required whenever any pipeline (factory chat or local) will exist.
             // tokenizer.is_some() implies a local chat or completions pipeline will be built.
-            let needs_factory_chat_pipeline =
-                card.model_type.supports_chat() && self.chat_engine_factory.is_some();
-            let needs_generate_pipeline = needs_systemone_preprocessor
-                || supports_enabled_engine_generate(card, &self.generate_engine_capabilities);
+            let needs_factory_chat_pipeline = wants_chat && self.chat_engine_factory.is_some();
             let needs_preprocessed_routing =
                 needs_factory_chat_pipeline || tokenizer.is_some() || needs_generate_pipeline;
 
@@ -939,7 +934,7 @@ impl ModelWatcher {
             };
 
             // Add chat engine only if the model supports chat
-            if card.model_type.supports_chat() {
+            if wants_chat {
                 let routing = preprocessed_routing.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("chat pipeline requires preprocessed routing")
                 })?;
@@ -1007,7 +1002,7 @@ impl ModelWatcher {
 
             // Add completions engine only if the model supports completions
             // and we have a tokenizer (completions always uses the Rust preprocessor).
-            if card.model_type.supports_completions() {
+            if wants_completions {
                 if let Some(tk) = tokenizer {
                     let preprocessor =
                         OpenAIPreprocessor::new_for_completions(card.clone(), tk.clone())
@@ -1081,7 +1076,7 @@ impl ModelWatcher {
             .await?;
             let client = load_context.client().clone();
 
-            if card.model_type.supports_embedding() {
+            if requires(EngineKind::Embeddings) && card.model_type.supports_embedding() {
                 let push_router = PushRouter::<
                     NvCreateEmbeddingRequest,
                     Annotated<NvCreateEmbeddingResponse>,
@@ -1094,7 +1089,7 @@ impl ModelWatcher {
                 worker_set.embeddings_engine = Some(Arc::new(push_router));
             }
 
-            if card.model_type.supports_classify() {
+            if requires(EngineKind::Classify) && card.model_type.supports_classify() {
                 let push_router = PushRouter::<
                     NvCreateClassifyRequest,
                     Annotated<NvCreateClassifyResponse>,
@@ -1107,7 +1102,7 @@ impl ModelWatcher {
                 worker_set.classify_engine = Some(Arc::new(push_router));
             }
 
-            if card.model_type.supports_pooling() {
+            if requires(EngineKind::Pooling) && card.model_type.supports_pooling() {
                 let push_router = PushRouter::<
                     NvCreatePoolingRequest,
                     Annotated<NvCreatePoolingResponse>,
@@ -1120,7 +1115,7 @@ impl ModelWatcher {
                 worker_set.pooling_engine = Some(Arc::new(push_router));
             }
 
-            if card.model_type.supports_rerank() {
+            if requires(EngineKind::Rerank) && card.model_type.supports_rerank() {
                 let push_router = PushRouter::<
                     NvCreateRerankRequest,
                     Annotated<NvCreateRerankResponse>,
@@ -1133,7 +1128,7 @@ impl ModelWatcher {
                 worker_set.rerank_engine = Some(Arc::new(push_router));
             }
 
-            if card.model_type.supports_chat() {
+            if requires(EngineKind::Chat) && card.model_type.supports_chat() {
                 let chat_router = PushRouter::<
                     NvCreateChatCompletionRequest,
                     Annotated<NvCreateChatCompletionStreamResponse>,
@@ -1146,7 +1141,7 @@ impl ModelWatcher {
                 worker_set.chat_engine = Some(Arc::new(chat_router));
             }
 
-            if card.model_type.supports_completions() {
+            if requires(EngineKind::Completions) && card.model_type.supports_completions() {
                 let completions_router = PushRouter::<
                     NvCreateCompletionRequest,
                     Annotated<NvCreateCompletionResponse>,
@@ -1159,7 +1154,7 @@ impl ModelWatcher {
                 worker_set.completions_engine = Some(Arc::new(completions_router));
             }
 
-            if card.model_type.supports_images() {
+            if requires(EngineKind::Images) && card.model_type.supports_images() {
                 let images_router = PushRouter::<
                     NvCreateImageRequest,
                     Annotated<NvImagesResponse>,
@@ -1179,7 +1174,7 @@ impl ModelWatcher {
                 }));
             }
 
-            if card.model_type.supports_videos() {
+            if requires(EngineKind::Videos) && card.model_type.supports_videos() {
                 let videos_router = PushRouter::<
                     NvCreateVideoRequest,
                     Annotated<NvVideosResponse>,
@@ -1192,7 +1187,7 @@ impl ModelWatcher {
                 worker_set.videos_engine = Some(Arc::new(videos_router));
             }
 
-            if card.model_type.supports_audios() {
+            if requires(EngineKind::Audios) && card.model_type.supports_audios() {
                 let audios_router = PushRouter::<
                     NvCreateAudioSpeechRequest,
                     Annotated<NvAudioSpeechResponse>,
@@ -1205,7 +1200,7 @@ impl ModelWatcher {
                 worker_set.audios_engine = Some(Arc::new(audios_router));
             }
 
-            if card.model_type.supports_transcriptions() {
+            if requires(EngineKind::Transcriptions) && card.model_type.supports_transcriptions() {
                 let transcriptions_router = PushRouter::<
                     NvCreateAudioTranscriptionRequest,
                     Annotated<NvAudioTranscriptionResponse>,
@@ -1218,7 +1213,7 @@ impl ModelWatcher {
                 worker_set.transcriptions_engine = Some(Arc::new(transcriptions_router));
             }
 
-            if card.model_type.supports_realtime() {
+            if requires(EngineKind::Realtime) && card.model_type.supports_realtime() {
                 // `Text` is overloaded for Realtime; its I/O passes through.
                 let realtime_router = PushRouter::<
                     DynamoRealtimeClientEvent,
@@ -1232,7 +1227,7 @@ impl ModelWatcher {
                 worker_set.realtime_engine = Some(Arc::new(realtime_router));
             }
 
-            if card.model_type.supports_actions() {
+            if requires(EngineKind::Actions) && card.model_type.supports_actions() {
                 // `Text` is overloaded for Actions too; frames pass through opaque.
                 let action_router = PushRouter::<Frame, FrameResponse>::from_client_with_options(
                     client.clone(),
@@ -1248,7 +1243,11 @@ impl ModelWatcher {
                     model_name = card.name(),
                     "Worker declares no OpenAI surface; no additional pipeline needed"
                 );
-            } else if !worker_set.has_any_serving_engine() {
+            } else if !worker_set.has_any_serving_engine()
+                && !ALL_MODEL_TYPES.iter().any(|model_type| {
+                    *model_type != ModelType::TensorBased && card.model_type.intersects(*model_type)
+                })
+            {
                 anyhow::bail!(
                     "Unsupported model configuration: {} with Text input",
                     card.model_type
@@ -1258,6 +1257,9 @@ impl ModelWatcher {
             worker_set.load_thresholds = Some(load_thresholds);
             worker_set.set_load_context(load_context);
         } else if card.model_input == ModelInput::Tokens && card.model_type.supports_embedding() {
+            if !requires(EngineKind::Embeddings) {
+                return Ok(PreparedWorkerSet::new(worker_set, card.clone()));
+            }
             // Case 4: Tokens + Embeddings
             // Create preprocessing pipeline similar to Backend
             let frontend = SegmentSource::<
@@ -1293,6 +1295,9 @@ impl ModelWatcher {
 
             worker_set.embeddings_engine = Some(embedding_engine);
         } else if card.model_input == ModelInput::Tensor && card.model_type.supports_tensor() {
+            if !requires(EngineKind::Tensor) {
+                return Ok(PreparedWorkerSet::new(worker_set, card.clone()));
+            }
             // Case 6: Tensor + TensorBased (non-LLM)
             // No KV cache concepts - not an LLM model
             let push_router = PushRouter::<
@@ -1394,7 +1399,7 @@ impl ControllerHost for ModelWatcher {
         card.runtime_config.normalize_structural_tag_compatibility();
         self.apply_tokenizer_overrides(&mut card);
         validate_card_shape(&card)?;
-        let worker_decision = self.systemone_enabled
+        let worker_decision = self.engine_requirements.contains(EngineKind::Decision)
             && card
                 .runtime_config
                 .runtime_data
@@ -2197,7 +2202,10 @@ mod tests {
                 "measured_cache_reads":false,"prompt_format_version":1
             }),
         );
-        fixture.watcher.set_systemone_enabled(true);
+        fixture
+            .watcher
+            .engine_requirements
+            .insert(EngineKind::Decision);
         let model_name = fixture.spec.representative.card.name().to_string();
         let canonical_request = canonical_worker_request(&model_name, "unrendered");
         for mode in [
@@ -2413,8 +2421,14 @@ mod tests {
         ]);
         fixture.watcher.router_config.session_affinity_ttl_secs = Some(60);
         fixture.watcher.router_config.session_affinity_mode = SessionAffinityMode::Hard;
-        fixture.watcher.set_systemone_enabled(true);
-        fixture.watcher.generate_engine_capabilities = vec![VLLM_INFERENCE_V1_GENERATE_CAPABILITY];
+        fixture
+            .watcher
+            .engine_requirements
+            .insert(EngineKind::Decision);
+        fixture
+            .watcher
+            .engine_requirements
+            .insert(EngineKind::Generate(VLLM_INFERENCE_V1_GENERATE_CAPABILITY));
         fixture.watcher.router_config.kv_router_config.use_kv_events = false;
         let modes: &[_] = if surface == ModelType::Chat {
             &[RouterMode::RoundRobin, RouterMode::KV, RouterMode::Direct]
@@ -3311,7 +3325,7 @@ mod tests {
                 .is_some(),
             "disabled decisions must not change ordinary discovery"
         );
-        watcher.set_systemone_enabled(true);
+        watcher.engine_requirements.insert(EngineKind::Decision);
         let (events, task) = watch_test_watcher(watcher);
 
         for conflict in [false, true] {
@@ -3626,7 +3640,9 @@ mod tests {
                 None,
                 Arc::new(Metrics::new()),
             );
-            watcher.set_systemone_enabled(difference == "decision-profile");
+            if difference == "decision-profile" {
+                watcher.engine_requirements.insert(EngineKind::Decision);
+            }
             let (events, task) = watch_test_watcher(watcher);
             apply_discovery_event(&events, discovered_card(difference, worker_id, &incumbent))
                 .await;
@@ -3887,14 +3903,21 @@ mod tests {
             .set_engine_specific(VLLM_INFERENCE_V1_GENERATE_CAPABILITY, true)
             .unwrap();
 
-        assert!(supports_enabled_engine_generate(
+        assert!(supports_required_generate(
             &card,
-            &[VLLM_INFERENCE_V1_GENERATE_CAPABILITY],
+            &[EngineKind::Generate(VLLM_INFERENCE_V1_GENERATE_CAPABILITY)]
+                .into_iter()
+                .collect(),
         ));
-        assert!(!supports_enabled_engine_generate(&card, &[]));
-        assert!(!supports_enabled_engine_generate(
+        assert!(!supports_required_generate(
             &card,
-            &[OTHER_GENERATE_CAPABILITY],
+            &EngineRequirements::standard()
+        ));
+        assert!(!supports_required_generate(
+            &card,
+            &[EngineKind::Generate(OTHER_GENERATE_CAPABILITY)]
+                .into_iter()
+                .collect(),
         ));
     }
 
@@ -4671,7 +4694,11 @@ request_classifier:
             Arc::new(Metrics::new()),
         );
         for enabled in [false, true] {
-            watcher.set_systemone_enabled(enabled);
+            let mut requirements = EngineRequirements::standard();
+            if enabled {
+                requirements.insert(EngineKind::Decision);
+            }
+            watcher.set_engine_requirements(requirements);
             for model_type in [ModelType::empty(), ModelType::Chat] {
                 let mut card = ModelDeploymentCard::with_name_only("canonical-text-kv");
                 card.model_input = ModelInput::Text;
@@ -4892,7 +4919,11 @@ request_classifier:
                 "watcher_surface_encode_test".to_string(),
             ))),
         );
-        watcher.generate_engine_capabilities = vec![VLLM_INFERENCE_V1_GENERATE_CAPABILITY];
+        watcher.set_engine_requirements(
+            [EngineKind::Generate(VLLM_INFERENCE_V1_GENERATE_CAPABILITY)]
+                .into_iter()
+                .collect(),
+        );
 
         let mcid = ModelCardInstanceId {
             namespace: "surface-encode-ns".to_string(),
@@ -4952,13 +4983,15 @@ request_classifier:
                 .as_ref()
                 .is_some_and(WorkerSet::has_generate_engine)
         );
+        assert!(!prepared.worker_set.as_ref().unwrap().has_chat_engine());
         let source =
             RouterLoadSource::from_worker_type(spec.representative.card.effective_worker_type());
         assert_eq!(source, RouterLoadSource::Encode);
         assert!(!source.monitors_sequence_load());
 
-        watcher.set_systemone_enabled(true);
-        watcher.generate_engine_capabilities.clear();
+        let mut requirements = EngineRequirements::standard();
+        requirements.insert(EngineKind::Decision);
+        watcher.set_engine_requirements(requirements);
         watcher.chat_engine_factory = Some(Arc::new(|_, _, _| {
             Box::pin(async {
                 Ok(Arc::new(UncalledEngine)

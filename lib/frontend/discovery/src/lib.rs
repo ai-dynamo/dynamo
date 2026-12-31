@@ -7,7 +7,9 @@
 //! each one's routed pipeline, [`ModelManager`] holds the resulting models and their engines.
 //! It builds the routers of `dynamo-router-host` and never depends on `dynamo-llm`.
 
+mod engine_requirements;
 pub mod image_edits;
+pub use engine_requirements::{EngineKind, EngineRequirements};
 pub mod lora;
 mod model;
 pub use model::Model;

@@ -44,7 +44,10 @@ use dynamo_discovery::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
     OpenAIChatCompletionsStreamingEngine,
 };
-use dynamo_discovery::{ModelManager, ModelUpdate, ModelWatcher, engines::StreamingEngineAdapter};
+use dynamo_discovery::{
+    EngineKind, EngineRequirements, ModelManager, ModelUpdate, ModelWatcher,
+    engines::StreamingEngineAdapter,
+};
 use dynamo_http_server::lifecycle::echo_request_id_header;
 use dynamo_http_server::server::{HttpServer, listen_socket_addr};
 use dynamo_kv_router::plugins::host::RouterPlugins;
@@ -102,8 +105,7 @@ pub(crate) enum InProcessModelName {
 
 /// What a [`FrontendInput`] declares to the host during [`FrontendInput::configure`].
 pub(crate) struct InputSetup {
-    generate_engine_capabilities: Vec<&'static str>,
-    systemone_enabled: bool,
+    engine_requirements: EngineRequirements,
     chat_engine_factory: bool,
     graceful_shutdown: bool,
     publish_frontend_load: bool,
@@ -115,8 +117,7 @@ pub(crate) struct InputSetup {
 impl Default for InputSetup {
     fn default() -> Self {
         Self {
-            generate_engine_capabilities: Vec::new(),
-            systemone_enabled: false,
+            engine_requirements: EngineRequirements::standard(),
             chat_engine_factory: false,
             graceful_shutdown: true,
             publish_frontend_load: true,
@@ -128,16 +129,8 @@ impl Default for InputSetup {
 }
 
 impl InputSetup {
-    pub(crate) fn require_generate_capabilities(
-        &mut self,
-        capabilities: Vec<&'static str>,
-    ) -> &mut Self {
-        self.generate_engine_capabilities.extend(capabilities);
-        self
-    }
-
-    pub(crate) fn enable_systemone(&mut self, enabled: bool) -> &mut Self {
-        self.systemone_enabled = enabled;
+    pub(crate) fn require_engines(&mut self, requirements: EngineRequirements) -> &mut Self {
+        self.engine_requirements = requirements;
         self
     }
 
@@ -326,8 +319,7 @@ async fn start_models(
             watch_obj
                 .set_tokenizer_fallback_enabled(model.runtime_config().tokenizer_fallback_enabled);
             watch_obj.set_native_parser_overrides(model.native_parser_overrides().clone());
-            watch_obj.set_generate_engine_capabilities(setup.generate_engine_capabilities.clone());
-            watch_obj.set_systemone_enabled(setup.systemone_enabled);
+            watch_obj.set_engine_requirements(setup.engine_requirements.clone());
             tracing::debug!("Waiting for remote model");
             let discovery_stream = runtime
                 .discovery()
@@ -376,22 +368,36 @@ async fn start_models(
             let engine = Arc::new(StreamingEngineAdapter::new(engine.clone()));
             let name = in_process_name(model);
             let checksum = model.card().mdcsum();
-            catalog.add_completions_model(&name, checksum, engine.clone())?;
-            catalog.add_chat_completions_model(&name, checksum, engine)?;
+            if setup.engine_requirements.contains(EngineKind::Completions) {
+                catalog.add_completions_model(&name, checksum, engine.clone())?;
+            }
+            if setup.engine_requirements.contains(EngineKind::Chat) {
+                catalog.add_chat_completions_model(&name, checksum, engine)?;
+            }
         }
         EngineConfig::InProcessTokens { engine, model, .. } => {
             let name = in_process_name(model);
             let checksum = model.card().mdcsum();
+            let chat = setup.engine_requirements.contains(EngineKind::Chat);
+            let completions = setup.engine_requirements.contains(EngineKind::Completions);
+            if !chat && !completions {
+                return Ok(());
+            }
             let tokenizer = model.card().tokenizer()?;
-            let chat_pipeline = pipeline::build_pipeline::<
-                NvCreateChatCompletionRequest,
-                NvCreateChatCompletionStreamResponse,
-            >(model.card(), engine.clone(), tokenizer.clone())
-            .await?;
-            catalog.add_chat_completions_model(&name, checksum, chat_pipeline)?;
-            let cmpl_pipeline =
-                pipeline::build_completions_pipeline(model.card(), engine.clone(), tokenizer)?;
-            catalog.add_completions_model(&name, checksum, cmpl_pipeline)?;
+            if chat {
+                let chat_pipeline =
+                    pipeline::build_pipeline::<
+                        NvCreateChatCompletionRequest,
+                        NvCreateChatCompletionStreamResponse,
+                    >(model.card(), engine.clone(), tokenizer.clone())
+                    .await?;
+                catalog.add_chat_completions_model(&name, checksum, chat_pipeline)?;
+            }
+            if completions {
+                let cmpl_pipeline =
+                    pipeline::build_completions_pipeline(model.card(), engine.clone(), tokenizer)?;
+                catalog.add_completions_model(&name, checksum, cmpl_pipeline)?;
+            }
         }
     }
     Ok(())
