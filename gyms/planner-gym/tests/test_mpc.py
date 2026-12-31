@@ -35,6 +35,16 @@ pytestmark = [pytest.mark.unit, pytest.mark.gpu_0, pytest.mark.pre_merge]
 
 # Per-worker KV capacity of the published agg substrate: 29920 blocks x 16.
 MAX_KV_TOKENS = 29920 * 16
+BEST_AVAILABLE = "aisim_core.sdk.RustForwardPassPerfModel.best_available"
+
+
+def _ais_model(prefill, decode, mode="op_level"):
+    provenance = {"selected_estimation_mode": mode, "selection_failures": ["no data"]}
+    return SimpleNamespace(
+        diagnostics=lambda: {"provenance": provenance},
+        predict_prefill_latency=prefill,
+        static_phase_latency=decode,
+    )
 
 
 @pytest.mark.parametrize("disagg", [False, True])
@@ -42,10 +52,10 @@ def test_ais_queries_use_deployed_pool_identity(monkeypatch, disagg):
     created = []
     queried = []
 
-    def create_session(config):
+    def best_available(config):
         created.append(config)
 
-        def prefill(**kwargs):
+        def prefill(bs, isl):
             queried.append(("prefill", config["worker_type"], config["tp"]))
             return 12.0
 
@@ -53,9 +63,9 @@ def test_ais_queries_use_deployed_pool_identity(monkeypatch, disagg):
             queried.append(("decode", config["worker_type"], config["tp"]))
             return 15.0  # AIS totals the osl - 1 = 15 steps after the first token
 
-        return SimpleNamespace(predict_prefill=prefill, predict_decode=decode)
+        return _ais_model(prefill, decode)
 
-    monkeypatch.setattr("dynamo._internal.ais.create_session", create_session)
+    monkeypatch.setattr(BEST_AVAILABLE, best_available)
     prefill_config = {
         "worker_type": "prefill" if disagg else "aggregated",
         "tp": 4 if disagg else 8,
@@ -76,18 +86,22 @@ def test_ais_step_time_and_capacity_count_the_steps_after_the_first_token(
 ):
     """A 16-token output is 15 decode steps: 780 ms of generation is 52 ms a step."""
 
-    def create_session(config):
-        return SimpleNamespace(
-            predict_prefill=lambda **kwargs: 100.0,
-            predict_decode=lambda **kwargs: 780.0,
-        )
-
-    monkeypatch.setattr("dynamo._internal.ais.create_session", create_session)
+    monkeypatch.setattr(
+        BEST_AVAILABLE,
+        lambda config: _ais_model(lambda bs, isl: 100.0, lambda **kwargs: 780.0),
+    )
     model = AISCapacityModel({"worker_type": "aggregated"}, max_num_seqs=1)
     assert model.decode_step_ms(1, 256, 16) == pytest.approx(52.0)
     # One request at a time: 100 ms prefill plus the 780 ms the 15 steps take.
     assert model.residence_s(1, 256, 16, 0.0) == pytest.approx(0.88)
     assert model.service_rate(1.0, 256, 16) == pytest.approx(1 / 0.88)
+
+
+def test_ais_model_without_static_latency_is_refused(monkeypatch):
+    model = _ais_model(None, None, mode="fpm_regression")
+    monkeypatch.setattr(BEST_AVAILABLE, lambda config: model)
+    with pytest.raises(ValueError, match="not fpm_regression: .*no data"):
+        AISCapacityModel({"worker_type": "aggregated"}).prefill_ms(256)
 
 
 class _LinearCapacityModel(CapacityModel):

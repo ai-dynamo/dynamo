@@ -20,8 +20,10 @@ pytest.importorskip(
 from aisim.config_adapter import PredictionAdapterContext, RecommendationAdapterContext
 from aisim.sweeper.provider import CandidateContext, InfeasibleCandidate, SweepContext
 from aisim.sweeper.replay import BackendDeploymentSpec
+from pydantic import ValidationError
 
 from dynamo.router.simulation import create_provider
+from dynamo.router.simulation.config import RouterPredictionConfig
 from tests.utils.ais_perf_model import (
     AGGREGATED_ENTRY,
     IDENTITY,
@@ -456,3 +458,35 @@ def test_old_form_warning_turned_into_error_is_raised_again():
             provider.compile_prediction(_AIS, _prediction_context())
         with pytest.raises(FutureWarning):
             provider.compile_recommendation(_AIS, _recommendation_context())
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {**PREFILL_ENTRY, "systems_paths": ["sys"]},
+        {"from": "template.yaml"},
+        {"from": {"dataset": {"root": "data", "manifest": "manifest.json"}}},
+        [AGGREGATED_ENTRY, {"from": "x", "worker_type": "prefill"}],
+        {
+            **PREFILL_ENTRY,
+            "estimator_config": {"fpm_interpolation": {"fpm_parquet_path": "f"}},
+        },
+    ],
+)
+def test_relative_path_is_refused(value):
+    with pytest.raises(ValidationError, match="relative paths are not allowed here"):
+        RouterPredictionConfig(**_AIS, ais_perf_model=value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        PREFILL_ENTRY,
+        {**PREFILL_ENTRY, "systems_paths": ["/abs/sys"]},
+        {"from": "/abs/template.yaml", "worker_type": "prefill"},
+    ],
+)
+def test_absolute_path_is_kept_as_written(value):
+    config = RouterPredictionConfig(**_AIS, ais_perf_model=value)
+
+    assert config.ais_perf_model == value

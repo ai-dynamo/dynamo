@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from typing import Annotated, Any, Literal, TypeAlias
 
 from aisim.config.common import Choices, NumericRange
+from aisim_core.ais_perf_model import load
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -27,7 +28,6 @@ from dynamo.aisimulate.domains import (
     SCALAR,
     stepped_numeric_values,
 )
-from dynamo.common.ais_perf_model import has_relative_paths
 
 MODES = frozenset({"kv_router", "round_robin"})
 OVERLAP_SCORE_CREDIT_DEFAULTS = (0.0, 0.5, 1.0)
@@ -117,6 +117,16 @@ class ConversationAffinityConfig(BaseModel):
 USE_ENGINE_PERF_MODEL = {"use": "engine"}
 
 
+def _has_relative_paths(value: Any) -> bool:
+    """Return whether a mapping or list value holds a relative path."""
+    # The loader makes relative paths absolute from base_dir, so two folders
+    # give different data exactly when a relative path is written.
+    return (
+        load(value, base_dir="/__a__").to_data()
+        != load(value, base_dir="/__b__").to_data()
+    )
+
+
 def _check_ais_perf_model(value: Any) -> Any:
     """Check the value written at ``router.ais_perf_model``; return it as written."""
     if value is None:
@@ -139,7 +149,7 @@ def _check_ais_perf_model(value: Any) -> Any:
         )
     # The adapter does not know the folder of the config file, so a relative
     # path has no folder to start at.
-    if has_relative_paths(value):
+    if _has_relative_paths(value):
         raise ValueError(
             "router.ais_perf_model: relative paths are not allowed here; write "
             "absolute paths"

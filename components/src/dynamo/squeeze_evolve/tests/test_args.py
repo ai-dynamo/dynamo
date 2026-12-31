@@ -240,7 +240,7 @@ def test_error_in_a_tier_value_names_the_tier():
 def test_errors_outside_a_tier_value_keep_their_text(monkeypatch):
     tiers = ["--tiers", _tiers(PREFILL, {**PREFILL, "nextn": 2}), *MODEL_NAME, *AIS]
 
-    with pytest.raises(ValueError, match="^ais_nextn_accept_rates must be "):
+    with pytest.raises(ValueError, match="^--ais-nextn-accept-rates: "):
         _config([*tiers, "--ais-nextn-accept-rates", "abc"]).validate()
 
     monkeypatch.setenv("DYN_ROUTER_PREFILL_LOAD_WORKER_TYPE", "decode")

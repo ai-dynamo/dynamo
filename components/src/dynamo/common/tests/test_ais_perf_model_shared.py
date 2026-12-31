@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import copy
+import importlib
 import json
 import os
 import re
@@ -109,6 +110,10 @@ def test_engine_args_as_written_rejects_non_object(engine_args: Any) -> None:
         ais_perf_model.engine_args_as_written(engine_args, **NAMES)
 
 
+def _load(value: Any) -> Any:
+    return importlib.import_module("aisim_core.ais_perf_model").load(value)
+
+
 def test_env_value_empty_is_unset(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DYN_AIS_PERF_MODEL", raising=False)
     assert ais_perf_model.env_value() is None
@@ -148,7 +153,7 @@ def test_functions_without_a_value_work_when_aisimulate_is_missing() -> None:
             "env_value": ais_perf_model.env_value("DYN_TEST_UNSET_NAME"),
             "set_timing_model": ais_perf_model.set_timing_model(None, {}, **names),
         }
-        for call in (ais_perf_model.load_document, ais_perf_model.normalized_config):
+        for call in (ais_perf_model.router_perf_config, ais_perf_model.normalized_config):
             try:
                 call(config)
             except ImportError as error:
@@ -164,7 +169,7 @@ def test_functions_without_a_value_work_when_aisimulate_is_missing() -> None:
         "env_value": None,
         "set_timing_model": {"engine": {"timing_model": timing}},
         # The functions that read a value fail with the import error itself.
-        "load_document": "aisim_core",
+        "router_perf_config": "aisim_core",
         "normalized_config": "aisim_core",
     }
 
@@ -177,7 +182,7 @@ def test_aisimulate_build_without_the_loader_is_an_import_error(
     monkeypatch.delitem(sys.modules, "aisim_core.ais_perf_model", raising=False)
 
     with pytest.raises(ImportError) as error:
-        ais_perf_model.load_document(_config())
+        ais_perf_model.router_perf_config(_config())
 
     assert error.value.name == "aisim_core.ais_perf_model"
 
@@ -192,7 +197,7 @@ def test_dataset_workspace_only_for_dataset_entries(
     # The folder is made under tmp_path, so the checks below see it.
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     dataset = {"from": {"dataset": {"root": "/data", "manifest": "manifest.json"}}}
-    handed_on = {"worker_type": "decode", "fill": {"nextn": 2}, "defaults": {"tp": 1}}
+    handed_on = {"worker_type": "decode", "fill": {"nextn": 2}}
 
     ais_perf_model.resolve_entry(_config())
     ais_perf_model.resolve_entry({"from": "template.yaml"})
@@ -247,43 +252,6 @@ def test_each_process_removes_only_its_own_dataset_workspace(tmp_path: Path) -> 
     assert not os.path.exists(parent_folder)
 
 
-def test_load_document_accepts_file_inline_json_mapping_list(tmp_path: Path) -> None:
-    path = _write(tmp_path / "cfg.yaml", PREFILL)
-    both = [PREFILL, DECODE]
-    # A template is not opened when the value is read.
-    unread = {"from": str(tmp_path / "missing.yaml")}
-
-    for value, expected in [
-        (path, (True, path, ("prefill",), PREFILL)),
-        (json.dumps(both), (False, None, ("prefill", "decode"), both)),
-        (_config(), (True, None, (), _config())),
-        ([DECODE, PREFILL], (False, None, ("decode", "prefill"), [DECODE, PREFILL])),
-        (unread, (True, None, (), unread)),
-    ]:
-        doc = ais_perf_model.load_document(value)
-        assert (doc.bare, doc.source, doc.worker_types, doc.to_data()) == expected
-
-
-# The loader raises these errors and their texts are AISimulate's. Dynamo
-# relies on the type: a wrong value is a ValueError.
-@pytest.mark.parametrize(
-    "value",
-    [
-        pytest.param("", id="empty text"),
-        pytest.param({}, id="empty config"),
-        pytest.param([], id="empty list"),
-        pytest.param(3, id="number"),
-        pytest.param(_config(worker_type="router"), id="unknown worker type"),
-        pytest.param([PREFILL, PREFILL], id="worker type twice"),
-        pytest.param([_config()], id="list entry without worker type"),
-        pytest.param("missing.yaml", id="missing file"),
-    ],
-)
-def test_load_document_errors_are_value_errors(value: Any, tmp_path: Path) -> None:
-    with pytest.raises(ValueError):
-        ais_perf_model.load_document(value, base_dir=tmp_path)
-
-
 # An error is given as a pattern. The first one is the complete sentence, as
 # the documentation quotes it.
 @pytest.mark.parametrize(
@@ -317,7 +285,7 @@ def test_load_document_errors_are_value_errors(value: Any, tmp_path: Path) -> No
 def test_select_router_entry_table(
     value: Any, worker_type: str | None, expected: dict[str, Any] | str
 ) -> None:
-    document = ais_perf_model.load_document(value)
+    document = _load(value)
 
     if isinstance(expected, str):
         with pytest.raises(ValueError, match=expected):
@@ -327,7 +295,7 @@ def test_select_router_entry_table(
 
 
 def test_select_router_entry_needs_an_entry_for_the_given_worker_type() -> None:
-    document = ais_perf_model.load_document([DECODE])
+    document = _load([DECODE])
 
     # The loader reports the missing entry, in its own words.
     with pytest.raises(ValueError):
@@ -338,14 +306,14 @@ def test_select_router_entry_names_the_file_in_errors(tmp_path: Path) -> None:
     path = _write(tmp_path / "one.yaml", _config())
 
     with pytest.raises(ValueError, match=f"^{re.escape(path)}: the config has no"):
-        ais_perf_model.select_router_entry(ais_perf_model.load_document(path))
+        ais_perf_model.select_router_entry(_load(path))
     several = _write(tmp_path / "several.yaml", [DECODE])
     with pytest.raises(ValueError, match=f"^{re.escape(several)}: no entry for"):
-        ais_perf_model.select_router_entry(ais_perf_model.load_document(several))
+        ais_perf_model.select_router_entry(_load(several))
 
 
 def test_select_then_resolve_reports_loader_mismatch() -> None:
-    document = ais_perf_model.load_document(DECODE)
+    document = _load(DECODE)
     entry = ais_perf_model.select_router_entry(document, "prefill")
 
     with pytest.raises(ValueError):
@@ -362,34 +330,6 @@ def test_resolve_entry_twice_is_equal(tmp_path: Path) -> None:
     assert first == _config(tp=4, backend_version="1.0", worker_type="prefill")
     assert ais_perf_model.resolve_entry(entry, worker_type="prefill") == first
     assert entry == {"from": template, "tp": 4}
-
-
-def test_engine_perf_config_is_the_entry_of_the_worker_type(tmp_path: Path) -> None:
-    path = _write(tmp_path / "cfg.yaml", [DECODE, PREFILL])
-
-    # The config as resolved: no key is added but a missing worker_type.
-    assert ais_perf_model.engine_perf_config([DECODE, PREFILL], "prefill") == PREFILL
-    assert ais_perf_model.engine_perf_config(path, "decode") == DECODE
-    assert ais_perf_model.engine_perf_config(_config(), "decode") == DECODE
-
-
-def test_engine_perf_config_fill_adds_and_conflicts() -> None:
-    fill = {"nextn": 3}
-    filled = _config(worker_type="decode", nextn=3)
-
-    assert ais_perf_model.engine_perf_config(_config(), "decode", fill=fill) == filled
-    # A written value must equal the required one.
-    written = ais_perf_model.engine_perf_config(_config(nextn=3), "decode", fill=fill)
-    assert written == filled
-    with pytest.raises(ValueError):
-        ais_perf_model.engine_perf_config(_config(nextn=2), "decode", fill=fill)
-    assert fill == {"nextn": 3}
-
-
-@pytest.mark.parametrize("value", [[PREFILL], PREFILL])
-def test_engine_perf_config_needs_an_entry_for_the_worker_type(value: Any) -> None:
-    with pytest.raises(ValueError):
-        ais_perf_model.engine_perf_config(value, "decode")
 
 
 def test_router_perf_config_reports_unknown_key_as_value_error() -> None:
@@ -423,44 +363,20 @@ def test_router_perf_config_requires_a_written_model() -> None:
         ais_perf_model.router_perf_config(entry, "aggregated")
 
 
-@pytest.mark.parametrize(
-    ("value", "relative"),
-    [
-        (_config(systems_paths=["sys"]), True),
-        ({"from": "template.yaml"}, True),
-        ({"from": {"dataset": {"root": "data", "manifest": "manifest.json"}}}, True),
-        ([AGGREGATED, {"from": "x", "worker_type": "prefill"}], True),
-        (
-            _config(estimator_config={"fpm_interpolation": {"fpm_parquet_path": "f"}}),
-            True,
-        ),
-        (_config(), False),
-        (_config(systems_paths=["/abs/sys"]), False),
-        ({"from": "/abs/template.yaml", "worker_type": "prefill"}, False),
-    ],
-)
-def test_uses_relative_paths(value: Any, relative: bool) -> None:
-    assert ais_perf_model.has_relative_paths(value) is relative
-
-
 def test_relative_file_value_starts_at_base_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     conf, other = tmp_path / "conf", tmp_path / "other"
-    for folder, config in ((conf, PREFILL), (other, DECODE)):
+    for folder, config in ((conf, PREFILL), (other, AGGREGATED)):
         folder.mkdir()
         _write(folder / "cfg.yaml", config)
     monkeypatch.chdir(other)
 
-    with_base_dir = ais_perf_model.load_document("cfg.yaml", base_dir=conf)
-    without = ais_perf_model.load_document("cfg.yaml")
-    router = ais_perf_model.router_perf_config("cfg.yaml", base_dir=conf)
+    with_base_dir = ais_perf_model.router_perf_config("cfg.yaml", base_dir=conf)
+    without = ais_perf_model.router_perf_config("cfg.yaml", "aggregated")
 
-    assert with_base_dir.source == str(conf / "cfg.yaml")
-    assert without.source == str(other / "cfg.yaml")
-    assert without.worker_types == ("decode",)
-    # router_perf_config hands base_dir on: the file it read is the prefill one.
-    assert router["worker_type"] == "prefill"
+    assert with_base_dir["worker_type"] == "prefill"
+    assert without["worker_type"] == "aggregated"
 
 
 def test_relative_paths_inside_file_start_at_file_folder(
@@ -472,12 +388,6 @@ def test_relative_paths_inside_file_start_at_file_folder(
     path = _write(conf / "cfg.yaml", _config(systems_paths=["sys"]))
     monkeypatch.chdir(other)
 
-    # The two calls the components make hand a file path on as it is given.
-    engine = ais_perf_model.engine_perf_config(path, "decode")
     router = ais_perf_model.router_perf_config(path, "prefill")
-    inline = ais_perf_model.load_document(_config(systems_paths=["sys"]))
 
-    assert engine["systems_paths"] == [str(conf / "sys")]
     assert router["systems_paths"] == [str(conf / "sys")]
-    # Parsed data has no file: its relative paths start at the working directory.
-    assert inline.to_data()["systems_paths"] == [str(other / "sys")]

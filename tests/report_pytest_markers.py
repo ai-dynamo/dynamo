@@ -144,6 +144,7 @@ STUB_MODULES = [
     "aisim.sweeper.search",
     "aisim.sweeper.search_space",
     "aisim_core",
+    "aisim_core.ais_perf_model",
     "aisim_core.data",
     "aisim_core.data.default_systems",
     "aisim_core.data.fetch",

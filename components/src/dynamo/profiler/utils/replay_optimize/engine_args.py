@@ -11,8 +11,6 @@ from typing import Any, Literal
 from dynamo.llm import KvRouterConfig
 from dynamo.mocker.config import normalize_mocker_config, performance_config
 
-from .constants import AIS_BACKEND_VERSIONS
-
 
 def _build_candidate_engine_args(
     *,
@@ -32,7 +30,7 @@ def _build_candidate_engine_args(
     perf_config.update(
         model=model, system=system, backend=backend, worker_type=worker_type, tp=tp_size
     )
-    perf_config.setdefault("backend_version", AIS_BACKEND_VERSIONS[backend])
+    perf_config.setdefault("backend_version", "current")
     if "block_size" in engine:
         perf_config.setdefault("kv_block_size", engine["block_size"])
     engine["timing_model"] = {

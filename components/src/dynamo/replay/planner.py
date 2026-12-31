@@ -8,13 +8,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 import msgspec
+from aisim_core.sdk import RustForwardPassPerfModel
 
-from dynamo._internal.ais import create_session
+from dynamo._internal.ais import op_data_errors
 from dynamo.mocker.config import (
     engine_limit,
     normalize_mocker_config,
@@ -53,8 +55,35 @@ def _engine_caps(args: dict[str, Any]) -> EngineCapabilities:
     )
 
 
+def _ais_perf_model(config: dict[str, Any]) -> Any:
+    """Build the AIS model one role is bootstrapped from.
+
+    Missing data and a model that still needs observations are a
+    ``ValueError``.
+    """
+    try:
+        model = RustForwardPassPerfModel.best_available(config)
+    except op_data_errors() as error:
+        raise ValueError(f"AIS perf model data is unavailable: {error}") from error
+    diagnostics = model.diagnostics()
+    if diagnostics["readiness"] != "ready":
+        reason = diagnostics.get("last_warning") or "it needs observations first"
+        raise ValueError(f"the AIS perf model is not ready: {reason}")
+    return model
+
+
+def _estimate_ms(ais_model: Any, **scheduled_requests: int) -> float:
+    latency_ms = ais_model.estimate_forward_pass_time_ms(
+        {"scheduled_requests": scheduled_requests}
+    )
+    # A ready model may still not cover one kind of pass.
+    if latency_ms is None or not math.isfinite(latency_ms):
+        raise RuntimeError(f"the AIS perf model does not cover {scheduled_requests}")
+    return latency_ms
+
+
 def _generate_ais_prefill_fpms(
-    ais_session,
+    ais_model: Any,
     engine_args: dict[str, Any],
     granularity: int = 8,
 ) -> list[ForwardPassMetrics]:
@@ -70,7 +99,9 @@ def _generate_ais_prefill_fpms(
     prefill_step = max(1, (prefill_max - 100) // granularity)
     prefill_fpms: list[ForwardPassMetrics] = []
     for isl in range(100, prefill_max + 1, prefill_step):
-        ttft_ms = ais_session.predict_prefill(1, isl, 0)
+        ttft_ms = _estimate_ms(
+            ais_model, num_prefill_requests=1, sum_prefill_tokens=isl
+        )
         if ttft_ms > 0:
             prefill_fpms.append(
                 ForwardPassMetrics(
@@ -85,7 +116,7 @@ def _generate_ais_prefill_fpms(
 
 
 def _generate_ais_decode_fpms(
-    ais_session,
+    ais_model: Any,
     engine_args: dict[str, Any],
     granularity: int = 8,
 ) -> list[ForwardPassMetrics]:
@@ -100,6 +131,11 @@ def _generate_ais_decode_fpms(
     if max_kv_tokens <= 0:
         max_kv_tokens = 16384 * 16
 
+    # One pass verifies the drafts of a request along with its next token, and
+    # AISimulate takes each of these tokens as one decode request. The model has
+    # the draft depth of the engine: AISimulate refuses engine args where the two
+    # differ.
+    verified = 1 + (engine_args["engine"]["aic_nextn"] or 0)
     decode_fpms: list[ForwardPassMetrics] = []
     ctx_lengths = [500, 2000, 4000, 8000]
     bs_max = (
@@ -112,7 +148,11 @@ def _generate_ais_decode_fpms(
             sum_kv = bs * ctx_len
             if sum_kv > max_kv_tokens:
                 break
-            itl_ms = ais_session.predict_decode(bs, ctx_len, 2)
+            itl_ms = _estimate_ms(
+                ais_model,
+                num_decode_requests=bs * verified,
+                sum_decode_kv_tokens=bs * verified * (ctx_len + 1),
+            )
             if itl_ms > 0:
                 decode_fpms.append(
                     ForwardPassMetrics(
@@ -186,7 +226,7 @@ def _ais_performance_model_configs(
     return configs
 
 
-def _ais_session_kwargs(
+def _ais_role_config(
     perf_config: dict[str, Any] | None,
     engine_args: dict[str, Any],
 ) -> dict[str, Any] | None:
@@ -194,14 +234,12 @@ def _ais_session_kwargs(
 
     canonical = performance_config(engine_args)
     if canonical is not None:
-        return {"config": dict(canonical)}
+        return dict(canonical)
     if perf_config is None:
         return None
-    return {
-        "config": canonical_upstream_config(
-            perf_config, worker_type=engine_args["engine"]["worker_type"]
-        )
-    }
+    return canonical_upstream_config(
+        perf_config, worker_type=engine_args["engine"]["worker_type"]
+    )
 
 
 def prepare_planner_replay(
@@ -320,12 +358,12 @@ def prepare_planner_replay(
         extra_engine_args if planner_config.mode == "agg" else decode_engine_args
     ) or ref_args
     if perf_configs:
-        prefill_session_kwargs = _ais_session_kwargs(perf_configs["prefill"], p_args)
-        decode_session_kwargs = _ais_session_kwargs(perf_configs["decode"], d_args)
+        prefill_config = _ais_role_config(perf_configs["prefill"], p_args)
+        decode_config = _ais_role_config(perf_configs["decode"], d_args)
     else:
-        prefill_session_kwargs = _ais_session_kwargs(None, p_args)
-        decode_session_kwargs = _ais_session_kwargs(None, d_args)
-    if prefill_session_kwargs is None or decode_session_kwargs is None:
+        prefill_config = _ais_role_config(None, p_args)
+        decode_config = _ais_role_config(None, d_args)
+    if prefill_config is None or decode_config is None:
         adapter.set_bootstrap_metadata(
             {
                 "status": "not_configured_load_only",
@@ -339,11 +377,11 @@ def prepare_planner_replay(
         return adapter
 
     try:
-        prefill_session = create_session(**prefill_session_kwargs)
-        decode_session = (
-            prefill_session
-            if decode_session_kwargs == prefill_session_kwargs
-            else create_session(**decode_session_kwargs)
+        prefill_model = _ais_perf_model(prefill_config)
+        decode_model = (
+            prefill_model
+            if decode_config == prefill_config
+            else _ais_perf_model(decode_config)
         )
     except (
         ImportError,
@@ -353,7 +391,7 @@ def prepare_planner_replay(
         FileNotFoundError,
     ) as exc:
         logger.warning(
-            "AIS session creation failed (%s); throughput regression will not "
+            "AIS perf model creation failed (%s); throughput regression will not "
             "be bootstrapped",
             exc,
         )
@@ -367,10 +405,10 @@ def prepare_planner_replay(
 
     try:
         prefill_fpms = _generate_ais_prefill_fpms(
-            prefill_session, p_args, benchmark_granularity
+            prefill_model, p_args, benchmark_granularity
         )
         decode_fpms = _generate_ais_decode_fpms(
-            decode_session, d_args, benchmark_granularity
+            decode_model, d_args, benchmark_granularity
         )
     except (RuntimeError, ValueError, KeyError, ArithmeticError) as exc:
         logger.warning(

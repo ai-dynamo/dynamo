@@ -23,8 +23,8 @@ from dynamo._core import (
 from dynamo._core import run_mocker_trace_replay as _run_mocker_trace_replay
 from dynamo.common.ais_perf_model import (
     AIS_OLD_INPUTS_REMOVE_IN,
-    engine_perf_config,
     normalized_config,
+    resolve_entry,
     router_perf_config,
     set_timing_model,
 )
@@ -208,6 +208,10 @@ def _perf_model_inputs(
             "router_prefill_load_model='ais' requires router_ais_perf_model="
         )
     if ais_perf_model is not None:
+        # Loaded on first use: Dynamo must import without AISimulate installed.
+        from aisim_core.ais_perf_model import load
+
+        document = load(ais_perf_model)
         engine_args = {
             "extra_engine_args": extra_engine_args,
             "prefill_engine_args": prefill_engine_args,
@@ -224,7 +228,7 @@ def _perf_model_inputs(
             # the missing ones.
             if disaggregated and engine_args[name] is None:
                 continue
-            config = engine_perf_config(ais_perf_model, role)
+            config = resolve_entry(document.select(role))
             # Only a check: the engine gets the config as resolved, without
             # the defaults the normalized form adds.
             normalized_config(config)

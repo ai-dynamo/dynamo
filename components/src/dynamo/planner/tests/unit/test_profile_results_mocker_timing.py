@@ -10,8 +10,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from aisim_core import ais_perf_model
 
-from dynamo.common.ais_perf_model import engine_perf_config
+from dynamo.common.ais_perf_model import resolve_entry
 from dynamo.mocker.args import ProfileDataResult, parse_args, use_planner_profile_data
 from dynamo.mocker.config import load_mocker_engine_args
 from dynamo.mocker.utils.planner_profiler_perf_data_converter import (
@@ -211,7 +212,8 @@ def test_written_file_names_one_saved_model_for_each_worker_type(tmp_path):
         "aggregated",
     ]
     for _, worker_type in WORKER_TYPES:
-        config = engine_perf_config(str(perf_model), worker_type)
+        entry = ais_perf_model.load(str(perf_model)).select(worker_type)
+        config = resolve_entry(entry)
         assert config["deployment_limits"]["max_kv_tokens"] == MAX_KV_TOKENS
         snapshot = config["estimator_config"]["state_snapshot"]
         assert Path(snapshot["path"]) == perf_model.parent / worker_type
@@ -269,6 +271,5 @@ def test_command_prints_the_file_it_wrote(tmp_path):
     )
 
     assert done.stdout.splitlines()[-1] == str(output / "ais_perf_model.json")
-    assert engine_perf_config(done.stdout.splitlines()[-1], "decode")["backend"] == (
-        "sglang"
-    )
+    document = ais_perf_model.load(done.stdout.splitlines()[-1])
+    assert resolve_entry(document.select("decode"))["backend"] == ("sglang")

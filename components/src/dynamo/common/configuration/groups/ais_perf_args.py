@@ -10,7 +10,6 @@ from pathlib import Path
 
 import yaml
 
-from dynamo._internal.ais import _pad_nextn_accept_rates
 from dynamo.common.ais_perf_model import (
     AIS_OLD_INPUTS_REMOVE_IN,
     AIS_PERF_MODEL_ENV,
@@ -193,8 +192,26 @@ class AisPerfConfigBase(ConfigBase):
 
     def _check_nextn_accept_rates(self, config) -> None:
         rates = getattr(self, "ais_nextn_accept_rates", None)
-        if config.get("nextn", 0) and rates is not None:
-            _pad_nextn_accept_rates(rates)
+        if not config.get("nextn", 0) or rates is None:
+            return
+        # Loaded on first use: Dynamo must import without AISimulate installed.
+        from aisim_core.sdk import RustForwardPassPerfModel
+
+        # AISimulate checks the rates together with a perf model config. This one
+        # only has to be valid: the router's own config is not looked at here.
+        any_config = {
+            "model": "model",
+            "system": "system",
+            "backend": "vllm",
+            "worker_type": "aggregated",
+            "nextn": 1,
+        }
+        try:
+            RustForwardPassPerfModel.config_engine_launch_mismatches(
+                {"engine": {"aic_nextn_accept_rates": rates}}, config=any_config
+            )
+        except ValueError as error:
+            raise ValueError(f"--ais-nextn-accept-rates: {error}") from error
 
     def check_renamed_env_vars(self) -> None:
         """Reject a ``DYN_AIC_*`` variable: it was renamed to ``DYN_AIS_*``."""

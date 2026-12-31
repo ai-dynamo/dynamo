@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Measure AIS canonical Python session query throughput under threads.
+"""Measure AIS perf model query throughput from Python under threads.
 
-This measures the Python facade and FPM serialization as well as Rust estimation.
-It does not measure Dynamo's pure-Rust Router/Mocker callback hot path. Historical
-op-walk comparisons are no longer available because that implementation was removed.
+This measures the Python facade as well as Rust estimation. It does not measure
+Dynamo's pure-Rust Router/Mocker callback hot path. Historical op-walk comparisons
+are no longer available because that implementation was removed.
 
 Run: python benchmarks/mocker/bench_ais_concurrency.py
 """
@@ -14,7 +14,7 @@ import argparse
 import threading
 import time
 
-from dynamo._internal.ais import create_session
+from aisim_core.sdk import RustForwardPassPerfModel
 
 MODEL = "Qwen/Qwen3-32B"
 SYSTEM = "h200_sxm"
@@ -25,9 +25,9 @@ BS, ISL = 16, 2048
 THREAD_COUNTS = (1, 2, 4, 8, 12, 16, 24)
 
 
-def _make_session():
-    return create_session(
-        config={
+def _make_model():
+    return RustForwardPassPerfModel.best_available(
+        {
             "model": MODEL,
             "system": SYSTEM,
             "backend": BACKEND,
@@ -66,9 +66,13 @@ def main():
     parser.add_argument("--calls", type=int, default=20000, help="calls per thread")
     cli = parser.parse_args()
 
-    session = _make_session()
+    model = _make_model()
     osl = cli.osl
-    variants = {"canonical_session": lambda: session.predict_decode(BS, ISL, osl)}
+    variants = {
+        "static_phase_latency": lambda: model.static_phase_latency(
+            batch_size=BS, input_tokens=ISL, output_tokens=osl, prefill=False
+        )
+    }
 
     print(f"AIS: {MODEL} / {SYSTEM} / {BACKEND} {BACKEND_VERSION}")
     print(f"bs={BS} isl={ISL} osl={osl}, {cli.calls} calls/thread")

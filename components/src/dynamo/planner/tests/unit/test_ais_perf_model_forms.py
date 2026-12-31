@@ -25,7 +25,6 @@ from aisim_core.sdk import ForwardPassPerfModelConfig, RustForwardPassPerfModel
 from pydantic import ValidationError
 
 from dynamo._internal.ais import (
-    create_perf_model,
     estimate_canonical_num_gpu_blocks,
     resolve_config_systems_paths,
 )
@@ -316,7 +315,9 @@ def test_mixed_roots_predict_from_local_interpolation_without_default_data(
         str(root),
         str(other_root),
     ]
-    estimator = create_perf_model(written)
+    estimator = RustForwardPassPerfModel.best_available(
+        resolve_config_systems_paths(written)
+    )
     try:
         assert estimator.diagnostics()["readiness"] == "ready"
         assert estimator.diagnostics()["provenance"]["selected_systems_root"] == str(
@@ -354,7 +355,7 @@ def test_explicit_default_predicts_with_ready_root_despite_environment_override(
     written["systems_paths"] = ["default"]
 
     assert resolve_config_systems_paths(written)["systems_paths"] == [str(root)]
-    estimator = create_perf_model(written)
+    estimator = RustForwardPassPerfModel.best_available(written)
     try:
         assert estimator.diagnostics()["readiness"] == "ready"
         assert estimator.diagnostics()["provenance"]["selected_systems_root"] == str(
@@ -397,7 +398,9 @@ def test_explicit_dataset_pin_propagates_missing_default_error(
     written["systems_paths"] = ["default", str(root)]
 
     assert resolve_config_systems_paths(written)["systems_paths"] == [str(root)]
-    estimator = create_perf_model(written)
+    estimator = RustForwardPassPerfModel.best_available(
+        resolve_config_systems_paths(written)
+    )
     try:
         assert estimator.diagnostics()["readiness"] == "ready"
     finally:
@@ -416,8 +419,6 @@ def test_explicit_dataset_pin_propagates_missing_default_error(
 
     with pytest.raises(ensure.MissingDataError):
         resolve_config_systems_paths(written)
-    with pytest.raises(ensure.MissingDataError):
-        create_perf_model(written)
     with pytest.raises(ensure.MissingDataError):
         estimate_canonical_num_gpu_blocks(written)
 

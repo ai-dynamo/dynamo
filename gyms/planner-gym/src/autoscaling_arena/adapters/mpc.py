@@ -553,7 +553,7 @@ class AISCapacityModel(CapacityModel):
     the engine's ``ais_perf_config``: model, system, backend, backend_version,
     tp, moe sizes, attention_dp, worker_type, estimation_mode, fallback_policy).
     ``decode_config`` supplies the deployed decode identity in disaggregated
-    mode. Aggregate workers reuse one session. Sessions load on first prediction.
+    mode. Aggregate workers reuse one model. Models load on first prediction.
     """
 
     def __init__(
@@ -582,24 +582,37 @@ class AISCapacityModel(CapacityModel):
             prefill_max_batched_tokens=prefill_max_batched_tokens,
         )
         self.fallbacks = 0  # AIS points the roofline model had to cover
-        self._session = None
-        self._decode_session = None
+        self._prefill_model = None
+        self._decode_model = None
         self._prefill_cache: dict[int, float] = {}
         self._decode_cache: dict[tuple[int, int, int], float] = {}
 
     def _ensure_loaded(self) -> None:
-        if self._session is not None:
+        if self._prefill_model is not None:
             return
-        # Imported on first use: the roofline model runs without the AIS wrapper.
-        from dynamo._internal.ais import create_session
+        # Imported on first use: the roofline model runs without AISimulate.
+        from aisim_core.sdk import RustForwardPassPerfModel
 
-        prefill_session = create_session(dict(self._config))
-        decode_session = (
-            prefill_session
+        def build(config):
+            model = RustForwardPassPerfModel.best_available(dict(config))
+            provenance = model.diagnostics()["provenance"]
+            mode = provenance["selected_estimation_mode"]
+            # A model fitted to observations has no static latency, so every
+            # query would end up at the roofline.
+            if mode not in ("op_level", "fpm_interpolation"):
+                raise ValueError(
+                    "AISCapacityModel needs an op_level or fpm_interpolation "
+                    f"perf model, not {mode}: {provenance['selection_failures']}"
+                )
+            return model
+
+        prefill_model = build(self._config)
+        self._decode_model = (
+            prefill_model
             if self._decode_config == self._config
-            else create_session(dict(self._decode_config))
+            else build(self._decode_config)
         )
-        self._session, self._decode_session = prefill_session, decode_session
+        self._prefill_model = prefill_model
 
     @staticmethod
     def _bucket(value: float, width: int) -> int:
@@ -611,9 +624,7 @@ class AISCapacityModel(CapacityModel):
         if key not in self._prefill_cache:
             try:
                 self._prefill_cache[key] = float(
-                    self._session.predict_prefill(
-                        batch_size=1, effective_isl=key, prefix=0
-                    )
+                    self._prefill_model.predict_prefill_latency(1, key)
                 )
             except (RuntimeError, ValueError) as exc:
                 # AIS (fallback_policy "deny") raises ValueError for points it
@@ -621,7 +632,7 @@ class AISCapacityModel(CapacityModel):
                 # latency; the roofline covers those. Anything else propagates.
                 self.fallbacks += 1
                 logger.warning(
-                    "AIS predict_prefill failed for isl=%d (%s); using roofline",
+                    "AIS prefill estimate failed for isl=%d (%s); using roofline",
                     key,
                     exc,
                 )
@@ -635,8 +646,11 @@ class AISCapacityModel(CapacityModel):
         if key not in self._decode_cache:
             try:
                 total = float(
-                    self._decode_session.predict_decode(
-                        batch_size=c, isl=key[1], osl=key[2]
+                    self._decode_model.static_phase_latency(
+                        batch_size=c,
+                        input_tokens=key[1],
+                        output_tokens=key[2],
+                        prefill=False,
                     )
                 )
                 # AIS sums the ``osl - 1`` steps after the first token; the
@@ -645,7 +659,7 @@ class AISCapacityModel(CapacityModel):
             except (RuntimeError, ValueError) as exc:
                 self.fallbacks += 1
                 logger.warning(
-                    "AIS predict_decode failed for batch=%d isl=%d osl=%d (%s); "
+                    "AIS decode estimate failed for batch=%d isl=%d osl=%d (%s); "
                     "using roofline",
                     key[0],
                     key[1],
