@@ -5,6 +5,7 @@
 //! - Create an EngineConfig of the engine (potentially auto-discovered) to execute
 //! - Connect it to an Input
 
+pub mod ingress;
 pub mod input;
 pub use input::http::HttpFrontend;
 
