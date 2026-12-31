@@ -21,7 +21,9 @@ APIs, or construct a private native engine to bypass this interface.
   configuration or an API. Do not add a second input for the same data.
 - Read and resolve a value only through `dynamo.common.ais_perf_model`. No
   other module calls the AISimulate loader, and that module imports it on
-  first use so that Dynamo imports without AISimulate.
+  first use so that Dynamo imports without AISimulate. The Planner core is the
+  exception: it must not depend on the rest of Dynamo, so it calls AISimulate
+  directly.
 - The loader's error texts belong to AISimulate. Tests check the exception
   type and the prefix Dynamo adds, not the text.
 - Old inputs keep working, with one deprecation warning, until the release
