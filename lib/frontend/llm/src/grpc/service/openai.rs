@@ -3,7 +3,6 @@
 
 use dynamo_runtime::protocols::annotated::AnnotationsProvider;
 use futures::{Stream, StreamExt, stream};
-use std::sync::Arc;
 
 use crate::entrypoint::ingress::{
     Annotated, Endpoint, EngineContextProvider, IngressClient, IngressLookupError,
@@ -15,8 +14,8 @@ use crate::grpc::service::dispatch_error_status;
 pub use crate::grpc::service::grpc_monitor_for_disconnects;
 use crate::http::service::metadata::extract_metadata_from_grpc;
 
-use super::kserve;
 use super::kserve::inference;
+pub use super::kserve::legacy_standalone::completion_response_stream;
 
 use dynamo_protocols::types::{CompletionFinishReason, CreateCompletionRequest, Prompt};
 
@@ -27,28 +26,6 @@ pub const ANNOTATION_REQUEST_ID: &str = "request_id";
 
 // [gluo NOTE] strip down version of lib/frontend/llm/src/http/service/openai.rs
 // dupliating it here as the original file has coupling with HTTP objects.
-
-/// OpenAI Completions Request Handler
-///
-/// This method will handle the incoming request for the `/v1/completions endpoint`. The endpoint is a "source"
-/// for an `OpenAICompletionsStreamingEngine` and will return a stream of
-/// responses which will be forward to the client.
-///
-/// Note: For all requests, streaming or non-streaming, we always call the engine with streaming enabled. For
-/// non-streaming requests, we will fold the stream into a single response as part of this handler.
-pub async fn completion_response_stream(
-    state: Arc<kserve::State>,
-    request: NvCreateCompletionRequest,
-    metadata: &MetadataMap,
-) -> Result<
-    (
-        impl Stream<Item = Annotated<NvCreateCompletionResponse>>,
-        ParsingOptions,
-    ),
-    Status,
-> {
-    completion_ingress_stream(state.inference(), request, metadata).await
-}
 
 pub(super) async fn completion_ingress_stream(
     ingress: IngressClient,

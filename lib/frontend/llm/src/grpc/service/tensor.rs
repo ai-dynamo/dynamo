@@ -17,7 +17,7 @@ use crate::grpc::service::dispatch_error_status;
 pub use crate::grpc::service::grpc_monitor_for_disconnects;
 use crate::http::service::metadata::extract_metadata_from_grpc;
 
-use super::kserve;
+pub use super::kserve::legacy_standalone::tensor_response_stream;
 
 use validator::Validate;
 
@@ -40,23 +40,6 @@ use inference::infer_parameter::ParameterChoice;
 pub struct ExtendedNvCreateTensorResponse {
     pub response: NvCreateTensorResponse,
     pub set_raw_output_contents: bool,
-}
-
-/// Tensor Request Handler
-///
-/// This method will handle the incoming request for model type tensor. The endpoint is a "source"
-/// for an `OpenAICompletionsStreamingEngine` and will return a stream of
-/// responses which will be forward to the client.
-///
-/// Note: For all requests, streaming or non-streaming, we always call the engine with streaming enabled. For
-/// non-streaming requests, we will fold the stream into a single response as part of this handler.
-pub async fn tensor_response_stream(
-    state: Arc<kserve::State>,
-    request: NvCreateTensorRequest,
-    streaming: bool,
-    metadata: &MetadataMap,
-) -> Result<impl Stream<Item = Annotated<NvCreateTensorResponse>>, Status> {
-    tensor_ingress_stream(state.inference(), request, streaming, metadata).await
 }
 
 pub(super) async fn tensor_ingress_stream(

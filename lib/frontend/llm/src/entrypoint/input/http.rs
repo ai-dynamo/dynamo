@@ -86,7 +86,7 @@ struct HttpInput {
 impl HttpInput {
     fn new(engine: &EngineConfig) -> Self {
         let model = engine.local_model();
-        let mut builder = service_v2::HttpService::builder().port(model.http_port());
+        let mut builder = HttpServiceConfigBuilder::default().port(model.http_port());
         if let Some(http_host) = model.http_host() {
             builder = builder.host(http_host);
         }

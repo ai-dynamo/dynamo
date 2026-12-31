@@ -103,6 +103,8 @@ pub struct IngressRequirements {
     pub model_name: IngressModelName,
     pub enable_rl_worker_discovery: bool,
     pub enable_chat_engine_factory: bool,
+    pub enable_graceful_shutdown: bool,
+    pub enable_frontend_load_publishing: bool,
 }
 
 impl IngressRequirements {
@@ -113,6 +115,8 @@ impl IngressRequirements {
             model_name: IngressModelName::Display,
             enable_rl_worker_discovery: true,
             enable_chat_engine_factory: true,
+            enable_graceful_shutdown: true,
+            enable_frontend_load_publishing: true,
         }
     }
 }
@@ -373,6 +377,12 @@ impl<T: IngressTransport> FrontendInput for Adapter<T> {
         if !requirements.enable_rl_worker_discovery {
             setup.disable_rl_worker_discovery();
         }
+        if !requirements.enable_graceful_shutdown {
+            setup.disable_graceful_shutdown();
+        }
+        if !requirements.enable_frontend_load_publishing {
+            setup.disable_frontend_load_publishing();
+        }
         let system_routes = self
             .system_listener
             .map_or(requirements.system_routes, |address| {
@@ -410,6 +420,8 @@ impl<T: IngressTransport> FrontendInput for Adapter<T> {
                 requirements: Arc::new(host.engine_requirements().clone()),
                 tls: host.tls_config(),
                 system_routes: host.take_system_routes().map(Arc::new),
+                request_template: host.request_template(),
+                in_process_model_name: host.in_process_model_name(),
             })
             .await
     }
@@ -422,6 +434,8 @@ pub struct IngressContext {
     requirements: Arc<EngineRequirements>,
     tls: Option<Arc<ServerConfig>>,
     system_routes: Option<Arc<SystemRoutes>>,
+    request_template: Option<RequestTemplate>,
+    in_process_model_name: Option<String>,
 }
 
 /// The host's embedded system routes, with their route documentation.
@@ -636,6 +650,20 @@ impl IngressClient {
     > {
         let (engine, options) = self.catalog.get_completions_engine_with_parsing(model)?;
         Ok((IngressEngine(engine), options))
+    }
+
+    /// Look up a chat engine by its exact catalog name.
+    pub fn chat_engine(
+        &self,
+        name: &str,
+    ) -> Result<
+        IngressEngine<NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse>,
+        IngressLookupError,
+    > {
+        self.catalog
+            .get_chat_completions_engine(name)
+            .map(IngressEngine)
+            .map_err(Into::into)
     }
 
     /// Resolve a chat model or alias and select an engine and its input policy.
@@ -1378,6 +1406,73 @@ impl std::fmt::Display for IngressStage {
 }
 
 impl IngressContext {
+    /// Registration name for an in-process engine, or none for discovered models.
+    pub fn in_process_model_name(&self) -> Option<&str> {
+        self.in_process_model_name.as_deref()
+    }
+
+    /// Request defaults from the host configuration, if supplied.
+    pub fn request_template(&self) -> Option<&RequestTemplate> {
+        self.request_template.as_ref()
+    }
+
+    /// Wait until a chat model has a servable engine, and return its name and
+    /// that engine. Host drain or shutdown cancels the wait.
+    ///
+    /// There is no limit on how long the first matching model takes to appear: a
+    /// worker can take many minutes to load. `servable_timeout` bounds only the
+    /// time a model is listed but not yet servable.
+    pub async fn wait_for_chat_model(
+        &self,
+        servable_timeout: Duration,
+    ) -> anyhow::Result<(
+        String,
+        IngressEngine<NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse>,
+    )> {
+        let mut model_changes = self.model_changes();
+        let drain = self.drain_signal();
+        // In a disaggregated deployment a model is listed before its prefill router
+        // is active, and that activation changes no catalog entry, so no change is
+        // signalled for it. Poll while waiting.
+        let poll_interval = Duration::from_millis(250);
+        let mut listed_since: Option<tokio::time::Instant> = None;
+
+        loop {
+            let catalog = self.frontend.catalog();
+            let listed = catalog.list_chat_completions_models();
+            // Return the engine from this lookup: the model can leave the catalog
+            // before the caller looks it up again.
+            if let Some(found) = listed.iter().find_map(|name| {
+                let engine = catalog.get_chat_completions_engine(name).ok()?;
+                Some((name.clone(), IngressEngine(engine)))
+            }) {
+                return Ok(found);
+            }
+            let now = tokio::time::Instant::now();
+            if !listed.is_empty() {
+                let since = *listed_since.get_or_insert(now);
+                if now.duration_since(since) >= servable_timeout {
+                    anyhow::bail!(
+                        "a model is listed but did not become servable within {servable_timeout:?}"
+                    );
+                }
+            } else {
+                listed_since = None;
+            }
+            tokio::select! {
+                changed = model_changes.changed() => {
+                    if !changed {
+                        anyhow::bail!("model catalog closed before a ready model appeared");
+                    }
+                }
+                _ = tokio::time::sleep(poll_interval) => {}
+                _ = drain.cancelled() => {
+                    anyhow::bail!("shut down before a ready model appeared");
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(core: &crate::frontend_input::FrontendCore) -> Self {
         Self {
@@ -1385,6 +1480,8 @@ impl IngressContext {
             requirements: Arc::new(EngineRequirements::standard()),
             tls: None,
             system_routes: None,
+            request_template: None,
+            in_process_model_name: None,
         }
     }
     pub fn client(&self) -> IngressClient {
@@ -1810,6 +1907,8 @@ mod tests {
             requirements: Arc::new([EngineKind::Completions].into_iter().collect()),
             tls: None,
             system_routes: None,
+            request_template: None,
+            in_process_model_name: None,
         };
         let admission = context.admit().unwrap();
         let controller = core.lifecycle_controller();
