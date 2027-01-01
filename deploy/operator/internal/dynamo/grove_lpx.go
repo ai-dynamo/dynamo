@@ -4,12 +4,14 @@
 package dynamo
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
 
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
 	grovecommon "github.com/ai-dynamo/grove/operator/api/common"
 	groveconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
@@ -33,31 +35,31 @@ func HasLPXCyborgPlacement(obj client.Object) bool {
 		obj.GetAnnotations()[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleCyborgWorker
 }
 
-// EvaluateLPXGroveReadiness evaluates every observed role and replica of one component group.
-// source is non-nil and admitted; groupName and componentNames identify one entry
-// from ComponentGroups. pcs and pcsg may be nil while materializing. The caller
-// verifies ownership and deletion state before passing pclqs.
-// Missing cliques are pending. Inputs remain read-only.
-func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphDeployment, groupName string, componentNames []string, pcs *grovev1alpha1.PodCliqueSet, pcsg *grovev1alpha1.PodCliqueScalingGroup, pclqs map[string]*grovev1alpha1.PodClique) GroveReadiness {
+// EvaluateLPXGroveReadiness returns runtime health and one scheduler receipt per expected Agent.
+// The caller supplies the owned Grove resources and unique live requests by Agent name.
+// A nil receipt keeps a missing, ambiguous or stale request pending.
+func EvaluateLPXGroveReadiness(
+	ctx context.Context, source *v1beta1.DynamoGraphDeployment, groupName string, componentNames []string,
+	pcs *grovev1alpha1.PodCliqueSet, pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup,
+	pclqs map[string]*grovev1alpha1.PodClique, byAgent map[string]*lpxv1alpha1.LPUPipelineRequest,
+) (GroveReadiness, []*lpxv1alpha1.LPUPipelineRequest) {
+	var receipts []*lpxv1alpha1.LPUPipelineRequest
 	component := source.GetComponentByName(groupName)
 	status := v1beta1.ComponentReplicaStatus{ComponentKind: v1beta1.ComponentKindPodCliqueScalingGroup}
 	// Draft instances are counted from their own complete Agent cliques.
 	statuses := make(map[string]v1beta1.ComponentReplicaStatus)
 	for _, name := range componentNames {
-		member := source.GetComponentByName(name)
-		if member.ComponentName != component.ComponentName {
-			statuses[member.ComponentName] = v1beta1.ComponentReplicaStatus{
-				ComponentKind: v1beta1.ComponentKindPodClique,
-			}
+		if name != groupName {
+			statuses[name] = v1beta1.ComponentReplicaStatus{ComponentKind: v1beta1.ComponentKindPodClique}
 		}
 	}
 	verifiedAvailable := int32(0)
 	completed := false
-	result := func(ready bool, message string) GroveReadiness {
+	result := func(ready bool, message string) (GroveReadiness, []*lpxv1alpha1.LPUPipelineRequest) {
 		if status.AvailableReplicas != nil {
 			status.AvailableReplicas = new(min(*status.AvailableReplicas, verifiedAvailable))
 		}
-		statuses[component.ComponentName] = status
+		statuses[groupName] = status
 		for name, memberStatus := range statuses {
 			memberStatus.RuntimeNamespace = source.Status.Components[name].RuntimeNamespace
 			if clique := grovePodCliqueSetCliqueForComponent(pcs, name); completed && clique != nil {
@@ -65,43 +67,36 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 			}
 			statuses[name] = memberStatus
 		}
-		return GroveReadiness{Ready: ready, Message: message, ComponentStatuses: statuses}
+		return GroveReadiness{Ready: ready, Message: message, ComponentStatuses: statuses}, receipts
 	}
-	pending := func(message string) GroveReadiness {
-		return result(false, message)
-	}
-	if pcs == nil {
-		return pending("Waiting for the exact LPX PodCliqueSet")
+
+	pcsg, templates := lpxGroupTemplates(pcs, pcsgs, groupName)
+	if pcsg == nil {
+		return result(false, "Waiting for the LPX scaling group")
 	}
 	hash := getAcceptedPCSRevisionHash(pcs)
-	if hash == nil {
-		return pending("Waiting for Grove to accept the LPX PodCliqueSet revision")
-	}
-	if pcsg == nil {
-		return pending("Waiting for the LPX scaling group")
-	}
-	status.ComponentNames = []string{pcsg.Name}
-	status.Replicas, status.UpdatedReplicas = pcsg.Status.Replicas, pcsg.Status.UpdatedReplicas
-	status.AvailableReplicas = new(pcsg.Status.AvailableReplicas)
-	if pcsg.Status.ObservedGeneration == nil || *pcsg.Status.ObservedGeneration != pcsg.Generation {
-		return pending("Waiting for the exact observed LPX scaling group")
-	}
-	status.ScheduledReplicas = new(pcsg.Status.ScheduledReplicas)
-	if pcsg.Status.CurrentPodCliqueSetGenerationHash == nil || *pcsg.Status.CurrentPodCliqueSetGenerationHash != *hash {
-		return pending("LPX scaling group has not applied the desired revision and capacity")
-	}
+	observed := ptr.Equal(pcsg.Status.ObservedGeneration, &pcsg.Generation)
+	current := observed && hash != nil && ptr.Equal(pcsg.Status.CurrentPodCliqueSetGenerationHash, hash)
+
 	// Count serving replicas even when a pending build blocks a change in capacity.
 	replicas := pcsg.Spec.Replicas
-	completed = pcsg.Status.Replicas == replicas && pcsg.Status.UpdatedReplicas == replicas
+	receipts = make([]*lpxv1alpha1.LPUPipelineRequest, 0, int(replicas)*len(templates))
+	completed = current && pcsg.Status.Replicas == replicas && pcsg.Status.UpdatedReplicas == replicas
 	conductor := component.ComponentRole(v1beta1.ComponentRoleLPXConductor)
 	unreadyMessage, capacityMessage := "", ""
 	for replica := range replicas {
-		replicaReady := true
-		for _, template := range pcs.Spec.Template.Cliques {
-			if !slices.Contains(pcsg.Spec.CliqueNames, template.Name) {
+		replicaReady := current
+		for _, template := range templates {
+			name := grovecommon.GeneratePodCliqueName(grovecommon.ResourceNameReplica{Name: pcsg.Name, Replica: int(replica)}, template.Name)
+
+			// Scheduler failures remain visible while Grove accepts a revision.
+			if template.Annotations[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleAgent {
+				receipts = append(receipts, agentPipelineRequest(byAgent[name], template, pcsg.Name, replica))
+			}
+			if !current {
 				continue
 			}
-			name := grovecommon.GeneratePodCliqueName(grovecommon.ResourceNameReplica{Name: pcsg.Name, Replica: int(replica)}, template.Name)
+
 			memberName := template.Labels[commonconsts.KubeLabelDynamoComponent]
 			draft, isDraft := statuses[memberName]
 
@@ -123,9 +118,7 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 				statuses[memberName] = draft
 			}
 			if !readiness.ready {
-				if unreadyMessage == "" {
-					unreadyMessage = readiness.reason
-				}
+				unreadyMessage = cmp.Or(unreadyMessage, readiness.reason)
 				replicaReady = false
 			}
 		}
@@ -133,19 +126,70 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 			verifiedAvailable++
 		}
 	}
-	if ptr.Deref(component.Replicas, replicas) != replicas {
-		return pending("LPX scaling group has not applied the desired revision and capacity")
+
+	if hash == nil {
+		return result(false, "Waiting for Grove to accept the LPX PodCliqueSet revision")
+	}
+	status.ComponentNames = []string{pcsg.Name}
+	status.Replicas, status.UpdatedReplicas = pcsg.Status.Replicas, pcsg.Status.UpdatedReplicas
+	status.AvailableReplicas = new(pcsg.Status.AvailableReplicas)
+	if !observed {
+		return result(false, "Waiting for the exact observed LPX scaling group")
+	}
+	status.ScheduledReplicas = new(pcsg.Status.ScheduledReplicas)
+	if !current || ptr.Deref(component.Replicas, replicas) != replicas {
+		return result(false, "LPX scaling group has not applied the desired revision and capacity")
 	}
 	if unreadyMessage != "" {
-		return pending(unreadyMessage)
+		return result(false, unreadyMessage)
 	}
 	if ready, message := pcsgStatusReady(pcsg, replicas); !ready {
-		return pending(message)
+		return result(false, message)
 	}
 	if capacityMessage == "" {
-		capacityMessage = draftCapacityMessage(source, groupName, componentNames, pcs, pcsg)
+		capacityMessage = draftCapacityMessage(source, groupName, componentNames, templates)
 	}
 	return result(capacityMessage == "", capacityMessage)
+}
+
+// The serving template identifies the published group even at zero replicas.
+// A missing group or an invalid replica count leaves the component pending.
+func lpxGroupTemplates(pcs *grovev1alpha1.PodCliqueSet, pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup, groupName string) (*grovev1alpha1.PodCliqueScalingGroup, []*grovev1alpha1.PodCliqueTemplateSpec) {
+	serving := grovePodCliqueSetCliqueForComponent(pcs, groupName)
+	if serving == nil {
+		return nil, nil
+	}
+	for _, group := range pcsgs {
+		if !slices.Contains(group.Spec.CliqueNames, serving.Name) || lpx.ValidateReplicas(group.Spec.Replicas) != nil {
+			continue
+		}
+		templates := make([]*grovev1alpha1.PodCliqueTemplateSpec, 0, len(group.Spec.CliqueNames))
+		for _, template := range pcs.Spec.Template.Cliques {
+			if slices.Contains(group.Spec.CliqueNames, template.Name) {
+				templates = append(templates, template)
+			}
+		}
+		return group, templates
+	}
+	return nil, nil
+}
+
+// A request can still refer to the same Agent after its build changes.
+func agentPipelineRequest(request *lpxv1alpha1.LPUPipelineRequest, template *grovev1alpha1.PodCliqueTemplateSpec, group string, replica int32) *lpxv1alpha1.LPUPipelineRequest {
+	if request == nil {
+		return nil
+	}
+	target := request.Spec.MaterializationTarget
+	ref := target.PodCliqueScalingGroupRef
+	workload := template.Annotations[lpx.WorkloadDigestAnnotation]
+	snapshot := template.Annotations[lpxv1alpha1.CompilerSnapshotDigestAnnotation]
+	if target.PodCliqueSetReplicaIndex != 0 || ref == nil || ref.Name != group || ref.ReplicaIndex != int64(replica) ||
+		request.Spec.NodeLocal.Model != template.Annotations[lpxv1alpha1.PodModelAnnotation] ||
+		workload == "" || request.Annotations[lpx.WorkloadDigestAnnotation] != workload ||
+		snapshot == "" || request.Annotations[lpxv1alpha1.CompilerSnapshotDigestAnnotation] != snapshot {
+		return nil
+	}
+	return request
 }
 
 // A healthy clique can still run at the previous width while a new build downloads.
@@ -165,16 +209,15 @@ func cyborgCapacityMessage(conductor *v1beta1.ComponentRoleSpec, template *grove
 }
 
 // Agent templates identify the published draft models even at zero scale.
-func draftCapacityMessage(source *v1beta1.DynamoGraphDeployment, groupName string, componentNames []string, pcs *grovev1alpha1.PodCliqueSet, pcsg *grovev1alpha1.PodCliqueScalingGroup) string {
+func draftCapacityMessage(source *v1beta1.DynamoGraphDeployment, groupName string, componentNames []string, templates []*grovev1alpha1.PodCliqueTemplateSpec) string {
 	for _, member := range componentNames {
 		if member == groupName {
 			continue
 		}
 		var agents int32
-		for _, template := range pcs.Spec.Template.Cliques {
+		for _, template := range templates {
 			if template.Labels[commonconsts.KubeLabelDynamoComponent] == member &&
-				template.Annotations[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleAgent &&
-				slices.Contains(pcsg.Spec.CliqueNames, template.Name) {
+				template.Annotations[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleAgent {
 				agents++
 			}
 		}

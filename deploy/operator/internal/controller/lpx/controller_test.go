@@ -3089,6 +3089,71 @@ func checkLPXReconcile(t *testing.T, r *graphReconciler, child *v1alpha1.LPXGrap
 	return result
 }
 
+func TestLPXReadinessMatchesAgent(t *testing.T) {
+	t.Log("Observe a healthy Agent and its bound request")
+	ctx := t.Context()
+	child, dgd, registry := newLPXTestDGD(t, lpx.PipelineSingle)
+	r, selected := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
+	pcs := findLPXTestPodCliqueSet(t, publishBoundLPX(t, r, child, dgd, selected))
+	groups, err := getPodCliqueScalingGroups(ctx, r.Client, pcs)
+	require.NoError(t, err)
+	cliques, err := getPodCliques(ctx, r.Client, pcs, groups)
+	require.NoError(t, err)
+	bound := getTestPipelineRequest(t, ctx, r, child.Namespace, selected.requests[0].Name)
+
+	t.Log("Check Agent identity and the immutable target of each scheduler decision")
+	renamed, wrongAgent, noAgent := bound.DeepCopy(), bound.DeepCopy(), bound.DeepCopy()
+	renamed.Name = "another-name"
+	wrongAgent.Spec.NodeLocal.AgentPodCliqueRef.Name = "another-agent"
+	noAgent.Spec.NodeLocal = nil
+	wrongModel, wrongSet := bound.DeepCopy(), bound.DeepCopy()
+	wrongModel.Spec.NodeLocal.Model = "other"
+	wrongSet.Spec.MaterializationTarget.PodCliqueSetReplicaIndex++
+	wrongGroup, wrongReplica := bound.DeepCopy(), bound.DeepCopy()
+	wrongGroup.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name = "other"
+	wrongReplica.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex++
+	failed := renamed.DeepCopy()
+	failed.Status.Phase = lpxv1alpha1.RequestPhaseUnsupported
+	stale, retiring := failed.DeepCopy(), failed.DeepCopy()
+	stale.Annotations[lpx.WorkloadDigestAnnotation] = "previous"
+	retiring.DeletionTimestamp = new(metav1.Now())
+
+	for _, tc := range []struct {
+		name             string
+		request, extra   *lpxv1alpha1.LPUPipelineRequest
+		graph, component string
+	}{
+		{"different request name", renamed, nil, "Ready", "Ready"},
+		{"wrong agent", wrongAgent, nil, "Pending", "Pending"},
+		{"missing nodeLocal", noAgent, nil, "Pending", "Pending"},
+		{"wrong model", wrongModel, nil, "Pending", "Pending"},
+		{"wrong set replica", wrongSet, nil, "Pending", "Pending"},
+		{"wrong group", wrongGroup, nil, "Pending", "Pending"},
+		{"wrong replica", wrongReplica, nil, "Pending", "Pending"},
+		{"old workload", stale, nil, "Pending", "Pending"},
+		{"duplicate", bound, failed, "Pending", "Pending"},
+		{"deleting", retiring, nil, "Pending", "Pending"},
+		{"retiring duplicate", bound, retiring, "Pending", "Ready"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests := map[string]*lpxv1alpha1.LPUPipelineRequest{tc.request.Name: tc.request}
+			if tc.extra != nil {
+				requests[tc.extra.Name] = tc.extra
+			}
+			observed := child.DeepCopy()
+			r.reconcileReadiness(t.Context(), observed, dgd, pcs, groups, cliques, requests)
+			require.Equal(t, tc.graph, meta.FindStatusCondition(observed.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
+			require.Equal(t, tc.component, meta.FindStatusCondition(observed.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition).Reason)
+		})
+	}
+
+	t.Log("A current scheduler failure stays visible before Grove accepts the revision")
+	pcs.Generation++
+	r.reconcileReadiness(ctx, child, dgd, pcs, groups, cliques, map[string]*lpxv1alpha1.LPUPipelineRequest{failed.Name: failed})
+	require.Equal(t, v1alpha1.LPXReadyReasonFailed, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
+	require.Equal(t, v1alpha1.LPXReadyReasonFailed, meta.FindStatusCondition(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition).Reason)
+}
+
 func TestModelExpressOutageObservesPublishedWorkload(t *testing.T) {
 	t.Log("Publish the workload before its first Pod is ready")
 	ctx := t.Context()

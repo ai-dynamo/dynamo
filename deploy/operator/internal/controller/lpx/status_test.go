@@ -186,13 +186,13 @@ func TestPipelineRequestReadyConditionGolden(t *testing.T) {
 			}
 			request := &lpxv1alpha1.LPUPipelineRequest{Generation: 7, Status: status.DeepCopy()}
 			before := request.DeepCopy()
-			requests := map[string]*lpxv1alpha1.LPUPipelineRequest{"observed": request}
+			requests := []*lpxv1alpha1.LPUPipelineRequest{request}
 			require.False(t, setPipelineRequestReadyCondition(&deployment.Status.Conditions, deployment.Generation, requests))
 			require.Len(t, deployment.Status.Conditions, 1)
 			conditions[string(status.Phase)] = *meta.FindStatusCondition(deployment.Status.Conditions, v1alpha1.LPXReadyCondition)
 
-			t.Log("A failure outranks missing receipts and repeated map observations stay stable")
-			requests["first-open"] = &lpxv1alpha1.LPUPipelineRequest{}
+			t.Log("A scheduler failure outranks an earlier missing receipt")
+			requests = []*lpxv1alpha1.LPUPipelineRequest{nil, request}
 			require.False(t, setPipelineRequestReadyCondition(&deployment.Status.Conditions, deployment.Generation, requests))
 			wantReason := v1alpha1.LPXReadyReasonPending
 			if status.Phase == lpxv1alpha1.RequestPhaseUnsupported || status.Phase == "future" {
@@ -200,10 +200,6 @@ func TestPipelineRequestReadyConditionGolden(t *testing.T) {
 			}
 			condition := *meta.FindStatusCondition(deployment.Status.Conditions, v1alpha1.LPXReadyCondition)
 			require.Equal(t, wantReason, condition.Reason)
-			for range 10 {
-				require.False(t, setPipelineRequestReadyCondition(&deployment.Status.Conditions, deployment.Generation, requests))
-				require.Equal(t, condition, *meta.FindStatusCondition(deployment.Status.Conditions, v1alpha1.LPXReadyCondition))
-			}
 			require.Equal(t, before, request)
 		})
 	}
@@ -238,7 +234,7 @@ func TestPipelineRequestReadyConditionRequiresCurrentReceipts(t *testing.T) {
 					Diagnostics: []lpxv1alpha1.StatusDiagnostic{{Detail: "Old diagnostic"}},
 				},
 			}
-			require.Equal(t, tc.allBound, setPipelineRequestReadyCondition(&child.Status.Conditions, child.Generation, map[string]*lpxv1alpha1.LPUPipelineRequest{"request": request}))
+			require.Equal(t, tc.allBound, setPipelineRequestReadyCondition(&child.Status.Conditions, child.Generation, []*lpxv1alpha1.LPUPipelineRequest{request}))
 			if tc.allBound {
 				require.Equal(t, before, &child.Status)
 			} else {

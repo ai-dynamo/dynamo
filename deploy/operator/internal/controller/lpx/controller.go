@@ -650,22 +650,33 @@ func (r *graphReconciler) reconcileReadiness(
 	pclqs map[string]*grovev1alpha1.PodClique,
 	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
 ) {
+	// Two live requests for one Agent cannot establish a unique scheduler receipt.
+	byAgent := make(map[string]*lpxv1alpha1.LPUPipelineRequest, len(requests))
+	for _, request := range requests {
+		if request.Spec.NodeLocal == nil || !request.DeletionTimestamp.IsZero() {
+			continue
+		}
+		agent := request.Spec.NodeLocal.AgentPodCliqueRef.Name
+		if _, duplicate := byAgent[agent]; duplicate {
+			request = nil
+		}
+		byAgent[agent] = request
+	}
+
 	members := lpx.ComponentGroups(dgd)
-	groups, receipts := publishedPipelineRequests(deployment, pcs, pcsgs, requests)
-	all := make(map[string]*lpxv1alpha1.LPUPipelineRequest)
+	all := make([]*lpxv1alpha1.LPUPipelineRequest, 0, len(requests))
 	readiness := dynamo.GroveReadiness{Ready: true}
 	deployment.Status.Components = make(map[string]v1alpha1.LPXComponentStatus)
 
 	for _, name := range slices.Sorted(maps.Keys(members)) {
-		group := groups[name]
-		observed := dynamo.EvaluateLPXGroveReadiness(ctx, dgd, name, members[name], pcs, pcsgs[group], pclqs)
+		observed, receipts := dynamo.EvaluateLPXGroveReadiness(ctx, dgd, name, members[name], pcs, pcsgs, pclqs, byAgent)
 		state := v1beta1.DGDStatePending
 		if observed.Ready {
 			state = v1beta1.DGDStateSuccessful
 		}
 		conditions := []metav1.Condition{readyCondition(deployment.Generation, state, observed.Message)}
-		setPipelineRequestReadyCondition(&conditions, deployment.Generation, receipts[group])
-		maps.Copy(all, receipts[group])
+		setPipelineRequestReadyCondition(&conditions, deployment.Generation, receipts)
+		all = append(all, receipts...)
 		for name, status := range observed.ComponentStatuses {
 			deployment.Status.Components[name] = v1alpha1.LPXComponentStatus{ComponentReplicaStatus: status, Conditions: conditions}
 		}

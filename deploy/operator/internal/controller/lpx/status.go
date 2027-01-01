@@ -8,7 +8,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -326,12 +325,11 @@ func readyCondition(generation int64, state v1beta1.DGDState, message string) me
 // setPipelineRequestReadyCondition reports the first current failure, otherwise the first
 // non-Bound request, and returns whether every desired request is Bound.
 // Absent receipts and stale receipts are still pending.
-func setPipelineRequestReadyCondition(conditions *[]metav1.Condition, generation int64, requests map[string]*lpxv1alpha1.LPUPipelineRequest) bool {
-	// Failures outrank pending receipts; stable name order keeps diagnostics consistent.
+func setPipelineRequestReadyCondition(conditions *[]metav1.Condition, generation int64, requests []*lpxv1alpha1.LPUPipelineRequest) bool {
+	// The Grove traversal supplies a stable order by group, replica and template.
 	allBound := true
 	var pending *lpxv1alpha1.LPUPipelineRequestStatus
-	for _, name := range slices.Sorted(maps.Keys(requests)) {
-		request := requests[name]
+	for _, request := range requests {
 		// Only receipts for the request's current generation can prove Bound or failure.
 		var status *lpxv1alpha1.LPUPipelineRequestStatus
 		if request != nil && request.Status != nil && request.Status.ObservedGeneration != nil && *request.Status.ObservedGeneration == request.Generation {
