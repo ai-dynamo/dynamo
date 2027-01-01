@@ -4071,6 +4071,62 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn unified_json_cutoff_only_bypasses_recovery_for_the_marked_choice() {
+        use dynamo_protocols::types::{FinishReason, Role};
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::unified_json_cutoff_only_bypasses_recovery_for_the_marked_choice"
+            ),
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "auto")],
+        ) {
+            return;
+        }
+        let mut options = ParsingOptions::new(Some("qwen3_coder".into()), Some("qwen3".into()));
+        options.structured_response = true;
+        options.json_answer = true;
+        let prefix = r#"{"draft":"plan</think>{}"#;
+        let deltas = [true, false]
+            .into_iter()
+            .enumerate()
+            .map(|(index, marked)| {
+                let mut delta = create_test_delta(
+                    index as u32,
+                    prefix,
+                    Some(Role::Assistant),
+                    Some(FinishReason::Length),
+                    None,
+                    None,
+                );
+                delta.data.as_mut().unwrap().immediate_json = marked;
+                delta
+            });
+        let result =
+            DeltaAggregator::apply_for_selected_unified_parser(stream::iter(deltas), options)
+                .await
+                .unwrap();
+        let choices = &result.inner.choices;
+        assert_eq!(choices.len(), 2);
+        for choice in choices {
+            assert_eq!(choice.finish_reason, Some(FinishReason::Length));
+            assert!(choice.message.tool_calls.is_none());
+        }
+        assert_eq!(
+            choices[0].message.content,
+            Some(ChatCompletionMessageContent::Text(prefix.into()))
+        );
+        assert!(choices[0].message.reasoning_content.is_none());
+        assert_eq!(
+            choices[1].message.content,
+            Some(ChatCompletionMessageContent::Text("{}".into()))
+        );
+        assert_eq!(
+            choices[1].message.reasoning_content.as_deref(),
+            Some(r#"{"draft":"plan"#)
+        );
+    }
+
     async fn truncated_json_is_preserved_per_choice() {
         use dynamo_protocols::types::{FinishReason, Role};
         let mut options = ParsingOptions::new(Some("hermes".into()), Some("qwen3".into()));

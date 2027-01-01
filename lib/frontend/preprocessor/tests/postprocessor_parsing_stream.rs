@@ -3600,6 +3600,36 @@ async fn response_format_qwen3_json_reasoning_then_close_preserves_channels_at_e
     }
 }
 
+/// Automatic selection uses the legacy parser with reasoning-only Qwen3.
+/// It keeps a JSON-shaped prefix in content even when a closing marker follows.
+#[tokio::test]
+async fn deferred_qwen3_json_object_auto_keeps_the_legacy_brace_bypass() {
+    if test_utils::run_isolated(
+        concat!(
+            module_path!(),
+            "::deferred_qwen3_json_object_auto_keeps_the_legacy_brace_bypass"
+        ),
+        &[(env_llm::DYN_PARSER_VERSION, "auto")],
+    ) {
+        return;
+    }
+    let preprocessor =
+        build_preprocessor_with_native_reasoning_gate(Some("qwen3"), None, Some(true));
+    let request = streaming_json_object_request(true);
+    let raw = r#"{"plan":"check"}</think>{"ok":true}"#;
+    let input = stream::iter(
+        [mock_content_chunk(raw), mock_final_chunk()]
+            .into_iter()
+            .map(Annotated::from_data),
+    );
+    let output = preprocessor
+        .postprocessor_parsing_stream(input, &request, true, false)
+        .unwrap();
+    let out = drain_stream(output).await;
+    assert!(out.reasoning.is_empty());
+    assert_eq!(out.content, raw);
+}
+
 /// With a deferred worker, the existing Qwen3 parser owns the boundary.
 /// An unfinished thought that starts like a JSON answer is ambiguous at EOF.
 #[tokio::test]

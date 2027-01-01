@@ -119,9 +119,12 @@ when tools are allowed.
 
 Keep normal parsing for a regex or structural tag. A forced tool name
 alone does not specify the guide. With unknown or deferred timing, the
-configured parser still selects the reasoning boundary. For example,
-the Qwen3 parser can treat an unfinished thought that starts with a
-brace as a JSON answer if the stream ends before the closing marker.
+configured parser still selects the reasoning boundary. With only a
+Qwen3 reasoning parser and a JSON object response format, automatic
+selection uses the legacy parser. A leading brace can cause the whole
+thought, closing marker and answer to appear in content. The v2 parser
+separates a complete thought at the marker. Without a marker it can
+also show a thought that starts with a brace as an answer.
 
 ## PRE.4 — `tool_choice` forcing guided JSON
 
