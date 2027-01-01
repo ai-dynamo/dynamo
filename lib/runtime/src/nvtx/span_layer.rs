@@ -462,6 +462,7 @@ mod tests {
             assert_eq!(rec.events(), [Ev::Start(0, "root".into(), rid_key("r1"))]);
             span.in_scope(|| ());
             span.in_scope(|| ());
+            assert_eq!(rec.ends(), 0, "entering/exiting must not end the range");
             drop(span);
             assert_eq!(
                 rec.events(),
@@ -606,26 +607,6 @@ mod tests {
                     "dynamo.request rid=r2".to_string(),
                     "dynamo.request rid=r3".to_string(),
                     "dynamo.request rid=r4".to_string(),
-                ]
-            );
-        });
-    }
-
-    #[test]
-    fn range_ends_exactly_once_on_close() {
-        with_layer(|rec| {
-            let span = info_span!("s", request_id = "r1");
-            assert_eq!(rec.ends(), 0);
-            let _guard = span.enter();
-            drop(_guard);
-            assert_eq!(rec.ends(), 0, "entering/exiting must not end the range");
-            drop(span);
-            assert_eq!(
-                rec.events(),
-                [
-                    Ev::Start(0, "s".into(), rid_key("r1")),
-                    Ev::Identity("dynamo.request rid=r1".into(), rid_key("r1")),
-                    Ev::End(0)
                 ]
             );
         });

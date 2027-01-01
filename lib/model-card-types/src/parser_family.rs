@@ -34,6 +34,9 @@ pub const NEMOTRON_V3_UNIFIED_FAMILY: &str = "nemotron_v3";
 /// The `mistral` parser name maps to it through [`DYNAMO_FAMILY_ALIASES`], and the unified
 /// parser rejects pre-v11 tokenizers at model setup.
 pub const MISTRAL_UNIFIED_FAMILY: &str = "mistral_4";
+/// Solar Open2: `<|think:start|>` reasoning, usually opened by the prompt, plus
+/// `<|tool_call:start|>` key/value tool calls.
+pub const SOLAR_OPEN2_UNIFIED_FAMILY: &str = "solar_open2";
 
 /// A family that borrows another family's tool grammar names the owner through its
 /// reasoning half: `qwen3_coder` + `nemotron_v3` is Nemotron, not Qwen3, because the

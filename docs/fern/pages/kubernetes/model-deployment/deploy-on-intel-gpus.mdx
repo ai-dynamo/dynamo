@@ -5,6 +5,10 @@ title: Deploy on Intel GPUs with DRA
 subtitle: Adapt a DynamoGraphDeployment for Intel GPUs by building an XPU runtime image and allocating devices with Kubernetes Dynamic Resource Allocation.
 ---
 
+import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
+
+<DeploymentPathSwitch />
+
 This tutorial adapts the aggregated vLLM deployment from [Deploy with DGD](deploy-with-dgd.md) to run on
 Intel GPUs. It focuses only on what changes for Intel XPU: cluster device support, the runtime image,
 and GPU allocation with Kubernetes Dynamic Resource Allocation (DRA).

@@ -18,6 +18,7 @@ Dynamo SGLang uses SGLang's native argument parser -- all SGLang engine argument
 | **Decode** *(default)* | Standard LLM inference (aggregated or disaggregated decode) |
 | **Prefill** | Disaggregated prefill phase (`--disaggregation-mode prefill`) |
 | **Embedding** | Text embedding models (`--embedding-worker`) |
+| **Rerank** | Cross-encoder reranking models (`--rerank-worker`) |
 | **Multimodal Encode** | Frontend-facing: vision encoding, embeddings generation (`--enable-multimodal --disaggregation-mode encode`) |
 | **Native Multimodal P/D** | Normal prefill/decode workers that pass raw media to SGLang (`--enable-multimodal --disaggregation-mode prefill/decode`) |
 | **Internal Multimodal Worker** | E/PD or E/P/D worker that consumes embeddings from a separate encode worker (`--enable-multimodal --dedicated-mm-encoder --disaggregation-mode pd/decode`) |
@@ -41,7 +42,7 @@ These arguments are added by Dynamo on top of SGLang's native arguments. For the
 | `--dyn-default-thinking-mode` | `DYN_DEFAULT_THINKING_MODE` | `None` | Deployment-level `enabled` or `disabled` [thinking default](../../../../../use-cases/tool-calling-and-reasoning/reasoning-parsing.mdx#deployment-level-thinking-default); explicit request controls take precedence |
 | `--custom-jinja-template` | `DYN_CUSTOM_JINJA_TEMPLATE` | `None` | Custom chat template path (incompatible with `--use-sglang-tokenizer`) |
 | `--embedding-worker` | `DYN_SGL_EMBEDDING_WORKER` | `false` | Run as embedding worker (also sets SGLang's `--is-embedding`) |
-| `--enable-multimodal` | `DYN_SGL_ENABLE_MULTIMODAL` | `false` | Allow [multimodal](multimodal.md) inputs on this worker |
+| `--enable-multimodal` | `DYN_SGL_ENABLE_MULTIMODAL` | `false` | Allow [multimodal](../multimodal.mdx) inputs on this worker |
 | `--dedicated-mm-encoder` | `DYN_SGL_DEDICATED_MM_ENCODER` | `false` | Select the internal encode-worker topology for multimodal PD/P/D workers |
 | `--frontend-decoding` | `DYN_SGL_FRONTEND_DECODING` | `false` | Decode images and supported videos in the Rust frontend and transfer pixels through NIXL. Use it on aggregated/native workers or the frontend-facing encode worker, not internal multimodal workers. |
 | `--image-diffusion-worker` | `DYN_SGL_IMAGE_DIFFUSION_WORKER` | `false` | Run as [image diffusion](../../../../../use-cases/diffusion/workflows/text-to-image.md#sglang) worker |
@@ -85,10 +86,18 @@ For details on the cancellation architecture, see [Request Cancellation](../../.
 SGLang workers use Dynamo's graceful shutdown mechanism. When a `SIGTERM` or `SIGINT` is received:
 
 1. **Discovery unregister**: The worker is removed from service discovery so no new requests are routed to it
-2. **Grace period**: In-flight requests are allowed to complete
-3. **Deferred handlers**: SGLang's internal signal handlers (captured during startup via monkey-patching `loop.add_signal_handler`) are invoked after the graceful period
+2. **Grace period**: In-flight requests can keep running for a bounded grace period (configurable via `DYN_GRACEFUL_SHUTDOWN_GRACE_PERIOD_SECS`, default 5s)
+3. **Deferred handlers**: SGLang's internal signal handlers (captured during startup via monkey-patching `loop.add_signal_handler`) are invoked after the grace period
 
-This ensures zero dropped requests during rolling updates or scale-down events.
+When the grace period ends, what happens to in-flight requests depends on the worker type:
+
+- **Decode, Prefill, Native Multimodal P/D, and LLM Diffusion**: unfinished generations stop, and those requests end with an engine-shutdown error.
+- **Internal Multimodal Prefill**: unfinished prefills stop, but the requests end with a generic error.
+- **Embedding, Rerank, Multimodal Encode, Internal Multimodal Worker, Image Diffusion, and Video Generation**: in-flight requests keep running until they finish, for up to `DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS` (default 900 seconds) or until Kubernetes kills the pod.
+
+The frontend can retry an interrupted request on another worker only when [request migration](../../../../../kubernetes/fault-tolerance/request-migration.md) is enabled (`--migration-limit` or `DYN_MIGRATION_LIMIT`, off by default) and the request is eligible for migration.
+
+For long generations, raise the grace period. The worker unregisters from discovery before the grace period starts and runs its shutdown and cleanup steps after it ends, so set the pod's `terminationGracePeriodSeconds` high enough to cover all of these, not only the grace period.
 
 For more details, see [Graceful Shutdown](../../../../../kubernetes/fault-tolerance/graceful-shutdown.md).
 
@@ -128,7 +137,7 @@ these metrics even when the recipe omits `--enable-forward-pass-metrics`. When m
 standalone recipe to an operator-managed worker, keep `--gateway-workers` and
 `--tokenizer-worker-num` at `1` (the default).
 
-For metric details, see [SGLang Observability](observability.md). For a visualization
+For metric details, see the SGLang tab of [Engine Observability](../observability.mdx). For a visualization
 walkthrough, see [Metrics and Dashboards](../../../../../cli/operations/observability.mdx#view-metrics-and-dashboards).
 
 ### KV Events
@@ -237,12 +246,12 @@ Dynamo parses and resolves the complete route list during worker startup. Startu
 ## See Also
 
 - **[Examples](../../../../../recipes/cli-templates/sglang.mdx)**: Local deployment launch scripts
-- **[Disaggregation](disaggregation.md)**: P/D architecture and KV transfer
+- **[Disaggregation](../disaggregation.mdx)**: P/D architecture and KV transfer
 - **Diffusion**: [image](../../../../../use-cases/diffusion/workflows/text-to-image.md), [video](../../../../../use-cases/diffusion/workflows/text-to-video.md), and [language](../../../../../use-cases/diffusion/workflows/text-to-text-llm-diffusion.md) diffusion models
 - **[Configuration and Tuning](../../router/configuration-and-tuning.md)**: KV-aware routing configuration
 
 
-## Experimental Worker Drain
+## Worker Drain
 
 **Experimental.** Manual drain currently supports standalone aggregated SGLang
 workers using the TCP response plane. Workers that share an engine across

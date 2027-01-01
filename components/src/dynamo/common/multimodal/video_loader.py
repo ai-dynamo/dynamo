@@ -30,10 +30,11 @@ from dynamo.common.http.url_validator import (
     describe_media_source,
     validate_media_url,
 )
+from dynamo.common.multimodal.codec_errors import MissingMediaDecoderError
 from dynamo.common.multimodal.codec_errors import (
-    MissingMediaDecoderError,
-    video_decoder_missing,
+    has_video_container as _has_video_container,
 )
+from dynamo.common.multimodal.codec_errors import video_decoder_missing
 from dynamo.common.multimodal.media_source import (
     is_local_media_url,
     read_local_media_bytes,
@@ -52,37 +53,6 @@ logger = logging.getLogger(__name__)
 
 # OpenCV's own video backend raises this when VideoCapture opens nothing.
 _FAILED_OPEN = "Could not open video stream"
-
-# MPEG-TS packets are 188 bytes. One leading 0x47 is the letter "G".
-_MPEG_TS_PACKET = 188
-
-# ASF Header Object GUID, little-endian. WMV and WMA use this container, and
-# the codec probe does not name their codecs.
-_ASF_HEADER = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"
-
-
-def _has_video_container(data: bytes) -> bool:
-    """A container signature, including codecs the probe does not name."""
-    if len(data) >= 8 and data[4:8] == b"ftyp":
-        return True
-    if data.startswith(b"\x1a\x45\xdf\xa3"):  # EBML: Matroska, WebM
-        return True
-    if len(data) >= 12 and data.startswith(b"RIFF") and data[8:12] == b"AVI ":
-        return True
-    if data.startswith(b"OggS"):
-        return True
-    if data.startswith(b"\x00\x00\x01\xba"):  # MPEG program stream
-        return True
-    if data.startswith(b"FLV\x01"):  # FLV version 1, including flv1
-        return True
-    if data.startswith(_ASF_HEADER):
-        return True
-    return (
-        len(data) >= _MPEG_TS_PACKET * 2 + 1
-        and data[0] == 0x47
-        and data[_MPEG_TS_PACKET] == 0x47
-        and data[_MPEG_TS_PACKET * 2] == 0x47
-    )
 
 
 def _is_non_video(content: bytes, codec: str | None) -> bool:
@@ -380,7 +350,7 @@ class VideoLoader:
             return_metadata=True,
         )
         if metadata is None:
-            raise ValueError("Decoded video metadata is required")
+            raise RuntimeError("Decoded video metadata is required")
 
         return np.ascontiguousarray(frames), self._normalize_frontend_metadata(
             metadata, len(frames)
@@ -400,17 +370,17 @@ class VideoLoader:
             source_duration = float(rust_metadata["source_duration"])
             sampled_timestamps = rust_metadata["sampled_timestamps"]
         except (KeyError, TypeError, ValueError) as exc:
-            raise ValueError(
+            raise RuntimeError(
                 "Decoded video metadata does not match the Dynamo frontend format"
             ) from exc
 
         if source_fps <= 0 or source_duration <= 0:
-            raise ValueError("Decoded video source fps and duration must be positive")
+            raise RuntimeError("Decoded video source fps and duration must be positive")
         if (
             not isinstance(sampled_timestamps, list)
             or len(sampled_timestamps) != frame_count
         ):
-            raise ValueError(
+            raise RuntimeError(
                 "Decoded video timestamp count must match the transferred frame count"
             )
 
@@ -452,7 +422,7 @@ class VideoLoader:
             if not isinstance(item, dict) or not (
                 URL_VARIANT_KEY in item or DECODED_VARIANT_KEY in item
             ):
-                raise ValueError(
+                raise RuntimeError(
                     f"Invalid video multimodal item at index {idx}. "
                     "Expected dict with 'Url' or 'Decoded' key."
                 )
@@ -461,7 +431,7 @@ class VideoLoader:
                 and DECODED_VARIANT_KEY in item
                 and not self._enable_frontend_decoding
             ):
-                raise ValueError(
+                raise RuntimeError(
                     "Received decoded video data but enable_frontend_decoding=False. "
                     "Enable frontend decoding to transfer decoded video frames via NIXL."
                 )

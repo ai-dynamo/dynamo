@@ -86,6 +86,7 @@ pub mod errors;
 mod http;
 mod kserve_grpc;
 mod llm;
+mod media;
 mod parsers;
 mod planner;
 mod prometheus_metrics;
@@ -388,6 +389,19 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ));
     }
 
+    // The engine plugins `--direct` frontends dial: the shipped ones first, so a catalog that
+    // reuses one of their names fails here instead of replacing it.
+    #[cfg(feature = "custom-engine")]
+    let engines = llm::entrypoint::linked_engine_plugins(dynamo_engine_catalog::register);
+    #[cfg(not(feature = "custom-engine"))]
+    let engines = llm::entrypoint::linked_engine_plugins(|_| Ok(()));
+    let engines = engines.map_err(PyRuntimeError::new_err)?;
+    if !dynamo_engine_plugins::install_engine_plugin_registry(engines) {
+        return Err(PyRuntimeError::new_err(
+            "engine plugin registry already installed",
+        ));
+    }
+
     // Size the runtime the bridge may build for itself.
     //
     // `DistributedRuntime::new` gives the bridge a configured runtime, but only when it gets
@@ -416,6 +430,8 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_function(wrap_pyfunction!(llm::kv::compute_block_hash_for_seq_py, m)?)?;
     m.add_function(wrap_pyfunction!(lora_name_to_id, m)?)?;
+    m.add_function(wrap_pyfunction!(media::b64decode, m)?)?;
+    m.add_function(wrap_pyfunction!(media::sha256_hex, m)?)?;
     m.add_function(wrap_pyfunction!(
         llm::preprocessor::_is_kimi_k3_prompt_hint,
         m
@@ -435,6 +451,7 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_slot_tracker, m)?)?;
     m.add_function(wrap_pyfunction!(run_select_service, m)?)?;
     m.add_function(wrap_pyfunction!(llm::entrypoint::make_engine, m)?)?;
+    m.add_function(wrap_pyfunction!(llm::replay::run_mocker_offline_replay, m)?)?;
     m.add_function(wrap_pyfunction!(llm::replay::run_mocker_trace_replay, m)?)?;
     m.add_function(wrap_pyfunction!(
         llm::replay::run_mocker_synthetic_trace_replay,
@@ -451,6 +468,7 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TransportType>()?;
     m.add_class::<AsyncResponseStream>()?;
     m.add_class::<PyAsyncRequestStream>()?;
+    m.add_class::<RuntimeConfigWatch>()?;
     m.add_class::<llm::entrypoint::EntrypointArgs>()?;
     m.add_class::<llm::frontend_routes::PyFrontendRoute>()?;
     m.add_class::<llm::frontend_routes::PyFrontendResponse>()?;
@@ -801,8 +819,12 @@ fn resolve_routing_image_token_id(model_id: &str, model_dir: &str) -> Option<u32
 ///
 /// For LoRA mode, both `lora_name` and `base_model_path` must be provided together.
 /// Providing only one of them will result in an error.
+///
+/// `indexer_identity` accepts optional `semantics` and `routing_scope` maps of
+/// non-empty strings. Each present dimension replaces its derived defaults;
+/// omitted dimensions preserve their defaults. Invalid maps fail registration.
 #[pyfunction]
-#[pyo3(signature = (model_input, model_type, endpoint, model_path, model_name=None, kv_cache_block_size=None, router_config=None, runtime_config=None, user_data=None, custom_template_path=None, media_decoder=None, media_fetcher=None, lora_name=None, base_model_path=None, worker_type=None, needs=None, self_host_metadata=None, *, tensor_model_config=None, ignore_weights=false, max_gpu_lora_count=None, model_aliases=None, skip_model_assets=false))]
+#[pyo3(signature = (model_input, model_type, endpoint, model_path, model_name=None, kv_cache_block_size=None, router_config=None, runtime_config=None, user_data=None, custom_template_path=None, media_decoder=None, media_fetcher=None, lora_name=None, base_model_path=None, worker_type=None, needs=None, self_host_metadata=None, *, tensor_model_config=None, ignore_weights=false, max_gpu_lora_count=None, model_aliases=None, skip_model_assets=false, indexer_identity=None))]
 #[allow(clippy::too_many_arguments)]
 fn register_model<'p>(
     py: Python<'p>,
@@ -828,6 +850,7 @@ fn register_model<'p>(
     max_gpu_lora_count: Option<u32>,
     model_aliases: Option<Vec<String>>,
     skip_model_assets: bool,
+    indexer_identity: Option<&Bound<'p, PyDict>>,
 ) -> PyResult<Bound<'p, PyAny>> {
     // Every worker registers with an explicit `worker_type`. Reject `None`
     // outright — a missing role would produce a card whose readiness math
@@ -875,6 +898,13 @@ fn register_model<'p>(
                 worker_type_unwrapped, model_type.inner
             )));
         }
+    }
+
+    let is_actions = model_type.inner.supports_actions();
+    if is_actions && !matches!(model_input, ModelInput::Text) {
+        return Err(PyValueError::new_err(
+            "register_model: ModelType.Actions requires ModelInput.Text (frames pass through opaque)",
+        ));
     }
 
     let model_input = match model_input {
@@ -948,6 +978,13 @@ fn register_model<'p>(
         })
         .transpose()?;
 
+    let indexer_identity: Option<dynamo_kv_indexer::host::IndexerIdentitySpec> = indexer_identity
+        .map(|dict| pythonize::depythonize(dict))
+        .transpose()
+        .map_err(|err| {
+            pyo3::exceptions::PyValueError::new_err(format!("Invalid indexer_identity: {err}"))
+        })?;
+
     let user_data_json = user_data
         .map(|dict| pythonize::depythonize(dict))
         .transpose()
@@ -1005,7 +1042,13 @@ fn register_model<'p>(
         // These model types handle model loading internally. External adapters can
         // opt into the same minimal card without resolving local or HF assets.
         // Ordinary audio registrations retain the builder's metadata and checksum.
-        if is_tensor_based || is_images || is_videos || is_realtime || skip_model_assets {
+        if is_tensor_based
+            || is_images
+            || is_videos
+            || is_realtime
+            || is_actions
+            || skip_model_assets
+        {
             let model_name = model_name.unwrap_or_else(|| source_path.clone());
             let mut card =
                 dynamo_model_card::model_card::ModelDeploymentCard::with_name_only(&model_name);
@@ -1027,15 +1070,13 @@ fn register_model<'p>(
             card.worker_type = worker_type_value;
             card.needs = needs_value.clone();
             card.user_data = user_data_json;
-            // The audio handler resolves aliases to the primary model name.
-            // Preserve the existing alias behavior for other minimal-card types.
-            if is_audios {
+            if is_audios || is_actions {
                 card.set_aliases(model_aliases);
             } else if !model_aliases.is_empty() {
                 tracing::warn!(
                     model_name = %model_name,
                     "Ignoring served-model-name aliases: not supported for \
-                     non-audio minimal model cards"
+                     this minimal model card"
                 );
             }
 
@@ -1048,6 +1089,7 @@ fn register_model<'p>(
             card.runtime_config = rc;
             card.tensor_model_config = tensor_model_config;
             card.router_config = explicit_router_config.clone();
+            card.indexer_identity = indexer_identity;
 
             // Register the Model Deployment Card via discovery interface
             register_model_card(&endpoint.inner, &card)
@@ -1082,6 +1124,7 @@ fn register_model<'p>(
             .model_aliases(model_aliases)
             .kv_cache_block_size(kv_cache_block_size)
             .router_config(explicit_router_config.clone())
+            .indexer_identity(indexer_identity)
             .runtime_config({
                 let mut rc = runtime_config.inner;
                 // The base worker registration carries the worker's LoRA slot capacity so the
@@ -1443,6 +1486,10 @@ impl ModelType {
     #[classattr]
     const Realtime: Self = ModelType {
         inner: dynamo_model_card::model_type::ModelType::Realtime,
+    };
+    #[classattr]
+    const Actions: Self = ModelType {
+        inner: dynamo_model_card::model_type::ModelType::Actions,
     };
     #[classattr]
     const Classify: Self = ModelType {
@@ -2342,6 +2389,18 @@ impl Client {
         })
     }
 
+    /// Watch the runtime config of each instance of this endpoint: an async
+    /// iterator of `{instance_id: ModelRuntimeConfig}` maps, one per change.
+    fn watch_runtime_configs(&self) -> RuntimeConfigWatch {
+        RuntimeConfigWatch {
+            state: Arc::new(RuntimeConfigWatchState {
+                endpoint: self.endpoint.clone(),
+                lifecycle: self.endpoint.drt().primary_token().child_token(),
+                watch: tokio::sync::OnceCell::new(),
+            }),
+        }
+    }
+
     /// Issue a request to the endpoint using the default routing strategy.
     #[pyo3(signature = (request, annotated=DEFAULT_ANNOTATED_SETTING, context=None))]
     fn generate<'p>(
@@ -2363,29 +2422,7 @@ impl Client {
         annotated: Option<bool>,
         context: Option<context::Context>,
     ) -> PyResult<Bound<'p, PyAny>> {
-        let request: rmpv::Value = pythonize::depythonize(&request.into_bound(py))?;
-        let request_ctx = create_request_context(request, &context);
-        let annotated = annotated.unwrap_or(false);
-
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
-        let client = self.router.clone();
-
-        crate::future_into_py(py, async move {
-            let stream = match context {
-                Some(context) => {
-                    // Always instrument with appropriate span (none if no trace context)
-                    let span = get_span_for_context(&context, "round_robin");
-                    client
-                        .round_robin(request_ctx)
-                        .instrument(span)
-                        .await
-                        .map_err(to_pyerr)?
-                }
-                _ => client.round_robin(request_ctx).await.map_err(to_pyerr)?,
-            };
-            tokio::spawn(process_stream(stream, tx));
-            Ok(AsyncResponseStream::new(rx, annotated))
-        })
+        self.route_request(py, request, annotated, context, ClientRoute::RoundRobin)
     }
 
     /// Send a request to a random endpoint.
@@ -2397,29 +2434,7 @@ impl Client {
         annotated: Option<bool>,
         context: Option<context::Context>,
     ) -> PyResult<Bound<'p, PyAny>> {
-        let request: rmpv::Value = pythonize::depythonize(&request.into_bound(py))?;
-        let request_ctx = create_request_context(request, &context);
-        let annotated = annotated.unwrap_or(false);
-
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
-        let client = self.router.clone();
-
-        crate::future_into_py(py, async move {
-            let stream = match context {
-                Some(context) => {
-                    // Always instrument with appropriate span (none if no trace context)
-                    let span = get_span_for_context(&context, "random");
-                    client
-                        .random(request_ctx)
-                        .instrument(span)
-                        .await
-                        .map_err(to_pyerr)?
-                }
-                _ => client.random(request_ctx).await.map_err(to_pyerr)?,
-            };
-            tokio::spawn(process_stream(stream, tx));
-            Ok(AsyncResponseStream::new(rx, annotated))
-        })
+        self.route_request(py, request, annotated, context, ClientRoute::Random)
     }
 
     /// Send a request using device-aware weighted routing.
@@ -2435,31 +2450,13 @@ impl Client {
         annotated: Option<bool>,
         context: Option<context::Context>,
     ) -> PyResult<Bound<'p, PyAny>> {
-        let request: rmpv::Value = pythonize::depythonize(&request.into_bound(py))?;
-        let request_ctx = create_request_context(request, &context);
-        let annotated = annotated.unwrap_or(false);
-
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
-        let client = self.router.clone();
-
-        crate::future_into_py(py, async move {
-            let stream = match context {
-                Some(context) => {
-                    let span = get_span_for_context(&context, "device_aware_weighted");
-                    client
-                        .device_aware_weighted(request_ctx)
-                        .instrument(span)
-                        .await
-                        .map_err(to_pyerr)?
-                }
-                _ => client
-                    .device_aware_weighted(request_ctx)
-                    .await
-                    .map_err(to_pyerr)?,
-            };
-            tokio::spawn(process_stream(stream, tx));
-            Ok(AsyncResponseStream::new(rx, annotated))
-        })
+        self.route_request(
+            py,
+            request,
+            annotated,
+            context,
+            ClientRoute::DeviceAwareWeighted,
+        )
     }
 
     /// Directly send a request to a specific endpoint.
@@ -2472,57 +2469,116 @@ impl Client {
         annotated: Option<bool>,
         context: Option<context::Context>,
     ) -> PyResult<Bound<'p, PyAny>> {
+        self.route_request(
+            py,
+            request,
+            annotated,
+            context,
+            ClientRoute::Direct(instance_id),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ClientRoute {
+    RoundRobin,
+    Random,
+    DeviceAwareWeighted,
+    /// The destination instance, which the client span also records.
+    Direct(u64),
+}
+
+impl ClientRoute {
+    fn span(self, context: &context::Context) -> tracing::Span {
+        match self {
+            Self::RoundRobin => get_span_for_context(context, "round_robin"),
+            Self::Random => get_span_for_context(context, "random"),
+            Self::DeviceAwareWeighted => get_span_for_context(context, "device_aware_weighted"),
+            Self::Direct(instance_id) => {
+                get_span_for_direct_context(context, "direct", &instance_id.to_string())
+            }
+        }
+    }
+
+    async fn dispatch(
+        self,
+        router: &rs::pipeline::PushRouter<rmpv::Value, RsAnnotated<rmpv::Value>>,
+        request: SingleIn<rmpv::Value>,
+    ) -> anyhow::Result<ManyOut<RsAnnotated<rmpv::Value>>> {
+        match self {
+            Self::RoundRobin => router.round_robin(request).await,
+            Self::Random => router.random(request).await,
+            Self::DeviceAwareWeighted => router.device_aware_weighted(request).await,
+            Self::Direct(instance_id) => router.direct(request, instance_id).await,
+        }
+    }
+}
+
+impl Client {
+    // The request converts before the future is created, so a conversion error raises
+    // at the call rather than at the await.
+    fn route_request<'p>(
+        &self,
+        py: Python<'p>,
+        request: Py<PyAny>,
+        annotated: Option<bool>,
+        context: Option<context::Context>,
+        route: ClientRoute,
+    ) -> PyResult<Bound<'p, PyAny>> {
         let request: rmpv::Value = pythonize::depythonize(&request.into_bound(py))?;
         let request_ctx = create_request_context(request, &context);
         let annotated = annotated.unwrap_or(false);
 
-        let (tx, rx) = tokio::sync::mpsc::channel(32);
         let client = self.router.clone();
 
         crate::future_into_py(py, async move {
             let stream = match context {
+                // Always instrument with appropriate span (none if no trace context)
                 Some(context) => {
-                    // Always instrument with appropriate span (none if no trace context)
-                    let span =
-                        get_span_for_direct_context(&context, "direct", &instance_id.to_string());
-                    client
-                        .direct(request_ctx, instance_id)
-                        .instrument(span)
+                    route
+                        .dispatch(&client, request_ctx)
+                        .instrument(route.span(&context))
                         .await
-                        .map_err(to_pyerr)?
                 }
-                _ => client
-                    .direct(request_ctx, instance_id)
-                    .await
-                    .map_err(to_pyerr)?,
-            };
-
+                None => route.dispatch(&client, request_ctx).await,
+            }
+            .map_err(to_pyerr)?;
+            let (tx, rx) = tokio::sync::mpsc::channel(32);
             tokio::spawn(process_stream(stream, tx));
-
             Ok(AsyncResponseStream::new(rx, annotated))
         })
     }
+}
+
+pub(crate) async fn pump_responses<T, F>(
+    mut stream: EngineStream<RsAnnotated<T>>,
+    tx: tokio::sync::mpsc::Sender<RsAnnotated<PendingPy>>,
+    mut on_item: F,
+) -> Result<(), ()>
+where
+    T: Into<PendingPy>,
+    F: FnMut(&mut RsAnnotated<T>),
+{
+    while let Some(mut response) = stream.next().await {
+        on_item(&mut response);
+        let annotated = response.map_data(|data| Ok(data.into()));
+        let is_error = annotated.is_error();
+
+        tx.send(annotated).await.map_err(|_| ())?;
+
+        if is_error {
+            break;
+        }
+    }
+    Ok(())
 }
 
 async fn process_stream(
     stream: EngineStream<RsAnnotated<rmpv::Value>>,
     tx: tokio::sync::mpsc::Sender<RsAnnotated<PendingPy>>,
 ) {
-    let mut stream = stream;
-    while let Some(response) = stream.next().await {
-        let is_error = response.is_error();
-
-        if let Err(e) = tx
-            .send(response.map_data(|data| Ok(PendingPy::Value(data))))
-            .await
-        {
-            tracing::error!("Failed to send response: {:?}", e);
-            break;
-        }
-
-        if is_error {
-            break;
-        }
+    if pump_responses(stream, tx, |_| {}).await.is_err() {
+        tracing::debug!(receiver_closed = true, "Stopped sending responses");
     }
 }
 
@@ -2536,6 +2592,18 @@ async fn process_stream(
 pub(crate) enum PendingPy {
     Value(rmpv::Value),
     EngineOutput(LLMEngineOutput),
+}
+
+impl From<rmpv::Value> for PendingPy {
+    fn from(value: rmpv::Value) -> Self {
+        Self::Value(value)
+    }
+}
+
+impl From<LLMEngineOutput> for PendingPy {
+    fn from(output: LLMEngineOutput) -> Self {
+        Self::EngineOutput(output)
+    }
 }
 
 impl<'py> IntoPyObject<'py> for PendingPy {
@@ -2701,6 +2769,78 @@ impl PyAsyncRequestStream {
                 Some(pyobj) => Ok(pyobj),
                 None => Err(PyStopAsyncIteration::new_err("Request stream exhausted")),
             }
+        })
+    }
+}
+
+/// The async iterator `Client.watch_runtime_configs()` returns. It reads
+/// `runtime_config_watch`, the watch the router reads, and yields its map each
+/// time the map changes. The watch starts on the first `__anext__` and stops
+/// when the runtime shuts down, or once this object and every pending
+/// `__anext__` are gone.
+#[pyclass]
+pub(crate) struct RuntimeConfigWatch {
+    state: Arc<RuntimeConfigWatchState>,
+}
+
+struct RuntimeConfigWatchState {
+    endpoint: rs::component::Endpoint,
+    /// Bounds the watch's background tasks; cancelled on drop.
+    lifecycle: rs::CancellationToken,
+    watch: tokio::sync::OnceCell<Mutex<dynamo_state_sync::runtime_configs::RuntimeConfigWatch>>,
+}
+
+impl Drop for RuntimeConfigWatchState {
+    fn drop(&mut self) {
+        self.lifecycle.cancel();
+    }
+}
+
+#[pymethods]
+impl RuntimeConfigWatch {
+    /// Required by the `AsyncIterator` protocol.
+    #[pyo3(name = "__aiter__")]
+    fn aiter(slf: PyRef<Self>, py: Python) -> PyResult<Py<PyAny>> {
+        slf.into_py_any(py)
+    }
+
+    /// Required by the `AsyncIterator` protocol. Resolves to the next map once
+    /// it differs from the last one returned, or raises `StopAsyncIteration`
+    /// when the watch has stopped.
+    #[pyo3(name = "__anext__")]
+    fn next<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        let state = self.state.clone();
+        crate::future_into_py(py, async move {
+            let watch = state
+                .watch
+                .get_or_try_init(|| async {
+                    dynamo_state_sync::runtime_configs::runtime_config_watch(
+                        &state.endpoint,
+                        state.lifecycle.clone(),
+                    )
+                    .await
+                    .map(Mutex::new)
+                })
+                .await
+                .map_err(to_pyerr)?;
+            let mut watch = watch.lock().await;
+            if watch.changed().await.is_err() {
+                return Err(PyStopAsyncIteration::new_err(
+                    "Runtime config watch stopped",
+                ));
+            }
+            Ok(watch
+                .borrow_and_update()
+                .iter()
+                .map(|(instance_id, config)| {
+                    (
+                        *instance_id,
+                        ModelRuntimeConfig {
+                            inner: config.clone(),
+                        },
+                    )
+                })
+                .collect::<std::collections::HashMap<_, _>>())
         })
     }
 }

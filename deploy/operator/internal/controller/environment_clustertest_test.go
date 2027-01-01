@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	api "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	common "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
@@ -23,6 +24,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -141,23 +143,38 @@ func testClusterEnvironment(t *testing.T) {
 			requireEnvironmentWorkloads(t, before, unchanged, false)
 
 			t.Log("Swap only the authored frontend or standalone env order, without changing worker intent")
-			require.NoError(t, env.Client().Get(t.Context(), client.ObjectKeyFromObject(root), root))
+			key := client.ObjectKeyFromObject(root)
 			if graph {
-				components, _, err := unstructured.NestedSlice(root.Object, "spec", "components")
-				require.NoError(t, err)
-				frontend := components[0].(map[string]any)
-				containers, _, err := unstructured.NestedSlice(frontend, "podTemplate", "spec", "containers")
-				require.NoError(t, err)
-				swapEnvironmentEntries(t, containers)
-				require.NoError(t, unstructured.SetNestedSlice(frontend, containers, "podTemplate", "spec", "containers"))
-				require.NoError(t, unstructured.SetNestedSlice(root.Object, components, "spec", "components"))
+				require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+					dgd := &api.DynamoGraphDeployment{}
+					if err := env.Client().Get(t.Context(), key, dgd); err != nil {
+						return err
+					}
+
+					container := &dgd.GetComponentByName("frontend").PodTemplate.Spec.Containers[0]
+					require.Equal(t, "main", container.Name)
+					require.GreaterOrEqual(t, len(container.Env), 2)
+					require.Equal(t, "B", container.Env[0].Name)
+					require.Equal(t, "A", container.Env[1].Name)
+					container.Env[0], container.Env[1] = container.Env[1], container.Env[0]
+					return env.Client().Update(t.Context(), dgd)
+				}))
 			} else {
-				containers, _, err := unstructured.NestedSlice(root.Object, "spec", "podTemplate", "spec", "containers")
-				require.NoError(t, err)
-				swapEnvironmentEntries(t, containers)
-				require.NoError(t, unstructured.SetNestedSlice(root.Object, containers, "spec", "podTemplate", "spec", "containers"))
+				require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+					dcd := &api.DynamoComponentDeployment{}
+					if err := env.Client().Get(t.Context(), key, dcd); err != nil {
+						return err
+					}
+
+					container := &dcd.Spec.PodTemplate.Spec.Containers[0]
+					require.Equal(t, "main", container.Name)
+					require.GreaterOrEqual(t, len(container.Env), 2)
+					require.Equal(t, "B", container.Env[0].Name)
+					require.Equal(t, "A", container.Env[1].Name)
+					container.Env[0], container.Env[1] = container.Env[1], container.Env[0]
+					return env.Client().Update(t.Context(), dcd)
+				}))
 			}
-			require.NoError(t, env.Client().Update(t.Context(), root))
 			if ordered {
 				want[0], want[1] = want[1], want[0]
 			}

@@ -12,8 +12,8 @@ pub mod lora;
 mod model;
 pub use model::Model;
 pub use model::{
-    ChatEngineSelection, GenerateEngineSelection, SystemOneExecutionSelection,
-    SystemOneSelectionError,
+    ChatEngineSelection, DecisionEngine, GenerateEngineSelection, ModelReadiness,
+    SystemOneExecutionSelection, SystemOneSelectionError, WorkerSetReadiness,
 };
 
 mod model_manager;
@@ -41,9 +41,10 @@ pub use watcher::{ModelUpdate, ModelWatcher};
 
 pub mod chat_input;
 pub mod engines;
+pub mod experimental;
 pub mod shared_cache;
 pub mod types;
 
 #[cfg(test)]
-#[path = "../../../runtime/src/test_utils.rs"]
+#[path = "../../../transports/src/test_utils.rs"]
 mod test_utils;

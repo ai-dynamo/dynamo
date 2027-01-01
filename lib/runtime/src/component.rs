@@ -29,31 +29,16 @@
 //!
 //! TODO: Top-level Overview of Endpoints/Functions
 
-use std::fmt;
-
-use crate::{
-    config::HealthStatus,
-    distributed::RequestPlaneMode,
-    metrics::{MetricsHierarchy, MetricsRegistry, prometheus_names},
-    service::ServiceClient,
-    service::ServiceSet,
-};
+use crate::metrics::{MetricsHierarchy, MetricsRegistry};
 
 use super::{DistributedRuntime, Runtime, traits::*, transports::nats::Slug, utils::Duration};
 
-use crate::pipeline::network::{
-    PushWorkHandler, RequestPlanePayloadCodec, ingress::push_endpoint::PushEndpoint,
-};
 use crate::protocols::EndpointId;
-use async_nats::{
-    rustls::quic,
-    service::{Service, ServiceExt},
-};
+use async_nats::service::Service;
 use dashmap::DashMap;
 use derive_builder::Builder;
-use derive_getters::Getters;
 use educe::Educe;
-use serde::{Deserialize, Serialize};
+
 use std::{
     collections::HashMap,
     hash::Hash,
@@ -71,39 +56,10 @@ pub mod service;
 
 pub(crate) use client::EndpointDiscoverySource;
 pub(crate) use client::RoutingInstances;
-pub use client::{Client, RoutingInstanceCounts};
+pub use client::{Client, DeviceTypes, RoutingInstanceCounts};
 pub use endpoint::{StartedEndpoint, build_transport_type};
 
-#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum TransportType {
-    #[serde(rename = "nats_tcp")]
-    Nats(String),
-    Tcp(String),
-    /// An engine this process dials itself, through the dispatch registered
-    /// with [`DistributedRuntime::register_direct_dispatch`](crate::DistributedRuntime::register_direct_dispatch);
-    /// no request-plane server exists for it. The address is the engine's URL;
-    /// the engine's own protocol (gRPC, HTTP, ...) is the dispatch's concern.
-    Direct(String),
-}
-
-impl TransportType {
-    pub fn address(&self) -> &str {
-        match self {
-            TransportType::Nats(address)
-            | TransportType::Tcp(address)
-            | TransportType::Direct(address) => address,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq, Hash)]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceType {
-    Cpu,
-    Cuda,
-}
-
+pub use dynamo_planes::request::{DeviceType, Instance, TransportType};
 #[derive(Default)]
 pub struct RegistryInner {
     pub(crate) services: HashMap<String, Service>,
@@ -112,68 +68,6 @@ pub struct RegistryInner {
 #[derive(Clone)]
 pub struct Registry {
     pub(crate) inner: Arc<tokio::sync::Mutex<RegistryInner>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct Instance {
-    pub component: String,
-    pub endpoint: String,
-    pub namespace: String,
-    pub instance_id: u64,
-    pub transport: TransportType,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_type: Option<DeviceType>,
-    /// Payload codec accepted by this worker's request-plane endpoint.
-    /// Missing metadata identifies a legacy JSON-only worker.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub request_plane_codec: Option<RequestPlanePayloadCodec>,
-}
-
-impl Instance {
-    pub fn id(&self) -> u64 {
-        self.instance_id
-    }
-
-    pub fn endpoint_id(&self) -> EndpointId {
-        EndpointId {
-            namespace: self.namespace.clone(),
-            component: self.component.clone(),
-            name: self.endpoint.clone(),
-        }
-    }
-
-    pub fn endpoint_instance_id(&self) -> crate::discovery::EndpointInstanceId {
-        crate::discovery::EndpointInstanceId {
-            namespace: self.namespace.clone(),
-            component: self.component.clone(),
-            endpoint: self.endpoint.clone(),
-            instance_id: self.instance_id,
-        }
-    }
-}
-
-impl fmt::Display for Instance {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}/{}/{}/{}",
-            self.namespace, self.component, self.endpoint, self.instance_id
-        )
-    }
-}
-
-/// Sort by string name
-impl std::cmp::Ord for Instance {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.to_string().cmp(&other.to_string())
-    }
-}
-
-impl PartialOrd for Instance {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        // Since Ord is fully implemented, the comparison is always total.
-        Some(self.cmp(other))
-    }
 }
 
 /// A [Component] a discoverable entity in the distributed runtime.
@@ -289,7 +183,6 @@ impl Component {
         let endpoint = Endpoint {
             component: self.clone(),
             name: endpoint.into(),
-            labels: Vec::new(),
             metrics_registry: crate::MetricsRegistry::new(),
             inflight_requests: Arc::new(OnceLock::new()),
             track_response_completion: false,
@@ -376,9 +269,6 @@ pub struct Endpoint {
     // todo - restrict alphabet
     /// Endpoint name
     name: String,
-
-    /// Additional labels for metrics
-    labels: Vec<(String, String)>,
 
     /// This hierarchy's own metrics registry
     metrics_registry: crate::MetricsRegistry,
@@ -526,10 +416,6 @@ pub struct Namespace {
 
     #[builder(default = "None")]
     parent: Option<Arc<Namespace>>,
-
-    /// Additional labels for metrics
-    #[builder(default = "Vec::new()")]
-    labels: Vec<(String, String)>,
 
     /// This hierarchy's own metrics registry
     #[builder(default = "crate::MetricsRegistry::new()")]

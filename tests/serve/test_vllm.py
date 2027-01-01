@@ -5,7 +5,6 @@ import dataclasses
 import logging
 import os
 import platform
-import random
 from dataclasses import dataclass, field
 
 import pytest
@@ -60,17 +59,6 @@ logger = logging.getLogger(__name__)
 def _is_aarch64() -> bool:
     arch = os.environ.get("TARGETARCH") or os.environ.get("ARCH") or platform.machine()
     return arch in ("aarch64", "arm64")
-
-
-def _xfail_lmcache_upstream_container():
-    return pytest.mark.xfail(
-        _is_aarch64(),
-        reason=(
-            "LMCache is provided by the upstream vLLM image, and LMCache "
-            "does not publish aarch64 wheels yet."
-        ),
-        strict=False,
-    )
 
 
 @dataclass
@@ -322,57 +310,6 @@ vllm_configs = {
             ),
         ],
     ),
-    "aggregated_lmcache": VLLMConfig(
-        name="aggregated_lmcache",
-        directory=vllm_dir,
-        script_name="agg_lmcache.sh",
-        marks=[
-            pytest.mark.core,
-            pytest.mark.lmcache,
-            _xfail_lmcache_upstream_container(),
-            pytest.mark.gpu_1,
-            pytest.mark.profiled_vram_gib(3.8),  # actual profiled peak with kv-bytes
-            pytest.mark.requested_vllm_kv_cache_bytes(
-                1_119_388_000
-            ),  # KV cache cap (2x safety over min=559_693_824)
-            pytest.mark.timeout(600),  # 3x ~200s under new scheduler (3d1554f)
-            pytest.mark.pre_merge,
-        ],
-        model="Qwen/Qwen3-0.6B",
-        request_payloads=[
-            chat_payload_default(),
-            completion_payload_default(),
-            metric_payload_default(min_num_requests=6, backend="vllm"),
-            metric_payload_default(min_num_requests=6, backend="lmcache"),
-        ],
-    ),
-    "aggregated_lmcache_multiproc": VLLMConfig(
-        name="aggregated_lmcache_multiproc",
-        directory=vllm_dir,
-        script_name="agg_lmcache_multiproc.sh",
-        marks=[
-            pytest.mark.core,
-            pytest.mark.lmcache,
-            _xfail_lmcache_upstream_container(),
-            pytest.mark.gpu_1,
-            pytest.mark.profiled_vram_gib(3.8),  # actual profiled peak with kv-bytes
-            pytest.mark.requested_vllm_kv_cache_bytes(
-                1_119_388_000
-            ),  # KV cache cap (2x safety over min=559_693_824)
-            pytest.mark.timeout(600),  # 3x ~199s multiproc, new scheduler (3d1554f)
-            pytest.mark.pre_merge,
-        ],
-        model="Qwen/Qwen3-0.6B",
-        env={
-            "PROMETHEUS_MULTIPROC_DIR": f"/tmp/prometheus_multiproc_test_{os.getpid()}_{random.randint(0, 10000)}"
-        },
-        request_payloads=[
-            chat_payload_default(),
-            completion_payload_default(),
-            metric_payload_default(min_num_requests=6, backend="vllm"),
-            metric_payload_default(min_num_requests=6, backend="lmcache"),
-        ],
-    ),
     "aggregated_lmcache_mp": VLLMConfig(
         name="aggregated_lmcache_mp",
         directory=vllm_dir,
@@ -381,10 +318,9 @@ vllm_configs = {
             pytest.mark.core,
             pytest.mark.lmcache,
             pytest.mark.gpu_1,
-            pytest.mark.profiled_vram_gib(3.8),
-            pytest.mark.requested_vllm_kv_cache_bytes(
-                1_119_388_000
-            ),  # KV cache cap (2x safety over min=559_693_824)
+            # No profiled_vram_gib: the parallel GPU stage requires a
+            # requested_vllm_kv_cache_bytes cap, and LMCacheMPConnector rejects
+            # --kv-cache-memory-bytes. So this test runs in the sequential stage.
             pytest.mark.timeout(640),  # 3x ~213s under new scheduler (3d1554f)
             pytest.mark.pre_merge,
         ],

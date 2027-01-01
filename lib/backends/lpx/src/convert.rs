@@ -35,17 +35,20 @@ pub(crate) fn build_generate_request(
     request_id: &str,
     engine: &DiscoveredEngine,
 ) -> Result<pb::GenerateRequest, DynamoError> {
+    let cache_salt = cache_salt(request, engine)?;
     validate_request(request)?;
 
     let sampling = &request.sampling_options;
     let stop = &request.stop_conditions;
-    let kv = match request.prefill_result.as_ref() {
-        Some(prefill) => Some(pb::KvOptions {
-            session: Some(handoff::decode_session(prefill)?),
-            ..Default::default()
-        }),
+    let session = match request.prefill_result.as_ref() {
+        Some(prefill) => Some(handoff::decode_session(prefill)?),
         None => None,
     };
+    let kv = (session.is_some() || cache_salt.is_some()).then(|| pb::KvOptions {
+        session,
+        cache_salt,
+        ..Default::default()
+    });
 
     Ok(pb::GenerateRequest {
         request_id: request_id.to_string(),
@@ -95,18 +98,20 @@ pub(crate) fn build_generate_request(
 /// Builds a minimal one-token Generate that releases the staged KV of a decode
 /// leg that is rejected or already cancelled.
 pub(crate) fn build_handoff_cleanup_request(
-    token_ids: &[u32],
+    request: &PreprocessedRequest,
     prefill: &PrefillResult,
     request_id: &str,
+    engine: &DiscoveredEngine,
 ) -> Result<pb::GenerateRequest, DynamoError> {
-    if token_ids.is_empty() {
+    let cache_salt = cache_salt(request, engine)?;
+    if request.token_ids.is_empty() {
         return Err(invalid_argument("token_ids must not be empty"));
     }
     let session = handoff::decode_session(prefill)?;
     Ok(pb::GenerateRequest {
         request_id: request_id.to_string(),
         input: Some(pb::generate_request::Input::TokenIds(pb::TokenIds {
-            ids: token_ids.to_vec(),
+            ids: request.token_ids.as_ref().clone(),
         })),
         sampling: Some(pb::SamplingParams {
             num_sequences: Some(1),
@@ -118,6 +123,7 @@ pub(crate) fn build_handoff_cleanup_request(
         }),
         kv: Some(pb::KvOptions {
             session: Some(session),
+            cache_salt,
             ..Default::default()
         }),
         ..Default::default()
@@ -192,6 +198,34 @@ fn stop_conditions(request: &PreprocessedRequest) -> Vec<pb::StopCondition> {
         .collect()
 }
 
+fn cache_salt(
+    request: &PreprocessedRequest,
+    engine: &DiscoveredEngine,
+) -> Result<Option<String>, DynamoError> {
+    let namespace = request
+        .routing
+        .as_ref()
+        .and_then(|routing| routing.cache_namespace.as_deref())
+        .filter(|namespace| !namespace.is_empty());
+    if let Some(extra) = &request.extra_args
+        && let Some(salt) = extra.get("nvext").and_then(|nvext| nvext.get("cache_salt"))
+        && !(salt.is_null() || salt == "")
+        && (namespace.is_none() || salt.as_str() != namespace)
+    {
+        return Err(invalid_argument(
+            "extra_args.nvext.cache_salt must match routing.cache_salt",
+        ));
+    }
+    if namespace.is_some() && !engine.supports_cache_salt {
+        // Even a one-token cleanup could share prefix-cache entries across namespaces.
+        return Err(invalid_argument(format!(
+            "cache namespace isolation is not supported by {}",
+            engine_label(&engine.engine_name)
+        )));
+    }
+    Ok(namespace.map(str::to_owned))
+}
+
 fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
     if request.token_ids.is_empty() {
         return Err(invalid_argument("token_ids must not be empty"));
@@ -224,6 +258,11 @@ fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
     }
     if sampling.use_beam_search.unwrap_or(false) {
         return Err(invalid_argument("beam search is not supported"));
+    }
+    if sampling.watermarking.is_some() {
+        return Err(invalid_argument(
+            "watermarking is not supported by the LPX sidecar",
+        ));
     }
     if sampling
         .logit_bias
@@ -292,17 +331,6 @@ fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
         ));
     }
     if let Some(routing) = request.routing.as_ref() {
-        if routing
-            .cache_namespace
-            .as_deref()
-            .is_some_and(|namespace| !namespace.is_empty())
-        {
-            // Dropping it would let requests from different namespaces share
-            // prefix-cache entries.
-            return Err(invalid_argument(
-                "cache namespace isolation is not supported by the LPX sidecar",
-            ));
-        }
         if routing.priority.is_some_and(|priority| priority != 0) {
             return Err(invalid_argument(
                 "request priority is not supported by the LPX sidecar",

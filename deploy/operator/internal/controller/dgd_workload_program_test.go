@@ -218,6 +218,7 @@ func TestPersistWorkloadProgramResultEmitsEventsAfterStatusUpdate(t *testing.T) 
 	tests := []struct {
 		name      string
 		updateErr error
+		unchanged bool
 		wantEvent bool
 	}{
 		{
@@ -227,6 +228,11 @@ func TestPersistWorkloadProgramResultEmitsEventsAfterStatusUpdate(t *testing.T) 
 		{
 			name:      "failed status update retains queued events without emitting them",
 			updateErr: statusUpdateErr,
+		},
+		{
+			name:      "unchanged stored status needs no write before queued events",
+			unchanged: true,
+			wantEvent: true,
 		},
 	}
 
@@ -253,13 +259,16 @@ func TestPersistWorkloadProgramResultEmitsEventsAfterStatusUpdate(t *testing.T) 
 			reconciler := &DynamoGraphDeploymentReconciler{Client: kubeClient, Recorder: recorder}
 			dgd := &nvidiacomv1beta1.DynamoGraphDeployment{}
 			result := newWorkloadProgramResult(dgd)
+			if !tt.unchanged {
+				result.Status.ObservedGeneration = 1
+			}
 			result.Eventf(corev1.EventTypeNormal, "Transition", "transition persisted")
 
 			t.Log("Persist status through the outer controller boundary")
 			err := reconciler.persistWorkloadProgramResult(context.Background(), dgd, result)
 
 			t.Log("Verify event publication is strictly ordered after successful status persistence")
-			require.True(t, statusUpdated)
+			require.Equal(t, !tt.unchanged, statusUpdated)
 			if tt.updateErr != nil {
 				require.ErrorIs(t, err, tt.updateErr)
 				assert.Empty(t, recorder.Events)

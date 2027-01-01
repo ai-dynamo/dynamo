@@ -13,12 +13,12 @@ use std::{
     str::FromStr,
 };
 
-mod common;
 pub mod endpoint;
 pub mod grpc;
 pub mod http;
 pub mod text;
 
+use dynamo_kv_router::plugins::host::RouterPlugins;
 use dynamo_runtime::protocols::ENDPOINT_SCHEME;
 
 use crate::http::service::FrontendRouteExtension;
@@ -103,40 +103,70 @@ pub async fn run_input(
 }
 
 /// Run the given engine (EngineConfig) connected to an input, with optional
-/// frontend route extensions for the HTTP frontend.
+/// frontend route extensions.
 pub async fn run_input_with_frontend_route_extensions(
     drt: dynamo_runtime::DistributedRuntime,
     in_opt: Input,
     engine_config: super::EngineConfig,
     frontend_route_extensions: Vec<FrontendRouteExtension>,
 ) -> anyhow::Result<()> {
+    run_input_with_plugins_and_extensions(
+        drt,
+        in_opt,
+        engine_config,
+        RouterPlugins::default(),
+        frontend_route_extensions,
+    )
+    .await
+}
+
+/// Run the given engine (EngineConfig) connected to an input, installing
+/// statically linked router plugins and optional system route extensions.
+pub async fn run_input_with_plugins_and_extensions(
+    drt: dynamo_runtime::DistributedRuntime,
+    in_opt: Input,
+    engine_config: super::EngineConfig,
+    plugins: RouterPlugins,
+    frontend_route_extensions: Vec<FrontendRouteExtension>,
+) -> anyhow::Result<()> {
     // A bad or conflicting parser setting stops startup here, not a request later.
     dynamo_frontend_protocols::parser_version::validate_parser_environment()?;
-    // Frontend route extensions only apply to the HTTP frontend; reject them
-    // once here rather than repeating the guard in every non-HTTP arm.
-    if !matches!(&in_opt, Input::Http) && !frontend_route_extensions.is_empty() {
-        anyhow::bail!("frontend route extensions are only supported by HTTP input");
+    if !matches!(&in_opt, Input::Http | Input::Grpc) && !frontend_route_extensions.is_empty() {
+        anyhow::bail!(
+            "frontend route extensions are only supported by inputs with an HTTP system listener"
+        );
     }
+    if matches!(&in_opt, Input::Endpoint(_)) && plugins.has_custom_plugins() {
+        anyhow::bail!("linked router plugins require a frontend input");
+    }
+
     // Registered before initialization, not after: `spawn_workers` reads the
     // registration count to decide whether the process-wide sinks follow the
     // caller's token, and this input owns their teardown.
     let active_input = dynamo_telemetry::request_trace::ActiveInput::register();
 
-    if !matches!(&in_opt, Input::Http) {
-        initialize_input(&drt, &engine_config).await;
+    // HTTP, gRPC, and text run through the frontend host, which initializes the
+    // trace sinks itself.
+    if matches!(&in_opt, Input::Endpoint(_)) {
+        crate::frontend_input::initialize_trace_sinks(&drt, &engine_config).await;
     }
 
     let result = match in_opt {
         Input::Http => {
-            http::run_with_frontend_route_extensions(drt, engine_config, frontend_route_extensions)
+            http::HttpFrontend::default()
+                .frontend_route_extensions(frontend_route_extensions)
+                .plugins(plugins)
+                .run(drt, engine_config)
                 .await
         }
-        Input::Grpc => grpc::run(drt, engine_config).await,
-        Input::Text => text::run(drt, None, engine_config).await,
+        Input::Grpc => {
+            grpc::run_with_options(drt, engine_config, plugins, frontend_route_extensions).await
+        }
+        Input::Text => text::run_with_plugins(drt, None, engine_config, plugins).await,
         Input::Stdin => {
             let mut prompt = String::new();
             std::io::stdin().read_to_string(&mut prompt).unwrap();
-            text::run(drt, Some(prompt), engine_config).await
+            text::run_with_plugins(drt, Some(prompt), engine_config, plugins).await
         }
         Input::Endpoint(path) => endpoint::run(drt, path, engine_config).await,
     };
@@ -148,23 +178,4 @@ pub async fn run_input_with_frontend_route_extensions(
     active_input.release_and_drain().await;
 
     result
-}
-
-pub(crate) async fn initialize_input(
-    drt: &dynamo_runtime::DistributedRuntime,
-    engine_config: &super::EngineConfig,
-) {
-    if let Err(e) =
-        dynamo_telemetry::request_trace::init_from_env_with_shutdown(drt.child_token()).await
-    {
-        tracing::warn!(error = %e, "Request trace initialization failed; continuing without trace sink");
-    }
-    if let Err(e) = dynamo_telemetry::request_trace::start_tool_event_ingest_from_policy(
-        drt.clone(),
-        engine_config.local_model(),
-    )
-    .await
-    {
-        tracing::warn!(error = %e, "Request trace tool event ingest initialization failed; continuing without request trace tool events");
-    }
 }

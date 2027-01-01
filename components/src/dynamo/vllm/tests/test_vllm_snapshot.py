@@ -1,16 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from dynamo.common.snapshot import restore_context
-from dynamo.common.snapshot.restore_context import (
-    apply_snapshot_restore_env,
-    write_snapshot_restore_context,
-)
+from dynamo.common.snapshot.constants import SNAPSHOT_REFRESH_ENVIRONMENT_FILE
+from dynamo.common.snapshot.restore_context import apply_snapshot_restore_env
 from dynamo.vllm import snapshot
 from dynamo.vllm.handlers import VllmEnginePauseController
 from dynamo.vllm.publisher import StatLoggerFactory
@@ -136,14 +134,16 @@ async def test_gms_snapshot_pause_prepares_workers_after_sleep():
     ],
 )
 def test_restore_served_model_name(monkeypatch, tmp_path, restore_pod_name, expected):
+    # Restore clears every supported variable missing from the destination.
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.delenv("SNAPSHOT_CONTROL_DIR", raising=False)
     monkeypatch.setenv("DYN_SNAPSHOT_CONTROL_DIR", str(tmp_path))
-    # Read the legacy context instead of the test runner's real ancestors.
-    monkeypatch.setattr(restore_context, "_PROC_ROOT", tmp_path / "proc")
-    if restore_pod_name is None:
-        monkeypatch.delenv("DYN_SERVED_MODEL_NAME", raising=False)
-    else:
-        monkeypatch.setenv("DYN_SERVED_MODEL_NAME", restore_pod_name)
-    write_snapshot_restore_context()
+    refresh_environment = (
+        f"DYN_SERVED_MODEL_NAME={restore_pod_name}\0".encode()
+        if restore_pod_name is not None
+        else b""
+    )
+    (tmp_path / SNAPSHOT_REFRESH_ENVIRONMENT_FILE).write_bytes(refresh_environment)
     # The restored process still carries the env it was captured with.
     monkeypatch.setenv("DYN_SERVED_MODEL_NAME", "captured")
     apply_snapshot_restore_env()
