@@ -9080,8 +9080,8 @@ impl
                 reject_total_overflow: true,
                 ..budget
             });
-        let check_cancelled = || {
-            if context.controller().is_killed() {
+        let check_cancelled = |is_killed: bool| {
+            if is_killed {
                 Err(DynamoError::builder()
                     .error_type(ErrorType::Cancelled)
                     .message("Request cancelled during preprocessing")
@@ -9092,7 +9092,7 @@ impl
         };
         let mut older_turns = None;
         let (mut common_request, annotations, prompt_injected_reasoning, image_tokens) = loop {
-            check_cancelled()?;
+            check_cancelled(context.controller().is_killed())?;
             let result = self
                 .preprocess_request_with_options(
                     &request,
@@ -9104,7 +9104,7 @@ impl
                 )
                 .instrument(preprocessing.clone())
                 .await;
-            check_cancelled()?;
+            check_cancelled(context.controller().is_killed())?;
             let cutoffs = || responses_truncation::older_text_turns(&request).map(Vec::into_iter);
             let result = result.and_then(|render| {
                 if let Some(budget) = output_reservation.as_ref()
@@ -9253,7 +9253,7 @@ impl
         }
 
         // forward the common completion request to the next operator
-        check_cancelled()?;
+        check_cancelled(context.controller().is_killed())?;
         let common_request = context.map(|_| common_request);
         let response_stream = next.generate(common_request).await?;
         // Extract context once
