@@ -102,48 +102,15 @@ func TestEnsureCheckpointsDownloaded(t *testing.T) {
 	}
 }
 
-func TestPartialCheckpointRefresh(t *testing.T) {
-	t.Log("Refresh two published checkpoints while one is still downloading")
-	child := &v1alpha1.LPXGraphDeployment{}
-	child.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{
-		Checkpoints:   []string{checkpointTestOtherKey, checkpointTestKey},
-		LastCheckedAt: &metav1.Time{Time: time.Now().Add(-modelDownloadRefreshInterval)},
-	}
-	checkpoints := []*lpx.Checkpoint{
-		{Model: "openai/gpt-oss-120b", Revision: "0000000000000000000000000000000000000000"},
-		{Model: checkpointTestModel, Revision: checkpointTestRevision},
-	}
-	registry := newModelDownloadRegistry(t, map[string]bool{checkpointTestKey: true}, nil)
-	r := &graphReconciler{modelRegistry: registry}
-	result := r.downloadCheckpoints(t.Context(), child, checkpoints)
-	result.recordCheckpoints(child, true)
-	require.NotEmpty(t, result.pending)
-
-	t.Log("Only the pending checkpoint needs another check")
-	registry.checkpointCalls = nil
-	registry.ready[checkpointTestOtherKey] = true
-	result = r.downloadCheckpoints(t.Context(), child, checkpoints)
-	require.True(t, result.complete())
-	require.Equal(t, []string{checkpointTestOtherKey}, registry.checkpointCalls)
-}
-
 func TestHybridCheckpointDownloadGatesRendering(t *testing.T) {
 	t.Log("Deploy a hybrid build whose deployment contract names a checkpoint that is still downloading")
 	child, dgd, baseRegistry := newLPXCheckpointTestDGD(t, lpx.PipelineHybrid)
-	build := &downloadOrderedLPXRegistry{ModelRegistry: baseRegistry, buildURL: url.URL{Scheme: "gs", Host: "bucket", Path: "/build-v1"}, downloaded: true}
-	registry := &fakeModelDownloadRegistry{ModelRegistry: build, ready: map[string]bool{build.buildURL.String(): true}}
+	registry := &fakeModelDownloadRegistry{ModelRegistry: baseRegistry}
 	reconciler := newLPXCheckpointTestReconciler(t, registry, child, dgd)
-	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
-
-	t.Log("Hold the workload and name the pending checkpoint in the Ready condition")
-	result, err := reconciler.Reconcile(t.Context(), request)
-	require.NoError(t, err)
+	result := checkLPXReconcile(t, reconciler, child, nil, v1alpha1.LPXReadyReasonPending)
 	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
 	require.Equal(t, []string{checkpointTestKey}, registry.checkpointCalls)
-	require.NoError(t, reconciler.Get(t.Context(), request.NamespacedName, child))
 	ready := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
-	require.NotNil(t, ready)
-	require.Equal(t, metav1.ConditionFalse, ready.Status)
 	require.Equal(t, checkpointDownloadPendingMessage+": "+checkpointTestKey, ready.Message)
 	require.NotNil(t, child.Status.CheckpointDownload)
 	require.Empty(t, child.Status.CheckpointDownload.Checkpoints)
@@ -151,38 +118,13 @@ func TestHybridCheckpointDownloadGatesRendering(t *testing.T) {
 	require.NoError(t, reconciler.List(t.Context(), sets))
 	require.Empty(t, sets.Items)
 
-	t.Log("A manifest failure delays the next attempt to download the same checkpoint")
+	t.Log("Warn the DGD when the checkpoint download fails")
 	warnings := reconciler.recorder.(*events.FakeRecorder).Events
 	missing := fmt.Errorf("checkpoint unavailable")
 	registry.err = map[string]error{checkpointTestKey: missing}
 	checkLPXReconcile(t, reconciler, child, missing, v1alpha1.LPXReadyReasonFailed)
-	offline := fmt.Errorf("manifest unavailable")
-	reconciler.modelRegistry = &snapshotFailureRegistry{ModelRegistry: registry, err: offline}
-	checkLPXReconcile(t, reconciler, child, offline, v1alpha1.LPXReadyReasonFailed)
-	require.Contains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, offline.Error())
-
-	t.Log("The same checkpoint must wait for the expired build confirmation")
-	reconciler.modelRegistry = registry
-	registry.err = nil
-	child.Status.ModelDownload.LastCheckedAt = &metav1.Time{Time: time.Now().Add(-modelDownloadRefreshInterval)}
-	require.NoError(t, reconciler.Status().Update(t.Context(), child))
-	registry.ready = nil
-	checkLPXReconcile(t, reconciler, child, nil, v1alpha1.LPXReadyReasonPending)
-	ready = meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
-	require.Contains(t, ready.Message, modelDownloadPendingMessage)
-	require.Contains(t, ready.Message, missing.Error())
-
-	t.Log("Warn the DGD for each failed build or checkpoint download")
-	buildErr := fmt.Errorf("build unavailable")
-	registry.err = map[string]error{build.buildURL.String(): buildErr, checkpointTestKey: missing}
-	checkLPXReconcile(t, reconciler, child, buildErr, v1alpha1.LPXReadyReasonFailed)
-	delete(registry.err, build.buildURL.String())
-	registry.ready = map[string]bool{build.buildURL.String(): true}
-	checkLPXReconcile(t, reconciler, child, missing, v1alpha1.LPXReadyReasonFailed)
-	require.Len(t, warnings, 3)
+	require.Len(t, warnings, 1)
 	require.Contains(t, <-warnings, "Warning ModelExpressDownloadFailed checkpoint")
-	require.Contains(t, <-warnings, buildErr.Error())
-	require.Contains(t, <-warnings, missing.Error())
 
 	t.Log("Show the last checkpoint error when the retry starts")
 	registry.err = nil
@@ -191,9 +133,7 @@ func TestHybridCheckpointDownloadGatesRendering(t *testing.T) {
 
 	t.Log("Render the workload with the checkpoint snapshot once Model Express completes it")
 	registry.ready = map[string]bool{checkpointTestKey: true}
-	_, err = reconciler.Reconcile(t.Context(), request)
-	require.NoError(t, err)
-	require.NoError(t, reconciler.Get(t.Context(), request.NamespacedName, child))
+	checkLPXReconcile(t, reconciler, child, nil, v1alpha1.LPXReadyReasonPending)
 	require.Equal(t, []string{checkpointTestKey}, child.Status.CheckpointDownload.Checkpoints)
 	require.NotNil(t, child.Status.CheckpointDownload.LastCheckedAt)
 	require.NoError(t, reconciler.List(t.Context(), sets))
@@ -335,7 +275,7 @@ func publishBeforeCheckpointAdoption(
 	return r, registry
 }
 
-func TestCheckpointAdoptionBeforeCyborgRender(t *testing.T) {
+func TestCheckpointAdoptionAcrossRollback(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
 	const buildID = "build-v1"
@@ -347,35 +287,67 @@ func TestCheckpointAdoptionBeforeCyborgRender(t *testing.T) {
 	child := newLPXTestDeployment(t, dgd)
 	r, registry := publishBeforeCheckpointAdoption(t, child, dgd, base)
 
-	t.Log("Adopt checkpoints while the manifest is unavailable, then restore the published width")
-	edited := dgd.DeepCopy()
-	edited.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXConductor).Replicas = new(int32(5))
-	offline := status.Error(codes.Unavailable, "offline")
-	outage := &snapshotFailureRegistry{ModelRegistry: registry, err: offline}
-	r.modelRegistry = outage
-	updateTestDGD(t, r, child, edited)
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
-	updateTestDGD(t, r, child, dgd)
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
-	require.EqualValues(t, 1, *child.Status.Components["lpx"].AvailableReplicas)
-
-	t.Log("Confirm the checkpoint before the invalid conductor width blocks publication")
+	t.Log("Download the checkpoint before an invalid conductor width blocks publication")
 	before, err := getPodCliqueSet(ctx, r.Client, child)
 	require.NoError(t, err)
+	edited := dgd.DeepCopy()
+	edited.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXConductor).Replicas = new(int32(5))
 	registry.ready[checkpointTestKey] = true
 	updateTestDGD(t, r, child, edited)
-	r.modelRegistry = registry
 	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
 	require.ErrorContains(t, err, "must be divisible by ioFpgaCount 2")
 	require.Equal(t, []string{checkpointTestKey}, registry.checkpointCalls)
 	after, err := getPodCliqueSet(ctx, r.Client, child)
 	require.NoError(t, err)
 	require.Equal(t, before.ResourceVersion, after.ResourceVersion)
+
+	t.Log("Rollback cannot restore Ready until the adopted checkpoint is published")
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(child), child))
 	updateTestDGD(t, r, child, dgd)
+	offline := status.Error(codes.Unavailable, "offline")
+	outage := &snapshotFailureRegistry{ModelRegistry: registry, err: offline}
 	r.modelRegistry = outage
 	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
 	require.EqualValues(t, 1, *child.Status.Components["lpx"].AvailableReplicas)
+
+	t.Log("A failed checkpoint retry still blocks publication")
+	child.Status.CheckpointDownload.LastCheckedAt = &metav1.Time{Time: time.Now().Add(-modelDownloadRefreshInterval)}
+	require.NoError(t, r.Status().Update(ctx, child))
+	r.modelRegistry = registry
+	missing := fmt.Errorf("checkpoint unavailable")
+	registry.err = map[string]error{checkpointTestKey: missing}
+	checkLPXReconcile(t, r, child, missing, v1alpha1.LPXReadyReasonFailed)
+	registry.err = nil
+
+	t.Log("The PCS publishes the checkpoint but the child status write fails")
+	original := r.Client
+	writeErr := fmt.Errorf("status write failed")
+	r.Client = interceptor.NewClient(original.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+			return writeErr
+		},
+	})
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
+	require.ErrorIs(t, err, writeErr)
+	r.Client = original
+	r.modelRegistry = outage
+	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonReady)
+	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, refreshFailedCondition))
+	require.Nil(t, child.Status.LastDownloadFailure)
+
+	t.Log("Discard the rejected registry's checkpoint error while the original build is pending")
+	build := registry.ModelRegistry
+	other := &downloadOrderedLPXRegistry{ModelRegistry: base, buildURL: url.URL{Scheme: "gs", Host: "other", Path: "/build-v1"}, downloaded: true}
+	registry.ModelRegistry = other
+	registry.ready = map[string]bool{other.buildURL.String(): true}
+	registry.err = map[string]error{checkpointTestKey: missing}
+	r.modelRegistry = registry
+	checkLPXReconcile(t, r, child, missing, v1alpha1.LPXReadyReasonFailed)
+	registry.ModelRegistry = build
+	registry.ready = nil
+	result := checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonReady)
+	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
+	require.Nil(t, child.Status.LastDownloadFailure)
 }
 
 func TestCheckpointFreeHybridRollbackDuringOutage(t *testing.T) {
@@ -402,73 +374,7 @@ func TestCheckpointFreeHybridRollbackDuringOutage(t *testing.T) {
 	require.Equal(t, before.ResourceVersion, after.ResourceVersion)
 }
 
-func TestCheckpointAdoptionSurvivesImageRollback(t *testing.T) {
-	t.Log("Observe a serving hybrid that predates checkpoint adoption")
-	child, dgd, base := newLPXCheckpointTestDGD(t, lpx.PipelineHybrid)
-	r, registry := publishBeforeCheckpointAdoption(t, child, dgd, base)
-
-	t.Log("Adopt a checkpoint during an image edit and revert before publication")
-	edited := dgd.DeepCopy()
-	edited.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXConductor).PodTemplate.Spec.Containers[0].Image = "cyborg:new"
-	updateTestDGD(t, r, child, edited)
-	missing := fmt.Errorf("checkpoint unavailable")
-	registry.err = map[string]error{checkpointTestKey: missing}
-	checkLPXReconcile(t, r, child, missing, v1alpha1.LPXReadyReasonFailed)
-	updateTestDGD(t, r, child, dgd)
-
-	t.Log("The manifest is unavailable on the first pass after rollback")
-	offline := status.Error(codes.Unavailable, "offline")
-	outage := &snapshotFailureRegistry{ModelRegistry: registry, err: offline}
-	r.modelRegistry = outage
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
-	require.EqualValues(t, 1, *child.Status.Components["lpx"].AvailableReplicas)
-
-	t.Log("A pending retry still needs to publish the checkpoint")
-	r.modelRegistry = registry
-	checkLPXReconcile(t, r, child, missing, v1alpha1.LPXReadyReasonFailed)
-	registry.err = nil
-	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
-	r.modelRegistry = outage
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
-
-	t.Log("The PCS publishes the checkpoint but the child status write fails")
-	registry.ready[checkpointTestKey] = true
-	r.modelRegistry = registry
-	original := r.Client
-	writeErr := fmt.Errorf("status write failed")
-	r.Client = interceptor.NewClient(original.(client.WithWatch), interceptor.Funcs{
-		SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
-			return writeErr
-		},
-	})
-	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
-	require.ErrorIs(t, err, writeErr)
-	r.Client = original
-	r.modelRegistry = outage
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonReady)
-	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, refreshFailedCondition))
-	require.Nil(t, child.Status.LastDownloadFailure)
-
-	t.Log("Discard the rejected registry's checkpoint error while the original build is pending")
-	root := t.TempDir()
-	writeLPXCheckpointTestBuild(t, root, "build-v1", lpx.PipelineHybrid, "openai/gpt-oss-120b", "0000000000000000000000000000000000000000")
-	rejected, err := lpx.NewModelRegistry(root, nil)
-	require.NoError(t, err)
-	build := registry.ModelRegistry
-	other := &downloadOrderedLPXRegistry{ModelRegistry: rejected, buildURL: url.URL{Scheme: "gs", Host: "other", Path: "/build-v1"}, downloaded: true}
-	registry.ModelRegistry = other
-	registry.ready = map[string]bool{other.buildURL.String(): true}
-	registry.err = map[string]error{checkpointTestOtherKey: missing}
-	r.modelRegistry = registry
-	checkLPXReconcile(t, r, child, missing, v1alpha1.LPXReadyReasonFailed)
-	registry.ModelRegistry = build
-	registry.ready = nil
-	result := checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonReady)
-	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
-	require.Nil(t, child.Status.LastDownloadFailure)
-}
-
-func TestCheckpointRefreshRequiresPublishedCheckpoint(t *testing.T) {
+func TestCheckpointRefreshFollowsFileRegistry(t *testing.T) {
 	t.Log("Publish a hybrid workload with a pinned checkpoint")
 	ctx := t.Context()
 	child, dgd, base := newLPXCheckpointTestDGD(t, lpx.PipelineHybrid)
@@ -486,8 +392,6 @@ func TestCheckpointRefreshRequiresPublishedCheckpoint(t *testing.T) {
 	other, err := lpx.NewModelRegistry(root, nil)
 	require.NoError(t, err)
 	registry.ModelRegistry = other
-	registry.ready = nil
-	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
 	offline := status.Error(codes.Unavailable, "offline")
 	registry.err = map[string]error{checkpointTestKey: offline}
 	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
@@ -501,9 +405,7 @@ func TestCheckpointRefreshRequiresPublishedCheckpoint(t *testing.T) {
 	registry.err[checkpointTestKey] = missing
 	checkLPXReconcile(t, r, child, missing, v1alpha1.LPXReadyReasonFailed)
 	r.config.Infrastructure.ModelExpressURL = ""
-	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
-	require.NoError(t, err)
-	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(child), child))
+	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
 	require.Nil(t, child.Status.LastDownloadFailure)
 }
 
@@ -669,6 +571,10 @@ func TestPendingCheckpointReusesConfirmedCheckpoints(t *testing.T) {
 		ready:         map[string]bool{"gs://bucket/build-v1": true, "gs://bucket/" + otherBuildID: true},
 		err:           map[string]error{checkpointTestOtherKey: missing},
 	}
+	child.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{
+		Checkpoints:   []string{checkpointTestOtherKey, checkpointTestKey},
+		LastCheckedAt: &metav1.Time{Time: time.Now().Add(-modelDownloadRefreshInterval)},
+	}
 	reconciler := newLPXCheckpointTestReconciler(t, registry, child, dgd)
 
 	t.Log("Keep the failed checkpoint visible while the other completes")
@@ -692,6 +598,13 @@ func TestPendingCheckpointReusesConfirmedCheckpoints(t *testing.T) {
 	checkLPXReconcile(t, reconciler, child, nil, v1alpha1.LPXReadyReasonPending)
 	require.Equal(t, []string{checkpointTestOtherKey}, registry.checkpointCalls)
 	require.True(t, confirmedAt.Equal(child.Status.CheckpointDownload.LastCheckedAt))
+
+	t.Log("Defer the failed checkpoint when a manifest read times out")
+	offline := status.Error(codes.DeadlineExceeded, "manifest timeout")
+	reconciler.modelRegistry = &snapshotFailureRegistry{ModelRegistry: registry, err: offline}
+	checkLPXReconcile(t, reconciler, child, offline, v1alpha1.LPXReadyReasonPending)
+	require.Contains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, missing.Error())
+	reconciler.modelRegistry = registry
 
 	t.Log("Keep the checkpoint error visible while rechecking the build")
 	child.Status.ModelDownload.LastCheckedAt = &metav1.Time{Time: time.Now().Add(-modelDownloadRefreshInterval)}

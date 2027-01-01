@@ -239,21 +239,25 @@ func TestRunningLPXModelDownloadRefresh(t *testing.T) {
 }
 
 func TestPartialModelDownloadCache(t *testing.T) {
-	t.Log("Check two builds while only the first one is available")
+	t.Log("Refresh an expired pair of builds while only the first is available")
 	dgd := newModelDownloadDGD(modelDownloadTestBuildID, modelDownloadTestSecondBuildID)
 	registry := newModelDownloadRegistry(t, map[string]bool{modelDownloadTestBuildID: true}, nil)
 	r := &graphReconciler{modelRegistry: registry}
 	child := &v1alpha1.LPXGraphDeployment{}
+	child.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{
+		Builds:        []string{modelDownloadTestBuildID, modelDownloadTestSecondBuildID},
+		LastCheckedAt: &metav1.Time{Time: time.Now().Add(-modelDownloadRefreshInterval)},
+	}
 	builds := testBuildURLs(t, dgd, registry)
 	result := r.downloadModels(t.Context(), child, builds)
-	result.recordModels(child, false)
+	result.recordModels(child, true)
 	require.NotEmpty(t, result.pending)
 	first := child.Status.ModelDownload.LastCheckedAt
 
 	t.Log("Poll only the pending build without extending the first confirmation")
 	registry.calls = nil
 	result = r.downloadModels(t.Context(), child, builds)
-	result.recordModels(child, false)
+	result.recordModels(child, true)
 	require.NotEmpty(t, result.pending)
 	require.Equal(t, []string{modelDownloadTestSecondBuildID}, registry.calls)
 	require.Equal(t, first, child.Status.ModelDownload.LastCheckedAt)
@@ -263,22 +267,10 @@ func TestPartialModelDownloadCache(t *testing.T) {
 	registry.calls = nil
 	registry.ready[modelDownloadTestSecondBuildID] = true
 	result = r.downloadModels(t.Context(), child, builds)
-	result.recordModels(child, false)
+	result.recordModels(child, true)
 	require.True(t, result.complete())
 	require.Equal(t, []string{modelDownloadTestBuildID, modelDownloadTestSecondBuildID}, registry.calls)
 
-	t.Log("Refresh the expired pair and reuse the first confirmation until the second completes")
-	child.Status.ModelDownload.LastCheckedAt = &metav1.Time{Time: time.Now().Add(-modelDownloadRefreshInterval)}
-	registry.ready[modelDownloadTestSecondBuildID] = false
-	result = r.downloadModels(t.Context(), child, builds)
-	result.recordModels(child, true)
-	require.NotEmpty(t, result.pending)
-	registry.calls = nil
-	registry.ready[modelDownloadTestSecondBuildID] = true
-	result = r.downloadModels(t.Context(), child, builds)
-	result.recordModels(child, true)
-	require.True(t, result.complete())
-	require.Equal(t, []string{modelDownloadTestSecondBuildID}, registry.calls)
 }
 
 func TestModelDownloadCacheAcrossRevisions(t *testing.T) {

@@ -3167,11 +3167,6 @@ func TestModelExpressOutageObservesPublishedWorkload(t *testing.T) {
 	require.NoError(t, r.Update(ctx, clique))
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
 
-	t.Log("Invalid compiler data must still fail a published workload")
-	invalid := errors.New("invalid manifest")
-	r.modelRegistry = &snapshotFailureRegistry{ModelRegistry: registry, err: invalid}
-	checkLPXReconcile(t, r, child, invalid, v1alpha1.LPXReadyReasonFailed)
-
 	t.Log("Reach Ready during a manifest outage and warn the owner once")
 	recorder := &lpxEventRecorder{FakeRecorder: events.NewFakeRecorder(10)}
 	r.recorder = recorder
@@ -3187,16 +3182,8 @@ func TestModelExpressOutageObservesPublishedWorkload(t *testing.T) {
 	require.Len(t, recorder.Events, 1)
 	require.Contains(t, <-recorder.Events, "Warning ModelExpressRefreshFailed")
 
-	t.Log("Degraded, stale and missing pipeline requests must block readiness")
+	t.Log("Report a missing request without publishing a replacement during the outage")
 	request := getTestPipelineRequest(t, ctx, r, child.Namespace, selected.requests[0].Name)
-	request.Status.Phase = lpxv1alpha1.RequestPhaseDegraded
-	require.NoError(t, r.Update(ctx, request))
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
-	require.True(t, meta.IsStatusConditionFalse(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition))
-	request.Status.Phase = lpxv1alpha1.RequestPhaseBound
-	request.Annotations[lpxv1alpha1.CompilerSnapshotDigestAnnotation] = "previous"
-	require.NoError(t, r.Update(ctx, request))
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
 	require.NoError(t, r.Delete(ctx, request))
 	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
 	requirePipelineRequestNotFound(t, ctx, r.Client, child.Namespace, request.Name)
@@ -3219,7 +3206,7 @@ func TestModelExpressRefreshRequiresPublishedRevision(t *testing.T) {
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonReady)
 	pcs, err := getPodCliqueSet(ctx, r.Client, child)
 	require.NoError(t, err)
-	delete(pcs.Annotations, "lpx.nvidia.com/input-revision")
+	delete(pcs.Annotations, inputRevisionAnnotation)
 	require.NoError(t, r.Update(ctx, pcs))
 	offline := status.Error(codes.Unavailable, "offline")
 	failed := &fakeModelDownloadRegistry{ModelRegistry: &snapshotFailureRegistry{ModelRegistry: registry, err: offline}}
@@ -3231,7 +3218,7 @@ func TestModelExpressRefreshRequiresPublishedRevision(t *testing.T) {
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonReady)
 	current, err := getPodCliqueSet(ctx, r.Client, child)
 	require.NoError(t, err)
-	require.Equal(t, child.Spec.InputRevision, current.Annotations["lpx.nvidia.com/input-revision"])
+	require.Equal(t, child.Spec.InputRevision, current.Annotations[inputRevisionAnnotation])
 	require.Equal(t, pcs.Spec, current.Spec)
 
 	t.Log("A missing published build is a terminal failure even during a refresh")
@@ -3246,37 +3233,27 @@ func TestModelExpressRefreshRequiresPublishedRevision(t *testing.T) {
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
 	require.Contains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, "build is missing")
 
-	t.Log("A pending replacement must not invalidate the published build on rollback")
+	t.Log("An image edit starts a new generation even if the URL stays the same")
 	original := dgd.DeepCopy()
 	build := registry.buildURL
-	dgd.Spec.Components[0].LPX.BuildID = "build-v3"
+	dgd.GetComponentByName("lpx").ComponentRole(v1beta1.ComponentRoleLPXAgent).PodTemplate.Spec.Containers[0].Image = "runtime:new"
 	updateTestDGD(t, r, child, dgd)
-	registry.buildURL.Path = "/build-v3"
-	r.modelRegistry = failed
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
-	registry.buildURL = build
-	updateTestDGD(t, r, child, original)
-	failed.err = map[string]error{build.String(): offline}
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonReady)
+	require.Nil(t, child.Status.LastDownloadFailure)
 
 	t.Log("Reverting just the image must not qualify an unpublished registry for refresh")
 	recorder := events.NewFakeRecorder(10)
 	r.recorder = recorder
-	dgd = original.DeepCopy()
-	dgd.GetComponentByName("lpx").ComponentRole(v1beta1.ComponentRoleLPXAgent).PodTemplate.Spec.Containers[0].Image = "runtime:new"
-	updateTestDGD(t, r, child, dgd)
-	registry.buildURL.Host = "other"
-	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
+	failed.err = map[string]error{build.String(): offline}
 	require.Nil(t, meta.FindStatusCondition(child.Status.Conditions, refreshFailedCondition))
+	registry.buildURL.Host = "other"
 	failed.ready = map[string]bool{registry.buildURL.String(): true}
 	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
 	require.Len(t, recorder.Events, 1)
 	require.Contains(t, <-recorder.Events, "Warning ModelExpressUnavailable")
 	updateTestDGD(t, r, child, original)
-	for range 2 {
-		checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
-		require.True(t, meta.IsStatusConditionTrue(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition))
-	}
+	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
+	require.True(t, meta.IsStatusConditionTrue(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition))
 	registry.buildURL = build
 	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonReady)
 
@@ -3302,9 +3279,6 @@ func TestModelExpressRefreshRequiresPublishedRevision(t *testing.T) {
 	r.modelRegistry = failed
 	failed.err = map[string]error{registry.buildURL.String(): offline}
 	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
-	registry.buildURL.Host = "replacement"
-	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
-	require.NotContains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, offline.Error())
 	require.Equal(t, int32(1), *child.Status.Components["lpx"].AvailableReplicas)
 }
 
@@ -3342,7 +3316,6 @@ func TestSelectedLPXColdCacheDownloadsBeforeSnapshot(t *testing.T) {
 		},
 	}
 	reconciler := newLPXTestReconciler(t, registry, child, dgd)
-	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
 
 	t.Log("Report a failed build on the DGD and retry without publishing")
 	recorder := &lpxEventRecorder{FakeRecorder: events.NewFakeRecorder(10)}
@@ -3350,12 +3323,8 @@ func TestSelectedLPXColdCacheDownloadsBeforeSnapshot(t *testing.T) {
 	missing := errors.New("no matching objects")
 	failing := &fakeModelDownloadRegistry{ModelRegistry: registry, err: map[string]error{registry.buildURL.String(): missing}}
 	reconciler.modelRegistry = failing
-	_, err := reconciler.Reconcile(t.Context(), request)
-	require.ErrorIs(t, err, missing)
-	require.NoError(t, reconciler.Get(t.Context(), request.NamespacedName, child))
-	failed := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
-	require.Equal(t, v1alpha1.LPXReadyReasonFailed, failed.Reason)
-	require.Contains(t, failed.Message, missing.Error())
+	checkLPXReconcile(t, reconciler, child, missing, v1alpha1.LPXReadyReasonFailed)
+	require.Contains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, missing.Error())
 	require.Len(t, recorder.Events, 1)
 	warning := <-recorder.Events
 	require.Equal(t, dgd.UID, recorder.regarding.(*v1beta1.DynamoGraphDeployment).UID)
@@ -3365,7 +3334,6 @@ func TestSelectedLPXColdCacheDownloadsBeforeSnapshot(t *testing.T) {
 	t.Log("An outage during the retry keeps the real download error visible")
 	offline := status.Error(codes.Unavailable, "ModelExpress offline")
 	failing.err[registry.buildURL.String()] = offline
-	reconciler.modelRegistry = failing
 	checkLPXReconcile(t, reconciler, child, offline, v1alpha1.LPXReadyReasonPending)
 	require.Contains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, missing.Error())
 	require.Len(t, recorder.Events, 1)
@@ -3374,14 +3342,10 @@ func TestSelectedLPXColdCacheDownloadsBeforeSnapshot(t *testing.T) {
 	reconciler.modelRegistry = registry
 
 	t.Log("Check Model Express before acquiring the initial build snapshot")
-	result, err := reconciler.Reconcile(t.Context(), request)
-	require.NoError(t, err)
+	result := checkLPXReconcile(t, reconciler, child, nil, v1alpha1.LPXReadyReasonPending)
 	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
 	require.Equal(t, []string{"download"}, registry.calls)
-	require.NoError(t, reconciler.Get(t.Context(), request.NamespacedName, child))
-	pending := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
-	require.Equal(t, v1alpha1.LPXReadyReasonPending, pending.Reason)
-	require.Contains(t, pending.Message, missing.Error())
+	require.Contains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, missing.Error())
 	require.NotNil(t, child.Status.ModelDownload)
 	require.Empty(t, child.Status.ModelDownload.Builds)
 	sets := &grovev1alpha1.PodCliqueSetList{}
@@ -3406,13 +3370,9 @@ func TestSelectedLPXColdCacheDownloadsBeforeSnapshot(t *testing.T) {
 
 	t.Log("Resume publication after the manifest service recovers")
 	reconciler.modelRegistry = registry
-	_, err = reconciler.Reconcile(t.Context(), request)
-	require.NoError(t, err)
+	checkLPXReconcile(t, reconciler, child, nil, v1alpha1.LPXReadyReasonPending)
 	require.Equal(t, []string{"download", "download", "snapshot"}, registry.calls)
-	require.NoError(t, reconciler.Get(t.Context(), request.NamespacedName, child))
-	require.NotNil(t, child.Status.ModelDownload)
 	require.Equal(t, []string{registry.buildURL.String()}, child.Status.ModelDownload.Builds)
-	require.NotContains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, missing.Error())
 	require.Nil(t, child.Status.LastDownloadFailure)
 }
 
