@@ -1555,15 +1555,11 @@ impl ModelDeploymentCard {
                     crate::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY,
                 );
 
-                // The selected card determines the Hermes reasoning prefix
-                // and Harmony stop visibility before routing. Keep delayed
-                // workers in a separate generation. A missing or false gate
-                // contributes no bytes, as on older immediate workers.
-                let config = &self.runtime_config;
-                if matches!(config.tool_call_parser.as_deref(), Some("harmony" | "gpt_oss"))
-                    || (config.tool_call_parser.as_deref() == Some("hermes")
-                        && config.structural_tag.is_some())
-                {
+                // The frontend can override a parser after discovery. Isolate
+                // active grammar gates before the route builds a prompt or
+                // chooses visible stops. Missing and false keep the old checksum.
+                if self.requires_preprocessing() && self.model_type.supports_chat() {
+                    let config = &self.runtime_config;
                     use crate::local_model::runtime_config::{
                         TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
                         TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
@@ -4528,22 +4524,49 @@ mod ownership_tests {
     }
 
     #[test]
-    fn grammar_timing_separates_only_routes_that_use_it_before_dispatch() {
+    fn token_chat_workers_keep_grammar_timing_across_parser_overrides() {
         use crate::local_model::runtime_config::{
             TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY as NATIVE,
             TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY as GATE,
         };
 
-        for (parser, tags, separate) in [
-            ("hermes", true, true),
-            ("hermes", false, false),
-            ("harmony", false, true),
-            ("gpt_oss", false, true),
-            ("other", true, false),
+        for (input, model, parser, tags, separate) in [
+            (ModelInput::Tokens, ModelType::Chat, None, true, true),
+            (
+                ModelInput::Tokens,
+                ModelType::Chat,
+                Some("hermes"),
+                false,
+                true,
+            ),
+            (
+                ModelInput::Tokens,
+                ModelType::Chat,
+                Some("gpt_oss"),
+                false,
+                true,
+            ),
+            (
+                ModelInput::Tokens,
+                ModelType::Chat,
+                Some("kimi_k2"),
+                false,
+                true,
+            ),
+            (ModelInput::Text, ModelType::Chat, None, true, false),
+            (
+                ModelInput::Tokens,
+                ModelType::Completions,
+                None,
+                true,
+                false,
+            ),
         ] {
             let checksum = |flags: &[(&str, bool)]| {
                 let mut card = ModelDeploymentCard::with_name_only("model");
-                card.runtime_config.tool_call_parser = Some(parser.into());
+                card.model_input = input;
+                card.model_type = model;
+                card.runtime_config.tool_call_parser = parser.map(str::to_owned);
                 card.runtime_config.structural_tag = tags.then(Default::default);
                 for &(key, enabled) in flags {
                     card.runtime_config

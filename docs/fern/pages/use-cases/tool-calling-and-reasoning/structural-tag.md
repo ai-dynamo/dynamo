@@ -390,8 +390,13 @@ LPX applies the grammar from the first token. For required and named
 Hermes calls, the Rust frontend decides whether to include a reasoning
 prefix before it selects a worker. Use the same grammar timing for all
 workers on the route. When you change this setting, workers with the new
-timing wait until the last worker with the old timing leaves. Use separate
-namespaces to serve both configurations at the same time.
+timing wait until the last worker with the old timing leaves. This also
+applies when the frontend selects the tool parser.
+
+To change guide modes or enable or disable structural tags with the same
+timing, drain all workers on the route before you start the new workers.
+An overlapping rollout can retain the old settings. Use separate namespaces
+to serve both configurations at the same time.
 
 The `vllm` and `sglang` chat processors apply the same scope and schema policy,
 with these differences:

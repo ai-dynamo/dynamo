@@ -2626,12 +2626,28 @@ mod tests {
             TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY as GATE,
         };
 
-        fn worker(id: u64, key: &str, delayed: bool, context: u32) -> DesiredInstance {
+        use dynamo_model_card::model_type::{ModelInput, ModelType};
+
+        fn worker(
+            id: u64,
+            key: &str,
+            delayed: bool,
+            context: u32,
+            override_parser: bool,
+        ) -> DesiredInstance {
             let mut desired = instance(id, "same");
             let mut card = ModelDeploymentCard::with_name_only("model");
-            card.runtime_config.tool_call_parser = Some("hermes".into());
+            card.model_type = ModelType::Chat;
+            card.model_input = ModelInput::Tokens;
             card.runtime_config.reasoning_parser = Some("qwen3".into());
-            card.runtime_config.structural_tag = Some(Default::default());
+            if !override_parser {
+                card.runtime_config.tool_call_parser = Some("hermes".into());
+            }
+            // Discovery computes the checksum before the frontend override.
+            // Also cover a delayed worker that did not opt in to tags.
+            if override_parser || !delayed {
+                card.runtime_config.structural_tag = Some(Default::default());
+            }
             card.runtime_config.context_length = Some(context);
             card.runtime_config
                 .runtime_data
@@ -2642,11 +2658,20 @@ mod tests {
         }
 
         for delayed_key in [NATIVE, GATE] {
-            for delayed_first in [true, false] {
+            for (delayed_first, override_parser) in
+                [(true, true), (false, true), (true, false), (false, false)]
+            {
                 let (host, mut starts) = FakeHost::new();
                 let mut controller = ModelDiscoveryController::new(host.clone());
-                let member =
-                    |id, delay, ctx| worker(id, if delay { delayed_key } else { GATE }, delay, ctx);
+                let member = |id, delay, ctx| {
+                    worker(
+                        id,
+                        if delay { delayed_key } else { GATE },
+                        delay,
+                        ctx,
+                        override_parser,
+                    )
+                };
                 let a = member(1, delayed_first, 4096);
                 controller.apply_added(a.clone());
                 controller.start_queued_builds();
