@@ -46,6 +46,14 @@ fn json_object_requires_explicit_support_and_keeps_the_output_budget() {
                 .contains_key("tool_call_structural_tag_reasoning_gate")
         );
     }
+    let tags_only = engine(
+        Some(true),
+        vec![pb::GuidedDecodingMode::StructuralTag as i32],
+    );
+    assert_eq!(
+        tags_only.engine_config().runtime_data["tool_call_structural_tag_reasoning_gate"],
+        false
+    );
     let schema_only = engine(Some(true), vec![JsonSchema as i32]);
     let sent = build_generate_request(&request, "test", &schema_only).unwrap();
     assert_eq!(sent.stopping.unwrap().max_tokens, Some(1));

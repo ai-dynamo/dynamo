@@ -3969,9 +3969,9 @@ impl OpenAIPreprocessor {
             stop_conditions.stop_token_ids_hidden = Some(hidden_eos_token_ids);
         }
         let sampling_options = request.extract_sampling_options()?;
-        // A response format can still become a native frame. Delay parser-only
-        // stop visibility for JSON until the final guide has been selected.
-        if !ResponseGrammarContext::has_bare_json(&sampling_options) {
+        // Both a response format and a forced call can switch between a
+        // bare JSON guide and native framing during tool selection.
+        if !Self::defer_tool_parser_stops(request, &sampling_options) {
             self.expose_tool_parser_stops(request, &mut stop_conditions)?;
         }
 
@@ -4089,6 +4089,20 @@ impl OpenAIPreprocessor {
         }
 
         Ok(builder)
+    }
+
+    fn delayed_harmony_json(&self, require_reasoning: bool) -> bool {
+        matches!(
+            self.tool_call_parser.as_deref(),
+            Some("harmony" | "gpt_oss")
+        ) && Self::grammar_is_immediate(&self.runtime_config, require_reasoning) == Some(false)
+    }
+
+    fn defer_tool_parser_stops<R: OAIChatLikeRequest>(
+        request: &R,
+        options: &dynamo_frontend_protocols::worker::SamplingOptions,
+    ) -> bool {
+        ResponseGrammarContext::has_bare_json(options) || Self::has_guided_tool_choice(request)
     }
 
     fn expose_tool_parser_stops<R: OAIChatLikeRequest>(
@@ -6321,41 +6335,49 @@ impl OpenAIPreprocessor {
                 json_answer,
                 multiple_choices: request.inner.n.unwrap_or(1) > 1,
             };
-            let prefill = policy.resolve_stream_prefill(
-                family,
-                unified_parser::StreamPrefill {
-                    starting_state: if *family
-                        == dynamo_model_card::parser_family::BEAM_UNIFIED_FAMILY
-                        && (prompt_prefill.response || self.beam_output_is_bare_guidance(request))
-                    {
-                        dynamo_parsers_v2::UnifiedParserStartingState::Response
-                    } else {
-                        prompt_prefill.unified_starting_state.unwrap_or_else(|| {
-                            unified_parser::stream_prefill(family, prompt_injected_reasoning)
-                        })
+            let prefill = unified_parser::StreamPrefill {
+                starting_state: if *family == dynamo_model_card::parser_family::BEAM_UNIFIED_FAMILY
+                    && (prompt_prefill.response || self.beam_output_is_bare_guidance(request))
+                {
+                    dynamo_parsers_v2::UnifiedParserStartingState::Response
+                } else {
+                    prompt_prefill.unified_starting_state.unwrap_or_else(|| {
+                        unified_parser::stream_prefill(family, prompt_injected_reasoning)
+                    })
+                },
+                prefix: prompt_prefill.prefix.clone(),
+            };
+            // A delayed Harmony worker can still produce analysis and commentary.
+            // Preserve the rendered prompt state until the grammar takes effect.
+            let prefill = if grammar_context.json
+                && self.delayed_harmony_json(grammar_context.require_reasoning)
+            {
+                prefill
+            } else {
+                policy.resolve_stream_prefill(
+                    family,
+                    prefill,
+                    &guided_tool_constraint,
+                    tool_choice::has_explicit_guided_decoding(request),
+                    || {
+                        self.runtime_config.structural_tag.is_some()
+                            && structural_tag::uses_gpt_oss_required_array(
+                                (
+                                    self.tool_call_parser.as_deref(),
+                                    self.runtime_config.reasoning_parser.as_deref(),
+                                ),
+                                &tool_choice::convert_tool_choice(
+                                    request
+                                        .inner
+                                        .tool_choice
+                                        .as_ref()
+                                        .unwrap_or(&ChatCompletionToolChoiceOption::Auto),
+                                ),
+                                request.inner.parallel_tool_calls,
+                            )
                     },
-                    prefix: prompt_prefill.prefix.clone(),
-                },
-                &guided_tool_constraint,
-                tool_choice::has_explicit_guided_decoding(request),
-                || {
-                    self.runtime_config.structural_tag.is_some()
-                        && structural_tag::uses_gpt_oss_required_array(
-                            (
-                                self.tool_call_parser.as_deref(),
-                                self.runtime_config.reasoning_parser.as_deref(),
-                            ),
-                            &tool_choice::convert_tool_choice(
-                                request
-                                    .inner
-                                    .tool_choice
-                                    .as_ref()
-                                    .unwrap_or(&ChatCompletionToolChoiceOption::Auto),
-                            ),
-                            request.inner.parallel_tool_calls,
-                        )
-                },
-            );
+                )
+            };
             let family = *family;
 
             let parse = move |stream: ChatDeltaStream, immediate: bool| -> ChatDeltaStream {
@@ -14490,6 +14512,19 @@ mod tests {
             _skip_special_tokens: bool,
         ) -> anyhow::Result<dynamo_tokenizers::traits::DecodeResult> {
             let text = match token_ids {
+                [4] => r#"{"city":"<|return|>"}"#,
+                [4, HARMONY_RETURN_TOKEN_ID] => r#"{"city":"<|return|>"}<|return|>"#,
+                [5] => r#"[{"name":"get_weather","parameters":{"city":"<|return|>"}}]"#,
+                [5, HARMONY_RETURN_TOKEN_ID] => {
+                    r#"[{"name":"get_weather","parameters":{"city":"<|return|>"}}]<|return|>"#
+                }
+                [6] => {
+                    r#"<|channel|>analysis<|message|>plan<|end|><|start|>assistant to=functions.get_weather<|channel|>commentary<|message|>{"city":"<|return|>"}"#
+                }
+                [6, HARMONY_CALL_TOKEN_ID] => {
+                    r#"<|channel|>analysis<|message|>plan<|end|><|start|>assistant to=functions.get_weather<|channel|>commentary<|message|>{"city":"<|return|>"}<|call|>"#
+                }
+                [HARMONY_CALL_TOKEN_ID] => "<|call|>",
                 [1] => "{}",
                 [HARMONY_RETURN_TOKEN_ID] => "<|return|>",
                 [1, HARMONY_RETURN_TOKEN_ID] => "{}<|return|>",
@@ -14520,9 +14555,7 @@ mod tests {
         preprocessor
     }
 
-    #[tokio::test]
-    async fn harmony_marks_only_parser_stops_for_native_frames() {
-        use dynamo_frontend_protocols::openai::chat_completions::DeltaAggregator;
+    fn harmony_stop_test(delayed: bool) -> (OpenAIPreprocessor, NvCreateChatCompletionRequest) {
         use dynamo_model_card::checked_file::CheckedFile;
         use dynamo_model_card::model_card::ModelInfoType;
         use serde_json::json;
@@ -14547,17 +14580,25 @@ mod tests {
         let mut preprocessor = Arc::try_unwrap(OpenAIPreprocessor::new(mdc).unwrap())
             .ok()
             .unwrap();
-        preprocessor.runtime_config = glm_json_timing_config(None, Some(json!(false)));
+        preprocessor.runtime_config = glm_json_timing_config(None, Some(json!(delayed)));
         preprocessor.tool_call_parser = Some("harmony".into());
         preprocessor.runtime_config.tool_call_parser = Some("harmony".into());
         preprocessor.runtime_config.reasoning_parser = Some("gpt_oss".into());
         preprocessor.tokenizer = Arc::new(HiddenStopTokenizer);
-        let mut request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
             "model":"test", "messages":[{"role":"user","content":"answer"}],
             "tools":[{"type":"function","function":{"name":"get_weather",
-                "strict":false, "parameters":{"type":"object"}}}], "tool_choice":"auto"
+                "strict":false, "parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}], "tool_choice":"auto"
         }))
         .unwrap();
+        (preprocessor, request)
+    }
+
+    #[tokio::test]
+    async fn harmony_marks_only_parser_stops_for_native_frames() {
+        use dynamo_frontend_protocols::openai::chat_completions::DeltaAggregator;
+        use serde_json::json;
+        let (preprocessor, mut request) = harmony_stop_test(false);
         let build = |req: &NvCreateChatCompletionRequest| {
             preprocessor
                 .builder(req)
@@ -14581,10 +14622,20 @@ mod tests {
         let framed_constraint = preprocessor
             .apply_tool_choice_guided_decoding(&framed, &mut framed_common, false)
             .unwrap();
-        assert!(framed_constraint.uses_structural_tag());
+        let unified = matches!(
+            preprocessor
+                .tool_processing_route(&framed, &framed_constraint)
+                .unwrap(),
+            ToolProcessingRoute::Unified("gpt_oss")
+        );
+        assert_eq!(framed_constraint.uses_structural_tag(), unified);
         assert_eq!(
             framed_common.stop_conditions.stop_token_ids_visible,
-            native.stop_conditions.stop_token_ids_visible
+            if unified {
+                native.stop_conditions.stop_token_ids_visible
+            } else {
+                None
+            }
         );
 
         request.common.guided_json = Some(json!({"type":"object"}));
@@ -14622,7 +14673,9 @@ mod tests {
             assert_eq!(result.tokens.len(), 2);
             let text = result.text.unwrap();
             assert_eq!(text, expected);
-            let route = ToolProcessingRoute::Unified("gpt_oss");
+            let route = preprocessor
+                .tool_processing_route(&request, &constraint)
+                .unwrap();
             let chunks = preprocessor
                 .postprocessor_parsing_stream_with_constraint(
                     stream::iter([
@@ -14659,8 +14712,128 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn harmony_forced_json_trims_only_the_model_stop() {
+        for id in [4, 5] {
+            for format in [false, true] {
+                check_harmony_tool_stop(id, format).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn harmony_delayed_json_keeps_a_commentary_call_terminator() {
+        for format in [false, true] {
+            check_harmony_tool_stop(6, format).await;
+        }
+    }
+
+    async fn check_harmony_tool_stop(id: u32, format: bool) {
+        use serde_json::json;
+        let delayed = id == 6;
+        let (preprocessor, mut request) = harmony_stop_test(delayed);
+        let stop = if delayed {
+            if format {
+                request.inner.response_format =
+                    Some(serde_json::from_value(json!({"type":"json_object"})).unwrap());
+            } else {
+                request.common.guided_json = Some(json!({"type":"object"}));
+            }
+            HARMONY_CALL_TOKEN_ID
+        } else {
+            let choice = if id == 4 {
+                json!({"type":"function","function":{"name":"get_weather"}})
+            } else {
+                json!("required")
+            };
+            request.inner.tool_choice = Some(serde_json::from_value(choice).unwrap());
+            if format {
+                request.inner.response_format =
+                    Some(serde_json::from_value(json!({"type":"json_object"})).unwrap());
+            }
+            HARMONY_RETURN_TOKEN_ID
+        };
+        let mut common = preprocessor
+            .builder(&request)
+            .unwrap()
+            .token_ids(vec![1])
+            .build()
+            .unwrap();
+        common.require_reasoning = delayed;
+        let constraint = preprocessor
+            .apply_tool_choice_guided_decoding(&request, &mut common, false)
+            .unwrap();
+        let route = preprocessor
+            .tool_processing_route(&request, &constraint)
+            .unwrap();
+        // The unified Harmony parser frames automatic response formats.
+        // Explicit guidance and the forced tool schemas remain bare JSON.
+        let framed = delayed && format && matches!(route, ToolProcessingRoute::Unified("gpt_oss"));
+        assert_eq!(constraint.uses_structural_tag(), framed);
+        assert_eq!(
+            ResponseGrammarContext::has_bare_json(&common.sampling_options),
+            !framed
+        );
+        let mut decoder = backend::Decoder::new(
+            dynamo_tokenizers::DecodeStream::new(Arc::new(HiddenStopTokenizer), &[], false),
+            common.stop_conditions.clone(),
+            false,
+            false,
+            false,
+            None,
+            None,
+        );
+        let result = decoder.process_token_ids(&[id, stop]).unwrap();
+        assert!(result.stop_trigger.is_some());
+        assert_eq!(result.tokens.len(), 2);
+        let text = result.text.unwrap();
+        if delayed {
+            assert!(text.ends_with("<|call|>"), "{text}");
+        } else {
+            assert!(!text.ends_with("<|return|>"), "{text}");
+        }
+        let output = preprocessor
+            .postprocessor_parsing_stream_with_constraint(
+                stream::iter([glm_json_chunk(&text, false), glm_json_chunk("", true)]),
+                &request,
+                false.into(),
+                constraint,
+                route,
+                ResponseGrammarContext::from_request(&common, None),
+            )
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        let (content, reasoning) = gpt_oss_stream_text(&output);
+        assert_eq!(content, "");
+        assert_eq!(reasoning, if delayed { "plan" } else { "" });
+        let calls: Vec<_> = output
+            .iter()
+            .filter_map(|chunk| chunk.data.as_ref())
+            .flat_map(|data| &data.inner.choices)
+            .flat_map(|choice| choice.delta.tool_calls.iter().flatten())
+            .filter_map(|call| call.function.as_ref())
+            .collect();
+        let name: String = calls
+            .iter()
+            .filter_map(|call| call.name.as_deref())
+            .collect();
+        let args: String = calls
+            .iter()
+            .filter_map(|call| call.arguments.as_deref())
+            .collect();
+        assert_eq!(name, "get_weather");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&args).unwrap(),
+            json!({"city":"<|return|>"})
+        );
+    }
+
     #[test]
-    fn hermes_requires_compatible_worker_timing_for_open_reasoning() {
+    fn hermes_uses_the_admitted_worker_timing_for_open_reasoning() {
+        use dynamo_model_card::local_model::runtime_config::{
+            StructuralTagConfig, StructuralTagScope,
+        };
         use serde_json::json;
         let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
             "model":"test", "messages":[{"role":"user","content":"weather"}],
@@ -14677,7 +14850,11 @@ mod tests {
             };
             cfg.tool_call_parser = Some("hermes".into());
             cfg.reasoning_parser = Some("qwen3".into());
-            cfg.structural_tag = Some(Default::default());
+            cfg.structural_tag = Some(StructuralTagConfig {
+                scope: StructuralTagScope::Always,
+                ..Default::default()
+            });
+            cfg.exclude_tools_when_tool_choice_none = false;
             cfg
         };
         for deferred in [false, true] {
@@ -14686,24 +14863,34 @@ mod tests {
             preprocessor.structural_tag_reasoning_boundary =
                 structural_tag::validate_runtime_config(&preprocessor.runtime_config).unwrap();
             preprocessor.tool_call_parser = Some("hermes".into());
-            for (mixed, open) in [(false, true), (true, true), (true, false)] {
-                let (_tx, rx) = tokio::sync::watch::channel(HashMap::from([
-                    (1, config(deferred)),
-                    (2, config(deferred != mixed)),
-                ]));
-                preprocessor.runtime_configs = Some(rx);
-                let mut common = preprocessor
-                    .builder(&request)
-                    .unwrap()
-                    .token_ids(vec![1])
-                    .build()
-                    .unwrap();
-                let result =
-                    preprocessor.apply_tool_choice_guided_decoding(&request, &mut common, open);
-                if mixed && open {
-                    assert!(result.unwrap_err().to_string().contains("reasoning"));
-                } else {
-                    assert!(result.unwrap().uses_structural_tag());
+            // Endpoint discovery includes workers excluded from this generation.
+            let (_tx, rx) = tokio::sync::watch::channel(HashMap::from([
+                (1, config(deferred)),
+                (2, config(!deferred)),
+            ]));
+            preprocessor.runtime_configs = Some(rx);
+            for (choice, forced) in [
+                (None, false),
+                (Some(json!("none")), false),
+                (Some(json!("required")), true),
+                (
+                    Some(json!({"type":"function","function":{"name":"weather"}})),
+                    true,
+                ),
+            ] {
+                let mut req = request.clone();
+                req.inner.tool_choice = choice.map(|c| serde_json::from_value(c).unwrap());
+                for open in [false, true] {
+                    let mut common = preprocessor
+                        .builder(&req)
+                        .unwrap()
+                        .token_ids(vec![1])
+                        .build()
+                        .unwrap();
+                    let result = preprocessor
+                        .apply_tool_choice_guided_decoding(&req, &mut common, open)
+                        .unwrap();
+                    assert!(result.uses_structural_tag(), "{:?}", req.inner.tool_choice);
                     let tag = common
                         .sampling_options
                         .guided_decoding
@@ -14711,7 +14898,11 @@ mod tests {
                         .structural_tag
                         .unwrap()
                         .to_string();
-                    assert_eq!(tag.contains("</think>"), open && !deferred);
+                    assert_eq!(
+                        tag.contains("</think>"),
+                        forced && open && !deferred,
+                        "{tag}"
+                    );
                 }
             }
         }

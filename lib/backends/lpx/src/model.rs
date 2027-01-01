@@ -194,7 +194,7 @@ impl DiscoveredEngine {
             "grpc_service".to_string(),
             serde_json::Value::String("openengine.v1.Inference".to_string()),
         )]);
-        if self.supports_json_object || self.supports_json_schema {
+        if self.supports_json_object || self.supports_json_schema || self.supports_structural_tag {
             // The mask applies to the first token, even when the chat prompt opens a thought.
             runtime_data.insert(
                 TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY.to_owned(),

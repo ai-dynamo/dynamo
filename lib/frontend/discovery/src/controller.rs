@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
@@ -2617,6 +2617,67 @@ mod tests {
         );
         assert_eq!(*host.admissions.lock().unwrap()[0].borrow(), vec![1, 3]);
         assert_eq!(host.starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn hermes_timing_stays_with_the_admitted_generation() {
+        use dynamo_model_card::local_model::runtime_config::{
+            TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY as NATIVE,
+            TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY as GATE,
+        };
+
+        fn worker(id: u64, key: &str, delayed: bool, context: u32) -> DesiredInstance {
+            let mut desired = instance(id, "same");
+            let mut card = ModelDeploymentCard::with_name_only("model");
+            card.runtime_config.tool_call_parser = Some("hermes".into());
+            card.runtime_config.reasoning_parser = Some("qwen3".into());
+            card.runtime_config.structural_tag = Some(Default::default());
+            card.runtime_config.context_length = Some(context);
+            card.runtime_config
+                .runtime_data
+                .insert(key.into(), delayed.into());
+            desired.mdc_checksum = card.mdcsum().to_owned();
+            desired.card = card;
+            desired
+        }
+
+        for delayed_key in [NATIVE, GATE] {
+            for delayed_first in [true, false] {
+                let (host, mut starts) = FakeHost::new();
+                let mut controller = ModelDiscoveryController::new(host.clone());
+                let member =
+                    |id, delay, ctx| worker(id, if delay { delayed_key } else { GATE }, delay, ctx);
+                let a = member(1, delayed_first, 4096);
+                controller.apply_added(a.clone());
+                controller.start_queued_builds();
+                starts.recv().await.unwrap();
+                host.release.add_permits(1);
+                finish_build(&mut controller).await;
+                let old = host.admissions.lock().unwrap()[0].clone();
+                let b = member(2, !delayed_first, 4096);
+                let c = member(3, delayed_first, 4096);
+                let other_context = member(4, !delayed_first, 8192);
+                controller.apply_added(b);
+                controller.apply_added(c.clone());
+                controller.apply_added(other_context);
+                assert_eq!(*old.borrow(), vec![1, 3]);
+                assert_eq!(host.starts.load(Ordering::SeqCst), 1);
+
+                controller.apply_removed(&a.key);
+                assert_eq!(*old.borrow(), vec![3]);
+                controller.apply_removed(&c.key);
+                // A request that is still in prefill cannot dispatch its old
+                // tag to a decoder in the next generation.
+                assert!(old.borrow().is_empty());
+                assert!(old.has_changed().is_err());
+                controller.start_queued_builds();
+                starts.recv().await.unwrap();
+                host.release.add_permits(1);
+                finish_build(&mut controller).await;
+                assert_eq!(*host.admissions.lock().unwrap()[1].borrow(), vec![2]);
+                assert!(old.borrow().is_empty());
+            }
+        }
     }
 
     #[tokio::test]

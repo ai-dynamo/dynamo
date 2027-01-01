@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! # Model Deployment Card
@@ -1554,6 +1554,29 @@ impl ModelDeploymentCard {
                     &self.runtime_config,
                     crate::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY,
                 );
+
+                // The selected card determines the Hermes reasoning prefix
+                // and Harmony stop visibility before routing. Keep delayed
+                // workers in a separate generation. A missing or false gate
+                // contributes no bytes, as on older immediate workers.
+                let config = &self.runtime_config;
+                if matches!(config.tool_call_parser.as_deref(), Some("harmony" | "gpt_oss"))
+                    || (config.tool_call_parser.as_deref() == Some("hermes")
+                        && config.structural_tag.is_some())
+                {
+                    use crate::local_model::runtime_config::{
+                        TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+                        TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+                    };
+                    for key in [
+                        TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+                        TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+                    ] {
+                        if config.runtime_flag_enabled(key) {
+                            append_runtime_contract_checksum(&mut bytes_to_hash, config, key);
+                        }
+                    }
+                }
 
                 // Tower/connector LoRA changes vLLM's multimodal cache identity.
                 // Isolate such workers from the default/missing=false WorkerSet
@@ -4502,6 +4525,41 @@ mod ownership_tests {
             nemotron.mdcsum(),
             "88381ff5b5f10389bacc63e1e2bac947a76ffc5b32c4864b7499f0d10928a96e"
         );
+    }
+
+    #[test]
+    fn grammar_timing_separates_only_routes_that_use_it_before_dispatch() {
+        use crate::local_model::runtime_config::{
+            TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY as NATIVE,
+            TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY as GATE,
+        };
+
+        for (parser, tags, separate) in [
+            ("hermes", true, true),
+            ("hermes", false, false),
+            ("harmony", false, true),
+            ("gpt_oss", false, true),
+            ("other", true, false),
+        ] {
+            let checksum = |flags: &[(&str, bool)]| {
+                let mut card = ModelDeploymentCard::with_name_only("model");
+                card.runtime_config.tool_call_parser = Some(parser.into());
+                card.runtime_config.structural_tag = tags.then(Default::default);
+                for &(key, enabled) in flags {
+                    card.runtime_config
+                        .runtime_data
+                        .insert(key.into(), enabled.into());
+                }
+                card.mdcsum().to_owned()
+            };
+            assert_eq!(checksum(&[]), checksum(&[(GATE, false)]));
+            assert_eq!(checksum(&[]), checksum(&[(NATIVE, false)]));
+            let request = checksum(&[(GATE, true)]);
+            let always = checksum(&[(NATIVE, true)]);
+            assert_eq!(request != checksum(&[]), separate);
+            assert_eq!(always != checksum(&[]), separate);
+            assert_eq!(always != request, separate);
+        }
     }
 
     #[test]

@@ -90,15 +90,17 @@ impl OpenAIPreprocessor {
             .validated_effective_tools()
             .map_err(|error| invalid_argument(error.to_string(), None))?;
         let deferred_stops =
-            crate::ResponseGrammarContext::has_bare_json(&common_request.sampling_options);
+            Self::defer_tool_parser_stops(request, &common_request.sampling_options);
         let constraint = self.try_apply_tool_choice_guided_decoding(
             request,
             common_request,
             prompt_prefill.into(),
             tools.as_ref(),
         )?;
+        // A delayed worker can emit native tool calls before grammar activation.
         if deferred_stops
-            && !crate::ResponseGrammarContext::has_bare_json(&common_request.sampling_options)
+            && (!crate::ResponseGrammarContext::has_bare_json(&common_request.sampling_options)
+                || self.delayed_harmony_json(common_request.require_reasoning))
         {
             self.expose_tool_parser_stops(request, &mut common_request.stop_conditions)
                 .map_err(|err| invalid_argument(err.to_string(), None))?;

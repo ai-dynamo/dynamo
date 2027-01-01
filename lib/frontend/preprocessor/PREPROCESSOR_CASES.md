@@ -117,6 +117,11 @@ document at the token limit. A field named `name` can be answer data.
 A standalone parser without a final guide must still extract native calls
 when tools are allowed.
 
+Select Harmony stop visibility after tool selection. Keep a matched
+model stop hidden for immediate JSON, including a forced tool schema.
+A native frame or commentary before a delayed grammar needs the call
+terminator. Keep literal stop text in JSON strings in both cases.
+
 Keep normal parsing for a regex or structural tag. A forced tool name
 alone does not specify the guide. With unknown or deferred timing, the
 configured parser still selects the reasoning boundary. With only a

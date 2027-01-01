@@ -386,11 +386,12 @@ LPX can use object mode for `{"type":"object"}`. Other schemas need
 JSON Schema support. For split serving, check both workers. Restart the
 sidecar after an engine capability change.
 
-Use the same grammar timing for all workers on a Hermes route. If the
-prompt opens a reasoning block, the Rust frontend must decide whether
-the tag includes the reasoning prefix before it selects a worker. With
-automatic boundary selection, it rejects a tag if a worker advertises
-incompatible timing. LPX applies the grammar from the first token.
+LPX applies the grammar from the first token. For required and named
+Hermes calls, the Rust frontend decides whether to include a reasoning
+prefix before it selects a worker. Use the same grammar timing for all
+workers on the route. When you change this setting, workers with the new
+timing wait until the last worker with the old timing leaves. Use separate
+namespaces to serve both configurations at the same time.
 
 The `vllm` and `sglang` chat processors apply the same scope and schema policy,
 with these differences:

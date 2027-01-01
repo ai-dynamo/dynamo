@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Structural tag policy for chat tool-call guided decoding.
@@ -758,28 +758,6 @@ impl OpenAIPreprocessor {
             result => result,
         };
         let applied = apply_structural_tag(parser_name, built_tag, preprocessed_request)?;
-        // Build the tag before routing. If the prompt opens a thought, an
-        // immediate worker needs the prefix in the tag and a deferred worker
-        // consumes the prefix itself. They cannot share the same Hermes tag.
-        if applied
-            && parser_name == "hermes"
-            && prompt_injected_reasoning
-            && config.reasoning_boundary == StructuralTagReasoningBoundary::Auto
-            && let Some(configs) = &self.runtime_configs
-        {
-            let immediate = reasoning_boundary == ResolvedReasoningBoundary::StructuralTag;
-            if configs.borrow().values().any(|worker| {
-                Self::grammar_is_immediate(worker, preprocessed_request.require_reasoning)
-                    .is_some_and(|timing| timing != immediate)
-            }) {
-                const MESSAGE: &str = "Hermes tool calls with open reasoning require workers with the same grammar timing";
-                return Err(DynamoError::builder()
-                    .error_type(ErrorType::InvalidArgument)
-                    .message(MESSAGE)
-                    .public_message(MESSAGE)
-                    .build());
-            }
-        }
         if applied && structured_output_schema.is_some() {
             // Request preprocessing materializes `response_format` as guided JSON.
             // The composite structural tag now owns that schema.
