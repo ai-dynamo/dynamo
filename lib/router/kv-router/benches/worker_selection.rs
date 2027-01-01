@@ -254,6 +254,7 @@ fn fixture_with_preferred_taints(
     }
 
     let request = SchedulingRequest {
+        partial_tail_request: None,
         mode: ScheduleMode::QueryOnly { request_id: None },
         token_seq: None,
         isl_tokens: 2_048,
