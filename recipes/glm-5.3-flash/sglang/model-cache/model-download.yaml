@@ -53,8 +53,38 @@ spec:
             - |
               set -eu
               pip install --no-cache-dir huggingface_hub==1.16.4
-              hf download RadixArk/GLM-5.3-Flash-NVFP4 \
-                --revision f46cf340d35a22d0d83d0c1dac8957cf2b1bcd35
+              python3 - <<'PY'
+              import os
+              from pathlib import Path
+              from tempfile import NamedTemporaryFile
+
+              from huggingface_hub import hf_hub_download, snapshot_download
+
+              model = "RadixArk/GLM-5.3-Flash-NVFP4"
+              revision = "f46cf340d35a22d0d83d0c1dac8957cf2b1bcd35"
+              snapshot = Path(snapshot_download(model, revision=revision))
+              # Dynamo also resolves the bare model ID during offline startup.
+              ref = snapshot.parents[1] / "refs" / "main"
+              ref.parent.mkdir(exist_ok=True)
+              if not ref.exists():
+                  # Publish the complete revision without replacing a concurrent writer's ref.
+                  with NamedTemporaryFile(mode="w", dir=ref.parent) as tmp:
+                      tmp.write(revision)
+                      tmp.flush()
+                      os.fchmod(tmp.fileno(), 0o644)
+                      os.fsync(tmp.fileno())
+                      try:
+                          os.link(tmp.name, ref)
+                      except FileExistsError:
+                          pass
+              if ref.read_text() != revision:
+                  raise SystemExit("Conflicting refs/main. Use a separate model cache.")
+              for name in ("config.json", "tokenizer.json", "model.safetensors.index.json"):
+                  resolved = hf_hub_download(model, name, local_files_only=True)
+                  if not Path(resolved).samefile(snapshot / name):
+                      raise SystemExit(f"Unexpected offline revision for {name}")
+              print("Verified offline model and tokenizer", model, revision)
+              PY
           volumeMounts:
             - name: shared-model-cache
               mountPath: /shared-model-cache

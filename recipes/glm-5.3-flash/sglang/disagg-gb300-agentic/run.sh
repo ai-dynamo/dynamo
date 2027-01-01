@@ -24,17 +24,32 @@ kube() {
     kubectl -n "$NAMESPACE" "$@"
 }
 
+job_logs() {
+    kube logs -l "job-name=${1##*/}" --prefix --tail=-1
+}
+
 # A short Job can finish before the first Pod readiness check.
 wait_job() {
-    local job=$1 deadline=$((SECONDS + 21900)) state
+    local job=$1 deadline=$((SECONDS + 21900)) state failures=0
     echo "Waiting for $job to finish before reading its logs"
     while ((SECONDS < deadline)); do
         if state=$(kube --request-timeout=30s get "$job" \
-            -o 'jsonpath={range .status.conditions[?(@.status=="True")]}{.type}{" "}{end}'); then
+            -o 'jsonpath={range .status.conditions[?(@.status=="True")]}{.type}{" "}{end}' 2>&1); then
+            failures=0
             case "$state" in
-                *Failed*) kube logs "$job" >&2 || true; return 1 ;;
-                *Complete*) kube logs "$job"; return ;;
+                *Failed*) job_logs "$job" >&2 || true; return 1 ;;
+                *Complete*) job_logs "$job"; return ;;
             esac
+        else
+            printf '%s\n' "$state" >&2
+            case "$state" in
+                *Forbidden*|*Unauthorized*|*NotFound*|*"must be logged in"*) return 1 ;;
+            esac
+            failures=$((failures + 1))
+            if ((failures >= 5)); then
+                echo "Could not read $job after $failures consecutive attempts" >&2
+                return 1
+            fi
         fi
         sleep 5
     done
@@ -108,14 +123,30 @@ body = {
     "temperature": 0,
     "max_tokens": 128,
 }
-for _ in range(2):
-    request = urllib.request.Request(
-        "http://localhost:8000/v1/chat/completions",
-        data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(request, timeout=300) as response:
-        result = json.load(response)
+request = urllib.request.Request(
+    "http://localhost:8000/v1/chat/completions",
+    data=json.dumps(body).encode(),
+    headers={"Content-Type": "application/json"},
+)
+
+
+def complete(*, wait_for_router):
+    # The model can appear before the prefill router has bound its workers.
+    deadline = time.monotonic() + 300
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            with urllib.request.urlopen(request, timeout=remaining) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            if exc.code != 503 or not wait_for_router:
+                raise
+            exc.close()
+            time.sleep(min(2, remaining))
+    raise SystemExit("Timed out waiting for the prefill router")
+
+
+for i in range(2):
+    result = complete(wait_for_router=(i == 0))
     message = result["choices"][0]["message"]
     if not any(message.get(k) for k in ("content", "reasoning", "reasoning_content")):
         raise SystemExit("Empty completion")
