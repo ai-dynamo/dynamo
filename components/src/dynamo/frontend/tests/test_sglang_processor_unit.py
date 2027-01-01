@@ -7001,6 +7001,76 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         assert steps[0]["engine_data"] == {"prompt_logprobs": payload}
         assert _reported_tokens(steps) == 2
 
+    @pytest.mark.parametrize(
+        ("stop", "frames", "output_tokens"),
+        [
+            pytest.param("token", [b"ab,cd"], 3, id="token-stop"),
+            pytest.param("token", [b"a", b"b,cd"], 3, id="token-stop-second-frame"),
+            pytest.param("token", [b"ab,cd", b"late"], 3, id="token-stop-held"),
+            pytest.param("string", [b"aENDcd"], 4, id="stop-string"),
+            pytest.param("string", [b"aENDcd", b"late"], 4, id="stop-string-held"),
+            pytest.param("string", [b"a", b"END", b"cd"], 4, id="stop-string-shape"),
+            pytest.param(None, [b"ab", b"cd"], 4, id="no-local-stop"),
+        ],
+    )
+    @pytest.mark.parametrize("reasoning_ended", [False, True])
+    def test_reasoning_usage_excludes_tokens_after_a_local_stop(
+        self, stop, frames, output_tokens, reasoning_ended
+    ):
+        """The worker's count covers every token that it generated."""
+        generated = sum(len(frame) for frame in frames)
+        reasoning_tokens = 2 if reasoning_ended else generated
+        items = [{"token_ids": list(frame), "finish_reason": None} for frame in frames]
+        if frames[-1] == b"cd" and stop == "string":
+            # A frame with another logprob shape flushes the batch with the stop.
+            items[-1]["log_probs"] = [-0.1, -0.1]
+        items[-1]["finish_reason"] = "length"
+        items[-1]["completion_usage"] = {
+            "prompt_tokens": 7,
+            "completion_tokens": generated,
+            "prompt_tokens_details": {"cached_tokens": 5},
+            "completion_tokens_details": {"reasoning_tokens": reasoning_tokens},
+        }
+        processor = SglangProcessor(
+            tokenizer=self.ByteTokenizer(),
+            routed_engine=FakeRoutedEngine(items=items),
+            tool_call_parser_name=None,
+            reasoning_parser_name=None,
+            eos_token_ids=[0],
+            stream_interval=20,
+        )
+        request = {"model": "test-model", "logprobs": True}
+        if frames[-1] == b"late":
+            request["prompt_logprobs"] = 0
+        if stop == "token":
+            request |= {"min_tokens": 1, "stop_token_ids": [44]}
+        post = SglangStreamingPostProcessor(
+            tokenizer=self.ByteTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=None,
+            eos_token_ids=[0],
+            stop_token_ids={44} if stop == "token" else None,
+            stop_strings={"END"} if stop == "string" else None,
+        )
+
+        async def collect():
+            return [
+                item
+                async for item in processor._generate_and_stream(
+                    "req-reasoning-usage", request, {}, post
+                )
+            ]
+
+        steps = asyncio.run(collect())
+
+        assert _reported_tokens(steps) == output_tokens
+        usage = steps[-1]["completion_usage"]
+        assert usage["completion_tokens_details"] == {
+            "reasoning_tokens": min(reasoning_tokens, output_tokens)
+        }
+        assert usage["prompt_tokens"] == 7
+        assert usage["prompt_tokens_details"] == {"cached_tokens": 5}
+
     @pytest.mark.parametrize("include_prompt_logprobs", [False, True])
     def test_logprob_shape_flush_finishes_without_stopping_parent_context(
         self, include_prompt_logprobs

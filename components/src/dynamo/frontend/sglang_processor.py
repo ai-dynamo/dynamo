@@ -108,6 +108,21 @@ def _merge_engine_report(
             )
 
 
+def _cap_reasoning_tokens(step: dict[str, Any], output_tokens: int) -> None:
+    """Limit the worker's reasoning count to the ``output_tokens`` of the choice.
+
+    The worker also counts tokens that a local stop dropped. It counts reasoning from
+    the start of the output, so the cap is the count for the tokens that are kept.
+    """
+    usage = step.get("completion_usage") or {}
+    details = usage.get("completion_tokens_details") or {}
+    if (details.get("reasoning_tokens") or 0) > output_tokens:
+        usage["completion_tokens_details"] = {
+            **details,
+            "reasoning_tokens": output_tokens,
+        }
+
+
 def _request_logprobs_count(request: dict[str, Any]) -> int | None:
     """Map OpenAI chat logprob fields onto ``output_options.logprobs``.
 
@@ -1032,6 +1047,7 @@ class SglangProcessor:
             completion_ids: list[int] = []
             # Generated IDs no step has reported yet: their text is not decoded.
             unreported_ids: list[int] = []
+            reported_tokens = 0
             engine_report: dict[str, Any] = {}
             pending_terminal: dict[str, Any] | None = None
             first_chunk = True
@@ -1049,6 +1065,7 @@ class SglangProcessor:
                 nonlocal pending_top_logprobs
                 nonlocal completion_ids
                 nonlocal unreported_ids
+                nonlocal reported_tokens
                 nonlocal engine_report
                 nonlocal first_chunk
                 nonlocal post_proc_total_ms
@@ -1110,6 +1127,7 @@ class SglangProcessor:
                     )
                 else:
                     step_token_ids = pending_token_ids
+                reported_tokens += len(step_token_ids)
                 if include_completion_ids:
                     completion_ids.extend(pending_token_ids)
                     if dropped:
@@ -1129,6 +1147,7 @@ class SglangProcessor:
                     "token_ids": step_token_ids,
                     **engine_report,
                 }
+                _cap_reasoning_tokens(step, reported_tokens)
                 if include_completion_ids:
                     # IDs go out with the text they belong to.
                     step["completion_token_ids"] = completion_ids if choice else []
@@ -1221,6 +1240,7 @@ class SglangProcessor:
                     # The held step ends the choice, so the worker's late reports
                     # go on it.
                     _merge_engine_report(pending_terminal, engine_response)
+                    _cap_reasoning_tokens(pending_terminal, reported_tokens)
                     if prompt_logprobs.needs_payload and not backend_finished:
                         continue
                     yield pending_terminal
@@ -1274,6 +1294,7 @@ class SglangProcessor:
                             # This frame's tokens follow the stop and are dropped,
                             # so its report goes on the choice's last step.
                             _merge_engine_report(step, engine_response)
+                            _cap_reasoning_tokens(step, reported_tokens)
                         if (
                             post.locally_finished
                             and prompt_logprobs.needs_payload
