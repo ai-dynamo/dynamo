@@ -6119,7 +6119,6 @@ impl OpenAIPreprocessor {
         &self,
         stream: ChatDeltaStream,
         grammar_context: ResponseGrammarContext,
-        tool_json: bool,
         parse: impl FnOnce(ChatDeltaStream, bool) -> ChatDeltaStream + Send + 'static,
     ) -> ChatDeltaStream {
         let ResponseGrammarContext {
@@ -6164,9 +6163,7 @@ impl OpenAIPreprocessor {
                     .unwrap_or(false)
             });
             let stream: ChatDeltaStream = Box::pin(stream::iter(first).chain(stream));
-            // An immediate JSON answer can contain literal tool markers.
-            // A forced JSON call still needs extraction, even with an open thought.
-            let mut parsed = if immediate && !tool_json { stream } else { parse(stream, immediate) };
+            let mut parsed = parse(stream, immediate);
             while let Some(chunk) = parsed.next().await {
                 let terminal_error = chunk.is_error();
                 yield chunk;
@@ -6336,6 +6333,11 @@ impl OpenAIPreprocessor {
             let family = *family;
 
             let parse = move |stream: ChatDeltaStream, immediate: bool| -> ChatDeltaStream {
+                // An immediate JSON answer can contain literal tool markers.
+                // Forced JSON calls still need extraction.
+                if immediate && !tool_json {
+                    return stream;
+                }
                 let prefill = if immediate {
                     dynamo_parsers_v2::UnifiedParserStartingState::Response.into()
                 } else {
@@ -6351,8 +6353,7 @@ impl OpenAIPreprocessor {
                     policy,
                 ))
             };
-            let unified =
-                self.parse_with_json_timing(Box::pin(stream), grammar_context, tool_json, parse);
+            let unified = self.parse_with_json_timing(Box::pin(stream), grammar_context, parse);
             return Ok(Self::apply_unified_response_policies(
                 unified,
                 tool_call_parsing_enabled,
@@ -6470,6 +6471,10 @@ impl OpenAIPreprocessor {
                 stream
             };
 
+            // Keep usage accounting even when the answer bypasses tool parsing.
+            if immediate && !tool_json {
+                return stream;
+            }
             match tool_processing_route {
                 ToolProcessingRoute::LegacyJail(effective_tool_call_parser) => {
                     // A forced tool_choice installed a JSON grammar, so the jail may release
@@ -6493,7 +6498,7 @@ impl OpenAIPreprocessor {
             }
         };
         let transformed_stream =
-            self.parse_with_json_timing(Box::pin(stream), grammar_context, tool_json, parse);
+            self.parse_with_json_timing(Box::pin(stream), grammar_context, parse);
         Ok(Self::apply_tool_call_response_policy(
             transformed_stream,
             tool_call_parsing_enabled,
@@ -22862,7 +22867,12 @@ mod tests {
                     assert_eq!(installed.structural_tag.is_some(), native_call, "{details}");
                     let (sender, rx) = tokio::sync::watch::channel(HashMap::from([(
                         42,
-                        glm_json_timing_config(gate.map(serde_json::Value::Bool), None),
+                        if immediate && open {
+                            // LPX applies the grammar immediately, even with an open thought.
+                            glm_json_timing_config(None, Some(json!(false)))
+                        } else {
+                            glm_json_timing_config(gate.map(serde_json::Value::Bool), None)
+                        },
                     )]));
                     preprocessor.runtime_configs = Some(rx);
                     let tracker = Arc::new(RequestTracker::new());
@@ -22882,13 +22892,18 @@ mod tests {
                         glm_json_chunk(&answer[..3], false),
                         glm_json_chunk(&answer[3..], false),
                         glm_json_chunk("", true),
+                        reasoning_usage_trailer(8, (answer == scalar).then_some(2)),
                     ]);
-                    let stream = stream::iter(chunks)
-                        .inspect(move |_| selected.record_worker(42, None, WORKER_TYPE_DECODE));
+                    // The worker ID is unknown while the role-only header is in flight.
+                    let stream = stream::iter([glm_json_chunk("", false)])
+                        .chain(stream::iter(chunks).inspect(move |_| {
+                            selected.record_worker(42, None, WORKER_TYPE_DECODE)
+                        }));
                     let route = match family {
                         Some(family) => ToolProcessingRoute::Unified(family),
-                        None if choice.is_null() => ToolProcessingRoute::PassThrough,
-                        None => ToolProcessingRoute::LegacyJail(Some("hermes".into())),
+                        None => preprocessor
+                            .tool_processing_route(&request, &constraint)
+                            .unwrap(),
                     };
                     let output = preprocessor
                         .postprocessor_parsing_stream_with_constraint(
@@ -22916,6 +22931,35 @@ mod tests {
                         .filter_map(|x| x.data.as_ref())
                         .flat_map(|data| &data.inner.choices)
                         .collect();
+                    if immediate && open {
+                        let expected_finish = if guide.is_some() {
+                            FinishReason::Stop
+                        } else {
+                            FinishReason::ToolCalls
+                        };
+                        let finishes: Vec<_> = choices
+                            .iter()
+                            .filter_map(|choice| choice.finish_reason)
+                            .collect();
+                        assert_eq!(finishes, [expected_finish], "{details}");
+                        if guide.is_some() {
+                            let count = output.iter().find_map(|item| {
+                                item.data
+                                    .as_ref()?
+                                    .inner
+                                    .usage
+                                    .as_ref()?
+                                    .completion_tokens_details
+                                    .as_ref()?
+                                    .reasoning_tokens
+                            });
+                            assert_eq!(
+                                count,
+                                Some(if answer == scalar { 2 } else { 0 }),
+                                "{details}"
+                            );
+                        }
+                    }
                     let functions: Vec<_> = choices
                         .iter()
                         .flat_map(|c| c.delta.tool_calls.iter().flatten())
