@@ -42,6 +42,8 @@ while [[ $# -gt 0 ]]; do
             echo "  VLLM_PD_GRPC_PORT       PD vLLM gRPC port (default: 30011)"
             echo "  VLLM_ENCODER_GPU        Encoder GPU index (default: 0)"
             echo "  VLLM_PD_GPU             PD GPU index (default: 1)"
+            echo "  DYN_ENGINE_HTTP_PORT1/2  Allocated engine HTTP ports (encode/PD)"
+            echo "  DYN_ENGINE_GRPC_PORT1/2  Allocated engine gRPC ports (encode/PD)"
             echo "  DYN_FORWARDPASS_METRIC_PORT  Publish FPM for PD on this port (default: off)"
             exit 0
             ;;
@@ -73,10 +75,10 @@ trap epd_exit_trap EXIT
 
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-4096}"
 MAX_CONCURRENT_SEQS="${MAX_CONCURRENT_SEQS:-2}"
-VLLM_ENCODER_HTTP_PORT="${VLLM_ENCODER_HTTP_PORT:-8100}"
-VLLM_ENCODER_GRPC_PORT="${VLLM_ENCODER_GRPC_PORT:-30001}"
-VLLM_PD_HTTP_PORT="${VLLM_PD_HTTP_PORT:-8110}"
-VLLM_PD_GRPC_PORT="${VLLM_PD_GRPC_PORT:-30011}"
+VLLM_ENCODER_HTTP_PORT=$(dyn_port DYN_ENGINE_HTTP_PORT 1 "${VLLM_ENCODER_HTTP_PORT:-8100}")
+VLLM_ENCODER_GRPC_PORT=$(dyn_port DYN_ENGINE_GRPC_PORT 1 "${VLLM_ENCODER_GRPC_PORT:-30001}")
+VLLM_PD_HTTP_PORT=$(dyn_port DYN_ENGINE_HTTP_PORT 2 "${VLLM_PD_HTTP_PORT:-8110}")
+VLLM_PD_GRPC_PORT=$(dyn_port DYN_ENGINE_GRPC_PORT 2 "${VLLM_PD_GRPC_PORT:-30011}")
 VLLM_ENCODER_GPU="${VLLM_ENCODER_GPU:-0}"
 VLLM_PD_GPU="${VLLM_PD_GPU:-1}"
 ENCODER_GPU_MEMORY_UTILIZATION="${ENCODER_GPU_MEMORY_UTILIZATION:-0.1}"
