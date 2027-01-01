@@ -3938,13 +3938,47 @@ async fn immediate_structured_json_streams_before_finish_across_unified_parsers(
 
 #[tokio::test]
 async fn structured_response_keeps_native_tool_parsing_when_tools_are_allowed() {
-    if test_utils::run_isolated(
+    check_native_tool(
         concat!(
             module_path!(),
             "::structured_response_keeps_native_tool_parsing_when_tools_are_allowed"
         ),
-        &[(env_llm::DYN_PARSER_VERSION, "2")],
-    ) {
+        ChatCompletionToolChoiceOption::Auto,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn structured_response_keeps_required_native_tool() {
+    check_native_tool(
+        concat!(
+            module_path!(),
+            "::structured_response_keeps_required_native_tool"
+        ),
+        ChatCompletionToolChoiceOption::Required,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn structured_response_keeps_named_native_tool() {
+    check_native_tool(
+        concat!(
+            module_path!(),
+            "::structured_response_keeps_named_native_tool"
+        ),
+        ChatCompletionToolChoiceOption::Named(ChatCompletionNamedToolChoice {
+            r#type: ChatCompletionToolType::Function,
+            function: FunctionName {
+                name: "get_weather".into(),
+            },
+        }),
+    )
+    .await;
+}
+
+async fn check_native_tool(path: &str, tool_choice: ChatCompletionToolChoiceOption) {
+    if test_utils::run_isolated(path, &[(env_llm::DYN_PARSER_VERSION, "2")]) {
         return;
     }
 
@@ -3958,24 +3992,19 @@ async fn structured_response_keeps_native_tool_parsing_when_tools_are_allowed() 
         "<|tool_call_argument_begin|>{\"location\":\"Paris\"}",
         "<|tool_call_end|><|tool_calls_section_end|>",
     );
-    for tool_choice in [
-        ChatCompletionToolChoiceOption::Auto,
-        ChatCompletionToolChoiceOption::Required,
-    ] {
-        let mut request = streaming_tool_request(tool_choice);
-        request.inner.response_format = streaming_json_object_request(false).inner.response_format;
-        let input = stream::iter(
-            [mock_content_chunk(native_tool_call), mock_final_chunk()].map(Annotated::from_data),
-        );
-        let output = preprocessor
-            .postprocessor_parsing_stream(input, &request, false, false)
-            .unwrap();
-        let result = drain_stream(output).await;
-        assert!(result.content.is_empty());
-        assert_eq!(result.tool_calls.len(), 1);
-        assert_eq!(result.tool_calls[0].name.as_deref(), Some("get_weather"));
-        assert_eq!(result.finish_reasons, vec![FinishReason::ToolCalls]);
-    }
+    let mut request = streaming_tool_request(tool_choice);
+    request.inner.response_format = streaming_json_object_request(false).inner.response_format;
+    let input = stream::iter(
+        [mock_content_chunk(native_tool_call), mock_final_chunk()].map(Annotated::from_data),
+    );
+    let output = preprocessor
+        .postprocessor_parsing_stream(input, &request, false, false)
+        .unwrap();
+    let result = drain_stream(output).await;
+    assert!(result.content.is_empty());
+    assert_eq!(result.tool_calls.len(), 1);
+    assert_eq!(result.tool_calls[0].name.as_deref(), Some("get_weather"));
+    assert_eq!(result.finish_reasons, vec![FinishReason::ToolCalls]);
 }
 
 /// A correct final aggregate can hide buffering; require progress while the
