@@ -201,8 +201,16 @@ func TestPendingCheckpointHoldsAnAddedWorkload(t *testing.T) {
 	require.Equal(t, []string{checkpointTestKey}, child.Status.CheckpointDownload.Checkpoints)
 	before := findLPXTestPodCliqueSet(t, objects)
 
-	t.Log("Add a second workload, which renames the scaling groups, while its checkpoint download is pending")
+	t.Log("Switch to another immutable build with the same checkpoint")
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dgd), dgd))
+	writeLPXCheckpointTestBuild(t, root, "shared", lpx.PipelineHybrid, checkpointTestModel, checkpointTestRevision)
+	dgd.Spec.Components[0].LPX.BuildID = filepath.Join(root, "shared")
+	_, progress, err := r.prepareWorkloads(ctx, child, dgd, true)
+	require.NoError(t, err)
+	require.False(t, progress.waiting)
+	require.Equal(t, []string{checkpointTestKey}, child.Status.CheckpointDownload.Checkpoints)
+
+	t.Log("Add a second workload, which renames the scaling groups, while its checkpoint download is pending")
 	second := dgd.Spec.Components[0].DeepCopy()
 	second.ComponentName = "second"
 	second.LPX.BuildID = modelDownloadTestBuildID

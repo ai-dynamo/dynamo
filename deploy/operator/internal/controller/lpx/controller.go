@@ -327,18 +327,21 @@ func (r *graphReconciler) matchingDGD(ctx context.Context, deployment *v1alpha1.
 func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, existing bool) ([]*lpx.Workload, downloadProgress, error) {
 	progress := downloadProgress{keys: make(map[string]bool)}
 	builds, byComponent, err := collectBuilds(dgd, r.modelRegistry)
-	if err != nil {
-		return nil, progress, err
-	}
 	confirmed, _, oldest := checkDownloads(r.downloads, dgd, &progress, builds, func(build url.URL) string { return build.String() }, r.modelRegistry.EnsureDownloaded)
 	for _, key := range byComponent {
 		progress.keys[key] = true
 	}
-	owner := client.ObjectKeyFromObject(dgd)
-	r.downloads.releaseExcept(owner, progress.retains)
+	defer func() {
+		r.downloads.releaseExcept(client.ObjectKeyFromObject(dgd), func(key string, ref downloadOwner) bool {
+			return ref.dgd.UID == dgd.UID && progress.retains(key, ref)
+		})
+	}()
 	deployment.Status.ModelDownload = nil
 	if len(builds) > 0 {
 		deployment.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: confirmed, LastCheckedAt: oldest}
+	}
+	if err != nil {
+		return nil, progress, err
 	}
 	if progress.waiting {
 		setReadyCondition(deployment, v1beta1.DGDStatePending, modelDownloadPendingMessage)
@@ -356,7 +359,6 @@ func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1al
 	if len(checkpoints) > 0 || deployment.Status.CheckpointDownload != nil {
 		deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{Checkpoints: confirmed, LastCheckedAt: oldest}
 	}
-	r.downloads.releaseExcept(owner, progress.retains)
 	if len(pending) > 0 {
 		setReadyCondition(deployment, v1beta1.DGDStatePending, checkpointDownloadPendingMessage+": "+strings.Join(pending, ", "))
 		if !existing || progress.cold && progress.retry {

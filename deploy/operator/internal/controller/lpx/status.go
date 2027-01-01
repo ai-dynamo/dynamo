@@ -261,11 +261,15 @@ func pipelineRequestDiagnosticMessage(summary string, diagnostics []lpxv1alpha1.
 }
 
 func truncateConditionMessage(message string) string {
-	if len(message) <= maxConditionMessageSize {
+	return truncateMessage(message, maxConditionMessageSize)
+}
+
+func truncateMessage(message string, limit int) string {
+	if len(message) <= limit {
 		return message
 	}
 	const suffix = "..."
-	last := maxConditionMessageSize - len(suffix)
+	last := limit - len(suffix)
 	for last > 0 && !utf8.ValidString(message[:last]) {
 		last--
 	}

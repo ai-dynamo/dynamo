@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -166,7 +167,7 @@ func TestEndpointChangeRequiresConfirmation(t *testing.T) {
 	child, dgd, _ := newLPXTestDGD(t, lpx.PipelineSingle)
 	dgd.Spec.Components[0].LPX.BuildID = modelDownloadTestBuildID
 	registry := newModelDownloadRegistry(t)
-	registry.err = map[string]error{modelDownloadTestBuildID: errors.New("unavailable")}
+	registry.err = map[string]error{modelDownloadTestBuildID: errors.New("unavailable" + strings.Repeat("界", 1000))}
 	r := newLPXTestReconciler(t, registry, child, dgd)
 	child.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: []string{modelDownloadTestBuildID}, LastCheckedAt: new(metav1.Now())}
 	child.Status.ObservedGeneration = child.Generation
@@ -183,6 +184,8 @@ func TestEndpointChangeRequiresConfirmation(t *testing.T) {
 	case event := <-recorder.Events:
 		require.Contains(t, event, "Warning ModelDownloadFailed")
 		require.Contains(t, event, "unavailable")
+		require.LessOrEqual(t, len(event), 1024+len("Warning ModelDownloadFailed "))
+		require.Contains(t, event, "...")
 	case <-time.After(5 * time.Second):
 		t.Fatal("missing download warning")
 	}

@@ -7,6 +7,7 @@ package lpx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"sort"
@@ -93,6 +94,7 @@ func checkDownloads[T any](q *downloadQueue, owner *v1beta1.DynamoGraphDeploymen
 }
 
 func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistry) ([]url.URL, map[string]string, error) {
+	var errs []error
 	byComponent := make(map[string]string)
 	buildsByKey := make(map[string]url.URL)
 
@@ -105,7 +107,8 @@ func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistr
 		// Each LPX component owns one build, including an agent-only draft.
 		buildURL, err := registry.BuildURL(config.BuildID)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolve LPX build URL %q: %w", config.BuildID, err)
+			errs = append(errs, fmt.Errorf("resolve LPX build URL %q: %w", config.BuildID, err))
+			continue
 		}
 
 		byComponent[component.ComponentName] = buildURL.String()
@@ -122,5 +125,5 @@ func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistr
 		return builds[i].String() < builds[j].String()
 	})
 
-	return builds, byComponent, nil
+	return builds, byComponent, errors.Join(errs...)
 }

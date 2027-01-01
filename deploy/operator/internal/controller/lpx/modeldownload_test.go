@@ -50,6 +50,21 @@ func TestRemovedBuildDuringManifestFailure(t *testing.T) {
 	processDownloads(t, r.downloads)
 	exhaustDownload(t, r.downloads, modelDownloadTestBuildID)
 
+	t.Log("Keep a valid reference when a sibling URL is invalid")
+	invalid := component.DeepCopy()
+	invalid.ComponentName = "invalid"
+	invalid.LPX.BuildID = "relative-build-id"
+	dgd.Spec.Components = append(dgd.Spec.Components, *invalid)
+	_, progress, err := r.prepareWorkloads(t.Context(), child, dgd, false)
+	require.ErrorContains(t, err, "relative-build-id")
+	require.False(t, progress.retry)
+	component = &dgd.Spec.Components[0]
+	component.LPX.BuildID = "invalid"
+	_, _, err = r.prepareWorkloads(t.Context(), child, dgd, false)
+	require.Error(t, err)
+	require.Empty(t, r.downloads.jobs)
+	dgd.Spec.Components = dgd.Spec.Components[:1]
+
 	t.Log("Switch to a build already confirmed for a different owner")
 	other := dgd.DeepCopy()
 	other.Name = "other"

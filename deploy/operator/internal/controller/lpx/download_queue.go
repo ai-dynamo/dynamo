@@ -5,6 +5,7 @@ package lpx
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -114,11 +115,13 @@ func (q *downloadQueue) process(ctx context.Context, key string) {
 }
 
 func (q *downloadQueue) warn(owner *v1beta1.DynamoGraphDeployment, key string, job *download) {
+	reason := "ModelDownloadFailed"
+	note := fmt.Sprintf("Download %q failed on attempt %d/%d: %v", key, job.failures, maxDownloadAttempts, job.err)
 	if job.failures == maxDownloadAttempts {
-		q.recorder.Eventf(owner, nil, corev1.EventTypeWarning, "ModelDownloadExhausted", "Download", "Download %q failed after %d attempts: %v. Restore access and restart the operator or remove all references before retrying.", key, job.failures, job.err)
-		return
+		reason = "ModelDownloadExhausted"
+		note = fmt.Sprintf("Download %q failed after %d attempts: %v. Restore access and restart the operator or remove all references before retrying.", key, job.failures, job.err)
 	}
-	q.recorder.Eventf(owner, nil, corev1.EventTypeWarning, "ModelDownloadFailed", "Download", "Download %q failed on attempt %d/%d: %v", key, job.failures, maxDownloadAttempts, job.err)
+	q.recorder.Eventf(owner, nil, corev1.EventTypeWarning, reason, "Download", "%s", truncateMessage(note, 1024))
 }
 
 // ensure returns the last success, even after expiry, so an existing graph can
