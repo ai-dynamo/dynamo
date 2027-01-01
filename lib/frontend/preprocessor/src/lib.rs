@@ -3165,6 +3165,34 @@ impl OpenAIPreprocessor {
         )
     }
 
+    fn build_request_end_trace_state(
+        &self,
+        request: &PreprocessedRequest,
+        tracker: &Option<Arc<RequestTracker>>,
+        context: &mut dynamo_runtime::pipeline::Context<()>,
+    ) -> Option<dynamo_telemetry::request_trace::RequestEndTraceState> {
+        use dynamo_telemetry::request_trace::{
+            REQUEST_TRACE_HASH_GEOMETRY_CONTEXT_KEY, RequestTraceHashGeometry,
+            build_request_end_trace_state_with_hash_lookahead, policy,
+        };
+
+        if !policy().emit_request_end_records() {
+            return None;
+        }
+        let (block_size, lookahead_tokens) = self.request_trace_hash_geometry();
+        context.insert(
+            REQUEST_TRACE_HASH_GEOMETRY_CONTEXT_KEY,
+            RequestTraceHashGeometry::new((block_size, lookahead_tokens)),
+        );
+        build_request_end_trace_state_with_hash_lookahead(
+            request,
+            tracker,
+            context,
+            block_size,
+            lookahead_tokens,
+        )
+    }
+
     /// Assemble preprocessing state for the requested OpenAI surface.
     ///
     /// Embedding and completion constructors skip chat-parser validation while
@@ -9189,29 +9217,8 @@ impl
         )?;
 
         tracing::trace!(model = %common_request.model, token_count = common_request.token_ids.len(), ?prompt_injected_reasoning, "Pre-processed request");
-        let (trace_block_size, trace_lookahead_tokens) =
-            if dynamo_telemetry::request_trace::policy().emit_request_end_records() {
-                self.request_trace_hash_geometry()
-            } else {
-                (0, 0)
-            };
-        if dynamo_telemetry::request_trace::policy().emit_request_end_records() {
-            context.insert(
-                dynamo_telemetry::request_trace::REQUEST_TRACE_HASH_GEOMETRY_CONTEXT_KEY,
-                dynamo_telemetry::request_trace::RequestTraceHashGeometry::new((
-                    trace_block_size,
-                    trace_lookahead_tokens,
-                )),
-            );
-        }
         let trace_state =
-            dynamo_telemetry::request_trace::build_request_end_trace_state_with_hash_lookahead(
-                &common_request,
-                &tracker,
-                &context,
-                trace_block_size,
-                trace_lookahead_tokens,
-            );
+            self.build_request_end_trace_state(&common_request, &tracker, &mut context);
         let trace_tokens_enabled = trace_state.is_some();
         let trace_finish_reason_metadata =
             dynamo_telemetry::request_trace::finish_reason_metadata_handle(&trace_state);
@@ -9440,29 +9447,8 @@ impl
         }
         scope.complete_request(&mut common_request);
 
-        let (trace_block_size, trace_lookahead_tokens) =
-            if dynamo_telemetry::request_trace::policy().emit_request_end_records() {
-                self.request_trace_hash_geometry()
-            } else {
-                (0, 0)
-            };
-        if dynamo_telemetry::request_trace::policy().emit_request_end_records() {
-            context.insert(
-                dynamo_telemetry::request_trace::REQUEST_TRACE_HASH_GEOMETRY_CONTEXT_KEY,
-                dynamo_telemetry::request_trace::RequestTraceHashGeometry::new((
-                    trace_block_size,
-                    trace_lookahead_tokens,
-                )),
-            );
-        }
         let trace_state =
-            dynamo_telemetry::request_trace::build_request_end_trace_state_with_hash_lookahead(
-                &common_request,
-                &tracker,
-                &context,
-                trace_block_size,
-                trace_lookahead_tokens,
-            );
+            self.build_request_end_trace_state(&common_request, &tracker, &mut context);
         let trace_tokens_enabled = trace_state.is_some();
         let trace_finish_reason_metadata =
             dynamo_telemetry::request_trace::finish_reason_metadata_handle(&trace_state);

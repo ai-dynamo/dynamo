@@ -1645,7 +1645,6 @@ mod tests {
                     enabled && mode != "encode",
                     "{mode}, caller set {enabled}"
                 );
-                // The missing-lookahead warning follows the same setting.
                 assert_eq!(engine.kv_routing, config.enable_kv_routing, "{mode}");
             }
         }
