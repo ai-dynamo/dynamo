@@ -50,7 +50,7 @@ func newLPXModelRegistry(config *configv1alpha1.OperatorConfiguration) (lpx.Mode
 }
 
 type downloadProgress struct {
-	keys              map[string]bool
+	selected          map[string]bool // The value is true while the job can retry.
 	checkpointSources map[string][]string
 	waiting           bool
 	retry             bool
@@ -59,12 +59,12 @@ type downloadProgress struct {
 // A manifest outage leaves the checkpoint set incomplete. Each unchanged
 // immutable build still owns its previously discovered checkpoint.
 func (p downloadProgress) retains(key string, ref downloadOwner) bool {
-	if p.keys[key] {
+	if _, ok := p.selected[key]; ok {
 		return true
 	}
 	if p.checkpointSources == nil {
 		for _, source := range ref.checkpointSources {
-			if p.keys[source] {
+			if _, ok := p.selected[source]; ok {
 				return true
 			}
 		}
@@ -75,10 +75,11 @@ func (p downloadProgress) retains(key string, ref downloadOwner) bool {
 func checkDownloads[T any](q *downloadQueue, owner *v1beta1.DynamoGraphDeployment, progress *downloadProgress, items []T, key func(T) string, run func(context.Context, T) (bool, error)) (confirmed, pending []string, oldest *metav1.Time) {
 	for _, item := range items {
 		k := key(item)
-		progress.keys[k] = true
+		progress.selected[k] = false
 		completed, exhausted := q.ensure(owner, k, func(ctx context.Context) (bool, error) { return run(ctx, item) }, progress.checkpointSources[k]...)
 		if time.Since(completed) >= modelDownloadRefreshInterval {
 			pending = append(pending, k)
+			progress.selected[k] = !exhausted
 			progress.waiting = true
 			progress.retry = progress.retry || !exhausted
 			continue

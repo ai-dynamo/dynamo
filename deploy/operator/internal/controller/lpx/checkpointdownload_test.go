@@ -261,6 +261,9 @@ func TestPendingCheckpointHoldsAnAddedWorkload(t *testing.T) {
 	processDownloads(t, r.downloads)
 	require.Equal(t, []string{modelDownloadTestBuildID}, registry.calls)
 	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
+	require.Equal(t, child.Generation, child.Status.ObservedGeneration)
+	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
+	require.NotEmpty(t, child.Status.Components[dgd.Spec.Components[0].ComponentName].ComponentNames)
 	dgd.Spec.Components[1].LPX.BuildID = filepath.Join(root, "second")
 	updateTestDGD(t, r, child, dgd)
 

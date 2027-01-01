@@ -156,6 +156,7 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 	// placement refuses.
 	var stepErr, refused error
 	var applied bool
+	var capacityErr error
 
 	// Persist the combined outcome before converting errors into bounded retries.
 	defer func(previous *v1alpha1.LPXGraphDeploymentStatus) {
@@ -167,22 +168,13 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 			}
 		}
 
-		switch {
-		case applied && errors.Is(err, lpx.ErrBuildSnapshotAcquisition) && stepErr == nil && refused == nil:
+		// A refused plan takes precedence in a bounded condition message.
+		outage := applied && errors.Is(err, lpx.ErrBuildSnapshotAcquisition) && stepErr == nil && capacityErr == nil
+		if err == nil || outage {
 			deployment.Status.ObservedGeneration = deployment.Generation
-		// An error does not hide a refused plan of the same pass. The refusal is
-		// first: the condition message has a size limit, and a long error must not
-		// cut the refusal.
-		case err != nil:
+		}
+		if refused != nil || err != nil && !outage {
 			setReadyCondition(deployment, v1beta1.DGDStateFailed, errors.Join(refused, err).Error())
-		// A retry cannot change a refused plan. Report it and stop: the status write
-		// occurs one time, and the report stays until the user changes the workload,
-		// because the scheduler does not plan a committed request again.
-		case refused != nil:
-			setReadyCondition(deployment, v1beta1.DGDStateFailed, refused.Error())
-			deployment.Status.ObservedGeneration = deployment.Generation
-		default:
-			deployment.Status.ObservedGeneration = deployment.Generation
 		}
 
 		if statusErr := r.updateStatus(ctx, deployment, previous); statusErr != nil {
@@ -256,15 +248,17 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 		applied = workloadApplied(deployment)
 		r.reconcileReadiness(ctx, deployment, dgd, pcs, pcsgs, pclqs, appliedPipelineRequests(pcs, pcsgs, requests))
 		for _, group := range pcsgs {
-			if err := lpx.ValidateReplicas(group.Spec.Replicas); err != nil {
-				return ctrl.Result{}, err
+			if capacityErr = lpx.ValidateReplicas(group.Spec.Replicas); capacityErr != nil {
+				break
 			}
 		}
 
 		// A replacement Cyborg Pod of a serving replica must not wait behind its placement
 		// gate for a download. A placement error must not stop the PodCliqueSet write that
 		// corrects it.
-		refused, stepErr = r.reconcileCyborgPlacement(ctx, pcs, pcsgs, pclqs, requests)
+		if capacityErr == nil {
+			refused, stepErr = r.reconcileCyborgPlacement(ctx, pcs, pcsgs, pclqs, requests)
+		}
 	}
 
 	// Cleanup follows DGD handoff and owned Grove observations, but precedes downloads
@@ -273,9 +267,15 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 	stepErr = errors.Join(stepErr, r.removeReleasedAgentPods(ctx, pcsgs, requests))
 
 	workloads, progress, err := r.prepareWorkloads(ctx, deployment, dgd, pcs != nil)
+	if capacityErr != nil {
+		return ctrl.Result{}, errors.Join(capacityErr, err)
+	}
 	if workloads != nil {
-		result, err = r.reconcileWorkloads(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests, workloads, progress.waiting)
-	} else if pcs != nil && errors.Is(err, lpx.ErrBuildSnapshotAcquisition) {
+		result, err = r.reconcileWorkloads(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests, workloads, progress.waiting, applied)
+	} else if pcs != nil && (err == nil || errors.Is(err, lpx.ErrBuildSnapshotAcquisition)) {
+		if err == nil && !applied {
+			setWorkloadPending(deployment, modelDownloadPendingMessage)
+		}
 		stepErr = errors.Join(stepErr, r.retireExternalRequests(ctx, deployment, dgd, pcs, pcsgs, requests))
 	}
 	if isSchedulingFailedConditionCurrent(deployment) {
@@ -317,16 +317,18 @@ func (r *graphReconciler) matchingDGD(ctx context.Context, deployment *v1alpha1.
 }
 
 func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, existing bool) ([]*lpx.Workload, downloadProgress, error) {
-	progress := downloadProgress{keys: make(map[string]bool)}
+	progress := downloadProgress{selected: make(map[string]bool)}
 	builds, byComponent, err := collectBuilds(dgd, r.modelRegistry)
-	confirmed, _, oldest := checkDownloads(r.downloads, dgd, &progress, builds, func(build url.URL) string { return build.String() }, r.modelRegistry.EnsureDownloaded)
 	for _, key := range byComponent {
-		progress.keys[key] = true
+		progress.selected[key] = false
 	}
+	confirmed, _, oldest := checkDownloads(r.downloads, dgd, &progress, builds, func(build url.URL) string { return build.String() }, r.modelRegistry.EnsureDownloaded)
+
 	owner := client.ObjectKeyFromObject(dgd)
 	// A manifest read can block. Stop obsolete builds now, but keep pins until discovery ends.
 	r.downloads.releaseExcept(owner, func(key string, ref downloadOwner) bool {
-		return ref.dgd.UID == dgd.UID && (progress.keys[key] || len(ref.checkpointSources) > 0)
+		_, selected := progress.selected[key]
+		return ref.dgd.UID == dgd.UID && (selected || len(ref.checkpointSources) > 0)
 	})
 	defer func() {
 		r.downloads.releaseExcept(owner, progress.retains)
@@ -343,6 +345,10 @@ func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1al
 		return nil, progress, nil
 	}
 	workloads, err := r.resolveWorkloads(ctx, deployment, dgd)
+	var snapshot *lpx.BuildSnapshotError
+	if errors.As(err, &snapshot) && progress.selected[byComponent[snapshot.Component]] {
+		return nil, progress, nil
+	}
 	if err != nil {
 		return nil, progress, err
 	}
@@ -374,7 +380,7 @@ func (r *graphReconciler) reconcileWorkloads(
 	pclqs map[string]*grovev1alpha1.PodClique,
 	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
 	workloads []*lpx.Workload,
-	waiting bool,
+	waiting, applied bool,
 ) (result ctrl.Result, err error) {
 	// Share the rendered identities with capacity management and request publication.
 	desiredPCS, resources, err := r.renderDesiredPodCliqueSet(ctx, deployment, dgd, workloads, pcs, !waiting)
@@ -382,11 +388,8 @@ func (r *graphReconciler) reconcileWorkloads(
 		return ctrl.Result{}, err
 	}
 
-	if pcs != nil && !podCliqueSetLayoutMatches(pcs, desiredPCS) {
-		if waiting {
-			setWorkloadPending(deployment, modelDownloadPendingMessage)
-			return ctrl.Result{}, r.retireExternalRequests(ctx, deployment, dgd, pcs, pcsgs, requests)
-		}
+	layoutMatches := pcs == nil || desiredPCS != nil && podCliqueSetLayoutMatches(pcs, desiredPCS)
+	if !layoutMatches && !waiting {
 		setWorkloadPending(deployment, "Waiting for the previous PodCliqueSet and its requests to be deleted")
 		return ctrl.Result{}, deletePodCliqueSet(ctx, r, pcs)
 	}
@@ -404,7 +407,7 @@ func (r *graphReconciler) reconcileWorkloads(
 	)
 
 	// Prepare requests only after observing the PCS, in publication order.
-	if pcs != nil {
+	if pcs != nil && layoutMatches {
 		for _, workload := range workloads {
 			pcsg := pcsgs[workload.ScalingGroup()]
 			// Keep request ordinals aligned with the capacity Grove permits us to manage.
@@ -439,22 +442,26 @@ func (r *graphReconciler) reconcileWorkloads(
 		result = requeueForPipelineRequestDeadline(deadlineAt, result, err)
 	}()
 
-	if pcs != nil && (waiting || len(missingRequests) > 0) {
+	needsUpdate := !layoutMatches
+	if pcs != nil && layoutMatches && (waiting || len(missingRequests) > 0) {
 		change, err := commoncontroller.GetSpecChangeResult(pcs, desiredPCS, commoncontroller.WithPreservedListOrder(true))
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		if change.SpecNeedsUpdate {
-			if waiting {
-				setWorkloadPending(deployment, modelDownloadPendingMessage)
-				return ctrl.Result{}, r.retireExternalRequests(ctx, deployment, dgd, pcs, pcsgs, requests)
-			}
+		needsUpdate = change.SpecNeedsUpdate
+	}
+	if waiting && needsUpdate {
+		if !applied {
+			setWorkloadPending(deployment, modelDownloadPendingMessage)
+		}
+		return ctrl.Result{}, r.retireExternalRequests(ctx, deployment, dgd, pcs, pcsgs, requests)
+	}
+	if !waiting {
+		if needsUpdate && len(missingRequests) > 0 {
 			if err := r.validatePipelineRequests(ctx, pcs, missingRequests); err != nil {
 				return ctrl.Result{}, err
 			}
 		}
-	}
-	if !waiting {
 		// Synchronize configuration before any scale-up, scale-down, or request retirement.
 		if err := r.reconcileRuntimeResources(ctx, deployment, resources); err != nil {
 			return ctrl.Result{}, err
@@ -710,19 +717,41 @@ func (r *graphReconciler) reconcileReadiness(
 	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
 ) {
 	readiness := dynamo.GroveReadiness{Ready: true}
+	previous := deployment.Status.Components
 	deployment.Status.Components = make(map[string]v1alpha1.LPXComponentStatus)
 
 	byComponent := scalingGroupsByComponent(pcs, pcsgs)
 	groups := lpx.ComponentGroups(dgd)
 	for _, name := range slices.Sorted(maps.Keys(groups)) {
 		pcsg := byComponent[name]
+		wanted := len(groups[name])
+		members := slices.DeleteFunc(groups[name], func(member string) bool {
+			if pcsg != nil && byComponent[member] == pcsg {
+				return false
+			}
+			prior, ok := previous[member]
+			if !ok {
+				prior.ComponentReplicaStatus = dgd.Status.Components[member]
+			}
+			prior.Conditions = nil
+			deployment.Status.Components[member] = prior
+			return true
+		})
+		if pcsg == nil || len(members) == 0 {
+			readiness = dynamo.GroveReadiness{Message: "Waiting for the LPX scaling group for " + name}
+			continue
+		}
 		groupRequests := make(map[string]*lpxv1alpha1.LPUPipelineRequest)
 		for key, request := range requests {
 			if ref := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef; pcsg != nil && ref != nil && ref.Name == pcsg.Name {
 				groupRequests[key] = request
 			}
 		}
-		observed := dynamo.EvaluateLPXGroveReadiness(ctx, dgd, name, groups[name], pcs, pcsg, pclqs, groupRequests)
+		observed := dynamo.EvaluateLPXGroveReadiness(ctx, dgd, name, members, pcs, pcsg, pclqs, groupRequests)
+		if len(members) != wanted {
+			observed.Ready = false
+			observed.Message = "Waiting for all LPX components to join the scaling group for " + name
+		}
 
 		state := v1beta1.DGDStatePending
 		if observed.Ready {

@@ -39,6 +39,15 @@ var ErrUnsupportedRuntime = errors.New("unsupported LPX runtime")
 // immutable build snapshot from its backing store.
 var ErrBuildSnapshotAcquisition = errors.New("acquiring immutable LPX build snapshot")
 
+// BuildSnapshotError identifies the component whose manifest could not be read.
+type BuildSnapshotError struct {
+	Component string
+	Err       error
+}
+
+func (e *BuildSnapshotError) Error() string { return e.Err.Error() }
+func (e *BuildSnapshotError) Unwrap() error { return e.Err }
+
 // ResolveWorkloads resolves and names each LPX workload in serving-component order.
 // reader, dgd and registry must be non-nil, and dgd must have passed admission.
 // Inputs are not mutated.
@@ -126,13 +135,13 @@ func resolveWorkload(
 					return nil, fmt.Errorf("invalid LPX build for model %q build %q: %w", configuredModel, model.BuildID, acquireErr)
 				}
 
-				return nil, fmt.Errorf(
+				return nil, &BuildSnapshotError{Component: configuredModel, Err: fmt.Errorf(
 					"%w for model %q build %q: %w",
 					ErrBuildSnapshotAcquisition,
 					configuredModel,
 					model.BuildID,
 					acquireErr,
-				)
+				)}
 			}
 			snapshot = acquired
 		}

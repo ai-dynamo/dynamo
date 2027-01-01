@@ -250,7 +250,12 @@ func (r *graphReconciler) renderDesiredPodCliqueSet(
 	if err != nil {
 		return nil, nil, err
 	}
-	return pcs, resources, r.stampClientIdentity(ctx, dgd, pcs, createIdentity)
+	err = r.stampClientIdentity(ctx, dgd, pcs, createIdentity)
+	// A cache miss cannot authorize creation or a template comparison during a download.
+	if !createIdentity && apierrors.IsNotFound(err) {
+		return nil, nil, nil
+	}
+	return pcs, resources, err
 }
 
 // stampClientIdentity gives every LPX Pod its DGD's UID label, and mounts into each agent Pod's main
