@@ -1,5 +1,5 @@
 ---
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Speculative Decoding
 subtitle: Use a draft model to propose tokens that the main model verifies in one pass, with any engine
@@ -200,9 +200,15 @@ See `examples/backends/vllm/launch/agg_spec_decoding.sh` for the full configurat
 
 ### With KV-Aware Routing
 
-With EAGLE or MTP, vLLM hashes each KV block together with the tokens that follow it, which vLLM calls lookahead block hashes. The worker reports this lookahead (`num_hash_lookahead_tokens`) when it registers, and its KV events carry the lookahead tokens. The KV router hashes prompts and events with the same lookahead, so KV-aware routing matches the prefix-cache blocks that vLLM reuses.
+When lookahead block hashing is active, vLLM hashes each KV block together with the tokens that follow it. Its `num_hash_lookahead_tokens` sets that width. The KV router must use the same width to match cached blocks.
 
-vLLM before 0.36 does not report its lookahead to the Rust sidecar (`python -m dynamo.vllm.sidecar`). With that sidecar, set `--vllm-hash-lookahead-tokens` (or `DYN_VLLM_HASH_LOOKAHEAD_TOKENS`) to vLLM's `num_hash_lookahead_tokens`: `1` for EAGLE, EAGLE3, and MTP models with a single MTP module, or `num_speculative_tokens` for MTP models that run a separate module per draft step. Without it, the sidecar registers 0 and logs a warning at startup, and KV-aware routing matches no cached blocks.
+The Rust sidecar (`python -m dynamo.vllm.sidecar`) uses the lookahead vLLM reports. vLLM before 0.36 does not report it. Newer servers can also omit it when block hashing is disabled or engine ranks disagree. When it is absent, set `--vllm-hash-lookahead-tokens` (or `DYN_VLLM_HASH_LOOKAHEAD_TOKENS`) only after checking the common `num_hash_lookahead_tokens` used by the engines:
+
+- Use `0` for plain hashes, including Gemma 4 Assistant MTP on vLLM 0.35 and vLLM 0.34 with `disable_lookahead_block_hashes` enabled.
+- When lookahead hashing is active, EAGLE, EAGLE3, and single-module MTP drafters that use lookahead need `1`. MTP drafters that use a separate module per draft step need `num_speculative_tokens`.
+- If ranks disagree, align their hash settings first. One override cannot match different widths.
+
+Without a reported or configured value, a sidecar with KV routing enabled registers `0` and warns at startup. Cached blocks fail to match only if the engines use a nonzero hash lookahead.
 
 </Tab>
 <Tab title="SGLang">

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use dynamo_backend_common::transport::HttpEndpoint;
@@ -34,8 +34,7 @@ pub struct Args {
     #[arg(long, env = "DYN_VLLM_RL_WORLD_SIZE")]
     pub vllm_rl_world_size: Option<NonZeroU32>,
 
-    /// KV hash lookahead to register for vLLM versions that do not report it in gRPC metadata
-    /// (before 0.36).
+    /// KV hash lookahead to register when vLLM does not report it in gRPC metadata.
     ///
     /// Set it to vLLM's `num_hash_lookahead_tokens` when vLLM runs EAGLE, EAGLE3 or MTP
     /// speculative decoding with prefix caching, so KV-aware routing matches vLLM's block
@@ -161,6 +160,7 @@ mod tests {
             .mut_arg("vllm_http_endpoint", |arg| arg.env(None))
             .mut_arg("vllm_rl_world_size", |arg| arg.env(None))
             .mut_arg("vllm_hash_lookahead_tokens", |arg| arg.env(None))
+            .mut_arg("dyn_structural_tag", |arg| arg.env(None))
             .try_get_matches_from(["sidecar", "--grpc-endpoint", "worker.example:12345"])
             .unwrap();
         let options = Args::from_arg_matches(&matches).unwrap().engine_options();

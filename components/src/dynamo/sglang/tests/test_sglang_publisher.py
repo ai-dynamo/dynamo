@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
@@ -668,7 +668,10 @@ async def test_handle_non_leader_node_preserves_cancel_when_metrics_task_fails()
     assert runtime.health_calls == [True, False]
 
 
-def test_init_kv_event_publish_uses_worker_id_override(monkeypatch):
+@pytest.mark.parametrize("speculative_algorithm, lookahead", [(None, 0), ("EAGLE", 1)])
+def test_init_kv_event_publish_uses_worker_id_override(
+    monkeypatch, speculative_algorithm, lookahead
+):
     calls = []
 
     class FakeKvEventPublisher:
@@ -693,6 +696,7 @@ def test_init_kv_event_publish_uses_worker_id_override(monkeypatch):
     )
 
     server_args = SimpleNamespace(
+        speculative_algorithm=speculative_algorithm,
         kv_events_config='{"endpoint": "tcp://*:5557"}',
         page_size=16,
         dcp_size=2,
@@ -723,6 +727,7 @@ def test_init_kv_event_publish_uses_worker_id_override(monkeypatch):
     assert [call["dp_rank"] for call in calls] == [4, 5, 6, 7]
     assert {call["worker_id"] for call in calls} == {1234}
     assert {call["kv_block_size"] for call in calls} == {32}
+    assert {call["hash_lookahead_tokens"] for call in calls} == {lookahead}
 
 
 @pytest.mark.parametrize(

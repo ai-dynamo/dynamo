@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! The ZMQ-direct ingress: workers publish KV events to endpoints the catalog
@@ -114,6 +114,7 @@ impl KvEventIngress for ZmqDirectIngress {
                     && ranks.contains(&rank)
                     && old_endpoints.get(&rank) == endpoints.get(&rank)
                     && previous.replay_endpoint == record.replay_endpoint
+                    && previous.lookahead_tokens == record.lookahead_tokens
                     && previous.engine_owned_mm_identity.unwrap_or(false)
                         == record.engine_owned_mm_identity.unwrap_or(false)
                     && previous.mm_request_cache_scope.unwrap_or(false)
@@ -146,7 +147,7 @@ impl KvEventIngress for ZmqDirectIngress {
         endpoints.sort_by_key(|(rank, _)| *rank);
         for (dp_rank, endpoint) in endpoints {
             registry
-                .register(
+                .register_with_hash_lookahead(
                     record.worker_id,
                     endpoint,
                     dp_rank,
@@ -157,6 +158,7 @@ impl KvEventIngress for ZmqDirectIngress {
                     record.engine_owned_mm_identity.unwrap_or(false),
                     record.mm_request_cache_scope.unwrap_or(false),
                     record.idempotent_stores.unwrap_or(false),
+                    Some(record.lookahead_tokens),
                 )
                 .await
                 .map_err(|error| SelectionError::BadRequest(error.to_string()))?;

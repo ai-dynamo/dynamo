@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::ops::Range;
@@ -431,7 +431,7 @@ pub(crate) enum HashLookahead {
     /// vLLM did not report `L`, so the configured value is used.
     Configured(u32),
     /// vLLM did not report `L` and none was configured, so 0 is registered, with a warning:
-    /// under speculative decoding the router would match no cached blocks.
+    /// if the engine uses nonzero hash lookahead, the router cannot match its cached blocks.
     Unknown,
     /// As [`Self::Unknown`], but KV routing is off, so the lookahead does not matter.
     Unrouted,
@@ -479,9 +479,8 @@ impl HashLookahead {
                 hash_lookahead_tokens = tokens,
                 "vLLM does not report its KV hash lookahead; registering the value from `--vllm-hash-lookahead-tokens`"
             ),
-            // vLLM before 0.36 does not report it (vllm-project/vllm#72932).
             Self::Unknown => tracing::warn!(
-                "vLLM does not report its KV hash lookahead (vLLM before 0.36), so the sidecar registers 0. If vLLM runs EAGLE, EAGLE3 or MTP speculative decoding with prefix caching, KV-aware routing will match no cached blocks. Set `--vllm-hash-lookahead-tokens` (or `DYN_VLLM_HASH_LOOKAHEAD_TOKENS`) to vLLM's `num_hash_lookahead_tokens`, or to 0 to silence this warning"
+                "vLLM does not report a common KV hash lookahead, so the sidecar registers 0. Metadata can be absent on older servers, when block hashing is disabled, or when engine ranks disagree. If the engines use a common nonzero hash lookahead, KV-aware routing cannot match their cached blocks. Set `--vllm-hash-lookahead-tokens` (or `DYN_VLLM_HASH_LOOKAHEAD_TOKENS`) only when you know the common `num_hash_lookahead_tokens`; use 0 for plain hashes. If ranks disagree, align their hash settings first"
             ),
         }
     }
@@ -858,7 +857,6 @@ mod tests {
 
     #[test]
     fn registers_the_reported_hash_lookahead() {
-        // (reported by vLLM, `--vllm-hash-lookahead-tokens`, registered)
         for (reported, configured, registered) in [
             (Some(2), None, 2),
             (Some(2), Some(2), 2),
@@ -885,7 +883,6 @@ mod tests {
     #[test]
     fn hash_lookahead_names_its_source() {
         use HashLookahead::*;
-        // (reported by vLLM, `--vllm-hash-lookahead-tokens`, KV routing, resolved)
         for (reported, configured, kv_routing, expected) in [
             (Some(2), None, true, Reported(2)),
             (Some(2), Some(2), true, Reported(2)),
@@ -900,7 +897,6 @@ mod tests {
             ),
             (None, Some(3), true, Configured(3)),
             (None, Some(0), true, Configured(0)),
-            // The only case that warns about a missing lookahead.
             (None, None, true, Unknown),
             (None, None, false, Unrouted),
             (None, Some(3), false, Configured(3)),

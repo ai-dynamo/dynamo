@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::pin::Pin;
@@ -51,11 +51,12 @@ fn request_trace_rejection(common_request: &PreprocessedRequest) -> Option<&'sta
 fn shared_replay_metrics(
     token_ids: &[dynamo_frontend_protocols::TokenIdType],
     trace_block_size: usize,
+    hash_lookahead_tokens: u32,
 ) -> Option<Arc<RequestReplayMetrics>> {
     if trace_block_size == 0 {
         return None;
     }
-    super::replay_metrics(token_ids, trace_block_size).map(Arc::new)
+    super::replay_metrics(token_ids, trace_block_size, hash_lookahead_tokens).map(Arc::new)
 }
 
 pub fn build_request_end_trace_state(
@@ -64,11 +65,28 @@ pub fn build_request_end_trace_state(
     context: &Context<()>,
     trace_block_size: usize,
 ) -> Option<RequestEndTraceState> {
+    build_request_end_trace_state_with_hash_lookahead(
+        common_request,
+        tracker,
+        context,
+        trace_block_size,
+        0,
+    )
+}
+
+pub fn build_request_end_trace_state_with_hash_lookahead(
+    common_request: &PreprocessedRequest,
+    tracker: &Option<Arc<RequestTracker>>,
+    context: &Context<()>,
+    trace_block_size: usize,
+    hash_lookahead_tokens: u32,
+) -> Option<RequestEndTraceState> {
     build_request_end_trace_state_for_policy(
         common_request,
         tracker,
         context,
         trace_block_size,
+        hash_lookahead_tokens,
         super::policy().emit_request_end_records(),
     )
 }
@@ -78,6 +96,7 @@ fn build_request_end_trace_state_for_policy(
     tracker: &Option<Arc<RequestTracker>>,
     context: &Context<()>,
     trace_block_size: usize,
+    hash_lookahead_tokens: u32,
     request_trace_enabled: bool,
 ) -> Option<RequestEndTraceState> {
     let has_agent_context = common_request.agent_context.is_some();
@@ -107,7 +126,11 @@ fn build_request_end_trace_state_for_policy(
         }
     };
 
-    let replay_metrics = match shared_replay_metrics(&common_request.token_ids, trace_block_size) {
+    let replay_metrics = match shared_replay_metrics(
+        &common_request.token_ids,
+        trace_block_size,
+        hash_lookahead_tokens,
+    ) {
         Some(metrics) => metrics,
         None => {
             tracing::warn!(
@@ -373,9 +396,9 @@ mod tests {
 
     #[test]
     fn replay_hashing_requires_block_size() {
-        assert!(shared_replay_metrics(&[1, 2, 3], 0).is_none());
+        assert!(shared_replay_metrics(&[1, 2, 3], 0, 0).is_none());
 
-        let replay = shared_replay_metrics(&[1, 2, 3], 2).unwrap();
+        let replay = shared_replay_metrics(&[1, 2, 3], 2, 0).unwrap();
         assert_eq!(replay.input_sequence_hashes.len(), 2);
     }
 
@@ -384,11 +407,11 @@ mod tests {
         let token_ids = (0..131_072_u32).collect::<Vec<_>>();
 
         let started = Instant::now();
-        let request_only = shared_replay_metrics(&token_ids, 64).unwrap();
+        let request_only = shared_replay_metrics(&token_ids, 64, 0).unwrap();
         let request_elapsed = started.elapsed();
 
         let started = Instant::now();
-        let repeated = shared_replay_metrics(&token_ids, 64).unwrap();
+        let repeated = shared_replay_metrics(&token_ids, 64, 0).unwrap();
         let repeated_elapsed = started.elapsed();
 
         eprintln!(
@@ -560,6 +583,7 @@ mod tests {
             &Some(tracker.clone()),
             &context,
             2,
+            0,
             true,
         )
         .unwrap();
@@ -625,6 +649,7 @@ mod tests {
             &Some(tracker.clone()),
             &context,
             2,
+            0,
             true,
         )
         .unwrap();
@@ -654,7 +679,8 @@ mod tests {
 
         let plain = Context::new(());
         let state =
-            build_request_end_trace_state_for_policy(&request, &tracker, &plain, 2, true).unwrap();
+            build_request_end_trace_state_for_policy(&request, &tracker, &plain, 2, 0, true)
+                .unwrap();
         assert!(state.agent.as_ref().unwrap().client_tool_names.is_none());
 
         let mut context = Context::new(());
@@ -662,8 +688,9 @@ mod tests {
             crate::request_trace::CLIENT_TOOL_NAMES_CONTEXT_KEY,
             crate::request_trace::ClientToolNames(Arc::new(Default::default())),
         );
-        let state = build_request_end_trace_state_for_policy(&request, &tracker, &context, 2, true)
-            .unwrap();
+        let state =
+            build_request_end_trace_state_for_policy(&request, &tracker, &context, 2, 0, true)
+                .unwrap();
         assert!(state.agent.as_ref().unwrap().client_tool_names.is_some());
     }
 
@@ -683,7 +710,8 @@ mod tests {
         let tracker = Some(Arc::new(RequestTracker::new()));
         let context = Context::new(());
 
-        let state = build_request_end_trace_state_for_policy(&request, &tracker, &context, 2, true);
+        let state =
+            build_request_end_trace_state_for_policy(&request, &tracker, &context, 2, 0, true);
 
         assert!(state.is_none());
     }

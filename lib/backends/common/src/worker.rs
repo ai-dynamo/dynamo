@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! `Worker` — runtime lifecycle driver for an [`LLMEngine`].
@@ -3198,7 +3198,6 @@ mod tests {
                 max_num_seqs: Some(16),
                 max_num_batched_tokens: Some(8192),
                 max_gpu_lora_count: Some(8),
-                hash_lookahead_tokens: 1,
                 ..Default::default()
             }),
             ..EngineConfig::default()
@@ -3214,7 +3213,6 @@ mod tests {
         assert_eq!(runtime_config.max_num_seqs, Some(16));
         assert_eq!(runtime_config.max_num_batched_tokens, Some(8192));
         assert_eq!(runtime_config.max_gpu_lora_count, Some(8));
-        assert!(runtime_config.enable_eagle);
         assert_eq!(runtime_config.tool_call_parser.as_deref(), Some("kimi_k2"));
         assert_eq!(runtime_config.reasoning_parser.as_deref(), Some("kimi_k25"));
         assert_eq!(

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! PyO3 bridge for `dynamo_backend_common::Worker`.
@@ -916,9 +916,10 @@ impl PyEngineCore {
                     max_gpu_lora_count: opt_attr::<u32>(&v, "max_gpu_lora_count")?,
                     data_parallel_size: opt_attr::<u32>(&v, "data_parallel_size")?,
                     data_parallel_start_rank: opt_attr::<u32>(&v, "data_parallel_start_rank")?,
-                    hash_lookahead_tokens: opt_attr::<u32>(&v, "hash_lookahead_tokens")?.unwrap_or(
-                        u32::from(opt_attr::<bool>(&v, "enable_eagle")?.unwrap_or(false)),
-                    ),
+                    hash_lookahead_tokens: match opt_attr::<u32>(&v, "hash_lookahead_tokens")? {
+                        Some(tokens) => tokens,
+                        None => u32::from(opt_attr::<bool>(&v, "enable_eagle")?.unwrap_or(false)),
+                    },
                     bootstrap_host: opt_attr::<String>(&v, "bootstrap_host")?,
                     bootstrap_port: opt_attr::<u16>(&v, "bootstrap_port")?,
                 }),

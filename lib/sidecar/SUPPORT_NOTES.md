@@ -1,5 +1,5 @@
 <!--
-SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 SPDX-License-Identifier: Apache-2.0
 -->
 
@@ -28,7 +28,7 @@ The standard generation path requires one completion per request (`n=1`). It acc
 
 The sidecar forwards the router's KV hint to aggregated and prefill requests. The vLLM gRPC API carries each hint action's payload as a `google.protobuf.Struct`, whose numbers are doubles. A 64-bit block hash in `kv.fetch` is an example of an integer above 2^53. If a payload holds such an integer, the sidecar drops that action with a warning. The request runs without the action.
 
-Runtime weight updates require the engine to report support for weight updates. Sleep and wake controls require engine support for sleep mode. Configure speculative decoding in the native engine. vLLM before 0.36 does not report the KV hash lookahead that EAGLE, EAGLE3 and MTP add to its block hashes, so the sidecar registers 0 and logs a warning; set `--vllm-hash-lookahead-tokens` (or `DYN_VLLM_HASH_LOOKAHEAD_TOKENS`) to vLLM's `num_hash_lookahead_tokens` for KV-aware routing to match its cached blocks. Test each model, algorithm, routing, disaggregation, and telemetry combination separately.
+Runtime weight updates require the engine to report support for weight updates. Sleep and wake controls require engine support for sleep mode. Configure speculative decoding in the native engine. When vLLM does not report a common KV hash lookahead, the sidecar registers 0 and warns if KV routing is enabled. Metadata can be absent on older servers, when hashing is disabled, or when ranks disagree. Set `--vllm-hash-lookahead-tokens` (or `DYN_VLLM_HASH_LOOKAHEAD_TOKENS`) to the engines' common `num_hash_lookahead_tokens` only after checking it. Plain hashes need 0, including Gemma 4 Assistant MTP on vLLM 0.35 and vLLM 0.34 with `disable_lookahead_block_hashes` enabled; missing nonzero lookahead prevents cache matches. Align ranks that use different widths before setting an override. Test each model, algorithm, routing, disaggregation, and telemetry combination separately.
 
 If an output stream closes early without an error, the sidecar treats the closure as a protocol error. Request migration does not retry this error. See the [shared operational limits](#operational-limits) for migration rules, observability, planning, cache offloading, and shutdown behavior.
 

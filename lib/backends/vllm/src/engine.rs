@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use tonic_v14 as tonic;
@@ -79,7 +79,7 @@ pub struct VllmEngineOptions {
     /// parallelism.
     pub rl_world_size: Option<NonZeroU32>,
     /// KV hash lookahead to register when vLLM does not report one in gRPC
-    /// metadata (before 0.36). A value vLLM reports wins.
+    /// metadata. A value vLLM reports wins.
     pub hash_lookahead_tokens: Option<u32>,
     /// An explicit structural-tag setting. When unset, structural tags are on
     /// for vLLM versions that compile them.
