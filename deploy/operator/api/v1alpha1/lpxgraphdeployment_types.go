@@ -80,6 +80,28 @@ type LPXGraphDeploymentStatus struct {
 	// presence also records that the deployment adopts build checkpoints.
 	// +optional
 	CheckpointDownload *CheckpointDownloadStatus `json:"checkpointDownload,omitempty"`
+	// lastDownloadFailure keeps a terminal error visible during a retry.
+	// +optional
+	LastDownloadFailure *LPXDownloadFailure `json:"lastDownloadFailure,omitempty"`
+}
+
+// LPXDownloadFailure identifies the input that failed to download.
+type LPXDownloadFailure struct {
+	// key is the resolved build URL or checkpoint in <model>@<revision> form.
+	// +required
+	Key string `json:"key"`
+	// observedGeneration identifies the graph inputs at the time of failure.
+	// +required
+	ObservedGeneration int64 `json:"observedGeneration"`
+	// buildsDigest distinguishes registry changes within one generation.
+	// +required
+	BuildsDigest string `json:"buildsDigest"`
+	// refresh is true if the workload was already published when the download failed.
+	// +required
+	Refresh bool `json:"refresh"`
+	// message describes the failed download.
+	// +required
+	Message string `json:"message"`
 }
 
 // ModelDownloadStatus contains the status of remote LPU model downloads.

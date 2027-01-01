@@ -16,14 +16,12 @@ import (
 
 const (
 	noCheckpoints                    = "none"
+	adoptedCheckpoints               = "adopted"
 	explicitWeights                  = "explicit"
 	checkpointDownloadPendingMessage = "Waiting for checkpoint downloads to complete"
 )
 
 func (r *graphReconciler) downloadCheckpoints(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, checkpoints []*lpx.Checkpoint) downloadResult {
-	if len(checkpoints) == 0 {
-		return downloadResult{}
-	}
 	previous := deployment.Status.CheckpointDownload
 	if previous == nil {
 		previous = &v1alpha1.CheckpointDownloadStatus{}

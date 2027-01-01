@@ -5,6 +5,7 @@ package lpx
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"slices"
 	"sync"
@@ -12,6 +13,8 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
@@ -30,19 +33,21 @@ type modelPreparations struct {
 }
 
 type modelExpressTask struct {
-	uid              types.UID
-	generation       int64
-	revision, builds string
-	adopt            bool
-	cancel           context.CancelFunc
-	retrying         bool
-	result           *modelPreparation
-	failure          string
+	uid        types.UID
+	generation int64
+	builds     string
+	adopt      bool
+	cancel     context.CancelFunc
+	retrying   bool
+	result     *modelPreparation
+	failure    string
 }
 
 type modelPreparation struct {
 	models, checkpoints downloadResult
-	manifestErr         error
+	err                 error
+	failedKey           string
+	outage              bool
 	preparedWorkloads
 }
 
@@ -51,27 +56,50 @@ type preparedWorkloads struct {
 	modelInputs string
 }
 
+// Resolution can also fail on local validation or Kubernetes reads.
+func (p *modelPreparation) fail(err error, key string) {
+	p.err = err
+	if key == "" && !errors.Is(err, lpx.ErrBuildSnapshotAcquisition) {
+		return
+	}
+	code := status.Code(err)
+	if code == codes.Unavailable || code == codes.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
+		p.outage = true
+		return
+	}
+	p.failedKey = key
+}
+
 // Only the graph reconciler renders or publishes the prepared workloads.
 func (r *graphReconciler) prepareModels(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, builds []url.URL, digest string, adopt bool) *modelPreparation {
 	result := &modelPreparation{models: r.downloadModels(ctx, deployment, builds)}
-	if !result.models.complete() {
+	if result.models.err != nil {
+		result.fail(result.models.err, result.models.failedKey)
+		return result
+	}
+	if len(result.models.pending) != 0 {
 		return result
 	}
 
-	result.workloads, result.manifestErr = r.resolveWorkloads(ctx, deployment, dgd)
-	if result.manifestErr != nil {
+	workloads, err := r.resolveWorkloads(ctx, deployment, dgd)
+	if err != nil {
+		result.fail(err, "")
 		return result
 	}
-	checkpoints := workloadCheckpoints(result.workloads)
-	selection := noCheckpoints
-	if len(checkpoints) != 0 {
-		selection = explicitWeights
-		if adopt {
-			selection = downloadDigest(checkpoints, (*lpx.Checkpoint).Key)
-			result.checkpoints = r.downloadCheckpoints(ctx, deployment, checkpoints)
+	result.workloads = workloads
+	checkpoints := workloadCheckpoints(workloads)
+	switch {
+	case len(checkpoints) == 0:
+		result.modelInputs = digest + ":" + noCheckpoints
+	case !adopt:
+		result.modelInputs = digest + ":" + explicitWeights
+	default:
+		result.modelInputs = digest + ":" + adoptedCheckpoints
+		result.checkpoints = r.downloadCheckpoints(ctx, deployment, checkpoints)
+		if result.checkpoints.err != nil {
+			result.fail(result.checkpoints.err, result.checkpoints.failedKey)
 		}
 	}
-	result.modelInputs = digest + ":" + selection
 	return result
 }
 
@@ -103,11 +131,11 @@ func (r *graphReconciler) startPreparation(
 
 	task := p.graphs[key]
 	if task == nil || task.uid != deployment.UID || task.generation != deployment.Generation ||
-		task.revision != deployment.Spec.InputRevision || task.builds != digest || task.adopt != adopt {
+		task.builds != digest || task.adopt != adopt {
 		if task != nil && task.cancel != nil {
 			task.cancel()
 		}
-		task = &modelExpressTask{uid: deployment.UID, generation: deployment.Generation, revision: deployment.Spec.InputRevision, builds: digest, adopt: adopt}
+		task = &modelExpressTask{uid: deployment.UID, generation: deployment.Generation, builds: digest, adopt: adopt}
 		p.graphs[key] = task
 	}
 	if task.cancel != nil {

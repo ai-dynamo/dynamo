@@ -347,6 +347,32 @@ spec:
                   x-kubernetes-list-map-keys:
                     - type
                   x-kubernetes-list-type: map
+                lastDownloadFailure:
+                  description: lastDownloadFailure keeps a terminal error visible during a retry.
+                  properties:
+                    buildsDigest:
+                      description: buildsDigest distinguishes registry changes within one generation.
+                      type: string
+                    key:
+                      description: key is the resolved build URL or checkpoint in <model>@<revision> form.
+                      type: string
+                    message:
+                      description: message describes the failed download.
+                      type: string
+                    observedGeneration:
+                      description: observedGeneration identifies the graph inputs at the time of failure.
+                      format: int64
+                      type: integer
+                    refresh:
+                      description: refresh is true if the workload was already published when the download failed.
+                      type: boolean
+                  required:
+                    - buildsDigest
+                    - key
+                    - message
+                    - observedGeneration
+                    - refresh
+                  type: object
                 modelDownload:
                   description: modelDownload retains the existing remote-build download progress.
                   properties:

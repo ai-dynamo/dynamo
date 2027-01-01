@@ -9,9 +9,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
-	"sort"
 	"time"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
@@ -51,38 +51,24 @@ func newLPXModelRegistry(config *configv1alpha1.OperatorConfiguration) (lpx.Mode
 	return registry, nil
 }
 
-// Hash the sorted download keys without exposing registry paths on the PCS.
-func downloadDigest[T any](items []T, key func(T) string) string {
-	h := sha256.New()
-	for _, item := range items {
-		_, _ = fmt.Fprintf(h, "%q", key(item))
-	}
-	return fmt.Sprintf("sha256:%x", h.Sum(nil))
-}
-
 func buildKey(build url.URL) string { return build.String() }
 
 type downloadResult struct {
 	downloaded    []string
-	pending       []pendingDownload
+	pending       []string
 	lastCheckedAt *metav1.Time
-	failedIndex   int
+	failedKey     string
 	err           error
 }
 
 func (d downloadResult) complete() bool { return d.err == nil && len(d.pending) == 0 }
-
-type pendingDownload struct {
-	index int
-	key   string
-}
 
 func ensureDownloaded[T any](
 	ctx context.Context, items []T, existing []string, checkedAt *metav1.Time,
 	kind string, key func(T) string, download func(context.Context, T) (bool, error),
 ) downloadResult {
 	var result downloadResult
-	for index, item := range items {
+	for _, item := range items {
 		if ctx.Err() != nil {
 			result.err = ctx.Err()
 			return result
@@ -97,18 +83,16 @@ func ensureDownloaded[T any](
 
 		// Keep other cached confirmations, but do not start another stream after a failure.
 		if result.err != nil {
-			// An outage on an earlier input leaves this download unconfirmed.
-			result.pending = append(result.pending, pendingDownload{index, name})
 			continue
 		}
 		ready, err := download(ctx, item)
 		if err != nil {
-			result.failedIndex = index
+			result.failedKey = name
 			result.err = fmt.Errorf("%s %q download failed: %w", kind, name, err)
 			continue
 		}
 		if !ready {
-			result.pending = append(result.pending, pendingDownload{index, name})
+			result.pending = append(result.pending, name)
 			continue
 		}
 		result.downloaded = append(result.downloaded, name)
@@ -149,15 +133,13 @@ func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistr
 		buildsByKey[buildURL.String()] = *buildURL
 	}
 
-	builds := make([]url.URL, 0, len(buildsByKey))
-	for _, build := range buildsByKey {
-		builds = append(builds, build)
+	h := sha256.New()
+	var builds []url.URL
+	for _, key := range slices.Sorted(maps.Keys(buildsByKey)) {
+		_, _ = fmt.Fprintf(h, "%q", key)
+		if build := buildsByKey[key]; build.Scheme == lpx.BuildSchemeGCS {
+			builds = append(builds, build)
+		}
 	}
-	sort.Slice(builds, func(i, j int) bool {
-		return builds[i].String() < builds[j].String()
-	})
-
-	digest := downloadDigest(builds, buildKey)
-	remote := slices.DeleteFunc(builds, func(build url.URL) bool { return build.Scheme != lpx.BuildSchemeGCS })
-	return remote, digest, nil
+	return builds, fmt.Sprintf("sha256:%x", h.Sum(nil)), nil
 }

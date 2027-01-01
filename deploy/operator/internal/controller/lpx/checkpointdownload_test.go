@@ -20,7 +20,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -52,7 +51,7 @@ func TestEnsureCheckpointsDownloaded(t *testing.T) {
 		wantErr        string
 		wantCalls      []string
 		wantDownloaded []string
-		wantPending    []pendingDownload
+		wantPending    []string
 	}{
 		{
 			name:           "downloads every checkpoint",
@@ -65,7 +64,7 @@ func TestEnsureCheckpointsDownloaded(t *testing.T) {
 			ready:          map[string]bool{checkpointTestOtherKey: true},
 			wantCalls:      []string{checkpointTestOtherKey, checkpointTestKey},
 			wantDownloaded: []string{checkpointTestOtherKey},
-			wantPending:    []pendingDownload{{1, checkpointTestKey}},
+			wantPending:    []string{checkpointTestKey},
 		},
 		{
 			name:           "reports a download error with the checkpoint identity",
@@ -373,7 +372,6 @@ func TestCheckpointAdoptionBeforeCyborgRender(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, before.ResourceVersion, after.ResourceVersion)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(child), child))
-	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, checkpointMismatchCondition))
 	updateTestDGD(t, r, child, dgd)
 	r.modelRegistry = outage
 	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
@@ -449,7 +447,7 @@ func TestCheckpointAdoptionSurvivesImageRollback(t *testing.T) {
 	r.modelRegistry = outage
 	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonReady)
 	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, refreshFailedCondition))
-	require.Nil(t, meta.FindStatusCondition(child.Status.Conditions, downloadFailedCondition))
+	require.Nil(t, child.Status.LastDownloadFailure)
 
 	t.Log("Discard the rejected registry's checkpoint error while the original build is pending")
 	root := t.TempDir()
@@ -467,7 +465,7 @@ func TestCheckpointAdoptionSurvivesImageRollback(t *testing.T) {
 	registry.ready = nil
 	result := checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonReady)
 	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
-	require.Nil(t, meta.FindStatusCondition(child.Status.Conditions, downloadFailedCondition))
+	require.Nil(t, child.Status.LastDownloadFailure)
 }
 
 func TestCheckpointRefreshRequiresPublishedCheckpoint(t *testing.T) {
@@ -498,41 +496,15 @@ func TestCheckpointRefreshRequiresPublishedCheckpoint(t *testing.T) {
 	registry.ModelRegistry = base
 	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonReady)
 
-	t.Log("Publish the new root and allow refresh there")
-	registry.ModelRegistry = other
-	registry.ready = map[string]bool{checkpointTestKey: true}
-	registry.err = nil
-	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonReady)
-	child.Status.CheckpointDownload.LastCheckedAt = &metav1.Time{Time: time.Now().Add(-modelDownloadRefreshInterval)}
-	require.NoError(t, r.Status().Update(ctx, child))
-	registry.err = map[string]error{checkpointTestKey: offline}
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonReady)
-
-	t.Log("Fail the PCS write after a different checkpoint at the same root downloads")
-	old := time.Now().Add(-time.Hour)
-	child.Status.CheckpointDownload.LastCheckedAt = &metav1.Time{Time: old}
-	require.NoError(t, r.Status().Update(ctx, child))
-	writeLPXCheckpointTestBuild(t, root, "build-v1", lpx.PipelineHybrid, "openai/gpt-oss-120b", "0000000000000000000000000000000000000000")
-	registry.ready = map[string]bool{checkpointTestOtherKey: true}
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-			if _, ok := obj.(*grovev1alpha1.PodCliqueSet); ok {
-				return apierrors.NewConflict(schema.GroupResource{Resource: "podcliquesets"}, obj.GetName(), offline)
-			}
-			return c.Update(ctx, obj, opts...)
-		},
-	})
-	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
-	require.Equal(t, []string{checkpointTestOtherKey}, child.Status.CheckpointDownload.Checkpoints)
-	require.True(t, child.Status.CheckpointDownload.LastCheckedAt.After(old))
-
-	t.Log("An outage cannot make the unpublished checkpoint Ready")
-	child.Status.CheckpointDownload.LastCheckedAt = &metav1.Time{Time: time.Now().Add(-modelDownloadRefreshInterval)}
-	require.NoError(t, r.Status().Update(ctx, child))
-	registry.err = map[string]error{checkpointTestOtherKey: offline}
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
-	r.modelRegistry = &snapshotFailureRegistry{ModelRegistry: registry, err: offline}
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
+	t.Log("Switch to explicit weights after a checkpoint refresh fails")
+	missing := fmt.Errorf("checkpoint missing")
+	registry.err[checkpointTestKey] = missing
+	checkLPXReconcile(t, r, child, missing, v1alpha1.LPXReadyReasonFailed)
+	r.config.Infrastructure.ModelExpressURL = ""
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(child), child))
+	require.Nil(t, child.Status.LastDownloadFailure)
 }
 
 func TestCheckpointRefreshGatesExternalScaleOut(t *testing.T) {
@@ -708,9 +680,9 @@ func TestPendingCheckpointReusesConfirmedCheckpoints(t *testing.T) {
 	ready := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
 	require.Contains(t, ready.Message, checkpointDownloadPendingMessage+": "+checkpointTestOtherKey)
 	require.Contains(t, ready.Message, missing.Error())
-	failure := meta.FindStatusCondition(child.Status.Conditions, downloadFailedCondition)
+	failure := child.Status.LastDownloadFailure
 	require.NotNil(t, failure)
-	require.Contains(t, failure.Message, missing.Error())
+	require.Equal(t, checkpointTestOtherKey, failure.Key)
 	require.Equal(t, []string{checkpointTestKey}, child.Status.CheckpointDownload.Checkpoints)
 	confirmedAt := child.Status.CheckpointDownload.LastCheckedAt
 	require.NotNil(t, confirmedAt)

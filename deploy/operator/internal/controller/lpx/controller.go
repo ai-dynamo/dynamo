@@ -4,7 +4,6 @@
 package lpx
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -119,7 +118,8 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 
 	// A step whose error must not stop the pass, and a final plan that the Cyborg
 	// placement refuses.
-	var stepErr, refused, outageErr, downloadErr error
+	var stepErr, refused error
+	var prepared *modelPreparation
 	var dgd *v1beta1.DynamoGraphDeployment
 
 	// Persist the combined outcome before converting errors into bounded retries.
@@ -139,13 +139,14 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		// download can report only progress and lose the terminal error.
 		if statusErr != nil {
 			retainResults = true
-		} else {
-			r.warnModelExpressFailure(dgd, deployment, previous, downloadErr, outageErr)
-		}
-		if statusErr != nil || outageErr != nil {
-			err = errors.Join(err, statusErr, outageErr)
 			result = ctrl.Result{}
-			return
+			err = errors.Join(err, statusErr)
+		} else {
+			r.warnModelExpressFailure(dgd, deployment, previous, prepared)
+		}
+		if prepared != nil && prepared.outage {
+			// Return transport errors for backoff after saving live health.
+			err = errors.Join(err, prepared.err)
 		}
 
 		// Preserve bounded wakeups after reporting the failure; otherwise use error backoff.
@@ -237,19 +238,16 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		return ctrl.Result{}, err
 	}
 	adopt := adoptBuildCheckpoints(r.config.Infrastructure.ModelExpressURL, deployment)
-	prepared := r.startPreparation(ctx, deployment, dgd, builds, digest, adopt)
-	outageErr = prepared.outage()
-	result, err = r.applyModelStatus(deployment, pcs, digest, adopt, prepared, outageErr)
-	if prepared == nil || outageErr != nil {
-		// The deferred status write records live health before the controller retries.
+	prepared = r.startPreparation(ctx, deployment, dgd, builds, digest, adopt)
+	result, err = r.applyModelStatus(deployment, pcs, digest, adopt, prepared)
+	if prepared == nil || prepared.outage {
 		retainResults = prepared == nil
 		return ctrl.Result{}, nil
 	}
-	downloadErr = cmp.Or(prepared.models.err, prepared.checkpoints.err)
 	if err == nil && result.IsZero() {
 		result, err = r.reconcileWorkloads(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests, prepared.preparedWorkloads)
 	}
-	if err != nil && downloadErr == nil {
+	if err != nil && prepared.failedKey == "" {
 		failure = truncateMessage(err.Error(), maxConditionMessageSize)
 	}
 	return result, err
@@ -473,9 +471,6 @@ func (r *graphReconciler) syncPodCliqueSet(
 	modified, _, err := commoncontroller.SyncObservedResource(ctx, r, deployment, pcs, desired, commoncontroller.WithPreservedListOrder(true))
 	if err == nil && !modified && changed {
 		err = r.Update(ctx, pcs)
-	}
-	if err == nil {
-		meta.RemoveStatusCondition(&deployment.Status.Conditions, checkpointMismatchCondition)
 	}
 	return modified, err
 }

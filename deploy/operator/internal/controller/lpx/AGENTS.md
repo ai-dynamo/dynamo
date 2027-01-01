@@ -344,8 +344,9 @@ SPDX-License-Identifier: Apache-2.0
   conflicts. Apply ModelExpress status before passing confirmed workloads to
   the graph reconciler. Keep Kubernetes writes on the graph worker. Match the
   input revision and model inputs on the owned PCS. The model inputs identify
-  the resolved build URLs and the checkpoint selection from the same snapshot.
-  Checkpoint transfers can precede render validation. Check the resolved keys
+  the resolved build URLs. Each URL identifies an immutable build. For hybrid
+  builds with checkpoints, distinguish adopted checkpoints from explicit weights.
+  Checkpoint transfers can precede render validation. Confirm all downloads
   and validate the rendered workload before publication.
   Only a successful PCS write confirms publication. Download status can describe
   a replacement. If ModelExpress is unavailable, stop before rendering.

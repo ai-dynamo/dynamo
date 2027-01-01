@@ -3327,7 +3327,7 @@ func TestModelDownloadPartialRecovery(t *testing.T) {
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
 	require.Equal(t, []string{target}, child.Status.ModelDownload.Builds)
 	require.Equal(t, modelDownloadPendingMessage, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message)
-	require.Nil(t, meta.FindStatusCondition(child.Status.Conditions, downloadFailedCondition))
+	require.Nil(t, child.Status.LastDownloadFailure)
 }
 
 func TestSelectedLPXColdCacheDownloadsBeforeSnapshot(t *testing.T) {
@@ -3413,7 +3413,7 @@ func TestSelectedLPXColdCacheDownloadsBeforeSnapshot(t *testing.T) {
 	require.NotNil(t, child.Status.ModelDownload)
 	require.Equal(t, []string{registry.buildURL.String()}, child.Status.ModelDownload.Builds)
 	require.NotContains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, missing.Error())
-	require.Nil(t, meta.FindStatusCondition(child.Status.Conditions, downloadFailedCondition))
+	require.Nil(t, child.Status.LastDownloadFailure)
 }
 
 func TestLPXPublishedWorkloadCleanupAfterFailure(t *testing.T) {

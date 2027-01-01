@@ -269,15 +269,6 @@ func (r *defaultModelRegistry) readBuildFileBounded(
 	relativePath string,
 	maxBytes int,
 ) ([]byte, error) {
-	if buildURL.Scheme == BuildSchemeGCS && r.mxClient != nil {
-		if err := r.manifests.Acquire(ctx, 1); err != nil {
-			return nil, err
-		}
-		defer r.manifests.Release(1)
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, buildSnapshotTimeout)
-	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -328,8 +319,11 @@ func (r *defaultModelRegistry) readBuildFileBounded(
 			return nil, fmt.Errorf("Model Express client is required for GCS model registry reads of %q", buildURL.String())
 		}
 
-		// Release the metadata stream even when chunk validation stops the read early.
-		rpcCtx, cancel := context.WithCancel(ctx)
+		if err := r.manifests.Acquire(ctx, 1); err != nil {
+			return nil, err
+		}
+		defer r.manifests.Release(1)
+		rpcCtx, cancel := context.WithTimeout(ctx, buildSnapshotTimeout)
 		defer cancel()
 
 		modelName := buildURL.String()
