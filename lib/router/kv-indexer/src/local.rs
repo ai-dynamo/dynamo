@@ -666,9 +666,8 @@ impl LocalKvIndexer {
     }
 
     async fn apply_event_by_tier(&self, event: &RouterEvent) -> Result<(), KvRouterError> {
-        // Sub-block tails are not indexed here, so a tree dump carries full
-        // blocks only. The event is still buffered, so a router that asks for
-        // a range replay gets the tail back.
+        // Sub-block tails are not indexed here. The event is still buffered,
+        // so a range replay returns the tail.
         if event.partial_tail_unit.is_some() {
             return Ok(());
         }

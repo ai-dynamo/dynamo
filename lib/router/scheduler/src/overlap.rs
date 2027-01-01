@@ -224,9 +224,8 @@ pub fn cache_hit_estimates_from_tiered_matches(
         }
     }
 
-    // A sub-block tail adds a fraction of a block at its tier's weight. A rank
-    // can hold the same tail tokens in several tiers, so only its best tier
-    // counts. Block counts stay whole: only this estimate sees the tail.
+    // A sub-block tail adds a fraction of a block at its tier's weight, once per
+    // rank at its best tier. Block counts stay whole: only this estimate sees it.
     if !tiered_matches.partial_tail_tokens.is_empty() && block_size > 0 {
         let mut tail_blocks: FxHashMap<WorkerWithDpRank, f64> = FxHashMap::default();
         for (&(worker, tier), &tokens) in &tiered_matches.partial_tail_tokens {
