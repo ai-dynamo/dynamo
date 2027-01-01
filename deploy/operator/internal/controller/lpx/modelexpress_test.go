@@ -249,9 +249,14 @@ func TestModelExpressPreparationTracksLiveHealth(t *testing.T) {
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonFailed)
 	backoff.Forget(req)
 	waitForModelExpressResult(t, r.modelExpress, child)
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonReady)
+	request.Status.Phase = lpxv1alpha1.RequestPhaseUnsupported
+	require.NoError(t, r.Update(ctx, request))
+	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonFailed)
+	require.NotContains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, "offline")
 	require.Greater(t, backoff.When(req), first)
 	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, refreshFailedCondition))
+	request.Status.Phase = lpxv1alpha1.RequestPhaseBound
+	require.NoError(t, r.Update(ctx, request))
 	r.modelRegistry = registry
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonReady)
 	waitForModelExpressResult(t, r.modelExpress, child)

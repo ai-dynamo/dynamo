@@ -141,27 +141,27 @@ func TestLocalLPXModelDownloads(t *testing.T) {
 	registry := newModelDownloadRegistry(t, map[string]bool{modelDownloadTestBuildID: true}, nil)
 	r := &graphReconciler{modelRegistry: registry}
 	for range 2 {
-		result, err := r.downloadModels(t.Context(), child, testBuildURLs(t, dgd, registry)).applyModels(child, false)
-		require.NoError(t, err)
-		require.Zero(t, result)
+		result := r.downloadModels(t.Context(), child, testBuildURLs(t, dgd, registry))
+		result.recordModels(child, false)
+		require.True(t, result.complete())
 		require.Nil(t, child.Status.ModelDownload)
 	}
 	require.Empty(t, registry.calls)
 
 	t.Log("Selecting a remote build still checks its download")
 	dgd.Spec.Components[0].LPX.BuildID = modelDownloadTestBuildID
-	result, err := r.downloadModels(t.Context(), child, testBuildURLs(t, dgd, registry)).applyModels(child, false)
-	require.NoError(t, err)
-	require.Zero(t, result)
+	result := r.downloadModels(t.Context(), child, testBuildURLs(t, dgd, registry))
+	result.recordModels(child, false)
+	require.True(t, result.complete())
 	require.Equal(t, []string{modelDownloadTestBuildID}, registry.calls)
 	require.Equal(t, registry.calls, child.Status.ModelDownload.Builds)
 	require.NotNil(t, child.Status.ModelDownload.LastCheckedAt)
 
 	t.Log("Returning to a local build clears the remote cache without another download check")
 	dgd.Spec.Components[0].LPX.BuildID = modelDownloadTestLocalBuildID
-	result, err = r.downloadModels(t.Context(), child, testBuildURLs(t, dgd, registry)).applyModels(child, false)
-	require.NoError(t, err)
-	require.Zero(t, result)
+	result = r.downloadModels(t.Context(), child, testBuildURLs(t, dgd, registry))
+	result.recordModels(child, false)
+	require.True(t, result.complete())
 	require.Nil(t, child.Status.ModelDownload)
 	require.Equal(t, []string{modelDownloadTestBuildID}, registry.calls)
 }
@@ -171,7 +171,7 @@ func TestRunningLPXModelDownloadRefresh(t *testing.T) {
 		name      string
 		checkedAt time.Time
 		ready     bool
-		requeue   time.Duration
+		pending   bool
 		err       error
 		wantCalls int
 	}{
@@ -193,8 +193,8 @@ func TestRunningLPXModelDownloadRefresh(t *testing.T) {
 			wantCalls: 2,
 		},
 		{
-			name:      "pending refresh schedules another check",
-			requeue:   modelDownloadRequeueAfter,
+			name:      "pending refresh preserves the confirmation",
+			pending:   true,
 			checkedAt: time.Now().Add(-modelDownloadRefreshInterval),
 			wantCalls: 2,
 		},
@@ -215,9 +215,10 @@ func TestRunningLPXModelDownloadRefresh(t *testing.T) {
 
 			lpx := &graphReconciler{modelRegistry: registry}
 			for range 2 {
-				result, err := lpx.downloadModels(t.Context(), child, testBuildURLs(t, dgd, registry)).applyModels(child, true)
-				require.ErrorIs(t, err, tt.err)
-				require.Equal(t, tt.requeue, result.RequeueAfter)
+				result := lpx.downloadModels(t.Context(), child, testBuildURLs(t, dgd, registry))
+				result.recordModels(child, true)
+				require.ErrorIs(t, result.err, tt.err)
+				require.Equal(t, tt.pending, len(result.pending) != 0)
 			}
 			if len(registry.calls) != tt.wantCalls {
 				t.Fatalf("ModelExpress calls = %d, want %d", len(registry.calls), tt.wantCalls)
@@ -244,16 +245,16 @@ func TestPartialModelDownloadCache(t *testing.T) {
 	r := &graphReconciler{modelRegistry: registry}
 	child := &v1alpha1.LPXGraphDeployment{}
 	builds := testBuildURLs(t, dgd, registry)
-	result, err := r.downloadModels(t.Context(), child, builds).applyModels(child, false)
-	require.NoError(t, err)
-	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
+	result := r.downloadModels(t.Context(), child, builds)
+	result.recordModels(child, false)
+	require.NotEmpty(t, result.pending)
 	first := child.Status.ModelDownload.LastCheckedAt
 
 	t.Log("Poll only the pending build without extending the first confirmation")
 	registry.calls = nil
-	result, err = r.downloadModels(t.Context(), child, builds).applyModels(child, false)
-	require.NoError(t, err)
-	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
+	result = r.downloadModels(t.Context(), child, builds)
+	result.recordModels(child, false)
+	require.NotEmpty(t, result.pending)
 	require.Equal(t, []string{modelDownloadTestSecondBuildID}, registry.calls)
 	require.Equal(t, first, child.Status.ModelDownload.LastCheckedAt)
 
@@ -261,22 +262,22 @@ func TestPartialModelDownloadCache(t *testing.T) {
 	child.Status.ModelDownload.LastCheckedAt = &metav1.Time{Time: time.Now().Add(-modelDownloadRefreshInterval)}
 	registry.calls = nil
 	registry.ready[modelDownloadTestSecondBuildID] = true
-	result, err = r.downloadModels(t.Context(), child, builds).applyModels(child, false)
-	require.NoError(t, err)
-	require.Zero(t, result)
+	result = r.downloadModels(t.Context(), child, builds)
+	result.recordModels(child, false)
+	require.True(t, result.complete())
 	require.Equal(t, []string{modelDownloadTestBuildID, modelDownloadTestSecondBuildID}, registry.calls)
 
 	t.Log("Refresh the expired pair and reuse the first confirmation until the second completes")
 	child.Status.ModelDownload.LastCheckedAt = &metav1.Time{Time: time.Now().Add(-modelDownloadRefreshInterval)}
 	registry.ready[modelDownloadTestSecondBuildID] = false
-	result, err = r.downloadModels(t.Context(), child, builds).applyModels(child, true)
-	require.NoError(t, err)
-	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
+	result = r.downloadModels(t.Context(), child, builds)
+	result.recordModels(child, true)
+	require.NotEmpty(t, result.pending)
 	registry.calls = nil
 	registry.ready[modelDownloadTestSecondBuildID] = true
-	result, err = r.downloadModels(t.Context(), child, builds).applyModels(child, true)
-	require.NoError(t, err)
-	require.Zero(t, result)
+	result = r.downloadModels(t.Context(), child, builds)
+	result.recordModels(child, true)
+	require.True(t, result.complete())
 	require.Equal(t, []string{modelDownloadTestSecondBuildID}, registry.calls)
 }
 
@@ -303,15 +304,15 @@ func TestModelDownloadCacheAcrossRevisions(t *testing.T) {
 			r := &graphReconciler{modelRegistry: registry}
 
 			t.Log("Reuse only fresh matching builds; new or expired builds must be checked successfully")
-			result, err := r.downloadModels(t.Context(), child, testBuildURLs(t, dgd, registry)).applyModels(child, false)
-			require.Zero(t, result)
+			result := r.downloadModels(t.Context(), child, testBuildURLs(t, dgd, registry))
+			result.recordModels(child, false)
 			if tc.wantCached {
-				require.NoError(t, err)
+				require.True(t, result.complete())
 				require.Empty(t, registry.calls)
 				require.Equal(t, &checkedAt, child.Status.ModelDownload.LastCheckedAt)
 				require.Equal(t, []string{tc.build}, child.Status.ModelDownload.Builds)
 			} else {
-				require.ErrorContains(t, err, "ModelExpress unavailable")
+				require.ErrorContains(t, result.err, "ModelExpress unavailable")
 				require.Equal(t, []string{tc.build}, registry.calls)
 				require.Empty(t, child.Status.ModelDownload.Builds)
 				require.Nil(t, child.Status.ModelDownload.LastCheckedAt)

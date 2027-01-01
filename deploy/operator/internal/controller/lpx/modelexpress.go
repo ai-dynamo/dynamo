@@ -47,8 +47,8 @@ type modelPreparation struct {
 }
 
 type preparedWorkloads struct {
-	workloads                                   []*lpx.Workload
-	buildDigest, hybridDigest, checkpointDigest string
+	workloads   []*lpx.Workload
+	modelInputs string
 }
 
 // Only the graph reconciler renders or publishes the prepared workloads.
@@ -58,18 +58,20 @@ func (r *graphReconciler) prepareModels(ctx context.Context, deployment *v1alpha
 		return result
 	}
 
-	result.buildDigest = digest
 	result.workloads, result.manifestErr = r.resolveWorkloads(ctx, deployment, dgd)
 	if result.manifestErr != nil {
 		return result
 	}
 	checkpoints := workloadCheckpoints(result.workloads)
-	result.hybridDigest = downloadDigest(checkpoints, (*lpx.Checkpoint).Key)
-	result.checkpointDigest = emptyCheckpointDigest
-	if adopt {
-		result.checkpointDigest = result.hybridDigest
-		result.checkpoints = r.downloadCheckpoints(ctx, deployment, checkpoints)
+	selection := noCheckpoints
+	if len(checkpoints) != 0 {
+		selection = explicitWeights
+		if adopt {
+			selection = downloadDigest(checkpoints, (*lpx.Checkpoint).Key)
+			result.checkpoints = r.downloadCheckpoints(ctx, deployment, checkpoints)
+		}
 	}
+	result.modelInputs = digest + ":" + selection
 	return result
 }
 

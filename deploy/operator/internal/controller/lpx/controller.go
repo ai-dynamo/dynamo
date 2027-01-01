@@ -32,10 +32,8 @@ import (
 )
 
 const (
-	inputRevisionAnnotation     = "lpx.nvidia.com/input-revision"
-	buildsAnnotation            = "lpx.nvidia.com/build-urls-digest"
-	checkpointsAnnotation       = "lpx.nvidia.com/checkpoints-digest"
-	hybridCheckpointsAnnotation = "lpx.nvidia.com/hybrid-checkpoints-digest"
+	inputRevisionAnnotation = "lpx.nvidia.com/input-revision"
+	modelInputsAnnotation   = "lpx.nvidia.com/model-inputs"
 )
 
 // graphReconciler reconciles LPXGraphDeployments using their owning DGD's configuration.
@@ -121,7 +119,7 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 
 	// A step whose error must not stop the pass, and a final plan that the Cyborg
 	// placement refuses.
-	var stepErr, refused, refreshErr, downloadErr error
+	var stepErr, refused, outageErr, downloadErr error
 	var dgd *v1beta1.DynamoGraphDeployment
 
 	// Persist the combined outcome before converting errors into bounded retries.
@@ -134,7 +132,7 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 			}
 		}
 
-		recordGraphOutcome(deployment, refused, err, retainResults)
+		recordGraphOutcome(deployment, refused, err)
 
 		statusErr := r.updateStatus(ctx, deployment, previous)
 		// Retry a conflicting status write with the same result. A second
@@ -142,10 +140,10 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		if statusErr != nil {
 			retainResults = true
 		} else {
-			r.warnModelExpressFailure(dgd, deployment, previous, downloadErr)
+			r.warnModelExpressFailure(dgd, deployment, previous, downloadErr, outageErr)
 		}
-		if statusErr != nil || refreshErr != nil {
-			err = errors.Join(err, statusErr, refreshErr)
+		if statusErr != nil || outageErr != nil {
+			err = errors.Join(err, statusErr, outageErr)
 			result = ctrl.Result{}
 			return
 		}
@@ -240,13 +238,11 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	}
 	adopt := adoptBuildCheckpoints(r.config.Infrastructure.ModelExpressURL, deployment)
 	prepared := r.startPreparation(ctx, deployment, dgd, builds, digest, adopt)
-	result, err = r.applyModelStatus(deployment, pcs, digest, adopt, prepared)
-	if prepared == nil {
-		retainResults = true
-		return result, err
-	}
-	if errors.Is(err, errRefreshFailed) {
-		refreshErr = err
+	outageErr = prepared.outage()
+	result, err = r.applyModelStatus(deployment, pcs, digest, adopt, prepared, outageErr)
+	if prepared == nil || outageErr != nil {
+		// The deferred status write records live health before the controller retries.
+		retainResults = prepared == nil
 		return ctrl.Result{}, nil
 	}
 	downloadErr = cmp.Or(prepared.models.err, prepared.checkpoints.err)
@@ -375,7 +371,7 @@ func (r *graphReconciler) reconcileWorkloads(
 		return ctrl.Result{}, err
 	}
 
-	modified, err := r.syncPodCliqueSet(ctx, deployment, pcs, desiredPCS, prepared)
+	modified, err := r.syncPodCliqueSet(ctx, deployment, pcs, desiredPCS, prepared.modelInputs)
 	if err != nil {
 		if apierrors.IsAlreadyExists(err) || apierrors.IsConflict(err) {
 			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for the PodCliqueSet cache observation")
@@ -462,22 +458,17 @@ func (r *graphReconciler) reconcileWorkloads(
 // Record the inputs in that write, including when only the metadata changes.
 func (r *graphReconciler) syncPodCliqueSet(
 	ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, pcs, desired *grovev1alpha1.PodCliqueSet,
-	prepared preparedWorkloads,
+	inputs string,
 ) (bool, error) {
-	builds, checkpoints, hybrid := prepared.buildDigest, prepared.checkpointDigest, prepared.hybridDigest
 	revision := deployment.Spec.InputRevision
-	changed := pcs != nil && (pcs.Annotations[inputRevisionAnnotation] != revision ||
-		pcs.Annotations[buildsAnnotation] != builds || pcs.Annotations[checkpointsAnnotation] != checkpoints ||
-		pcs.Annotations[hybridCheckpointsAnnotation] != hybrid)
+	changed := pcs != nil && (pcs.Annotations[inputRevisionAnnotation] != revision || pcs.Annotations[modelInputsAnnotation] != inputs)
 	target := desired
 	if changed {
 		pcs = pcs.DeepCopy()
 		target = pcs
 	}
 	metav1.SetMetaDataAnnotation(&target.ObjectMeta, inputRevisionAnnotation, revision)
-	metav1.SetMetaDataAnnotation(&target.ObjectMeta, buildsAnnotation, builds)
-	metav1.SetMetaDataAnnotation(&target.ObjectMeta, checkpointsAnnotation, checkpoints)
-	metav1.SetMetaDataAnnotation(&target.ObjectMeta, hybridCheckpointsAnnotation, hybrid)
+	metav1.SetMetaDataAnnotation(&target.ObjectMeta, modelInputsAnnotation, inputs)
 
 	modified, _, err := commoncontroller.SyncObservedResource(ctx, r, deployment, pcs, desired, commoncontroller.WithPreservedListOrder(true))
 	if err == nil && !modified && changed {

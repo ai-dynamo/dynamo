@@ -116,16 +116,15 @@ func TestPartialCheckpointRefresh(t *testing.T) {
 	}
 	registry := newModelDownloadRegistry(t, map[string]bool{checkpointTestKey: true}, nil)
 	r := &graphReconciler{modelRegistry: registry}
-	result, err := r.downloadCheckpoints(t.Context(), child, checkpoints).applyCheckpoints(child, true)
-	require.NoError(t, err)
-	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
+	result := r.downloadCheckpoints(t.Context(), child, checkpoints)
+	result.recordCheckpoints(child, true)
+	require.NotEmpty(t, result.pending)
 
 	t.Log("Only the pending checkpoint needs another check")
 	registry.checkpointCalls = nil
 	registry.ready[checkpointTestOtherKey] = true
-	result, err = r.downloadCheckpoints(t.Context(), child, checkpoints).applyCheckpoints(child, true)
-	require.NoError(t, err)
-	require.Zero(t, result)
+	result = r.downloadCheckpoints(t.Context(), child, checkpoints)
+	require.True(t, result.complete())
 	require.Equal(t, []string{checkpointTestOtherKey}, registry.checkpointCalls)
 }
 
@@ -312,17 +311,13 @@ func TestBuildCheckpointAdoptionSurvivesPendingBuildDownload(t *testing.T) {
 	require.True(t, adoptBuildCheckpoints(modelExpressURL, deployment))
 
 	t.Log("A resolution without checkpoints keeps the record")
-	r := &graphReconciler{}
-	result, err := r.downloadCheckpoints(t.Context(), deployment, nil).applyCheckpoints(deployment, false)
-	require.NoError(t, err)
-	require.Zero(t, result)
+	downloadResult{}.recordCheckpoints(deployment, false)
 	require.True(t, adoptBuildCheckpoints(modelExpressURL, deployment))
 
 	t.Log("A deployment that never recorded adoption still has no record")
 	upgraded := &v1alpha1.LPXGraphDeployment{Generation: 1}
 	upgraded.Status.ObservedGeneration = upgraded.Generation
-	_, err = r.downloadCheckpoints(t.Context(), upgraded, nil).applyCheckpoints(upgraded, false)
-	require.NoError(t, err)
+	downloadResult{}.recordCheckpoints(upgraded, false)
 	require.Nil(t, upgraded.Status.CheckpointDownload)
 }
 
@@ -360,9 +355,9 @@ func TestCheckpointAdoptionBeforeCyborgRender(t *testing.T) {
 	outage := &snapshotFailureRegistry{ModelRegistry: registry, err: offline}
 	r.modelRegistry = outage
 	updateTestDGD(t, r, child, edited)
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonFailed)
+	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
 	updateTestDGD(t, r, child, dgd)
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonFailed)
+	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
 	require.EqualValues(t, 1, *child.Status.Components["lpx"].AvailableReplicas)
 
 	t.Log("Confirm the checkpoint before the invalid conductor width blocks publication")
@@ -381,7 +376,7 @@ func TestCheckpointAdoptionBeforeCyborgRender(t *testing.T) {
 	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, checkpointMismatchCondition))
 	updateTestDGD(t, r, child, dgd)
 	r.modelRegistry = outage
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonFailed)
+	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
 	require.EqualValues(t, 1, *child.Status.Components["lpx"].AvailableReplicas)
 }
 
@@ -399,7 +394,7 @@ func TestCheckpointFreeHybridRollbackDuringOutage(t *testing.T) {
 	edited := dgd.DeepCopy()
 	edited.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXConductor).PodTemplate.Spec.Containers[0].Image = "cyborg:new"
 	updateTestDGD(t, r, child, edited)
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonFailed)
+	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
 	updateTestDGD(t, r, child, dgd)
 	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonReady)
 	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, refreshFailedCondition))
@@ -427,7 +422,7 @@ func TestCheckpointAdoptionSurvivesImageRollback(t *testing.T) {
 	offline := status.Error(codes.Unavailable, "offline")
 	outage := &snapshotFailureRegistry{ModelRegistry: registry, err: offline}
 	r.modelRegistry = outage
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonFailed)
+	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
 	require.EqualValues(t, 1, *child.Status.Components["lpx"].AvailableReplicas)
 
 	t.Log("A pending retry still needs to publish the checkpoint")
@@ -436,7 +431,7 @@ func TestCheckpointAdoptionSurvivesImageRollback(t *testing.T) {
 	registry.err = nil
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
 	r.modelRegistry = outage
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonFailed)
+	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
 
 	t.Log("The PCS publishes the checkpoint but the child status write fails")
 	registry.ready[checkpointTestKey] = true
@@ -454,7 +449,7 @@ func TestCheckpointAdoptionSurvivesImageRollback(t *testing.T) {
 	r.modelRegistry = outage
 	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonReady)
 	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, refreshFailedCondition))
-	require.Nil(t, meta.FindStatusCondition(child.Status.Conditions, checkpointDownloadFailedCondition))
+	require.Nil(t, meta.FindStatusCondition(child.Status.Conditions, downloadFailedCondition))
 
 	t.Log("Discard the rejected registry's checkpoint error while the original build is pending")
 	root := t.TempDir()
@@ -472,7 +467,7 @@ func TestCheckpointAdoptionSurvivesImageRollback(t *testing.T) {
 	registry.ready = nil
 	result := checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonReady)
 	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
-	require.Nil(t, meta.FindStatusCondition(child.Status.Conditions, checkpointDownloadFailedCondition))
+	require.Nil(t, meta.FindStatusCondition(child.Status.Conditions, downloadFailedCondition))
 }
 
 func TestCheckpointRefreshRequiresPublishedCheckpoint(t *testing.T) {
@@ -495,9 +490,9 @@ func TestCheckpointRefreshRequiresPublishedCheckpoint(t *testing.T) {
 	registry.ModelRegistry = other
 	registry.ready = nil
 	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonPending)
-	offline := fmt.Errorf("offline")
+	offline := status.Error(codes.Unavailable, "offline")
 	registry.err = map[string]error{checkpointTestKey: offline}
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonFailed)
+	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
 
 	t.Log("Only the published root can retain readiness during the outage")
 	registry.ModelRegistry = base
@@ -531,11 +526,13 @@ func TestCheckpointRefreshRequiresPublishedCheckpoint(t *testing.T) {
 	require.Equal(t, []string{checkpointTestOtherKey}, child.Status.CheckpointDownload.Checkpoints)
 	require.True(t, child.Status.CheckpointDownload.LastCheckedAt.After(old))
 
-	t.Log("A failed check of the unpublished checkpoint must still fail the replacement")
+	t.Log("An outage cannot make the unpublished checkpoint Ready")
 	child.Status.CheckpointDownload.LastCheckedAt = &metav1.Time{Time: time.Now().Add(-modelDownloadRefreshInterval)}
 	require.NoError(t, r.Status().Update(ctx, child))
 	registry.err = map[string]error{checkpointTestOtherKey: offline}
-	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonFailed)
+	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
+	r.modelRegistry = &snapshotFailureRegistry{ModelRegistry: registry, err: offline}
+	checkLPXReconcile(t, r, child, offline, v1alpha1.LPXReadyReasonPending)
 }
 
 func TestCheckpointRefreshGatesExternalScaleOut(t *testing.T) {
@@ -564,7 +561,7 @@ func TestCheckpointRefreshGatesExternalScaleOut(t *testing.T) {
 
 	t.Log("Block the second request until the checkpoint is confirmed again")
 	registry.ready = nil
-	for _, failure := range []error{fmt.Errorf("offline"), nil} {
+	for _, failure := range []error{status.Error(codes.Unavailable, "offline"), nil} {
 		registry.err = map[string]error{checkpointTestKey: failure}
 		result := checkLPXReconcile(t, r, child, failure, v1alpha1.LPXReadyReasonPending)
 		if failure == nil {
@@ -711,7 +708,7 @@ func TestPendingCheckpointReusesConfirmedCheckpoints(t *testing.T) {
 	ready := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
 	require.Contains(t, ready.Message, checkpointDownloadPendingMessage+": "+checkpointTestOtherKey)
 	require.Contains(t, ready.Message, missing.Error())
-	failure := meta.FindStatusCondition(child.Status.Conditions, checkpointDownloadFailedCondition)
+	failure := meta.FindStatusCondition(child.Status.Conditions, downloadFailedCondition)
 	require.NotNil(t, failure)
 	require.Contains(t, failure.Message, missing.Error())
 	require.Equal(t, []string{checkpointTestKey}, child.Status.CheckpointDownload.Checkpoints)

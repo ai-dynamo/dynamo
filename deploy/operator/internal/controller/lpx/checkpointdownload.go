@@ -14,9 +14,11 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 )
 
-var emptyCheckpointDigest = downloadDigest(nil, (*lpx.Checkpoint).Key)
-
-const checkpointDownloadPendingMessage = "Waiting for checkpoint downloads to complete"
+const (
+	noCheckpoints                    = "none"
+	explicitWeights                  = "explicit"
+	checkpointDownloadPendingMessage = "Waiting for checkpoint downloads to complete"
+)
 
 func (r *graphReconciler) downloadCheckpoints(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, checkpoints []*lpx.Checkpoint) downloadResult {
 	if len(checkpoints) == 0 {

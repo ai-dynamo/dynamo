@@ -97,6 +97,8 @@ func ensureDownloaded[T any](
 
 		// Keep other cached confirmations, but do not start another stream after a failure.
 		if result.err != nil {
+			// An outage on an earlier input leaves this download unconfirmed.
+			result.pending = append(result.pending, pendingDownload{index, name})
 			continue
 		}
 		ready, err := download(ctx, item)

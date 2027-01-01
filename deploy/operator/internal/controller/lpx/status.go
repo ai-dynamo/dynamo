@@ -4,11 +4,13 @@
 package lpx
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -28,159 +30,144 @@ import (
 )
 
 const (
-	checkpointMismatchCondition       = "CheckpointMismatch"
-	downloadFailedCondition           = "ModelExpressDownloadFailed"
-	checkpointDownloadFailedCondition = "ModelExpressCheckpointDownloadFailed"
-	refreshFailedCondition            = "ModelExpressRefreshFailed"
-	maxConditionMessageSize           = 32768
-	maxEventNoteSize                  = 1024
+	checkpointMismatchCondition = "CheckpointMismatch"
+	downloadFailedCondition     = "ModelExpressDownloadFailed"
+	refreshFailedCondition      = "ModelExpressRefreshFailed"
+	maxConditionMessageSize     = 32768
+	maxEventNoteSize            = 1024
 	// SchedulingFailed is durable expiry/retry evidence, separate from aggregate Ready.
 	schedulingFailedCondition             = "SchedulingFailed"
 	pipelineRequestDeadlineExceededReason = "LPXSchedulingDeadlineExceeded"
 )
 
-var errRefreshFailed = errors.New("ModelExpress refresh failed")
-
-func manifestUnavailable(err error) bool {
-	return errors.Is(err, lpx.ErrBuildSnapshotAcquisition) &&
-		(status.Code(err) == codes.Unavailable || status.Code(err) == codes.DeadlineExceeded)
+// Only transport errors from ModelExpress can bypass failure reporting.
+func (p *modelPreparation) outage() error {
+	if p == nil || p.manifestErr != nil && !errors.Is(p.manifestErr, lpx.ErrBuildSnapshotAcquisition) {
+		return nil
+	}
+	err := cmp.Or(p.models.err, p.manifestErr, p.checkpoints.err)
+	code := status.Code(err)
+	if code == codes.Unavailable || code == codes.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return nil
 }
 
-// Only a successful PCS write confirms publication. A newer manifest can
-// identify a different checkpoint even if the replacement never rendered.
-func updateCheckpointMatch(deployment *v1alpha1.LPXGraphDeployment, pcs *grovev1alpha1.PodCliqueSet,
-	builds string, adopt bool, prepared *modelPreparation,
-) bool {
-	if pcs == nil || pcs.Annotations[buildsAnnotation] != builds {
+// A failed render or PCS write can leave a different checkpoint selected at
+// the same build URL. Remember that mismatch until the PCS write succeeds.
+func publishedInputs(deployment *v1alpha1.LPXGraphDeployment, pcs *grovev1alpha1.PodCliqueSet, builds string, adopt bool, prepared *modelPreparation) bool {
+	if pcs == nil {
 		return false
 	}
-
+	inputs := pcs.Annotations[modelInputsAnnotation]
+	selection, ok := strings.CutPrefix(inputs, builds+":")
+	if !ok {
+		return false
+	}
 	conditions := &deployment.Status.Conditions
-	prefix := fmt.Sprintf("CheckpointSetChanged:%s:%t:", builds, adopt)
-	expected := emptyCheckpointDigest
-	if adopt {
-		expected = pcs.Annotations[hybridCheckpointsAnnotation]
-	}
-	// A status write can conflict after a successful PCS update.
-	mismatch := meta.FindStatusCondition(*conditions, checkpointMismatchCondition)
-	known := mismatch != nil && strings.HasPrefix(mismatch.Reason, prefix)
-	resolved := prepared != nil && prepared.checkpointDigest != ""
-	if resolved {
-		expected = prepared.checkpointDigest
-	} else if known {
-		expected = strings.TrimPrefix(mismatch.Reason, prefix)
-	}
-	match := expected != "" && pcs.Annotations[checkpointsAnnotation] == expected
-	if match && (known || resolved) {
+	prefix := fmt.Sprintf("CheckpointSetChanged:%t:", adopt)
+	if prepared != nil && prepared.modelInputs != "" {
+		if inputs != prepared.modelInputs {
+			meta.SetStatusCondition(conditions, metav1.Condition{
+				Type: checkpointMismatchCondition, Status: metav1.ConditionTrue, ObservedGeneration: deployment.Generation,
+				Reason: prefix + prepared.modelInputs, Message: "The selected checkpoints differ from the published PodCliqueSet",
+			})
+			return false
+		}
 		meta.RemoveStatusCondition(conditions, checkpointMismatchCondition)
-	} else if resolved {
-		meta.SetStatusCondition(conditions, metav1.Condition{
-			Type: checkpointMismatchCondition, Status: metav1.ConditionTrue, ObservedGeneration: deployment.Generation,
-			Reason: prefix + expected, Message: "The selected checkpoints differ from the published PodCliqueSet",
-		})
+	} else if previous := meta.FindStatusCondition(*conditions, checkpointMismatchCondition); previous != nil && strings.HasPrefix(previous.Reason, prefix+builds+":") {
+		if previous.Reason != prefix+inputs {
+			return false
+		}
+		// The PCS write can succeed before the child status write conflicts.
+		meta.RemoveStatusCondition(conditions, checkpointMismatchCondition)
+		meta.RemoveStatusCondition(conditions, downloadFailedCondition)
 	}
-	return match &&
-		pcs.Annotations[inputRevisionAnnotation] == deployment.Spec.InputRevision && !isSchedulingFailedConditionCurrent(deployment)
+	return pcs.Annotations[inputRevisionAnnotation] == deployment.Spec.InputRevision &&
+		(selection == noCheckpoints || !adopt && selection == explicitWeights || adopt && strings.HasPrefix(selection, "sha256:"))
 }
 
 func (r *graphReconciler) applyModelStatus(
 	deployment *v1alpha1.LPXGraphDeployment, pcs *grovev1alpha1.PodCliqueSet,
-	builds string, adopt bool, prepared *modelPreparation,
+	builds string, adopt bool, prepared *modelPreparation, outage error,
 ) (ctrl.Result, error) {
-	clearObsoleteDownloadFailures(deployment, builds)
-	refresh := updateCheckpointMatch(deployment, pcs, builds, adopt, prepared)
-	if refresh {
-		meta.RemoveStatusCondition(&deployment.Status.Conditions, checkpointDownloadFailedCondition)
-	} else {
+	published := publishedInputs(deployment, pcs, builds, adopt, prepared)
+	if !published {
 		meta.RemoveStatusCondition(&deployment.Status.Conditions, refreshFailedCondition)
 	}
+	last := updateDownloadFailure(deployment, builds, prepared, outage)
+	ready := meta.FindStatusCondition(deployment.Status.Conditions, v1alpha1.LPXReadyCondition)
+	failed := pcs != nil && ready != nil && ready.Reason == v1alpha1.LPXReadyReasonFailed
+	message := "Waiting for ModelExpress to prepare the workload"
+	var result ctrl.Result
 	if prepared == nil {
-		if !refresh {
-			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for ModelExpress to prepare the workload")
-			appendDownloadFailure(deployment)
-		}
-		ready := meta.FindStatusCondition(deployment.Status.Conditions, v1alpha1.LPXReadyCondition)
-		if prior := r.modelExpress.failure(client.ObjectKeyFromObject(deployment)); prior != "" && ready.Reason != v1alpha1.LPXReadyReasonFailed {
+		if prior := r.modelExpress.failure(client.ObjectKeyFromObject(deployment)); !failed && prior != "" {
 			setReadyCondition(deployment, v1beta1.DGDStateFailed, prior)
+			return result, nil
 		}
-		return ctrl.Result{}, nil
-	}
-
-	result, err := prepared.models.applyModels(deployment, refresh)
-	updateDownloadFailure(deployment, builds, "", refresh, prepared.models)
-	if err != nil || result.RequeueAfter > 0 {
-		return result, err
-	}
-	if err := prepared.manifestErr; err != nil {
-		if refresh && manifestUnavailable(err) {
-			return ctrl.Result{}, refreshFailure(deployment, err)
+	} else {
+		// Save completed transfers even if the next RPC fails.
+		prepared.models.recordModels(deployment, published)
+		if prepared.modelInputs != "" {
+			prepared.checkpoints.recordCheckpoints(deployment, published)
 		}
-		meta.RemoveStatusCondition(&deployment.Status.Conditions, refreshFailedCondition)
-		return ctrl.Result{}, err
-	}
-
-	result, err = prepared.checkpoints.applyCheckpoints(deployment, refresh)
-	updateDownloadFailure(deployment, builds, prepared.checkpointDigest, refresh, prepared.checkpoints)
-	if err != nil || result.RequeueAfter > 0 {
-		return result, err
-	}
-
-	// An earlier confirmation can expire while another stream is open.
-	if expires, ok := downloadRefreshAt(&deployment.Status); ok && !expires.After(time.Now()) {
-		if !refresh {
-			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for fresh download confirmations")
+		if outage != nil {
+			if published {
+				setRefreshCondition(deployment, outage)
+			}
+		} else if err := cmp.Or(prepared.models.err, prepared.manifestErr, prepared.checkpoints.err); err != nil {
+			meta.RemoveStatusCondition(&deployment.Status.Conditions, refreshFailedCondition)
+			return result, err
+		} else if pending := prepared.pendingMessage(&deployment.Status); pending != "" {
+			message = pending
+			result.RequeueAfter = modelDownloadRequeueAfter
+		} else {
+			setRefreshCondition(deployment, nil)
+			return result, nil
 		}
-		return ctrl.Result{RequeueAfter: modelDownloadRequeueAfter}, nil
 	}
-	setRefreshCondition(deployment, nil)
-	return ctrl.Result{}, nil
+	if isSchedulingFailedConditionCurrent(deployment) {
+		setSchedulingFailedCondition(deployment, false)
+	} else if !failed && (!published || last != "") {
+		setReadyCondition(deployment, v1beta1.DGDStatePending, message+last)
+	}
+	return result, nil
 }
 
-func refreshFailure(deployment *v1alpha1.LPXGraphDeployment, err error) error {
-	err = fmt.Errorf("%w: %w", errRefreshFailed, err)
-	setRefreshCondition(deployment, err)
-	return err
+func (p *modelPreparation) pendingMessage(status *v1alpha1.LPXGraphDeploymentStatus) string {
+	if len(p.models.pending) != 0 {
+		return modelDownloadPendingMessage
+	}
+	if len(p.checkpoints.pending) != 0 {
+		keys := make([]string, len(p.checkpoints.pending))
+		for i, item := range p.checkpoints.pending {
+			keys[i] = item.key
+		}
+		return checkpointDownloadPendingMessage + ": " + strings.Join(keys, ", ")
+	}
+	// A confirmation can expire while another stream is open.
+	if expires, ok := downloadRefreshAt(status); ok && !expires.After(time.Now()) {
+		return "Waiting for fresh download confirmations"
+	}
+	return ""
 }
 
-func (d downloadResult) applyModels(deployment *v1alpha1.LPXGraphDeployment, refresh bool) (ctrl.Result, error) {
+func (d downloadResult) recordModels(deployment *v1alpha1.LPXGraphDeployment, published bool) {
 	if d.complete() && len(d.downloaded) == 0 {
 		deployment.Status.ModelDownload = nil
-	} else if !refresh || len(d.downloaded) > 0 {
+	} else if !published || len(d.downloaded) > 0 {
 		deployment.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: d.downloaded, LastCheckedAt: d.lastCheckedAt}
 	}
-	return d.outcome(deployment, refresh, modelDownloadPendingMessage)
 }
 
-func (d downloadResult) outcome(deployment *v1alpha1.LPXGraphDeployment, refresh bool, message string) (ctrl.Result, error) {
-	if d.err != nil {
-		if refresh {
-			return ctrl.Result{}, refreshFailure(deployment, d.err)
-		}
-		return ctrl.Result{}, d.err
+func (d downloadResult) recordCheckpoints(deployment *v1alpha1.LPXGraphDeployment, published bool) {
+	// Retain the adoption marker for builds without checkpoints.
+	if !d.complete() && published && len(d.downloaded) == 0 {
+		return
 	}
-	if len(d.pending) == 0 {
-		return ctrl.Result{}, nil
-	}
-	if !refresh {
-		setReadyCondition(deployment, v1beta1.DGDStatePending, message)
-	}
-	return ctrl.Result{RequeueAfter: modelDownloadRequeueAfter}, nil
-}
-
-func (d downloadResult) applyCheckpoints(deployment *v1alpha1.LPXGraphDeployment, refresh bool) (ctrl.Result, error) {
-	if d.complete() && len(d.downloaded) == 0 {
-		// Retain the adoption marker for a build without checkpoints.
-		if deployment.Status.CheckpointDownload != nil {
-			deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{}
-		}
-	} else if !refresh || len(d.downloaded) > 0 {
+	if deployment.Status.CheckpointDownload != nil || len(d.downloaded) > 0 {
 		deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{Checkpoints: d.downloaded, LastCheckedAt: d.lastCheckedAt}
 	}
-	pending := make([]string, len(d.pending))
-	for i, item := range d.pending {
-		pending[i] = item.key
-	}
-	return d.outcome(deployment, refresh, checkpointDownloadPendingMessage+": "+strings.Join(pending, ", "))
 }
 
 // downloadRefreshAt returns when the earlier of the recorded build and
@@ -200,55 +187,36 @@ func downloadRefreshAt(status *v1alpha1.LPXGraphDeploymentStatus) (refreshAt tim
 	return slices.MinFunc(lastChecks, time.Time.Compare).Add(modelDownloadRefreshInterval), true
 }
 
-// Download status can describe a replacement while the PCS still serves the
-// previous build. Keep one diagnostic per stage for the selected inputs.
-func clearObsoleteDownloadFailures(deployment *v1alpha1.LPXGraphDeployment, builds string) {
-	for _, kind := range []string{downloadFailedCondition, checkpointDownloadFailedCondition} {
-		last := meta.FindStatusCondition(deployment.Status.Conditions, kind)
-		if last != nil && (last.ObservedGeneration != deployment.Generation || !strings.HasPrefix(last.Reason, "DownloadFailed:"+builds+":")) {
-			meta.RemoveStatusCondition(&deployment.Status.Conditions, kind)
-		}
-	}
-}
-
-func updateDownloadFailure(deployment *v1alpha1.LPXGraphDeployment, builds, checkpoints string, refresh bool, result downloadResult) {
-	kind := downloadFailedCondition
-	reason := "DownloadFailed:" + builds
-	if checkpoints != "" {
-		kind = checkpointDownloadFailedCondition
-		reason += ":" + checkpoints
-	}
-	// The digests fix the input order. Only the last failed position matters.
-	reasonAt := func(i int) string { return fmt.Sprintf("%s:%d", reason, i) }
+// The sorted input digest and position identify the failed download. A build
+// retry can delay the next checkpoint check without resolving its error.
+func updateDownloadFailure(deployment *v1alpha1.LPXGraphDeployment, builds string, p *modelPreparation, outage error) string {
 	conditions := &deployment.Status.Conditions
-	switch {
-	case refresh || result.complete():
-		meta.RemoveStatusCondition(conditions, kind)
-	case result.err != nil:
-		meta.SetStatusCondition(conditions, metav1.Condition{
-			Type: kind, Status: metav1.ConditionTrue, ObservedGeneration: deployment.Generation,
-			Reason: reasonAt(result.failedIndex), Message: truncateMessage(result.err.Error(), maxConditionMessageSize),
-		})
-	default:
-		if last := meta.FindStatusCondition(*conditions, kind); last != nil && !slices.ContainsFunc(result.pending, func(p pendingDownload) bool {
-			return last.Reason == reasonAt(p.index)
-		}) {
-			meta.RemoveStatusCondition(conditions, kind)
+	last := meta.FindStatusCondition(*conditions, downloadFailedCondition)
+	prefix := "DownloadFailed:" + builds + ":"
+	keep := last != nil && last.ObservedGeneration == deployment.Generation && strings.HasPrefix(last.Reason, prefix)
+	if p != nil {
+		stage, key := p.models, prefix+"Model:"
+		if p.modelInputs != "" {
+			stage, key = p.checkpoints, "DownloadFailed:"+p.modelInputs+":"
 		}
-		appendDownloadFailure(deployment)
+		reason := func(i int) string { return key + strconv.Itoa(i) }
+		if stage.err != nil && outage == nil {
+			meta.SetStatusCondition(conditions, metav1.Condition{
+				Type: downloadFailedCondition, Status: metav1.ConditionTrue, ObservedGeneration: deployment.Generation,
+				Reason: reason(stage.failedIndex), Message: truncateMessage(stage.err.Error(), maxConditionMessageSize),
+			})
+			return ""
+		}
+		if keep && (p.modelInputs != "" || strings.HasPrefix(last.Reason, key)) {
+			keep = stage.err != nil && last.Reason == reason(stage.failedIndex) ||
+				slices.ContainsFunc(stage.pending, func(item pendingDownload) bool { return last.Reason == reason(item.index) })
+		}
 	}
-}
-
-func appendDownloadFailure(deployment *v1alpha1.LPXGraphDeployment) {
-	conditions := deployment.Status.Conditions
-	last := meta.FindStatusCondition(conditions, downloadFailedCondition)
-	if last == nil {
-		last = meta.FindStatusCondition(conditions, checkpointDownloadFailedCondition)
+	if !keep {
+		meta.RemoveStatusCondition(conditions, downloadFailedCondition)
+		return ""
 	}
-	if last != nil {
-		ready := meta.FindStatusCondition(conditions, v1alpha1.LPXReadyCondition)
-		ready.Message = truncateMessage(ready.Message+". Last attempt failed with "+last.Message, maxConditionMessageSize)
-	}
+	return ". Last attempt failed with " + last.Message
 }
 
 func setRefreshCondition(deployment *v1alpha1.LPXGraphDeployment, err error) {
@@ -268,19 +236,14 @@ func setRefreshCondition(deployment *v1alpha1.LPXGraphDeployment, err error) {
 }
 
 // A refused placement stays first so a long error cannot truncate the refusal.
-func recordGraphOutcome(deployment *v1alpha1.LPXGraphDeployment, refused, err error, waiting bool) {
+func recordGraphOutcome(deployment *v1alpha1.LPXGraphDeployment, refused, err error) {
 	if err != nil {
 		setReadyCondition(deployment, v1beta1.DGDStateFailed, errors.Join(refused, err).Error())
 	} else {
 		deployment.Status.ObservedGeneration = deployment.Generation
 		if refused != nil {
 			setReadyCondition(deployment, v1beta1.DGDStateFailed, refused.Error())
-		} else if waiting && isSchedulingFailedConditionCurrent(deployment) {
-			setSchedulingFailedCondition(deployment, false)
 		}
-	}
-	if isSchedulingFailedConditionCurrent(deployment) {
-		meta.RemoveStatusCondition(&deployment.Status.Conditions, refreshFailedCondition)
 	}
 }
 
@@ -327,14 +290,17 @@ func (r *graphReconciler) updateStatus(ctx context.Context, deployment *v1alpha1
 
 func (r *graphReconciler) warnModelExpressFailure(
 	dgd *v1beta1.DynamoGraphDeployment, deployment *v1alpha1.LPXGraphDeployment,
-	previous *v1alpha1.LPXGraphDeploymentStatus, downloadErr error,
+	previous *v1alpha1.LPXGraphDeploymentStatus, downloadErr, outageErr error,
 ) {
-	if downloadErr != nil {
+	switch {
+	case downloadErr != nil:
 		r.recorder.Eventf(dgd, deployment, "Warning", downloadFailedCondition, "Download", "%s", truncateMessage(downloadErr.Error(), maxEventNoteSize))
-	}
-	refresh := meta.FindStatusCondition(deployment.Status.Conditions, refreshFailedCondition)
-	if refresh != nil && refresh.Status == metav1.ConditionTrue && !meta.IsStatusConditionTrue(previous.Conditions, refreshFailedCondition) {
-		r.recorder.Eventf(dgd, deployment, "Warning", refreshFailedCondition, "Refresh", "%s", truncateMessage(refresh.Message, maxEventNoteSize))
+	case outageErr == nil:
+		return
+	case !meta.IsStatusConditionTrue(deployment.Status.Conditions, refreshFailedCondition):
+		r.recorder.Eventf(dgd, deployment, "Warning", "ModelExpressUnavailable", "Prepare", "%s", truncateMessage(outageErr.Error(), maxEventNoteSize))
+	case !meta.IsStatusConditionTrue(previous.Conditions, refreshFailedCondition):
+		r.recorder.Eventf(dgd, deployment, "Warning", refreshFailedCondition, "Refresh", "%s", truncateMessage(outageErr.Error(), maxEventNoteSize))
 	}
 }
 
