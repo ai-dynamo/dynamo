@@ -30,7 +30,6 @@ const (
 	modelDownloadPendingMessage string = "Waiting for model downloads to complete"
 
 	modelDownloadRefreshInterval = 24 * time.Hour
-	modelDownloadCheckTimeout    = 30 * time.Second
 )
 
 // newLPXModelRegistry constructs a registry from the non-nil operator configuration.
@@ -62,6 +61,14 @@ func (r *graphReconciler) reconcileModelDownloads(
 	deployment *v1alpha1.LPXGraphDeployment,
 	dgd *v1beta1.DynamoGraphDeployment,
 ) (ctrl.Result, error) {
+	builds, err := collectBuilds(dgd, r.modelRegistry)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if len(builds) == 0 {
+		deployment.Status.ModelDownload = nil
+		return ctrl.Result{}, nil
+	}
 	var (
 		lastCheckedAt  *metav1.Time
 		existingBuilds []string
@@ -78,9 +85,9 @@ func (r *graphReconciler) reconcileModelDownloads(
 		}
 	}
 
-	downloaded, ready, err := ensureModelsDownloaded(ctx, dgd, r.modelRegistry, existingBuilds)
-	if err != nil || !ready {
-		if recheck {
+	downloaded, _, err := ensureDownloaded(ctx, builds, existingBuilds, "model", func(build url.URL) string { return build.String() }, r.modelRegistry.EnsureDownloaded)
+	if err != nil || len(downloaded) != len(builds) {
+		if recheck && slices.EqualFunc(builds, deployment.Status.ModelDownload.Builds, func(build url.URL, key string) bool { return build.String() == key }) {
 			if err != nil {
 				log.FromContext(ctx).Error(err, "Unable to refresh model downloads")
 			}
@@ -96,11 +103,6 @@ func (r *graphReconciler) reconcileModelDownloads(
 		return ctrl.Result{RequeueAfter: modelDownloadRequeueAfter}, nil
 	}
 
-	if len(downloaded) == 0 {
-		deployment.Status.ModelDownload = nil
-		return ctrl.Result{}, nil
-	}
-
 	if len(existingBuilds) == 0 {
 		lastCheckedAt = new(metav1.Now())
 	}
@@ -109,30 +111,8 @@ func (r *graphReconciler) reconcileModelDownloads(
 	return ctrl.Result{}, nil
 }
 
-// ensureModelsDownloaded requires a non-nil dgd. registry may be nil unless
-// the graph contains LPX components.
-func ensureModelsDownloaded(
-	ctx context.Context,
-	dgd *v1beta1.DynamoGraphDeployment,
-	registry lpx.ModelRegistry,
-	existingBuilds []string,
-) ([]string, bool, error) {
-	builds, err := collectBuilds(dgd, registry)
-	if err != nil {
-		return nil, false, err
-	}
-
-	if len(builds) == 0 {
-		return nil, true, nil
-	}
-
-	downloaded, _, err := ensureDownloaded(ctx, builds, existingBuilds, "model",
-		func(build url.URL) string { return build.String() }, registry.EnsureDownloaded)
-	return downloaded, len(downloaded) == len(builds), err
-}
-
 // ensureDownloaded returns downloaded and pending keys in input order, plus joined
-// download errors. Cached items count when dividing the shared timeout budget.
+// download errors.
 // items must be non-empty, and key and download must be non-nil.
 func ensureDownloaded[T any](
 	ctx context.Context,
@@ -148,11 +128,6 @@ func ensureDownloaded[T any](
 		downloadErrors []error
 	)
 
-	ctx, cancel := context.WithTimeout(ctx, modelDownloadCheckTimeout)
-	defer cancel()
-
-	perItemTimeout := modelDownloadCheckTimeout / time.Duration(len(items))
-
 	for _, item := range items {
 		itemKey := key(item)
 
@@ -161,9 +136,7 @@ func ensureDownloaded[T any](
 			continue
 		}
 
-		ctx, cancel := context.WithTimeout(ctx, perItemTimeout)
 		itemDownloaded, err := download(ctx, item)
-		cancel()
 
 		if err != nil {
 			downloadErrors = append(downloadErrors, fmt.Errorf("ensure %s %q is downloaded: %w", kind, itemKey, err))

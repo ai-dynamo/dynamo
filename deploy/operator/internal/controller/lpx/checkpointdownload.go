@@ -94,7 +94,7 @@ func (r *graphReconciler) reconcileCheckpointDownloads(
 }
 
 // ensureCheckpointsDownloaded checks the checkpoints whose keys are not in
-// existing within one shared budget. It returns the downloaded keys and the
+// existing. It returns the downloaded keys and the
 // keys still in progress, both sorted. registry may be nil when checkpoints is
 // empty.
 func ensureCheckpointsDownloaded(

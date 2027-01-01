@@ -35,6 +35,7 @@ type graphReconciler struct {
 	recorder              events.EventRecorder
 	runtimeConfig         *commoncontroller.RuntimeConfig
 	modelRegistry         lpx.ModelRegistry
+	downloads             *downloadQueue
 	config                *configv1alpha1.OperatorConfiguration
 	dockerSecretRetriever dynamo.SecretsRetriever
 	apiReader             client.Reader
@@ -59,6 +60,10 @@ func Setup(mgr ctrl.Manager, config *configv1alpha1.OperatorConfiguration, runti
 
 	if runtimeConfig.Gate.Enabled(features.Grove) {
 		var err error
+		r.downloads = newDownloadQueue(r.recorder)
+		if err := mgr.Add(r.downloads); err != nil {
+			return err
+		}
 		r.modelRegistry, err = newLPXModelRegistry(config)
 		if err != nil {
 			return err
@@ -91,12 +96,18 @@ func (r *graphReconciler) GetRecorder() events.EventRecorder {
 // Workload observations use the cache; Grove validates writes against its installed API.
 // Cached misses and write conflicts are retried.
 // These observations are not an atomic snapshot; watches converge later edits.
-func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, err error) {
+func (r graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, err error) {
 	deployment := &v1alpha1.LPXGraphDeployment{}
 	if err := r.Get(ctx, req.NamespacedName, deployment); err != nil {
+		if apierrors.IsNotFound(err) && r.downloads != nil {
+			r.downloads.releaseExcept(req.NamespacedName, nil)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !deployment.DeletionTimestamp.IsZero() {
+		if r.downloads != nil {
+			r.downloads.releaseExcept(req.NamespacedName, nil)
+		}
 		return ctrl.Result{}, nil
 	}
 
@@ -106,6 +117,10 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 
 	// Persist the combined outcome before converting errors into bounded retries.
 	defer func(previous *v1alpha1.LPXGraphDeploymentStatus) {
+		if errors.Is(err, errDownloadExhausted) {
+			setReadyCondition(deployment, v1beta1.DGDStatePending, modelDownloadPendingMessage)
+			err = nil
+		}
 		if stepErr != nil {
 			err = errors.Join(err, stepErr)
 			// A later workload wakeup must not postpone failed release cleanup or placement.
@@ -163,6 +178,9 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		return ctrl.Result{}, err
 	}
 	if err != nil || !dgd.DeletionTimestamp.IsZero() || !dgd.HasLPXComponent() {
+		if r.downloads != nil {
+			r.downloads.releaseExcept(req.NamespacedName, nil)
+		}
 		setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for the matching DynamoGraphDeployment")
 		return ctrl.Result{}, nil
 	}
@@ -226,6 +244,24 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 	// and desired workload resolution. Before PCS synchronization, Grove may recreate
 	// Agents from the old template, requiring another release cycle.
 	stepErr = errors.Join(stepErr, r.removeReleasedAgentPods(ctx, pcsgs, requests))
+
+	if r.downloads != nil {
+		registry := &queuedRegistry{ModelRegistry: r.modelRegistry, queue: r.downloads, owner: dgd, keys: make(map[string]bool)}
+		r.modelRegistry = registry
+		defer func() {
+			if status := deployment.Status.ModelDownload; status != nil {
+				for _, key := range status.Builds {
+					registry.keys[key] = true
+				}
+			}
+			if status := deployment.Status.CheckpointDownload; status != nil {
+				for _, key := range status.Checkpoints {
+					registry.keys[key] = true
+				}
+			}
+			r.downloads.releaseExcept(req.NamespacedName, registry.keys)
+		}()
+	}
 
 	if result, err := r.reconcileModelDownloads(ctx, deployment, dgd); err != nil || result.RequeueAfter > 0 {
 		return result, err

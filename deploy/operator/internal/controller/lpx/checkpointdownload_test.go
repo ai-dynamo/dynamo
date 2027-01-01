@@ -87,9 +87,8 @@ func TestEnsureCheckpointsDownloaded(t *testing.T) {
 				{Model: checkpointTestModel, Revision: checkpointTestRevision},
 			}
 			registry := newModelDownloadRegistry(t, tt.ready, tt.err)
-			started := time.Now()
 
-			t.Log("Check every uncached checkpoint within one shared budget")
+			t.Log("Check every uncached checkpoint")
 			downloaded, pending, err := ensureCheckpointsDownloaded(t.Context(), checkpoints, registry, tt.existing)
 			if tt.wantErr != "" {
 				require.EqualError(t, err, tt.wantErr)
@@ -99,9 +98,7 @@ func TestEnsureCheckpointsDownloaded(t *testing.T) {
 			require.Equal(t, tt.wantCalls, registry.checkpointCalls)
 			require.Equal(t, tt.wantDownloaded, downloaded)
 			require.Equal(t, tt.wantPending, pending)
-			for _, deadline := range registry.deadlines {
-				require.WithinDuration(t, started.Add(modelDownloadCheckTimeout/2), deadline, time.Second)
-			}
+
 		})
 	}
 }
@@ -160,8 +157,7 @@ func TestLPUOnlyBuildIgnoresItsCheckpoint(t *testing.T) {
 func (r *fakeModelDownloadRegistry) EnsureCheckpointDownloaded(ctx context.Context, checkpoint *lpx.Checkpoint) (bool, error) {
 	key := checkpoint.Key()
 	r.checkpointCalls = append(r.checkpointCalls, key)
-	deadline, _ := ctx.Deadline()
-	r.deadlines = append(r.deadlines, deadline)
+
 	return r.ready[key], r.err[key]
 }
 

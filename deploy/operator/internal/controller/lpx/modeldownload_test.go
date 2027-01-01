@@ -90,7 +90,16 @@ func TestEnsureModelsDownloaded(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Log("Check uncached selected builds without acquiring their compiler snapshots")
-			builds, ready, err := ensureModelsDownloaded(t.Context(), tt.dgd, tt.registry, tt.existing)
+			child := &v1alpha1.LPXGraphDeployment{}
+			if len(tt.existing) > 0 {
+				child.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: tt.existing, LastCheckedAt: new(metav1.Now())}
+			}
+			result, err := (&graphReconciler{modelRegistry: tt.registry}).reconcileModelDownloads(t.Context(), child, tt.dgd)
+			ready := err == nil && result.IsZero()
+			var builds []string
+			if child.Status.ModelDownload != nil {
+				builds = child.Status.ModelDownload.Builds
+			}
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 			} else {
@@ -103,33 +112,6 @@ func TestEnsureModelsDownloaded(t *testing.T) {
 				require.Zero(t, registry.acquireBuildCalls)
 			}
 		})
-	}
-}
-
-func TestEnsureModelsDownloadedSharesDeadlineAcrossBuilds(t *testing.T) {
-	t.Log("Give both builds a shared deadline and let the first download fail")
-	dgd := newModelDownloadDGD(modelDownloadTestBuildID, modelDownloadTestSecondBuildID)
-	registry := newModelDownloadRegistry(t,
-		map[string]bool{modelDownloadTestBuildID: true, modelDownloadTestSecondBuildID: true},
-		map[string]error{modelDownloadTestBuildID: fmt.Errorf("download failed: %w", context.DeadlineExceeded)},
-	)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
-	defer cancel()
-	started := time.Now()
-
-	t.Log("Continue checking later builds and retain their completed progress")
-	builds, result, err := ensureModelsDownloaded(ctx, dgd, registry, nil)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.ErrorContains(t, err, "download failed")
-	require.Zero(t, result)
-	require.Equal(t, []string{modelDownloadTestBuildID, modelDownloadTestSecondBuildID}, registry.calls)
-	require.Equal(t, []string{modelDownloadTestSecondBuildID}, builds)
-	require.Zero(t, registry.acquireBuildCalls)
-
-	t.Log("Each download receives a bounded share of the total check budget")
-	require.Len(t, registry.deadlines, 2)
-	for _, deadline := range registry.deadlines {
-		require.WithinDuration(t, started.Add(modelDownloadCheckTimeout/2), deadline, time.Second)
 	}
 }
 
@@ -236,25 +218,6 @@ func TestRunningLPXModelDownloadRefresh(t *testing.T) {
 	}
 }
 
-func TestEnsureModelsDownloadedCheckTimeout(t *testing.T) {
-	for _, parentTimeout := range []time.Duration{time.Hour, time.Second} {
-		t.Run(parentTimeout.String(), func(t *testing.T) {
-			t.Log("Bound the download RPC by both the check timeout and the caller's deadline")
-			dgd := newModelDownloadDGD(modelDownloadTestBuildID)
-			registry := newModelDownloadRegistry(t, map[string]bool{modelDownloadTestBuildID: true}, nil)
-			started := time.Now()
-			ctx, cancel := context.WithTimeout(t.Context(), parentTimeout)
-			defer cancel()
-
-			_, ready, err := ensureModelsDownloaded(ctx, dgd, registry, nil)
-			require.NoError(t, err)
-			require.True(t, ready)
-			require.Len(t, registry.deadlines, 1)
-			require.WithinDuration(t, started.Add(min(parentTimeout, modelDownloadCheckTimeout)), registry.deadlines[0], 100*time.Millisecond)
-		})
-	}
-}
-
 func TestModelDownloadCacheAcrossRevisions(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -267,6 +230,7 @@ func TestModelDownloadCacheAcrossRevisions(t *testing.T) {
 		{name: "unchanged build survives an input edit", build: modelDownloadTestBuildID, wantCached: true},
 		{name: "new build is checked after an input edit", build: modelDownloadTestSecondBuildID},
 		{name: "expired cache is checked after an input edit", build: modelDownloadTestBuildID, cacheAge: modelDownloadRefreshInterval},
+		{name: "a ready deployment checks a changed registry URL", build: modelDownloadTestSecondBuildID, observed: true, ready: true},
 		{name: "observed but not Ready still checks new builds", build: modelDownloadTestSecondBuildID, observed: true},
 		{name: "old Ready receipt cannot hide a new build failure", build: modelDownloadTestSecondBuildID, ready: true},
 	} {
@@ -307,11 +271,11 @@ func TestModelDownloadCacheAcrossRevisions(t *testing.T) {
 
 type fakeModelDownloadRegistry struct {
 	lpx.ModelRegistry
-	ready             map[string]bool
-	err               map[string]error
-	calls             []string
-	checkpointCalls   []string
-	deadlines         []time.Time
+	ready           map[string]bool
+	err             map[string]error
+	calls           []string
+	checkpointCalls []string
+
 	acquireBuildCalls int
 }
 
@@ -323,8 +287,7 @@ func (r *fakeModelDownloadRegistry) AcquireBuild(ctx context.Context, id string)
 func (r *fakeModelDownloadRegistry) EnsureDownloaded(ctx context.Context, buildURL url.URL) (bool, error) {
 	build := buildURL.String()
 	r.calls = append(r.calls, build)
-	deadline, _ := ctx.Deadline()
-	r.deadlines = append(r.deadlines, deadline)
+
 	return r.ready[build], r.err[build]
 }
 
