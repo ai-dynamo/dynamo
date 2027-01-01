@@ -108,7 +108,13 @@ Use the final guide and the selected decode worker's grammar timing.
 If a JSON guide starts at the first token, skip reasoning parsing. For a
 forced JSON call, keep tool extraction. For a JSON answer, pass the text
 through unchanged, even if automatic tools are available. A reasoning
-or tool marker inside a string is part of the answer.
+or tool marker inside a string is part of the answer. Keep reasoning
+usage accounting. Preserve a positive count from the engine.
+
+When collecting a JSON answer without a tool constraint, keep a complete
+JSON document as content. A field named `name` can be answer data. A
+standalone stream parser without a final guide must still extract native
+calls when tools are allowed.
 
 Keep normal parsing for a regex or structural tag. A forced tool name
 alone does not specify the guide. For unknown or deferred timing, keep

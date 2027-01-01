@@ -886,6 +886,19 @@ impl DeltaAggregator {
                     continue;
                 }
 
+                // A JSON answer can look like a call (for example, a name field).
+                // Leave a complete document intact. Recover native envelopes and
+                // forced tool arguments through the normal parser below.
+                if parsing_options.json_answer
+                    && matches!(
+                        parsing_options.guided_tool_constraint,
+                        crate::openai::GuidedToolConstraint::None
+                    )
+                    && serde_json::from_str::<&serde_json::value::RawValue>(&choice.text).is_ok()
+                {
+                    continue;
+                }
+
                 let Some(parser) = parsing_options.tool_call_parser.as_deref() else {
                     continue;
                 };
@@ -4047,6 +4060,88 @@ mod tests {
             choice.message.role,
             dynamo_protocols::types::Role::Assistant
         );
+    }
+
+    #[tokio::test]
+    async fn complete_json_answers_survive_tool_recovery() {
+        use crate::openai::GuidedToolConstraint;
+        use dynamo_protocols::types::{ChatCompletionToolChoiceOption, FinishReason, Role};
+        const CHILD: &str = "DYNAMO_JSON_ANSWER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            for version in ["auto", "1"] {
+                let output = crate::test_utils::isolated_command(
+                    "openai::chat_completions::aggregator::tests::complete_json_answers_survive_tool_recovery",
+                )
+                .env(CHILD, version)
+                .env(dynamo_env_names::llm::DYN_PARSER_VERSION, version)
+                .output()
+                .unwrap();
+                crate::test_utils::assert_isolated_success(&output);
+            }
+            return;
+        }
+        let collect = |text: &str, constraint: GuidedToolConstraint| {
+            let mut options = ParsingOptions::new(Some("hermes".into()), Some("qwen3".into()));
+            options.json_answer = true;
+            options.structured_response = constraint.installs_guided_json();
+            options.tool_choice = Some(match &constraint {
+                GuidedToolConstraint::GuidedJsonNamed { tool_name } => serde_json::from_value(
+                    serde_json::json!({"type":"function","function":{"name":tool_name}}),
+                )
+                .unwrap(),
+                GuidedToolConstraint::GuidedJsonRequired => {
+                    ChatCompletionToolChoiceOption::Required
+                }
+                _ => ChatCompletionToolChoiceOption::Auto,
+            });
+            options.guided_tool_constraint = constraint;
+            let delta = create_test_delta(
+                0,
+                text,
+                Some(Role::Assistant),
+                Some(FinishReason::Stop),
+                None,
+                None,
+            );
+            DeltaAggregator::apply(Box::pin(stream::iter([delta])), options)
+        };
+        for text in [
+            r#"{"name":"Alice","age":30}"#,
+            r#"{"name":"Alice","text":"<tool_call>{\"name\":\"weather\",\"arguments\":{}}</tool_call>"}"#,
+            r#""<tool_call>literal</tool_call>""#,
+        ] {
+            let response = collect(text, GuidedToolConstraint::None).await.unwrap();
+            let choice = &response.inner.choices[0];
+            assert_eq!(
+                choice.message.content,
+                Some(ChatCompletionMessageContent::Text(text.into()))
+            );
+            assert!(choice.message.tool_calls.is_none());
+            assert_eq!(choice.finish_reason, Some(FinishReason::Stop));
+        }
+        for (text, constraint) in [
+            (
+                r#"<tool_call>{"name":"weather","arguments":{"city":"Rome"}}</tool_call>"#,
+                GuidedToolConstraint::None,
+            ),
+            (
+                r#"[{"name":"weather","parameters":{"city":"Rome"}}]"#,
+                GuidedToolConstraint::GuidedJsonRequired,
+            ),
+            (
+                r#"{"city":"Rome"}"#,
+                GuidedToolConstraint::GuidedJsonNamed {
+                    tool_name: "weather".into(),
+                },
+            ),
+        ] {
+            let response = collect(text, constraint).await.unwrap();
+            let choice = &response.inner.choices[0];
+            let calls = choice.message.tool_calls.as_ref().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].function.name, "weather");
+            assert_eq!(choice.finish_reason, Some(FinishReason::ToolCalls));
+        }
     }
 
     #[tokio::test]
