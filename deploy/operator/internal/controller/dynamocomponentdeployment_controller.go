@@ -998,9 +998,47 @@ func (r *DynamoComponentDeploymentReconciler) setStatusConditions(ctx context.Co
 }
 
 func (r *DynamoComponentDeploymentReconciler) createOrUpdateOrDeleteDeployments(ctx context.Context, opt generateResourceOption) (bool, *appsv1.Deployment, error) {
-	modified, depl, err := commonController.SyncResource(ctx, r, opt.dynamoComponentDeployment, markRenderErrors(func(ctx context.Context) (*appsv1.Deployment, bool, error) {
+	dcd := opt.dynamoComponentDeployment
+	syncOpts := []commonController.SyncOption{commonController.WithPreservedListOrder(dynamo.DCDUsesOrderedEnvironment(dcd))}
+	generate := markRenderErrors(func(ctx context.Context) (*appsv1.Deployment, bool, error) {
 		return r.generateDeployment(ctx, opt)
-	}), commonController.WithPreservedListOrder(dynamo.DCDUsesOrderedEnvironment(opt.dynamoComponentDeployment)))
+	})
+	if compatibility.RolloutStrategyAnnotationsInPlace.Enabled(dynamo.DCDOriginAnnotations(dcd, &dcd.Spec.DynamoComponentDeploymentSharedSpec)) {
+		modified, depl, err := commonController.SyncResource(ctx, r, dcd, generate, syncOpts...)
+		if err != nil {
+			return false, nil, errors.Wrap(err, "create or update deployment")
+		}
+		return modified, depl, nil
+	}
+
+	// A pre-1.9.0 origin keeps the rollout strategy annotations on its pod template.
+	// One read of the Deployment gives the live values of these annotations and the
+	// object that the sync compares against. A read error other than NotFound stays
+	// retryable: it is not a render error.
+	desired, toDelete, err := generate(ctx)
+	if err != nil {
+		return false, nil, errors.Wrap(err, "create or update deployment")
+	}
+	if toDelete {
+		modified, depl, err := commonController.SyncResource(ctx, r, dcd, func(context.Context) (*appsv1.Deployment, bool, error) {
+			return desired, true, nil
+		}, syncOpts...)
+		if err != nil {
+			return false, nil, errors.Wrap(err, "delete deployment")
+		}
+		return modified, depl, nil
+	}
+	var observed *appsv1.Deployment
+	live := &appsv1.Deployment{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(desired), live); err != nil {
+		if !k8serrors.IsNotFound(err) {
+			return false, nil, errors.Wrap(err, "read deployment")
+		}
+	} else {
+		observed = live
+		keepLiveRolloutStrategyTemplateAnnotations(live, desired)
+	}
+	modified, depl, err := commonController.SyncObservedResource(ctx, r, dcd, observed, desired, syncOpts...)
 	if err != nil {
 		return false, nil, errors.Wrap(err, "create or update deployment")
 	}
@@ -1145,29 +1183,14 @@ func (r *DynamoComponentDeploymentReconciler) generateDeployment(ctx context.Con
 
 	kubeDeployment = componentdeployment.Render(opt.dynamoComponentDeployment, metav1.ObjectMeta{Labels: dynamo.GetDCDKubeLabels(opt.dynamoComponentDeployment), Annotations: annotations}, podTemplateSpec, strategy)
 
-	err = r.keepLiveRolloutStrategyTemplateAnnotations(ctx, opt.dynamoComponentDeployment, kubeDeployment)
 	return
 }
 
-// keepLiveRolloutStrategyTemplateAnnotations applies to a DCD that keeps the
-// rollout strategy annotations on its pod template (a pre-1.9.0 origin). For an
-// existing Deployment, it copies the live pod template values of these keys, so a
-// strategy-only edit changes Deployment.Spec.Strategy and does not replace pods.
-func (r *DynamoComponentDeploymentReconciler) keepLiveRolloutStrategyTemplateAnnotations(
-	ctx context.Context,
-	dcd *nvidiacomv1beta1.DynamoComponentDeployment,
-	desired *appsv1.Deployment,
-) error {
-	if desired == nil || compatibility.RolloutStrategyAnnotationsInPlace.Enabled(dynamo.DCDOriginAnnotations(dcd, &dcd.Spec.DynamoComponentDeploymentSharedSpec)) {
-		return nil
-	}
-	live := &appsv1.Deployment{}
-	if err := r.Get(ctx, client.ObjectKeyFromObject(desired), live); err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		return err
-	}
+// keepLiveRolloutStrategyTemplateAnnotations copies the live pod template values of
+// the rollout strategy annotations into desired, so a strategy-only edit changes
+// Deployment.Spec.Strategy and does not replace pods. It applies to a DCD that keeps
+// these annotations on its pod template (a pre-1.9.0 origin).
+func keepLiveRolloutStrategyTemplateAnnotations(live, desired *appsv1.Deployment) {
 	for _, key := range commonconsts.KubeDeploymentStrategyAnnotationKeys() {
 		value, exists := live.Spec.Template.Annotations[key]
 		if !exists {
@@ -1179,7 +1202,6 @@ func (r *DynamoComponentDeploymentReconciler) keepLiveRolloutStrategyTemplateAnn
 		}
 		desired.Spec.Template.Annotations[key] = value
 	}
-	return nil
 }
 
 func getDeploymentRollingUpdateMaxSurgeAndMaxUnavailable(annotations map[string]string) (intstr.IntOrString, intstr.IntOrString) {

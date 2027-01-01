@@ -6,16 +6,19 @@
 package controller
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
@@ -237,7 +240,7 @@ func TestRolloutStrategyMigration_WaitsForPendingWorkerChange(t *testing.T) {
 // operator changes the legacy hash too. The migration cannot tell it from a
 // worker change, so the workers roll once with the legacy hash. This test
 // records that known limit.
-func TestRolloutStrategyMigration_StrategyEditBeforeFirstReconcileRollsOnce(t *testing.T) {
+func TestRolloutStrategyMigration_StrategyEditBeforeFirstReconcileTriggersRollout(t *testing.T) {
 	f := newLegacyRolloutStrategyFixture(t)
 
 	t.Log("Change only max-unavailable before the first reconcile of the new operator")
@@ -245,7 +248,7 @@ func TestRolloutStrategyMigration_StrategyEditBeforeFirstReconcileRollsOnce(t *t
 	require.NoError(t, f.client.Update(t.Context(), f.dgd))
 	require.NoError(t, f.rollout.migrateRolloutStrategyWorkerHashIfNeeded(t.Context(), f.dgd))
 
-	t.Log("Check that the migration waits and the edit starts one worker rollout")
+	t.Log("Check that the migration waits and the edit triggers a worker rollout")
 	require.Empty(t, f.dgd.Annotations[consts.AnnotationWorkerHashExcludesRolloutStrategy])
 	require.Equal(t, f.legacyHash, f.dgd.Annotations[consts.AnnotationCurrentWorkerHashV2])
 	trigger, err := f.rollout.shouldTriggerRollingUpdate(f.dgd)
@@ -285,4 +288,113 @@ func TestRolloutStrategyMigration_OperatorWithoutMarkerKeepsActiveDCDName(t *tes
 	dcds := f.listWorkerDCDs(t)
 	require.Len(t, dcds, 1)
 	require.Equal(t, f.activeDCD.Name, dcds[0].Name)
+}
+
+// failFirstDeploymentGet returns a client whose first Get of a Deployment returns
+// failure; every later call goes to the fake client.
+func failFirstDeploymentGet(t *testing.T, base client.Client, failure error) client.Client {
+	t.Helper()
+	withWatch, ok := base.(client.WithWatch)
+	require.True(t, ok)
+	failed := false
+	return interceptor.NewClient(withWatch, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, isDeployment := obj.(*appsv1.Deployment); isDeployment && !failed {
+				failed = true
+				return failure
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+}
+
+// strategyEditDCD changes only max-unavailable from 1 to 2 on the migrated fixture
+// and returns the reconciled worker DCD.
+func strategyEditDCD(t *testing.T, f *legacyRolloutStrategyFixture) *nvidiacomv1beta1.DynamoComponentDeployment {
+	t.Helper()
+	status := f.dgd.DeepCopy().Status
+	require.NoError(t, f.program.reconcileWorkerRollout(t.Context(), f.dgd, &status))
+	f.dgd.Spec.Components[0].PodTemplate.Annotations[KubeAnnotationDeploymentRollingUpdateMaxUnavailable] = "2"
+	require.NoError(t, f.client.Update(t.Context(), f.dgd))
+	_, err := f.workloads.Reconcile(t.Context(), f.dgd, nil, nil)
+	require.NoError(t, err)
+	dcds := f.listWorkerDCDs(t)
+	require.Len(t, dcds, 1)
+	return dcds[0].DeepCopy()
+}
+
+func TestRolloutStrategyMigration_StrategyEditKeepsTemplateWhenFirstReadIsNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		firstRead error
+	}{
+		{name: "control: the reads succeed"},
+		{name: "first Deployment read returns NotFound", firstRead: k8serrors.NewNotFound(appsv1.Resource("deployments"), "any")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLegacyRolloutStrategyFixture(t)
+			dcd := strategyEditDCD(t, f)
+			if tc.firstRead != nil {
+				f.dcd.Client = failFirstDeploymentGet(t, f.client, tc.firstRead)
+			}
+			_, _, err := f.dcd.createOrUpdateOrDeleteDeployments(t.Context(), generateResourceOption{dynamoComponentDeployment: dcd.DeepCopy()})
+			f.dcd.Client = f.client
+			t.Logf("sync with the first read %v: err=%v", tc.firstRead, err)
+			if tc.firstRead == nil {
+				require.NoError(t, err)
+			} else {
+				require.True(t, k8serrors.IsAlreadyExists(err),
+					"a stale NotFound read must end in AlreadyExists, so the reconcile retries: %v", err)
+			}
+
+			t.Log("Check the stored Deployment: the pod template keeps max-unavailable 1")
+			stored := &appsv1.Deployment{}
+			require.NoError(t, f.client.Get(t.Context(), client.ObjectKeyFromObject(f.activeDepl), stored))
+			require.Equal(t, "1", stored.Spec.Template.Annotations[KubeAnnotationDeploymentRollingUpdateMaxUnavailable],
+				"a strategy-only edit must not change the pod template")
+
+			t.Log("Reconcile again with good reads: the template stays, the strategy gets 2")
+			_, depl, err := f.dcd.createOrUpdateOrDeleteDeployments(t.Context(), generateResourceOption{dynamoComponentDeployment: dcd.DeepCopy()})
+			require.NoError(t, err)
+			require.True(t, equality.Semantic.DeepEqual(f.activeDepl.Spec.Template, depl.Spec.Template), "the pod template must not change")
+			require.Equal(t, intstr.FromInt(2), *depl.Spec.Strategy.RollingUpdate.MaxUnavailable)
+		})
+	}
+}
+
+func TestRolloutStrategyMigration_ReadErrorDuringScaleDownStaysRetryable(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		firstRead error
+	}{
+		{name: "control: the reads succeed"},
+		{name: "first Deployment read returns ServiceUnavailable", firstRead: k8serrors.NewServiceUnavailable("apiserver unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLegacyRolloutStrategyFixture(t)
+			f.dcd.APIReader = f.client
+			dcd := &nvidiacomv1beta1.DynamoComponentDeployment{}
+			require.NoError(t, f.client.Get(t.Context(), client.ObjectKeyFromObject(f.activeDCD), dcd))
+			t.Log("Request a scale-down from 4 to 0")
+			dcd.Spec.Replicas = new(int32(0))
+			require.NoError(t, f.client.Update(t.Context(), dcd))
+			if tc.firstRead != nil {
+				f.dcd.Client = failFirstDeploymentGet(t, f.client, tc.firstRead)
+			}
+			_, err := f.dcd.reconcileDeploymentResources(t.Context(), dcd)
+			f.dcd.Client = f.client
+			t.Logf("reconcile with the first read %v: err=%v", tc.firstRead, err)
+
+			stored := &appsv1.Deployment{}
+			require.NoError(t, f.client.Get(t.Context(), client.ObjectKeyFromObject(f.activeDepl), stored))
+			if tc.firstRead == nil {
+				require.NoError(t, err)
+				require.Equal(t, int32(0), *stored.Spec.Replicas, "control: a good read applies the scale-down")
+				return
+			}
+			require.Error(t, err, "a failed read must return an error, so the reconcile retries")
+			require.True(t, k8serrors.IsServiceUnavailable(err), "the read error must stay visible: %v", err)
+			require.Equal(t, int32(4), *stored.Spec.Replicas, "a failed read must not patch the replicas")
+		})
+	}
 }
