@@ -343,6 +343,21 @@ func TestIndependentLPXRoleScalingAndReadiness(t *testing.T) {
 	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, v1alpha1.LPXReadyCondition))
 	for _, request := range requests {
 		if request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name == workloads[0].ScalingGroup() {
+			t.Log("Only a rejection for the applied model can fail the graph")
+			rejected := request.DeepCopy()
+			rejected.Status.Phase = lpxv1alpha1.RequestPhaseUnsupported
+			require.NoError(t, r.Update(t.Context(), rejected))
+			_, err = r.Reconcile(t.Context(), key)
+			require.ErrorContains(t, err, "manifest unavailable")
+			require.NoError(t, r.Get(t.Context(), key.NamespacedName, child))
+			require.Equal(t, v1alpha1.LPXReadyReasonFailed, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
+			rejected.Annotations[lpx.WorkloadDigestAnnotation] = "previous-build"
+			require.NoError(t, r.Update(t.Context(), rejected))
+			_, err = r.Reconcile(t.Context(), key)
+			require.ErrorContains(t, err, "manifest unavailable")
+			require.NoError(t, r.Get(t.Context(), key.NamespacedName, child))
+			require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
+			require.Equal(t, new(int32(1)), child.Status.Components[workloads[0].ServingComponentName()].AvailableReplicas)
 			require.NoError(t, r.Delete(t.Context(), request))
 			_, err = r.Reconcile(t.Context(), key)
 			require.ErrorContains(t, err, "manifest unavailable")

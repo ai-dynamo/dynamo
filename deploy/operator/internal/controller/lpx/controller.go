@@ -31,8 +31,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-type invalidCapacity struct{ error }
-
 const workloadAppliedCondition = "WorkloadApplied"
 
 // graphReconciler reconciles LPXGraphDeployments using their owning DGD's configuration.
@@ -194,7 +192,7 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 			deployment.Status.ObservedGeneration = deployment.Generation
 		}
 
-		if observe != nil && refused == nil && stepErr == nil {
+		if observe != nil && refused == nil && stepErr == nil && (err == nil || errors.Is(err, lpx.ErrBuildSnapshotAcquisition)) {
 			observe()
 			deployment.Status.ObservedGeneration = deployment.Generation
 		}
@@ -279,18 +277,16 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 
 	if pcs != nil && workloadApplied(deployment) && !meta.IsStatusConditionTrue(deployment.Status.Conditions, schedulingFailedCondition) {
 		observe = func() {
-			r.reconcileReadiness(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests, meta.IsStatusConditionTrue(deployment.Status.Conditions, "ScalingDeferred"))
+			current := appliedPipelineRequests(pcs, pcsgs, requests)
+			r.reconcileReadiness(ctx, deployment, dgd, pcs, pcsgs, pclqs, current, meta.IsStatusConditionTrue(deployment.Status.Conditions, "ScalingDeferred"))
 		}
 	}
 	workloads, result, err := r.prepareWorkloads(ctx, deployment, dgd)
 	if err != nil || result.RequeueAfter > 0 {
 		return result, err
 	}
-	result, err = r.reconcileWorkloads(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests, workloads)
-	if err == nil || errors.As(err, new(invalidCapacity)) {
-		observe = nil
-	}
-	return result, err
+	observe = nil
+	return r.reconcileWorkloads(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests, workloads)
 }
 
 func (r *graphReconciler) matchingDGD(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment) (*v1beta1.DynamoGraphDeployment, error) {
@@ -668,7 +664,7 @@ func (r *graphReconciler) reconcileWorkloadCapacity(
 		}
 
 		if err := workload.ValidateConductorReplicas(pclq.Spec.Replicas); err != nil {
-			return false, invalidCapacity{err}
+			return false, err
 		}
 	}
 

@@ -51,6 +51,34 @@ func (r *graphReconciler) getPipelineRequests(ctx context.Context, pcs *grovev1a
 	return requests, nil
 }
 
+// During a compatible roll the request name survives a change of build.
+// Without a manifest, use the applied Agent template to identify current receipts.
+func appliedPipelineRequests(pcs *grovev1alpha1.PodCliqueSet, groups map[string]*grovev1alpha1.PodCliqueScalingGroup, requests map[string]*lpxv1alpha1.LPUPipelineRequest) map[string]*lpxv1alpha1.LPUPipelineRequest {
+	current := make(map[string]*lpxv1alpha1.LPUPipelineRequest)
+	for key, request := range requests {
+		ref, local := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef, request.Spec.NodeLocal
+		if ref == nil || local == nil || !request.DeletionTimestamp.IsZero() {
+			continue
+		}
+		group := groups[ref.Name]
+		if group == nil || ref.ReplicaIndex < 0 || ref.ReplicaIndex >= int64(group.Spec.Replicas) {
+			continue
+		}
+		for _, template := range pcs.Spec.Template.Cliques {
+			if template.Annotations[lpxv1alpha1.PodRoleAnnotation] != lpxv1alpha1.PodRoleAgent || !slices.Contains(group.Spec.CliqueNames, template.Name) {
+				continue
+			}
+			name := grovecommon.GeneratePodCliqueName(grovecommon.ResourceNameReplica{Name: group.Name, Replica: int(ref.ReplicaIndex)}, template.Name)
+			digest := template.Annotations[lpx.WorkloadDigestAnnotation]
+			if name == local.AgentPodCliqueRef.Name && digest != "" && digest == request.Annotations[lpx.WorkloadDigestAnnotation] {
+				current[key] = request
+				break
+			}
+		}
+	}
+	return current
+}
+
 // resolvePipelineRequests collects missing or changed intent in replica/model order.
 // Pointer inputs are non-nil; deployment has a validated DGD controller owner.
 // currentRequests contains owned observations indexed by name and may be nil.
