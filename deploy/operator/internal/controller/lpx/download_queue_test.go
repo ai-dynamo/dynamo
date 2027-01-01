@@ -50,6 +50,17 @@ func processDownloads(t *testing.T, q *downloadQueue) {
 	}
 }
 
+func exhaustDownload(t *testing.T, q *downloadQueue, key string) {
+	t.Helper()
+	job := q.jobs[key]
+	require.NotNil(t, job)
+	for range maxDownloadAttempts - job.failures {
+		job.nextAttempt = time.Time{}
+		q.process(t.Context(), key)
+	}
+	require.Equal(t, maxDownloadAttempts, job.failures)
+}
+
 type downloadRecorder struct {
 	events.EventRecorder
 	warnings []string
@@ -97,11 +108,19 @@ func TestSharedDownload(t *testing.T) {
 		q.ensure(first, "build", run)
 		synctest.Wait()
 		require.EqualValues(t, 4, calls.Load())
+		time.Sleep(29 * time.Second)
 		replacement := first.DeepCopy()
 		replacement.UID = "recreated"
 		q.ensure(replacement, "build", run)
 		synctest.Wait()
 		require.EqualValues(t, 5, calls.Load())
+		t.Log("The old retry timer must not shorten the replacement owner’s delay")
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 5, calls.Load())
+		time.Sleep(29 * time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 6, calls.Load())
 	})
 }
 

@@ -26,12 +26,13 @@ type downloadOwner struct {
 }
 
 type download struct {
-	run       func(context.Context) (bool, error)
-	owners    map[client.ObjectKey]downloadOwner
-	cancel    context.CancelFunc
-	completed time.Time
-	err       error
-	failures  int
+	run         func(context.Context) (bool, error)
+	owners      map[client.ObjectKey]downloadOwner
+	cancel      context.CancelFunc
+	completed   time.Time
+	nextAttempt time.Time
+	err         error
+	failures    int
 }
 
 type downloadQueue struct {
@@ -73,7 +74,8 @@ func (q *downloadQueue) process(ctx context.Context, key string) {
 		q.mu.Unlock()
 		return
 	}
-	if remaining := time.Until(job.completed.Add(modelDownloadRefreshInterval)); remaining > 0 {
+	// A delayed wakeup can outlive the last owner and reach a new job for the same key.
+	if remaining := time.Until(job.nextAttempt); remaining > 0 {
 		q.mu.Unlock()
 		q.queue.AddAfter(key, remaining)
 		return
@@ -96,18 +98,19 @@ func (q *downloadQueue) process(ctx context.Context, key string) {
 		for _, owner := range job.owners {
 			q.warn(owner.dgd, key, job)
 		}
-		if job.failures < maxDownloadAttempts {
-			q.queue.AddAfter(key, downloadRetryDelays[job.failures-1])
-		} else {
+		if job.failures == maxDownloadAttempts {
 			log.FromContext(ctx).Error(err, "Model download attempts exhausted", "key", key, "attempts", job.failures, "owners", len(job.owners))
+			return
 		}
+		job.nextAttempt = time.Now().Add(downloadRetryDelays[job.failures-1])
 	} else if ready {
 		job.failures = 0
 		job.completed = time.Now()
-		q.queue.AddAfter(key, modelDownloadRefreshInterval)
+		job.nextAttempt = job.completed.Add(modelDownloadRefreshInterval)
 	} else {
-		q.queue.AddAfter(key, modelDownloadRequeueAfter)
+		job.nextAttempt = time.Now().Add(modelDownloadRequeueAfter)
 	}
+	q.queue.AddAfter(key, time.Until(job.nextAttempt))
 }
 
 func (q *downloadQueue) warn(owner *v1beta1.DynamoGraphDeployment, key string, job *download) {

@@ -2154,9 +2154,7 @@ func TestLPXNativeScaleToZeroPreservesPodCliqueSetTemplate(t *testing.T) {
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(request), request))
 	require.NotNil(t, request.DeletionTimestamp)
 	processDownloads(t, r.downloads)
-	for range maxDownloadAttempts - 1 {
-		r.downloads.process(ctx, "gs://bucket/cold")
-	}
+	exhaustDownload(t, r.downloads, "gs://bucket/cold")
 	for range 2 {
 		_, err := r.Reconcile(ctx, key)
 		require.ErrorContains(t, err, "manifest unavailable")
@@ -2228,9 +2226,7 @@ func TestExhaustedRefreshAllowsScaleIn(t *testing.T) {
 			t.Log("Exhaust a refresh and restore the service")
 			r.downloads.jobs[artifact].completed = time.Now().Add(-modelDownloadRefreshInterval)
 			registry.err = map[string]error{artifact: errors.New("offline")}
-			for range maxDownloadAttempts {
-				r.downloads.process(ctx, artifact)
-			}
+			exhaustDownload(t, r.downloads, artifact)
 			registry.err = nil
 			group := &grovev1alpha1.PodCliqueScalingGroup{}
 			require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: child.Namespace, Name: selected.workload.ScalingGroup()}, group))

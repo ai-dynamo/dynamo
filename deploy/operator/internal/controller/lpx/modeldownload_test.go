@@ -48,9 +48,7 @@ func TestRemovedBuildDuringManifestFailure(t *testing.T) {
 	_, _, err := r.prepareWorkloads(t.Context(), child, dgd, false)
 	require.NoError(t, err)
 	processDownloads(t, r.downloads)
-	for range maxDownloadAttempts - 1 {
-		r.downloads.process(t.Context(), modelDownloadTestBuildID)
-	}
+	exhaustDownload(t, r.downloads, modelDownloadTestBuildID)
 
 	t.Log("Switch to a build already confirmed for a different owner")
 	other := dgd.DeepCopy()
