@@ -349,21 +349,20 @@ func TestRegistryEnsureDownloadedSkipsLocalBuilds(t *testing.T) {
 	require.True(t, ready)
 }
 
-func TestRegistryEnsureDownloadedReturnsFirstStatus(t *testing.T) {
-	t.Log("Define terminal and in-progress first Model Express statuses")
+func TestRegistryEnsureDownloadedWaitsForTerminalStatus(t *testing.T) {
+	t.Log("Define terminal Model Express statuses")
 	tests := []struct {
 		name    string
 		status  modelpb.ModelStatus
 		message string
 	}{
 		{name: "downloaded", status: modelpb.ModelStatus_DOWNLOADED},
-		{name: "downloading", status: modelpb.ModelStatus_DOWNLOADING},
 		{name: "error", status: modelpb.ModelStatus_ERROR, message: "download failed"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Log("Construct the selected first-status Model Express stream")
+			t.Log("Construct the selected multi-update Model Express stream")
 			client := &fakeModelServiceClient{
 				stream: &fakeModelDownloadStream{
 					update: &modelpb.ModelStatusUpdate{
@@ -375,7 +374,7 @@ func TestRegistryEnsureDownloadedReturnsFirstStatus(t *testing.T) {
 			registry := &defaultModelRegistry{mxClient: client}
 			buildURL := mustParseURL(t, "gs://bucket/models/build")
 
-			t.Log("Classify the first Model Express download status")
+			t.Log("Classify the terminal Model Express download status")
 			ready, err := registry.EnsureDownloaded(context.Background(), buildURL)
 			require.NotNil(t, client.request)
 			require.Equal(t, buildURL.String(), client.request.ModelName)
@@ -412,7 +411,7 @@ func TestRegistryEnsureDownloadedPropagatesTransportFailures(t *testing.T) {
 			t.Log("Reject the failed or empty stream before classifying readiness")
 			ready, err := registry.EnsureDownloaded(t.Context(), mustParseURL(t, "gs://bucket/models/build"))
 			if scenario.err == io.EOF {
-				require.ErrorContains(t, err, "returned no status")
+				require.ErrorContains(t, err, "returned no terminal status")
 			} else {
 				require.ErrorIs(t, err, scenario.err)
 			}
@@ -423,7 +422,7 @@ func TestRegistryEnsureDownloadedPropagatesTransportFailures(t *testing.T) {
 
 func TestRegistryEnsureCheckpointDownloaded(t *testing.T) {
 	const revision = "6cee5e81ee83917806bbde320786a8fb61efebee"
-	t.Log("Define first Model Express statuses for a pinned checkpoint")
+	t.Log("Define terminal Model Express statuses for a pinned checkpoint")
 	tests := []struct {
 		name           string
 		status         modelpb.ModelStatus
@@ -433,7 +432,6 @@ func TestRegistryEnsureCheckpointDownloaded(t *testing.T) {
 		wantErr        string
 	}{
 		{name: "downloaded", status: modelpb.ModelStatus_DOWNLOADED, resolved: new(revision), wantDownloaded: true},
-		{name: "downloading", status: modelpb.ModelStatus_DOWNLOADING, resolved: new(revision)},
 		{
 			name:    "server without revision support",
 			status:  modelpb.ModelStatus_DOWNLOADED,
@@ -449,7 +447,7 @@ func TestRegistryEnsureCheckpointDownloaded(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Log("Construct the selected first-status Model Express stream")
+			t.Log("Construct the selected multi-update Model Express stream")
 			client := &fakeModelServiceClient{
 				stream: &fakeModelDownloadStream{
 					update: &modelpb.ModelStatusUpdate{
