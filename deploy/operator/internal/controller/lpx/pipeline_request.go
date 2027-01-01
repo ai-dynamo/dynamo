@@ -273,6 +273,38 @@ func pipelineRequestsPendingDeletion(
 	return pending
 }
 
+// A stale digest cannot authorize deletion. Without a manifest, only
+// external scale-in can retire an excess request.
+func (r *graphReconciler) retireExternalRequests(
+	ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment,
+	pcs *grovev1alpha1.PodCliqueSet, groups map[string]*grovev1alpha1.PodCliqueScalingGroup,
+	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
+) error {
+	byComponent := scalingGroupsByComponent(pcs, groups)
+	external := make(map[string]bool)
+	for name := range lpx.ComponentGroups(dgd) {
+		if group := byComponent[name]; group != nil && dgd.GetComponentByName(name).Replicas == nil {
+			external[group.Name] = true
+		}
+	}
+	var released []*lpxv1alpha1.LPUPipelineRequest
+	for _, request := range requests {
+		if !request.DeletionTimestamp.IsZero() {
+			markRetiringRequests(deployment)
+			continue
+		}
+		ref := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef
+		if ref == nil || groups[ref.Name] == nil || ref.ReplicaIndex < int64(groups[ref.Name].Spec.Replicas) {
+			continue
+		}
+		markRetiringRequests(deployment)
+		if external[ref.Name] && !pipelineRequestCommitted(request) {
+			released = append(released, request)
+		}
+	}
+	return r.deletePipelineRequests(ctx, released)
+}
+
 // pipelineRequestCommitted blocks retirement until LPX releases the plan;
 // delete preconditions reject a newer commitment missing from the cache.
 func pipelineRequestCommitted(request *lpxv1alpha1.LPUPipelineRequest) bool {

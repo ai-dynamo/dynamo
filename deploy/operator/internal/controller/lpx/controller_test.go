@@ -513,6 +513,20 @@ func TestIndependentLPXRoleScalingAndReadiness(t *testing.T) {
 	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, v1alpha1.LPXReadyCondition))
 	require.NoError(t, r.Get(t.Context(), agentKey, observedAgent))
 	require.Equal(t, agent, observedAgent)
+
+	t.Log("Keep a current deadline failure and observe the healthy sibling while the new queue waits")
+	setSchedulingFailedCondition(child, true)
+	require.NoError(t, r.Status().Update(t.Context(), child))
+	r.modelRegistry = &downloadOrderedLPXRegistry{ModelRegistry: registry, buildURL: url.URL{Scheme: "gs", Host: "bucket", Path: "/cold"}}
+	require.NoError(t, r.Delete(t.Context(), agent))
+	result, err = r.Reconcile(t.Context(), key)
+	require.NoError(t, err)
+	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
+	require.NoError(t, r.Get(t.Context(), key.NamespacedName, child))
+	require.True(t, isSchedulingFailedConditionCurrent(child))
+	require.Equal(t, v1alpha1.LPXReadyReasonFailed, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
+	require.True(t, meta.IsStatusConditionFalse(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition))
+	require.True(t, meta.IsStatusConditionTrue(child.Status.Components[second.ComponentName].Conditions, v1alpha1.LPXReadyCondition))
 }
 
 func TestLPXExternalCyborgCapacityValidation(t *testing.T) {
@@ -2118,6 +2132,9 @@ func TestLPXNativeScaleToZeroPreservesPodCliqueSetTemplate(t *testing.T) {
 	require.Equal(t, int32(2), *pcs.Spec.Template.PodCliqueScalingGroupConfigs[0].RollingUpdate.MaxUnavailable)
 	request := getTestPipelineRequest(t, ctx, r.Client, child.Namespace, initial.requests[0].Name)
 	requestUID := request.UID
+	key := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
+	_, err := r.Reconcile(ctx, key)
+	require.NoError(t, err)
 
 	t.Log("Scale the native Grove group to zero and derive empty scheduler intent")
 	pcsg := &grovev1alpha1.PodCliqueScalingGroup{}
@@ -2125,8 +2142,46 @@ func TestLPXNativeScaleToZeroPreservesPodCliqueSetTemplate(t *testing.T) {
 	pcsg.Spec.Replicas = 0
 	require.NoError(t, r.Update(ctx, pcsg))
 
-	t.Log("Delete the stale LPR before reconciling the stable PCS template")
-	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
+	t.Log("Hold readiness until the scheduler finalizes the excess request during a manifest outage")
+	request.Finalizers = []string{"scheduling.lpu.nvidia.com/plan-protection"}
+	require.NoError(t, r.Update(ctx, request))
+	remote := &downloadOrderedLPXRegistry{ModelRegistry: registry, buildURL: url.URL{Scheme: "gs", Host: "bucket", Path: "/cold"}}
+	cold := &fakeModelDownloadRegistry{ModelRegistry: &snapshotFailureRegistry{ModelRegistry: remote, err: errors.New("manifest unavailable")}, err: map[string]error{"gs://bucket/cold": errors.New("offline")}}
+	r.modelRegistry = cold
+	result, err := r.Reconcile(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(request), request))
+	require.NotNil(t, request.DeletionTimestamp)
+	processDownloads(t, r.downloads)
+	for range maxDownloadAttempts - 1 {
+		r.downloads.process(ctx, "gs://bucket/cold")
+	}
+	for range 2 {
+		_, err := r.Reconcile(ctx, key)
+		require.ErrorContains(t, err, "manifest unavailable")
+		require.NoError(t, r.Get(ctx, key.NamespacedName, child))
+		require.Contains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, "finish deletion")
+	}
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(request), request))
+	require.NotNil(t, request.DeletionTimestamp)
+	t.Log("An explicit replica count still waits for the same finalizer during an outage")
+	component.Replicas = new(int32(0))
+	updateTestDGD(t, r, child, dgd)
+	r.modelRegistry = registry
+	_, err = r.Reconcile(ctx, key)
+	require.NoError(t, err)
+	r.modelRegistry = &snapshotFailureRegistry{ModelRegistry: registry, err: errors.New("manifest unavailable")}
+	_, err = r.Reconcile(ctx, key)
+	require.ErrorContains(t, err, "manifest unavailable")
+	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
+	require.Contains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, "finish deletion")
+	component.Replicas = nil
+	updateTestDGD(t, r, child, dgd)
+	request.Finalizers = nil
+	require.NoError(t, r.Update(ctx, request))
+	r.modelRegistry = registry
+	_, err = r.Reconcile(ctx, key)
 	require.NoError(t, err)
 	require.True(t, apierrors.IsNotFound(r.Get(ctx, client.ObjectKeyFromObject(request), &lpxv1alpha1.LPUPipelineRequest{})))
 	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
@@ -2179,6 +2234,49 @@ func TestExhaustedRefreshAllowsScaleIn(t *testing.T) {
 			registry.err = nil
 			group := &grovev1alpha1.PodCliqueScalingGroup{}
 			require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: child.Namespace, Name: selected.workload.ScalingGroup()}, group))
+			t.Log("Hold scale-in during template and layout changes with readable manifests")
+			pcs := findLPXTestPodCliqueSet(t, objects)
+			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
+			for _, layout := range []bool{false, true} {
+				edited := dgd.DeepCopy()
+				edited.GetComponentByName("lpx").Replicas = new(int32(0))
+				if layout {
+					extra := edited.GetComponentByName("lpx").DeepCopy()
+					extra.ComponentName = "second"
+					edited.Spec.Components = append(edited.Spec.Components, *extra)
+				} else {
+					edited.Spec.Labels = map[string]string{"example.com/edit": "new"}
+				}
+				updateTestDGD(t, r, child, edited)
+				_, err := r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				live := &grovev1alpha1.PodCliqueSet{}
+				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), live))
+				require.Equal(t, pcs.Spec, live.Spec)
+				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(group), group))
+				require.Equal(t, int32(1), group.Spec.Replicas)
+			}
+			if artifact == checkpointTestKey {
+				t.Log("A replica-only edit permits explicit scale-in and refreshes observed counts")
+				group.Status.Replicas = 1
+				require.NoError(t, r.Update(ctx, group))
+				dgd.GetComponentByName("lpx").Replicas = new(int32(0))
+				updateTestDGD(t, r, child, dgd)
+				_, err := r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.NoError(t, r.Get(ctx, req.NamespacedName, child))
+				require.Equal(t, int32(1), child.Status.Components["lpx"].Replicas)
+				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(group), group))
+				require.Zero(t, group.Spec.Replicas)
+				group.Status.Replicas = 0
+				require.NoError(t, r.Update(ctx, group))
+				_, err = r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.NoError(t, r.Get(ctx, req.NamespacedName, child))
+				require.Zero(t, child.Status.Components["lpx"].Replicas)
+				return
+			}
+			updateTestDGD(t, r, child, dgd)
 			t.Log("Retire requests on scale-in and hold new capacity until confirmation")
 			for _, replicas := range []int32{0, 1} {
 				group.Spec.Replicas = replicas
@@ -2961,7 +3059,7 @@ func TestSpecDecodeStatusCountsCompleteDraftInstances(t *testing.T) {
 	}
 
 	t.Log("Observe each draft condition against an independent copy of the ready baseline")
-	for _, scenario := range []string{"ready", "partial", "missing", "old revision", "unobserved", "updating"} {
+	for _, scenario := range []string{"ready", "partial", "missing", "old revision", "unobserved", "updating", "absent request", "deleting request"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Log("Copy the observed cliques and select the first draft")
 			pclqs := make(map[string]*grovev1alpha1.PodClique)
@@ -2992,7 +3090,16 @@ func TestSpecDecodeStatusCountsCompleteDraftInstances(t *testing.T) {
 			pcsg := getResource[*grovev1alpha1.PodCliqueScalingGroup](t, objects, selected.workload.ScalingGroup())
 			pcsgs := map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg}
 			requests, _ := resolvePipelineRequests(deployment, nil, selected.workload, 1)
-			for _, request := range requests {
+			requestMissing := scenario == "absent request" || scenario == "deleting request"
+			for name, request := range requests {
+				if request.Spec.NodeLocal.AgentPodCliqueRef.Name == firstDraft.Name {
+					switch scenario {
+					case "absent request":
+						delete(requests, name)
+					case "deleting request":
+						request.DeletionTimestamp = new(metav1.Now())
+					}
+				}
 				request.UID = types.UID(request.Name)
 				request.Status = newTestPipelineRequest(deployment, pcs, request.Name, time.Now(), lpxv1alpha1.RequestPhaseBound).Status
 				request.Generation = *request.Status.ObservedGeneration
@@ -3002,7 +3109,7 @@ func TestSpecDecodeStatusCountsCompleteDraftInstances(t *testing.T) {
 			require.Len(t, observed.Status.Components, 2)
 			draft, target := observed.Status.Components["draft"], observed.Status.Components["lpx"]
 			wantNamespace := "previous"
-			if scenario == "ready" || scenario == "partial" {
+			if scenario == "ready" || scenario == "partial" || requestMissing {
 				wantNamespace = firstDraft.Labels[consts.KubeLabelDynamoNamespace] + "-" + firstDraft.Labels[consts.KubeLabelDynamoWorkerHash]
 			}
 			require.Equal(t, wantNamespace, draft.RuntimeNamespace)
@@ -3027,7 +3134,11 @@ func TestSpecDecodeStatusCountsCompleteDraftInstances(t *testing.T) {
 			} else {
 				require.True(t, meta.IsStatusConditionFalse(draft.Conditions, v1alpha1.LPXReadyCondition))
 				require.True(t, meta.IsStatusConditionFalse(target.Conditions, v1alpha1.LPXReadyCondition))
-				require.Equal(t, new(int32(1)), draft.ReadyReplicas)
+				wantReady := int32(1)
+				if requestMissing {
+					wantReady = 2
+				}
+				require.Equal(t, &wantReady, draft.ReadyReplicas)
 				require.Equal(t, new(int32(0)), target.AvailableReplicas)
 			}
 		})
