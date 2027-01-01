@@ -91,24 +91,12 @@ impl OpenAIPreprocessor {
             .map_err(|error| invalid_argument(error.to_string(), None))?;
         let deferred_stops =
             Self::defer_tool_parser_stops(request, &common_request.sampling_options);
-        let had_guide = common_request.sampling_options.guided_decoding.is_some();
         let constraint = self.try_apply_tool_choice_guided_decoding(
             request,
             common_request,
             prompt_prefill.into(),
             tools.as_ref(),
         )?;
-        // The initial extraction ignores modifiers without a constraint.
-        // If tool selection created the first guide, give the backend the
-        // same modifiers as it would receive with an explicit guide.
-        if !had_guide && let Some(guide) = &mut common_request.sampling_options.guided_decoding {
-            guide
-                .backend
-                .clone_from(&request.common.guided_decoding_backend);
-            guide
-                .whitespace_pattern
-                .clone_from(&request.common.guided_whitespace_pattern);
-        }
         // A delayed worker can emit native tool calls before grammar activation.
         if deferred_stops
             && (!crate::ResponseGrammarContext::has_bare_json(
@@ -248,12 +236,10 @@ impl OpenAIPreprocessor {
             return Ok(GuidedToolConstraint::None);
         }
 
-        if is_forced_tool_choice
-            && has_response_format_constraint
-            && let Some(gd) = common_request.sampling_options.guided_decoding.as_mut()
-        {
-            // OpenAI `response_format` applies to assistant content, not tool calls.
-            gd.json = None;
+        if is_forced_tool_choice && has_response_format_constraint {
+            // A forced tool replaces the content format. Discard its modifiers
+            // too, even when the native tool parser installs no guide.
+            common_request.sampling_options.guided_decoding = None;
         }
 
         // Beam's grammar is built here, BEFORE the generic structural-tag path, and the
@@ -2806,6 +2792,72 @@ mod tests {
             );
             if let Err(error) = result {
                 assert!(error.to_string().contains("cannot enforce"));
+            }
+        }
+    }
+
+    #[test]
+    fn grammar_policy_modifiers_stay_with_the_content_constraint() {
+        use dynamo_model_card::local_model::runtime_config::StructuralTagScope;
+        let hermes = preprocessor("hermes", StructuralTagMode::Off);
+        let mut tagged = preprocessor("hermes", StructuralTagMode::On);
+        Arc::get_mut(&mut tagged)
+            .unwrap()
+            .runtime_config
+            .structural_tag
+            .as_mut()
+            .unwrap()
+            .scope = StructuralTagScope::Always;
+        let kimi = preprocessor("kimi_k3", StructuralTagMode::Off);
+        let named = json!({"type":"function","function":{"name":"get_weather"}});
+        for (backend, pattern) in [
+            (Some("xgrammar"), None),
+            (None, Some("[ ]?")),
+            (Some(""), None),
+            (None, None),
+        ] {
+            let guide = |processor: &OpenAIPreprocessor, mut req: NvCreateChatCompletionRequest| {
+                req.common.guided_decoding_backend = backend.map(String::from);
+                req.common.guided_whitespace_pattern = pattern.map(String::from);
+                let mut common = processor
+                    .builder(&req)
+                    .unwrap()
+                    .token_ids(vec![1])
+                    .build()
+                    .unwrap();
+                processor
+                    .apply_tool_choice_guided_decoding(&req, &mut common, false)
+                    .unwrap();
+                common.sampling_options.guided_decoding
+            };
+            assert!(guide(&hermes, request(json!({}))).is_none());
+            let auto = guide(&tagged, request(json!({"tools":tools()}))).unwrap();
+            assert!(auto.structural_tag.is_some());
+            assert!(auto.backend.is_none());
+            assert!(auto.whitespace_pattern.is_none());
+            let format = json!({"type":"json_object"});
+            for content in [
+                json!({"guided_json":{"type":"object"}}),
+                json!({"response_format":format}),
+            ] {
+                let installed = guide(&hermes, request(content)).unwrap();
+                assert!(installed.json.is_some());
+                assert_eq!(installed.backend.as_deref(), backend);
+                assert_eq!(installed.whitespace_pattern.as_deref(), pattern);
+            }
+            for ignored in [None, Some(&format)] {
+                let forced = |choice: &Value| {
+                    request(json!({"tools":tools(),"tool_choice":choice,"response_format":ignored}))
+                };
+                let schema = guide(&hermes, forced(&named)).unwrap();
+                assert!(schema.json.is_some());
+                let tag = guide(&tagged, forced(&named)).unwrap();
+                assert!(tag.structural_tag.is_some());
+                for generated in [schema, tag] {
+                    assert!(generated.backend.is_none());
+                    assert!(generated.whitespace_pattern.is_none());
+                }
+                assert!(guide(&kimi, forced(&json!("required"))).is_none());
             }
         }
     }

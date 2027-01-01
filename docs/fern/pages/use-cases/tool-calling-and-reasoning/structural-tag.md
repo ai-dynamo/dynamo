@@ -387,8 +387,11 @@ JSON Schema support. For split serving, check both workers. Restart the
 sidecar after an engine capability change.
 
 Omit `guided_decoding_backend` and `guided_whitespace_pattern` with LPX.
-If the frontend creates a schema or tag for a tool call, LPX rejects
-either modifier. A modifier alone does not create a guide.
+LPX rejects either modifier on a guide it receives. In the Rust frontend,
+a modifier applies to an explicit constraint or a response format in use.
+It does not create a guide or modify a tool guide by itself. When a forced
+tool call replaces a response format, it also replaces its modifiers.
+The Python frontends can forward modifiers from an ignored format.
 
 LPX applies the grammar from the first token. For required and named
 Hermes calls, the Rust frontend decides whether to include a reasoning

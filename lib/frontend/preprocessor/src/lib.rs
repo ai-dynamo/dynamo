@@ -14695,52 +14695,6 @@ mod tests {
         assert!(visible(&request).is_empty());
     }
 
-    #[test]
-    fn grammar_policy_modifiers_follow_the_installed_guide() {
-        use serde_json::json;
-        let (_, mut request) = harmony_stop_test(false);
-        let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
-        preprocessor.tool_call_parser = Some("hermes".into());
-        preprocessor.runtime_config.tool_call_parser = Some("hermes".into());
-        preprocessor.runtime_config.reasoning_parser = None;
-        let guide = |request: &NvCreateChatCompletionRequest| {
-            let mut common = preprocessor
-                .builder(request)
-                .unwrap()
-                .token_ids(vec![1])
-                .build()
-                .unwrap();
-            preprocessor
-                .apply_tool_choice_guided_decoding(request, &mut common, false)
-                .unwrap();
-            common.sampling_options.guided_decoding
-        };
-        for (backend, pattern) in [
-            (Some("xgrammar"), None),
-            (None, Some("[ ]?")),
-            (Some(""), None),
-        ] {
-            request.inner.response_format = None;
-            request.inner.tool_choice = None;
-            request.common.guided_decoding_backend = backend.map(String::from);
-            request.common.guided_whitespace_pattern = pattern.map(String::from);
-            assert!(guide(&request).is_none());
-            request.inner.tool_choice = Some(
-                serde_json::from_value(
-                    json!({"type":"function","function":{"name":"get_weather"}}),
-                )
-                .unwrap(),
-            );
-            for format in [None, Some(json!({"type":"json_object"}))] {
-                request.inner.response_format = format.map(|v| serde_json::from_value(v).unwrap());
-                let installed = guide(&request).unwrap();
-                assert!(installed.json.is_some());
-                assert_eq!(installed.backend.as_deref(), backend);
-                assert_eq!(installed.whitespace_pattern.as_deref(), pattern);
-            }
-        }
-    }
-
     #[tokio::test]
     async fn grammar_policy_standalone_uses_the_rendered_prompt() {
         use dynamo_model_card::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY;
@@ -15262,7 +15216,6 @@ mod tests {
                 ),
             ] {
                 let mut req = request.clone();
-                req.common.guided_decoding_backend = Some("xgrammar".into());
                 req.inner.tool_choice = choice.map(|c| serde_json::from_value(c).unwrap());
                 for open in [false, true] {
                     let mut common = preprocessor
@@ -15276,7 +15229,6 @@ mod tests {
                         .unwrap();
                     assert!(result.uses_structural_tag(), "{:?}", req.inner.tool_choice);
                     let guide = common.sampling_options.guided_decoding.unwrap();
-                    assert_eq!(guide.backend.as_deref(), Some("xgrammar"));
                     let tag = guide.structural_tag.unwrap().to_string();
                     assert_eq!(
                         tag.contains("</think>"),
