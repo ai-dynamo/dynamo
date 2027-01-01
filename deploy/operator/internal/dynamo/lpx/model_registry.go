@@ -89,11 +89,10 @@ func (r *defaultModelRegistry) EnsureDownloaded(ctx context.Context, buildURL ur
 		if r.mxClient == nil {
 			return false, fmt.Errorf("Model Express client is required for GCS model downloads")
 		}
-		downloaded, _, err := r.ensureModelExpressDownload(ctx, &modelpb.ModelDownloadRequest{
+		return r.ensureModelExpressDownload(ctx, &modelpb.ModelDownloadRequest{
 			ModelName: buildURL.String(),
 			Provider:  modelpb.ModelProvider_GCS,
 		})
-		return downloaded, err
 	default:
 		return false, fmt.Errorf("unsupported build download scheme %q", buildURL.Scheme)
 	}
@@ -113,26 +112,11 @@ func (r *defaultModelRegistry) EnsureCheckpointDownloaded(
 	}
 
 	// Request the pinned revision; Model Express resolves it before claiming a download.
-	downloaded, update, err := r.ensureModelExpressDownload(ctx, &modelpb.ModelDownloadRequest{
+	return r.ensureModelExpressDownload(ctx, &modelpb.ModelDownloadRequest{
 		ModelName: checkpoint.Model,
 		Provider:  modelpb.ModelProvider_HUGGING_FACE,
 		Revision:  &checkpoint.Revision,
 	})
-	if err != nil {
-		return false, err
-	}
-
-	// Servers before Model Express 0.6.0 ignore the revision and report none.
-	if update.ResolvedRevision == nil {
-		return false, fmt.Errorf(
-			"model express did not report a resolved revision for %q; checkpoint downloads require Model Express 0.6.0 or later",
-			checkpoint.Key(),
-		)
-	}
-	if resolved := update.GetResolvedRevision(); resolved != checkpoint.Revision {
-		return false, fmt.Errorf("model express resolved %q to revision %q, want %q", checkpoint.Model, resolved, checkpoint.Revision)
-	}
-	return downloaded, nil
 }
 
 // Keep the stream open until the transfer finishes or its owner cancels it.
@@ -140,9 +124,9 @@ func (r *defaultModelRegistry) EnsureCheckpointDownloaded(
 func (r *defaultModelRegistry) ensureModelExpressDownload(
 	ctx context.Context,
 	request *modelpb.ModelDownloadRequest,
-) (bool, *modelpb.ModelStatusUpdate, error) {
+) (bool, error) {
 	if err := r.downloads.Acquire(ctx, 1); err != nil {
-		return false, nil, err
+		return false, err
 	}
 	defer r.downloads.Release(1)
 
@@ -153,41 +137,43 @@ func (r *defaultModelRegistry) ensureModelExpressDownload(
 
 	stream, err := r.mxClient.EnsureModelDownloaded(rpcCtx, request)
 	if err != nil {
-		return false, nil, fmt.Errorf("ensure model express download for %q: %w", modelName, err)
+		return false, fmt.Errorf("ensure model express download for %q: %w", modelName, err)
 	}
 
-	update, err := stream.Recv()
-	for err == nil && update.GetStatus() == modelpb.ModelStatus_DOWNLOADING {
-		// Let the checkpoint caller reject an invalid revision on any update.
-		if request.Revision != nil && (update.ResolvedRevision == nil || update.GetResolvedRevision() != request.GetRevision()) {
-			break
-		}
-		next, recvErr := stream.Recv()
-		if errors.Is(recvErr, io.EOF) {
-			break
-		}
-		update, err = next, recvErr
-	}
-	if err != nil {
+	var progress bool
+	for {
+		update, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
-			return false, nil, fmt.Errorf("model express returned no status for %q", modelName)
+			if progress {
+				return false, nil
+			}
+			return false, fmt.Errorf("model express returned no status for %q", modelName)
 		}
-		return false, nil, fmt.Errorf("receive model express download status for %q: %w", modelName, err)
-	}
+		if err != nil {
+			return false, fmt.Errorf("receive model express download status for %q: %w", modelName, err)
+		}
 
-	switch update.GetStatus() {
-	case modelpb.ModelStatus_DOWNLOADED:
-		return true, update, nil
-	case modelpb.ModelStatus_DOWNLOADING:
-		return false, update, nil
-	case modelpb.ModelStatus_ERROR:
-		message := strings.Join(strings.Fields(update.GetMessage()), " ")
-		if message == "" {
-			message = "model express reported download error"
+		switch update.GetStatus() {
+		case modelpb.ModelStatus_DOWNLOADING, modelpb.ModelStatus_DOWNLOADED:
+			if want := request.GetRevision(); want != "" && update.GetResolvedRevision() != want {
+				if update.ResolvedRevision == nil {
+					return false, fmt.Errorf("model express did not report a resolved revision for %q; checkpoint downloads require Model Express 0.6.0 or later", modelName)
+				}
+				return false, fmt.Errorf("model express resolved %q to revision %q, want %q", modelName, update.GetResolvedRevision(), want)
+			}
+			if update.GetStatus() == modelpb.ModelStatus_DOWNLOADED {
+				return true, nil
+			}
+			progress = true
+		case modelpb.ModelStatus_ERROR:
+			message := strings.Join(strings.Fields(update.GetMessage()), " ")
+			if message == "" {
+				message = "model express reported download error"
+			}
+			return false, errors.New(message)
+		default:
+			return false, fmt.Errorf("model express returned unexpected status %s for %q", update.GetStatus(), modelName)
 		}
-		return false, nil, errors.New(message)
-	default:
-		return false, nil, fmt.Errorf("model express returned unexpected status %s for %q", update.GetStatus(), modelName)
 	}
 }
 

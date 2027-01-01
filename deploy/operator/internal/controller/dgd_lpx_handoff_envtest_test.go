@@ -236,13 +236,13 @@ func TestLPXPublicationFailureReachesDGDThroughSetup(t *testing.T) {
 		require.NoError(t, stream.Err())
 	}
 
-	t.Log("Cancel only the superseded download after a graph edit")
+	t.Log("Cancel only the edited graph when its image changes and the build URL stays the same")
 	other := &v1beta1.DynamoGraphDeployment{Name: "slow-b", Namespace: env.Namespace()}
 	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if err := env.Client().Get(t.Context(), client.ObjectKeyFromObject(other), other); err != nil {
 			return err
 		}
-		other.Spec.Components[0].LPX.BuildID = "gs://bucket/replacement"
+		other.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXAgent).PodTemplate.Spec.Containers[0].Image = "example/lpu-runtime:1.4.1"
 		return env.Client().Update(t.Context(), other)
 	}))
 	select {
