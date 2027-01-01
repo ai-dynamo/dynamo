@@ -233,17 +233,17 @@ class EncodeWorkerHandler:
         policy also applies to this embedding cache.
         """
         if group_input is None:
-            raise ValueError(
+            raise RuntimeError(
                 "image_url or image_decoded is required for the encode worker."
             )
         has_url = group_input.image_url is not None
         has_decoded = group_input.image_decoded is not None
         if not has_url and not has_decoded:
-            raise ValueError(
+            raise RuntimeError(
                 "image_url or image_decoded is required for the encode worker."
             )
         if has_url and has_decoded:
-            raise ValueError(
+            raise RuntimeError(
                 "Exactly one of image_url or image_decoded is allowed for the "
                 "encode worker."
             )
@@ -252,7 +252,7 @@ class EncodeWorkerHandler:
             cache_key = get_embedding_hash(group_input.image_url)
         else:
             if not self._enable_frontend_decoding:
-                raise ValueError(
+                raise RuntimeError(
                     "Received a frontend-decoded image but --frontend-decoding is "
                     "not enabled on the encode worker. Enable it on both the "
                     "frontend-facing worker and the encode worker."

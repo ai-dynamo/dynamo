@@ -1206,7 +1206,7 @@ class HandlerBase(BaseGenerativeHandler):
         ):
             logging.error("DECODE: disaggregated_params is None but required!")
             logging.error(f"DECODE: Request keys: {list(request.keys())}")
-            raise ValueError("Disaggregated params are required for decode mode")
+            raise RuntimeError("Disaggregated params are required for decode mode")
 
         # TensorRT-LLM streams cumulative token_ids per output. For n>1 those
         # outputs are interleaved by choice index, so maintain one cursor per

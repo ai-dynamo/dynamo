@@ -1013,6 +1013,20 @@ class TestGenerateLocally:
                 pass
         handler.engine.llm.generate_async.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_decode_without_prefill_handoff_is_server_error(self):
+        # The prefill worker owns the handoff, so a missing one is a server
+        # fault: RuntimeError, not ValueError, which the binding maps to 4xx.
+        handler = self._make_handler()
+        handler.disaggregation_mode = DisaggregationMode.DECODE
+        request = {"token_ids": [1, 2, 3], "sampling_options": {}}
+        with pytest.raises(
+            RuntimeError, match="Disaggregated params are required for decode mode"
+        ):
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
+        handler.engine.llm.generate_async.assert_not_called()
+
     def _make_handler(self) -> HandlerBase:
         config = MagicMock()
         config.max_output_tokens = None

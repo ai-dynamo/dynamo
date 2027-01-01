@@ -209,23 +209,35 @@ class TestNixlReadEmbeddingReceiverPreparation:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "invalid_field, invalid_value, error",
+        "invalid_field, invalid_value, expected, error",
         [
-            ("operation_kind", nixl_connect.OperationKind.WRITE.value, "kind READ"),
-            ("operation_kind", None, "kind READ"),
-            ("descriptors", [], "at least one"),
+            (
+                "operation_kind",
+                nixl_connect.OperationKind.WRITE.value,
+                RuntimeError,
+                "kind READ",
+            ),
+            ("operation_kind", None, RuntimeError, "kind READ"),
+            # nixl_connect raises these itself; they are not receiver guards.
+            ("descriptors", [], ValueError, "at least one"),
             (
                 "descriptors",
                 [{"ptr": 1, "size": 8}, {"ptr": 2, "size": 8}],
+                RuntimeError,
                 "exactly one",
             ),
-            ("descriptors", [{"ptr": 1, "size": 32}], "same size"),
-            ("descriptors", [{"size": 16}], "cannot be zero"),
-            ("notification_key", "", "notification_key"),
-            ("nixl_metadata", "", "cannot be empty"),
-            ("nixl_metadata", "not-hex", "fromhex"),
-            ("nixl_metadata", "00", "decompress"),
-            ("nixl_metadata", zlib.compress(b"").hex(), "Decoded NIXL agent"),
+            ("descriptors", [{"ptr": 1, "size": 32}], RuntimeError, "same size"),
+            ("descriptors", [{"size": 16}], RuntimeError, "cannot be zero"),
+            ("notification_key", "", RuntimeError, "notification_key"),
+            ("nixl_metadata", "", ValueError, "cannot be empty"),
+            ("nixl_metadata", "not-hex", ValueError, "fromhex"),
+            ("nixl_metadata", "00", zlib.error, "decompress"),
+            (
+                "nixl_metadata",
+                zlib.compress(b"").hex(),
+                RuntimeError,
+                "Decoded NIXL agent",
+            ),
         ],
         ids=[
             "write",
@@ -242,7 +254,7 @@ class TestNixlReadEmbeddingReceiverPreparation:
         ],
     )
     async def test_invalid_read_metadata_does_not_borrow_buffer(
-        self, receiver, invalid_field, invalid_value, error
+        self, receiver, invalid_field, invalid_value, expected, error
     ):
         receiver, descriptor, native = receiver
         original_size = descriptor._data_size
@@ -253,7 +265,7 @@ class TestNixlReadEmbeddingReceiverPreparation:
             request.serialized_request[invalid_field] = invalid_value
         # These all pass schema validation but cannot start a matching READ.
         nixl_connect.RdmaMetadata.model_validate(request.serialized_request)
-        with pytest.raises((ValueError, zlib.error), match=error):
+        with pytest.raises(expected, match=error):
             await receiver.receive_embeddings(request)
         self.assert_pool_preserved(receiver, descriptor, native, original_size)
 

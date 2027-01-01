@@ -140,3 +140,10 @@ class TestExtractEmbeddingsFromHandles:
         assert result.shape == expected.shape
         assert device_type == "cpu"
         assert torch.equal(result, expected)
+
+    def test_handle_missing_field_is_server_error(self):
+        # The encode worker builds these handles, so a missing field is a
+        # server fault: RuntimeError, not ValueError, which maps to 4xx.
+        # SharedTensorContainer.from_dict reads "method_key" first.
+        with pytest.raises(RuntimeError, match="Invalid handle 0 - missing field"):
+            asyncio.run(extract_embeddings_from_handles([{}]))

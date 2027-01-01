@@ -294,16 +294,16 @@ def test_decoded_image_rejected_without_frontend_decoding():
         image_decoded={"shape": [4, 4, 3], "content_hash": "0123456789abcdef"}
     )
 
-    with pytest.raises(ValueError, match="not enabled on the encode worker"):
+    with pytest.raises(RuntimeError, match="not enabled on the encode worker"):
         handler._image_cache_key(group_input)
 
 
 def test_empty_group_rejected():
     handler = _handler(frontend_decoding=True)
 
-    with pytest.raises(ValueError, match="image_url or image_decoded"):
+    with pytest.raises(RuntimeError, match="image_url or image_decoded"):
         handler._image_cache_key(MultiModalInput())
-    with pytest.raises(ValueError, match="image_url or image_decoded"):
+    with pytest.raises(RuntimeError, match="image_url or image_decoded"):
         handler._image_cache_key(None)
 
 
@@ -314,7 +314,7 @@ def test_group_with_url_and_decoded_image_rejected():
         image_decoded={"content_hash": "0123456789abcdef"},
     )
 
-    with pytest.raises(ValueError, match="Exactly one"):
+    with pytest.raises(RuntimeError, match="Exactly one"):
         handler._image_cache_key(group_input)
 
 

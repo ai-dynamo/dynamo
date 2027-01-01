@@ -903,24 +903,26 @@ class NixlReadEmbeddingReceiver(AbstractEmbeddingReceiver):
         tensor_size_bytes = embeddings_dtype.itemsize * math.prod(embeddings_shape)
         # Schema validation alone accepts non-READ kinds, empty descriptors and
         # defaults. Check the READ contract before borrowing a pooled buffer.
+        # The sender is another Dynamo worker, so a break here is a server
+        # fault, not bad client input: raise RuntimeError, not ValueError.
         if (
             readable_metadata.operation_kind
             != self._nixl_connect.OperationKind.READ.value
         ):
-            raise ValueError("Embedding transfer metadata must be of kind READ")
+            raise RuntimeError("Embedding transfer metadata must be of kind READ")
         remote_desc = readable_metadata.to_descriptors()
         if isinstance(remote_desc, list):
-            raise ValueError("Embedding READ requires exactly one remote descriptor")
+            raise RuntimeError("Embedding READ requires exactly one remote descriptor")
         if remote_desc.ptr == 0:
-            raise ValueError("Remote descriptor pointer cannot be zero")
+            raise RuntimeError("Remote descriptor pointer cannot be zero")
         if remote_desc.size != tensor_size_bytes:
-            raise ValueError("Local and remote descriptors must be the same size")
+            raise RuntimeError("Local and remote descriptors must be the same size")
         if not readable_metadata.notification_key:
-            raise ValueError("READ notification_key must not be empty")
+            raise RuntimeError("READ notification_key must not be empty")
         if not self._nixl_connect.Remote.decode_metadata(
             readable_metadata.nixl_metadata
         ):
-            raise ValueError("Decoded NIXL agent metadata cannot be empty")
+            raise RuntimeError("Decoded NIXL agent metadata cannot be empty")
 
         original_descriptor_size = None
         if self.warmedup_descriptors.empty():
