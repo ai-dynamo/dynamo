@@ -277,6 +277,7 @@ fn fixture_with_preferred_taints(
         policy_class: None,
         session_context: None,
         overlap: OverlapSignals {
+            partial_tail_tokens: Default::default(),
             tier_overlap_blocks: Default::default(),
             effective_overlap_blocks,
             effective_cached_tokens,

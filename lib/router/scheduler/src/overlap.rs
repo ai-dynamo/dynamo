@@ -26,6 +26,9 @@ pub struct OverlapSignals {
     pub tier_overlap_blocks: TierOverlapBlocks,
     pub effective_overlap_blocks: FxHashMap<WorkerWithDpRank, f64>,
     pub effective_cached_tokens: FxHashMap<WorkerWithDpRank, usize>,
+    /// Unweighted sub-block tail tokens per rank, at its longest tier. Empty
+    /// unless the router indexes tails.
+    pub partial_tail_tokens: FxHashMap<WorkerWithDpRank, usize>,
 }
 
 impl OverlapSignals {
@@ -144,6 +147,7 @@ impl<'a> OverlapAnalysis<'a> {
             tier_overlap_blocks: tier_overlap_blocks_from_tiered_matches(self.tiered),
             effective_overlap_blocks: estimates.effective_overlap_blocks,
             effective_cached_tokens: estimates.cached_tokens,
+            partial_tail_tokens: partial_tail_tokens_by_rank(self.tiered),
         }
     }
 
@@ -255,6 +259,17 @@ pub fn cache_hit_estimates_from_tiered_matches(
         effective_overlap_blocks,
         cached_tokens,
     }
+}
+
+fn partial_tail_tokens_by_rank(
+    tiered_matches: &TieredMatchDetails,
+) -> FxHashMap<WorkerWithDpRank, usize> {
+    let mut by_rank = FxHashMap::default();
+    for (&(worker, _), &tokens) in &tiered_matches.partial_tail_tokens {
+        let longest = by_rank.entry(worker).or_insert(0);
+        *longest = tokens.max(*longest);
+    }
+    by_rank
 }
 
 pub fn tier_overlap_blocks_from_tiered_matches(
@@ -512,6 +527,9 @@ mod tests {
             tier_overlap_blocks_from_tiered_matches(&tiered).device[&device_tail],
             2
         );
+        let signals = OverlapAnalysis::new(&weights, 16, &tiered).signals();
+        assert_eq!(signals.partial_tail_tokens[&device_tail], 12);
+        assert_eq!(signals.partial_tail_tokens[&host_tail], 8);
     }
 
     #[test]

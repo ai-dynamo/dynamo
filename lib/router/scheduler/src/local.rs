@@ -2025,6 +2025,7 @@ mod tests {
         let response = scheduler
             .schedule_request(ScheduleRequest {
                 overlap: OverlapSignals {
+                    partial_tail_tokens: Default::default(),
                     tier_overlap_blocks: TierOverlapBlocks {
                         host_pinned: FxHashMap::from_iter([(worker, 2)]),
                         disk: FxHashMap::from_iter([(worker, 1)]),

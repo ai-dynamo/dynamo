@@ -216,7 +216,7 @@ pub use session_prefix_index::{
     SessionResidencyOwner, SharedCacheBackend,
 };
 pub use session_updates::SessionUpdateSender;
-pub use tail_index::PartialTailIndex;
+pub use tail_index::{PartialTailIndex, TailDisposition};
 pub use thread_pool::ThreadPoolIndexer;
 #[cfg(feature = "bench")]
 pub use thread_pool::{

@@ -6828,6 +6828,7 @@ mod tests {
                     routing_snapshot: None,
                 }),
                 overlap: OverlapSignals {
+                    partial_tail_tokens: Default::default(),
                     tier_overlap_blocks: Default::default(),
                     effective_overlap_blocks: FxHashMap::from_iter([
                         (WorkerWithDpRank::new(0, 0), 1.0),
@@ -6928,6 +6929,7 @@ mod tests {
                     routing_snapshot: None,
                 }),
                 overlap: OverlapSignals {
+                    partial_tail_tokens: Default::default(),
                     tier_overlap_blocks: Default::default(),
                     effective_overlap_blocks: FxHashMap::from_iter([(worker, 5.0)]),
                     effective_cached_tokens: FxHashMap::from_iter([(worker, 80)]),
@@ -6998,6 +7000,7 @@ mod tests {
         let worker = WorkerWithDpRank::new(0, 0);
         let refresher = Arc::new(BlockingRefresher::new(RefreshedOverlap {
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: FxHashMap::from_iter([(worker, 3.0)]),
                 effective_cached_tokens: FxHashMap::from_iter([(worker, 48)]),
@@ -7128,6 +7131,7 @@ mod tests {
             panics_on: 2,
             response: RefreshedOverlap {
                 overlap: OverlapSignals {
+                    partial_tail_tokens: Default::default(),
                     tier_overlap_blocks: Default::default(),
                     effective_overlap_blocks: FxHashMap::from_iter([(worker, 3.0)]),
                     effective_cached_tokens: FxHashMap::from_iter([(worker, 48)]),
@@ -7178,6 +7182,7 @@ mod tests {
         let worker = WorkerWithDpRank::new(0, 0);
         let refresher = Arc::new(BlockingRefresher::new(RefreshedOverlap {
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: FxHashMap::from_iter([(worker, 7.0)]),
                 effective_cached_tokens: FxHashMap::from_iter([(worker, 56)]),
@@ -7921,6 +7926,7 @@ mod tests {
         let worker = WorkerWithDpRank::new(0, 0);
         let refreshed = RefreshedOverlap {
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: FxHashMap::from_iter([(worker, 3.0)]),
                 effective_cached_tokens: FxHashMap::from_iter([(worker, 48)]),
@@ -8063,6 +8069,7 @@ mod tests {
         let worker = WorkerWithDpRank::new(0, 0);
         let refreshed = RefreshedOverlap {
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: FxHashMap::from_iter([(worker, 3.0)]),
                 effective_cached_tokens: FxHashMap::from_iter([(worker, 48)]),
@@ -8157,6 +8164,7 @@ mod tests {
         let worker = WorkerWithDpRank::new(0, 0);
         let refreshed = RefreshedOverlap {
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: FxHashMap::from_iter([(worker, 3.0)]),
                 effective_cached_tokens: FxHashMap::from_iter([(worker, 48)]),

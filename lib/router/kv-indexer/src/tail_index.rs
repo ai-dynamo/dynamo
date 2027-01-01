@@ -103,6 +103,15 @@ impl RankTails {
     }
 }
 
+/// What the other indexes do with an event once the tail index has seen it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TailDisposition {
+    /// A tail store, which no other index takes.
+    Consumed,
+    /// Any other event. A removal or clear may already have dropped tails.
+    Continue,
+}
+
 /// Tails of every worker-owned rank and tier of one routing partition.
 #[derive(Debug, Default)]
 pub struct PartialTailIndex {
@@ -114,14 +123,13 @@ impl PartialTailIndex {
         Self::default()
     }
 
-    /// Apply the part of `event` that concerns tails. Returns true when the
-    /// event is a tail store, which no other index takes.
+    /// Apply the part of `event` that concerns tails.
     ///
     /// Removals name no size, so each one is also looked up here, but only
     /// for a rank and tier that holds tails. A clear from a worker-owned
     /// source drops all of that rank's tails. Tails are only stored for
     /// worker-owned events, so a cache-owner clear has none to drop.
-    pub fn apply_event(&self, event: &RouterEvent) -> bool {
+    pub fn apply_event(&self, event: &RouterEvent) -> TailDisposition {
         let worker = WorkerWithDpRank::new(event.worker_id, event.event.dp_rank);
         if let Some(unit) = event.partial_tail_unit {
             if let KvCacheEventData::Stored(store) = &event.event.data
@@ -133,7 +141,7 @@ impl PartialTailIndex {
                     .or_default()
                     .store(unit.get(), store.parent_hash, &store.blocks);
             }
-            return true;
+            return TailDisposition::Consumed;
         }
         match &event.event.data {
             KvCacheEventData::Removed(remove) => {
@@ -147,7 +155,7 @@ impl PartialTailIndex {
                         .any(|hash| rank.edges.contains_key(hash))
                 });
                 if !names_a_tail {
-                    return false;
+                    return TailDisposition::Continue;
                 }
                 let mut ranks = self.ranks.write();
                 if let Some(rank) = ranks.get_mut(&key) {
@@ -162,7 +170,7 @@ impl PartialTailIndex {
             }
             KvCacheEventData::Stored(_) | KvCacheEventData::Cleared => {}
         }
-        false
+        TailDisposition::Continue
     }
 
     /// Drop every tier's tails of one rank.
@@ -436,9 +444,15 @@ mod tests {
     fn walk_credits_the_matched_prefix_of_a_tail_and_stops_at_divergence() {
         let index = PartialTailIndex::new();
         let tokens = prompt();
-        assert!(index.apply_event(&tail_store(A, Some(100), &tokens[8..14], &[11, 12, 13])));
+        assert_eq!(
+            index.apply_event(&tail_store(A, Some(100), &tokens[8..14], &[11, 12, 13])),
+            TailDisposition::Consumed
+        );
         // B's second unit differs from the request.
-        assert!(index.apply_event(&tail_store(B, Some(100), &[8, 9, 99, 99], &[21, 22])));
+        assert_eq!(
+            index.apply_event(&tail_store(B, Some(100), &[8, 9, 99, 99], &[21, 22])),
+            TailDisposition::Consumed
+        );
 
         let matches = device_match(&[(A, 1, 100), (B, 1, 100)]);
         let credit = credited(&index, matches.clone(), &tokens);
@@ -477,7 +491,10 @@ mod tests {
         let tokens = prompt();
         index.apply_event(&tail_store(A, Some(100), &tokens[8..14], &[11, 12, 13]));
         // A full block's removal, or an unknown hash, changes nothing.
-        assert!(!index.apply_event(&remove(A, &[100, 555])));
+        assert_eq!(
+            index.apply_event(&remove(A, &[100, 555])),
+            TailDisposition::Continue
+        );
         assert_eq!(
             credited(&index, device_match(&[(A, 1, 100)]), &tokens)[&(A, StorageTier::Device)],
             6

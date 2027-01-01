@@ -516,7 +516,15 @@ impl SchedulingRequest {
             .unwrap_or(0)
             .saturating_add(tiers.host_pinned.get(&worker).copied().unwrap_or(0))
             .saturating_add(tiers.disk.get(&worker).copied().unwrap_or(0));
-        blocks.saturating_mul(block_size as usize)
+        let tail = self
+            .overlap
+            .partial_tail_tokens
+            .get(&worker)
+            .copied()
+            .unwrap_or(0);
+        blocks
+            .saturating_mul(block_size as usize)
+            .saturating_add(tail)
     }
 
     /// The prefix a KV fetch would extend on `worker`: its device and
@@ -671,6 +679,7 @@ mod tests {
             policy_class: None,
             session_context: None,
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: Default::default(),
                 effective_cached_tokens: Default::default(),

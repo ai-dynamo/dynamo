@@ -22,7 +22,7 @@ use crate::{
     ApproximateLruIncarnation, ApproximateLruStats, ApproximateRetentionConfig, KvIndexer,
     KvIndexerInterface, KvIndexerMetrics, KvRouterError, LowerTierIndexers, LowerTierQueryOptions,
     MatchDetails, PartialTailIndex, ResidentBlockCountsHandle, RoutingDecisionHashes, SyncIndexer,
-    TieredMatchDetails, TieredMatchProvider, record_unsupported_residency_event,
+    TailDisposition, TieredMatchDetails, TieredMatchProvider, record_unsupported_residency_event,
 };
 
 use super::lookup::{HashInput, merge_side_or_warn};
@@ -528,7 +528,7 @@ impl Indexer {
     /// use [`Self::apply_event_routed`]. A group-tagged event still goes to
     /// the presence table, never to the attention tree.
     pub async fn apply_event(&self, mut event: RouterEvent) {
-        if self.apply_partial_tail(&event) {
+        if self.apply_partial_tail(&event) == TailDisposition::Consumed {
             return;
         }
         if changes_checkpoints(&event) {
@@ -558,7 +558,7 @@ impl Indexer {
     /// indexes according to the event's reset scope. Failures are logged and
     /// the first one is returned after every tier was attempted.
     pub async fn apply_event_routed(&self, mut event: RouterEvent) -> Result<(), KvRouterError> {
-        if self.apply_partial_tail(&event) {
+        if self.apply_partial_tail(&event) == TailDisposition::Consumed {
             return Ok(());
         }
         let targets_primary = match event.targets_primary() {
@@ -674,16 +674,17 @@ impl Indexer {
     }
 
     /// Apply the part of `event` that concerns tails, before any other
-    /// index sees it. Returns true for a tail store, which no other index
-    /// takes; one that reaches a partition without a tail index is dropped.
+    /// index sees it. A tail store that reaches a partition without a tail
+    /// index is dropped.
     ///
     /// Applied on the delivering task: a rank's tail stores, removals and
     /// clears come from its one stream in order, and a tail does not depend
     /// on the full-block index, since the lookup walks it from a matched block.
-    fn apply_partial_tail(&self, event: &RouterEvent) -> bool {
+    fn apply_partial_tail(&self, event: &RouterEvent) -> TailDisposition {
         match self.partial_tails() {
             Some(tails) => tails.apply_event(event),
-            None => event.partial_tail_unit.is_some(),
+            None if event.partial_tail_unit.is_some() => TailDisposition::Consumed,
+            None => TailDisposition::Continue,
         }
     }
 
@@ -803,7 +804,7 @@ impl Indexer {
     /// that lists its owner as hybrid completes once the owner is listed. Unlike
     /// [`Self::apply_event_routed`], the first failure stops the fan-out.
     pub async fn try_apply_event(&self, mut event: RouterEvent) -> Result<(), KvRouterError> {
-        if self.apply_partial_tail(&event) {
+        if self.apply_partial_tail(&event) == TailDisposition::Consumed {
             return Ok(());
         }
         // Checked before the checkpoint lanes take a tagged event, so that

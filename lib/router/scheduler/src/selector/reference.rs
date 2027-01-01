@@ -568,6 +568,7 @@ mod tests {
             token_seq: None,
             isl_tokens: 16,
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: Default::default(),
                 effective_cached_tokens: Default::default(),
@@ -870,6 +871,7 @@ mod tests {
             token_seq: None,
             isl_tokens: 16,
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: Default::default(),
                 effective_cached_tokens: Default::default(),
@@ -942,6 +944,7 @@ mod tests {
                 token_seq: None,
                 isl_tokens: 16,
                 overlap: OverlapSignals {
+                    partial_tail_tokens: Default::default(),
                     tier_overlap_blocks: Default::default(),
                     effective_overlap_blocks: Default::default(),
                     effective_cached_tokens: Default::default(),
@@ -1011,6 +1014,7 @@ mod tests {
             token_seq: None,
             isl_tokens: 16,
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: Default::default(),
                 effective_cached_tokens: Default::default(),
@@ -1076,6 +1080,7 @@ mod tests {
             token_seq: None,
             isl_tokens: 16,
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: Default::default(),
                 effective_cached_tokens: Default::default(),
@@ -1147,6 +1152,7 @@ mod tests {
             token_seq: None,
             isl_tokens: isl,
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks,
                 effective_overlap_blocks: Default::default(),
                 effective_cached_tokens,
@@ -1429,6 +1435,7 @@ mod tests {
             token_seq: None,
             isl_tokens: isl,
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks,
                 effective_cached_tokens: Default::default(),
