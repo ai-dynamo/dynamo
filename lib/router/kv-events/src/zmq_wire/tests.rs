@@ -2442,7 +2442,6 @@ fn partial_tail_is_indexed_with_the_option_and_filtered_without() {
         stored_tail(&placement),
         (Some(2), vec![(2, expected[0].0), (3, expected[1].0)])
     );
-    // The tag reaches the router event and its wire domain.
     let event = placement.into_router_event().unwrap();
     assert_eq!(event.partial_tail_unit.map(|unit| unit.get()), Some(2));
     assert!(!event.targets_primary().unwrap());
