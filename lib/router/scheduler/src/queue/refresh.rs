@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! The optional overlap refresh of a request that waited in the queue. The request stays
@@ -166,6 +166,7 @@ impl HeadRefresher {
         let (outcome_tx, outcome_rx) = oneshot::channel();
         let refresher = Arc::clone(&self.refresher);
         let retain_kv_transfer_chain = request.retain_kv_transfer_chain;
+        let partial_tail_request = request.partial_tail_request.clone();
         // The limit caps hybrid workers, as it did when the request was first scored.
         let reusable_limit = max_reusable_blocks(request.isl_tokens, self.block_size);
         // Copied only when the event below can fire.
@@ -185,10 +186,11 @@ impl HeadRefresher {
             let refreshed = tokio::select! {
                 refreshed = tokio::time::timeout_at(
                     deadline,
-                    refresher.refresh_with_limit(
+                    refresher.refresh_with_partial_tails(
                         &block_hashes,
                         retain_kv_transfer_chain,
                         Some(reusable_limit),
+                        partial_tail_request.as_deref(),
                     ),
                 ) => refreshed,
                 _ = outcome_tx.closed() => return,

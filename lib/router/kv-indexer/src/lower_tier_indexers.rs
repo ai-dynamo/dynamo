@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Per-tier registry of [`LowerTierIndexer`] instances and helpers for walking
@@ -403,6 +403,15 @@ pub fn max_reusable_blocks(prompt_tokens: usize, block_size: u32) -> usize {
 
 #[async_trait]
 pub trait TieredMatchProvider: Send + Sync {
+    fn credit_partial_tails(
+        &self,
+        _tiered: &mut TieredMatchDetails,
+        _tokens: &[u32],
+        _block_size: u32,
+        _options: crate::prelude::BlockHashOptions<'_>,
+    ) {
+    }
+
     async fn find_tiered_matches(
         &self,
         sequence: &[LocalBlockHash],

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Sub-block tail index (`--kv-index-partial-tails`).
@@ -171,6 +171,38 @@ impl PartialTailIndex {
             KvCacheEventData::Stored(_) | KvCacheEventData::Cleared => {}
         }
         TailDisposition::Continue
+    }
+
+    pub(crate) fn dump_events(&self) -> Vec<RouterEvent> {
+        let ranks = self.ranks.read();
+        let mut events = Vec::new();
+        for (&(worker, tier), rank) in ranks.iter() {
+            let Some(unit) = std::num::NonZeroU32::new(rank.unit) else {
+                continue;
+            };
+            for (&hash, &(parent_hash, tokens_hash)) in &rank.edges {
+                let mut event = RouterEvent::new(
+                    worker.worker_id,
+                    crate::prelude::KvCacheEvent {
+                        event_id: 0,
+                        dp_rank: worker.dp_rank,
+                        data: KvCacheEventData::Stored(crate::prelude::KvCacheStoreData {
+                            parent_hash,
+                            start_position: None,
+                            blocks: vec![KvCacheStoredBlockData {
+                                block_hash: hash,
+                                tokens_hash,
+                                mm_extra_info: None,
+                            }],
+                        }),
+                    },
+                )
+                .with_partial_tail_unit(unit);
+                event.storage_tier = tier;
+                events.push(event);
+            }
+        }
+        events
     }
 
     /// Drop every tier's tails of one rank.

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
@@ -1496,6 +1496,16 @@ impl Indexer {
 
 #[async_trait]
 impl TieredMatchProvider for Indexer {
+    fn credit_partial_tails(
+        &self,
+        tiered: &mut TieredMatchDetails,
+        tokens: &[u32],
+        block_size: u32,
+        options: BlockHashOptions<'_>,
+    ) {
+        Indexer::credit_partial_tails(self, tiered, tokens, block_size, options);
+    }
+
     async fn find_tiered_matches(
         &self,
         sequence: &[LocalBlockHash],

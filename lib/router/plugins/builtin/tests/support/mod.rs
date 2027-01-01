@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 use dynamo_kv_router::plugins::*;
 use dynamo_scheduler::host::WorkerSelectionInput;
@@ -30,6 +30,7 @@ pub fn fixture(
     prompt_tokens: usize,
 ) -> (HashMap<u64, TestWorker>, SchedulingRequest) {
     let mut request = SchedulingRequest {
+        partial_tail_request: None,
         mode: ScheduleMode::QueryOnly { request_id: None },
         token_seq: None,
         isl_tokens: prompt_tokens,

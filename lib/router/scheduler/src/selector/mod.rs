@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! The kernel side of worker selection: the [`WorkerSelector`] contract routing hosts
@@ -1053,6 +1053,7 @@ mod test_support {
 
     pub(super) fn base_request(isl_tokens: usize) -> SchedulingRequest {
         SchedulingRequest {
+            partial_tail_request: None,
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },

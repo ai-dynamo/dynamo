@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use super::super::input::PromptRequest;
@@ -1190,6 +1190,7 @@ async fn picker_reads_cache_owner_occupancy() {
 /// larger effective overlap, and the order flips once that tail is removed.
 #[tokio::test]
 async fn select_credits_partial_tails_and_the_order_flips_when_a_tail_is_removed() {
+    use crate::{OverlapScoresRefresh, PartialTailRequest, TieredOverlapRefresher};
     use dynamo_kv_events::event::{KvCacheEvent, KvCacheEventData, KvCacheStoreData, RouterEvent};
     use dynamo_kv_hashing::ExternalSequenceBlockHash;
     use dynamo_kv_hashing::routing::{
@@ -1275,6 +1276,25 @@ async fn select_credits_partial_tails_and_the_order_flips_when_a_tail_is_removed
     core.select(select()).await.unwrap();
     // One full block plus 2 or 4 of 8 tail tokens.
     assert_eq!(overlap(&observed.lock()[0]), [(1, 1.25), (2, 1.5)]);
+    let refresher =
+        TieredOverlapRefresher::new(entry.indexer.clone(), CacheHitWeights::default(), BLOCK);
+    let tail_request = PartialTailRequest {
+        tokens: tokens.clone().into_boxed_slice(),
+        lora_name: None,
+        cache_namespace: None,
+        lookahead_tokens: 0,
+    };
+    let refresh =
+        || refresher.refresh_with_partial_tails(&full, false, Some(1), Some(&tail_request));
+    let refreshed = refresh().await.unwrap();
+    assert_eq!(
+        refreshed.overlap.effective_overlap_blocks[&WorkerWithDpRank::new(1, 0)],
+        1.25
+    );
+    assert_eq!(
+        refreshed.overlap.effective_overlap_blocks[&WorkerWithDpRank::new(2, 0)],
+        1.5
+    );
 
     entry
         .indexer
@@ -1289,6 +1309,21 @@ async fn select_credits_partial_tails_and_the_order_flips_when_a_tail_is_removed
     entry.indexer.dump_events().await.unwrap();
     core.select(select()).await.unwrap();
     assert_eq!(overlap(&observed.lock()[1]), [(1, 1.25), (2, 1.0)]);
+    let refreshed = refresh().await.unwrap();
+    assert_eq!(
+        refreshed.overlap.effective_overlap_blocks[&WorkerWithDpRank::new(1, 0)],
+        1.25
+    );
+    assert_eq!(
+        refreshed.overlap.effective_overlap_blocks[&WorkerWithDpRank::new(2, 0)],
+        1.0
+    );
+    assert!(
+        !refreshed
+            .overlap
+            .partial_tail_tokens
+            .contains_key(&WorkerWithDpRank::new(2, 0))
+    );
     core.shutdown();
 }
 

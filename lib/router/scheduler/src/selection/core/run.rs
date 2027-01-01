@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! One selection, end to end: the wire adapters, `run_selection`, the
@@ -445,7 +445,28 @@ impl SelectionCore {
         let booked_sequence_hashes =
             matches!(admission, SelectionAdmission::Book { .. }).then(|| sequence_hashes.clone());
         let returned_routing_hashes = return_routing_hashes.then(|| block_hashes.clone());
+        let partial_tail_request = if allow_cache_credit && entry.indexer.indexes_partial_tails() {
+            prompt
+                .routing_tokens_and_mm_infos()
+                .and_then(|(tokens, infos)| {
+                    infos
+                        .is_none_or(|infos| infos.iter().all(Option::is_none))
+                        .then(|| {
+                            Arc::new(crate::PartialTailRequest {
+                                tokens: tokens.into(),
+                                lora_name: prompt.lora_name.map(str::to_owned),
+                                cache_namespace: prompt.cache_namespace.map(str::to_owned),
+                                lookahead_tokens: prompt
+                                    .lookahead_tokens
+                                    .unwrap_or(entry.lookahead_tokens),
+                            })
+                        })
+                })
+        } else {
+            None
+        };
         let schedule_request = ScheduleRequest {
+            partial_tail_request,
             mode,
             token_seq: track_active_blocks.then_some(sequence_hashes),
             // Queued overlap refresh must not restore credit for an uncached request.

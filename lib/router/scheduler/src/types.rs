@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{HashMap, HashSet};
@@ -354,6 +354,7 @@ impl ScheduleMode {
 
 /// Validated request accepted by [`LocalScheduler`](super::LocalScheduler).
 pub struct ScheduleRequest {
+    pub partial_tail_request: Option<std::sync::Arc<crate::PartialTailRequest>>,
     pub mode: ScheduleMode,
     pub token_seq: Option<Vec<SequenceHash>>,
     pub block_hashes: Option<Vec<LocalBlockHash>>,
@@ -384,6 +385,7 @@ pub struct ScheduleRequest {
 /// scheduler owns this request and its sender. Dropping the caller's selection
 /// future closes that receiver, but cannot retract the request from the actor.
 pub struct SchedulingRequest {
+    pub partial_tail_request: Option<std::sync::Arc<crate::PartialTailRequest>>,
     // Request identity and payload.
     pub mode: ScheduleMode,
     pub token_seq: Option<Vec<SequenceHash>>,
@@ -664,6 +666,7 @@ mod tests {
         );
 
         SchedulingRequest {
+            partial_tail_request: None,
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
