@@ -14,7 +14,6 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 )
 
@@ -353,17 +352,6 @@ func ToAlphaCheckpointConfig(src *v1beta1.ComponentCheckpointConfig) *v1alpha1.S
 	}
 	dst := &v1alpha1.ServiceCheckpointConfig{}
 	v1alpha1.ConvertToServiceCheckpointConfig(src, dst)
-	return dst
-}
-
-// ToBetaSharedMemorySize converts the v1alpha1 shared-memory compatibility
-// shape into the v1beta1 scalar field.
-func ToBetaSharedMemorySize(src *v1alpha1.SharedMemorySpec) *resource.Quantity {
-	if src == nil || (!src.Disabled && src.Size.IsZero()) {
-		return nil
-	}
-	dst := &resource.Quantity{}
-	v1alpha1.ConvertFromSharedMemorySpec(src, dst)
 	return dst
 }
 

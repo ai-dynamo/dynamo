@@ -426,16 +426,6 @@ func BackendFrameworkForGeneratedDCDs(parentDGD *v1beta1.DynamoGraphDeployment) 
 	return string(detected), nil
 }
 
-// BackendFrameworkForComponent returns the framework used to render a specific
-// DGD component. It is exported for controllers that need to build resources
-// from a component without going through DCD generation.
-func BackendFrameworkForComponent(
-	component *v1beta1.DynamoComponentDeploymentSharedSpec,
-	dynamoDeployment *v1beta1.DynamoGraphDeployment,
-) (BackendFramework, error) {
-	return getBackendFrameworkFromComponent(component, dynamoDeployment)
-}
-
 // ServingPathBackendFramework returns the explicit framework the component's
 // serving rendering path resolves against: Grove and DisaggregatedSet
 // components on origins before GraphWideBackendInheritance keep the authored
