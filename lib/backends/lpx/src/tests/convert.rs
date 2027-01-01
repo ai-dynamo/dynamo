@@ -47,7 +47,8 @@ fn json_object_requires_explicit_support_and_keeps_the_output_budget() {
         );
     }
     let schema_only = engine(Some(true), vec![JsonSchema as i32]);
-    assert!(build_generate_request(&request, "test", &schema_only).is_err());
+    let sent = build_generate_request(&request, "test", &schema_only).unwrap();
+    assert_eq!(sent.stopping.unwrap().max_tokens, Some(1));
     assert_eq!(
         schema_only.engine_config().runtime_data["tool_call_structural_tag_reasoning_gate"],
         false
@@ -516,6 +517,39 @@ fn engine_usage(prompt: u32, completion: u32, cached: Option<u32>) -> pb::Usage 
 }
 
 #[test]
+fn a_schema_only_worker_requires_explicit_support_and_ignores_an_empty_choice() {
+    for supported in [None, Some(false), Some(true)] {
+        let mut model = model_with_cache_salt(true);
+        model.generation.as_mut().unwrap().guided_decoding = Some(pb::GuidedDecodingCapabilities {
+            supported,
+            modes: vec![pb::GuidedDecodingMode::JsonSchema as i32],
+        });
+        let engine = DiscoveredEngine::check(fake::server_info(AGG), model, AGG).unwrap();
+        for json in [
+            None,
+            Some(json!({"type":"object"})),
+            Some(json!({"type":"string"})),
+        ] {
+            let mut req = request();
+            req.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+                choice: Some(Vec::new()),
+                json: json.clone(),
+                ..Default::default()
+            });
+            let result = build_generate_request(&req, "id", &engine);
+            if supported != Some(true) && json.is_some() {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(
+                    result.unwrap().guided.and_then(|g| g.guide),
+                    json.map(|s| pb::guided_decoding::Guide::JsonSchema(s.to_string()))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn advertised_modes_do_not_allow_conflicting_or_serialized_guides() {
     let mut engine = discovered(AGG);
     engine.supports_json_schema = true;
@@ -902,16 +936,14 @@ fn json_object_rejects_unsupported_constraints_and_modifiers() {
         );
     }
     for json in [None, Some(json!({"type":"object"}))] {
-        for choice in [vec![], vec!["A".into(), "B".into()]] {
-            reject(
-                GuidedDecodingOptions {
-                    choice: Some(choice),
-                    json: json.clone(),
-                    ..Default::default()
-                },
-                "choice",
-            );
-        }
+        reject(
+            GuidedDecodingOptions {
+                choice: Some(vec!["A".into(), "B".into()]),
+                json: json.clone(),
+                ..Default::default()
+            },
+            "choice",
+        );
         reject(
             GuidedDecodingOptions {
                 regex: Some("A+".into()),

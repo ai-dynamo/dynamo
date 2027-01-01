@@ -10,7 +10,11 @@ use dynamo_sidecar_common::SidecarArgs;
 #[derive(clap::Parser, Clone, Debug)]
 #[command(
     name = "dynamo-lpx-sidecar",
-    about = "Run a Dynamo worker against an LPX engine's OpenEngine gRPC server"
+    about = "Run a Dynamo worker against an LPX engine's OpenEngine gRPC server",
+    after_help = r#"LPX applies guides from the first token. For Hermes calls, use
+--dyn-tool-call-parser hermes --dyn-structural-tag '{"scope":"always"}'.
+With tags off, a named tool that allows only {} generates an unsupported regex.
+Omitting parameters selects an open object schema."#
 )]
 pub struct Args {
     #[command(flatten)]

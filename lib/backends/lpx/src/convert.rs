@@ -242,7 +242,14 @@ fn guided_decoding(
     }
 
     use pb::guided_decoding::Guide;
-    if guided.choice.is_some() || guided.regex.is_some() || guided.grammar.is_some() {
+    // The common validator counts only nonempty lists as constraints.
+    if guided
+        .choice
+        .as_ref()
+        .is_some_and(|values| !values.is_empty())
+        || guided.regex.is_some()
+        || guided.grammar.is_some()
+    {
         return Err(invalid_argument(
             "LPX guided decoding does not support choice, regex or grammar",
         ));
@@ -261,12 +268,15 @@ fn guided_decoding(
                 schema.len() == 1 && schema.get("type").is_some_and(|kind| kind == "object")
             }) =>
         {
-            if !engine.supports_json_object {
+            if engine.supports_json_object {
+                Guide::JsonObject(pb::JsonObjectConstraint {})
+            } else if engine.supports_json_schema {
+                Guide::JsonSchema(json.to_string())
+            } else {
                 return Err(invalid_argument(
                     "engine does not advertise guided decoding mode GUIDED_DECODING_MODE_JSON_OBJECT",
                 ));
             }
-            Guide::JsonObject(pb::JsonObjectConstraint {})
         }
         (Some(schema), None) => {
             if !engine.supports_json_schema {

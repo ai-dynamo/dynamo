@@ -10,6 +10,10 @@ use std::sync::atomic::Ordering;
 
 use dynamo_backend_common::transport::startup_deadline;
 use dynamo_backend_common::{FinishReason, GuidedDecodingOptions};
+use dynamo_parsers::tool_calling::{
+    StructuralTagSchemaMode, ToolCallFormatBuildContext, ToolChoice, ToolDefinition,
+    parsers::get_tool_parser_map,
+};
 use tracing::Instrument;
 use tracing_subscriber::{Layer, layer::SubscriberExt};
 
@@ -187,6 +191,30 @@ fn model_with_guide_and_cache_salt(mode: pb::GuidedDecodingMode) -> pb::ModelInf
     model
 }
 
+fn hermes_tag(choice: &ToolChoice, starts_in_reasoning: bool, city: &str) -> Value {
+    let tools = [ToolDefinition {
+        name: "weather".into(),
+        parameters: Some(json!({
+            "type":"object", "properties":{"city":{"type":"string","enum":[city]}},
+            "required":["city"], "additionalProperties":false
+        })),
+        strict: Some(true),
+    }];
+    get_tool_parser_map()["hermes"]
+        .structural_tag_builder
+        .as_ref()
+        .unwrap()
+        .build_tool_call_format(&ToolCallFormatBuildContext {
+            tool_choice: choice,
+            tools: &tools,
+            parallel_tool_calls: Some(false),
+            schema_mode: StructuralTagSchemaMode::Auto,
+            starts_in_reasoning,
+        })
+        .unwrap()
+        .unwrap()
+}
+
 #[tokio::test]
 async fn structural_tag_registration_requires_explicit_support() {
     use pb::GuidedDecodingMode::{JsonSchema, StructuralTag};
@@ -201,32 +229,40 @@ async fn structural_tag_registration_requires_explicit_support() {
             let (engine, worker) = result.unwrap();
             assert!(worker.structural_tag.is_some());
             engine.start(0).await.unwrap();
-            let tag = json!({"type":"structural_tag", "format":{"type":"sequence","elements":[
-                {"type":"tag","begin":"","content":{"type":"any_text","excludes":[]},"end":"</think>"},
-                {
-                "type":"triggered_tags", "triggers":["<tool_call>"],
-                "at_least_one":true, "stop_after_first":true,
-                "tags":[{"type":"tag","begin":"<tool_call>\n{\"name\": \"weather\", \"arguments\": ",
-                    "content":{"type":"json_schema","style":"json","json_schema":{
-                        "type":"object","properties":{"city":{"type":"string"}},
-                        "required":["city"],"additionalProperties":false
-                    }}, "end":"}\n</tool_call>"}]
-            }]}});
-            let mut request = request();
-            request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
-                structural_tag: Some(tag.clone()),
-                ..Default::default()
-            });
-            let outputs = tokio::time::timeout(Duration::from_secs(5), collect(&engine, request))
-                .await
-                .unwrap();
-            assert!(outputs[0].as_ref().unwrap().extra_args.is_none());
-            let sent = server.fake.requests();
-            assert_eq!(sent.len(), 1);
-            assert_eq!(
-                sent[0].guided.as_ref().unwrap().guide,
-                Some(pb::guided_decoding::Guide::StructuralTag(tag.to_string()))
-            );
+            for choice in [
+                ToolChoice::Auto,
+                ToolChoice::Required,
+                ToolChoice::Named("weather".into()),
+            ] {
+                for open in [false, true] {
+                    let tag = hermes_tag(&choice, open, "Rome");
+                    assert_eq!(
+                        tag["format"]["type"],
+                        if open && !matches!(choice, ToolChoice::Auto) {
+                            "sequence"
+                        } else {
+                            "triggered_tags"
+                        }
+                    );
+                    let mut request = request();
+                    request.require_reasoning = open;
+                    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+                        structural_tag: Some(tag.clone()),
+                        ..Default::default()
+                    });
+                    let outputs =
+                        tokio::time::timeout(Duration::from_secs(5), collect(&engine, request))
+                            .await
+                            .unwrap();
+                    assert!(outputs[0].as_ref().unwrap().extra_args.is_none());
+                    let sent = std::mem::take(&mut *server.fake.0.requests.lock().unwrap());
+                    assert_eq!(sent.len(), 1);
+                    assert_eq!(
+                        sent[0].guided.as_ref().unwrap().guide,
+                        Some(pb::guided_decoding::Guide::StructuralTag(tag.to_string()))
+                    );
+                }
+            }
             engine.cleanup().await.unwrap();
         } else {
             assert!(
@@ -377,6 +413,73 @@ async fn a_guided_decode_preserves_the_session_and_salt_even_on_rejection() {
             );
             assert_eq!(budget, Some(1));
             assert!(sent[0].guided.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn split_schema_and_tag_rejections_release_the_original_session_once() {
+    use pb::GuidedDecodingMode::{Choice, JsonSchema, StructuralTag};
+    use pb::guided_decoding::Guide;
+    for mode in [JsonSchema, StructuralTag] {
+        for supported in [true, false] {
+            let fake = FakeEngine::new(DECODE);
+            *fake.0.model_info.lock().unwrap() =
+                model_with_guide_and_cache_salt(if supported { mode } else { Choice });
+            let server = FakeServer::start(fake).await;
+            let mut config = options(&server.endpoint);
+            config.worker.disaggregation_mode = DECODE;
+            config.transport = transport();
+            config.transport.max_message_size_bytes = NonZeroUsize::new(4096).unwrap();
+            let (engine, _) = discover(config).await.unwrap();
+            engine.start(0).await.unwrap();
+
+            // Only the enum value changes across the transport size limit.
+            for city in ["Rome", &"x".repeat(5000)] {
+                let (mut request, kv) = namespaced_decode_request(Some("tenant"));
+                request.stop_conditions.max_tokens = Some(7);
+                let mut guided = GuidedDecodingOptions::default();
+                let expected = if mode == JsonSchema {
+                    let schema = json!({"type":"string","enum":[city]});
+                    guided.json = Some(schema.clone());
+                    Guide::JsonSchema(schema.to_string())
+                } else {
+                    let tag = hermes_tag(&ToolChoice::Required, false, city);
+                    guided.structural_tag = Some(tag.clone());
+                    Guide::StructuralTag(tag.to_string())
+                };
+                request.sampling_options.guided_decoding = Some(guided);
+                let outputs =
+                    tokio::time::timeout(Duration::from_secs(5), collect(&engine, request))
+                        .await
+                        .expect("decode or cleanup");
+                let sent = std::mem::take(&mut *server.fake.0.requests.lock().unwrap());
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0].kv, Some(kv));
+                let budget = sent[0].stopping.as_ref().unwrap().max_tokens;
+                if supported && city == "Rome" {
+                    assert_eq!(
+                        outputs.last().unwrap().as_ref().unwrap().finish_reason,
+                        Some(FinishReason::Stop)
+                    );
+                    assert_eq!(budget, Some(7));
+                    assert_eq!(sent[0].guided.as_ref().unwrap().guide, Some(expected));
+                } else {
+                    let [Err(error)] = outputs.as_slice() else {
+                        panic!("expected only the local rejection, got {outputs:?}");
+                    };
+                    assert_backend(error, BackendError::InvalidArgument);
+                    let reason = if supported {
+                        "exceeds the 4096-byte limit"
+                    } else {
+                        mode.as_str_name()
+                    };
+                    assert!(error.message().contains(reason), "{error}");
+                    assert_eq!(budget, Some(1));
+                    assert!(sent[0].guided.is_none());
+                }
+            }
+            engine.cleanup().await.unwrap();
         }
     }
 }

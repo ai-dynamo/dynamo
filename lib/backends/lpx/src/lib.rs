@@ -20,13 +20,20 @@
 //!
 //! Use `response_format: {"type":"json_object"}` in chat. Dynamo sends the
 //! same value for object mode and the exact schema `{"type":"object"}`.
-//! Any additional fields require JSON Schema support. Pass a JSON object,
-//! not a serialized string. The engine checks the schema and tag dialect.
+//! LPX prefers object mode for that value. A schema-only worker receives the
+//! equivalent schema. Any other field requires JSON Schema support.
+//! Use JSON objects for both guides. For example, send
+//! `"guided_json":{"type":"string"}`. LPX rejects strings that contain
+//! serialized JSON. The engine checks the schema and tag dialect.
 //!
 //! To constrain Hermes calls on a compatible worker, set
 //! `--dyn-tool-call-parser hermes --dyn-structural-tag '{"scope":"always"}'`.
 //! This includes automatic, required and named calls. The frontend selects
 //! the reasoning boundary. LPX rejects backend deferral, choices, regex and grammars.
+//! Without tags, a forced call can use JSON from the first token.
+//! A named tool that permits only `{}` generates a regex and LPX rejects
+//! it. If you omit `parameters`, Dynamo supplies an open object schema.
+//! The engine must support that schema. Enable tags for Hermes framing.
 //! Omit `backend` (even `""`), `whitespace_pattern` and `ebnf_full_assistant=true`.
 //!
 //! Use one guide per request. In chat without tools, a top-level
