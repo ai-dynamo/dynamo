@@ -99,8 +99,10 @@ impl OpenAIPreprocessor {
         )?;
         // A delayed worker can emit native tool calls before grammar activation.
         if deferred_stops
-            && (!crate::ResponseGrammarContext::has_bare_json(&common_request.sampling_options)
-                || self.delayed_harmony_json(common_request.require_reasoning))
+            && (!crate::ResponseGrammarContext::has_bare_json(
+                &common_request.sampling_options,
+                constraint.installs_guided_json(),
+            ) || self.delayed_harmony_json(common_request.require_reasoning))
         {
             self.expose_tool_parser_stops(request, &mut common_request.stop_conditions)
                 .map_err(|err| invalid_argument(err.to_string(), None))?;

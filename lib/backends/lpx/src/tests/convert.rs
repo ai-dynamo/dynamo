@@ -602,6 +602,43 @@ fn only_the_first_nonempty_json_delta_marks_the_answer_boundary() {
     );
 }
 
+// Match the Harmony decoder fixture. The argument is one token containing
+// a literal return marker. The engine withholds the next, actual return.
+#[test]
+fn forced_schema_counts_a_separate_return_without_decoding_it() {
+    let mut engine = discovered(AGG);
+    engine.supports_json_schema = true;
+    let mut request = request();
+    request.stop_conditions.stop_token_ids_hidden = Some(vec![42, 43]);
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(
+            json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}),
+        ),
+        ..Default::default()
+    });
+    let sent = build_generate_request(&request, "r", &engine).unwrap();
+    assert!(matches!(
+        sent.guided.unwrap().guide,
+        Some(pb::guided_decoding::Guide::JsonSchema(_))
+    ));
+    let mut state = ResponseState::new(&request, &engine);
+    let args = state.convert(token(&[4], Some(0))).unwrap().unwrap();
+    assert_eq!(args.token_ids, [4]);
+    assert_eq!(args.text, None);
+    let stop = state
+        .convert(finished(
+            pb::FinishReason::Stop,
+            Some(pb::stop_match::Match::StopTokenId(43)),
+            None,
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stop.token_ids, [43]);
+    assert_eq!(stop.text.as_deref(), Some(""));
+    assert_eq!(stop.finish_reason, Some(FinishReason::Stop));
+    assert_eq!(stop.completion_usage.unwrap().completion_tokens, 2);
+}
+
 #[test]
 fn tokens_stream_and_the_terminal_carries_authoritative_usage() {
     let mut state = ResponseState::new(&request(), &discovered(AGG));

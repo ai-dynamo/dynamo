@@ -2302,23 +2302,31 @@ type ChatDeltaStream =
     futures::stream::BoxStream<'static, Annotated<NvCreateChatCompletionStreamResponse>>;
 
 struct ResponseGrammarContext {
-    // A forced tool label can also describe a regex or a native envelope.
+    // A forced JSON tool can use an exact regex for empty arguments.
+    // A native envelope can also carry a JSON payload.
     json: bool,
     require_reasoning: bool,
     tracker: Option<Arc<RequestTracker>>,
 }
 
 impl ResponseGrammarContext {
-    fn has_bare_json(options: &dynamo_frontend_protocols::worker::SamplingOptions) -> bool {
-        options
-            .guided_decoding
-            .as_ref()
-            .is_some_and(|guide| guide.json.is_some() && guide.structural_tag.is_none())
+    fn has_bare_json(
+        options: &dynamo_frontend_protocols::worker::SamplingOptions,
+        tool_json: bool,
+    ) -> bool {
+        options.guided_decoding.as_ref().is_some_and(|guide| {
+            guide.structural_tag.is_none()
+                && (guide.json.is_some() || (tool_json && guide.regex.is_some()))
+        })
     }
 
-    fn from_request(request: &PreprocessedRequest, tracker: Option<Arc<RequestTracker>>) -> Self {
+    fn from_request(
+        request: &PreprocessedRequest,
+        constraint: &dynamo_frontend_protocols::openai::GuidedToolConstraint,
+        tracker: Option<Arc<RequestTracker>>,
+    ) -> Self {
         Self {
-            json: Self::has_bare_json(&request.sampling_options),
+            json: Self::has_bare_json(&request.sampling_options, constraint.installs_guided_json()),
             require_reasoning: request.require_reasoning,
             tracker,
         }
@@ -4092,17 +4100,27 @@ impl OpenAIPreprocessor {
     }
 
     fn delayed_harmony_json(&self, require_reasoning: bool) -> bool {
-        matches!(
+        let harmony = self.harmony_family();
+        harmony
+            && Self::grammar_is_immediate(&self.runtime_config, require_reasoning, harmony)
+                == Some(false)
+    }
+
+    // Use the effective frontend parser even when discovery supplies a raw
+    // worker config without a parser or with an engine-specific name.
+    fn harmony_family(&self) -> bool {
+        dynamo_model_card::parser_family::configured_family(
             self.tool_call_parser.as_deref(),
-            Some("harmony" | "gpt_oss")
-        ) && Self::grammar_is_immediate(&self.runtime_config, require_reasoning) == Some(false)
+            self.runtime_config.reasoning_parser.as_deref(),
+        ) == Some("gpt_oss")
     }
 
     fn defer_tool_parser_stops<R: OAIChatLikeRequest>(
         request: &R,
         options: &dynamo_frontend_protocols::worker::SamplingOptions,
     ) -> bool {
-        ResponseGrammarContext::has_bare_json(options) || Self::has_guided_tool_choice(request)
+        ResponseGrammarContext::has_bare_json(options, false)
+            || Self::has_guided_tool_choice(request)
     }
 
     fn expose_tool_parser_stops<R: OAIChatLikeRequest>(
@@ -4154,7 +4172,13 @@ impl OpenAIPreprocessor {
         else {
             return Ok(Vec::new());
         };
-        let Some(tool_call_config) = get_tool_parser_map().get(tool_call_parser) else {
+        // The legacy stop registry uses the Harmony name for both aliases.
+        let key = if tool_call_parser == "gpt_oss" {
+            "harmony"
+        } else {
+            tool_call_parser
+        };
+        let Some(tool_call_config) = get_tool_parser_map().get(key) else {
             return Ok(Vec::new());
         };
 
@@ -6123,6 +6147,7 @@ impl OpenAIPreprocessor {
     fn grammar_is_immediate(
         config: &dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
         require_reasoning: bool,
+        harmony: bool,
     ) -> Option<bool> {
         use dynamo_model_card::local_model::runtime_config::{
             TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
@@ -6135,7 +6160,9 @@ impl OpenAIPreprocessor {
             .get_engine_specific::<bool>(TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY)
             .ok()?;
         match (native_gate, request_gate) {
-            (Some(gate), None) => Some(!gate),
+            // vLLM advertises a native gate, but its GPT-OSS reasoner
+            // always reports end of reasoning. The request gate is separate.
+            (Some(gate), None) => Some(harmony || !gate),
             (None, Some(gate)) => Some(!gate || !require_reasoning),
             // Older workers, invalid or conflicting contracts cannot prove that
             // JSON-shaped output is an answer rather than reasoning.
@@ -6171,8 +6198,10 @@ impl OpenAIPreprocessor {
         }
         let runtime_configs = self.runtime_configs.clone();
         // Only in-process, single-engine constructors have no worker watch.
+        let harmony = self.harmony_family();
         let static_immediate = runtime_configs.is_none()
-            && Self::grammar_is_immediate(&self.runtime_config, require_reasoning) == Some(true);
+            && Self::grammar_is_immediate(&self.runtime_config, require_reasoning, harmony)
+                == Some(true);
         Box::pin(async_stream::stream! {
             let mut stream = stream;
             // Split routers report the actual worker on their first data
@@ -6198,7 +6227,7 @@ impl OpenAIPreprocessor {
                 if configs.has_changed().is_err() { return false; }
                 tracker.as_ref().and_then(|tracker| tracker.decode_worker_id())
                     .and_then(|id| configs.borrow().get(&id).and_then(|config| {
-                        Self::grammar_is_immediate(config, require_reasoning)
+                        Self::grammar_is_immediate(config, require_reasoning, harmony)
                     }))
                     .unwrap_or(false)
             });
@@ -6214,7 +6243,7 @@ impl OpenAIPreprocessor {
 
     /// Parse a standalone response stream without final preprocessing context.
     ///
-    /// Conditional worker gates are treated as active. Discovered pipelines use
+    /// Derive the conditional gate from the request. Discovered pipelines use
     /// the internal entry point with their effective gate state and request tracker.
     pub fn postprocessor_parsing_stream<S>(
         &self,
@@ -6252,7 +6281,16 @@ impl OpenAIPreprocessor {
             tool_processing_route,
             ResponseGrammarContext {
                 json,
-                ..Default::default()
+                require_reasoning: json
+                    && Self::request_requires_reasoning(
+                        request,
+                        self.runtime_config.reasoning_parser.as_deref(),
+                        request
+                            .extract_stop_conditions()?
+                            .max_thinking_tokens
+                            .is_some(),
+                    ),
+                tracker: None,
             },
         )
     }
@@ -9266,7 +9304,8 @@ impl
         let reply_tracker = tracker.clone();
         // Attach the timing tracker to the request so downstream components can record metrics
         common_request.tracker = tracker.clone();
-        let grammar_context = ResponseGrammarContext::from_request(&common_request, tracker);
+        let grammar_context =
+            ResponseGrammarContext::from_request(&common_request, &guided_tool_constraint, tracker);
 
         // Capture media counts before `common_request` is moved into the context.
         let mm_counts = MultimodalCounts::from_preprocessed(&common_request);
@@ -11111,6 +11150,7 @@ mod tests {
     use super::test_fixtures::preprocessed_budget_request;
     use super::*;
     use dynamo_frontend_protocols::annotations::ANNOTATION_LLM_METRICS;
+    use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
     use dynamo_frontend_protocols::worker::preprocessor::MultimodalData;
     use dynamo_frontend_protocols::worker::{OutputOptions, SamplingOptions, StopConditions};
     use dynamo_frontend_protocols::{
@@ -14617,7 +14657,8 @@ mod tests {
             Some(serde_json::from_value(json!({"type":"json_object"})).unwrap());
         let mut framed_common = build(&framed);
         assert!(ResponseGrammarContext::has_bare_json(
-            &framed_common.sampling_options
+            &framed_common.sampling_options,
+            false
         ));
         let framed_constraint = preprocessor
             .apply_tool_choice_guided_decoding(&framed, &mut framed_common, false)
@@ -14685,9 +14726,9 @@ mod tests {
                     ]),
                     &request,
                     false.into(),
-                    constraint,
+                    constraint.clone(),
                     route,
-                    ResponseGrammarContext::from_request(&common, None),
+                    ResponseGrammarContext::from_request(&common, &constraint, None),
                 )
                 .unwrap()
                 .collect::<Vec<_>>()
@@ -14713,10 +14754,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn harmony_native_reasoner_keeps_bare_guided_answers() {
+        use dynamo_frontend_protocols::openai::chat_completions::DeltaAggregator;
+        use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
+        use serde_json::json;
+        for discovered in [false, true] {
+            let (mut preprocessor, mut request) = harmony_stop_test(false);
+            preprocessor.runtime_config = glm_json_timing_config(Some(json!(true)), None);
+            preprocessor.runtime_config.tool_call_parser = None;
+            preprocessor.runtime_config.reasoning_parser = Some("gpt_oss".into());
+            let (_tx, rx) = tokio::sync::watch::channel(HashMap::from([(
+                42,
+                preprocessor.runtime_config.clone(),
+            )]));
+            preprocessor.runtime_configs = discovered.then_some(rx);
+            let tracker = Arc::new(RequestTracker::new());
+            tracker.record_worker(42, None, WORKER_TYPE_DECODE);
+            request.inner.tools = None;
+            request.inner.tool_choice = None;
+            request.common.guided_json = Some(json!({"type":"object"}));
+            let mut common = preprocessor
+                .builder(&request)
+                .unwrap()
+                .token_ids(vec![1])
+                .build()
+                .unwrap();
+            let prefill = OpenAIPreprocessor::prompt_reasoning_prefill_for_parsers(
+                Some("harmony"),
+                Some("gpt_oss"),
+                Some("<|start|>assistant"),
+            );
+            let constraint = preprocessor
+                .apply_tool_choice_guided_decoding(&request, &mut common, false)
+                .unwrap();
+            let route = preprocessor
+                .tool_processing_route(&request, &constraint)
+                .unwrap();
+            let chunks = preprocessor
+                .postprocessor_parsing_stream_with_constraint(
+                    stream::iter([
+                        glm_json_chunk("{}", false),
+                        glm_json_chunk("", true),
+                        reasoning_usage_trailer(2, None),
+                    ]),
+                    &request,
+                    prefill,
+                    constraint.clone(),
+                    route,
+                    ResponseGrammarContext::from_request(&common, &constraint, Some(tracker)),
+                )
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            assert_eq!(gpt_oss_stream_text(&chunks), ("{}".into(), String::new()));
+            let options = crate::parsing_options::apply_request_tool_call_parsing_options(
+                ParsingOptions::new(Some("harmony".into()), Some("gpt_oss".into())),
+                &request,
+            )
+            .unwrap();
+            let response =
+                DeltaAggregator::apply_for_selected_unified_parser(stream::iter(chunks), options)
+                    .await
+                    .unwrap();
+            let choice = &response.inner.choices[0];
+            assert_eq!(
+                choice.message.content,
+                Some(ChatCompletionMessageContent::Text("{}".into()))
+            );
+            assert_eq!(choice.finish_reason, Some(FinishReason::Stop));
+            assert_eq!(response.inner.usage.unwrap().completion_tokens, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn harmony_named_empty_object_is_bare_even_with_regex_guidance() {
+        use serde_json::json;
+        for delayed in [false, true] {
+            let (preprocessor, mut request) = harmony_stop_test(delayed);
+            request.inner.tools = Some(serde_json::from_value(json!([{"type":"function","function":{
+                "name":"empty","parameters":{"type":"object","properties":{},"additionalProperties":false}
+            }}])).unwrap());
+            request.inner.tool_choice = Some(
+                serde_json::from_value(json!({"type":"function","function":{"name":"empty"}}))
+                    .unwrap(),
+            );
+            let mut common = preprocessor
+                .builder(&request)
+                .unwrap()
+                .token_ids(vec![1])
+                .build()
+                .unwrap();
+            common.require_reasoning = delayed;
+            let constraint = preprocessor
+                .apply_tool_choice_guided_decoding(&request, &mut common, false)
+                .unwrap();
+            assert!(constraint.installs_guided_json());
+            assert!(
+                common
+                    .sampling_options
+                    .guided_decoding
+                    .as_ref()
+                    .unwrap()
+                    .regex
+                    .is_some()
+            );
+            assert_eq!(
+                common.stop_conditions.stop_token_ids_visible.is_some(),
+                delayed
+            );
+            assert!(ResponseGrammarContext::from_request(&common, &constraint, None).json);
+        }
+    }
+
+    #[tokio::test]
     async fn harmony_forced_json_trims_only_the_model_stop() {
         for id in [4, 5] {
             for format in [false, true] {
-                check_harmony_tool_stop(id, format).await;
+                check_harmony_tool_stop(id, format, "harmony").await;
             }
         }
     }
@@ -14724,14 +14878,57 @@ mod tests {
     #[tokio::test]
     async fn harmony_delayed_json_keeps_a_commentary_call_terminator() {
         for format in [false, true] {
-            check_harmony_tool_stop(6, format).await;
+            for parser in ["harmony", "gpt_oss"] {
+                check_harmony_tool_stop(6, format, parser).await;
+            }
         }
     }
 
-    async fn check_harmony_tool_stop(id: u32, format: bool) {
+    /// The matched return is a distinct terminal chunk. LPX supplies
+    /// empty decoded text for a hidden stop and a bare ID for a visible one.
+    struct MatchedHarmonyStop(u32, u32);
+
+    #[async_trait]
+    impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>, Error>
+        for MatchedHarmonyStop
+    {
+        async fn generate(
+            &self,
+            request: SingleIn<PreprocessedRequest>,
+        ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+            use dynamo_frontend_protocols::worker::FinishReason as EngineFinish;
+            let visible = request
+                .stop_conditions
+                .stop_token_ids_visible
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&self.1));
+            let chunks = [
+                LLMEngineOutput {
+                    token_ids: vec![self.0],
+                    index: Some(0),
+                    ..Default::default()
+                },
+                LLMEngineOutput {
+                    token_ids: vec![self.1],
+                    index: Some(0),
+                    text: (!visible).then(String::new),
+                    finish_reason: Some(EngineFinish::Stop),
+                    ..Default::default()
+                },
+            ];
+            Ok(ResponseStream::new(
+                Box::pin(stream::iter(chunks.map(Annotated::from_data))),
+                request.context(),
+            ))
+        }
+    }
+
+    async fn check_harmony_tool_stop(id: u32, format: bool, parser: &str) {
         use serde_json::json;
         let delayed = id == 6;
-        let (preprocessor, mut request) = harmony_stop_test(delayed);
+        let (mut preprocessor, mut request) = harmony_stop_test(delayed);
+        preprocessor.tool_call_parser = Some(parser.into());
+        preprocessor.runtime_config.tool_call_parser = Some(parser.into());
         let stop = if delayed {
             if format {
                 request.inner.response_format =
@@ -14756,50 +14953,78 @@ mod tests {
         let mut common = preprocessor
             .builder(&request)
             .unwrap()
-            .token_ids(vec![1])
+            // The fixture only maps generated IDs. Do not seed its decoder
+            // with an extra empty-object token as prompt context.
+            .token_ids(vec![])
             .build()
             .unwrap();
         common.require_reasoning = delayed;
         let constraint = preprocessor
             .apply_tool_choice_guided_decoding(&request, &mut common, false)
             .unwrap();
-        let route = preprocessor
-            .tool_processing_route(&request, &constraint)
-            .unwrap();
+        let route = preprocessor.tool_processing_route(&request, &constraint);
+        if parser == "gpt_oss" && preprocessor.unified_family().is_none() {
+            // V1 only registers the tool parser as "harmony". Keep its
+            // explicit selector error instead of silently switching versions.
+            assert!(
+                route
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("no compatible v1 parser")
+            );
+            return;
+        }
+        let route = route.unwrap();
         // The unified Harmony parser frames automatic response formats.
         // Explicit guidance and the forced tool schemas remain bare JSON.
         let framed = delayed && format && matches!(route, ToolProcessingRoute::Unified("gpt_oss"));
         assert_eq!(constraint.uses_structural_tag(), framed);
         assert_eq!(
-            ResponseGrammarContext::has_bare_json(&common.sampling_options),
+            ResponseGrammarContext::has_bare_json(
+                &common.sampling_options,
+                constraint.installs_guided_json()
+            ),
             !framed
         );
-        let mut decoder = backend::Decoder::new(
-            dynamo_tokenizers::DecodeStream::new(Arc::new(HiddenStopTokenizer), &[], false),
-            common.stop_conditions.clone(),
-            false,
-            false,
-            false,
-            None,
-            None,
+        use dynamo_frontend_protocols::worker::FinishReason as EngineFinish;
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(HiddenStopTokenizer);
+        let backend =
+            backend::Backend::from_tokenizer(dynamo_tokenizers::Tokenizer::from(tokenizer));
+        let context = ResponseGrammarContext::from_request(&common, &constraint, None);
+        let decoded = Operator::generate(
+            backend.as_ref(),
+            SingleIn::new(common),
+            Arc::new(MatchedHarmonyStop(id, stop)),
+        )
+        .await
+        .unwrap()
+        .map(|chunk| chunk.data.unwrap())
+        .collect::<Vec<_>>()
+        .await;
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].token_ids, [id]);
+        assert!(decoded[0].text.as_deref().unwrap().contains("<|return|>"));
+        assert_eq!(decoded[1].token_ids, [stop]);
+        assert_eq!(decoded[1].finish_reason, Some(EngineFinish::Stop));
+        assert_eq!(
+            decoded[1].text.as_deref(),
+            Some(if delayed { "<|call|>" } else { "" })
         );
-        let result = decoder.process_token_ids(&[id, stop]).unwrap();
-        assert!(result.stop_trigger.is_some());
-        assert_eq!(result.tokens.len(), 2);
-        let text = result.text.unwrap();
-        if delayed {
-            assert!(text.ends_with("<|call|>"), "{text}");
-        } else {
-            assert!(!text.ends_with("<|return|>"), "{text}");
-        }
+        let inputs = decoded.into_iter().map(|delta| {
+            glm_json_chunk(
+                delta.text.as_deref().unwrap_or_default(),
+                delta.finish_reason.is_some(),
+            )
+        });
         let output = preprocessor
             .postprocessor_parsing_stream_with_constraint(
-                stream::iter([glm_json_chunk(&text, false), glm_json_chunk("", true)]),
+                stream::iter(inputs),
                 &request,
                 false.into(),
                 constraint,
                 route,
-                ResponseGrammarContext::from_request(&common, None),
+                context,
             )
             .unwrap()
             .collect::<Vec<_>>()
@@ -14807,6 +15032,16 @@ mod tests {
         let (content, reasoning) = gpt_oss_stream_text(&output);
         assert_eq!(content, "");
         assert_eq!(reasoning, if delayed { "plan" } else { "" });
+        assert_eq!(
+            output
+                .iter()
+                .filter_map(|delta| delta.data.as_ref())
+                .flat_map(|data| &data.inner.choices)
+                .filter_map(|choice| choice.finish_reason)
+                .collect::<Vec<_>>(),
+            [FinishReason::ToolCalls],
+            "id={id}, parser={parser}, format={format}",
+        );
         let calls: Vec<_> = output
             .iter()
             .filter_map(|chunk| chunk.data.as_ref())
@@ -23101,6 +23336,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conditional_gate_uses_the_request_in_standalone_parsing() {
+        let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
+        preprocessor.runtime_config = glm_json_timing_config(None, Some(serde_json::json!(true)));
+        preprocessor.tool_call_parser = preprocessor.runtime_config.tool_call_parser.clone();
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model":"test-model", "messages":[{"role":"user","content":"answer"}],
+            "guided_json":{"type":"object"}
+        }))
+        .unwrap();
+        let common = preprocessor
+            .builder(&request)
+            .unwrap()
+            .token_ids(vec![1])
+            .build()
+            .unwrap();
+        assert!(!common.require_reasoning);
+        let chunks = preprocessor
+            .postprocessor_parsing_stream(
+                stream::iter([glm_json_chunk("{}", false), glm_json_chunk("", true)]),
+                &request,
+                true,
+                false,
+            )
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(gpt_oss_stream_text(&chunks), ("{}".into(), String::new()));
+        assert!(
+            chunks
+                .iter()
+                .any(|chunk| chunk.data.as_ref().is_some_and(|d| d.immediate_json))
+        );
+    }
+
+    #[tokio::test]
     async fn guided_json_follows_the_selected_worker_for_open_reasoning() {
         use dynamo_frontend_protocols::openai::{
             GuidedToolConstraint, ParsingOptions, chat_completions::aggregator::DeltaAggregator,
@@ -23335,9 +23605,13 @@ mod tests {
                             stream,
                             &request,
                             open.into(),
-                            constraint,
+                            constraint.clone(),
                             route,
-                            ResponseGrammarContext::from_request(&common, Some(tracker)),
+                            ResponseGrammarContext::from_request(
+                                &common,
+                                &constraint,
+                                Some(tracker),
+                            ),
                         )
                         .unwrap()
                         .collect::<Vec<_>>()
@@ -23451,7 +23725,7 @@ mod tests {
                 prefill,
                 GuidedToolConstraint::None,
                 ToolProcessingRoute::Unified("glm47"),
-                ResponseGrammarContext::from_request(&common, None),
+                ResponseGrammarContext::from_request(&common, &GuidedToolConstraint::None, None),
             )
             .unwrap();
         tokio::pin!(output);

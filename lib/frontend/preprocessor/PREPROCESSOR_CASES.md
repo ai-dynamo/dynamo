@@ -122,7 +122,14 @@ model stop hidden for immediate JSON, including a forced tool schema.
 A native frame or commentary before a delayed grammar needs the call
 terminator. Keep literal stop text in JSON strings in both cases.
 
-Keep normal parsing for a regex or structural tag. A forced tool name
+The GPT-OSS native reasoner in vLLM immediately reports the end of
+reasoning. Start a bare JSON answer in the response state even if the
+prompt ends in an assistant header. A per-request reasoning gate can
+still defer JSON when the request requires reasoning.
+
+A named tool with only empty arguments can use an exact regex for
+`{}`. Apply the JSON rule to this forced tool. Keep normal parsing for
+other regular expressions and for structural tags. A forced tool name
 alone does not specify the guide. With unknown or deferred timing, the
 configured parser still selects the reasoning boundary. With only a
 Qwen3 reasoning parser and a JSON object response format, automatic
