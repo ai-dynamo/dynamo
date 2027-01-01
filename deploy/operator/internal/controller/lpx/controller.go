@@ -238,8 +238,9 @@ func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resu
 		return ctrl.Result{}, err
 	}
 	adopt := adoptBuildCheckpoints(r.config.Infrastructure.ModelExpressURL, deployment)
-	prepared = r.startPreparation(ctx, deployment, dgd, builds, digest, adopt)
-	result, err = r.applyModelStatus(deployment, pcs, digest, adopt, prepared)
+	var priorFailure string
+	prepared, priorFailure = r.startPreparation(ctx, deployment, dgd, builds, digest, adopt)
+	result, err = applyModelStatus(deployment, pcs, digest, adopt, prepared, priorFailure)
 	if prepared == nil || prepared.outage {
 		retainResults = prepared == nil
 		return ctrl.Result{}, nil

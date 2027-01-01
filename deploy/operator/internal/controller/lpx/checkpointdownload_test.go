@@ -48,6 +48,7 @@ func TestEnsureCheckpointsDownloaded(t *testing.T) {
 		ready          map[string]bool
 		err            map[string]error
 		existing       []string
+		expired        bool
 		wantErr        string
 		wantCalls      []string
 		wantDownloaded []string
@@ -60,7 +61,9 @@ func TestEnsureCheckpointsDownloaded(t *testing.T) {
 			wantDownloaded: []string{checkpointTestOtherKey, checkpointTestKey},
 		},
 		{
-			name:           "waits for a checkpoint download in progress",
+			name:           "refreshes only one of two expired checkpoints",
+			existing:       []string{checkpointTestOtherKey, checkpointTestKey},
+			expired:        true,
 			ready:          map[string]bool{checkpointTestOtherKey: true},
 			wantCalls:      []string{checkpointTestOtherKey, checkpointTestKey},
 			wantDownloaded: []string{checkpointTestOtherKey},
@@ -89,14 +92,21 @@ func TestEnsureCheckpointsDownloaded(t *testing.T) {
 				{Model: checkpointTestModel, Revision: checkpointTestRevision},
 			}
 			registry := newModelDownloadRegistry(t, tt.ready, tt.err)
-			check := ensureDownloaded(t.Context(), checkpoints, tt.existing, &metav1.Time{Time: time.Now()}, "checkpoint", (*lpx.Checkpoint).Key, registry.EnsureCheckpointDownloaded)
+			child := &v1alpha1.LPXGraphDeployment{}
+			previous := &v1alpha1.CheckpointDownloadStatus{Checkpoints: tt.existing, LastCheckedAt: &metav1.Time{Time: time.Now()}}
+			if tt.expired {
+				previous.LastCheckedAt = &metav1.Time{Time: time.Now().Add(-modelDownloadRefreshInterval)}
+			}
+			child.Status.CheckpointDownload = previous
+			check := (&graphReconciler{modelRegistry: registry}).downloadCheckpoints(t.Context(), child, checkpoints)
+			check.recordCheckpoints(child, true)
 			if tt.wantErr != "" {
 				require.EqualError(t, check.err, tt.wantErr)
 			} else {
 				require.NoError(t, check.err)
 			}
 			require.Equal(t, tt.wantCalls, registry.checkpointCalls)
-			require.Equal(t, tt.wantDownloaded, check.downloaded)
+			require.Equal(t, tt.wantDownloaded, child.Status.CheckpointDownload.Checkpoints)
 			require.Equal(t, tt.wantPending, check.pending)
 		})
 	}
@@ -570,10 +580,6 @@ func TestPendingCheckpointReusesConfirmedCheckpoints(t *testing.T) {
 		ModelRegistry: &downloadOrderedLPXRegistry{ModelRegistry: baseRegistry, buildURL: url.URL{Scheme: "gs", Host: "bucket"}, downloaded: true},
 		ready:         map[string]bool{"gs://bucket/build-v1": true, "gs://bucket/" + otherBuildID: true},
 		err:           map[string]error{checkpointTestOtherKey: missing},
-	}
-	child.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{
-		Checkpoints:   []string{checkpointTestOtherKey, checkpointTestKey},
-		LastCheckedAt: &metav1.Time{Time: time.Now().Add(-modelDownloadRefreshInterval)},
 	}
 	reconciler := newLPXCheckpointTestReconciler(t, registry, child, dgd)
 

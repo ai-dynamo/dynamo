@@ -110,23 +110,24 @@ func newModelPreparations() *modelPreparations {
 	}
 }
 
+// While a retry is in flight, keep the previous workload failure visible.
 func (r *graphReconciler) startPreparation(
 	ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment,
 	builds []url.URL, digest string, adopt bool,
-) *modelPreparation {
+) (*modelPreparation, string) {
 	// Local LPU-only graphs cannot require remote checkpoints.
 	p := r.modelExpress
 	if p == nil || len(builds) == 0 && (!adopt || !slices.ContainsFunc(dgd.Spec.Components, func(c v1beta1.DynamoComponentDeploymentSharedSpec) bool {
 		return c.LPX != nil && c.ComponentRole(v1beta1.ComponentRoleLPXConductor) != nil
 	})) {
-		return r.prepareModels(ctx, deployment, dgd, builds, digest, adopt)
+		return r.prepareModels(ctx, deployment, dgd, builds, digest, adopt), ""
 	}
 
 	key := client.ObjectKeyFromObject(deployment)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.graphs == nil {
-		return nil // The manager is stopping.
+		return nil, "" // The manager is stopping.
 	}
 
 	task := p.graphs[key]
@@ -139,7 +140,7 @@ func (r *graphReconciler) startPreparation(
 		p.graphs[key] = task
 	}
 	if task.cancel != nil {
-		return task.result
+		return task.result, task.failure
 	}
 
 	// Preparation outlives this pass. It owns its status snapshot until the
@@ -164,7 +165,7 @@ func (r *graphReconciler) startPreparation(
 		case <-runCtx.Done():
 		}
 	})
-	return nil
+	return nil, task.failure
 }
 
 func (p *modelPreparations) finish(key client.ObjectKey, retry bool, failure string) {
@@ -180,15 +181,6 @@ func (p *modelPreparations) finish(key client.ObjectKey, retry bool, failure str
 		}
 	}
 	delete(p.graphs, key)
-}
-
-func (p *modelPreparations) failure(key client.ObjectKey) string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if task := p.graphs[key]; task != nil {
-		return task.failure
-	}
-	return ""
 }
 
 func (p *modelPreparations) Start(ctx context.Context) error {

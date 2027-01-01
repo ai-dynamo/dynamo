@@ -20,7 +20,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
@@ -42,9 +41,9 @@ func publishedInputs(deployment *v1alpha1.LPXGraphDeployment, pcs *grovev1alpha1
 	return ok && (selection == noCheckpoints || adopt && selection == adoptedCheckpoints || !adopt && selection == explicitWeights)
 }
 
-func (r *graphReconciler) applyModelStatus(
+func applyModelStatus(
 	deployment *v1alpha1.LPXGraphDeployment, pcs *grovev1alpha1.PodCliqueSet,
-	builds string, adopt bool, prepared *modelPreparation,
+	builds string, adopt bool, prepared *modelPreparation, priorFailure string,
 ) (ctrl.Result, error) {
 	published := publishedInputs(deployment, pcs, builds, adopt)
 	if !published {
@@ -56,8 +55,8 @@ func (r *graphReconciler) applyModelStatus(
 	message := "Waiting for ModelExpress to prepare the workload"
 	var result ctrl.Result
 	if prepared == nil {
-		if prior := r.modelExpress.failure(client.ObjectKeyFromObject(deployment)); !failed && prior != "" {
-			setReadyCondition(deployment, v1beta1.DGDStateFailed, prior)
+		if !failed && priorFailure != "" {
+			setReadyCondition(deployment, v1beta1.DGDStateFailed, priorFailure)
 			return result, nil
 		}
 	} else {
