@@ -302,7 +302,7 @@ async fn structural_tag_registration_requires_explicit_support() {
                 BackendError::InvalidArgument,
             );
             assert!(server.fake.requests().is_empty());
-            engine.cleanup().await;
+            engine.cleanup().await.unwrap();
         }
     }
 }
