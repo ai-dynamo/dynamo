@@ -19,6 +19,7 @@ from dynamo.common.configuration.groups.kv_router_args import (
 )
 from dynamo.common.configuration.groups.router_args import build_router_config
 from dynamo.frontend.frontend_args import FrontendArgGroup, FrontendConfig
+from dynamo.llm import KvRouterConfig
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
@@ -259,8 +260,6 @@ def test_partial_tail_indexing_is_opt_in_and_reaches_the_router_config(
 
     # The binding takes the kwarg and keeps it in the Rust config; an off flag
     # is left off the wire for older readers.
-    from dynamo.llm import KvRouterConfig
-
     assert json.loads(KvRouterConfig(**enabled_kwargs).to_json())[
         "kv_index_partial_tails"
     ]

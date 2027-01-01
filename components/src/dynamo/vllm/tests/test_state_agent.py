@@ -37,6 +37,7 @@ def _config(mapping: dict[str, str], host: str = "worker-a.example"):
         component="backend",
         endpoint="generate",
         kv_state_endpoint=None,
+        kv_events_partial_tails=False,
         engine_args=SimpleNamespace(
             kv_transfer_config=SimpleNamespace(
                 kv_connector_extra_config={
