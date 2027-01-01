@@ -202,6 +202,7 @@ async def start_attachment_owner(
     # Without a KVCR memory service the pool dies with this engine, so the
     # state agent must drop its inventory when the engine detaches.
     process_local_inventory = kvcr_inventory_is_process_local(config.engine_args)
+    partial_tails = getattr(config, "kv_events_partial_tails", False)
     descriptors = []
     for rank in sorted(expected_ranks):
         cache_owner_id = settings.cache_owner_ids[rank]
@@ -223,6 +224,7 @@ async def start_attachment_owner(
                 "raw_topic": raw_topic,
                 "image_token_id": image_token_id,
                 "video_token_id": video_token_id,
+                "partial_tails": partial_tails,
                 "process_local_inventory": process_local_inventory,
                 "router_hint_source": (
                     {

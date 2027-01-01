@@ -56,6 +56,8 @@ pub struct KvStateAttachmentDescriptor {
     pub video_token_id: Option<u32>,
     pub engine_owned_mm_identity: bool,
     pub mm_request_cache_scope: bool,
+    /// Publish the framework stream's sub-block tail stores.
+    pub partial_tails: bool,
     pub process_local_inventory: bool,
     pub router_hint_source: Option<RouterHintSourceMetadata>,
 }
@@ -153,6 +155,7 @@ fn materialize_intents(
                 video_token_id: descriptor.video_token_id,
                 engine_owned_mm_identity: descriptor.engine_owned_mm_identity,
                 mm_request_cache_scope: descriptor.mm_request_cache_scope,
+                partial_tails: descriptor.partial_tails,
                 process_local_inventory: descriptor.process_local_inventory,
                 router_hint_source: RouterHintAdvertisement::new(
                     descriptor.router_hint_source,
@@ -646,6 +649,7 @@ mod tests {
                     video_token_id: Some(100),
                     engine_owned_mm_identity: rank == 7,
                     mm_request_cache_scope: rank == 7,
+                    partial_tails: rank == 7,
                     process_local_inventory: rank == 7,
                     router_hint_source: None,
                 }
@@ -674,10 +678,13 @@ mod tests {
         assert_eq!(selected.video_token_id, Some(100));
         assert!(selected.engine_owned_mm_identity);
         assert!(!intents[&4].engine_owned_mm_identity);
+        assert!(selected.partial_tails);
+        assert!(!intents[&4].partial_tails);
         assert!(selected.has_process_local_inventory());
         // A durable intent must stay byte-identical to what older agents expect.
         let durable = serde_json::to_value(&intents[&4]).unwrap();
         assert!(durable.get("process_local_inventory").is_none());
+        assert!(durable.get("partial_tails").is_none());
         let durable: KvStateAttachmentIntent = serde_json::from_value(durable).unwrap();
         assert!(!durable.has_process_local_inventory());
 

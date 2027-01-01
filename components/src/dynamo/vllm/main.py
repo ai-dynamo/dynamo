@@ -751,6 +751,7 @@ def setup_kv_event_publisher(
             # Events whose lookahead differs from the registered one are
             # dropped, because the router cannot match them.
             hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
+            partial_tails=config.kv_events_partial_tails,
         )
         kv_publishers.append(kv_publisher)
 

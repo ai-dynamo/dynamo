@@ -157,6 +157,10 @@ pub struct KvStateAttachmentIntent {
     pub engine_owned_mm_identity: bool,
     #[serde(default)]
     pub mm_request_cache_scope: bool,
+    /// Publish the framework stream's sub-block tail stores instead of
+    /// dropping them. Omitted when false, so older hosts read the intent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial_tails: bool,
     /// The cache owner's inventory lives in the engine process and dies with it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub process_local_inventory: bool,

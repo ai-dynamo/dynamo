@@ -138,9 +138,15 @@ impl PartialTailIndex {
         match &event.event.data {
             KvCacheEventData::Removed(remove) => {
                 let key = (worker, event.storage_tier);
-                // Read first: most removals name full blocks of a rank with
-                // no tails, and must not take the write lock.
-                if !self.ranks.read().contains_key(&key) {
+                // Read first: most removals name full blocks only, and must
+                // not take the write lock.
+                let names_a_tail = self.ranks.read().get(&key).is_some_and(|rank| {
+                    remove
+                        .block_hashes
+                        .iter()
+                        .any(|hash| rank.edges.contains_key(hash))
+                });
+                if !names_a_tail {
                     return false;
                 }
                 let mut ranks = self.ranks.write();
@@ -229,7 +235,11 @@ impl PartialTailIndex {
         let mut windows: FxHashMap<(usize, u32), Vec<LocalBlockHash>> = FxHashMap::default();
         for &(_, _, _, start, unit, _) in &walks {
             windows.entry((start, unit)).or_insert_with(|| {
-                let end = tokens.len().min(start + block + options.lookahead());
+                // A tail is at most `block / unit - 1` units, so the window
+                // stops one unit short of the block (`unit < block` here).
+                let end = tokens
+                    .len()
+                    .min(start + block - unit as usize + options.lookahead());
                 compute_block_hash_for_seq(&tokens[start..end], unit, options)
             });
         }

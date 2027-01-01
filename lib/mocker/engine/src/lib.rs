@@ -716,6 +716,7 @@ impl MockerExecutionContext {
                                 idempotent_stores: false,
                                 recurrent_groups: None,
                                 hash_lookahead_tokens: None,
+                                partial_tails: false,
                                 recovery: None,
                             });
                             match KvEventPublisher::new_with_local_indexer(

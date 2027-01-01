@@ -759,6 +759,7 @@ async fn reconcile_owner(
                 video_token_id: intent.video_token_id,
                 engine_owned_mm_identity: intent.engine_owned_mm_identity,
                 mm_request_cache_scope: intent.mm_request_cache_scope,
+                partial_tails: intent.partial_tails,
                 ingress_protocol: intent.ingress_protocol,
             },
         })
@@ -1132,6 +1133,7 @@ mod tests {
             video_token_id: None,
             engine_owned_mm_identity: false,
             mm_request_cache_scope: false,
+            partial_tails: false,
             process_local_inventory: false,
             router_hint_source: Default::default(),
         }

@@ -532,6 +532,8 @@ impl WorkerConfig {
                 exclude_tools_when_tool_choice_none,
                 enable_local_indexer,
                 enable_kv_routing,
+                // Python vLLM publishes tails through its own `KvEventPublisher`.
+                kv_events_partial_tails: false,
                 metrics_labels,
                 disaggregation_mode: disaggregation_mode.into(),
                 health_check_payload,

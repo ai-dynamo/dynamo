@@ -192,6 +192,10 @@ pub struct WorkerConfig {
     /// Kill switch for KV-aware-routing publishers. When `false`, skip
     /// `engine.kv_event_sources()` and `SnapshotPublisher` setup.
     pub enable_kv_routing: bool,
+    /// Publish the engine's sub-block tail stores (vLLM
+    /// `--prefix-match-unit`) instead of dropping them. Only routers started
+    /// with `--kv-index-partial-tails` index them.
+    pub kv_events_partial_tails: bool,
     /// Per-endpoint Prometheus metric labels appended to every metric.
     /// Common labels: `("model", "<served-name>")`.
     pub metrics_labels: Vec<(String, String)>,
@@ -260,6 +264,7 @@ impl Default for WorkerConfig {
             exclude_tools_when_tool_choice_none: true,
             enable_local_indexer: true,
             enable_kv_routing: true,
+            kv_events_partial_tails: false,
             metrics_labels: Vec::new(),
             disaggregation_mode: DisaggregationMode::Aggregated,
             health_check_payload: None,
@@ -1035,6 +1040,7 @@ impl Worker {
             bindings.on_publisher_ready,
             kv_cache_block_size,
             enable_local_indexer,
+            self.config.kv_events_partial_tails,
             first_token_source,
         )
         .await?;

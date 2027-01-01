@@ -666,6 +666,12 @@ impl LocalKvIndexer {
     }
 
     async fn apply_event_by_tier(&self, event: &RouterEvent) -> Result<(), KvRouterError> {
+        // Sub-block tails are not indexed here, so a tree dump carries full
+        // blocks only. The event is still buffered, so a router that asks for
+        // a range replay gets the tail back.
+        if event.partial_tail_unit.is_some() {
+            return Ok(());
+        }
         // Checked before the checkpoint table takes a tagged event, so that
         // one whose domain does not resolve is counted and not dropped there.
         let targets_primary = match event.targets_primary() {
@@ -1025,6 +1031,32 @@ mod tests {
             .await
             .unwrap();
         assert!(overlap.scores.is_empty());
+    }
+
+    /// A worker that publishes sub-block tails keeps them in its replay
+    /// buffer only: no index takes a device tail as a full block.
+    #[tokio::test]
+    async fn partial_tail_stores_are_buffered_without_touching_any_index() {
+        let indexer = LocalKvIndexer::new(
+            CancellationToken::new(),
+            4,
+            Arc::new(KvIndexerMetrics::new_unregistered()),
+            16,
+        );
+        let tail = lower_tier_store_event(7, 0, 1, 900, 11, 101, StorageTier::Device)
+            .with_partial_tail_unit(std::num::NonZeroU32::new(2).unwrap());
+
+        indexer.apply_event_with_buffer(tail.clone()).await.unwrap();
+        let _ = indexer.flush().await;
+
+        assert_eq!(indexer.get_all_events_in_buffer(), vec![tail]);
+        assert!(indexer.lower_tier_indexers.lock().unwrap().is_empty());
+        let overlap = indexer
+            .find_matches(vec![LocalBlockHash(11)])
+            .await
+            .unwrap();
+        assert!(overlap.scores.is_empty());
+        assert!(indexer.dump_events().await.unwrap().is_empty());
     }
 
     #[tokio::test]

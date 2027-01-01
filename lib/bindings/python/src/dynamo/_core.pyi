@@ -1424,6 +1424,7 @@ class KvEventPublisher:
         recurrent_groups: Optional[List[int]] = None,
         mm_request_cache_scope: bool = False,
         hash_lookahead_tokens: Optional[int] = None,
+        partial_tails: bool = False,
     ) -> None:
         """
         Create a `KvEventPublisher` object.
@@ -1464,6 +1465,9 @@ class KvEventPublisher:
                 registered block hashes cover. KV events whose lookahead differs are
                 dropped with a warning, because the router cannot match them. When
                 None, nothing is checked.
+            partial_tails: Publish ZMQ stores smaller than kv_block_size (vLLM
+                --prefix-match-unit) as sub-block tails instead of dropping them.
+                Set only when the routers index tails (--kv-index-partial-tails).
         """
 
     def publish_stored(

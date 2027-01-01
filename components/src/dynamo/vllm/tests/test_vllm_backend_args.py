@@ -900,6 +900,21 @@ class TestEmbeddingWorkerProcesses:
             config._validate_embedding_worker_processes()
 
 
+def test_kv_events_partial_tails_is_opt_in(monkeypatch):
+    monkeypatch.delenv("DYN_KV_EVENTS_PARTIAL_TAILS", raising=False)
+    parser = argparse.ArgumentParser()
+    DynamoVllmArgGroup().add_arguments(parser)
+
+    assert parser.parse_args([]).kv_events_partial_tails is False
+    assert parser.parse_args(["--kv-events-partial-tails"]).kv_events_partial_tails
+    assert DynamoVllmConfig.kv_events_partial_tails is False
+
+    monkeypatch.setenv("DYN_KV_EVENTS_PARTIAL_TAILS", "true")
+    parser = argparse.ArgumentParser()
+    DynamoVllmArgGroup().add_arguments(parser)
+    assert parser.parse_args([]).kv_events_partial_tails is True
+
+
 class TestFreezeGcAfterInit:
     """--freeze-gc-after-init is opt-in and rejected where it cannot run."""
 

@@ -114,6 +114,12 @@ pub struct CommonArgs {
     /// Publish this worker's engine control/update routes on the RL request-plane endpoint.
     #[arg(long, default_value_t = false, env = "DYN_ENABLE_RL")]
     pub enable_rl: bool,
+
+    /// Publish KV stores smaller than the block size (vLLM
+    /// `--prefix-match-unit`) as sub-block tails instead of dropping them.
+    /// Set it only when the routers run with `--kv-index-partial-tails`.
+    #[arg(long, default_value_t = false, env = "DYN_KV_EVENTS_PARTIAL_TAILS")]
+    pub kv_events_partial_tails: bool,
 }
 
 impl CommonArgs {
@@ -137,6 +143,7 @@ impl CommonArgs {
             disaggregation_mode: self.disaggregation_mode,
             route_to_encoder: self.route_to_encoder,
             enable_rl: self.enable_rl,
+            kv_events_partial_tails: self.kv_events_partial_tails,
             ..Default::default()
         }
     }
@@ -228,6 +235,7 @@ mod tests {
                 "decode",
                 "--route-to-encoder",
                 "--enable-rl",
+                "--kv-events-partial-tails",
                 // Not mapped: the backend resolves it.
                 "--dyn-structural-tag",
             ])
@@ -251,6 +259,7 @@ mod tests {
         assert!(config.disaggregation_mode.is_decode());
         assert!(config.route_to_encoder);
         assert!(config.enable_rl);
+        assert!(config.kv_events_partial_tails);
         // Engine-reported settings are the backend's to fill in.
         assert!(config.model_name.is_empty());
         assert!(config.served_model_name.is_none());

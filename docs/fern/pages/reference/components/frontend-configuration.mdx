@@ -424,8 +424,9 @@ Configure scoring through [default policy parameters](../../developer-guide/know
   **Experimental.** Index the sub-block tail KV events that an engine publishes when its hash unit is
   smaller than the KV block size, such as vLLM with `--prefix-match-unit`. A prompt's matched tail
   tokens are added to that worker's cache-hit estimate at the tier's cache-hit weight; block counts
-  stay whole. It applies to the KV event streams the router subscribes to itself, and requires KV
-  events and a local indexer. See
+  stay whole. It requires KV events and a local indexer. Workers publish tails only when they are
+  started with `--kv-events-partial-tails`; without it, the router sees tails only from the engine
+  streams it subscribes to itself. See
   [Offloading Support Matrix](../../developer-guide/knowledge-base/modular-components/router/offloading-support-matrix.md#sub-block-tails).
 
   Environment variable: `DYN_KV_INDEX_PARTIAL_TAILS`

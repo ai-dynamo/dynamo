@@ -89,7 +89,7 @@ pub struct IndexerPolicy {
     /// TTL of the predict-on-route side indexer layered over an event-driven
     /// primary (`router_predicted_ttl_secs`). `None` disables it.
     pub side_ttl: Option<Duration>,
-    /// Index sub-block tail stores (`router_kv_index_partial_tails`).
+    /// Index sub-block tail stores (`kv_index_partial_tails`).
     pub partial_tails: bool,
 }
 

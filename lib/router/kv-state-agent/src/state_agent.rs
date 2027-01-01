@@ -111,6 +111,9 @@ pub struct KvStateAgentVllmSource {
     pub video_token_id: Option<u32>,
     pub engine_owned_mm_identity: bool,
     pub mm_request_cache_scope: bool,
+    /// Accept sub-block tail stores on the framework stream. KVCR stores
+    /// keep the block-size check: the router indexes worker-owned tails only.
+    pub partial_tails: bool,
     pub ingress_protocol: KvStateIngressProtocol,
 }
 
@@ -121,6 +124,13 @@ impl KvStateAgentVllmSource {
             .with_video_token_id(self.video_token_id)
             .with_engine_owned_mm_identity(self.engine_owned_mm_identity)
             .with_mm_request_cache_scope(self.mm_request_cache_scope)
+    }
+
+    /// The normalizer of the framework (worker-owned) stream, the only one
+    /// that may carry sub-block tails.
+    fn framework_normalizer(&self, kv_block_size: u32) -> ZmqEventNormalizer {
+        self.normalizer(kv_block_size)
+            .with_partial_tails(self.partial_tails)
     }
 }
 
@@ -1702,7 +1712,7 @@ async fn run_vllm_listener(task: VllmListenerTask<'_>) -> Result<()> {
         status,
         cancel,
     } = task;
-    let mut framework_normalizer = source.normalizer(kv_block_size);
+    let mut framework_normalizer = source.framework_normalizer(kv_block_size);
     let mut cache_owner_normalizer = source.normalizer(kv_block_size);
     loop {
         if !status
@@ -2109,6 +2119,55 @@ mod tests {
         }
     }
 
+    /// With the source's opt-in, a framework store of half a block is
+    /// published as a tagged tail. A KVCR store of that size still withdraws
+    /// the cache owner, because the router keeps worker-owned tails only.
+    #[test]
+    fn framework_tails_are_published_only_when_the_source_opts_in() {
+        let worker = WorkerWithDpRank::new(17, 0);
+        for partial_tails in [false, true] {
+            let source = KvStateAgentVllmSource {
+                endpoint: String::new(),
+                topic: String::new(),
+                image_token_id: None,
+                video_token_id: None,
+                engine_owned_mm_identity: false,
+                mm_request_cache_scope: false,
+                partial_tails,
+                ingress_protocol: KvStateIngressProtocol::VllmResidencyV1,
+            };
+            let normalized = normalize_raw_batch(
+                vec![
+                    raw_store(None, None, 101),
+                    raw_store(Some("CPU"), Some("kvcr"), 102),
+                ],
+                worker,
+                8,
+                source.ingress_protocol,
+                &mut source.framework_normalizer(8),
+                &mut source.normalizer(8),
+            );
+            assert_eq!(
+                normalized.cache_owner_fault,
+                Some("KVCR block size is incompatible")
+            );
+            let tails: Vec<_> = normalized
+                .events
+                .iter()
+                .filter_map(|event| event.placement.partial_tail_unit)
+                .collect();
+            if partial_tails {
+                assert_eq!(tails, [std::num::NonZeroU32::new(4).unwrap()]);
+                assert_eq!(
+                    normalized.events[0].placement.residency_domain,
+                    ResidencyDomain::Worker
+                );
+            } else {
+                assert!(tails.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn sglang_source_applies_mm_exclusion_to_framework_and_cache_owner() {
         let worker = WorkerWithDpRank::new(17, 0);
@@ -2122,6 +2181,7 @@ mod tests {
                 video_token_id: None,
                 engine_owned_mm_identity,
                 mm_request_cache_scope,
+                partial_tails: false,
                 ingress_protocol: KvStateIngressProtocol::SglangHiCacheV1,
             };
             let mut events = vec![
