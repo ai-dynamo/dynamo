@@ -1521,6 +1521,15 @@ class TestGenerateLocally:
             ),
             (
                 DisaggregationMode.DECODE,
+                2,
+                [([11], None, None), ([11, 0], "stop", 0)],
+                [11, 0],
+                "stop",
+                0,
+                "flat",
+            ),
+            (
+                DisaggregationMode.DECODE,
                 1,
                 [([11, 12], "stop", 12)],
                 [11],
@@ -1549,6 +1558,7 @@ class TestGenerateLocally:
             "decode-8",
             "aggregated-not-capped",
             "decode-2-stop-at-cap",
+            "decode-2-zero-stop-at-cap",
             "decode-1-missing-discarded-logprob",
             "decode-1-drain-extra-steps",
         ],
