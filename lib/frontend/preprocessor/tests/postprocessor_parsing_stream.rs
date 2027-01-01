@@ -512,6 +512,7 @@ fn mock_content_chunk(content: &str) -> NvCreateChatCompletionStreamResponse {
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        immediate_json: false,
     }
 }
 
@@ -560,6 +561,7 @@ fn mock_multi_choice_content_chunk(
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        immediate_json: false,
     }
 }
 
@@ -605,6 +607,7 @@ fn mock_reasoning_only_chunk(reasoning: &str) -> NvCreateChatCompletionStreamRes
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        immediate_json: false,
     }
 }
 
@@ -645,6 +648,7 @@ fn mock_final_chunk() -> NvCreateChatCompletionStreamResponse {
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        immediate_json: false,
     }
 }
 
@@ -677,6 +681,7 @@ fn mock_usage_only_chunk() -> NvCreateChatCompletionStreamResponse {
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        immediate_json: false,
     }
 }
 
@@ -722,6 +727,7 @@ fn mock_multi_choice_final_chunk(indices: &[u32]) -> NvCreateChatCompletionStrea
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        immediate_json: false,
     }
 }
 
@@ -3591,6 +3597,52 @@ async fn response_format_qwen3_json_reasoning_then_close_preserves_channels_at_e
 
         assert_eq!(reasoning, r#"{"plan":"check"}"#, "split {split}");
         assert_eq!(content, r#"{"answer":42}"#, "split {split}");
+    }
+}
+
+/// With a deferred worker, the existing Qwen3 parser owns the boundary.
+/// An unfinished thought that starts like a JSON answer is ambiguous at EOF.
+#[tokio::test]
+async fn deferred_qwen3_json_object_keeps_the_existing_boundary_policy() {
+    if test_utils::run_isolated(
+        concat!(
+            module_path!(),
+            "::deferred_qwen3_json_object_keeps_the_existing_boundary_policy"
+        ),
+        &[(env_llm::DYN_PARSER_VERSION, "2")],
+    ) {
+        return;
+    }
+    let preprocessor =
+        build_preprocessor_with_native_reasoning_gate(Some("qwen3"), None, Some(true));
+    let request = streaming_json_object_request(true);
+    for (raw, reasoning, answer) in [
+        (r#"plan</think>{"ok":true}"#, "plan", r#"{"ok":true}"#),
+        (
+            r#"{"plan":"check"}</think>{"ok":true}"#,
+            r#"{"plan":"check"}"#,
+            r#"{"ok":true}"#,
+        ),
+        (r#"{"plan":"check"#, "", r#"{"plan":"check"#),
+    ] {
+        let input = stream::iter(
+            [mock_content_chunk(raw), mock_final_chunk()]
+                .into_iter()
+                .map(Annotated::from_data),
+        );
+        let output = preprocessor
+            .postprocessor_parsing_stream(input, &request, true, false)
+            .unwrap();
+        let chunks: Vec<_> = output.collect().await;
+        assert!(
+            chunks
+                .iter()
+                .filter_map(|item| item.data.as_ref())
+                .all(|data| !data.immediate_json)
+        );
+        let out = drain_stream(stream::iter(chunks)).await;
+        assert_eq!(out.reasoning, reasoning, "{raw}");
+        assert_eq!(out.content, answer, "{raw}");
     }
 }
 

@@ -4022,9 +4022,12 @@ impl OpenAIPreprocessor {
         // tokens, and its parser completes a tool call only when it sees the marker.
         // Keep the model's matched stop token text visible to the parser (it is consumed
         // as control, never shown) while user stop strings and ids keep their normal
-        // trimming; not for a bare `response_format` document the engine's grammar owns
-        // in full (one the turn grammar does not hold inside the final channel).
-        if self.beam_route && !self.beam_output_is_bare_document(request) {
+        // trimming. The decoder owns bare documents and explicit bare guidance
+        // in full. No channel parser will consume their model stop marker.
+        if self.beam_route
+            && !self.beam_output_is_bare_document(request)
+            && !self.beam_output_is_bare_guidance(request)
+        {
             output_options.retain_model_stop_token_text = Some(true);
         }
         if output_options.skip_special_tokens.is_none() && self.parser_requires_special_tokens {
@@ -6113,6 +6116,16 @@ impl OpenAIPreprocessor {
         }
     }
 
+    /// Batch and trace collectors also parse text. Keep the selected worker's
+    /// decision with its deltas, including an unfinished document at a length stop.
+    fn immediate_json_answer(stream: ChatDeltaStream) -> ChatDeltaStream {
+        Box::pin(edit::edit_items(stream, |item| {
+            if let Some(data) = &mut item.data {
+                data.immediate_json = true;
+            }
+        }))
+    }
+
     /// Only the selected decoder can prove that JSON starts at token zero.
     /// Keep the normal parser when the guide or worker timing is unknown.
     fn parse_with_json_timing(
@@ -6336,7 +6349,7 @@ impl OpenAIPreprocessor {
                 // An immediate JSON answer can contain literal tool markers.
                 // Forced JSON calls still need extraction.
                 if immediate && !tool_json {
-                    return stream;
+                    return Self::immediate_json_answer(stream);
                 }
                 let prefill = if immediate {
                     dynamo_parsers_v2::UnifiedParserStartingState::Response.into()
@@ -6473,7 +6486,7 @@ impl OpenAIPreprocessor {
 
             // Keep usage accounting even when the answer bypasses tool parsing.
             if immediate && !tool_json {
-                return stream;
+                return Self::immediate_json_answer(stream);
             }
             match tool_processing_route {
                 ToolProcessingRoute::LegacyJail(effective_tool_call_parser) => {
@@ -7379,6 +7392,7 @@ impl OpenAIPreprocessor {
                     llm_metrics,
                     tool_call_completion: Vec::new(),
                     model_eos: Vec::new(),
+                    immediate_json: false,
                 }),
                 id: a.id,
                 event: a.event,
@@ -7532,6 +7546,7 @@ impl OpenAIPreprocessor {
                                 llm_metrics,
                                 tool_call_completion: Vec::new(),
                                 model_eos: Vec::new(),
+                                immediate_json: false,
                             }),
                             id: None,
                             event: None,
@@ -13532,6 +13547,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            immediate_json: false,
         })
     }
 
@@ -14436,9 +14452,9 @@ mod tests {
     }
 
     const HARMONY_CALL_TOKEN_ID: TokenIdType = 42;
-    const HARMONY_RETURN_TOKEN_ID: TokenIdType = 43;
+    pub(super) const HARMONY_RETURN_TOKEN_ID: TokenIdType = 43;
 
-    struct HiddenStopTokenizer;
+    pub(super) struct HiddenStopTokenizer;
 
     impl dynamo_tokenizers::traits::Encoder for HiddenStopTokenizer {
         fn encode(&self, input: &str) -> anyhow::Result<Encoding> {
@@ -14457,11 +14473,17 @@ mod tests {
     impl dynamo_tokenizers::traits::Decoder for HiddenStopTokenizer {
         fn decode(
             &self,
-            _token_ids: &[TokenIdType],
+            token_ids: &[TokenIdType],
             _skip_special_tokens: bool,
         ) -> anyhow::Result<dynamo_tokenizers::traits::DecodeResult> {
+            let text = match token_ids {
+                [1] => "{}",
+                [HARMONY_RETURN_TOKEN_ID] => "<|return|>",
+                [1, HARMONY_RETURN_TOKEN_ID] => "{}<|return|>",
+                _ => "",
+            };
             Ok(dynamo_tokenizers::traits::DecodeResult::Complete(
-                String::new(),
+                text.into(),
             ))
         }
     }
@@ -22919,6 +22941,11 @@ mod tests {
                         .await;
                     drop(sender);
 
+                    let marked = output
+                        .iter()
+                        .filter_map(|item| item.data.as_ref())
+                        .any(|data| data.immediate_json);
+                    assert_eq!(marked, immediate && guide.is_some(), "{details}");
                     let expected = if guide.is_some() { answer } else { "" };
                     let reasoning = if thought { "Wait." } else { "" };
                     assert_eq!(
@@ -23583,6 +23610,51 @@ mod beam_route_tests {
             .build()
             .unwrap();
         assert_eq!(output.output_options.retain_model_stop_token_text, None);
+    }
+
+    #[test]
+    fn beam_bare_json_trims_the_matched_return_token() {
+        use super::tests::{HARMONY_RETURN_TOKEN_ID, HiddenStopTokenizer};
+
+        let preprocessor = OpenAIPreprocessor::new(mock_card(Some("beam"))).unwrap();
+        let mut request = weather_request();
+        request.inner.tool_choice = Some(ChatCompletionToolChoiceOption::Auto);
+        request.common.guided_json = Some(serde_json::json!({"type":"object"}));
+        let output = preprocessor
+            .builder_with_lora(&request, None, None)
+            .unwrap()
+            .token_ids(vec![])
+            .build()
+            .unwrap();
+        assert_eq!(output.output_options.retain_model_stop_token_text, None);
+        for (no_stop_trim, expected) in [(false, "{}"), (true, "{}<|return|>")] {
+            let mut stops = output.stop_conditions.clone();
+            stops.stop_token_ids_hidden = Some(vec![HARMONY_RETURN_TOKEN_ID]);
+            let mut decoder = backend::Decoder::new(
+                dynamo_tokenizers::DecodeStream::new(Arc::new(HiddenStopTokenizer), &[], false),
+                stops,
+                false,
+                no_stop_trim,
+                output
+                    .output_options
+                    .retain_model_stop_token_text
+                    .unwrap_or_default(),
+                None,
+                None,
+            );
+            let mut text = decoder.process_token_ids(&[1]).unwrap().text.unwrap();
+            let end = decoder
+                .process_token_ids(&[HARMONY_RETURN_TOKEN_ID])
+                .unwrap();
+            assert!(matches!(
+                end.stop_trigger,
+                Some(backend::StopTrigger::HiddenStopTokenDetected(
+                    HARMONY_RETURN_TOKEN_ID
+                ))
+            ));
+            text.push_str(end.text.as_deref().unwrap_or_default());
+            assert_eq!(text, expected);
+        }
     }
 
     /// An explicit `guided_*` constraint without `response_format` makes Beam's output

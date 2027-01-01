@@ -379,6 +379,13 @@ and the engine version. Versions below are the ones Dynamo's images pin.
 | TensorRT-LLM sidecar (`dynamo-trtllm-sidecar`) | Off | Enable with `--dyn-structural-tag` or `DYN_STRUCTURAL_TAG=true`. |
 | LPX sidecar (`dynamo-lpx-sidecar`) | Off | The engine must advertise structural tags. For Hermes, use `--dyn-tool-call-parser hermes --dyn-structural-tag '{"scope":"always"}'`. Guidance starts at the first token. LPX rejects `reasoning_boundary=backend`. |
 
+For LPX, send a JSON object in `guided_json`. The frontend also sends
+the generated structural tag as an object. LPX rejects strings that
+contain serialized JSON. The engine must advertise the selected mode.
+LPX can use object mode for `{"type":"object"}`. Other schemas need
+JSON Schema support. For split serving, check both workers. Restart the
+sidecar after an engine capability change.
+
 The `vllm` and `sglang` chat processors apply the same scope and schema policy,
 with these differences:
 

@@ -111,14 +111,17 @@ through unchanged, even if automatic tools are available. A reasoning
 or tool marker inside a string is part of the answer. Keep reasoning
 usage accounting. Preserve a positive count from the engine.
 
-When collecting a JSON answer without a tool constraint, keep a complete
-JSON document as content. A field named `name` can be answer data. A
-standalone stream parser without a final guide must still extract native
-calls when tools are allowed.
+The collector keeps the immediate JSON decision for each choice.
+Preserve the exact content and finish reason, even for an unfinished
+document at the token limit. A field named `name` can be answer data.
+A standalone parser without a final guide must still extract native calls
+when tools are allowed.
 
 Keep normal parsing for a regex or structural tag. A forced tool name
-alone does not specify the guide. For unknown or deferred timing, keep
-the reasoning parser. A JSON object can be a private thought.
+alone does not specify the guide. With unknown or deferred timing, the
+configured parser still selects the reasoning boundary. For example,
+the Qwen3 parser can treat an unfinished thought that starts with a
+brace as a JSON answer if the stream ends before the closing marker.
 
 ## PRE.4 — `tool_choice` forcing guided JSON
 

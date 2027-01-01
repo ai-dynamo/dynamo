@@ -317,6 +317,11 @@ pub struct NvCreateChatCompletionStreamResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schema(ignore)]
     pub model_eos: Vec<u32>,
+    /// The selected decoder constrained these choices to a JSON answer from
+    /// token zero. The frontend must preserve the text even at a length stop.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub immediate_json: bool,
 }
 
 fn deserialize_prompt_logprobs<'de, D>(
@@ -391,6 +396,7 @@ pub fn scrub_synthetic_chunk_metadata(
     data.tool_call_completion.clear();
     data.message_boundary = None;
     data.model_eos.clear();
+    data.immediate_json = false;
     data.nvext = None;
     data.prompt_logprobs = None;
     Some(())
