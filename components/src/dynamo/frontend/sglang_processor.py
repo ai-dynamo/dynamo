@@ -1,4 +1,4 @@
-#  SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#  SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #  SPDX-License-Identifier: Apache-2.0
 
 #
@@ -71,6 +71,7 @@ from .utils import (
     as_error_envelope,
     extract_mm_urls,
     handle_engine_error,
+    immediate_json_answer,
     make_internal_error,
     nvext_extra_field_requested,
     parsed_finish_reason,
@@ -1191,6 +1192,12 @@ class SglangProcessor:
                     break
 
                 new_ids = engine_response["token_ids"]
+                if (
+                    first_chunk
+                    and new_ids
+                    and immediate_json_answer(dynamo_preproc, engine_response)
+                ):
+                    post.start_json_answer()
                 log_probs = (
                     engine_response.get("log_probs")
                     if logprobs_count is not None

@@ -510,6 +510,30 @@ fn engine_usage(prompt: u32, completion: u32, cached: Option<u32>) -> pb::Usage 
 }
 
 #[test]
+fn only_the_first_nonempty_json_delta_marks_the_answer_boundary() {
+    let mut request = request();
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(json!({"type":"object"})),
+        ..Default::default()
+    });
+    let mut state = ResponseState::new(&request, &discovered(AGG));
+    assert!(state.convert(token(&[], Some(0))).unwrap().is_none());
+    let first = state.convert(token(&[11], Some(0))).unwrap().unwrap();
+    assert_eq!(
+        first.extra_args.as_deref(),
+        Some(&json!({"immediate_json":true}))
+    );
+    assert!(
+        state
+            .convert(token(&[12], Some(0)))
+            .unwrap()
+            .unwrap()
+            .extra_args
+            .is_none()
+    );
+}
+
+#[test]
 fn tokens_stream_and_the_terminal_carries_authoritative_usage() {
     let mut state = ResponseState::new(&request(), &discovered(AGG));
     let output = state
@@ -517,6 +541,7 @@ fn tokens_stream_and_the_terminal_carries_authoritative_usage() {
         .expect("token")
         .expect("a delta");
     assert_eq!(output.token_ids, [11, 12]);
+    assert!(output.extra_args.is_none());
     assert_eq!(output.index, Some(0));
     assert!(output.finish_reason.is_none());
     assert!(

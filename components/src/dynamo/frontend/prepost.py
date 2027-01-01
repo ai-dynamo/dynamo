@@ -522,8 +522,6 @@ def _build_assistant_guided_decoding(
         # Legacy guided_* takes precedence over structured_outputs (prior
         # behavior), but as a single constraint.
         return legacy_guidance
-    if guided_decoding is not None:
-        guided_decoding.update(guided_decoding_modifiers(request_extra))
     return guided_decoding
 
 
@@ -1102,6 +1100,14 @@ async def preprocess_chat_request(
     """Render a validated chat request and select its engine guidance and parsers."""
     validated_request = _validate_chat_completion_request(request)
     assistant_guided_decoding = _build_assistant_guided_decoding(validated_request)
+    # Parser adjustments can replace the request's guide. Choose the reasoning
+    # boundary and tool format before attaching worker options.
+    modifiers = guided_decoding_modifiers(validated_request.model_extra or {})
+    if assistant_guided_decoding and "whitespace_pattern" in assistant_guided_decoding:
+        pattern = assistant_guided_decoding["whitespace_pattern"]
+        if modifiers.setdefault("whitespace_pattern", pattern) != pattern:
+            raise InvalidArgument("Conflicting guided whitespace patterns.")
+
     client_structured_guidance = deepcopy(
         _guided_decoding_from_structured_outputs(
             validated_request.extract_structured_outputs()
@@ -1358,6 +1364,9 @@ async def preprocess_chat_request(
         and isinstance(tool_guided_decoding, dict)
         and ("json" in tool_guided_decoding or "regex" in tool_guided_decoding)
     )
+
+    if assistant_guided_decoding is not None and guided_decoding is not None:
+        guided_decoding.update(modifiers)
 
     return PreprocessResult(
         request_for_sampling=request_for_sampling,
@@ -1689,6 +1698,21 @@ class StreamingPostProcessor:
         if self.reasoning_parser is None:
             return 0
         return self.reasoning_parser.count_reasoning_tokens(self._reasoning_token_ids)
+
+    def start_json_answer(self) -> None:
+        """An immediate worker grammar owns the answer from the first token."""
+        if self._uses_dynamo_json_tool_call_fallback or _is_forced_tool_choice(
+            self.request_for_sampling.tool_choice
+        ):
+            return
+        self.reasoning_parser = None
+        self.reasoning_is_done = True
+        self._suppress_reasoning_output = False
+        self.tool_parser = None
+        self._fast_plain_text = True
+        self._empty_thought_pending = False
+        if self._marker_strip_re is not None:
+            self._structured_json = _StructuredJsonDocument()
 
     def _decode_dynamo_json_fallback_tool_calls(
         self, text: str

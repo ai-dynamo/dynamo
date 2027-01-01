@@ -1036,8 +1036,6 @@ def preprocess_chat_request(
             force_reasoning = glm_open
 
     response_format_guided_decoding = build_response_format_guided_decoding(request)
-    if response_format_guided_decoding is not None:
-        response_format_guided_decoding.update(guided_decoding_modifiers(request))
     tool_call_guided_decoding = build_tool_call_guided_decoding(
         request,
         tool_call_parser_name=tool_call_parser_name,
@@ -1091,6 +1089,12 @@ def preprocess_chat_request(
         or tool_call_guided_decoding
     )
 
+    # Compare only constraints above. The selected worker validates modifiers.
+    if guided_decoding is not None and (
+        legacy_guidance or response_format_guided_decoding
+    ):
+        guided_decoding.update(guided_decoding_modifiers(request))
+
     # Match the parser to the installed format, including forced-choice fallback.
     tool_call_parser, reasoning_parser = create_parsers(
         request,
@@ -1115,7 +1119,7 @@ def preprocess_chat_request(
         positional_tool_history=positional_tool_history,
         named_zero_arg_tool=(
             named_closed_zero_arg_tool(request, sglang_tools=sglang_tools)
-            if guided_decoding == {"regex": r"\{\}"}
+            if (guided_decoding or {}).get("regex") == r"\{\}"
             else None
         ),
     )
@@ -1380,6 +1384,23 @@ class SglangStreamingPostProcessor:
             and not isinstance(tool_call_parser, JsonArrayParser)
             else None
         )
+
+    def start_json_answer(self) -> None:
+        """The worker started a JSON document even though the prompt opened a thought."""
+        if (
+            self._is_json_array_parser
+            or self._named_tool
+            or (
+                self.reasoning_parser is not None
+                and isinstance(self.reasoning_parser.detector, GptOssDetector)
+            )
+        ):
+            return
+        self._recipe_parser = None
+        self._glm_output = None
+        self.reasoning_parser = None
+        self.tool_call_parser = None
+        self._fast_plain_text = True
 
     def _strip_matched_stop_token_ids(
         self, token_ids: list[int], stop_reason: Any

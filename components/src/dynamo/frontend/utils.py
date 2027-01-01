@@ -57,7 +57,7 @@ def guided_decoding_modifiers(request: dict[str, Any]) -> dict[str, Any]:
 
 
 def legacy_guided_decoding(request: dict[str, Any]) -> dict[str, Any] | None:
-    """Convert one legacy guided-decoding constraint and its modifiers to a dict."""
+    """Return the constraint alone so parser selection can compare guides."""
     validate_legacy_guided_decoding_constraints(request)
     choice = request.get("guided_choice")
     for key, value in (
@@ -67,8 +67,19 @@ def legacy_guided_decoding(request: dict[str, Any]) -> dict[str, Any] | None:
         ("choice", choice or None),
     ):
         if value is not None:
-            return {key: value, **guided_decoding_modifiers(request)}
+            return {key: value}
     return None
+
+
+def immediate_json_answer(preproc: dict[str, Any], response: dict[str, Any]) -> bool:
+    """Check the selected worker's first token. Model cards can describe other workers."""
+    extra = response.get("extra_args")
+    return (
+        isinstance(extra, dict)
+        and extra.get("immediate_json") is True
+        and "json"
+        in ((preproc.get("sampling_options") or {}).get("guided_decoding") or {})
+    )
 
 
 def read_jinja_chat_template(

@@ -2028,18 +2028,26 @@ def test_structured_response_respects_legacy_constraint_precedence(
 @pytest.mark.core
 @pytest.mark.timeout(60)
 @pytest.mark.parametrize(
-    ("use_pool", "thinking", "separate_reasoning", "legacy_regex"),
+    ("use_pool", "thinking", "separate_reasoning", "legacy_regex", "immediate"),
     [
-        pytest.param(False, False, True, False, id="inline-json"),
-        pytest.param(True, False, True, False, id="pool-json"),
-        pytest.param(False, True, True, False, id="inline-reasoning"),
-        pytest.param(True, True, True, False, id="pool-reasoning"),
-        pytest.param(False, True, False, False, id="separation-disabled"),
-        pytest.param(False, True, True, True, id="legacy-regex"),
+        pytest.param(False, False, True, False, False, id="inline-json"),
+        pytest.param(True, False, True, False, False, id="pool-json"),
+        pytest.param(False, True, True, False, False, id="inline-reasoning"),
+        pytest.param(True, True, True, False, False, id="pool-reasoning"),
+        pytest.param(False, True, False, False, False, id="separation-disabled"),
+        pytest.param(False, True, True, True, False, id="legacy-regex"),
+        pytest.param(False, True, True, False, True, id="inline-immediate"),
+        pytest.param(True, True, True, False, True, id="pool-immediate"),
     ],
 )
 def test_structured_response_content_and_reasoning_gate(
-    tokenizer, monkeypatch, use_pool, thinking, separate_reasoning, legacy_regex
+    tokenizer,
+    monkeypatch,
+    use_pool,
+    thinking,
+    separate_reasoning,
+    legacy_regex,
+    immediate,
 ):
     response_format = {
         "type": "json_schema",
@@ -2061,10 +2069,14 @@ def test_structured_response_content_and_reasoning_gate(
         "separate_reasoning": separate_reasoning,
         "logprobs": True,
     }
+    if immediate:
+        request.pop("tools")
+        request["stream"] = True
+        request["response_format"] = {"type": "json_object"}
     if legacy_regex:
         request["guided_regex"] = ".*"
     answer = '{"answer":42}'
-    if not thinking:
+    if not thinking or immediate:
         # Parser markers inside JSON strings are data, including special tokens.
         answer = json.dumps(
             {
@@ -2072,14 +2084,16 @@ def test_structured_response_content_and_reasoning_gate(
                 "literal": "<think>x</think><tool_call>x</tool_call><|im_end|>",
             }
         )
-    text = f"<think>Plan.</think>{answer}" if thinking else answer
+    text = f"<think>Plan.</think>{answer}" if thinking and not immediate else answer
     token_ids = tokenizer.encode(text, add_special_tokens=False)
     batches = [token_ids[offset : offset + 3] for offset in range(0, len(token_ids), 3)]
+    items = [
+        {"token_ids": batch, "log_probs": [-0.25] * len(batch)} for batch in batches
+    ]
+    if immediate:
+        items[0]["extra_args"] = {"immediate_json": True}
     routed_engine = FakeRoutedEngine(
-        items=[
-            {"token_ids": batch, "log_probs": [-0.25] * len(batch)} for batch in batches
-        ]
-        + [{"token_ids": [tokenizer.eos_token_id], "finish_reason": "stop"}]
+        items=items + [{"token_ids": [tokenizer.eos_token_id], "finish_reason": "stop"}]
     )
 
     class InlinePreprocessPool:
@@ -2122,7 +2136,7 @@ def test_structured_response_content_and_reasoning_gate(
         answer if separate_reasoning else text
     )
     assert "".join(delta.get("reasoning_content", "") for delta in deltas) == (
-        "Plan." if thinking and separate_reasoning else ""
+        "Plan." if thinking and separate_reasoning and not immediate else ""
     )
     assert not any(delta.get("tool_calls") for delta in deltas)
     assert choices[-1]["finish_reason"] == "stop"
@@ -2138,7 +2152,11 @@ def test_structured_response_content_and_reasoning_gate(
     assert routed_engine.requests[0]["require_reasoning"] is (
         thinking and not legacy_regex
     )
-    if legacy_regex:
+    if immediate:
+        assert routed_engine.requests[0]["sampling_options"]["guided_decoding"] == {
+            "json": {"type": "object"}
+        }
+    elif legacy_regex:
         assert routed_engine.requests[0]["sampling_options"]["guided_decoding"] == {
             "regex": ".*"
         }
@@ -3870,7 +3888,13 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
                 reasoning_parser_name=None,
             )
 
-    def test_legacy_guided_constraint_matching_forced_tool_is_allowed(self, tokenizer):
+    @pytest.mark.parametrize(
+        "modifiers, expected",
+        [({}, {}), ({"guided_decoding_backend": ""}, {"backend": ""})],
+    )
+    def test_legacy_guided_constraint_matching_forced_tool_is_allowed(
+        self, tokenizer, modifiers, expected
+    ):
         """An explicit constraint identical to the generated one displaces nothing.
 
         A named zero-argument tool builds {"regex": r"\\{\\}"}, and a caller may send
@@ -3900,6 +3924,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
                     "type": "function",
                     "function": {"name": "get_server_time"},
                 },
+                **modifiers,
                 "guided_regex": r"\{\}",
             },
             tokenizer=tokenizer,
@@ -3907,7 +3932,7 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
             reasoning_parser_name=None,
         )
 
-        assert result.guided_decoding == {"regex": r"\{\}"}
+        assert result.guided_decoding == {"regex": r"\{\}", **expected}
         assert result.named_zero_arg_tool == "get_server_time"
 
     @pytest.mark.parametrize(

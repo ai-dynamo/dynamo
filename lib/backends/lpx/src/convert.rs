@@ -395,6 +395,7 @@ pub(crate) struct ResponseState {
     /// transferred blocks, a different quantity reported under the same name.
     handoff_cached_tokens: Option<Option<u32>>,
     kept_stops: KeptStops,
+    immediate_json: bool,
 }
 
 /// The matched stop tokens the frontend decodes: a visible one, such as
@@ -443,6 +444,12 @@ impl ResponseState {
                     .and_then(|details| details.cached_tokens)
             }),
             kept_stops: KeptStops::new(request),
+            // LPX accepts only bare JSON objects and starts them at token zero.
+            immediate_json: request
+                .sampling_options
+                .guided_decoding
+                .as_ref()
+                .is_some_and(|guide| guide.json.is_some()),
         }
     }
 
@@ -497,11 +504,16 @@ impl ResponseState {
         if token_ids.is_empty() {
             return Ok(None);
         }
+        // Python response processors do not have the selected worker's
+        // runtime config. Report the boundary once, with the first token.
+        let extra_args = (self.immediate_json && self.completion_tokens == 0)
+            .then(|| Box::new(serde_json::json!({"immediate_json": true})));
         self.completion_tokens = self
             .completion_tokens
             .saturating_add(token_ids.len() as u32);
         Ok(Some(LLMEngineOutput {
             token_ids,
+            extra_args,
             index: Some(0),
             ..Default::default()
         }))
