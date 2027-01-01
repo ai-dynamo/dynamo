@@ -1025,6 +1025,9 @@ class SglangProcessor:
         post_proc_total_ms = 0.0
         stream_interval = self.stream_interval
         prompt_logprobs = PromptLogprobsAccumulator(request)
+        # The worker uploads before it sends its last frame, and not at all if its
+        # stream is closed first.
+        uploads_metadata = bool((request.get("nvext") or {}).get("metadata_upload"))
         min_tokens_stop = _MinTokensStop(request, self.eos_token_ids)
         logprobs_count = _request_logprobs_count(request)
         include_completion_ids = nvext_extra_field_requested(
@@ -1234,14 +1237,17 @@ class SglangProcessor:
                     raw_finish_reason == "cancelled"
                     or raw_finish_reason.startswith("abort")
                 )
-                backend_finished = raw_finish_reason is not None
                 prompt_logprobs.update(engine_response)
+                # A choice that ends here still waits for what the worker owes.
+                awaits_worker = raw_finish_reason is None and (
+                    prompt_logprobs.needs_payload or uploads_metadata
+                )
                 if pending_terminal is not None:
                     # The held step ends the choice, so the worker's late reports
                     # go on it.
                     _merge_engine_report(pending_terminal, engine_response)
                     _cap_reasoning_tokens(pending_terminal, reported_tokens)
-                    if prompt_logprobs.needs_payload and not backend_finished:
+                    if awaits_worker:
                         continue
                     yield pending_terminal
                     pending_terminal = None
@@ -1295,11 +1301,7 @@ class SglangProcessor:
                             # so its report goes on the choice's last step.
                             _merge_engine_report(step, engine_response)
                             _cap_reasoning_tokens(step, reported_tokens)
-                        if (
-                            post.locally_finished
-                            and prompt_logprobs.needs_payload
-                            and not backend_finished
-                        ):
+                        if post.locally_finished and awaits_worker:
                             pending_terminal = step
                             continue
                         yield step
@@ -1336,11 +1338,7 @@ class SglangProcessor:
                     for prefix in prefixes:
                         yield prefix
                     locally_finished = post.locally_finished or token_stop is not None
-                    if (
-                        locally_finished
-                        and prompt_logprobs.needs_payload
-                        and not backend_finished
-                    ):
+                    if locally_finished and awaits_worker:
                         # Preserve terminal metadata without emitting post-stop text.
                         pending_terminal = step
                         continue
