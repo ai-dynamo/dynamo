@@ -22,7 +22,7 @@ use crate::TieredMatchDetails;
 use crate::lower_tier_indexers::lower_tier_query_order;
 use crate::prelude::{
     BlockHashOptions, ExternalSequenceBlockHash, KvCacheEventData, KvCacheStoredBlockData,
-    LocalBlockHash, RouterEvent, StorageTier, WorkerId, WorkerWithDpRank,
+    LocalBlockHash, ResidencyDomain, RouterEvent, StorageTier, WorkerId, WorkerWithDpRank,
     compute_block_hash_for_seq,
 };
 
@@ -130,11 +130,17 @@ impl PartialTailIndex {
     /// source drops all of that rank's tails. Tails are only stored for
     /// worker-owned events, so a cache-owner clear has none to drop.
     pub fn apply_event(&self, event: &RouterEvent) -> TailDisposition {
+        let worker_owned = event.resolved_residency_domain() == Ok(ResidencyDomain::Worker);
+        if !worker_owned {
+            return if event.partial_tail_unit.is_some() {
+                TailDisposition::Consumed
+            } else {
+                TailDisposition::Continue
+            };
+        }
         let worker = WorkerWithDpRank::new(event.worker_id, event.event.dp_rank);
         if let Some(unit) = event.partial_tail_unit {
-            if let KvCacheEventData::Stored(store) = &event.event.data
-                && event.state_source.is_none()
-            {
+            if let KvCacheEventData::Stored(store) = &event.event.data {
                 self.ranks
                     .write()
                     .entry((worker, event.storage_tier))
@@ -165,10 +171,10 @@ impl PartialTailIndex {
                     }
                 }
             }
-            KvCacheEventData::Cleared if event.state_source.is_none() => {
+            KvCacheEventData::Cleared => {
                 self.remove_rank(worker);
             }
-            KvCacheEventData::Stored(_) | KvCacheEventData::Cleared => {}
+            KvCacheEventData::Stored(_) => {}
         }
         TailDisposition::Continue
     }
@@ -583,8 +589,24 @@ mod tests {
         ));
         assert_eq!(credited(&index, all.clone(), &tokens).len(), 4);
 
+        // A state-agent stream still owns Worker-domain tails.
+        let tail = tail_store(A, Some(11), &tokens[10..12], &[12]).with_state_source(owner);
+        index.apply_event(&tail);
+        assert_eq!(
+            credited(&index, all.clone(), &tokens)[&(A, StorageTier::Device)],
+            4
+        );
+
+        let mut owner_remove = remove(A, &[41]);
+        owner_remove.residency_domain =
+            crate::prelude::WireResidencyDomain::explicit(ResidencyDomain::CacheOwner);
+        owner_remove.storage_tier = StorageTier::HostPinned;
+        owner_remove.state_source = Some(owner);
+        index.apply_event(&owner_remove);
+        assert_eq!(credited(&index, all.clone(), &tokens).len(), 4);
+
         // A rank's clear drops every tier of that rank only.
-        index.apply_event(&clear(A));
+        index.apply_event(&clear(A).with_state_source(owner));
         let credit = credited(&index, all.clone(), &tokens);
         assert_eq!(credit.len(), 2);
         assert!(credit.contains_key(&(a1, StorageTier::Device)));
@@ -652,6 +674,45 @@ mod tests {
             .map(|(worker, blocks)| (*worker, *blocks))
             .collect();
         (scores, tiered.partial_tail_tokens)
+    }
+
+    #[tokio::test]
+    async fn peer_snapshot_preserves_partial_tail_credit() {
+        let tokens = prompt();
+        let short = [20, 21, 22, 23, 24];
+        for num_threads in [1, 2] {
+            let make_indexer = || {
+                create_indexer_with_policy(
+                    BLOCK,
+                    num_threads,
+                    Arc::new(KvIndexerMetrics::new_unregistered()),
+                    &IndexerPolicy {
+                        partial_tails: true,
+                        ..IndexerPolicy::event_driven()
+                    },
+                )
+            };
+            let original = make_indexer();
+            for event in [
+                full_store(A, None, &tokens[..8], 100),
+                tail_store(A, Some(100), &tokens[8..14], &[11, 12, 13]),
+                in_tier(
+                    tail_store(B, None, &short[..4], &[31, 32]),
+                    StorageTier::HostPinned,
+                ),
+            ] {
+                original.apply_event_routed(event).await.unwrap();
+            }
+            let recovered = make_indexer();
+            for event in original.dump_events().await.unwrap() {
+                recovered.apply_event_routed(event).await.unwrap();
+            }
+            for probe in [&tokens[..], &short[..]] {
+                let before = tail_tokens(&original, probe).await;
+                assert!(!before.1.is_empty());
+                assert_eq!(tail_tokens(&recovered, probe).await, before);
+            }
+        }
     }
 
     /// A recorded event stream of full blocks, root and chained tails,

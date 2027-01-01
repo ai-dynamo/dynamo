@@ -1057,7 +1057,6 @@ mod tests {
         assert!(overlap.scores.is_empty());
     }
 
-    /// Recovery includes tails without treating them as full-block matches.
     #[tokio::test]
     async fn partial_tail_stores_survive_recovery_without_full_block_matches() {
         let indexer = LocalKvIndexer::new(

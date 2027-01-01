@@ -657,7 +657,6 @@ impl Indexer {
         Ok(())
     }
 
-    /// The sub-block tail index, when this partition indexes partial tails.
     fn partial_tails(&self) -> Option<&PartialTailIndex> {
         match self {
             Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
@@ -1436,6 +1435,9 @@ impl Indexer {
             // As each index's dump does, this one holds what the lanes had
             // queued when it was asked for.
             lower_tier.checkpoint_lanes().flush().await?;
+            if let Some(tails) = lower_tier.partial_tails() {
+                out.extend(tails.dump_events());
+            }
             out.extend(lower_tier.group_residency().dump_events());
         }
         Ok(out)
