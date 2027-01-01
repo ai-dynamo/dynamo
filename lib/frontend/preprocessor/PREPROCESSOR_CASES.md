@@ -104,11 +104,15 @@ can seed `<think>` after a merged tool result; see
 
 ### JSON answers with an open reasoning prompt
 
-For a JSON response format or a top-level `guided_json` without a tool
-envelope, use the selected decode worker's grammar timing. When JSON must
-start at the first token, pass the answer through unchanged. A reasoning
-marker inside a string is part of the answer. For unknown or deferred
-timing, keep the reasoning parser. A JSON object can be a private thought.
+Use the final guide and the selected decode worker's grammar timing.
+If a JSON guide starts at the first token, skip reasoning parsing. For a
+forced JSON call, keep tool extraction. For a JSON answer, pass the text
+through unchanged, even if automatic tools are available. A reasoning
+or tool marker inside a string is part of the answer.
+
+Keep normal parsing for a regex or structural tag. A forced tool name
+alone does not specify the guide. For unknown or deferred timing, keep
+the reasoning parser. A JSON object can be a private thought.
 
 ## PRE.4 — `tool_choice` forcing guided JSON
 

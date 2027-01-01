@@ -2302,14 +2302,31 @@ type ChatDeltaStream =
     futures::stream::BoxStream<'static, Annotated<NvCreateChatCompletionStreamResponse>>;
 
 struct ResponseGrammarContext {
+    // A forced tool label can also describe a regex or a native envelope.
+    json: bool,
     require_reasoning: bool,
     tracker: Option<Arc<RequestTracker>>,
+}
+
+impl ResponseGrammarContext {
+    fn from_request(request: &PreprocessedRequest, tracker: Option<Arc<RequestTracker>>) -> Self {
+        Self {
+            json: request
+                .sampling_options
+                .guided_decoding
+                .as_ref()
+                .is_some_and(|guide| guide.json.is_some() && guide.structural_tag.is_none()),
+            require_reasoning: request.require_reasoning,
+            tracker,
+        }
+    }
 }
 
 impl Default for ResponseGrammarContext {
     fn default() -> Self {
         // Without a preprocessed request, a conditional gate may still be active.
         Self {
+            json: false,
             require_reasoning: true,
             tracker: None,
         }
@@ -6096,18 +6113,23 @@ impl OpenAIPreprocessor {
         }
     }
 
-    /// Only the selected decoder can prove that the first token belongs to
-    /// the answer. In all other cases keep the configured reasoning parser.
-    fn parse_unless_immediate_json(
+    /// Only the selected decoder can prove that JSON starts at token zero.
+    /// Keep the normal parser when the guide or worker timing is unknown.
+    fn parse_with_json_timing(
         &self,
         stream: ChatDeltaStream,
         grammar_context: ResponseGrammarContext,
-        parse: impl FnOnce(ChatDeltaStream) -> ChatDeltaStream + Send + 'static,
+        tool_json: bool,
+        parse: impl FnOnce(ChatDeltaStream, bool) -> ChatDeltaStream + Send + 'static,
     ) -> ChatDeltaStream {
         let ResponseGrammarContext {
+            json,
             require_reasoning,
             tracker,
         } = grammar_context;
+        if !json {
+            return parse(stream, false);
+        }
         let runtime_configs = self.runtime_configs.clone();
         // Only in-process, single-engine constructors have no worker watch.
         let static_immediate = runtime_configs.is_none()
@@ -6142,7 +6164,9 @@ impl OpenAIPreprocessor {
                     .unwrap_or(false)
             });
             let stream: ChatDeltaStream = Box::pin(stream::iter(first).chain(stream));
-            let mut parsed = if immediate { stream } else { parse(stream) };
+            // An immediate JSON answer can contain literal tool markers.
+            // A forced JSON call still needs extraction, even with an open thought.
+            let mut parsed = if immediate && !tool_json { stream } else { parse(stream, immediate) };
             while let Some(chunk) = parsed.next().await {
                 let terminal_error = chunk.is_error();
                 yield chunk;
@@ -6175,6 +6199,13 @@ impl OpenAIPreprocessor {
             uses_tool_call_structural_tag,
         )?;
         let tool_processing_route = self.tool_processing_route(request, &guided_tool_constraint)?;
+        // Standalone callers do not have the final tool grammar. Only an explicit
+        // answer format outside a tool envelope can establish bare JSON here.
+        let json =
+            matches!(
+                guided_tool_constraint,
+                dynamo_frontend_protocols::openai::GuidedToolConstraint::None
+            ) && Self::has_json_answer(request, Self::has_structured_response_format(request));
         self.postprocessor_parsing_stream_with_constraint(
             stream,
             request,
@@ -6182,8 +6213,8 @@ impl OpenAIPreprocessor {
             guided_tool_constraint,
             tool_processing_route,
             ResponseGrammarContext {
-                require_reasoning: true,
-                tracker: None,
+                json,
+                ..Default::default()
             },
         )
     }
@@ -6219,8 +6250,9 @@ impl OpenAIPreprocessor {
         // is handed to whichever path runs. Reading it again at either site would be a
         // second predicate that can drift; a site with no read at all makes the lever
         // silently inert for every request routed through it.
+        let tool_json = guided_tool_constraint.installs_guided_json();
         let guided_tool_streaming = Self::guided_tool_streaming_release(
-            guided_tool_constraint.installs_guided_json(),
+            tool_json,
             env_is_falsey(env_llm::DYN_ENABLE_GUIDED_TOOL_STREAMING),
         );
 
@@ -6234,13 +6266,6 @@ impl OpenAIPreprocessor {
         let is_structured_response = Self::has_structured_response_format(request);
         let json_answer = Self::has_json_answer(request, is_structured_response);
         let tool_call_parsing_enabled = Self::tool_call_parsing_enabled(request);
-        // Native tools can also use JSON. Their envelopes still need parsing.
-        let bare_json = json_answer
-            && !tool_call_parsing_enabled
-            && matches!(
-                guided_tool_constraint,
-                dynamo_frontend_protocols::openai::GuidedToolConstraint::None
-            );
         let reasoning_parser = self.runtime_config.reasoning_parser.as_deref();
         let is_minimax_m3_explicit_guided_output =
             Self::is_minimax_m3_family(reasoning_parser, self.tool_call_parser.as_deref())
@@ -6309,7 +6334,12 @@ impl OpenAIPreprocessor {
             );
             let family = *family;
 
-            let parse = move |stream: ChatDeltaStream| -> ChatDeltaStream {
+            let parse = move |stream: ChatDeltaStream, immediate: bool| -> ChatDeltaStream {
+                let prefill = if immediate {
+                    dynamo_parsers_v2::UnifiedParserStartingState::Response.into()
+                } else {
+                    prefill
+                };
                 Box::pin(unified_parser::apply_stream_with_policy(
                     stream,
                     tool_definitions,
@@ -6320,11 +6350,8 @@ impl OpenAIPreprocessor {
                     policy,
                 ))
             };
-            let unified = if bare_json {
-                self.parse_unless_immediate_json(Box::pin(stream), grammar_context, parse)
-            } else {
-                parse(Box::pin(stream))
-            };
+            let unified =
+                self.parse_with_json_timing(Box::pin(stream), grammar_context, tool_json, parse);
             return Ok(Self::apply_unified_response_policies(
                 unified,
                 tool_call_parsing_enabled,
@@ -6390,15 +6417,21 @@ impl OpenAIPreprocessor {
         // terminal chunk, or at end of stream without one; see
         // `finalize_parser_at_finish`). Same predicate the aggregator uses, so
         // the streaming and non-streaming paths cannot disagree.
-        let stream: ChatDeltaStream = Box::pin(stream);
-        let stream = if let Some(parser) = self
+        let parser = self
             .runtime_config
             .reasoning_parser
-            .as_ref()
-            .filter(|_| should_parse_reasoning)
-        {
-            let parser = parser.clone();
-            let parse = move |stream: ChatDeltaStream| -> ChatDeltaStream {
+            .clone()
+            .filter(|_| should_parse_reasoning);
+        let hold_usage = defer_reasoning_for_nonempty_content
+            || should_strip_disabled_reasoning_start
+            || (should_parse_reasoning && Self::is_minimax_m3_reasoning_parser(reasoning_parser));
+        let tool_definitions = crate::tool_choice::effective_tool_definitions(request)?;
+        let tool_definitions = (!tool_definitions.is_empty()).then_some(tool_definitions);
+        let tool_choice = request.inner.tool_choice.clone();
+        let parse = move |stream: ChatDeltaStream, immediate: bool| -> ChatDeltaStream {
+            let stream: ChatDeltaStream = if immediate {
+                stream
+            } else if let Some(parser) = parser {
                 let stream: ChatDeltaStream =
                     if let Some(start_token) = guided_reasoning_start_token {
                         Box::pin(Self::strip_leading_reasoning_start_from_stream(
@@ -6415,63 +6448,51 @@ impl OpenAIPreprocessor {
                     bypass_reasoning_for_bare_guided_json,
                     defer_reasoning_for_nonempty_content,
                 ))
-            };
-            if bare_json && matches!(tool_processing_route, ToolProcessingRoute::PassThrough) {
-                self.parse_unless_immediate_json(stream, grammar_context, parse)
-            } else {
-                parse(stream)
-            }
-        } else if let Some(start_token) = disabled_reasoning_start {
-            Box::pin(Self::strip_leading_reasoning_start_from_stream(
-                stream,
-                start_token,
-            ))
-        } else {
-            stream
-        };
-        // A MiniMax M3 parser can also release held text in an end-of-stream
-        // chunk (see `finalize_parser_at_finish`), so its usage is held too.
-        let stream: Pin<Box<dyn Stream<Item = _> + Send>> = if defer_reasoning_for_nonempty_content
-            || should_strip_disabled_reasoning_start
-            || (should_parse_reasoning && Self::is_minimax_m3_reasoning_parser(reasoning_parser))
-        {
-            Box::pin(Self::hold_usage_until_stream_end(stream))
-        } else {
-            stream
-        };
-        let stream: Pin<Box<dyn Stream<Item = _> + Send>> = if should_parse_reasoning {
-            Box::pin(annotate_reasoning_usage(stream))
-        } else {
-            stream
-        };
-
-        // Convert OpenAI tools to parser ToolDefinition format before applying jail
-        let tool_definitions = crate::tool_choice::effective_tool_definitions(request)?;
-        let tool_definitions = (!tool_definitions.is_empty()).then_some(tool_definitions);
-
-        let transformed_stream: Pin<Box<dyn Stream<Item = _> + Send>> = match tool_processing_route
-        {
-            ToolProcessingRoute::LegacyJail(effective_tool_call_parser) => {
-                // A forced tool_choice installed a JSON grammar, so the jail may release
-                // calls as they arrive instead of buffering to the closing brace. The
-                // jail keeps its own native fallback, so a backend that ignores the
-                // grammar (MiniMax M2 emits XML under `required`) still parses normally.
-                // Same request-scoped decision the unified path above was given.
-                Box::pin(Self::apply_tool_calling_jail(
-                    effective_tool_call_parser,
-                    request.inner.tool_choice.clone(),
-                    tool_definitions,
-                    uses_tool_call_structural_tag,
-                    guided_tool_streaming,
+            } else if let Some(start_token) = disabled_reasoning_start {
+                Box::pin(Self::strip_leading_reasoning_start_from_stream(
                     stream,
+                    start_token,
                 ))
-            }
-            ToolProcessingRoute::PassThrough => stream,
-            ToolProcessingRoute::Unified(_) => {
-                unreachable!("unified routes return before legacy response processing")
+            } else {
+                stream
+            };
+            // A MiniMax M3 parser can also release held text in an end-of-stream
+            // chunk (see `finalize_parser_at_finish`), so its usage is held too.
+            let stream: ChatDeltaStream = if hold_usage {
+                Box::pin(Self::hold_usage_until_stream_end(stream))
+            } else {
+                stream
+            };
+            let stream: ChatDeltaStream = if should_parse_reasoning {
+                Box::pin(annotate_reasoning_usage(stream))
+            } else {
+                stream
+            };
+
+            match tool_processing_route {
+                ToolProcessingRoute::LegacyJail(effective_tool_call_parser) => {
+                    // A forced tool_choice installed a JSON grammar, so the jail may release
+                    // calls as they arrive instead of buffering to the closing brace. The
+                    // jail keeps its own native fallback, so a backend that ignores the
+                    // grammar (MiniMax M2 emits XML under `required`) still parses normally.
+                    // Same request-scoped decision the unified path above was given.
+                    Box::pin(Self::apply_tool_calling_jail(
+                        effective_tool_call_parser,
+                        tool_choice,
+                        tool_definitions,
+                        uses_tool_call_structural_tag,
+                        guided_tool_streaming,
+                        stream,
+                    ))
+                }
+                ToolProcessingRoute::PassThrough => stream,
+                ToolProcessingRoute::Unified(_) => {
+                    unreachable!("unified routes return before legacy response processing")
+                }
             }
         };
-
+        let transformed_stream =
+            self.parse_with_json_timing(Box::pin(stream), grammar_context, tool_json, parse);
         Ok(Self::apply_tool_call_response_policy(
             transformed_stream,
             tool_call_parsing_enabled,
@@ -9189,7 +9210,7 @@ impl
         let reply_tracker = tracker.clone();
         // Attach the timing tracker to the request so downstream components can record metrics
         common_request.tracker = tracker.clone();
-        let require_reasoning = common_request.require_reasoning;
+        let grammar_context = ResponseGrammarContext::from_request(&common_request, tracker);
 
         // Capture media counts before `common_request` is moved into the context.
         let mm_counts = MultimodalCounts::from_preprocessed(&common_request);
@@ -9249,10 +9270,7 @@ impl
             prompt_injected_reasoning,
             guided_tool_constraint,
             tool_processing_route,
-            ResponseGrammarContext {
-                require_reasoning,
-                tracker,
-            },
+            grammar_context,
         )?;
         // After tool-call parsing, which is what turns `stop` into `tool_calls`. The router
         // leaves its handle before `next.generate` returns, so one check here is enough.
@@ -22565,6 +22583,7 @@ mod tests {
                     GuidedToolConstraint::None,
                     ToolProcessingRoute::Unified("glm47"),
                     ResponseGrammarContext {
+                        json: true,
                         require_reasoning,
                         tracker,
                     },
@@ -22717,6 +22736,7 @@ mod tests {
                             ToolProcessingRoute::Unified("glm47")
                         },
                         ResponseGrammarContext {
+                            json: true,
                             require_reasoning: true,
                             tracker: Some(tracker),
                         },
@@ -22766,6 +22786,161 @@ mod tests {
         }
     }
 
+    // Use the same selection order as Generate. A forced name can install
+    // a JSON schema, a regex or a structural tag.
+    #[tokio::test]
+    async fn selected_json_tool_stream_preserves_calls_and_literal_answers() {
+        use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
+        use serde_json::json;
+        let schema = json!({"type":"object","properties":{"city":{"type":"string"}},
+            "required":["city"],"additionalProperties":false});
+        let named = json!({"type":"function","function":{"name":"weather"}});
+        let tools = json!([{"type":"function","function":{"name":"weather","parameters":schema}}]);
+        let args = r#"{"city":"Rome"}"#;
+        let call = r#"[{"name":"weather","parameters":{"city":"Rome"}}]"#;
+        let literal = r#"{"city":"Rome</think><tool_call>literal</tool_call>"}"#;
+        let scalar = r#""Rome</think><tool_call>literal</tool_call>""#;
+        let tagged = "<tool_call>\n{\"name\": \"weather\", \"arguments\": {\"city\":\"Rome\"}}\n</tool_call>";
+        let label = json!("required");
+        for (choice, guide, answer, tags) in [
+            (label.clone(), None, call, false),
+            (named, None, args, false),
+            (label, None, tagged, true),
+            (json!("auto"), Some(schema.clone()), literal, true),
+            (json!("auto"), Some(json!({"type":"string"})), scalar, true),
+            (json!(null), Some(schema), literal, false),
+            (json!(null), Some(json!({"type":"string"})), scalar, false),
+        ] {
+            let mut body = json!({"model":"test-model","messages":[{"role":"user","content":"weather"}],
+                "stream":true,"tool_choice":choice,"tools":tools});
+            if choice.is_null() {
+                body.as_object_mut().unwrap().remove("tool_choice");
+                body.as_object_mut().unwrap().remove("tools");
+            }
+            if let Some(schema) = &guide {
+                body["guided_json"] = schema.clone();
+            }
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(body).unwrap();
+            for family in [None, Some("hermes"), Some("qwen3")] {
+                // Qwen3-Coder parses XML. Only Hermes accepts this native JSON envelope.
+                if family == Some("qwen3") && tags && guide.is_none() {
+                    continue;
+                }
+                for (open, gate) in [
+                    (true, Some(false)),
+                    (false, Some(false)),
+                    (true, Some(true)),
+                    (true, None),
+                ] {
+                    let immediate = gate == Some(false);
+                    let native_call = tags && guide.is_none();
+                    let thought = open && (!immediate || native_call);
+                    let details = format!(
+                        "{choice}, family {family:?}, open {open}, gate {gate:?}, tags {tags}"
+                    );
+
+                    let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
+                    preprocessor.runtime_config =
+                        glm_json_timing_config(Some(json!(immediate)), None);
+                    if tags {
+                        preprocessor.runtime_config.structural_tag = Some(Default::default());
+                    }
+                    preprocessor.runtime_config.reasoning_parser = Some("qwen3".into());
+                    preprocessor.tool_call_parser = Some("hermes".into());
+                    preprocessor.runtime_config.tool_call_parser = Some("hermes".into());
+                    preprocessor.formatter = test_prompt_formatter("<|assistant|>");
+                    let (mut common, _, _) = preprocessor
+                        .preprocess_request(&request, None)
+                        .await
+                        .unwrap();
+                    let constraint = preprocessor
+                        .apply_tool_choice_guided_decoding(&request, &mut common, open)
+                        .unwrap();
+                    let installed = common.sampling_options.guided_decoding.as_ref().unwrap();
+                    assert_eq!(installed.json.is_some(), !native_call, "{details}");
+                    assert_eq!(installed.structural_tag.is_some(), native_call, "{details}");
+                    let (sender, rx) = tokio::sync::watch::channel(HashMap::from([(
+                        42,
+                        glm_json_timing_config(gate.map(serde_json::Value::Bool), None),
+                    )]));
+                    preprocessor.runtime_configs = Some(rx);
+                    let tracker = Arc::new(RequestTracker::new());
+                    let selected = tracker.clone();
+                    // Deferred workers can emit reasoning first. For ordinary JSON use
+                    // a document with no literal tool tokens on those workers.
+                    let answer = if guide.is_some() && thought {
+                        if answer == scalar { r#""Rome""# } else { args }
+                    } else {
+                        answer
+                    };
+                    let mut chunks = Vec::new();
+                    if thought {
+                        chunks.push(glm_json_chunk("Wait.</think>", false));
+                    }
+                    chunks.extend([
+                        glm_json_chunk(&answer[..3], false),
+                        glm_json_chunk(&answer[3..], false),
+                        glm_json_chunk("", true),
+                    ]);
+                    let stream = stream::iter(chunks)
+                        .inspect(move |_| selected.record_worker(42, None, WORKER_TYPE_DECODE));
+                    let route = match family {
+                        Some(family) => ToolProcessingRoute::Unified(family),
+                        None if choice.is_null() => ToolProcessingRoute::PassThrough,
+                        None => ToolProcessingRoute::LegacyJail(Some("hermes".into())),
+                    };
+                    let output = preprocessor
+                        .postprocessor_parsing_stream_with_constraint(
+                            stream,
+                            &request,
+                            open.into(),
+                            constraint,
+                            route,
+                            ResponseGrammarContext::from_request(&common, Some(tracker)),
+                        )
+                        .unwrap()
+                        .collect::<Vec<_>>()
+                        .await;
+                    drop(sender);
+
+                    let expected = if guide.is_some() { answer } else { "" };
+                    let reasoning = if thought { "Wait." } else { "" };
+                    assert_eq!(
+                        gpt_oss_stream_text(&output),
+                        (expected.into(), reasoning.into()),
+                        "{details}"
+                    );
+                    let choices: Vec<_> = output
+                        .iter()
+                        .filter_map(|x| x.data.as_ref())
+                        .flat_map(|data| &data.inner.choices)
+                        .collect();
+                    let functions: Vec<_> = choices
+                        .iter()
+                        .flat_map(|c| c.delta.tool_calls.iter().flatten())
+                        .filter_map(|t| t.function.as_ref())
+                        .collect();
+                    if guide.is_some() {
+                        assert!(functions.is_empty(), "{details}");
+                    } else {
+                        let name: String =
+                            functions.iter().filter_map(|f| f.name.as_deref()).collect();
+                        let arguments: String = functions
+                            .iter()
+                            .filter_map(|f| f.arguments.as_deref())
+                            .collect();
+                        assert_eq!(name, "weather", "{details}");
+                        assert_eq!(
+                            serde_json::from_str::<serde_json::Value>(&arguments).unwrap(),
+                            json!({"city":"Rome"}),
+                            "{details}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Prompt-prefilled reasoning can coexist with a disabled native gate when
     /// only a tool selector is configured; use the final preprocessing decision.
     #[tokio::test]
@@ -22801,10 +22976,7 @@ mod tests {
                 prefill,
                 GuidedToolConstraint::None,
                 ToolProcessingRoute::Unified("glm47"),
-                ResponseGrammarContext {
-                    require_reasoning: common.require_reasoning,
-                    tracker: None,
-                },
+                ResponseGrammarContext::from_request(&common, None),
             )
             .unwrap();
         tokio::pin!(output);
@@ -22860,6 +23032,7 @@ mod tests {
                     GuidedToolConstraint::None,
                     ToolProcessingRoute::Unified("glm47"),
                     ResponseGrammarContext {
+                        json: true,
                         require_reasoning: true,
                         tracker: None,
                     },
