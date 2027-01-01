@@ -10,6 +10,7 @@ import (
 
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
 	grovecommon "github.com/ai-dynamo/grove/operator/api/common"
 	groveconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
@@ -24,7 +25,13 @@ import (
 // from ComponentGroups. pcs and pcsg may be nil while materializing. The caller
 // verifies ownership and deletion state before passing pclqs.
 // Missing cliques are pending. Inputs remain read-only.
-func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphDeployment, groupName string, componentNames []string, pcs *grovev1alpha1.PodCliqueSet, pcsg *grovev1alpha1.PodCliqueScalingGroup, pclqs map[string]*grovev1alpha1.PodClique) GroveReadiness {
+func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphDeployment, groupName string, componentNames []string, pcs *grovev1alpha1.PodCliqueSet, pcsg *grovev1alpha1.PodCliqueScalingGroup, pclqs map[string]*grovev1alpha1.PodClique, requests map[string]*lpxv1alpha1.LPUPipelineRequest) GroveReadiness {
+	agents := make(map[string]bool, len(requests))
+	for _, request := range requests {
+		if local := request.Spec.NodeLocal; local != nil && request.DeletionTimestamp.IsZero() {
+			agents[local.AgentPodCliqueRef.Name] = true
+		}
+	}
 	component := source.GetComponentByName(groupName)
 	status := v1beta1.ComponentReplicaStatus{ComponentKind: v1beta1.ComponentKindPodCliqueScalingGroup}
 	// Draft instances are counted from their own complete Agent cliques.
@@ -102,6 +109,10 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 				readiness = podCliqueReadiness(pclq, log.FromContext(ctx))
 			default:
 				readiness = observeLPXRole(ctx, pclq)
+			}
+			if template.Annotations[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleAgent && !agents[name] {
+				readiness.ready = false
+				readiness.reason = fmt.Sprintf("Waiting for the LPUPipelineRequest for %s", name)
 			}
 			completed = completed && readiness.revision.hasCompletedAcceptedPCSRevision(hash)
 			// Sum complete model instances, never physical Agent Pod counts.

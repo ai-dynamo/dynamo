@@ -335,6 +335,28 @@ func TestIndependentLPXRoleScalingAndReadiness(t *testing.T) {
 	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, v1alpha1.LPXReadyCondition))
 	require.Nil(t, child.Status.ModelDownload)
 
+	t.Log("A manifest outage must not hide a missing request or the other workload's readiness")
+	r.modelRegistry = &snapshotFailureRegistry{ModelRegistry: registry, err: errors.New("manifest unavailable")}
+	_, err = r.Reconcile(t.Context(), key)
+	require.ErrorContains(t, err, "manifest unavailable")
+	require.NoError(t, r.Get(t.Context(), key.NamespacedName, child))
+	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, v1alpha1.LPXReadyCondition))
+	for _, request := range requests {
+		if request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name == workloads[0].ScalingGroup() {
+			require.NoError(t, r.Delete(t.Context(), request))
+			_, err = r.Reconcile(t.Context(), key)
+			require.ErrorContains(t, err, "manifest unavailable")
+			require.NoError(t, r.Get(t.Context(), key.NamespacedName, child))
+			require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
+			require.Equal(t, new(int32(1)), child.Status.Components[workloads[0].ServingComponentName()].AvailableReplicas)
+			require.True(t, meta.IsStatusConditionTrue(child.Status.Components[workloads[1].ServingComponentName()].Conditions, v1alpha1.LPXReadyCondition))
+			request.ResourceVersion = ""
+			require.NoError(t, r.Create(t.Context(), request))
+			break
+		}
+	}
+	r.modelRegistry = registry
+
 	for _, replicas := range []*int32{new(int32(3)), new(int32(1)), nil} {
 		t.Log("Change only the first workload's Cyborg count, then wait for its workers")
 		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(dgd), dgd))
@@ -1054,7 +1076,6 @@ func TestLPXEditBeforeDeadlineFailureDoesNotAuthorizeRetry(t *testing.T) {
 	require.Equal(t, metav1.ConditionFalse, failed.Status)
 	require.Equal(t, v1alpha1.LPXReadyReasonFailed, failed.Reason)
 	require.Equal(t, failureGeneration, failed.ObservedGeneration)
-	require.Len(t, child.Status.Conditions, 2)
 	schedulingFailed := meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition)
 	require.NotNil(t, schedulingFailed)
 	require.Equal(t, metav1.ConditionTrue, schedulingFailed.Status)
@@ -2892,8 +2913,13 @@ func TestSpecDecodeStatusCountsCompleteDraftInstances(t *testing.T) {
 			t.Log("Report logical draft counts and make both authored components await the complete pair")
 			pcsg := getResource[*grovev1alpha1.PodCliqueScalingGroup](t, objects, selected.workload.ScalingGroup())
 			pcsgs := map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg}
+			requests, _ := resolvePipelineRequests(deployment, nil, selected.workload, 1)
+			for _, request := range requests {
+				request.Status = newTestPipelineRequest(deployment, pcs, request.Name, time.Now(), lpxv1alpha1.RequestPhaseBound).Status
+				request.Generation = *request.Status.ObservedGeneration
+			}
 			observed := deployment.DeepCopy()
-			prepare.reconcileReadiness(t.Context(), observed, dgd, pcs, pcsgs, pclqs, []*lpx.Workload{selected.workload}, nil, false)
+			prepare.reconcileReadiness(t.Context(), observed, dgd, pcs, pcsgs, pclqs, requests, false)
 			require.Len(t, observed.Status.Components, 2)
 			draft, target := observed.Status.Components["draft"], observed.Status.Components["lpx"]
 			wantNamespace := "previous"
@@ -2916,7 +2942,7 @@ func TestSpecDecodeStatusCountsCompleteDraftInstances(t *testing.T) {
 				unaccepted := pcs.DeepCopy()
 				unaccepted.Generation++
 				pending := deployment.DeepCopy()
-				prepare.reconcileReadiness(t.Context(), pending, dgd, unaccepted, pcsgs, pclqs, []*lpx.Workload{selected.workload}, nil, false)
+				prepare.reconcileReadiness(t.Context(), pending, dgd, unaccepted, pcsgs, pclqs, requests, false)
 				require.Equal(t, "previous", pending.Status.Components["draft"].RuntimeNamespace)
 				require.Equal(t, "previous", pending.Status.Components["lpx"].RuntimeNamespace)
 			} else {
@@ -3174,7 +3200,6 @@ func TestLPXDisabledPreservesPublishedWorkloadUntilReenabled(t *testing.T) {
 			require.Equal(t, v1alpha1.LPXReadyReasonFailed, failed.Reason)
 			require.Equal(t, scenario.message, failed.Message)
 			require.Equal(t, child.Generation, failed.ObservedGeneration)
-			require.Len(t, child.Status.Conditions, 1)
 			for _, list := range before {
 				current := list.DeepCopyObject().(client.ObjectList)
 				require.NoError(t, r.List(ctx, current))

@@ -14,6 +14,7 @@ import (
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
@@ -29,6 +30,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
+
+type invalidCapacity struct{ error }
+
+const workloadAppliedCondition = "WorkloadApplied"
 
 // graphReconciler reconciles LPXGraphDeployments using their owning DGD's configuration.
 type graphReconciler struct {
@@ -114,6 +119,7 @@ func (r graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 	// A step whose error must not stop the pass, and a final plan that the Cyborg
 	// placement refuses.
 	var stepErr, refused error
+	var observe func()
 
 	// Persist the combined outcome before converting errors into bounded retries.
 	defer func(previous *v1alpha1.LPXGraphDeploymentStatus) {
@@ -145,6 +151,10 @@ func (r graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 			deployment.Status.ObservedGeneration = deployment.Generation
 		}
 
+		if observe != nil && refused == nil && stepErr == nil && !meta.IsStatusConditionTrue(deployment.Status.Conditions, schedulingFailedCondition) {
+			observe()
+			deployment.Status.ObservedGeneration = deployment.Generation
+		}
 		if statusErr := r.updateStatus(ctx, deployment, previous); statusErr != nil {
 			err = errors.Join(err, statusErr)
 			result = ctrl.Result{}
@@ -263,11 +273,31 @@ func (r graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 		}()
 	}
 
+	// A pending download can acknowledge a generation before its workload is applied.
+	applied := meta.FindStatusCondition(deployment.Status.Conditions, workloadAppliedCondition)
+	if pcs != nil && ((applied != nil && applied.ObservedGeneration == deployment.Generation) ||
+		(applied == nil && deployment.Status.ObservedGeneration == deployment.Generation && meta.IsStatusConditionTrue(deployment.Status.Conditions, v1alpha1.LPXReadyCondition))) {
+		observe = func() {
+			r.reconcileReadiness(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests, meta.IsStatusConditionTrue(deployment.Status.Conditions, "ScalingDeferred"))
+		}
+	}
 	if result, err := r.reconcileModelDownloads(ctx, deployment, dgd); err != nil || result.RequeueAfter > 0 {
 		return result, err
 	}
 
-	return r.reconcileWorkloads(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests)
+	workloads, err := r.resolveWorkloads(ctx, deployment, dgd)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if result, err := r.reconcileCheckpointDownloads(ctx, deployment, workloads); err != nil || result.RequeueAfter > 0 {
+		return result, err
+	}
+
+	result, err = r.reconcileWorkloads(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests, workloads)
+	if err == nil || errors.As(err, new(invalidCapacity)) {
+		observe = nil
+	}
+	return result, err
 }
 
 // reconcileWorkloads consumes owned observations; DGD and deployment are non-nil.
@@ -284,23 +314,12 @@ func (r *graphReconciler) reconcileWorkloads(
 	pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup,
 	pclqs map[string]*grovev1alpha1.PodClique,
 	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
+	workloads []*lpx.Workload,
 ) (result ctrl.Result, err error) {
-	// Resolve and render every workload before deleting the running PCS.
-	workloads, err := r.resolveWorkloads(ctx, deployment, dgd)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-
 	// Share the rendered identities with capacity management and request publication.
 	desiredPCS, resources, err := r.renderDesiredPodCliqueSet(ctx, deployment, dgd, workloads, pcs)
 	if err != nil {
 		return ctrl.Result{}, err
-	}
-
-	// Hold every write that replaces or updates the running PCS until Cyborg
-	// checkpoints are downloaded. Release cleanup has already run in Reconcile.
-	if result, err := r.reconcileCheckpointDownloads(ctx, deployment, workloads); err != nil || result.RequeueAfter > 0 {
-		return result, err
 	}
 
 	// Grove rolls compatible layouts; immutable structure changes replace the PCS.
@@ -360,7 +379,7 @@ func (r *graphReconciler) reconcileWorkloads(
 	// Preserve live readiness while configuration and replica changes are pending.
 	var readinessResult ctrl.Result
 	if pcs != nil {
-		readinessResult = r.reconcileReadiness(ctx, deployment, dgd, pcs, pcsgs, pclqs, workloads, desiredRequests, scalingDeferred)
+		readinessResult = r.reconcileReadiness(ctx, deployment, dgd, pcs, pcsgs, pclqs, desiredRequests, scalingDeferred)
 	}
 
 	// Let the API server refuse a new request before a PCS update rolls the running workload to it.
@@ -397,6 +416,7 @@ func (r *graphReconciler) reconcileWorkloads(
 		return ctrl.Result{}, nil
 	}
 
+	meta.SetStatusCondition(&deployment.Status.Conditions, metav1.Condition{Type: workloadAppliedCondition, Status: metav1.ConditionTrue, Reason: "PodCliqueSetSynced", ObservedGeneration: deployment.Generation, Message: "Grove configuration matches the LPX input"})
 	// Scale owned groups only when the rollout permits replica writes.
 	capacityChanged, err := r.scaleDownWorkloadCapacity(ctx, pcsgs, explicitReplicas, scalingBlocked)
 	if err != nil {
@@ -596,7 +616,7 @@ func (r *graphReconciler) reconcileWorkloadCapacity(
 		}
 
 		if err := workload.ValidateConductorReplicas(pclq.Spec.Replicas); err != nil {
-			return false, err
+			return false, invalidCapacity{err}
 		}
 	}
 
@@ -624,27 +644,36 @@ func (r *graphReconciler) reconcileReadiness(
 	pcs *grovev1alpha1.PodCliqueSet,
 	pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup,
 	pclqs map[string]*grovev1alpha1.PodClique,
-	workloads []*lpx.Workload,
 	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
 	scalingDeferred bool,
 ) ctrl.Result {
 	readiness := dynamo.GroveReadiness{Ready: true}
 	deployment.Status.Components = make(map[string]v1alpha1.LPXComponentStatus)
 
-	for _, workload := range workloads {
-		observed := dynamo.EvaluateLPXGroveReadiness(ctx, dgd, workload.ServingComponentName(), workload.ComponentNames(), pcs, pcsgs[workload.ScalingGroup()], pclqs)
+	byComponent := make(map[string]*grovev1alpha1.PodCliqueScalingGroup)
+	for _, pcsg := range pcsgs {
+		for _, template := range pcs.Spec.Template.Cliques {
+			if slices.Contains(pcsg.Spec.CliqueNames, template.Name) {
+				byComponent[template.Labels[consts.KubeLabelDynamoComponent]] = pcsg
+			}
+		}
+	}
+	groups := lpx.ComponentGroups(dgd)
+	for _, name := range slices.Sorted(maps.Keys(groups)) {
+		pcsg := byComponent[name]
+		groupRequests := make(map[string]*lpxv1alpha1.LPUPipelineRequest)
+		for key, request := range requests {
+			if ref := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef; pcsg != nil && ref != nil && ref.Name == pcsg.Name {
+				groupRequests[key] = request
+			}
+		}
+		observed := dynamo.EvaluateLPXGroveReadiness(ctx, dgd, name, groups[name], pcs, pcsg, pclqs, groupRequests)
 
 		state := v1beta1.DGDStatePending
 		if observed.Ready {
 			state = v1beta1.DGDStateSuccessful
 		}
 		conditions := []metav1.Condition{readyCondition(deployment.Generation, state, observed.Message)}
-		groupRequests := make(map[string]*lpxv1alpha1.LPUPipelineRequest)
-		for name, request := range requests {
-			if request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name == workload.ScalingGroup() {
-				groupRequests[name] = request
-			}
-		}
 		setPipelineRequestReadyCondition(&conditions, deployment.Generation, groupRequests)
 		for name, status := range observed.ComponentStatuses {
 			deployment.Status.Components[name] = v1alpha1.LPXComponentStatus{ComponentReplicaStatus: status, Conditions: conditions}
