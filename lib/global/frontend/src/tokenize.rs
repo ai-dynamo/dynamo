@@ -218,4 +218,61 @@ mod tests {
             Err(Skip::Busy)
         );
     }
+
+    #[tokio::test]
+    async fn the_permit_returns_after_a_busy_request() {
+        let tokenizers = tokenizers(1);
+        let text = json!([{"role": "user", "content": "hello"}]);
+        let held = tokenizers.permits.clone().try_acquire_owned().unwrap();
+        assert_eq!(
+            tokenizers.tokenize(MODEL, chat(text.clone())).await,
+            Err(Skip::Busy)
+        );
+        drop(held);
+        assert!(tokenizers.tokenize(MODEL, chat(text)).await.is_ok());
+        assert_eq!(tokenizers.permits.available_permits(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_client_that_leaves_while_encoding_keeps_the_permit_until_the_encode_ends() {
+        let tokenizers = Arc::new(tokenizers(1));
+        let long = json!([{"role": "user", "content": "prefix caching ".repeat(300_000)}]);
+        let short = json!([{"role": "user", "content": "hello"}]);
+
+        // The client starts the request and leaves once the encode holds the permit.
+        let worker = tokenizers.clone();
+        let client = tokio::spawn(async move { worker.tokenize(MODEL, chat(long)).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while tokenizers.permits.available_permits() == 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the request takes the permit");
+        client.abort();
+        let left = client.await;
+        assert!(
+            left.is_err_and(|error| error.is_cancelled()),
+            "the client leaves before the encode ends"
+        );
+        assert_eq!(
+            tokenizers.permits.available_permits(),
+            0,
+            "the encode keeps the permit after the client leaves"
+        );
+        assert_eq!(
+            tokenizers.tokenize(MODEL, chat(short.clone())).await,
+            Err(Skip::Busy)
+        );
+
+        // The permit comes back when the encode ends.
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            while tokenizers.permits.available_permits() == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the permit comes back when the encode ends");
+        assert!(tokenizers.tokenize(MODEL, chat(short)).await.is_ok());
+    }
 }

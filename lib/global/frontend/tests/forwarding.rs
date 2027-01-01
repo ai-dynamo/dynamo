@@ -1678,3 +1678,30 @@ async fn a_failed_tokenization_keeps_the_error_text_out_of_the_log() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn a_busy_tokenizer_still_forwards_the_request() {
+    let (pool_frontend, bodies) = recording_pool_frontend().await;
+    // No permit: every request is above the concurrency limit.
+    let tokenizers = Tokenizers::load(&[(MODEL.to_owned(), TOKENIZER_DIR.into())], 0).unwrap();
+    let pools = vec![pool("blue", MODEL, &pool_frontend.url)];
+    let global = global_frontend_tokenizing(pools, tokenizers).await;
+
+    let text = chat(MODEL, "hello", false);
+    let response = post(&global.server.url, "v1/chat/completions", &text).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        *bodies.lock().unwrap(),
+        [Bytes::from(serde_json::to_vec(&text).unwrap())]
+    );
+    let metrics = metrics_now(&global).await;
+    let outcome = |outcome| {
+        sample(
+            &metrics,
+            "dynamo_global_frontend_tokenize_requests_total",
+            &[("outcome", outcome)],
+        )
+    };
+    assert_eq!(outcome("busy"), Some(1.0), "{metrics}");
+    assert_eq!(outcome("tokenized"), Some(0.0), "{metrics}");
+}
