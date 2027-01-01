@@ -158,7 +158,7 @@ impl KvEventIngress for ZmqDirectIngress {
                     record.engine_owned_mm_identity.unwrap_or(false),
                     record.mm_request_cache_scope.unwrap_or(false),
                     record.idempotent_stores.unwrap_or(false),
-                    Some(record.lookahead_tokens),
+                    Some(record.lookahead_tokens.unwrap_or(0)),
                 )
                 .await
                 .map_err(|error| SelectionError::BadRequest(error.to_string()))?;
