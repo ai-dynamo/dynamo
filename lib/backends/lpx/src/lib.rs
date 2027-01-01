@@ -31,9 +31,11 @@
 //! This includes automatic, required and named calls. The frontend selects
 //! the reasoning boundary. LPX rejects backend deferral, choices, regex and grammars.
 //! Without tags, a forced call can use JSON from the first token.
-//! A named tool that permits only `{}` generates a regex and LPX rejects
-//! it. If you omit `parameters`, Dynamo supplies an open object schema.
-//! The engine must support that schema. Enable tags for Hermes framing.
+//! A named Hermes call can require a regex that LPX rejects. For example,
+//! `{"type":"object","properties":{},"additionalProperties":false}`
+//! selects a regex that matches only `{}`. A non-strict `{"type":"object","maxProperties":0}`
+//! takes the schema path. If you omit `parameters`, Dynamo supplies an open
+//! object schema. The engine checks schema support. Enable tags for Hermes framing.
 //! Omit `backend` (even `""`), `whitespace_pattern` and `ebnf_full_assistant=true`.
 //!
 //! Use one guide per request. In chat without tools, a top-level

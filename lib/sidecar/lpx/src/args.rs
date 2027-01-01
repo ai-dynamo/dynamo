@@ -13,8 +13,9 @@ use dynamo_sidecar_common::SidecarArgs;
     about = "Run a Dynamo worker against an LPX engine's OpenEngine gRPC server",
     after_help = r#"LPX applies guides from the first token. For Hermes calls, use
 --dyn-tool-call-parser hermes --dyn-structural-tag '{"scope":"always"}'.
-With tags off, a named tool that allows only {} generates an unsupported regex.
-Omitting parameters selects an open object schema."#
+With tags off, a named Hermes call can require a regex that LPX rejects.
+For example, {"type":"object","properties":{},"additionalProperties":false}
+selects a regex. Omitting parameters selects an open object schema."#
 )]
 pub struct Args {
     #[command(flatten)]

@@ -3292,7 +3292,12 @@ mod tests {
                 grammar.render(CallMode::Auto, tool_definitions.clone(), true, Some(&event)),
             ),
             (
-                json!({"tools": tools(), "tool_choice": "required", "response_format": schema_format}),
+                json!({
+                    "tools": tools(),
+                    "tool_choice": "required",
+                    "response_format": schema_format,
+                    "guided_decoding_backend": "guidance"
+                }),
                 grammar.render(
                     CallMode::Required,
                     tool_definitions.clone(),
@@ -3311,8 +3316,12 @@ mod tests {
             ),
         ] {
             let request = request(extra.clone());
-            let mut common_request = preprocessed_request();
-            common_request.sampling_options.guided_decoding = guided_json(&event);
+            let mut common_request = preprocessor
+                .builder(&request)
+                .unwrap()
+                .token_ids(vec![1])
+                .build()
+                .unwrap();
 
             let applied = preprocessor
                 .apply_tool_choice_guided_decoding(&request, &mut common_request, false)
@@ -3321,6 +3330,11 @@ mod tests {
             assert_eq!(applied, GuidedToolConstraint::None, "{extra}");
             let guided = common_request.sampling_options.guided_decoding.unwrap();
             assert!(guided.json.is_none(), "{extra}");
+            assert_eq!(
+                guided.backend.as_deref(),
+                extra.get("guided_decoding_backend").and_then(Value::as_str),
+                "{extra}"
+            );
             assert_eq!(
                 guided.grammar.as_deref(),
                 Some(expected.as_str()),
