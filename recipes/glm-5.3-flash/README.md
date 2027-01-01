@@ -313,9 +313,10 @@ kubectl apply -f recipes/glm-5.3-flash/vllm/${MODE}-${SKU}-agentic/deploy.yaml -
 - **GB200 and H200:** A cuDNN workaround (`torch.backends.cudnn.enabled = False` via `sitecustomize.py`)
   prevents a segfault in GLM `_kpool_*` kernels during multimodal encoder profiling. This workaround
   does not affect image inference.
-- **Disaggregated targets:** `VLLM_SSM_CONV_STATE_LAYOUT=DS` and
-  `VLLM_KV_CACHE_LAYOUT=HND` must match on both prefill and
-  decode workers; mismatching these produces silent garbage output.
+- **Disaggregated targets:** Prefill and decode workers must use matching
+  layouts. Set `VLLM_SSM_CONV_STATE_LAYOUT=DS` on all three targets.
+  Set `VLLM_KV_CACHE_LAYOUT=BLHNC` on GB300 and `VLLM_KV_CACHE_LAYOUT=HND`
+  on GB200 and H200. Mismatched layouts can silently corrupt output.
 - **Disaggregated targets:** `n>1` requests are not supported.
 
 ## Benchmarking

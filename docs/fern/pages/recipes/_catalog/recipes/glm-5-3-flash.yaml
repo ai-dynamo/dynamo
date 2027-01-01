@@ -248,7 +248,7 @@ targets:
   - kv-aware-routing
   - nixl-ucx
   - fp8
-  - bf16-kv-cache
+  - fp8-kv-cache
   - mnnvl
   - prefix-caching
   workload:
