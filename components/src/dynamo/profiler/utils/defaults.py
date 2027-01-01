@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -32,9 +32,6 @@ DYNAMO_RUN_DEFAULT_PORT = 8000
 # set a decode maximum concurrency due to limits of profiling tools
 # for MoE models with attn-dp, we might hit this limit
 DECODE_MAX_CONCURRENCY = 2000
-
-# set a prefill maximum number of tokens to 32768 to avoid chunked prefill but not too large to cause activation tensor too large
-PREFILL_MAX_NUM_TOKENS = 32768
 
 # AIPerf benchmarking related defaults
 AIPERF_WARMUP_REQUEST_PER_DP_RANK = 3
