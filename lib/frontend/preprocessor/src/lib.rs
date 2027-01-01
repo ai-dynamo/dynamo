@@ -3862,7 +3862,10 @@ impl OpenAIPreprocessor {
         if let Some(reasoning_ended) = glm_reasoning_ended.or_else(|| {
             Self::prompt_injected_reasoning_ended_arg(
                 self.runtime_config.reasoning_parser.as_deref(),
-                formatted_prompt.as_ref().map(RenderedPrompt::as_str),
+                self.reasoning_prompt(
+                    request,
+                    formatted_prompt.as_ref().map(RenderedPrompt::as_str),
+                ),
             )
         }) {
             let extra_args = preprocessed
@@ -4304,6 +4307,23 @@ impl OpenAIPreprocessor {
             .map(|(prompt, _)| prompt)
     }
 
+    // Without a generation prompt the last marker can be literal assistant
+    // text. Keep disabled MiniMax reasoning off for the parser and worker.
+    fn reasoning_prompt<'a>(
+        &self,
+        request: &impl OAIChatLikeRequest,
+        prompt: Option<&'a str>,
+    ) -> Option<&'a str> {
+        let parser = self.runtime_config.reasoning_parser.as_deref();
+        if Self::is_minimax_m3_reasoning_parser(parser)
+            && !request.should_add_generation_prompt()
+            && Self::is_reasoning_disabled_by_request(parser, request.chat_template_args())
+        {
+            return None;
+        }
+        prompt
+    }
+
     fn apply_template_and_prefill<
         R: OAIChatLikeRequest
             + AnnotationsProvider
@@ -4415,7 +4435,10 @@ impl OpenAIPreprocessor {
         let mut prefill = Self::prompt_reasoning_prefill_at_boundary(
             self.tool_call_parser.as_deref(),
             self.runtime_config.reasoning_parser.as_deref(),
-            formatted_prompt.as_ref().map(RenderedPrompt::as_str),
+            self.reasoning_prompt(
+                request,
+                formatted_prompt.as_ref().map(RenderedPrompt::as_str),
+            ),
             header_search_end,
         );
         // Without a generation prompt (`add_generation_prompt: false`, or a
@@ -5032,7 +5055,7 @@ impl OpenAIPreprocessor {
                 self.runtime_config.reasoning_parser.is_some(),
                 Self::prompt_injected_reasoning_ended_arg(
                     self.runtime_config.reasoning_parser.as_deref(),
-                    formatted_prompt,
+                    self.reasoning_prompt(request, formatted_prompt),
                 ),
             ) {
                 let extra_args_obj = extra_args
@@ -14599,6 +14622,10 @@ mod tests {
                 [6, HARMONY_CALL_TOKEN_ID] => {
                     r#"<|channel|>analysis<|message|>plan<|end|><|start|>assistant to=functions.get_weather<|channel|>commentary<|message|>{"city":"<|return|>"}<|call|>"#
                 }
+                [7] => "<|channel|>commentary to=functions.get_weather<|message|>{}",
+                [7, HARMONY_CALL_TOKEN_ID] => {
+                    "<|channel|>commentary to=functions.get_weather<|message|>{}<|call|>"
+                }
                 [HARMONY_CALL_TOKEN_ID] => "<|call|>",
                 [1] => "{}",
                 [HARMONY_RETURN_TOKEN_ID] => "<|return|>",
@@ -14669,8 +14696,8 @@ mod tests {
         (preprocessor, request)
     }
 
-    #[test]
-    fn grammar_policy_native_harmony_stops_follow_the_selected_family() {
+    #[tokio::test]
+    async fn grammar_policy_native_harmony_stops_follow_the_selected_family() {
         let (mut preprocessor, mut request) = harmony_stop_test(false);
         preprocessor.tool_call_parser = None;
         preprocessor.runtime_config.tool_call_parser = None;
@@ -14687,6 +14714,9 @@ mod tests {
                 .unwrap_or_default()
         };
         assert_eq!(visible(&request).contains(&HARMONY_CALL_TOKEN_ID), native);
+        if native {
+            check_harmony_tool_stop(7, false, None).await;
+        }
         request.common.guided_json = Some(serde_json::json!({"type":"object"}));
         assert!(visible(&request).is_empty());
         request.common.guided_json = None;
@@ -14710,15 +14740,46 @@ mod tests {
                 json!(true),
             )
             .unwrap();
-        for (mode, open) in [("enabled", true), ("disabled", false)] {
-            let mut request = minimax_m3_request(json!({"guided_json":{"type":"object"},
-                "chat_template_kwargs":{"thinking_mode":mode},"add_generation_prompt":true}));
+        for (mode, continuation, open) in [
+            ("enabled", false, true),
+            ("disabled", false, false),
+            ("disabled", true, false),
+        ] {
+            let mut body = json!({"guided_json":{"type":"object"},
+                "chat_template_kwargs":{"thinking_mode":mode},"add_generation_prompt":!continuation});
+            if continuation {
+                body["messages"] = json!([{"role":"user","content":"hello"},{"role":"assistant","content":"literal <mm:think>"}]);
+                body["continue_final_message"] = json!(true);
+            }
+            let mut request = minimax_m3_request(body);
             minimax_m3_normalize_thinking(&preprocessor, &mut request);
             let (prepared, _, prefill) = preprocessor
                 .preprocess_request(&request, None)
                 .await
                 .unwrap();
-            assert_eq!(prepared.require_reasoning, open);
+            if continuation {
+                assert!(
+                    preprocessor
+                        .apply_template(&request)
+                        .unwrap()
+                        .unwrap()
+                        .as_str()
+                        .ends_with("literal <mm:think>")
+                );
+                assert_eq!(prefill.reasoning_closed_by_prompt, None);
+                assert!(!prefill.legacy && !prefill.unified);
+                assert!(
+                    prepared
+                        .extra_args
+                        .as_ref()
+                        .and_then(|args| args.get("reasoning_ended"))
+                        .is_none()
+                );
+            }
+            assert_eq!(
+                prepared.require_reasoning, open,
+                "{mode} continuation={continuation}"
+            );
             let output = if open { "Plan.</mm:think>{}" } else { "{}" };
             let chunks = preprocessor
                 .postprocessor_parsing_stream(
@@ -14972,7 +15033,7 @@ mod tests {
     async fn harmony_forced_json_trims_only_the_model_stop() {
         for id in [4, 5] {
             for format in [false, true] {
-                check_harmony_tool_stop(id, format, "harmony").await;
+                check_harmony_tool_stop(id, format, Some("harmony")).await;
             }
         }
     }
@@ -14981,7 +15042,7 @@ mod tests {
     async fn harmony_delayed_json_keeps_a_commentary_call_terminator() {
         for format in [false, true] {
             for parser in ["harmony", "gpt_oss"] {
-                check_harmony_tool_stop(6, format, parser).await;
+                check_harmony_tool_stop(6, format, Some(parser)).await;
             }
         }
     }
@@ -15025,13 +15086,21 @@ mod tests {
         }
     }
 
-    async fn check_harmony_tool_stop(id: u32, format: bool, parser: &str) {
+    async fn check_harmony_tool_stop(id: u32, format: bool, parser: Option<&str>) {
         use serde_json::json;
         let delayed = id == 6;
         let (mut preprocessor, mut request) = harmony_stop_test(delayed);
-        preprocessor.tool_call_parser = Some(parser.into());
-        preprocessor.runtime_config.tool_call_parser = Some(parser.into());
-        let stop = if delayed {
+        preprocessor.tool_call_parser = parser.map(String::from);
+        preprocessor.runtime_config.tool_call_parser = parser.map(String::from);
+        let native = parser.is_none();
+        let stop = if native {
+            request.inner.tools = Some(
+                serde_json::from_value(json!([{"type":"function","function":{"name":"get_weather",
+                "parameters":{"type":"object","properties":{}}}}]))
+                .unwrap(),
+            );
+            HARMONY_CALL_TOKEN_ID
+        } else if delayed {
             if format {
                 request.inner.response_format =
                     Some(serde_json::from_value(json!({"type":"json_object"})).unwrap());
@@ -15065,7 +15134,7 @@ mod tests {
             .apply_tool_choice_guided_decoding(&request, &mut common, false)
             .unwrap();
         let route = preprocessor.tool_processing_route(&request, &constraint);
-        if parser == "gpt_oss" && preprocessor.unified_family().is_none() {
+        if parser == Some("gpt_oss") && preprocessor.unified_family().is_none() {
             // V1 only registers the tool parser as "harmony". Keep its
             // explicit selector error instead of silently switching versions.
             assert!(
@@ -15087,7 +15156,7 @@ mod tests {
                 &common.sampling_options,
                 constraint.installs_guided_json()
             ),
-            !framed
+            !framed && !native
         );
         use dynamo_frontend_protocols::worker::FinishReason as EngineFinish;
         let tokenizer: Arc<dyn Tokenizer> = Arc::new(HiddenStopTokenizer);
@@ -15106,12 +15175,19 @@ mod tests {
         .await;
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0].token_ids, [id]);
-        assert!(decoded[0].text.as_deref().unwrap().contains("<|return|>"));
+        assert_eq!(
+            decoded[0].text.as_deref().unwrap().contains("<|return|>"),
+            !native
+        );
         assert_eq!(decoded[1].token_ids, [stop]);
         assert_eq!(decoded[1].finish_reason, Some(EngineFinish::Stop));
         assert_eq!(
             decoded[1].text.as_deref(),
-            Some(if delayed { "<|call|>" } else { "" })
+            Some(if stop == HARMONY_CALL_TOKEN_ID {
+                "<|call|>"
+            } else {
+                ""
+            })
         );
         let inputs = decoded.into_iter().map(|delta| {
             glm_json_chunk(
@@ -15142,7 +15218,7 @@ mod tests {
                 .filter_map(|choice| choice.finish_reason)
                 .collect::<Vec<_>>(),
             [FinishReason::ToolCalls],
-            "id={id}, parser={parser}, format={format}",
+            "id={id}, parser={parser:?}, format={format}",
         );
         let calls: Vec<_> = output
             .iter()
@@ -15162,7 +15238,11 @@ mod tests {
         assert_eq!(name, "get_weather");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&args).unwrap(),
-            json!({"city":"<|return|>"})
+            if native {
+                json!({})
+            } else {
+                json!({"city":"<|return|>"})
+            }
         );
     }
 
@@ -17703,6 +17783,79 @@ mod tests {
                             assert_eq!(args["reasoning_effort"], "max", "{case}");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn grammar_policy_standalone_glm_uses_the_rendered_boundary() {
+        use serde_json::json;
+        let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
+        for conditional in [false, true] {
+            preprocessor.runtime_config = glm_json_timing_config(None, Some(json!(conditional)));
+            preprocessor.tool_call_parser = Some("glm47".into());
+            for parser in ["glm45", "glm47"] {
+                preprocessor.runtime_config.reasoning_parser = Some(parser.into());
+                for (tail, open) in [
+                    ("<|assistant|><think>\n", true),
+                    ("<|assistant|><think></think>\n", false),
+                ] {
+                    preprocessor.formatter = test_prompt_formatter(tail);
+                    let mut request: NvCreateChatCompletionRequest =
+                        serde_json::from_value(json!({
+                            "model": "test-model",
+                            "messages": [{"role": "user", "content": "return JSON"}],
+                            "response_format": {"type": "json_object"},
+                            "chat_template_kwargs": {"enable_thinking": !open},
+                        }))
+                        .unwrap();
+                    OpenAIPreprocessor::normalize_thinking_arg(
+                        &mut request,
+                        Some(parser),
+                        Some("glm47"),
+                    );
+                    let (common, _, prefill) = preprocessor
+                        .preprocess_request(&request, None)
+                        .await
+                        .unwrap();
+                    assert_eq!(common.require_reasoning, open);
+                    let delayed = open && conditional;
+                    // The v1 reasoning parser strips stray close markers after
+                    // reasoning. Immediate answers must preserve them in all modes.
+                    let json = if delayed && preprocessor.unified_family().is_none() {
+                        r#"{"literal":"value"}"#
+                    } else {
+                        r#"{"literal":"</think>"}"#
+                    };
+                    let output = if delayed {
+                        format!("Plan.</think>{json}")
+                    } else {
+                        json.into()
+                    };
+                    let chunks = preprocessor
+                        .postprocessor_parsing_stream(
+                            stream::iter([
+                                glm_json_chunk(&output, false),
+                                glm_json_chunk("", true),
+                            ]),
+                            &request,
+                            prefill,
+                            false,
+                        )
+                        .unwrap()
+                        .collect::<Vec<_>>()
+                        .await;
+                    let (content, reasoning) = gpt_oss_stream_text(&chunks);
+                    assert_eq!(
+                        content, json,
+                        "{parser} open={open} conditional={conditional}"
+                    );
+                    assert_eq!(
+                        reasoning,
+                        if delayed { "Plan." } else { "" },
+                        "{parser} open={open} conditional={conditional}"
+                    );
                 }
             }
         }
