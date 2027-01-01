@@ -725,7 +725,6 @@ impl ZmqEventNormalizer {
         })
     }
 
-    /// The unit of a store [`Self::accept_partial_tail`] accepted.
     fn accepted_tail_unit(&self, raw: &RawKvEvent, worker: WorkerWithDpRank) -> Option<NonZeroU32> {
         if !self.partial_tails {
             return None;
