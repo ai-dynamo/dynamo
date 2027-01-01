@@ -60,6 +60,9 @@ upstream `vllm/vllm-openai` image cannot run `InstrumentedScheduler`, so its wor
 forward-pass metrics. When the port is set and the engine does not publish, the sidecar serves
 normally without forward-pass metrics.
 
+To also write trace files, set `DYN_FPM_TRACE=true` on the sidecar. The sidecar writes the files, so
+set `DYN_FPM_OUTPUT_PATH` and the other trace variables there too.
+
 ## Capture Modes
 
 In `sampled` mode, Dynamo retains the newest pending payload for each
