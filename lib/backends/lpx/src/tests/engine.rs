@@ -218,14 +218,28 @@ fn hermes_tag(choice: &ToolChoice, starts_in_reasoning: bool, city: &str) -> Val
 #[tokio::test]
 async fn structural_tag_registration_requires_explicit_support() {
     use pb::GuidedDecodingMode::{JsonSchema, StructuralTag};
-    for mode in [JsonSchema, StructuralTag] {
+    for (mode, supported) in [
+        (JsonSchema, Some(true)),
+        (StructuralTag, None),
+        (StructuralTag, Some(false)),
+        (StructuralTag, Some(true)),
+    ] {
         let fake = FakeEngine::new(AGG);
-        *fake.0.model_info.lock().unwrap() = model_with_guide_and_cache_salt(mode);
+        let mut model = model_with_guide_and_cache_salt(mode);
+        model
+            .generation
+            .as_mut()
+            .unwrap()
+            .guided_decoding
+            .as_mut()
+            .unwrap()
+            .supported = supported;
+        *fake.0.model_info.lock().unwrap() = model;
         let server = FakeServer::start(fake).await;
         let mut config = options(&server.endpoint);
         config.worker.structural_tag = Some(Default::default());
         let result = discover(config).await;
-        if mode == StructuralTag {
+        if mode == StructuralTag && supported == Some(true) {
             let (engine, worker) = result.unwrap();
             assert!(worker.structural_tag.is_some());
             engine.start(0).await.unwrap();
@@ -272,6 +286,23 @@ async fn structural_tag_registration_requires_explicit_support() {
                     .to_string()
                     .contains("GUIDED_DECODING_MODE_STRUCTURAL_TAG")
             );
+
+            // Plain registration is valid, but a tag must still fail before Generate.
+            let engine = discover_and_start(&server, AGG).await;
+            let mut request = request();
+            request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+                structural_tag: Some(hermes_tag(&ToolChoice::Auto, true, "Rome")),
+                ..Default::default()
+            });
+            let outputs = tokio::time::timeout(Duration::from_secs(5), collect(&engine, request))
+                .await
+                .unwrap();
+            assert_backend(
+                outputs[0].as_ref().expect_err("unavailable structural tag"),
+                BackendError::InvalidArgument,
+            );
+            assert!(server.fake.requests().is_empty());
+            engine.cleanup().await;
         }
     }
 }
