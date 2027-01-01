@@ -70,10 +70,25 @@ impl OpenEngineClient {
         self.pool.len()
     }
 
-    pub(crate) fn check_request_size(
+    /// The prompt codec computes the exact length before it opens the RPC.
+    /// Avoid a second pass over the prompt unless the request could be too large.
+    pub(crate) fn check_handoff_size(
         &self,
-        request: &pb::GenerateRequest,
+        request: &mut pb::GenerateRequest,
     ) -> Result<(), DynamoError> {
+        use prost_v14::Message;
+
+        let input = request.input.take();
+        let other_bytes = request.encoded_len();
+        request.input = input;
+        if let Some(pb::generate_request::Input::TokenIds(tokens)) = &request.input {
+            // A uint32 takes at most five bytes. The TokenIds message and
+            // its packed ids each add a one-byte key and a length varint.
+            let max_prompt_bytes = tokens.ids.len().saturating_mul(5).saturating_add(22);
+            if other_bytes.saturating_add(max_prompt_bytes) <= self.pool.max_message_size() {
+                return Ok(());
+            }
+        }
         self.pool.check_request_size(request)
     }
 

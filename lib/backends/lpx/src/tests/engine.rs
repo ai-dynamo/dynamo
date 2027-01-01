@@ -331,7 +331,9 @@ async fn an_oversized_json_request_releases_the_staged_session_before_returning_
         json: Some(json!({"type":"object"})),
         ..Default::default()
     });
-    let outputs = collect(&engine, request).await;
+    let outputs = tokio::time::timeout(Duration::from_secs(5), collect(&engine, request))
+        .await
+        .expect("cleanup");
     let [Err(error)] = outputs.as_slice() else {
         panic!("expected only the size rejection, got {outputs:?}");
     };
@@ -342,6 +344,19 @@ async fn an_oversized_json_request_releases_the_staged_session_before_returning_
     assert_eq!(sent[0].kv, Some(kv));
     assert_eq!(sent[0].stopping.as_ref().unwrap().max_tokens, Some(1));
     assert!(sent[0].guided.is_none());
+
+    // Each of these IDs fits in one byte. The upper bound alone would
+    // incorrectly reject this request.
+    let (mut request, _) = namespaced_decode_request(Some("tenant"));
+    request.token_ids = Arc::new(vec![1; 1024]);
+    let outputs = tokio::time::timeout(Duration::from_secs(5), collect(&engine, request))
+        .await
+        .expect("decode");
+    assert_eq!(
+        outputs.last().unwrap().as_ref().unwrap().finish_reason,
+        Some(FinishReason::Stop)
+    );
+    assert_eq!(server.fake.requests().len(), 2);
 }
 
 /// A local rejection still dispatches the handoff, then drops the stream
@@ -422,6 +437,10 @@ async fn a_rejected_decode_leg_returns_its_error_when_cleanup_dispatch_times_out
     let context = dynamo_backend_common::testing::mock_context();
     let mut request = decode_request();
     request.output_options.logprobs = Some(1);
+    let expected_error =
+        crate::convert::build_generate_request(&request, context.id(), &discovered(DECODE))
+            .expect_err("logprobs are unsupported");
+
     tokio::time::pause();
     let dispatch = open(&engine, request, context);
     tokio::pin!(dispatch);
@@ -442,10 +461,7 @@ async fn a_rejected_decode_leg_returns_its_error_when_cleanup_dispatch_times_out
         .expect("cleanup dispatch stops at its deadline");
     let error = next_within(&mut stream).await.expect_err("local rejection");
     assert_backend(&error, BackendError::InvalidArgument);
-    assert_eq!(
-        error.message(),
-        "logprobs are not supported by the LPX sidecar"
-    );
+    assert_eq!(error.to_string(), expected_error.to_string());
     assert!(stream.next().await.is_none());
 }
 
