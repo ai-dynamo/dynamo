@@ -312,7 +312,7 @@ async fn a_guided_decode_preserves_the_session_and_salt_even_on_rejection() {
 }
 
 #[tokio::test]
-async fn an_oversized_json_request_releases_the_staged_session_before_returning_the_size_error() {
+async fn an_oversized_json_request_attempts_cleanup_once_and_returns_the_size_error() {
     let fake = FakeEngine::new(DECODE);
     *fake.0.model_info.lock().unwrap() =
         model_with_guide_and_cache_salt(pb::GuidedDecodingMode::JsonObject);
@@ -323,6 +323,27 @@ async fn an_oversized_json_request_releases_the_staged_session_before_returning_
     options.transport.max_message_size_bytes = NonZeroUsize::new(4096).unwrap();
     let (engine, _) = discover(options).await.unwrap();
     engine.start(0).await.unwrap();
+
+    // A cleanup must also fit. Its size error must not replace the original rejection.
+    let (mut request, _) = namespaced_decode_request(Some("tenant"));
+    request.token_ids = Arc::new(vec![u32::MAX; 1024]);
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(json!({"type":"object"})),
+        backend: Some(String::new()),
+        ..Default::default()
+    });
+    let outputs = tokio::time::timeout(Duration::from_secs(5), collect(&engine, request))
+        .await
+        .expect("local rejection");
+    let [Err(error)] = outputs.as_slice() else {
+        panic!("expected guide rejection")
+    };
+    assert_backend(error, BackendError::InvalidArgument);
+    assert_eq!(
+        error.message(),
+        "LPX does not support a guided decoding backend override"
+    );
+    assert!(server.fake.requests().is_empty());
 
     let (mut request, kv) = namespaced_decode_request(Some("tenant"));
     // The one-token cleanup keeps the prompt and session but omits the stops.
@@ -357,6 +378,35 @@ async fn an_oversized_json_request_releases_the_staged_session_before_returning_
         Some(FinishReason::Stop)
     );
     assert_eq!(server.fake.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn an_ambiguous_guided_dispatch_never_sends_a_second_handoff() {
+    let fake = FakeEngine::new(DECODE).with_behavior(Behavior::Unavailable);
+    *fake.0.model_info.lock().unwrap() =
+        model_with_guide_and_cache_salt(pb::GuidedDecodingMode::JsonObject);
+    let server = FakeServer::start(fake).await;
+    let engine = discover_and_start(&server, DECODE).await;
+    let (mut request, kv) = namespaced_decode_request(Some("tenant"));
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(json!({"type":"object"})),
+        ..Default::default()
+    });
+    let context = dynamo_backend_common::testing::mock_context();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.generate(request, GenerateContext::new(context, None)),
+    )
+    .await
+    .expect("dispatch");
+    let Err(error) = result else {
+        panic!("expected a retryable dispatch error")
+    };
+    assert!(error.message().contains("ambiguous dispatch"));
+    let sent = server.fake.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].kv, Some(kv));
+    assert!(sent[0].guided.is_some());
 }
 
 /// A local rejection still dispatches the handoff, then drops the stream
