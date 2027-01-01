@@ -75,7 +75,7 @@ from .thinking import (
     glm_prompt_reasoning_open,
 )
 from .token_id_prefix import TokenIdPrefix
-from .utils import PreprocessError, legacy_guided_decoding
+from .utils import PreprocessError, guided_decoding_modifiers, legacy_guided_decoding
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -521,8 +521,9 @@ def _build_assistant_guided_decoding(
     if legacy_guidance:
         # Legacy guided_* takes precedence over structured_outputs (prior
         # behavior), but as a single constraint.
-        # legacy_guided_decoding already carried whitespace_pattern across.
-        guided_decoding = legacy_guidance
+        return legacy_guidance
+    if guided_decoding is not None:
+        guided_decoding.update(guided_decoding_modifiers(request_extra))
     return guided_decoding
 
 

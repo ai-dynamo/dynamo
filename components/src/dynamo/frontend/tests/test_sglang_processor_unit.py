@@ -3959,11 +3959,25 @@ class TestPreprocessChatRequest:  # FRONTEND.1 — chat-template input preproces
             ({"guided_regex": "a+"}, {"regex": "a+"}),
             ({"guided_grammar": 'root ::= "a"'}, {"grammar": 'root ::= "a"'}),
             ({"guided_choice": ["a", "b"]}, {"choice": ["a", "b"]}),
+            (
+                {"guided_choice": ["a"], "guided_decoding_backend": ""},
+                {"choice": ["a"], "backend": ""},
+            ),
+            (
+                {
+                    "response_format": {"type": "json_object"},
+                    "guided_decoding_backend": "xgrammar",
+                    "guided_whitespace_pattern": "",
+                },
+                {
+                    "json": {"type": "object"},
+                    "backend": "xgrammar",
+                    "whitespace_pattern": "",
+                },
+            ),
         ],
     )
-    def test_legacy_guided_constraints_are_forwarded(
-        self, tokenizer, payload, expected
-    ):
+    def test_guided_constraints_are_forwarded(self, tokenizer, payload, expected):
         result = preprocess_chat_request(
             {
                 "model": MODEL,

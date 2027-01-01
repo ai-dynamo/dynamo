@@ -8,6 +8,7 @@ import pytest
 from dynamo.frontend.utils import (
     backend_invalid_argument_to_http_error,
     handle_engine_error,
+    legacy_guided_decoding,
     make_backend_error,
     make_internal_error,
     parsed_finish_reason,
@@ -59,6 +60,21 @@ class TestValidateLegacyGuidedDecodingConstraints:
             match="Only one guided-decoding constraint can be set; received:",
         ):
             validate_legacy_guided_decoding_constraints(payload)
+
+    @pytest.mark.parametrize("backend", ["", "xgrammar"])
+    def test_forwards_explicit_modifiers_with_the_guide(self, backend):
+        guide = legacy_guided_decoding(
+            {
+                "guided_json": {"type": "object"},
+                "guided_decoding_backend": backend,
+                "guided_whitespace_pattern": "",
+            }
+        )
+        assert guide == {
+            "json": {"type": "object"},
+            "backend": backend,
+            "whitespace_pattern": "",
+        }
 
     def test_accepts_one_constraint_and_ignores_modifiers(self):
         validate_legacy_guided_decoding_constraints(

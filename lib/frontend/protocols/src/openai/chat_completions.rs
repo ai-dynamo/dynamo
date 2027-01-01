@@ -834,6 +834,25 @@ mod tests {
     }
 
     #[test]
+    fn explicit_guided_json_takes_precedence_over_a_named_response_schema_without_tools() {
+        let schema = json!({
+            "type": "object",
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"]
+        });
+        let mut extra = json!({
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "answer", "schema": schema, "strict": true}
+            }
+        });
+        assert_eq!(guided_for(&extra).json, Some(schema));
+        extra["guided_json"] = json!({"type": "object"});
+        ValidateRequest::validate(&chat_request_with(&extra)).unwrap();
+        assert_eq!(guided_for(&extra).json, Some(json!({"type": "object"})));
+    }
+
+    #[test]
     fn test_conflicting_guided_decoding_options_return_invalid_argument() {
         // Each pair is two constraints set at once; every one of them must be rejected.
         let conflicts = [

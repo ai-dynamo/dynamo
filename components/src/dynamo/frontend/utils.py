@@ -44,8 +44,20 @@ def validate_legacy_guided_decoding_constraints(request: dict[str, Any]) -> None
         )
 
 
+def guided_decoding_modifiers(request: dict[str, Any]) -> dict[str, Any]:
+    """Preserve explicit modifiers, including empty strings, for worker validation."""
+    return {
+        key: request[field]
+        for field, key in (
+            ("guided_decoding_backend", "backend"),
+            ("guided_whitespace_pattern", "whitespace_pattern"),
+        )
+        if request.get(field) is not None
+    }
+
+
 def legacy_guided_decoding(request: dict[str, Any]) -> dict[str, Any] | None:
-    """Convert one legacy guided-decoding constraint and its modifier to a dict."""
+    """Convert one legacy guided-decoding constraint and its modifiers to a dict."""
     validate_legacy_guided_decoding_constraints(request)
     choice = request.get("guided_choice")
     for key, value in (
@@ -55,11 +67,7 @@ def legacy_guided_decoding(request: dict[str, Any]) -> dict[str, Any] | None:
         ("choice", choice or None),
     ):
         if value is not None:
-            guidance = {key: value}
-            whitespace_pattern = request.get("guided_whitespace_pattern")
-            if whitespace_pattern is not None:
-                guidance["whitespace_pattern"] = whitespace_pattern
-            return guidance
+            return {key: value, **guided_decoding_modifiers(request)}
     return None
 
 

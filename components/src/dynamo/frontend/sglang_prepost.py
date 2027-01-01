@@ -59,7 +59,12 @@ from .thinking import (
     apply_default_thinking_mode_to_template_kwargs,
     glm_prompt_reasoning_open,
 )
-from .utils import PreprocessError, legacy_guided_decoding, random_call_id
+from .utils import (
+    PreprocessError,
+    guided_decoding_modifiers,
+    legacy_guided_decoding,
+    random_call_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1031,6 +1036,8 @@ def preprocess_chat_request(
             force_reasoning = glm_open
 
     response_format_guided_decoding = build_response_format_guided_decoding(request)
+    if response_format_guided_decoding is not None:
+        response_format_guided_decoding.update(guided_decoding_modifiers(request))
     tool_call_guided_decoding = build_tool_call_guided_decoding(
         request,
         tool_call_parser_name=tool_call_parser_name,
@@ -1042,9 +1049,6 @@ def preprocess_chat_request(
         full_assistant_ebnf_supported=full_assistant_ebnf_supported,
         reasoning_open=force_reasoning if glm_open is None else glm_open,
     )
-    # This path also never reads the legacy guided_json / guided_regex /
-    # guided_grammar / guided_choice fields at all, so those are dropped silently
-    # while both other paths honor them (and reject them against a forced choice).
     if (
         response_format_guided_decoding is not None
         and tool_call_guided_decoding is not None

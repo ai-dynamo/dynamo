@@ -5746,6 +5746,14 @@ class TestToolCallGuidedDecoding:
                 {"response_format": {"type": "json_object"}},
                 {"json": {"type": "object"}},
             ),
+            (
+                {
+                    "response_format": {"type": "json_object"},
+                    "guided_decoding_backend": "",
+                    "guided_whitespace_pattern": " *",
+                },
+                {"json": {"type": "object"}, "backend": "", "whitespace_pattern": " *"},
+            ),
             ({"guided_regex": "yes|no"}, {"regex": "yes|no"}),
         ],
     )
