@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for the sample engine's disaggregation dispatch."""
@@ -92,7 +92,7 @@ async def test_decode_mode_rejects_request_without_prefill_result():
         disaggregation_mode=DisaggregationMode.DECODE,
     )
     # Decode workers can't proceed without the prefill peer's payload.
-    with pytest.raises(ValueError, match="prefill_result"):
+    with pytest.raises(RuntimeError, match="prefill_result"):
         async for _ in engine.generate({"token_ids": [1, 2, 3]}, _ctx()):
             pass
 
@@ -232,7 +232,7 @@ async def test_encoder_routed_worker_requires_encoder_result():
         "multi_modal_data": {"image": [{"url": "data:image/png;base64,AA=="}]},
     }
 
-    with pytest.raises(ValueError, match="no encoder_result"):
+    with pytest.raises(RuntimeError, match="no encoder_result"):
         await _collect(engine, request)
 
 
@@ -369,7 +369,7 @@ async def test_decode_without_probe_marker_still_requires_prefill_result():
     engine = SampleLLMEngine(
         max_tokens=2, delay=0.0, disaggregation_mode=DisaggregationMode.DECODE
     )
-    with pytest.raises(ValueError, match="prefill_result"):
+    with pytest.raises(RuntimeError, match="prefill_result"):
         await _collect(engine, {"token_ids": [1]})
 
 

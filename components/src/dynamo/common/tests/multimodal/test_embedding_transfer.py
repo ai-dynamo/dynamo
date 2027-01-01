@@ -19,6 +19,7 @@ from dynamo.common.multimodal.embedding_transfer import (
     LocalEmbeddingSender,
     NixlReadEmbeddingReceiver,
     NixlReadEmbeddingSender,
+    NixlTransferRequest,
     NixlWriteEmbeddingReceiver,
     NixlWriteEmbeddingSender,
     RingBuffer,
@@ -157,6 +158,32 @@ class TestNixlReadEmbeddingTransfer:
         await benchmark(sender, receiver, from_cuda=True)
 
 
+@pytest.mark.gpu_0
+@pytest.mark.asyncio
+async def test_write_receiver_missing_sender_metadata_does_not_borrow_buffer():
+    receiver = NixlWriteEmbeddingReceiver.__new__(NixlWriteEmbeddingReceiver)
+    receiver.remote_agents = {}
+    receiver.nixl_agent = MagicMock()
+    receiver.ring_buffer = MagicMock()
+    request = TransferRequest(
+        embeddings_shape=[2, 2],
+        embedding_dtype_str="torch.float32",
+        serialized_request=NixlTransferRequest(
+            sender_agent_id="new-sender",
+            agent_metadata=None,
+            tensor_id=0,
+            tensor_size=16,
+        ).model_dump_json(),
+    )
+
+    with pytest.raises(RuntimeError, match="Missing agent metadata for new sender"):
+        await receiver.receive_embeddings(request)
+
+    receiver.ring_buffer.get_buffer.assert_not_called()
+    receiver.nixl_agent.add_remote_agent.assert_not_called()
+    assert receiver.remote_agents == {}
+
+
 @pytest.mark.gpu_0  # Native NIXL agent is mocked; buffers are CPU tensors
 class TestNixlReadEmbeddingReceiverPreparation:
     @pytest.fixture
@@ -218,8 +245,7 @@ class TestNixlReadEmbeddingReceiverPreparation:
                 "kind READ",
             ),
             ("operation_kind", None, RuntimeError, "kind READ"),
-            # nixl_connect raises these itself; they are not receiver guards.
-            ("descriptors", [], ValueError, "at least one"),
+            ("descriptors", [], RuntimeError, "at least one"),
             (
                 "descriptors",
                 [{"ptr": 1, "size": 8}, {"ptr": 2, "size": 8}],
@@ -229,8 +255,8 @@ class TestNixlReadEmbeddingReceiverPreparation:
             ("descriptors", [{"ptr": 1, "size": 32}], RuntimeError, "same size"),
             ("descriptors", [{"size": 16}], RuntimeError, "cannot be zero"),
             ("notification_key", "", RuntimeError, "notification_key"),
-            ("nixl_metadata", "", ValueError, "cannot be empty"),
-            ("nixl_metadata", "not-hex", ValueError, "fromhex"),
+            ("nixl_metadata", "", RuntimeError, "cannot be empty"),
+            ("nixl_metadata", "not-hex", RuntimeError, "fromhex"),
             ("nixl_metadata", "00", zlib.error, "decompress"),
             (
                 "nixl_metadata",

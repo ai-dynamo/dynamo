@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Contract helpers for the unified-backend multimodal wire shape.
@@ -66,19 +66,19 @@ def require_encoder_result(
     bypassed encoder routing (or the engine is misconfigured).
 
     Raises:
-        ValueError: when ``encoder_result`` is absent.
-        ValueError: when ``encoder_result`` is not a ``dict`` (the wire
+        RuntimeError: when ``encoder_result`` is absent.
+        RuntimeError: when ``encoder_result`` is not a ``dict`` (the wire
             shape is object-only by contract).
     """
     encoder_result = request.get("encoder_result")
     if encoder_result is None:
-        raise ValueError(
+        raise RuntimeError(
             f"{mode.value} worker received request with no encoder_result; "
             "expected the frontend to forward the encoder handoff payload "
             "from an Encode peer"
         )
     if not isinstance(encoder_result, dict):
-        raise ValueError(
+        raise RuntimeError(
             f"encoder_result must be a JSON object (dict); got "
             f"{type(encoder_result).__name__}({encoder_result!r}). The wire "
             "shape is object-only by contract."
