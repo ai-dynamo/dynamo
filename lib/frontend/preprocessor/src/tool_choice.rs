@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Tool-choice guided decoding policy for OpenAI chat requests.
@@ -89,12 +89,20 @@ impl OpenAIPreprocessor {
         let tools = request
             .validated_effective_tools()
             .map_err(|error| invalid_argument(error.to_string(), None))?;
+        let deferred_stops =
+            crate::ResponseGrammarContext::has_bare_json(&common_request.sampling_options);
         let constraint = self.try_apply_tool_choice_guided_decoding(
             request,
             common_request,
             prompt_prefill.into(),
             tools.as_ref(),
         )?;
+        if deferred_stops
+            && !crate::ResponseGrammarContext::has_bare_json(&common_request.sampling_options)
+        {
+            self.expose_tool_parser_stops(request, &mut common_request.stop_conditions)
+                .map_err(|err| invalid_argument(err.to_string(), None))?;
+        }
         // Beam: a forced choice, an applicable `strict` tool, or explicit single-call mode
         // promises enforcement. When preprocessing could not install a tool grammar (the
         // prompt left the final channel open, the schema is outside the grammar, explicit

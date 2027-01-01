@@ -2309,13 +2309,16 @@ struct ResponseGrammarContext {
 }
 
 impl ResponseGrammarContext {
+    fn has_bare_json(options: &dynamo_frontend_protocols::worker::SamplingOptions) -> bool {
+        options
+            .guided_decoding
+            .as_ref()
+            .is_some_and(|guide| guide.json.is_some() && guide.structural_tag.is_none())
+    }
+
     fn from_request(request: &PreprocessedRequest, tracker: Option<Arc<RequestTracker>>) -> Self {
         Self {
-            json: request
-                .sampling_options
-                .guided_decoding
-                .as_ref()
-                .is_some_and(|guide| guide.json.is_some() && guide.structural_tag.is_none()),
+            json: Self::has_bare_json(&request.sampling_options),
             require_reasoning: request.require_reasoning,
             tracker,
         }
@@ -3965,26 +3968,11 @@ impl OpenAIPreprocessor {
         } else {
             stop_conditions.stop_token_ids_hidden = Some(hidden_eos_token_ids);
         }
-        // Some tool-call parsers terminate on a token that is also a model
-        // EOS (e.g. Harmony's `<|call|>` for gpt-oss). Left in the hidden
-        // set, the engine stops AND strips it, so the parser sees a
-        // truncated envelope and drops the call. Move such tokens to the
-        // visible set so the engine still stops on them but the token
-        // survives into output for the parser to consume. See PR #9778.
-        let mut visible_tool_parser_end_token_ids = Vec::new();
-        if let Some(stop_tokens) = &mut stop_conditions.stop_token_ids_hidden {
-            visible_tool_parser_end_token_ids =
-                self.remove_tool_parser_end_tokens_from_hidden_stops(request, stop_tokens)?;
-        }
-        if !visible_tool_parser_end_token_ids.is_empty() {
-            let visible_stops = stop_conditions
-                .stop_token_ids_visible
-                .get_or_insert_with(Vec::new);
-            for token_id in visible_tool_parser_end_token_ids {
-                if !visible_stops.contains(&token_id) {
-                    visible_stops.push(token_id);
-                }
-            }
+        let sampling_options = request.extract_sampling_options()?;
+        // A response format can still become a native frame. Delay parser-only
+        // stop visibility for JSON until the final guide has been selected.
+        if !ResponseGrammarContext::has_bare_json(&sampling_options) {
+            self.expose_tool_parser_stops(request, &mut stop_conditions)?;
         }
 
         // apply ignore eos if not already set
@@ -4009,7 +3997,7 @@ impl OpenAIPreprocessor {
             ));
         }
         builder.stop_conditions(stop_conditions);
-        builder.sampling_options(request.extract_sampling_options()?);
+        builder.sampling_options(sampling_options);
 
         // Some parsers rely on `<|tool_call>`, `<|channel>`, etc. being
         // visible in the decoded text. The default `skip_special_tokens=true`
@@ -4101,6 +4089,35 @@ impl OpenAIPreprocessor {
         }
 
         Ok(builder)
+    }
+
+    fn expose_tool_parser_stops<R: OAIChatLikeRequest>(
+        &self,
+        request: &R,
+        stop_conditions: &mut dynamo_frontend_protocols::worker::StopConditions,
+    ) -> Result<()> {
+        // Some tool-call parsers terminate on a token that is also a model
+        // EOS (e.g. Harmony's `<|call|>` for gpt-oss). Left in the hidden
+        // set, the engine stops AND strips it, so the parser sees a
+        // truncated envelope and drops the call. Move such tokens to the
+        // visible set so the engine still stops on them but the token
+        // survives into output for the parser to consume. See PR #9778.
+        let mut visible_tool_parser_end_token_ids = Vec::new();
+        if let Some(stop_tokens) = &mut stop_conditions.stop_token_ids_hidden {
+            visible_tool_parser_end_token_ids =
+                self.remove_tool_parser_end_tokens_from_hidden_stops(request, stop_tokens)?;
+        }
+        if !visible_tool_parser_end_token_ids.is_empty() {
+            let visible_stops = stop_conditions
+                .stop_token_ids_visible
+                .get_or_insert_with(Vec::new);
+            for token_id in visible_tool_parser_end_token_ids {
+                if !visible_stops.contains(&token_id) {
+                    visible_stops.push(token_id);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn remove_tool_parser_end_tokens_from_hidden_stops<R: OAIChatLikeRequest>(
@@ -6085,34 +6102,30 @@ impl OpenAIPreprocessor {
         Ok(ToolProcessingRoute::LegacyJail(effective_tool_call_parser))
     }
 
-    /// Whether the worker contract proves that bare JSON starts in the answer phase.
+    /// Whether the worker applies a grammar from the first token.
     ///
     /// A request gate defers grammar activation only when `require_reasoning` is set.
     /// Missing, malformed, or conflicting metadata is unknown and must keep parsing.
-    fn json_grammar_is_immediate(
+    fn grammar_is_immediate(
         config: &dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
         require_reasoning: bool,
-    ) -> bool {
+    ) -> Option<bool> {
         use dynamo_model_card::local_model::runtime_config::{
             TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
             TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
         };
-        let Ok(native_gate) = config
+        let native_gate = config
             .get_engine_specific::<bool>(TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY)
-        else {
-            return false;
-        };
-        let Ok(request_gate) =
-            config.get_engine_specific::<bool>(TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY)
-        else {
-            return false;
-        };
+            .ok()?;
+        let request_gate = config
+            .get_engine_specific::<bool>(TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY)
+            .ok()?;
         match (native_gate, request_gate) {
-            (Some(false), None) => true,
-            (None, Some(gate)) => !gate || !require_reasoning,
+            (Some(gate), None) => Some(!gate),
+            (None, Some(gate)) => Some(!gate || !require_reasoning),
             // Older workers, invalid or conflicting contracts cannot prove that
             // JSON-shaped output is an answer rather than reasoning.
-            _ => false,
+            _ => None,
         }
     }
 
@@ -6145,7 +6158,7 @@ impl OpenAIPreprocessor {
         let runtime_configs = self.runtime_configs.clone();
         // Only in-process, single-engine constructors have no worker watch.
         let static_immediate = runtime_configs.is_none()
-            && Self::json_grammar_is_immediate(&self.runtime_config, require_reasoning);
+            && Self::grammar_is_immediate(&self.runtime_config, require_reasoning) == Some(true);
         Box::pin(async_stream::stream! {
             let mut stream = stream;
             // Split routers report the actual worker on their first data
@@ -6170,8 +6183,8 @@ impl OpenAIPreprocessor {
             let immediate = runtime_configs.as_ref().map_or(static_immediate, |configs| {
                 if configs.has_changed().is_err() { return false; }
                 tracker.as_ref().and_then(|tracker| tracker.decode_worker_id())
-                    .and_then(|id| configs.borrow().get(&id).map(|config| {
-                        Self::json_grammar_is_immediate(config, require_reasoning)
+                    .and_then(|id| configs.borrow().get(&id).and_then(|config| {
+                        Self::grammar_is_immediate(config, require_reasoning)
                     }))
                     .unwrap_or(false)
             });
@@ -14480,6 +14493,8 @@ mod tests {
                 [1] => "{}",
                 [HARMONY_RETURN_TOKEN_ID] => "<|return|>",
                 [1, HARMONY_RETURN_TOKEN_ID] => "{}<|return|>",
+                [3] => r#"{"literal":"<|return|>"}"#,
+                [3, HARMONY_RETURN_TOKEN_ID] => r#"{"literal":"<|return|>"}<|return|>"#,
                 _ => "",
             };
             Ok(dynamo_tokenizers::traits::DecodeResult::Complete(
@@ -14503,6 +14518,203 @@ mod tests {
         preprocessor.tool_call_parser = Some("harmony".to_string());
         preprocessor.tokenizer = Arc::new(HiddenStopTokenizer);
         preprocessor
+    }
+
+    #[tokio::test]
+    async fn harmony_marks_only_parser_stops_for_native_frames() {
+        use dynamo_frontend_protocols::openai::chat_completions::DeltaAggregator;
+        use dynamo_model_card::checked_file::CheckedFile;
+        use dynamo_model_card::model_card::ModelInfoType;
+        use serde_json::json;
+
+        let mut mdc = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            json!({"architectures":[], "model_type":"",
+            "eos_token_id":[HARMONY_CALL_TOKEN_ID, HARMONY_RETURN_TOKEN_ID]})
+            .to_string(),
+        )
+        .unwrap();
+        mdc.model_info = Some(ModelInfoType::HfConfigJson(
+            CheckedFile::from_disk(&path).unwrap(),
+        ));
+        let mut preprocessor = Arc::try_unwrap(OpenAIPreprocessor::new(mdc).unwrap())
+            .ok()
+            .unwrap();
+        preprocessor.runtime_config = glm_json_timing_config(None, Some(json!(false)));
+        preprocessor.tool_call_parser = Some("harmony".into());
+        preprocessor.runtime_config.tool_call_parser = Some("harmony".into());
+        preprocessor.runtime_config.reasoning_parser = Some("gpt_oss".into());
+        preprocessor.tokenizer = Arc::new(HiddenStopTokenizer);
+        let mut request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+            "model":"test", "messages":[{"role":"user","content":"answer"}],
+            "tools":[{"type":"function","function":{"name":"get_weather",
+                "strict":false, "parameters":{"type":"object"}}}], "tool_choice":"auto"
+        }))
+        .unwrap();
+        let build = |req: &NvCreateChatCompletionRequest| {
+            preprocessor
+                .builder(req)
+                .unwrap()
+                .token_ids(vec![1])
+                .build()
+                .unwrap()
+        };
+        let native = build(&request);
+        assert_eq!(
+            native.stop_conditions.stop_token_ids_visible.as_deref(),
+            Some([HARMONY_CALL_TOKEN_ID, HARMONY_RETURN_TOKEN_ID].as_slice())
+        );
+        let mut framed = request.clone();
+        framed.inner.response_format =
+            Some(serde_json::from_value(json!({"type":"json_object"})).unwrap());
+        let mut framed_common = build(&framed);
+        assert!(ResponseGrammarContext::has_bare_json(
+            &framed_common.sampling_options
+        ));
+        let framed_constraint = preprocessor
+            .apply_tool_choice_guided_decoding(&framed, &mut framed_common, false)
+            .unwrap();
+        assert!(framed_constraint.uses_structural_tag());
+        assert_eq!(
+            framed_common.stop_conditions.stop_token_ids_visible,
+            native.stop_conditions.stop_token_ids_visible
+        );
+
+        request.common.guided_json = Some(json!({"type":"object"}));
+        for (id, explicit, untrimmed, expected) in [
+            (1, false, false, "{}"),
+            (1, true, false, "{}<|return|>"),
+            (1, false, true, "{}<|return|>"),
+            (3, false, false, r#"{"literal":"<|return|>"}"#),
+        ] {
+            let mut common = build(&request);
+            if explicit {
+                common.stop_conditions.stop_token_ids_visible = Some(vec![HARMONY_RETURN_TOKEN_ID]);
+            }
+            common.output_options.no_stop_trim = Some(untrimmed);
+            let constraint = preprocessor
+                .apply_tool_choice_guided_decoding(&request, &mut common, false)
+                .unwrap();
+            assert_eq!(
+                common.stop_conditions.stop_token_ids_visible,
+                explicit.then_some(vec![HARMONY_RETURN_TOKEN_ID])
+            );
+            let mut decoder = backend::Decoder::new(
+                dynamo_tokenizers::DecodeStream::new(Arc::new(HiddenStopTokenizer), &[], false),
+                common.stop_conditions.clone(),
+                false,
+                common.output_options.no_stop_trim.unwrap_or(false),
+                false,
+                None,
+                None,
+            );
+            let result = decoder
+                .process_token_ids(&[id, HARMONY_RETURN_TOKEN_ID])
+                .unwrap();
+            assert!(result.stop_trigger.is_some());
+            assert_eq!(result.tokens.len(), 2);
+            let text = result.text.unwrap();
+            assert_eq!(text, expected);
+            let route = ToolProcessingRoute::Unified("gpt_oss");
+            let chunks = preprocessor
+                .postprocessor_parsing_stream_with_constraint(
+                    stream::iter([
+                        glm_json_chunk(&text, false),
+                        glm_json_chunk("", true),
+                        reasoning_usage_trailer(2, None),
+                    ]),
+                    &request,
+                    false.into(),
+                    constraint,
+                    route,
+                    ResponseGrammarContext::from_request(&common, None),
+                )
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            assert_eq!(gpt_oss_stream_text(&chunks), (text.clone(), String::new()));
+            let options = crate::parsing_options::apply_request_tool_call_parsing_options(
+                ParsingOptions::new(Some("harmony".into()), Some("gpt_oss".into())),
+                &request,
+            )
+            .unwrap();
+            let response =
+                DeltaAggregator::apply_for_selected_unified_parser(stream::iter(chunks), options)
+                    .await
+                    .unwrap();
+            let choice = &response.inner.choices[0];
+            assert_eq!(
+                choice.message.content,
+                Some(ChatCompletionMessageContent::Text(text))
+            );
+            assert_eq!(choice.finish_reason, Some(FinishReason::Stop));
+            assert_eq!(response.inner.usage.unwrap().completion_tokens, 2);
+        }
+    }
+
+    #[test]
+    fn hermes_requires_compatible_worker_timing_for_open_reasoning() {
+        use serde_json::json;
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+            "model":"test", "messages":[{"role":"user","content":"weather"}],
+            "tool_choice":"required","tools":[{"type":"function","function":{"name":"weather",
+                "parameters":{"type":"object","properties":{"city":{"type":"string"}},
+                "required":["city"],"additionalProperties":false}}}]
+        }))
+        .unwrap();
+        let config = |deferred| {
+            let mut cfg = if deferred {
+                glm_json_timing_config(Some(json!(true)), None)
+            } else {
+                glm_json_timing_config(None, Some(json!(false)))
+            };
+            cfg.tool_call_parser = Some("hermes".into());
+            cfg.reasoning_parser = Some("qwen3".into());
+            cfg.structural_tag = Some(Default::default());
+            cfg
+        };
+        for deferred in [false, true] {
+            let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
+            preprocessor.runtime_config = config(deferred);
+            preprocessor.structural_tag_reasoning_boundary =
+                structural_tag::validate_runtime_config(&preprocessor.runtime_config).unwrap();
+            preprocessor.tool_call_parser = Some("hermes".into());
+            for (mixed, open) in [(false, true), (true, true), (true, false)] {
+                let (_tx, rx) = tokio::sync::watch::channel(HashMap::from([
+                    (1, config(deferred)),
+                    (2, config(deferred != mixed)),
+                ]));
+                preprocessor.runtime_configs = Some(rx);
+                let mut common = preprocessor
+                    .builder(&request)
+                    .unwrap()
+                    .token_ids(vec![1])
+                    .build()
+                    .unwrap();
+                let result =
+                    preprocessor.apply_tool_choice_guided_decoding(&request, &mut common, open);
+                if mixed && open {
+                    assert!(result.unwrap_err().to_string().contains("reasoning"));
+                } else {
+                    assert!(result.unwrap().uses_structural_tag());
+                    let tag = common
+                        .sampling_options
+                        .guided_decoding
+                        .unwrap()
+                        .structural_tag
+                        .unwrap()
+                        .to_string();
+                    assert_eq!(tag.contains("</think>"), open && !deferred);
+                }
+            }
+        }
     }
 
     #[test]
