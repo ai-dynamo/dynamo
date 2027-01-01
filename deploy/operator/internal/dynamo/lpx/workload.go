@@ -17,6 +17,9 @@ import (
 )
 
 const (
+	CyborgPlacementLabel        = "lpx.nvidia.com/cyborg-placement"
+	CyborgPlacementPerFabricPod = "per-fabric-pod"
+
 	lpxScalingGroupTemplateName = "lpx"
 	conductorTemplateName       = "cond"
 	maxWorkloadReplicas         = 2496
@@ -101,7 +104,7 @@ func newWorkload(
 	}
 
 	// Bound the authored capacity, then each role's longest Pod name at any supported capacity.
-	if err := w.ValidateReplicas(scalingGroupReplicas); err != nil {
+	if err := ValidateReplicas(scalingGroupReplicas); err != nil {
 		return nil, err
 	}
 	if w.Pipeline() == PipelineHybrid {
@@ -201,7 +204,7 @@ func (w *Workload) ValidateConductorReplicas(replicas int32) error {
 
 // ValidateReplicas bounds a scaling-group replica count.
 // Resolution has checked the Pod hostnames for every count in this range.
-func (w *Workload) ValidateReplicas(replicas int32) error {
+func ValidateReplicas(replicas int32) error {
 	if replicas < 0 || replicas > maxWorkloadReplicas {
 		return fmt.Errorf("LPX replica count must be between 0 and %d", maxWorkloadReplicas)
 	}

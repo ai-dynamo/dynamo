@@ -10,6 +10,7 @@ import (
 
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
 	grovecommon "github.com/ai-dynamo/grove/operator/api/common"
 	groveconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
@@ -20,11 +21,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// Desired requests without a UID have not been observed in Kubernetes.
 func requestedAgents(requests map[string]*lpxv1alpha1.LPUPipelineRequest) map[string]bool {
 	agents := make(map[string]bool, len(requests))
 	for _, request := range requests {
-		if local := request.Spec.NodeLocal; local != nil && request.UID != "" && request.DeletionTimestamp.IsZero() {
+		if local := request.Spec.NodeLocal; local != nil && request.DeletionTimestamp.IsZero() {
 			agents[local.AgentPodCliqueRef.Name] = true
 		}
 	}
@@ -90,8 +90,12 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 	if pcsg.Spec.Replicas != replicas || pcsg.Status.CurrentPodCliqueSetGenerationHash == nil || *pcsg.Status.CurrentPodCliqueSetGenerationHash != *hash {
 		return pending("LPX scaling group has not applied the desired revision and capacity")
 	}
+	if err := lpx.ValidateReplicas(replicas); err != nil {
+		return pending(err.Error())
+	}
 	// Observe every member before returning so partial draft readiness remains visible.
 	completed = pcsg.Status.Replicas == replicas && pcsg.Status.UpdatedReplicas == replicas
+	conductor := component.ComponentRole(v1beta1.ComponentRoleLPXConductor)
 	unreadyMessage := ""
 	for replica := range replicas {
 		replicaReady := true
@@ -103,7 +107,14 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 			memberName := template.Labels[commonconsts.KubeLabelDynamoComponent]
 			draft, isDraft := statuses[memberName]
 
-			readiness := lpxCliqueReadiness(ctx, pclqs[name], name, *hash, isDraft)
+			clique := pclqs[name]
+			readiness := lpxCliqueReadiness(ctx, clique, name, *hash, isDraft)
+			if template.Annotations[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleCyborgWorker && clique != nil &&
+				clique.Labels[lpx.CyborgPlacementLabel] != lpx.CyborgPlacementPerFabricPod && conductor != nil &&
+				conductor.Replicas != nil && clique.Spec.Replicas != *conductor.Replicas {
+				readiness.ready = false
+				readiness.reason = fmt.Sprintf("Waiting for %s to apply the requested worker count", name)
+			}
 			if template.Annotations[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleAgent && !agents[name] {
 				readiness.ready = false
 				readiness.reason = fmt.Sprintf("Waiting for the LPUPipelineRequest for %s", name)
@@ -151,8 +162,7 @@ func lpxCliqueReadiness(ctx context.Context, pclq *grovev1alpha1.PodClique, name
 }
 
 // observeLPXRole calculates readiness and complete-instance counts from a non-nil
-// PodClique at the accepted PCS revision. Capacity reconciliation has already
-// applied explicit counts; omitted counts retain the observed external capacity.
+// PodClique at the accepted PCS revision.
 func observeLPXRole(ctx context.Context, pclq *grovev1alpha1.PodClique) groveComponentReadiness {
 	role := groveComponentReadiness{}
 	replicas := pclq.Spec.Replicas

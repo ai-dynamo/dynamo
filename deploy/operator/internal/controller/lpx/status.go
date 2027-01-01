@@ -87,7 +87,7 @@ func readyCondition(generation int64, state v1beta1.DGDState, message string) me
 }
 
 // setPipelineRequestReadyCondition reports the first current failure, otherwise the first
-// non-Bound request, and returns whether every desired request is Bound.
+// non-Bound request, and returns whether every observed request is Bound.
 // Absent receipts and stale receipts are still pending.
 func setPipelineRequestReadyCondition(conditions *[]metav1.Condition, generation int64, requests map[string]*lpxv1alpha1.LPUPipelineRequest) bool {
 	// Failures outrank pending receipts; stable name order keeps diagnostics consistent.
@@ -133,7 +133,7 @@ func setPipelineRequestReadyCondition(conditions *[]metav1.Condition, generation
 func setPipelineRequestPhaseCondition(conditions *[]metav1.Condition, generation int64, status *lpxv1alpha1.LPUPipelineRequestStatus) {
 	// A missing or stale receipt cannot establish scheduler progress.
 	if status == nil {
-		meta.SetStatusCondition(conditions, readyCondition(generation, v1beta1.DGDStatePending, "LPUPipelineRequest is published"))
+		meta.SetStatusCondition(conditions, readyCondition(generation, v1beta1.DGDStatePending, "Waiting for the scheduler to observe the LPUPipelineRequest"))
 		return
 	}
 

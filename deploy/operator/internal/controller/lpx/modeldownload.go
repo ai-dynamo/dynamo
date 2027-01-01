@@ -52,7 +52,6 @@ func newLPXModelRegistry(config *configv1alpha1.OperatorConfiguration) (lpx.Mode
 type downloadProgress struct {
 	keys              map[string]bool
 	checkpointSources map[string][]string
-	cold              bool
 	waiting           bool
 	retry             bool
 }
@@ -80,7 +79,6 @@ func checkDownloads[T any](q *downloadQueue, owner *v1beta1.DynamoGraphDeploymen
 		completed, exhausted := q.ensure(owner, k, func(ctx context.Context) (bool, error) { return run(ctx, item) }, progress.checkpointSources[k]...)
 		if time.Since(completed) >= modelDownloadRefreshInterval {
 			pending = append(pending, k)
-			progress.cold = progress.cold || completed.IsZero()
 			progress.waiting = true
 			progress.retry = progress.retry || !exhausted
 			continue

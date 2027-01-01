@@ -34,10 +34,10 @@ const (
 	// the user documentation: it needs a Grove that keeps the scheduling gates of a
 	// Pod template (ai-dynamo/grove#1019).
 	cyborgPlacementAnnotation   = "lpx.nvidia.com/cyborg-placement"
-	cyborgPlacementPerFabricPod = "per-fabric-pod"
+	cyborgPlacementPerFabricPod = lpx.CyborgPlacementPerFabricPod
 	// cyborgPlacementLabel is on the Cyborg PodCliques and Pods that this controller
 	// places. Its value is the placement mode.
-	cyborgPlacementLabel = "lpx.nvidia.com/cyborg-placement"
+	cyborgPlacementLabel = lpx.CyborgPlacementLabel
 	// cyborgPlacementGate is the scheduling gate that holds a placed Cyborg Pod until
 	// its pin. It is in the Cyborg Pod template, and Grove must copy the gates of a
 	// template to the Pods that it creates. A Pod without the gate gets no placement.

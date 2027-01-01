@@ -434,7 +434,7 @@ func TestScalePodCliques(t *testing.T) {
 			})
 
 			t.Log("Report successful writes, including partial progress, without mutating observations")
-			changed, err := scalePodCliques(t.Context(), cl, pcsg, pclqs, "worker", tc.replicas)
+			changed, err := scalePodCliques(t.Context(), cl, pcsg, pclqs, "worker", tc.replicas, false)
 			if tc.failOnWrite > 0 {
 				require.ErrorIs(t, err, conflict)
 			} else {

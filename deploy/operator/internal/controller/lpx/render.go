@@ -244,12 +244,13 @@ func (r *graphReconciler) renderDesiredPodCliqueSet(
 	dgd *v1beta1.DynamoGraphDeployment,
 	workloads []*lpx.Workload,
 	existingPCS *grovev1alpha1.PodCliqueSet,
+	createIdentity bool,
 ) (*grovev1alpha1.PodCliqueSet, []client.Object, error) {
 	pcs, resources, err := r.renderPodCliqueSet(ctx, deployment, dgd, workloads, existingPCS)
 	if err != nil {
 		return nil, nil, err
 	}
-	return pcs, resources, r.stampClientIdentity(ctx, dgd, pcs)
+	return pcs, resources, r.stampClientIdentity(ctx, dgd, pcs, createIdentity)
 }
 
 // stampClientIdentity gives every LPX Pod its DGD's UID label, and mounts into each agent Pod's main
@@ -258,12 +259,12 @@ func (r *graphReconciler) renderDesiredPodCliqueSet(
 // also publish the certificate in an annotation, so node-side software can authenticate them.
 // Secret references to the cluster-wide MPI SSH Secret in LPX Pods get the DGD's own SSH key pair
 // instead, under the same key names, so one DGD's key no longer opens another DGD's Pods.
-func (r *graphReconciler) stampClientIdentity(ctx context.Context, dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet) error {
+func (r *graphReconciler) stampClientIdentity(ctx context.Context, dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet, create bool) error {
 	name := "lpx-id-" + string(dgd.UID)
 	key := client.ObjectKey{Namespace: dgd.Namespace, Name: name}
 	identity := &corev1.Secret{}
 	err := r.Get(ctx, key, identity)
-	if apierrors.IsNotFound(err) {
+	if create && apierrors.IsNotFound(err) {
 		if identity, err = newClientIdentitySecret(dgd.Namespace, name); err == nil {
 			if err = controllerutil.SetControllerReference(dgd, identity, r.Scheme()); err == nil {
 				// An earlier reconcile may have created it before the cache observed it.

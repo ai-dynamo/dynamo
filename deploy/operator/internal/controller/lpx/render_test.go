@@ -937,7 +937,7 @@ func renderLPXTestPodCliqueSet(
 	t.Helper()
 	rendered, _, err := reconciler.renderPodCliqueSet(ctx, deployment, dgd, []*lpx.Workload{desired.workload}, nil)
 	require.NoError(t, err)
-	require.NoError(t, reconciler.stampClientIdentity(ctx, dgd, rendered))
+	require.NoError(t, reconciler.stampClientIdentity(ctx, dgd, rendered, true))
 	return rendered
 }
 
@@ -1046,7 +1046,7 @@ func TestStampClientIdentity(t *testing.T) {
 	spec.Volumes = append(spec.Volumes, corev1.Volume{Name: "ssh-projected",
 		Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{Secret: &corev1.SecretProjection{
 			Name: "ssh-secret", Items: custom}}}}})
-	require.NoError(t, r.stampClientIdentity(ctx, dgd, fresh))
+	require.NoError(t, r.stampClientIdentity(ctx, dgd, fresh, true))
 	plain := 0
 	for _, clique := range fresh.Spec.Template.Cliques {
 		for _, volume := range clique.Spec.PodSpec.Volumes {
@@ -1067,7 +1067,7 @@ func TestStampClientIdentity(t *testing.T) {
 	t.Log("A Secret the DGD does not control is never adopted")
 	secret.OwnerReferences = nil
 	require.NoError(t, r.Update(ctx, secret))
-	require.ErrorContains(t, r.stampClientIdentity(ctx, dgd, again), "is not controlled by this DGD")
+	require.ErrorContains(t, r.stampClientIdentity(ctx, dgd, again, true), "is not controlled by this DGD")
 }
 
 func TestRecreatedClientIdentityRollsEveryClique(t *testing.T) {
@@ -1105,7 +1105,7 @@ func TestClientIdentityRejectsAuthoredVolumeOrMount(t *testing.T) {
 			r, desired := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
 			pcs, _, err := r.renderPodCliqueSet(ctx, child, dgd, []*lpx.Workload{desired.workload}, nil)
 			require.NoError(t, err)
-			require.ErrorContains(t, r.stampClientIdentity(ctx, dgd, pcs), "LPX agent template")
+			require.ErrorContains(t, r.stampClientIdentity(ctx, dgd, pcs, true), "LPX agent template")
 		})
 	}
 }

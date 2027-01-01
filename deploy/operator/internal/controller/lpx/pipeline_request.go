@@ -234,7 +234,7 @@ func (r *graphReconciler) reconcilePipelineRequests(
 			}
 		}
 	}
-	setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for Grove replicas and their LPX requests to reach the desired build")
+	setWorkloadPending(deployment, "Waiting for Grove replicas and their LPX requests to reach the desired build")
 	return nil
 }
 

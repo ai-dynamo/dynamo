@@ -270,9 +270,9 @@ SPDX-License-Identifier: Apache-2.0
   status and a committed execution accepted for that generation.
 - Exemption is not readiness: `NoFit` remains pending, and `Bound` still requires
   Grove runtime readiness.
-- The deadline is best effort: PCSG observation, download checks, compiler-registry
-  resolution and desired-state validation precede expiry evaluation. Their failures can delay
-  failure reporting and deadline cleanup indefinitely, including after expiry.
+- The deadline is best effort. PCSG observation, manifest resolution and
+  desired-state validation precede expiry evaluation. A pending download does
+  not block cleanup when the observed template matches the resolved workload.
 
 # Scheduling Failure and Cleanup
 
@@ -340,8 +340,10 @@ SPDX-License-Identifier: Apache-2.0
   minutes. Success or release by the last owner resets the attempt count.
 - Release removed build URLs when inputs change. During partial discovery,
   retain the checkpoints of immutable builds that the DGD still selects.
-- For an applied input, observe live Grove roles and matching LPRs during a
-  download or manifest outage. Preserve current scheduling failures. A draft
+- Observe live Grove roles and matching LPRs before manifest resolution.
+  WorkloadApplied records the generation whose rendered layout and spec
+  match the observed PCS. It does not certify live capacity.
+  Preserve current scheduling failures. A draft
   can have ready Grove instances while a missing Agent request reduces joint
   availability.
 - Use observed external capacity to retire excess LPRs after scheduler release.

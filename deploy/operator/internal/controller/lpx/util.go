@@ -157,13 +157,13 @@ func scalePodCliqueScalingGroup(ctx context.Context, cl client.Client, pcsg *gro
 // non-nil pcsg. Call only for explicitly managed capacity. A Cyborg fabric-pod
 // placement owns the capacity of its clique.
 // The provided PCLQs remain unchanged; the returned bool reports whether they were updated.
-func scalePodCliques(ctx context.Context, cl client.Client, pcsg *grovev1alpha1.PodCliqueScalingGroup, pclqs map[string]*grovev1alpha1.PodClique, templateName string, replicas int32) (bool, error) {
+func scalePodCliques(ctx context.Context, cl client.Client, pcsg *grovev1alpha1.PodCliqueScalingGroup, pclqs map[string]*grovev1alpha1.PodClique, templateName string, replicas int32, scaleDownOnly bool) (bool, error) {
 	var changed bool
 
 	for index := range pcsg.Spec.Replicas {
 		name := grovecommon.GeneratePodCliqueName(grovecommon.ResourceNameReplica{Name: pcsg.Name, Replica: int(index)}, templateName)
 		pclq := pclqs[name]
-		if pclq == nil || hasCyborgPlacement(pclq) || pclq.Spec.Replicas == replicas {
+		if pclq == nil || hasCyborgPlacement(pclq) || pclq.Spec.Replicas == replicas || scaleDownOnly && pclq.Spec.Replicas < replicas {
 			continue
 		}
 
