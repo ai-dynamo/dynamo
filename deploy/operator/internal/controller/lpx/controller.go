@@ -97,11 +97,50 @@ func (r *graphReconciler) GetRecorder() events.EventRecorder {
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;patch;delete
 // +kubebuilder:rbac:groups=core,resources=nodes,verbs=get;list;watch
 
+// A pending download can acknowledge a generation before its workload is applied.
+func workloadApplied(deployment *v1alpha1.LPXGraphDeployment) bool {
+	applied := meta.FindStatusCondition(deployment.Status.Conditions, workloadAppliedCondition)
+	if applied != nil {
+		return applied.ObservedGeneration == deployment.Generation && applied.Status == metav1.ConditionTrue
+	}
+	// Adopt the last successful observation from an older operator.
+	if deployment.Status.ObservedGeneration != deployment.Generation || !meta.IsStatusConditionTrue(deployment.Status.Conditions, v1alpha1.LPXReadyCondition) {
+		return false
+	}
+	markWorkloadApplied(deployment)
+	return true
+}
+
+func markWorkloadApplied(deployment *v1alpha1.LPXGraphDeployment) {
+	meta.SetStatusCondition(&deployment.Status.Conditions, metav1.Condition{
+		Type: workloadAppliedCondition, Status: metav1.ConditionTrue, ObservedGeneration: deployment.Generation,
+		Reason: "PodCliqueSetSynced", Message: "Grove configuration matches the LPX input",
+	})
+}
+
+func (r *graphReconciler) beginObservation(deployment *v1alpha1.LPXGraphDeployment) {
+	// Retain replica facts but invalidate readiness until this invocation observes the component.
+	for name, component := range deployment.Status.Components {
+		component.Conditions = nil
+		deployment.Status.Components[name] = component
+	}
+
+	// A new input can select a different ModelExpress server for the same URLs.
+	// Active downloads for unchanged URLs are shared by the process queue.
+	if deployment.Generation != deployment.Status.ObservedGeneration {
+		deployment.Status.ModelDownload = nil
+		if deployment.Status.CheckpointDownload != nil {
+			deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{}
+		}
+	}
+	markBuildCheckpointAdoption(r.config.Infrastructure.ModelExpressURL, deployment)
+}
+
 // Reconcile observes dependencies once, then persists the final child status.
 // Workload observations use the cache; Grove validates writes against its installed API.
 // Cached misses and write conflicts are retried.
 // These observations are not an atomic snapshot; watches converge later edits.
-func (r graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, err error) {
+func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	deployment := &v1alpha1.LPXGraphDeployment{}
 	if err := r.Get(ctx, req.NamespacedName, deployment); err != nil {
 		if apierrors.IsNotFound(err) && r.downloads != nil {
@@ -116,6 +155,10 @@ func (r graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 		return ctrl.Result{}, nil
 	}
 
+	return r.reconcileDeployment(ctx, deployment)
+}
+
+func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment) (result ctrl.Result, err error) {
 	// A step whose error must not stop the pass, and a final plan that the Cyborg
 	// placement refuses.
 	var stepErr, refused error
@@ -151,7 +194,7 @@ func (r graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 			deployment.Status.ObservedGeneration = deployment.Generation
 		}
 
-		if observe != nil && refused == nil && stepErr == nil && !meta.IsStatusConditionTrue(deployment.Status.Conditions, schedulingFailedCondition) {
+		if observe != nil && refused == nil && stepErr == nil {
 			observe()
 			deployment.Status.ObservedGeneration = deployment.Generation
 		}
@@ -168,46 +211,17 @@ func (r graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 		}
 	}(deployment.Status.DeepCopy())
 
-	// Retain replica facts but invalidate readiness until this invocation observes the component.
-	for name, component := range deployment.Status.Components {
-		component.Conditions = nil
-		deployment.Status.Components[name] = component
-	}
-
-	// A new input can select a different ModelExpress server for the same URLs.
-	// Active downloads for unchanged URLs are shared by the process queue.
-	if deployment.Generation != deployment.Status.ObservedGeneration {
-		deployment.Status.ModelDownload = nil
-		if deployment.Status.CheckpointDownload != nil {
-			deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{}
-		}
-	}
-	markBuildCheckpointAdoption(r.config.Infrastructure.ModelExpressURL, deployment)
-
+	r.beginObservation(deployment)
 	if !r.runtimeConfig.Gate.Enabled(features.Grove) {
 		setReadyCondition(deployment, v1beta1.DGDStateFailed, "Grove is disabled")
 		return ctrl.Result{}, nil
 	}
 
-	// DGD identity and input revision are checked before any workload writes.
-	// A cache miss or delayed handoff is not cleanup authority; owner GC handles deletion.
-	dgd, err := getDynamoGraphDeployment(ctx, r.Client, deployment)
-	if client.IgnoreNotFound(err) != nil {
+	dgd, err := r.matchingDGD(ctx, deployment)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if err != nil || !dgd.DeletionTimestamp.IsZero() || !dgd.HasLPXComponent() {
-		if r.downloads != nil {
-			r.downloads.releaseExcept(req.NamespacedName, nil)
-		}
-		setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for the matching DynamoGraphDeployment")
-		return ctrl.Result{}, nil
-	}
-
-	restartToken := dynamo.LPXRestartToken(dgd, deployment.Annotations[dynamo.LPXRestartAnnotation])
-	if revision, err := dynamo.ConfiguredLPXInputRevision(dgd, restartToken, r.config); err != nil {
-		return ctrl.Result{}, fmt.Errorf("compute DynamoGraphDeployment input revision: %w", err)
-	} else if deployment.Spec.InputRevision != revision {
-		log.FromContext(ctx).V(4).Info("LPXDynamoGraphDeployment is outdated", "expectedRevision", revision, "inputRevision", deployment.Spec.InputRevision)
+	if dgd == nil {
 		setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for the matching DynamoGraphDeployment")
 		return ctrl.Result{}, nil
 	}
@@ -263,10 +277,56 @@ func (r graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 	// Agents from the old template, requiring another release cycle.
 	stepErr = errors.Join(stepErr, r.removeReleasedAgentPods(ctx, pcsgs, requests))
 
+	if pcs != nil && workloadApplied(deployment) && !meta.IsStatusConditionTrue(deployment.Status.Conditions, schedulingFailedCondition) {
+		observe = func() {
+			r.reconcileReadiness(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests, meta.IsStatusConditionTrue(deployment.Status.Conditions, "ScalingDeferred"))
+		}
+	}
+	workloads, result, err := r.prepareWorkloads(ctx, deployment, dgd)
+	if err != nil || result.RequeueAfter > 0 {
+		return result, err
+	}
+	result, err = r.reconcileWorkloads(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests, workloads)
+	if err == nil || errors.As(err, new(invalidCapacity)) {
+		observe = nil
+	}
+	return result, err
+}
+
+func (r *graphReconciler) matchingDGD(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment) (*v1beta1.DynamoGraphDeployment, error) {
+	// DGD identity and input revision are checked before any workload writes.
+	// A cache miss or delayed handoff is not cleanup authority; owner GC handles deletion.
+	dgd, err := getDynamoGraphDeployment(ctx, r.Client, deployment)
+	if client.IgnoreNotFound(err) != nil {
+		return nil, err
+	}
+	if err != nil || !dgd.DeletionTimestamp.IsZero() || !dgd.HasLPXComponent() {
+		if r.downloads != nil {
+			r.downloads.releaseExcept(client.ObjectKeyFromObject(deployment), nil)
+		}
+		return nil, nil
+	}
+
+	restartToken := dynamo.LPXRestartToken(dgd, deployment.Annotations[dynamo.LPXRestartAnnotation])
+	if revision, err := dynamo.ConfiguredLPXInputRevision(dgd, restartToken, r.config); err != nil {
+		return nil, fmt.Errorf("compute DynamoGraphDeployment input revision: %w", err)
+	} else if deployment.Spec.InputRevision != revision {
+		log.FromContext(ctx).V(4).Info("LPXDynamoGraphDeployment is outdated", "expectedRevision", revision, "inputRevision", deployment.Spec.InputRevision)
+		return nil, nil
+	}
+
+	return dgd, nil
+}
+
+func (r graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment) (workloads []*lpx.Workload, result ctrl.Result, err error) {
 	if r.downloads != nil {
 		registry := &queuedRegistry{ModelRegistry: r.modelRegistry, queue: r.downloads, owner: dgd, keys: make(map[string]bool)}
 		r.modelRegistry = registry
 		defer func() {
+			// A failed manifest read cannot tell us which checkpoints are still needed.
+			if workloads == nil && deployment.Status.ObservedGeneration == deployment.Generation {
+				return
+			}
 			if status := deployment.Status.ModelDownload; status != nil {
 				for _, key := range status.Builds {
 					registry.keys[key] = true
@@ -277,35 +337,19 @@ func (r graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 					registry.keys[key] = true
 				}
 			}
-			r.downloads.releaseExcept(req.NamespacedName, registry.keys)
+			r.downloads.releaseExcept(client.ObjectKeyFromObject(deployment), registry.keys)
 		}()
 	}
 
-	// A pending download can acknowledge a generation before its workload is applied.
-	applied := meta.FindStatusCondition(deployment.Status.Conditions, workloadAppliedCondition)
-	if pcs != nil && ((applied != nil && applied.ObservedGeneration == deployment.Generation) ||
-		(applied == nil && deployment.Status.ObservedGeneration == deployment.Generation && meta.IsStatusConditionTrue(deployment.Status.Conditions, v1alpha1.LPXReadyCondition))) {
-		observe = func() {
-			r.reconcileReadiness(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests, meta.IsStatusConditionTrue(deployment.Status.Conditions, "ScalingDeferred"))
-		}
-	}
 	if result, err := r.reconcileModelDownloads(ctx, deployment, dgd); err != nil || result.RequeueAfter > 0 {
-		return result, err
+		return nil, result, err
 	}
-
-	workloads, err := r.resolveWorkloads(ctx, deployment, dgd)
+	workloads, err = r.resolveWorkloads(ctx, deployment, dgd)
 	if err != nil {
-		return ctrl.Result{}, err
+		return nil, ctrl.Result{}, err
 	}
-	if result, err := r.reconcileCheckpointDownloads(ctx, deployment, workloads); err != nil || result.RequeueAfter > 0 {
-		return result, err
-	}
-
-	result, err = r.reconcileWorkloads(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests, workloads)
-	if err == nil || errors.As(err, new(invalidCapacity)) {
-		observe = nil
-	}
-	return result, err
+	result, err = r.reconcileCheckpointDownloads(ctx, deployment, workloads)
+	return workloads, result, err
 }
 
 // reconcileWorkloads consumes owned observations; DGD and deployment are non-nil.
@@ -424,7 +468,7 @@ func (r *graphReconciler) reconcileWorkloads(
 		return ctrl.Result{}, nil
 	}
 
-	meta.SetStatusCondition(&deployment.Status.Conditions, metav1.Condition{Type: workloadAppliedCondition, Status: metav1.ConditionTrue, Reason: "PodCliqueSetSynced", ObservedGeneration: deployment.Generation, Message: "Grove configuration matches the LPX input"})
+	markWorkloadApplied(deployment)
 	// Scale owned groups only when the rollout permits replica writes.
 	capacityChanged, err := r.scaleDownWorkloadCapacity(ctx, pcsgs, explicitReplicas, scalingBlocked)
 	if err != nil {

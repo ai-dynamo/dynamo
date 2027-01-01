@@ -20,18 +20,24 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
+// Desired requests without a UID have not been observed in Kubernetes.
+func requestedAgents(requests map[string]*lpxv1alpha1.LPUPipelineRequest) map[string]bool {
+	agents := make(map[string]bool, len(requests))
+	for _, request := range requests {
+		if local := request.Spec.NodeLocal; local != nil && request.UID != "" && request.DeletionTimestamp.IsZero() {
+			agents[local.AgentPodCliqueRef.Name] = true
+		}
+	}
+	return agents
+}
+
 // EvaluateLPXGroveReadiness evaluates every observed role and replica of one component group.
 // source is non-nil and admitted; groupName and componentNames identify one entry
 // from ComponentGroups. pcs and pcsg may be nil while materializing. The caller
 // verifies ownership and deletion state before passing pclqs.
 // Missing cliques are pending. Inputs remain read-only.
 func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphDeployment, groupName string, componentNames []string, pcs *grovev1alpha1.PodCliqueSet, pcsg *grovev1alpha1.PodCliqueScalingGroup, pclqs map[string]*grovev1alpha1.PodClique, requests map[string]*lpxv1alpha1.LPUPipelineRequest) GroveReadiness {
-	agents := make(map[string]bool, len(requests))
-	for _, request := range requests {
-		if local := request.Spec.NodeLocal; local != nil && request.DeletionTimestamp.IsZero() {
-			agents[local.AgentPodCliqueRef.Name] = true
-		}
-	}
+	agents := requestedAgents(requests)
 	component := source.GetComponentByName(groupName)
 	status := v1beta1.ComponentReplicaStatus{ComponentKind: v1beta1.ComponentKindPodCliqueScalingGroup}
 	// Draft instances are counted from their own complete Agent cliques.
@@ -97,19 +103,7 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 			memberName := template.Labels[commonconsts.KubeLabelDynamoComponent]
 			draft, isDraft := statuses[memberName]
 
-			// Revision checks precede the pure per-clique readiness calculation.
-			pclq := pclqs[name]
-			readiness := groveComponentReadiness{}
-			switch {
-			case pclq == nil:
-				readiness.reason = fmt.Sprintf("Waiting for LPX role %s", name)
-			case pclq.Status.CurrentPodCliqueSetGenerationHash == nil || *pclq.Status.CurrentPodCliqueSetGenerationHash != *hash:
-				readiness.reason = fmt.Sprintf("LPX role %s has not applied the desired revision", name)
-			case !isDraft:
-				readiness = podCliqueReadiness(pclq, log.FromContext(ctx))
-			default:
-				readiness = observeLPXRole(ctx, pclq)
-			}
+			readiness := lpxCliqueReadiness(ctx, pclqs[name], name, *hash, isDraft)
 			if template.Annotations[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleAgent && !agents[name] {
 				readiness.ready = false
 				readiness.reason = fmt.Sprintf("Waiting for the LPUPipelineRequest for %s", name)
@@ -141,6 +135,19 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 		return pending(unreadyMessage)
 	}
 	return result(pcsgStatusReady(pcsg, replicas))
+}
+
+func lpxCliqueReadiness(ctx context.Context, pclq *grovev1alpha1.PodClique, name, hash string, draft bool) groveComponentReadiness {
+	switch {
+	case pclq == nil:
+		return groveComponentReadiness{reason: fmt.Sprintf("Waiting for LPX role %s", name)}
+	case pclq.Status.CurrentPodCliqueSetGenerationHash == nil || *pclq.Status.CurrentPodCliqueSetGenerationHash != hash:
+		return groveComponentReadiness{reason: fmt.Sprintf("LPX role %s has not applied the desired revision", name)}
+	case draft:
+		return observeLPXRole(ctx, pclq)
+	default:
+		return podCliqueReadiness(pclq, log.FromContext(ctx))
+	}
 }
 
 // observeLPXRole calculates readiness and complete-instance counts from a non-nil

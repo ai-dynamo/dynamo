@@ -29,24 +29,26 @@ func normalizeRegistryFixtureBuild(ctx context.Context, registry ModelRegistry, 
 }
 
 type fakeModelServiceClient struct {
-	request       *modelpb.ModelDownloadRequest
-	stream        grpc.ServerStreamingClient[modelpb.ModelStatusUpdate]
-	err           error
-	filesRequests []*modelpb.ModelFilesRequest
-	filesContext  context.Context
-	fileStreams   []*fakeModelFileStream
-	files         map[string]*fakeModelFileStream
-	filesErr      error
-	listRequests  []*modelpb.ModelFilesRequest
+	downloadContext context.Context
+	request         *modelpb.ModelDownloadRequest
+	stream          grpc.ServerStreamingClient[modelpb.ModelStatusUpdate]
+	err             error
+	filesRequests   []*modelpb.ModelFilesRequest
+	filesContext    context.Context
+	fileStreams     []*fakeModelFileStream
+	files           map[string]*fakeModelFileStream
+	filesErr        error
+	listRequests    []*modelpb.ModelFilesRequest
 
 	metadataContexts []context.Context
 }
 
 func (c *fakeModelServiceClient) EnsureModelDownloaded(
-	_ context.Context,
+	ctx context.Context,
 	request *modelpb.ModelDownloadRequest,
 	_ ...grpc.CallOption,
 ) (grpc.ServerStreamingClient[modelpb.ModelStatusUpdate], error) {
+	c.downloadContext = ctx
 	c.request = request
 	if c.err != nil {
 		return nil, c.err

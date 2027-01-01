@@ -375,7 +375,11 @@ func TestRegistryEnsureDownloadedWaitsForTerminalStatus(t *testing.T) {
 			buildURL := mustParseURL(t, "gs://bucket/models/build")
 
 			t.Log("Classify the terminal Model Express download status")
+			start := time.Now()
 			ready, err := registry.EnsureDownloaded(context.Background(), buildURL)
+			deadline, ok := client.downloadContext.Deadline()
+			require.True(t, ok)
+			require.WithinRange(t, deadline, start.Add(time.Hour), time.Now().Add(time.Hour))
 			require.NotNil(t, client.request)
 			require.Equal(t, buildURL.String(), client.request.ModelName)
 			require.Equal(t, modelpb.ModelProvider_GCS, client.request.Provider)

@@ -94,3 +94,29 @@ func TestEndpointChangeRequiresConfirmation(t *testing.T) {
 	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
 	require.Empty(t, child.Status.ModelDownload.Builds)
 }
+
+func TestDownloadCapacityAndRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := newDownloadQueue(events.NewFakeRecorder(1))
+		startTestDownloadQueue(t, q)
+		owner := newModelDownloadDGD()
+		started := make(chan string, 5)
+		for _, key := range []string{"one", "two", "three", "four", "five"} {
+			ready, err := q.ensure(owner, key, func(ctx context.Context) (bool, error) {
+				started <- key
+				<-ctx.Done()
+				return false, ctx.Err()
+			})
+			require.NoError(t, err)
+			require.False(t, ready)
+		}
+		synctest.Wait()
+		require.Len(t, started, 4)
+		keep := map[string]bool{"one": true, "two": true, "three": true, "four": true, "five": true}
+		delete(keep, <-started)
+		q.releaseExcept(client.ObjectKeyFromObject(owner), keep)
+		synctest.Wait()
+		require.Len(t, started, 4)
+		q.releaseExcept(client.ObjectKeyFromObject(owner), nil)
+	})
+}

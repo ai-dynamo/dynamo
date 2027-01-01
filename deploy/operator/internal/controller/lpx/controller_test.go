@@ -2915,6 +2915,7 @@ func TestSpecDecodeStatusCountsCompleteDraftInstances(t *testing.T) {
 			pcsgs := map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg}
 			requests, _ := resolvePipelineRequests(deployment, nil, selected.workload, 1)
 			for _, request := range requests {
+				request.UID = types.UID(request.Name)
 				request.Status = newTestPipelineRequest(deployment, pcs, request.Name, time.Now(), lpxv1alpha1.RequestPhaseBound).Status
 				request.Generation = *request.Status.ObservedGeneration
 			}
