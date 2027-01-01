@@ -139,6 +139,10 @@ KV_CONNECTOR_PROTOCOLS: Dict[str, Type[KvConnectorProtocol]] = {
     "LMCacheMPConnector": LMCacheMPConnectorProtocol,
 }
 
+# Connectors that use the NIXL side channel. The worker resolves a routable
+# side-channel host for these before the engine starts.
+NIXL_CONNECTOR_NAMES: Tuple[str, ...] = ("NixlConnector", "NeuronNixlConnector")
+
 # Wrapper connectors that compose sub-connectors under
 # ``kv_connector_extra_config["connectors"]``. ``PdConnector``
 # (dynamo.vllm.pd_connector) subclasses vLLM's ``MultiConnector``
