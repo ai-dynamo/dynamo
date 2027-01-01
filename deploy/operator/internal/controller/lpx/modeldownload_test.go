@@ -167,6 +167,9 @@ func TestRunningLPXModelDownloadRefresh(t *testing.T) {
 			wantCalls: 2,
 		},
 		{
+			name: "exhausted refresh stops polling", checkedAt: time.Now().Add(-modelDownloadRefreshInterval), err: errDownloadExhausted, wantCalls: 1,
+		},
+		{
 			name:      "stale check remains ready while an evicted model redownloads",
 			checkedAt: time.Now().Add(-modelDownloadRefreshInterval),
 			wantCalls: 2,
@@ -191,6 +194,11 @@ func TestRunningLPXModelDownloadRefresh(t *testing.T) {
 			lpx := &graphReconciler{modelRegistry: registry}
 			for range 2 {
 				result, err := lpx.reconcileModelDownloads(t.Context(), child, dgd)
+				if tt.err == errDownloadExhausted {
+					require.ErrorIs(t, err, errDownloadExhausted)
+					require.Zero(t, result)
+					break
+				}
 				require.NoError(t, err)
 				require.Zero(t, result)
 			}

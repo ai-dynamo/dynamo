@@ -7,6 +7,7 @@ package lpx
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -65,6 +66,9 @@ func (r *graphReconciler) reconcileCheckpointDownloads(
 	}
 
 	if err != nil || len(pending) > 0 {
+		if errors.Is(err, errDownloadExhausted) {
+			return ctrl.Result{}, err
+		}
 		if recheck {
 			if err != nil {
 				log.FromContext(ctx).Error(err, "Unable to refresh checkpoint downloads")

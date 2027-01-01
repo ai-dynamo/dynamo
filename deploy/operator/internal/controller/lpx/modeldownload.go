@@ -87,6 +87,9 @@ func (r *graphReconciler) reconcileModelDownloads(
 
 	downloaded, _, err := ensureDownloaded(ctx, builds, existingBuilds, "model", func(build url.URL) string { return build.String() }, r.modelRegistry.EnsureDownloaded)
 	if err != nil || len(downloaded) != len(builds) {
+		if errors.Is(err, errDownloadExhausted) {
+			return ctrl.Result{}, err
+		}
 		if recheck && slices.EqualFunc(builds, deployment.Status.ModelDownload.Builds, func(build url.URL, key string) bool { return build.String() == key }) {
 			if err != nil {
 				log.FromContext(ctx).Error(err, "Unable to refresh model downloads")
