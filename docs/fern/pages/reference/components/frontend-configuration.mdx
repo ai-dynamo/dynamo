@@ -1414,8 +1414,12 @@ fields inside nested objects.
 `/v1/responses` also accepts the sampling extensions of `/v1/chat/completions`
 (`top_k`, `min_p`, `repetition_penalty`, `presence_penalty`,
 `frequency_penalty`, `logit_bias`, `seed`) and its named passthrough fields,
-with the same validation. It returns `400` for any other unknown, non-null
-top-level field unless `DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS` is set.
+with the same validation. `client_metadata`, `conversation_params`,
+`prompt_cache_options`, and `user` are accepted without an effect on generation.
+It returns `400` for any other unknown, non-null top-level field unless
+`DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS` is set. `prompt_logprobs` is not
+supported, and a JSON `text.format` cannot be combined with `guided_json`,
+`guided_regex`, `guided_choice`, or `guided_grammar`.
 
 For text-only conversations served by the Rust chat processor, set
 `truncation: "auto"` to allow Dynamo to drop older turns when the rendered

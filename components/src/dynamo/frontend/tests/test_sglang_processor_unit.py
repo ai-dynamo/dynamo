@@ -7001,7 +7001,15 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         assert steps[0]["engine_data"] == {"prompt_logprobs": payload}
         assert _reported_tokens(steps) == 2
 
-    @pytest.mark.parametrize("worker_end", ["finish", "upload-error"])
+    @pytest.mark.parametrize("worker_end", ["finish", "error"])
+    @pytest.mark.parametrize(
+        "nvext",
+        [
+            pytest.param({"metadata_upload": {"url": "s3://bucket/key"}}, id="upload"),
+            pytest.param({"extra_fields": ["routed_experts"]}, id="routed-experts"),
+            pytest.param({"extra_fields": ["engine_data"]}, id="engine-data"),
+        ],
+    )
     @pytest.mark.parametrize(
         ("stop", "frames"),
         [
@@ -7010,16 +7018,23 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             pytest.param("string", [b"a", b"END", b"cd"], id="stop-string-shape"),
         ],
     )
-    def test_local_stop_waits_for_the_metadata_upload(self, stop, frames, worker_end):
-        """The worker uploads just before its last frame."""
+    def test_local_stop_waits_for_what_the_last_frame_brings(
+        self, stop, frames, nvext, worker_end
+    ):
+        """The worker uploads just before its last frame, which has the engine data."""
+        engine_data = {"routed_experts": "AAAA"}
         items = [{"token_ids": list(frame), "finish_reason": None} for frame in frames]
         if frames[-1] == b"cd":
             # A frame with another logprob shape flushes the batch with the stop.
             items[-1]["log_probs"] = [-0.1, -0.1]
         items.append(
-            {"token_ids": list(b"gh"), "finish_reason": "length"}
+            {
+                "token_ids": list(b"gh"),
+                "finish_reason": "length",
+                "engine_data": engine_data,
+            }
             if worker_end == "finish"
-            else FakeRoutedItem(None, is_error=True, comments=["upload failed"])
+            else FakeRoutedItem(None, is_error=True, comments=["worker failed"])
         )
         routed_engine = FakeRoutedEngine(items=items)
         processor = SglangProcessor(
@@ -7033,7 +7048,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         request = {
             "model": "test-model",
             "logprobs": True,
-            "nvext": {"metadata_upload": {"url": "s3://bucket/key"}},
+            "nvext": nvext,
         }
         if stop == "token":
             request |= {"min_tokens": 1, "stop_token_ids": [44]}
@@ -7050,7 +7065,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             return [
                 item
                 async for item in processor._generate_and_stream(
-                    "req-metadata-upload", request, {}, post
+                    "req-last-frame", request, {}, post
                 )
             ]
 
@@ -7058,12 +7073,13 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
 
         assert routed_engine.yielded == len(items)
         finishes = [s["finish_reason"] for s in steps if s.get("finish_reason")]
-        if worker_end == "upload-error":
+        if worker_end == "error":
             assert steps[-1]["event"] == "error"
-            assert "upload failed" in steps[-1]["comment"][0]
+            assert "worker failed" in steps[-1]["comment"][0]
             assert not finishes
             return
         assert finishes == ["stop"]
+        assert steps[-1]["engine_data"] == engine_data
         text = "".join((s.get("delta") or {}).get("content") or "" for s in steps)
         assert text == ("ab" if stop == "token" else "a")
         assert _reported_tokens(steps) == (3 if stop == "token" else 4)

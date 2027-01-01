@@ -222,6 +222,19 @@ def _request_stop_token_ids(request: dict[str, Any]) -> list[int]:
     return _normalize_eos_token_ids(values)
 
 
+def _needs_last_worker_frame(request: dict[str, Any]) -> bool:
+    """Whether the client asked for data that SGLang has only when it finishes.
+
+    The worker reports routed experts and the rest of its engine data with its last
+    frame, and uploads metadata just before it. All of it is lost if the stream is
+    closed at a local stop.
+    """
+    return bool((request.get("nvext") or {}).get("metadata_upload")) or any(
+        nvext_extra_field_requested(request, field)
+        for field in ("routed_experts", "engine_data")
+    )
+
+
 class _MinTokensStop:
     """Find the token that ends a request with a positive ``min_tokens``.
 
@@ -1025,9 +1038,7 @@ class SglangProcessor:
         post_proc_total_ms = 0.0
         stream_interval = self.stream_interval
         prompt_logprobs = PromptLogprobsAccumulator(request)
-        # The worker uploads before it sends its last frame, and not at all if its
-        # stream is closed first.
-        uploads_metadata = bool((request.get("nvext") or {}).get("metadata_upload"))
+        needs_last_frame = _needs_last_worker_frame(request)
         min_tokens_stop = _MinTokensStop(request, self.eos_token_ids)
         logprobs_count = _request_logprobs_count(request)
         include_completion_ids = nvext_extra_field_requested(
@@ -1240,7 +1251,7 @@ class SglangProcessor:
                 prompt_logprobs.update(engine_response)
                 # A choice that ends here still waits for what the worker owes.
                 awaits_worker = raw_finish_reason is None and (
-                    prompt_logprobs.needs_payload or uploads_metadata
+                    prompt_logprobs.needs_payload or needs_last_frame
                 )
                 if pending_terminal is not None:
                     # The held step ends the choice, so the worker's late reports
