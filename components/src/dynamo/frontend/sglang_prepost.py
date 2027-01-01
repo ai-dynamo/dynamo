@@ -1403,6 +1403,13 @@ class SglangStreamingPostProcessor:
         # was emitted as a token id but is being held as a possible stop-string
         # prefix; it keeps its identity when the text is released.
         self._pending_stop_markers: list[tuple[int, str]] = []
+        # A trailing space separated from later punctuation by
+        # stripped framing, split across segments (see
+        # _track_cleanup_join_across_segments), and the display
+        # offsets where a proven cleanup deletion suppresses a
+        # stop match starting at that space.
+        self._cleanup_join_candidate: dict[str, Any] | None = None
+        self._cleanup_suppressed_stop_offsets: set[int] = set()
         self._locally_finished = False
         self._local_stop_reason: str | None = None
         # Decode context, decoded IDs, stop text, hidden stop-token
@@ -5234,16 +5241,31 @@ class SglangStreamingPostProcessor:
         matched = self.tokenizer.decode(matched_ids, skip_special_tokens=False)
         return matched if matched in self._stop_strings else None
 
-    def _find_stop_string(self, text: str, stop_reason: Any) -> tuple[int, str] | None:
+    def _find_stop_string(
+        self, text: str, stop_reason: Any, text_start_offset: int = 0
+    ) -> tuple[int, str] | None:
         matched = self._matched_stop_string(stop_reason)
         candidates = self._stop_strings
         if matched is not None:
             candidates = {matched, *candidates}
 
+        def first_index(stop: str) -> int:
+            index = text.find(stop)
+            # A match starting at a space cleanup would have
+            # deleted across a framing gap is artificial (see
+            # _track_cleanup_join_across_segments); the next
+            # occurrence of the same stop still counts.
+            while (
+                index >= 0
+                and text_start_offset + index in self._cleanup_suppressed_stop_offsets
+            ):
+                index = text.find(stop, index + 1)
+            return index
+
         matches = (
             (index, stop != matched, -len(stop), stop)
             for stop in candidates
-            if (index := text.find(stop)) >= 0
+            if (index := first_index(stop)) >= 0
         )
         first = min(matches, default=None)
         return (first[0], first[3]) if first is not None else None
@@ -5411,7 +5433,7 @@ class SglangStreamingPostProcessor:
         self._pending_stop_text = ""
         self._pending_stop_markers = []
 
-        match = self._find_stop_string(text, stop_reason)
+        match = self._find_stop_string(text, stop_reason, text_start_offset or 0)
         if match is not None:
             match_index, matched_stop_string = match
             retained_end = match_index
@@ -5828,6 +5850,13 @@ class SglangStreamingPostProcessor:
         # stop boundary (usage) below and gives each token its actual
         # span in the filtered text for logprob trimming.
         framing_stripped = False
+        framing_pending_text = ""
+        framing_pre_state = (
+            self._guided_framing_in_string,
+            self._guided_framing_escaped,
+        )
+        gated_spellings: set[str] = set()
+        ordinary_tail = ""
         original_decoded_text = decoded_text
         framing_pending_len = len(self._guided_framing_pending)
         # Snapshot the framing hold before this segment resolves it:
@@ -5925,12 +5954,38 @@ class SglangStreamingPostProcessor:
                     framing_pending_len,
                     gated_spellings,
                 )
+            framing_pending_text = self._guided_framing_pending
+            framing_pre_state = (
+                self._guided_framing_in_string,
+                self._guided_framing_escaped,
+            )
             decoded_text, framing_source_ends = self._strip_guided_framing_mapped(
                 decoded_text,
                 flush=finish_reason is not None,
                 ordinary_tail=ordinary_tail,
                 marker_offsets=marker_offsets,
             )
+            if decoded_complete:
+                # Cleanup ran before framing removal, so a space
+                # the marker separated from following punctuation
+                # survived into the filtered text; remove it only
+                # where re-decoding without the framing ids proves
+                # cleanup deletes it, before stop matching sees it.
+                (
+                    decoded_text,
+                    framing_source_ends,
+                ) = self._cleanup_deleted_space_across_framing(
+                    token_ids=held_ids + token_ids,
+                    original_text=original_decoded_text,
+                    context_ids=context_ids,
+                    pending_text=framing_pending_text,
+                    filtered_text=decoded_text,
+                    source_ends=framing_source_ends,
+                    gated_spellings=gated_spellings,
+                    ordinary_tail=ordinary_tail,
+                    flush=finish_reason is not None,
+                    pre_state=framing_pre_state,
+                )
             framing_stripped = True
         display_base = self._display_text_len
         text_start_offset = display_base - len(self._pending_stop_text)
@@ -5975,6 +6030,20 @@ class SglangStreamingPostProcessor:
                 ),
             )
             self._display_text_len += len(decoded_text)
+        if framing_stripped and decoded_complete and framing_source_ends is not None:
+            self._track_cleanup_join_across_segments(
+                token_ids=held_ids + token_ids,
+                original_text=original_decoded_text,
+                context_ids=context_ids,
+                pending_text=framing_pending_text,
+                filtered_text=decoded_text,
+                source_ends=framing_source_ends,
+                gated_spellings=gated_spellings,
+                ordinary_tail=ordinary_tail,
+                flush=finish_reason is not None,
+                pre_state=framing_pre_state,
+                display_base=display_base,
+            )
         delta_text, stop_end, positions = self._filter_stop_string_delta(
             decoded_text,
             finish_reason,
@@ -6535,13 +6604,24 @@ class SglangStreamingPostProcessor:
                     link = target
                 else:
                     clone = len(states)
+                    # A retired target with no live label or
+                    # children stays out of the clone's traversal
+                    # set: attaching it kept its whole retired
+                    # suffix chain connected, so every later
+                    # discovery walked that chain and returned
+                    # nothing. Its suffix link still points at
+                    # the clone below, so restore_ancestors
+                    # reconnects it if it gains a live descendant.
+                    clone_children = {current}
+                    if states[target][3] is not None or states[target][4]:
+                        clone_children.add(target)
                     states.append(
                         [
                             states[target][0],
                             states[parent][1] + 1,
                             dict(states[target][2]),
                             None,
-                            {target, current},
+                            clone_children,
                         ]
                     )
                     if states[clone][0] >= 0:
@@ -6570,6 +6650,86 @@ class SglangStreamingPostProcessor:
         candidate_states[marker] = end_states
 
     @staticmethod
+    def _prune_candidate_subtree(states: list[Any], root: int) -> tuple[bool, set[str]]:
+        """Detach retired states under *root*; return (live, candidates).
+
+        A state is live when its subtree still holds a candidate
+        label. The walk is post-order and prunes a whole retired
+        chain in one pass: keeping a child merely because it has
+        children of its own detached only the deepest dead link
+        per lookup, so successive discoveries rescanned the
+        chain and the total work was quadratic in its length.
+        Edges are also compressed toward a representative whose
+        subtree yields the same candidates: every prefix state
+        of one long candidate carries its label, so an
+        uncompressed walk visits the whole chain to return that
+        one candidate, and successive discoveries of longer
+        substrings repeat the walk. A state whose candidates
+        already appear below one child points straight at that
+        child's representative instead; the states in between
+        keep their own child sets for lookups that start there,
+        removing a candidate clears its label from every state
+        at once so a shortcut cannot hide a survivor, and a
+        shortcut left pointing at a subtree that later retires
+        is pruned by the next walk through it. Candidate sets
+        are tracked only up to a small bound -- past it the
+        answer itself is large and edges stay uncompressed --
+        so the bookkeeping cannot turn a wide subtree quadratic.
+        Each detachment is permanent until a reinsertion
+        reconnects the state, so retired-state work is charged
+        to the edges removed rather than repeated per query.
+        """
+        found: set[str] = set()
+        live: dict[int, bool] = {}
+        representative: dict[int, int] = {}
+        candidates: dict[int, frozenset[str] | None] = {}
+        seen = {root}
+        stack: list[tuple[int, Any]] = [(root, iter(states[root][4] or ()))]
+        while stack:
+            state, children = stack[-1]
+            descended = False
+            for child in children:
+                if child not in seen:
+                    seen.add(child)
+                    stack.append((child, iter(states[child][4] or ())))
+                    descended = True
+                    break
+            if descended:
+                continue
+            stack.pop()
+            child_set = states[state][4] or ()
+            live_children = {child for child in child_set if live.get(child)}
+            candidate = states[state][3]
+            if candidate is not None:
+                found.add(candidate)
+            live[state] = candidate is not None or bool(live_children)
+            subtree: frozenset[str] | None = frozenset()
+            for child in live_children:
+                child_candidates = candidates[child]
+                if child_candidates is None:
+                    subtree = None
+                    break
+                subtree |= child_candidates
+                if len(subtree) > 8:
+                    subtree = None
+                    break
+            if subtree is not None and candidate is not None:
+                subtree |= {candidate}
+                if len(subtree) > 8:
+                    subtree = None
+            candidates[state] = subtree
+            representative[state] = state
+            compressed = {representative[child] for child in live_children}
+            if subtree is not None:
+                for child in live_children:
+                    if candidates[child] == subtree:
+                        representative[state] = representative[child]
+                        compressed = {representative[state]}
+                        break
+            states[state][4] = compressed or None
+        return live[root], found
+
+    @staticmethod
     def _candidates_containing(index: list[Any], spelling: str) -> set[str]:
         """Candidate spellings that contain *spelling*."""
         states, _candidate_states = index
@@ -6578,31 +6738,7 @@ class SglangStreamingPostProcessor:
             node = states[node][2].get(char)
             if node is None:
                 return set()
-        found: set[str] = set()
-        stack = [node]
-        visited = set()
-        while stack:
-            state = stack.pop()
-            if state in visited:
-                continue
-            visited.add(state)
-            candidate = states[state][3]
-            if candidate is not None:
-                found.add(candidate)
-            children = states[state][4]
-            if children:
-                live = {
-                    child
-                    for child in children
-                    if states[child][3] is not None or states[child][4]
-                }
-                if len(live) != len(children):
-                    # Drop pruned retired states so later queries do not
-                    # rescan them.
-                    states[state][4] = live or None
-                    children = live
-                stack.extend(children)
-        return found
+        return SglangStreamingPostProcessor._prune_candidate_subtree(states, node)[1]
 
     @staticmethod
     def _candidate_index_remove(index: list[Any], marker: str) -> None:
@@ -6610,29 +6746,29 @@ class SglangStreamingPostProcessor:
 
         States remain in the automaton because transitions and future
         suffix links can still target them; only unreachable retired
-        leaves are removed from the suffix-link child index.
+        states are removed from the suffix-link child index. The
+        retired candidate's whole dead subtree and the dead
+        ancestor chain above it are detached here, not left for
+        later lookups to rescan one link at a time.
         """
         states, candidate_states = index
         removed_states = candidate_states.pop(marker, [])
         for state in removed_states:
             if states[state][3] == marker:
                 states[state][3] = None
-        stack = removed_states
-        while stack:
-            state = stack.pop()
-            if state == 0 or states[state][3] is not None or states[state][4]:
-                continue
-            states[state][4] = None
-            parent = states[state][0]
-            if parent < 0:
-                continue
-            siblings = states[parent][4]
-            if siblings is None:
-                continue
-            siblings.discard(state)
-            if not siblings:
-                states[parent][4] = None
-                stack.append(parent)
+        for state in removed_states:
+            SglangStreamingPostProcessor._prune_candidate_subtree(states, state)
+        for state in removed_states:
+            while state > 0 and states[state][3] is None and not states[state][4]:
+                parent = states[state][0]
+                if parent < 0:
+                    break
+                siblings = states[parent][4]
+                if siblings is not None:
+                    siblings.discard(state)
+                    if not siblings:
+                        states[parent][4] = None
+                state = parent
 
     def _guided_framing_index(self, extra_markers: Any = ()) -> list[Any]:
         """The cached framing-marker index, updated with new spellings.
@@ -7283,15 +7419,37 @@ class SglangStreamingPostProcessor:
                 cursor = partition_span[1]
                 last = index + 1
                 continue
-            if not spelling.strip() and (
-                cursor >= len(text) or not text[cursor].isspace()
-            ):
-                # Cleanup erased this whitespace-only (or empty) special:
-                # it contributes no text, so resolve it as zero-width
-                # instead of consuming the bounded full-decode budget.
-                offsets.add((pending_len + cursor, pending_len + cursor, spelling))
-                last = index + 1
-                continue
+            if not spelling.strip() and (appended is None or not appended.strip()):
+                # Cleanup erased this whitespace-only (or empty)
+                # special: it contributes no text, so resolve it
+                # as zero-width instead of consuming the bounded
+                # full-decode budget. The cursor must first move
+                # through the verified text between the last
+                # resolved token and this one: advancing only
+                # ``last`` left the cursor at an earlier ordinary
+                # character, so the next whitespace special was
+                # judged at that stale position, also resolved
+                # zero-width, and its framing space reached the
+                # stop matcher. When neither the slice delta nor
+                # the preceding spellings verify at the cursor,
+                # the token's position is unproven and the
+                # bounded full decode below decides instead.
+                advanced = None
+                if delta and text.startswith(delta, cursor):
+                    advanced = cursor + len(delta)
+                elif prior_spellings and text.startswith(prior_spellings, cursor):
+                    advanced = cursor + len(prior_spellings)
+                elif index == last or (not delta and not prior_spellings):
+                    advanced = cursor
+                if advanced is not None and (
+                    advanced >= len(text) or not text[advanced].isspace()
+                ):
+                    offsets.add(
+                        (pending_len + advanced, pending_len + advanced, spelling)
+                    )
+                    cursor = advanced
+                    last = index + 1
+                    continue
             # The bounded context distorted the slice (cleanup or a
             # byte run reaching past it); decode the full prefix.
             # Full decodes are capped too: one per unresolved token
@@ -7353,6 +7511,319 @@ class SglangStreamingPostProcessor:
             else:
                 failures += 1
         return frozenset(offsets)
+
+    def _redecoded_framing_text(
+        self,
+        *,
+        token_ids: list[int],
+        excluded: set[int],
+        context_ids: list[int],
+        pending_text: str,
+        gated_spellings: set[str],
+        ordinary_tail: str,
+        flush: bool,
+        pre_state: tuple[bool, bool],
+    ) -> str | None:
+        """Filtered text if *excluded* framing ids never decoded.
+
+        Re-decodes *token_ids* after *context_ids* without the
+        excluded ids and framing-strips the result from the
+        string state the original segment began in, restoring
+        the live filter state afterwards. ``None`` when the
+        re-decode does not extend the context decode, so no
+        comparison against the streamed text is meaningful.
+        """
+        kept_ids = [
+            token_id
+            for index, token_id in enumerate(token_ids)
+            if index not in excluded
+        ]
+        context_text = self._decode_ids(context_ids)
+        full_text = self._decode_ids(context_ids + kept_ids)
+        if not full_text.startswith(context_text):
+            return None
+        redecoded = full_text[len(context_text) :]
+        post_state = (
+            self._guided_framing_in_string,
+            self._guided_framing_escaped,
+            self._guided_framing_pending,
+        )
+        try:
+            self._guided_framing_in_string, self._guided_framing_escaped = pre_state
+            self._guided_framing_pending = ""
+            marker_offsets = (
+                self._framing_marker_offsets(
+                    kept_ids,
+                    redecoded,
+                    context_ids,
+                    len(pending_text),
+                    gated_spellings,
+                )
+                if gated_spellings
+                else frozenset()
+            )
+            stripped, _ = self._strip_guided_framing_mapped(
+                pending_text + redecoded,
+                flush=flush,
+                ordinary_tail=ordinary_tail,
+                marker_offsets=marker_offsets,
+            )
+        finally:
+            (
+                self._guided_framing_in_string,
+                self._guided_framing_escaped,
+                self._guided_framing_pending,
+            ) = post_state
+        return stripped
+
+    def _cleanup_deleted_space_across_framing(
+        self,
+        *,
+        token_ids: list[int],
+        original_text: str,
+        context_ids: list[int],
+        pending_text: str,
+        filtered_text: str,
+        source_ends: list[int],
+        gated_spellings: set[str],
+        ordinary_tail: str,
+        flush: bool,
+        pre_state: tuple[bool, bool],
+    ) -> tuple[str, list[int]]:
+        """Remove spaces cleanup deletes only across a framing gap.
+
+        Punctuation cleanup runs inside the tokenizer decode,
+        before framing removal: in ``[1 <|frame|>,2]`` the
+        marker separates the space from the comma, so cleanup
+        keeps the space and removing the marker then leaves
+        ``[1 ,2]``, where ``stop=" ,"`` truncates a complete
+        array. Skipping the framing id before decoding -- the
+        merge-base behaviour -- lets cleanup delete the space.
+        A space before a stripped span and a non-space after it
+        is therefore only a candidate: the segment is
+        re-decoded without the verified framing ids in the gap
+        (skipped specials whose range lies inside the stripped
+        span, which the filter already proved outside a JSON
+        string) and the space is removed only when that decode,
+        framing-stripped again, is exactly the filtered text
+        without the space. A tokenizer without cleanup, a
+        second space cleanup would leave behind, and any
+        context rewrite the re-decode cannot reproduce all fail
+        that check and keep the original text, so an ordinary
+        space a stop should match is never eaten on a guess.
+        """
+        pending_len = len(pending_text)
+        input_text = pending_text + original_text
+        joins: list[tuple[int, int, int]] = []
+        for pos in range(len(filtered_text) - 1):
+            if filtered_text[pos] != " " or filtered_text[pos + 1] == " ":
+                continue
+            space_src = source_ends[pos]
+            next_src = source_ends[pos + 2] - 1
+            if next_src <= space_src + 1 or space_src < pending_len:
+                continue
+            if (
+                input_text[space_src] != " "
+                or input_text[next_src] != filtered_text[pos + 1]
+            ):
+                continue
+            joins.append((pos, space_src + 1, next_src))
+        if not joins:
+            return filtered_text, source_ends
+        ranges = self._token_text_ranges(token_ids, original_text, None, context_ids)
+
+        def excluded_for(subset: list[tuple[int, int, int]]) -> set[int]:
+            excluded: set[int] = set()
+            for _, gap_start, gap_end in subset:
+                start = gap_start - pending_len
+                end = gap_end - pending_len
+                for index, (token_id, (range_start, range_end)) in enumerate(
+                    zip(token_ids, ranges)
+                ):
+                    if (
+                        start <= range_start
+                        and range_end <= end
+                        and self._skipped_token_spelling(token_id) is not None
+                    ):
+                        excluded.add(index)
+            return excluded
+
+        def probe(excluded: set[int], expected: str) -> bool:
+            return (
+                self._redecoded_framing_text(
+                    token_ids=token_ids,
+                    excluded=excluded,
+                    context_ids=context_ids,
+                    pending_text=pending_text,
+                    gated_spellings=gated_spellings,
+                    ordinary_tail=ordinary_tail,
+                    flush=flush,
+                    pre_state=pre_state,
+                )
+                == expected
+            )
+
+        def without_spaces(text: str, positions: list[int]) -> str:
+            removed = set(positions)
+            return "".join(
+                char for index, char in enumerate(text) if index not in removed
+            )
+
+        positions = [pos for pos, _, _ in joins]
+        excluded = excluded_for(joins)
+        if excluded and probe(excluded, without_spaces(filtered_text, positions)):
+            ends = list(source_ends)
+            for pos in sorted(positions, reverse=True):
+                del ends[pos + 1]
+            return without_spaces(filtered_text, positions), ends
+        if len(joins) > 4:
+            # One cumulative re-decode above is the bounded
+            # check for a long segment; probing every join in
+            # turn would re-decode the segment per join.
+            return filtered_text, source_ends
+        text = filtered_text
+        ends = list(source_ends)
+        accepted: set[int] = set()
+        shift = 0
+        for join in joins:
+            pos = join[0] - shift
+            join_excluded = excluded_for([join])
+            if not join_excluded:
+                continue
+            expected = text[:pos] + text[pos + 1 :]
+            if probe(accepted | join_excluded, expected):
+                text = expected
+                del ends[pos + 1]
+                accepted |= join_excluded
+                shift += 1
+        return text, ends
+
+    def _track_cleanup_join_across_segments(
+        self,
+        *,
+        token_ids: list[int],
+        original_text: str,
+        context_ids: list[int],
+        pending_text: str,
+        filtered_text: str,
+        source_ends: list[int],
+        gated_spellings: set[str],
+        ordinary_tail: str,
+        flush: bool,
+        pre_state: tuple[bool, bool],
+        display_base: int,
+    ) -> None:
+        """Remember a trailing space a framing gap may separate.
+
+        The same cleanup join split across batches -- ``[1 ``
+        and the framing id in one, ``,2]`` in the next, or the
+        framing id opening the next batch -- cannot remove the
+        space, which the earlier delta already produced. It can
+        still stop the artificial ``" ,"`` from matching: when
+        punctuation arrives after a stripped framing gap, the
+        combined segments are re-decoded without the framing
+        ids exactly as in
+        :meth:`_cleanup_deleted_space_across_framing`, and only
+        a proven cleanup deletion suppresses a stop match
+        starting at that space's display offset. The streamed
+        text keeps the space (valid JSON whitespace); a
+        tokenizer without cleanup, an ordinary comma after an
+        ordinary space, and any re-decode that cannot reproduce
+        the streamed text all leave stop matching untouched.
+        Only requests whose stop strings could match across
+        the join retain the candidate segment.
+        """
+        if not any(
+            stop.startswith(" ") and len(stop) > 1 for stop in self._stop_strings
+        ):
+            self._cleanup_join_candidate = None
+            return
+        pending_len = len(pending_text)
+        processed_end = (
+            pending_len + len(original_text) - len(self._guided_framing_pending)
+        )
+        ranges: list[tuple[int, int]] | None = None
+
+        def excluded_in(gap_start: int, gap_end: int) -> set[int]:
+            nonlocal ranges
+            if ranges is None:
+                ranges = self._token_text_ranges(
+                    token_ids, original_text, None, context_ids
+                )
+            return {
+                index
+                for index, (token_id, (range_start, range_end)) in enumerate(
+                    zip(token_ids, ranges)
+                )
+                if gap_start - pending_len <= range_start
+                and range_end <= gap_end - pending_len
+                and self._skipped_token_spelling(token_id) is not None
+            }
+
+        candidate = self._cleanup_join_candidate
+        if candidate is not None:
+            if not filtered_text:
+                if flush:
+                    self._cleanup_join_candidate = None
+                    return
+                offset = len(candidate["ids"])
+                candidate["excluded"] |= {
+                    offset + index for index in excluded_in(pending_len, processed_end)
+                }
+                candidate["ids"] = candidate["ids"] + token_ids
+                candidate["gated"] |= gated_spellings
+                candidate["has_gap"] = (
+                    candidate["has_gap"]
+                    or processed_end > pending_len
+                    or bool(self._guided_framing_pending)
+                )
+                return
+            leading_gap_end = source_ends[1] - 1 if len(source_ends) > 1 else 0
+            if filtered_text[0] != " " and (
+                candidate["has_gap"] or leading_gap_end > 0
+            ):
+                offset = len(candidate["ids"])
+                excluded = candidate["excluded"] | {
+                    offset + index for index in excluded_in(0, leading_gap_end)
+                }
+                expected = candidate["filtered"] + filtered_text
+                space_pos = len(candidate["filtered"]) - 1
+                expected = expected[:space_pos] + expected[space_pos + 1 :]
+                if (
+                    self._redecoded_framing_text(
+                        token_ids=candidate["ids"] + token_ids,
+                        excluded=excluded,
+                        context_ids=candidate["context_ids"],
+                        pending_text=candidate["pending_text"],
+                        gated_spellings=candidate["gated"] | gated_spellings,
+                        ordinary_tail=ordinary_tail,
+                        flush=flush,
+                        pre_state=candidate["pre_state"],
+                    )
+                    == expected
+                ):
+                    self._cleanup_suppressed_stop_offsets.add(candidate["space_offset"])
+            self._cleanup_join_candidate = None
+        if flush or not filtered_text.endswith(" "):
+            return
+        input_text = pending_text + original_text
+        space_src = source_ends[-2] if len(source_ends) >= 2 else 0
+        if space_src >= len(input_text) or input_text[space_src] != " ":
+            return
+        trailing_gap = processed_end > space_src + 1
+        self._cleanup_join_candidate = {
+            "ids": list(token_ids),
+            "context_ids": list(context_ids),
+            "excluded": (
+                excluded_in(space_src + 1, processed_end) if trailing_gap else set()
+            ),
+            "filtered": filtered_text,
+            "space_offset": display_base + len(filtered_text) - 1,
+            "pending_text": pending_text,
+            "pre_state": pre_state,
+            "gated": set(gated_spellings),
+            "has_gap": trailing_gap,
+        }
 
     def _strip_guided_framing_mapped(
         self,

@@ -4824,3 +4824,203 @@ class TestRemainingFurionReviewRegressions:
             "1z>",
             "z>0z>",
         }
+
+    def test_empty_specials_do_not_hide_framing_space(self):
+        # A declared special decoding to empty text resolved
+        # zero-width without advancing the text cursor past the
+        # ordinary text before it, so the framing space after
+        # the comma was judged at that stale position, also
+        # resolved zero-width, and reached stop=" ": one empty
+        # special already returned "[1," for "[1,2]", and five
+        # exhausted offset resolution the same way. An ordinary
+        # space in the same position still stops.
+        class _EmptySpecialTokenizer:
+            _pieces = {1: "[1", 2: "", 3: ",", 4: " ", 5: "2]", 6: ",1", 7: " "}
+            _special_ids = {2, 4}
+            all_special_tokens = [" "]
+            all_special_ids = [2, 4]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+
+        def run(batches, **kwargs):
+            post = SglangStreamingPostProcessor(
+                tokenizer=_EmptySpecialTokenizer(),
+                tool_call_parser=None,
+                reasoning_parser=None,
+                guided_json_is_content=True,
+                **kwargs,
+            )
+            parts = []
+            for index, batch in enumerate(batches):
+                choice = post.process_output(
+                    {
+                        "token_ids": batch,
+                        "finish_reason": (
+                            "stop" if index == len(batches) - 1 else None
+                        ),
+                    }
+                )
+                if choice:
+                    parts.append(choice["delta"].get("content") or "")
+            return "".join(parts)
+
+        for count in (1, 2, 5, 8):
+            assert run([[1] + [2] * count + [3, 4, 5]], stop_strings={" "}) == (
+                "[1,2]"
+            ), count
+        assert run([[1, 2, 6, 2, 6, 2, 3, 4, 5]], stop_strings={" "}) == "[1,1,1,2]"
+        assert run([[1] + [2, 4] * 4 + [3, 5]], stop_strings={" "}) == "[1,2]"
+        for batches in ([[1, 2, 3, 4, 5]], [[1, 2], [3, 4, 5]], [[1], [2], [3, 4, 5]]):
+            assert run(batches, stop_strings={" "}) == "[1,2]", batches
+        assert run([[1, 2, 3, 4, 5]]) == "[1,2]"
+        # Id 7 is an ordinary space: the stop still matches it.
+        assert run([[1, 2, 3, 7, 5]], stop_strings={" "}) == "[1,"
+
+    def test_cleanup_across_removed_framing_does_not_stop(self):
+        # Punctuation cleanup runs in the decode, before framing
+        # removal: "[1 " + framing id + ",2]" kept its space
+        # because the marker separated it from the comma, and
+        # removing the marker left "[1 ,2]", so stop=" ,"
+        # truncated a complete array. Excluding the verified
+        # framing id from the decode lets cleanup delete the
+        # space, as token-level skipping did. Split across
+        # batches the space is already streamed, so the text
+        # keeps it but the artificial stop match is suppressed.
+        # Without cleanup the space is real and still stops.
+        class _CleanupTokenizer:
+            _pieces = {
+                1: "[1 ",
+                2: "<|frame|>",
+                3: ",2]",
+                4: '{"v":"a ',
+                5: ' b"}',
+                6: '{"a" ',
+                7: ":2}",
+                8: "[1  ",
+                9: " ,2]",
+                10: ",2 ",
+                11: ",3]",
+            }
+            _special_ids = {2}
+            all_special_tokens = ["<|frame|>"]
+            all_special_ids = [2]
+
+            def decode(self, token_ids, skip_special_tokens=True):
+                text = "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+                for punct in ".,!?;:":
+                    text = text.replace(" " + punct, punct)
+                return text
+
+        class _NoCleanupTokenizer(_CleanupTokenizer):
+            def decode(self, token_ids, skip_special_tokens=True):
+                return "".join(
+                    self._pieces[token_id]
+                    for token_id in token_ids
+                    if not skip_special_tokens or token_id not in self._special_ids
+                )
+
+        def run(tokenizer, batches, **kwargs):
+            post = SglangStreamingPostProcessor(
+                tokenizer=tokenizer,
+                tool_call_parser=None,
+                reasoning_parser=None,
+                guided_json_is_content=True,
+                **kwargs,
+            )
+            parts = []
+            for index, batch in enumerate(batches):
+                choice = post.process_output(
+                    {
+                        "token_ids": batch,
+                        "finish_reason": (
+                            "stop" if index == len(batches) - 1 else None
+                        ),
+                    }
+                )
+                if choice:
+                    parts.append(choice["delta"].get("content") or "")
+            return "".join(parts)
+
+        cleanup = _CleanupTokenizer()
+        assert run(cleanup, [[1, 2, 3]], stop_strings={" ,"}) == "[1,2]"
+        assert run(cleanup, [[1, 2, 3]]) == "[1,2]"
+        assert run(cleanup, [[6, 2, 7]], stop_strings={" :"}) == '{"a":2}'
+        assert run(cleanup, [[1, 2, 10, 2, 11]], stop_strings={" ,"}) == "[1,2,3]"
+        for batches in ([[1, 2], [3]], [[1], [2, 3]], [[1], [2], [3]]):
+            assert run(cleanup, batches, stop_strings={" ,"}) == "[1 ,2]", batches
+        # Two spaces: cleanup deletes one, the other still stops.
+        assert run(cleanup, [[8, 2, 3]]) == "[1 ,2]"
+        assert run(cleanup, [[8, 2, 3]], stop_strings={" ,"}) == "[1"
+        # A space after the marker is the one cleanup deletes;
+        # the space before it remains and still stops.
+        assert run(cleanup, [[1, 2, 9]]) == "[1 ,2]"
+        assert run(cleanup, [[1, 2, 9]], stop_strings={" ,"}) == "[1"
+        # Inside a string the marker and space are data.
+        assert run(cleanup, [[4, 2, 5]], stop_strings={" ,"}) == (
+            '{"v":"a <|frame|> b"}'
+        )
+        # No cleanup: the space is real in every batching.
+        plain = _NoCleanupTokenizer()
+        assert run(plain, [[1, 2, 3]]) == "[1 ,2]"
+        assert run(plain, [[1, 2, 3]], stop_strings={" ,"}) == "[1"
+        assert run(plain, [[1, 2], [3]], stop_strings={" ,"}) == "[1"
+
+    def test_retired_clone_states_do_not_rescan(self):
+        # Register "<|end|>" and "x" + m ones + "<|end|>", learn
+        # "x" to retire the long marker, then learn the same
+        # spelling with "y" and retire it too. Inserting the
+        # second marker cloned the digit-run state and attached
+        # the already retired target, keeping its suffix chain
+        # connected; each lookup then pruned only the deepest
+        # dead link, so discoveries of "1", "11", ... rescanned
+        # the chain quadratically. Reinserting a live candidate
+        # under the retired chain must stay discoverable without
+        # restoring that quadratic walk either.
+        class _CountingChildren(set):
+            traversed = 0
+
+            def __iter__(self):
+                type(self).traversed += len(self)
+                return super().__iter__()
+
+        processor = SglangStreamingPostProcessor
+        run_length = 256
+        active = "<|end|>"
+        index = [[[-1, 0, {}, None, None]], {}]
+        processor._candidate_index_add(index, active)
+        for prefix in ("x", "y"):
+            marker = prefix + "1" * run_length + active
+            processor._candidate_index_add(index, marker)
+            assert processor._candidates_containing(index, prefix) == {marker}
+            processor._candidate_index_remove(index, marker)
+
+        def queries(expected):
+            _CountingChildren.traversed = 0
+            for length in range(1, run_length // 2 + 1):
+                for state in index[0]:
+                    if state[4] is not None and not isinstance(
+                        state[4], _CountingChildren
+                    ):
+                        state[4] = _CountingChildren(state[4])
+                assert (
+                    processor._candidates_containing(index, "1" * length) == expected
+                ), length
+            assert _CountingChildren.traversed <= 8 * run_length
+
+        queries(set())
+        assert processor._candidates_containing(index, active) == {active}
+        live = "z" + "1" * run_length + active
+        processor._candidate_index_add(index, live)
+        queries({live})
+        processor._candidate_index_remove(index, live)
+        queries(set())
+        assert processor._candidates_containing(index, active) == {active}
