@@ -4339,35 +4339,32 @@ impl OpenAIPreprocessor {
             .render_prompt(request)
             .map_err(Self::map_prompt_render_error)?;
         if self.chat_pipeline && formatted_prompt.as_str().contains('\0') {
-            // Only tool output has a printable binary-text representation. Re-render
-            // from structured fields so a NUL can never join two control-token halves.
-            drop(formatted_prompt);
-            let reject_nul = || invalid_argument_error("Rendered chat prompt contains a NUL byte");
+            // Tool output NULs are shown to the model as printable text.
+            let invalid_messages = |error: serde_json::Error| {
+                invalid_argument_error(format!("Invalid chat messages: {error}"))
+            };
             let mut messages = if let Some(messages) = request.template_messages_json_override() {
                 messages
             } else if let Some(messages) = request.typed_messages() {
                 dynamo_protocols::types::chat_messages_for_function_template(messages)
-                    .map_err(|_| reject_nul())?
+                    .map_err(invalid_messages)?
             } else {
-                serde_json::to_value(request.messages()).map_err(|_| reject_nul())?
+                serde_json::to_value(request.messages()).map_err(invalid_messages)?
             };
-            if !prompt::escape_tool_output_nuls(&mut messages)? {
-                return Err(reject_nul());
-            }
-            let view = NormalizedArgsRequest {
-                inner: request,
-                messages_override: Some(messages),
-                normalize_tool_call_args: false,
-                continuation: None,
-                named_tool: None,
-                rendering: None,
-            };
-            formatted_prompt = self
-                .formatter
-                .render_prompt(&view)
-                .map_err(Self::map_prompt_render_error)?;
-            if formatted_prompt.as_str().contains('\0') {
-                return Err(reject_nul());
+            if prompt::escape_tool_output_nuls(&mut messages)? {
+                drop(formatted_prompt);
+                let view = NormalizedArgsRequest {
+                    inner: request,
+                    messages_override: Some(messages),
+                    normalize_tool_call_args: false,
+                    continuation: None,
+                    named_tool: None,
+                    rendering: None,
+                };
+                formatted_prompt = self
+                    .formatter
+                    .render_prompt(&view)
+                    .map_err(Self::map_prompt_render_error)?;
             }
         }
         Ok(Some(formatted_prompt))
@@ -5720,12 +5717,7 @@ impl OpenAIPreprocessor {
         // stalls the frontend tokio runtime for seconds, starving the I/O tasks that share the
         // runtime. Own the prompt + clone the tokenizer (Arc) so the closure is 'static + Send;
         // mirrors the embedding path's spawn_blocking offload.
-        let owned = if prompt.contains('\0') {
-            tracing::debug!("Prompt contains null bytes; stripping to avoid tokenizer divergence");
-            prompt.replace('\0', "")
-        } else {
-            prompt.to_string()
-        };
+        let owned = prompt.to_string();
         let tokenizer = self.tokenizer.clone();
         let encoding = tokio::task::spawn_blocking(move || {
             encode_request_input(owned.len(), || tokenizer.encode(&owned))
@@ -10077,14 +10069,9 @@ mod token_data_tests {
                         {"role":"tool","tool_call_id":"c","content":"tool\0text"}]
         }))
         .unwrap();
-        let error = chat.preprocess_request(&mixed, None).await.unwrap_err();
-        assert_eq!(
-            error
-                .downcast_ref::<DynamoError>()
-                .map(DynamoError::error_type),
-            Some(ErrorType::InvalidArgument)
-        );
-        assert!(format!("{error:#}").contains("NUL"));
+        let rendered = chat.apply_template(&mixed).unwrap().unwrap();
+        assert_eq!(rendered.as_str(), "<x>user\0text<x>tool\\u0000text");
+        chat.preprocess_request(&mixed, None).await.unwrap();
     }
 
     #[test]
@@ -10127,7 +10114,7 @@ mod token_data_tests {
     }
 
     #[tokio::test]
-    async fn rendered_chat_rejects_nul_before_tokenization() {
+    async fn nul_reaches_the_tokenizer_without_forming_a_control_token() {
         let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, ADDED_TOKEN_TEMPLATE);
         let PromptFormatter::OAI(formatter) =
             prompt::prompt_formatter_from_mdc_with(&mdc, true).unwrap();
@@ -10145,18 +10132,20 @@ mod token_data_tests {
         }
 
         for (content, segmented) in [("<\0x>", false), ("<x>a\0", true)] {
-            let request = user_request(content);
-            let prompt = formatter.render_prompt(&request).unwrap();
-            assert_eq!(prompt.segments().is_some(), segmented);
-            let error = chat.preprocess_request(&request, None).await.unwrap_err();
-            assert_eq!(
-                error
-                    .downcast_ref::<DynamoError>()
-                    .map(DynamoError::error_type),
-                Some(ErrorType::InvalidArgument),
-                "{error:#}"
-            );
-            assert!(format!("{error:#}").contains("NUL"));
+            for role in ["user", "system", "assistant"] {
+                let request: NvCreateChatCompletionRequest =
+                    serde_json::from_value(serde_json::json!({
+                        "model": "test-model",
+                        "messages": [{"role": role, "content": content}]
+                    }))
+                    .unwrap();
+                let prompt = chat.apply_template(&request).unwrap().unwrap();
+                assert_eq!(prompt.as_str(), format!("<x>{content}"));
+                assert_eq!(prompt.segments().is_some(), segmented);
+                let (processed, _, _) = chat.preprocess_request(&request, None).await.unwrap();
+                let control_tokens = processed.token_ids.iter().filter(|&&id| id == 2);
+                assert_eq!(control_tokens.count(), 1, "{role}: {content:?}");
+            }
         }
 
         let completions = OpenAIPreprocessor::new_for_completions(mdc, tokenizer).unwrap();
@@ -10171,7 +10160,7 @@ mod token_data_tests {
                 .preprocess_request(&request, None)
                 .await
                 .unwrap();
-            assert_eq!(processed.token_ids.as_slice(), [2]);
+            assert_eq!(processed.token_ids.as_slice(), [0]);
         }
     }
 
