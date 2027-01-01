@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Lease-owned attachment intents for an external KV state-agent host.
@@ -53,6 +53,7 @@ pub struct KvStateAttachmentDescriptor {
     pub raw_zmq_endpoint: String,
     pub raw_topic: String,
     pub image_token_id: Option<u32>,
+    pub hash_lookahead_tokens: Option<u32>,
     pub video_token_id: Option<u32>,
     pub engine_owned_mm_identity: bool,
     pub mm_request_cache_scope: bool,
@@ -150,6 +151,7 @@ fn materialize_intents(
                 raw_zmq_endpoint: descriptor.raw_zmq_endpoint,
                 raw_topic: descriptor.raw_topic,
                 image_token_id: descriptor.image_token_id,
+                hash_lookahead_tokens: descriptor.hash_lookahead_tokens,
                 video_token_id: descriptor.video_token_id,
                 engine_owned_mm_identity: descriptor.engine_owned_mm_identity,
                 mm_request_cache_scope: descriptor.mm_request_cache_scope,
@@ -643,6 +645,7 @@ mod tests {
                     raw_zmq_endpoint: format!("tcp://producer.example:{}", 20_000 + rank),
                     raw_topic: String::new(),
                     image_token_id: Some(99),
+                    hash_lookahead_tokens: Some(rank),
                     video_token_id: Some(100),
                     engine_owned_mm_identity: rank == 7,
                     mm_request_cache_scope: rank == 7,
@@ -672,6 +675,7 @@ mod tests {
         assert_eq!(selected.raw_topic, "");
         assert_eq!(selected.image_token_id, Some(99));
         assert_eq!(selected.video_token_id, Some(100));
+        assert_eq!(selected.hash_lookahead_tokens, Some(7));
         assert!(selected.engine_owned_mm_identity);
         assert!(!intents[&4].engine_owned_mm_identity);
         assert!(selected.has_process_local_inventory());
@@ -688,6 +692,20 @@ mod tests {
             .remove("engine_owned_mm_identity");
         let legacy: KvStateAttachmentIntent = serde_json::from_value(legacy).unwrap();
         assert!(!legacy.engine_owned_mm_identity);
+
+        let mut legacy = serde_json::to_value(selected).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("hash_lookahead_tokens");
+        let legacy: KvStateAttachmentIntent = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.hash_lookahead_tokens, None);
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("hash_lookahead_tokens")
+                .is_none()
+        );
     }
 
     #[tokio::test]

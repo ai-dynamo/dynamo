@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
@@ -65,6 +65,7 @@ def _vllm_config(start: int, size: int):
             data_parallel_size_local=size,
         ),
         cache_config=SimpleNamespace(block_size=64),
+        num_hash_lookahead_tokens=0,
         additional_config={},
     )
 
@@ -231,8 +232,10 @@ def test_drop_state_agent_section_copies_only_when_the_key_is_set():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("hash_lookahead", [0, 3])
 async def test_attachment_owner_preserves_global_rank_and_resolved_endpoint(
     monkeypatch,
+    hash_lookahead,
 ):
     captured = {}
 
@@ -266,6 +269,7 @@ async def test_attachment_owner_preserves_global_rank_and_resolved_endpoint(
         }
     ]
     vllm_config = _vllm_config(4, 4)
+    vllm_config.num_hash_lookahead_tokens = hash_lookahead
     vllm_config.cache_config.block_size = 16
     vllm_config.additional_config[DYNAMO_KV_EVENT_BLOCK_SIZE_KEY] = 32
     owner = await state_agent.start_attachment_owner(
@@ -291,6 +295,9 @@ async def test_attachment_owner_preserves_global_rank_and_resolved_endpoint(
     assert [item["raw_topic"] for item in captured["descriptors"]] == [topic] * 4
     assert [item["image_token_id"] for item in captured["descriptors"]] == [99] * 4
     assert [item["video_token_id"] for item in captured["descriptors"]] == [100] * 4
+    assert [item["hash_lookahead_tokens"] for item in captured["descriptors"]] == [
+        hash_lookahead
+    ] * 4
     # No kvcr tier: the descriptor keeps the durable default.
     assert not any(item["process_local_inventory"] for item in captured["descriptors"])
     assert [item["router_hint_source"] for item in captured["descriptors"]] == [

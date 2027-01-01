@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Discovery contracts for persistent KV state sources and engine attachments.
@@ -150,6 +150,8 @@ pub struct KvStateAttachmentIntent {
     pub raw_topic: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_token_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash_lookahead_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_token_id: Option<u32>,
     /// The raw source uses SGLang's wide multimodal pad format.

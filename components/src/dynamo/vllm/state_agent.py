@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Opt-in vLLM attachment configuration for the external KV state agent."""
@@ -217,6 +217,7 @@ async def start_attachment_owner(
                 "kv_state_endpoint": kv_state_endpoint,
                 "indexer_domain_id": cache_owner_id.split("/", 1)[0],
                 "kv_block_size": block_size,
+                "hash_lookahead_tokens": vllm_config.num_hash_lookahead_tokens,
                 "raw_zmq_endpoint": _advertised_raw_endpoint(
                     events.endpoint, rank, settings.raw_advertise_host
                 ),

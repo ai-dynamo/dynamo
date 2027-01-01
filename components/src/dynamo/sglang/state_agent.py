@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Attach actual, process-local KVCR inventory to the KV state agent."""
 
@@ -62,6 +62,8 @@ def state_agent_descriptors(engine, config) -> list[dict]:
     sources = inventory_sources(engine)
     if not sources:
         return []
+    from dynamo.sglang.register import _eagle_enabled_for
+
     server_args = resolved_server_args(config.server_args)
     linker = is_supported_kvcr_linker_topology(server_args)
     if (
@@ -172,6 +174,11 @@ def state_agent_descriptors(engine, config) -> list[dict]:
                 f"{config.dynamo_args.endpoint}",
                 "indexer_domain_id": owner.split("/", 1)[0],
                 "kv_block_size": block_size,
+                "hash_lookahead_tokens": int(
+                    _eagle_enabled_for(
+                        getattr(server_args, "speculative_algorithm", None)
+                    )
+                ),
                 "ingress_protocol": "sglang_hicache_v1",
                 "raw_zmq_endpoint": endpoint,
                 "raw_topic": topic,
