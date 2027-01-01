@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
@@ -2428,7 +2428,6 @@ fn partial_tail_is_indexed_with_the_option_and_filtered_without() {
 
     let mut on = tail_normalizer();
     let full_on = on.normalize(full(), 1, worker).unwrap();
-    // Full blocks are unchanged by the option, down to the bytes.
     assert_eq!(
         to_vec_named(&full_on).unwrap(),
         to_vec_named(&full_off).unwrap()

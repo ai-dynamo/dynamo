@@ -133,6 +133,9 @@ impl PartialTailIndex {
     /// source drops all of that rank's tails. Tails are only stored for
     /// worker-owned events, so a cache-owner clear has none to drop.
     pub fn apply_event(&self, event: &RouterEvent) -> TailDisposition {
+        if event.kv_cache_group.is_some() {
+            return TailDisposition::Continue;
+        }
         let worker_owned = event.resolved_residency_domain() == Ok(ResidencyDomain::Worker);
         if !worker_owned {
             return if event.partial_tail_unit.is_some() {
@@ -801,6 +804,12 @@ mod tests {
             let (_, tails) = tail_tokens(&indexer, &tokens).await;
             assert!(!tails.contains_key(&(A, StorageTier::Device)));
             assert_eq!(tails[&(A, StorageTier::HostPinned)], 4);
+            indexer
+                .apply_event_routed(checkpoint(A, &[31], StorageTier::Device))
+                .await
+                .unwrap();
+            let (_, tails) = tail_tokens(&indexer, &tokens).await;
+            assert_eq!(tails[&(A, StorageTier::Device)], 2);
         }
     }
 

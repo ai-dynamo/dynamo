@@ -237,6 +237,8 @@ def test_partial_tail_indexing_is_opt_in_and_reaches_the_router_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("DYN_KV_INDEX_PARTIAL_TAILS", raising=False)
+    monkeypatch.delenv("DYN_ROUTER_USE_KV_EVENTS", raising=False)
+    monkeypatch.delenv("DYN_USE_REMOTE_INDEXER", raising=False)
     parser = argparse.ArgumentParser()
     KvRouterArgGroup().add_arguments(parser)
 
