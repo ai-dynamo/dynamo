@@ -91,12 +91,24 @@ impl OpenAIPreprocessor {
             .map_err(|error| invalid_argument(error.to_string(), None))?;
         let deferred_stops =
             Self::defer_tool_parser_stops(request, &common_request.sampling_options);
+        let had_guide = common_request.sampling_options.guided_decoding.is_some();
         let constraint = self.try_apply_tool_choice_guided_decoding(
             request,
             common_request,
             prompt_prefill.into(),
             tools.as_ref(),
         )?;
+        // The initial extraction ignores modifiers without a constraint.
+        // If tool selection created the first guide, give the backend the
+        // same modifiers as it would receive with an explicit guide.
+        if !had_guide && let Some(guide) = &mut common_request.sampling_options.guided_decoding {
+            guide
+                .backend
+                .clone_from(&request.common.guided_decoding_backend);
+            guide
+                .whitespace_pattern
+                .clone_from(&request.common.guided_whitespace_pattern);
+        }
         // A delayed worker can emit native tool calls before grammar activation.
         if deferred_stops
             && (!crate::ResponseGrammarContext::has_bare_json(

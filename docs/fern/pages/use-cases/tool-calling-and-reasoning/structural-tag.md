@@ -386,12 +386,22 @@ LPX can use object mode for `{"type":"object"}`. Other schemas need
 JSON Schema support. For split serving, check both workers. Restart the
 sidecar after an engine capability change.
 
+Omit `guided_decoding_backend` and `guided_whitespace_pattern` with LPX.
+If the frontend creates a schema or tag for a tool call, LPX rejects
+either modifier. A modifier alone does not create a guide.
+
 LPX applies the grammar from the first token. For required and named
 Hermes calls, the Rust frontend decides whether to include a reasoning
 prefix before it selects a worker. Use the same grammar timing for all
 workers on the route. When you change this setting, workers with the new
 timing wait until the last worker with the old timing leaves. This also
 applies when the frontend selects the tool parser.
+
+If the frontend loses its watch on worker configurations, it cannot
+confirm when guidance starts. It uses the configured parser even with
+an LPX timing hint. At the token limit, a literal reasoning marker in
+an unfinished JSON string can then split the answer. Check the finish
+reason and discard partial JSON.
 
 To change guide modes or enable or disable structural tags with the same
 timing, drain all workers on the route before you start the new workers.

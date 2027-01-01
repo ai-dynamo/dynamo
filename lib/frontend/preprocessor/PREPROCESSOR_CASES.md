@@ -115,12 +115,15 @@ The collector keeps the immediate JSON decision for each choice.
 Preserve the exact content and finish reason, even for an unfinished
 document at the token limit. A field named `name` can be answer data.
 A standalone parser without a final guide must still extract native calls
-when tools are allowed.
+when tools are allowed. For a conditional gate, both paths use the
+rendered MiniMax M3 or GLM prompt when it sets the reasoning state.
 
 Select Harmony stop visibility after tool selection. Keep a matched
 model stop hidden for immediate JSON, including a forced tool schema.
 A native frame or commentary before a delayed grammar needs the call
 terminator. Keep literal stop text in JSON strings in both cases.
+With only a GPT-OSS reasoning parser, promote native call stops only
+if the selected unified family handles Harmony tools.
 
 The GPT-OSS native reasoner in vLLM immediately reports the end of
 reasoning. Start a bare JSON answer in the response state even if the
@@ -137,6 +140,12 @@ selection uses the legacy parser. A leading brace can cause the whole
 thought, closing marker and answer to appear in content. The v2 parser
 separates a complete thought at the marker. Without a marker it can
 also show a thought that starts with a brace as an answer.
+
+A closed worker configuration watch makes timing unknown. For example,
+with `qwen3_coder` and `qwen3` under automatic selection, an immediate
+worker with a live watch keeps the unfinished `{"draft":"plan</think>{}`
+as content. With a closed watch, the parser puts `{"draft":"plan` in
+reasoning and `{}` in content. Both outputs keep the length stop.
 
 ## PRE.4 — `tool_choice` forcing guided JSON
 
