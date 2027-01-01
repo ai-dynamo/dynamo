@@ -201,9 +201,13 @@ def run_scheduler_process_with_rank_fixups(*args: Any, **kwargs: Any) -> Any:
     """
     from sglang.srt.managers.scheduler import run_scheduler_process
 
-    from dynamo.sglang._compat import default_kv_view_follows_target_swa_ids
+    from dynamo.sglang._compat import (
+        allow_min_new_tokens_without_tokenizer,
+        default_kv_view_follows_target_swa_ids,
+    )
 
     default_kv_view_follows_target_swa_ids()
+    allow_min_new_tokens_without_tokenizer()
     _assign_nixl_prometheus_port(run_scheduler_process, args, kwargs)
     _share_scheduler_metrics_ipc_name(run_scheduler_process, args, kwargs)
     return run_scheduler_process(*args, **kwargs)
@@ -237,6 +241,9 @@ def install_scheduler_process_wrapper() -> None:
             f"without NIXL telemetry."
         )
 
+    from dynamo.sglang._compat import allow_min_new_tokens_without_tokenizer
+
     Engine.run_scheduler_process_func = staticmethod(
         run_scheduler_process_with_rank_fixups
     )
+    allow_min_new_tokens_without_tokenizer()
