@@ -347,7 +347,6 @@ fn anchor(
     }
 }
 
-/// The unit a tail event carries, for tests that build one.
 #[cfg(test)]
 pub(crate) fn unit(value: u32) -> std::num::NonZeroU32 {
     std::num::NonZeroU32::new(value).expect("a tail unit is not zero")
