@@ -29,7 +29,15 @@ func startTestDownloadQueue(t *testing.T, q *downloadQueue) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- q.Start(ctx) }()
-	t.Cleanup(func() { cancel(); require.NoError(t, <-done) })
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("download workers did not stop")
+		}
+	})
 }
 
 func processDownloads(t *testing.T, q *downloadQueue) {
@@ -70,7 +78,7 @@ func TestSharedDownload(t *testing.T) {
 			"b/graph/second Warning ModelDownloadFailed Download \"build\" failed on attempt 1/3: offline",
 		}, recorder.warnings)
 		q.releaseExcept(client.ObjectKeyFromObject(first), nil)
-		time.Sleep(time.Minute)
+		time.Sleep(150 * time.Second)
 		synctest.Wait()
 		require.EqualValues(t, 3, calls.Load())
 		require.Len(t, recorder.warnings, 4)
@@ -111,6 +119,9 @@ func TestSharedDownloadRefresh(t *testing.T) {
 			return false, context.DeadlineExceeded
 		}
 		q.ensure(first, "build", run)
+		time.Sleep(29 * time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 1, calls.Load())
 		time.Sleep(time.Second)
 		synctest.Wait()
 		completed := time.Now()
@@ -121,7 +132,10 @@ func TestSharedDownloadRefresh(t *testing.T) {
 		time.Sleep(time.Hour)
 		synctest.Wait()
 		require.EqualValues(t, 3, calls.Load())
-		time.Sleep(time.Minute)
+		time.Sleep(149 * time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 4, calls.Load())
+		time.Sleep(time.Second)
 		synctest.Wait()
 		_, exhausted := q.ensure(second, "build", run)
 		require.True(t, exhausted)

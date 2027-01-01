@@ -13,9 +13,12 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-const maxDownloadAttempts = 3
+var downloadRetryDelays = [...]time.Duration{30 * time.Second, 2 * time.Minute}
+
+const maxDownloadAttempts = len(downloadRetryDelays) + 1
 
 type download struct {
 	run       func(context.Context) (bool, error)
@@ -29,13 +32,13 @@ type download struct {
 type downloadQueue struct {
 	mu       sync.Mutex
 	jobs     map[string]*download
-	queue    workqueue.TypedRateLimitingInterface[string]
+	queue    workqueue.TypedDelayingInterface[string]
 	recorder events.EventRecorder
 }
 
 func newDownloadQueue(recorder events.EventRecorder) *downloadQueue {
 	return &downloadQueue{jobs: make(map[string]*download), recorder: recorder,
-		queue: workqueue.NewTypedRateLimitingQueue(workqueue.NewTypedItemExponentialFailureRateLimiter[string](time.Second, time.Minute))}
+		queue: workqueue.NewTypedDelayingQueue[string]()}
 }
 
 func (q *downloadQueue) Start(ctx context.Context) error {
@@ -89,8 +92,9 @@ func (q *downloadQueue) process(ctx context.Context, key string) {
 			q.warn(owner, key, job)
 		}
 		if job.failures < maxDownloadAttempts {
-			q.queue.AddRateLimited(key)
-			return
+			q.queue.AddAfter(key, downloadRetryDelays[job.failures-1])
+		} else {
+			log.FromContext(ctx).Error(err, "Model download attempts exhausted", "key", key, "attempts", job.failures, "owners", len(job.owners))
 		}
 	} else if ready {
 		job.failures = 0
@@ -99,7 +103,6 @@ func (q *downloadQueue) process(ctx context.Context, key string) {
 	} else {
 		q.queue.AddAfter(key, modelDownloadRequeueAfter)
 	}
-	q.queue.Forget(key)
 }
 
 func (q *downloadQueue) warn(owner *v1beta1.DynamoGraphDeployment, key string, job *download) {
@@ -158,5 +161,4 @@ func (q *downloadQueue) drop(key string, job *download) {
 		job.cancel()
 	}
 	delete(q.jobs, key)
-	q.queue.Forget(key)
 }
