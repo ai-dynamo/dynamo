@@ -62,7 +62,12 @@ func TestRemovedBuildDuringManifestFailure(t *testing.T) {
 	component.LPX.BuildID = "invalid"
 	_, _, err = r.prepareWorkloads(t.Context(), child, dgd, false)
 	require.Error(t, err)
-	require.Empty(t, r.downloads.jobs)
+	component.LPX.BuildID = modelDownloadTestBuildID
+	_, progress, err = r.prepareWorkloads(t.Context(), child, dgd, false)
+	require.ErrorContains(t, err, "relative-build-id")
+	require.True(t, progress.retry)
+	processDownloads(t, r.downloads)
+	exhaustDownload(t, r.downloads, modelDownloadTestBuildID)
 	dgd.Spec.Components = dgd.Spec.Components[:1]
 
 	t.Log("Switch to a build already confirmed for a different owner")

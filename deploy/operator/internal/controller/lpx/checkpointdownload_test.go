@@ -7,6 +7,7 @@ package lpx
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -175,6 +176,52 @@ func TestPendingCheckpointKeepsReleasingAgentPods(t *testing.T) {
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(sibling), &corev1.Pod{}))
 }
 
+func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
+	root := t.TempDir()
+	for _, build := range []string{"first", "second"} {
+		writeLPXCheckpointTestBuild(t, root, build, lpx.PipelineHybrid, checkpointTestModel, checkpointTestRevision)
+	}
+	for _, tc := range []struct {
+		name      string
+		exhausted bool
+	}{
+		{"confirmed", false}, {"exhausted", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dgd := loadTestDGD(t, lpx.PipelineHybrid, filepath.Join(root, "first"))
+			child := newLPXTestDeployment(t, dgd)
+			registry := newModelDownloadRegistry(t)
+			registry.ready = map[string]bool{checkpointTestKey: true}
+			r := newLPXCheckpointTestReconciler(t, registry, child, dgd)
+			r.beginObservation(child)
+			_, _, err := r.prepareWorkloads(t.Context(), child, dgd, true)
+			require.NoError(t, err)
+			if tc.exhausted {
+				registry.err = map[string]error{checkpointTestKey: errors.New("offline")}
+				exhaustDownload(t, r.downloads, checkpointTestKey)
+			} else {
+				processDownloads(t, r.downloads)
+			}
+			dgd.Spec.Components[0].LPX.BuildID = filepath.Join(root, "second")
+			_, progress, err := r.prepareWorkloads(t.Context(), child, dgd, true)
+			require.NoError(t, err)
+			require.Equal(t, tc.exhausted, progress.waiting)
+			if !tc.exhausted {
+				require.Equal(t, []string{checkpointTestKey}, child.Status.CheckpointDownload.Checkpoints)
+			}
+			require.False(t, progress.retry)
+
+			t.Log("A replacement owner cannot inherit a checkpoint through an unreadable manifest")
+			dgd = dgd.DeepCopy()
+			dgd.UID = "replacement"
+			registry.ModelRegistry = &snapshotFailureRegistry{ModelRegistry: registry.ModelRegistry, err: errors.New("manifest offline")}
+			_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
+			require.ErrorContains(t, err, "manifest offline")
+			require.NotContains(t, r.downloads.jobs, checkpointTestKey)
+		})
+	}
+}
+
 func TestPendingCheckpointHoldsAnAddedWorkload(t *testing.T) {
 	t.Log("Publish one hybrid workload whose checkpoint is downloaded")
 	ctx := t.Context()
@@ -201,15 +248,7 @@ func TestPendingCheckpointHoldsAnAddedWorkload(t *testing.T) {
 	require.Equal(t, []string{checkpointTestKey}, child.Status.CheckpointDownload.Checkpoints)
 	before := findLPXTestPodCliqueSet(t, objects)
 
-	t.Log("Switch to another immutable build with the same checkpoint")
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dgd), dgd))
-	writeLPXCheckpointTestBuild(t, root, "shared", lpx.PipelineHybrid, checkpointTestModel, checkpointTestRevision)
-	dgd.Spec.Components[0].LPX.BuildID = filepath.Join(root, "shared")
-	_, progress, err := r.prepareWorkloads(ctx, child, dgd, true)
-	require.NoError(t, err)
-	require.False(t, progress.waiting)
-	require.Equal(t, []string{checkpointTestKey}, child.Status.CheckpointDownload.Checkpoints)
-
 	t.Log("Add a second workload, which renames the scaling groups, while its checkpoint download is pending")
 	second := dgd.Spec.Components[0].DeepCopy()
 	second.ComponentName = "second"

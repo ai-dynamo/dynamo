@@ -198,7 +198,11 @@ func TestDownloadCapacityAndRelease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		recorder := events.NewFakeRecorder(10)
 		q := newDownloadQueue(recorder)
-		t.Cleanup(func() { require.Empty(t, recorder.Events) })
+		var stopped atomic.Int32
+		t.Cleanup(func() {
+			require.Empty(t, recorder.Events)
+			require.EqualValues(t, 5, stopped.Load())
+		})
 		startTestDownloadQueue(t, q)
 		owner := newModelDownloadDGD()
 		started := make(chan string, 5)
@@ -206,6 +210,7 @@ func TestDownloadCapacityAndRelease(t *testing.T) {
 			completed, exhausted := q.ensure(owner, key, func(ctx context.Context) (bool, error) {
 				started <- key
 				<-ctx.Done()
+				stopped.Add(1)
 				return false, ctx.Err()
 			})
 			require.False(t, exhausted)
