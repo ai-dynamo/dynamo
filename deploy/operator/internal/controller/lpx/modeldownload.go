@@ -7,21 +7,16 @@ package lpx
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/url"
-	"slices"
 	"sort"
 	"time"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
-	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	modelpb "github.com/ai-dynamo/modelexpress/modelexpress_client/go/gen/modelexpress/model"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -53,107 +48,31 @@ func newLPXModelRegistry(config *configv1alpha1.OperatorConfiguration) (lpx.Mode
 	return registry, nil
 }
 
-// reconcileModelDownloads gates startup on downloaded builds. A successful
-// observation remains usable during periodic refreshes of a Ready deployment.
-// deployment and dgd are non-nil.
-func (r *graphReconciler) reconcileModelDownloads(
-	ctx context.Context,
-	deployment *v1alpha1.LPXGraphDeployment,
-	dgd *v1beta1.DynamoGraphDeployment,
-) (ctrl.Result, error) {
-	builds, err := collectBuilds(dgd, r.modelRegistry)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if len(builds) == 0 {
-		deployment.Status.ModelDownload = nil
-		return ctrl.Result{}, nil
-	}
-	var (
-		lastCheckedAt  *metav1.Time
-		existingBuilds []string
-		recheck        bool
-	)
-
-	if modelDownload := deployment.Status.ModelDownload; modelDownload != nil {
-		ready := meta.IsStatusConditionTrue(deployment.Status.Conditions, v1alpha1.LPXReadyCondition)
-		lastCheckedAt = modelDownload.LastCheckedAt
-		recheck = ready && deployment.Status.ObservedGeneration == deployment.Generation && lastCheckedAt != nil
-
-		if lastCheckedAt != nil && time.Since(lastCheckedAt.Time) < modelDownloadRefreshInterval {
-			existingBuilds = modelDownload.Builds
-		}
-	}
-
-	downloaded, _, err := ensureDownloaded(ctx, builds, existingBuilds, "model", func(build url.URL) string { return build.String() }, r.modelRegistry.EnsureDownloaded)
-	if err != nil || len(downloaded) != len(builds) {
-		if errors.Is(err, errDownloadExhausted) {
-			return ctrl.Result{}, err
-		}
-		if recheck && slices.EqualFunc(builds, deployment.Status.ModelDownload.Builds, func(build url.URL, key string) bool { return build.String() == key }) {
-			if err != nil {
-				log.FromContext(ctx).Error(err, "Unable to refresh model downloads")
-			}
-			return ctrl.Result{}, nil
-		}
-
-		deployment.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: downloaded}
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-
-		setReadyCondition(deployment, v1beta1.DGDStatePending, modelDownloadPendingMessage)
-		return ctrl.Result{RequeueAfter: modelDownloadRequeueAfter}, nil
-	}
-
-	if len(existingBuilds) == 0 {
-		lastCheckedAt = new(metav1.Now())
-	}
-
-	deployment.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: downloaded, LastCheckedAt: lastCheckedAt}
-	return ctrl.Result{}, nil
+type downloadProgress struct {
+	keys    map[string]bool
+	cold    bool
+	waiting bool
+	retry   bool
 }
 
-// ensureDownloaded returns downloaded and pending keys in input order, plus joined
-// download errors.
-// items must be non-empty, and key and download must be non-nil.
-func ensureDownloaded[T any](
-	ctx context.Context,
-	items []T,
-	existing []string,
-	kind string,
-	key func(T) string,
-	download func(context.Context, T) (bool, error),
-) ([]string, []string, error) {
-	var (
-		downloaded     = make([]string, 0, len(items))
-		pending        []string
-		downloadErrors []error
-	)
-
+func checkDownloads[T any](q *downloadQueue, owner *v1beta1.DynamoGraphDeployment, progress *downloadProgress, items []T, key func(T) string, run func(context.Context, T) (bool, error)) (confirmed, pending []string, oldest *metav1.Time) {
 	for _, item := range items {
-		itemKey := key(item)
-
-		if slices.Contains(existing, itemKey) {
-			downloaded = append(downloaded, itemKey)
+		k := key(item)
+		progress.keys[k] = true
+		completed, exhausted := q.ensure(owner, k, func(ctx context.Context) (bool, error) { return run(ctx, item) })
+		if time.Since(completed) >= modelDownloadRefreshInterval {
+			pending = append(pending, k)
+			progress.cold = progress.cold || completed.IsZero()
+			progress.waiting = true
+			progress.retry = progress.retry || !exhausted
 			continue
 		}
-
-		itemDownloaded, err := download(ctx, item)
-
-		if err != nil {
-			downloadErrors = append(downloadErrors, fmt.Errorf("ensure %s %q is downloaded: %w", kind, itemKey, err))
-			continue
+		confirmed = append(confirmed, k)
+		if oldest == nil || completed.Before(oldest.Time) {
+			oldest = &metav1.Time{Time: completed.Truncate(time.Second)}
 		}
-		if !itemDownloaded {
-			pending = append(pending, itemKey)
-			continue
-		}
-
-		downloaded = append(downloaded, itemKey)
 	}
-
-	return downloaded, pending, errors.Join(downloadErrors...)
+	return confirmed, pending, oldest
 }
 
 func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistry) ([]url.URL, error) {

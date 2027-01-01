@@ -5,13 +5,10 @@ package lpx
 
 import (
 	"context"
-	"errors"
-	"net/url"
 	"sync"
 	"time"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
-	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
@@ -20,27 +17,24 @@ import (
 
 const maxDownloadAttempts = 3
 
-var errDownloadExhausted = errors.New("download attempt limit reached")
-
 type download struct {
 	run       func(context.Context) (bool, error)
 	owners    map[client.ObjectKey]*v1beta1.DynamoGraphDeployment
 	cancel    context.CancelFunc
 	completed time.Time
 	err       error
+	failures  int
 }
 
 type downloadQueue struct {
-	mu   sync.Mutex
-	jobs map[string]*download
-	// Failed attempts outlive references so deleting a DGD cannot reset the limit.
-	failures map[string]int
+	mu       sync.Mutex
+	jobs     map[string]*download
 	queue    workqueue.TypedRateLimitingInterface[string]
 	recorder events.EventRecorder
 }
 
 func newDownloadQueue(recorder events.EventRecorder) *downloadQueue {
-	return &downloadQueue{jobs: make(map[string]*download), failures: make(map[string]int), recorder: recorder,
+	return &downloadQueue{jobs: make(map[string]*download), recorder: recorder,
 		queue: workqueue.NewTypedRateLimitingQueue(workqueue.NewTypedItemExponentialFailureRateLimiter[string](time.Second, time.Minute))}
 }
 
@@ -67,71 +61,82 @@ func (q *downloadQueue) Start(ctx context.Context) error {
 func (q *downloadQueue) process(ctx context.Context, key string) {
 	q.mu.Lock()
 	job := q.jobs[key]
-	if job == nil || !job.completed.IsZero() || q.failures[key] >= maxDownloadAttempts {
+	if ctx.Err() != nil || job == nil || job.failures >= maxDownloadAttempts {
 		q.mu.Unlock()
 		return
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	if remaining := time.Until(job.completed.Add(modelDownloadRefreshInterval)); remaining > 0 {
+		q.mu.Unlock()
+		q.queue.AddAfter(key, remaining)
+		return
+	}
+	rpc, cancel := context.WithCancel(ctx)
 	job.cancel = cancel
 	q.mu.Unlock()
-	ready, err := job.run(ctx)
+	ready, err := job.run(rpc)
 	cancel()
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if job != q.jobs[key] {
+	if ctx.Err() != nil || job != q.jobs[key] {
 		return
 	}
 	job.cancel = nil
 	job.err = err
 	if err != nil {
-		q.failures[key]++
+		job.failures++
 		for _, owner := range job.owners {
-			q.warn(owner, key, err)
+			q.warn(owner, key, job)
 		}
-		if q.failures[key] < maxDownloadAttempts {
+		if job.failures < maxDownloadAttempts {
 			q.queue.AddRateLimited(key)
 			return
 		}
 	} else if ready {
+		job.failures = 0
 		job.completed = time.Now()
+		q.queue.AddAfter(key, modelDownloadRefreshInterval)
 	} else {
 		q.queue.AddAfter(key, modelDownloadRequeueAfter)
 	}
 	q.queue.Forget(key)
 }
 
-func (q *downloadQueue) warn(owner *v1beta1.DynamoGraphDeployment, key string, err error) {
-	q.recorder.Eventf(owner, nil, corev1.EventTypeWarning, "ModelDownloadFailed", "Download", "Download %q failed: %v", key, err)
+func (q *downloadQueue) warn(owner *v1beta1.DynamoGraphDeployment, key string, job *download) {
+	if job.failures == maxDownloadAttempts {
+		q.recorder.Eventf(owner, nil, corev1.EventTypeWarning, "ModelDownloadExhausted", "Download", "Download %q failed after %d attempts: %v. Restore access and restart the operator or remove all references before retrying.", key, job.failures, job.err)
+		return
+	}
+	q.recorder.Eventf(owner, nil, corev1.EventTypeWarning, "ModelDownloadFailed", "Download", "Download %q failed on attempt %d/%d: %v", key, job.failures, maxDownloadAttempts, job.err)
 }
 
-func (q *downloadQueue) ensure(owner *v1beta1.DynamoGraphDeployment, key string, run func(context.Context) (bool, error)) (bool, error) {
+// ensure returns the last success, even after expiry, so an existing graph can
+// retire capacity. The worker uses the manager context. The owner and run must
+// remain valid after reconciliation returns.
+func (q *downloadQueue) ensure(owner *v1beta1.DynamoGraphDeployment, key string, run func(context.Context) (bool, error)) (completed time.Time, exhausted bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	name := client.ObjectKeyFromObject(owner)
 	job := q.jobs[key]
+	// Deletion and recreation can coalesce into one watch notification.
+	if job != nil && len(job.owners) == 1 {
+		if previous := job.owners[name]; previous != nil && previous.UID != owner.UID {
+			q.drop(key, job)
+			job = nil
+		}
+	}
 	if job == nil {
 		job = &download{run: run, owners: make(map[client.ObjectKey]*v1beta1.DynamoGraphDeployment)}
 		q.jobs[key] = job
-		if q.failures[key] >= maxDownloadAttempts {
-			job.err = errDownloadExhausted
-		} else {
-			q.queue.Add(key)
-		}
-	} else if !job.completed.IsZero() && time.Since(job.completed) >= modelDownloadRefreshInterval {
-		job.completed = time.Time{}
 		q.queue.Add(key)
 	}
-	name := client.ObjectKeyFromObject(owner)
 	if prev := job.owners[name]; prev == nil || prev.UID != owner.UID {
 		job.owners[name] = owner
 		if job.err != nil {
-			q.warn(owner, key, job.err)
+			q.warn(owner, key, job)
 		}
 	}
-	if q.failures[key] >= maxDownloadAttempts {
-		return false, errDownloadExhausted
-	}
-	return !job.completed.IsZero(), nil
+	return job.completed, job.failures == maxDownloadAttempts
 }
 
 func (q *downloadQueue) releaseExcept(owner client.ObjectKey, keep map[string]bool) {
@@ -143,34 +148,15 @@ func (q *downloadQueue) releaseExcept(owner client.ObjectKey, keep map[string]bo
 		}
 		delete(job.owners, owner)
 		if len(job.owners) == 0 {
-			if job.cancel != nil {
-				job.cancel()
-			}
-			delete(q.jobs, key)
-			q.queue.Forget(key)
+			q.drop(key, job)
 		}
 	}
 }
 
-// Each reconcile collects the references of one DGD. The worker uses the
-// manager context because the reconcile ends before the RPC does.
-type queuedRegistry struct {
-	lpx.ModelRegistry
-	queue *downloadQueue
-	owner *v1beta1.DynamoGraphDeployment
-	keys  map[string]bool
-}
-
-func (r *queuedRegistry) EnsureDownloaded(_ context.Context, build url.URL) (bool, error) {
-	key := build.String()
-	r.keys[key] = true
-	registry := r.ModelRegistry
-	return r.queue.ensure(r.owner, key, func(ctx context.Context) (bool, error) { return registry.EnsureDownloaded(ctx, build) })
-}
-
-func (r *queuedRegistry) EnsureCheckpointDownloaded(_ context.Context, checkpoint *lpx.Checkpoint) (bool, error) {
-	key := checkpoint.Key()
-	r.keys[key] = true
-	registry := r.ModelRegistry
-	return r.queue.ensure(r.owner, key, func(ctx context.Context) (bool, error) { return registry.EnsureCheckpointDownloaded(ctx, checkpoint) })
+func (q *downloadQueue) drop(key string, job *download) {
+	if job.cancel != nil {
+		job.cancel()
+	}
+	delete(q.jobs, key)
+	q.queue.Forget(key)
 }

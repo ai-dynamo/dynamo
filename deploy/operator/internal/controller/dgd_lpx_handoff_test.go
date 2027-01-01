@@ -151,7 +151,7 @@ func TestGroveComponentSelectionDoesNotMutateDGD(t *testing.T) {
 				require.Equal(t, pcsName, rendered.desired.Name)
 			}
 			remaining := resolveCompositeGroveRestartProgress(t.Context(), req,
-				[]string{lpxName, "ordinary-frontend"}, newGroveRestartProgressResolver(kube), &lpxRestartProgressResolver{reader: kube})
+				[]string{lpxName, "ordinary-frontend"}, newGroveRestartProgressResolver(kube), newLPXRestartProgressResolver(kube))
 			require.Equal(t, []string{lpxName}, remaining)
 
 			t.Log("Observe the graph-level topology through the same ordinary PCS")

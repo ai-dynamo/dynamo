@@ -6,8 +6,10 @@ package controller
 import (
 	"testing"
 
+	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -21,9 +23,14 @@ func TestLPXRestartRequiresCurrentInputRevision(t *testing.T) {
 			ctx := t.Context()
 			_, dgd, kube := newLPXHandoffFixture(t, "node-local-v2-lpu-only")
 			dgd.Spec.Restart = &v1beta1.Restart{ID: "restart-1", Strategy: &v1beta1.RestartStrategy{Type: strategy}}
-			resolver := &lpxRestartProgressResolver{reader: kube}
+			config := &configv1alpha1.OperatorConfiguration{}
+			config.Infrastructure.ModelExpressURL = "http://mx:8001"
+			config.LPX.ModelRegistryURL = "gs://registry"
+			controller := &DynamoGraphDeploymentReconciler{Client: kube, Config: config, RuntimeConfig: &commoncontroller.RuntimeConfig{}}
+			program := controller.newGroveProgram()
+			resolver := program.lpxRestartProgress
 			dgd.Status.Restart = newDGDRestartReconciler().Resolve(ctx, dgd, &dgd.Status, resolver.Resolve).Status
-			handoff := &dgdLPXHandoff{client: kube}
+			handoff := program.lpx
 			child, err := handoff.Reconcile(ctx, dgd)
 			require.NoError(t, err)
 			require.Equal(t, "restart-1", child.Annotations[dynamo.LPXRestartAnnotation])
@@ -46,6 +53,16 @@ func TestLPXRestartRequiresCurrentInputRevision(t *testing.T) {
 			})
 			require.NoError(t, kube.Status().Update(ctx, child))
 			require.Empty(t, resolver.Resolve(ctx, dgd, []string{"lpx"}))
+
+			t.Log("Keep the delivered restart across operator restarts and endpoint changes")
+			for _, endpoints := range [][2]string{{"http://mx:8001", "gs://registry"}, {"http://other:8001", "gs://registry"}, {"http://other:8001", "gs://other"}} {
+				config.Infrastructure.ModelExpressURL, config.LPX.ModelRegistryURL = endpoints[0], endpoints[1]
+				restarted := controller.newGroveProgram()
+				current, err := restarted.lpx.Reconcile(ctx, dgd)
+				require.NoError(t, err)
+				require.Equal(t, child.Spec.InputRevision, current.Spec.InputRevision)
+				require.Empty(t, restarted.lpxRestartProgress.Resolve(ctx, dgd, []string{"lpx"}))
+			}
 
 			t.Log("An input edit before handoff must keep the restart in progress despite the old Ready receipt")
 			dgd.GetComponentByName("lpx").ComponentRole(v1beta1.ComponentRoleLPXAgent).PodTemplate.Spec.Containers[0].Image = "runtime:changed"

@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 
-	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
@@ -20,7 +19,6 @@ import (
 // dgdLPXHandoff owns only convergence of the generated child resource family.
 // Build, Grove and scheduler lifecycles are exclusively the LPX controller's concern.
 type dgdLPXHandoff struct {
-	config *configv1alpha1.OperatorConfiguration
 	client client.Client
 }
 
@@ -40,7 +38,7 @@ func (r *dgdLPXHandoff) Reconcile(ctx context.Context, source *v1beta1.DynamoGra
 	}
 
 	restart := dynamo.LPXRestartToken(source, child.Annotations[dynamo.LPXRestartAnnotation])
-	revision, err := dynamo.ConfiguredLPXInputRevision(source, restart, r.config)
+	revision, err := dynamo.LPXInputRevision(source, restart)
 	if err != nil {
 		return nil, err
 	}

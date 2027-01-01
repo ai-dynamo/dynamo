@@ -6,16 +6,18 @@ package lpx
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
-	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
+	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -29,54 +31,115 @@ func startTestDownloadQueue(t *testing.T, q *downloadQueue) {
 	t.Cleanup(func() { cancel(); require.NoError(t, <-done) })
 }
 
+func processDownloads(t *testing.T, q *downloadQueue) {
+	t.Helper()
+	for q.queue.Len() > 0 {
+		key, shutdown := q.queue.Get()
+		require.False(t, shutdown)
+		q.process(t.Context(), key)
+		q.queue.Done(key)
+	}
+}
+
+type downloadRecorder struct {
+	events.EventRecorder
+	warnings []string
+}
+
+func (r *downloadRecorder) Eventf(regarding, _ runtime.Object, eventType, reason, _, note string, args ...any) {
+	owner := regarding.(*v1beta1.DynamoGraphDeployment)
+	r.warnings = append(r.warnings, fmt.Sprintf("%s/%s/%s %s %s %s", owner.Namespace, owner.Name, owner.UID, eventType, reason, fmt.Sprintf(note, args...)))
+}
+
 func TestSharedDownload(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		recorder := events.NewFakeRecorder(10)
+		recorder := &downloadRecorder{}
 		q := newDownloadQueue(recorder)
 		startTestDownloadQueue(t, q)
-		first, second := newModelDownloadDGD(modelDownloadTestBuildID), newModelDownloadDGD(modelDownloadTestBuildID)
-		first.Name, second.Name = "first", "second"
+		first, second := newModelDownloadDGD(), newModelDownloadDGD()
+		first.Namespace, first.Name, first.UID = "a", "graph", "first"
+		second.Namespace, second.Name, second.UID = "b", "graph", "second"
 		calls := 0
-		run := func(context.Context) (bool, error) { calls++; return false, errors.New("unavailable") }
-		ready, err := q.ensure(first, modelDownloadTestBuildID, run)
-		require.NoError(t, err)
-		require.False(t, ready)
-		_, err = q.ensure(second, modelDownloadTestBuildID, run)
-		require.NoError(t, err)
+		run := func(context.Context) (bool, error) { calls++; return false, errors.New("offline") }
+		q.ensure(first, "build", run)
+		q.ensure(second, "build", run)
 		synctest.Wait()
-		require.Contains(t, <-recorder.Events, "Warning ModelDownloadFailed")
-		require.Contains(t, <-recorder.Events, "unavailable")
+		require.ElementsMatch(t, []string{
+			"a/graph/first Warning ModelDownloadFailed Download \"build\" failed on attempt 1/3: offline",
+			"b/graph/second Warning ModelDownloadFailed Download \"build\" failed on attempt 1/3: offline",
+		}, recorder.warnings)
 		q.releaseExcept(client.ObjectKeyFromObject(first), nil)
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		require.Equal(t, 3, calls)
-		require.Len(t, recorder.Events, 2)
+		require.Len(t, recorder.warnings, 4)
+		require.Contains(t, recorder.warnings[2], "b/graph/second Warning ModelDownloadFailed")
+		require.Contains(t, recorder.warnings[3], "b/graph/second Warning ModelDownloadExhausted")
+		first.UID = "new"
+		for range 2 {
+			_, exhausted := q.ensure(first, "build", run)
+			require.True(t, exhausted)
+		}
+		require.Len(t, recorder.warnings, 5)
+		require.Contains(t, recorder.warnings[4], "a/graph/new Warning ModelDownloadExhausted")
+		require.Contains(t, recorder.warnings[4], "offline")
+		q.releaseExcept(client.ObjectKeyFromObject(first), nil)
 		q.releaseExcept(client.ObjectKeyFromObject(second), nil)
-		_, err = q.ensure(first, modelDownloadTestBuildID, run)
-		require.ErrorIs(t, err, errDownloadExhausted)
+		q.ensure(first, "build", run)
+		synctest.Wait()
+		require.Equal(t, 4, calls)
+		replacement := first.DeepCopy()
+		replacement.UID = "recreated"
+		q.ensure(replacement, "build", run)
+		synctest.Wait()
+		require.Equal(t, 5, calls)
+	})
+}
+
+func TestSharedDownloadRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := newDownloadQueue(events.NewFakeRecorder(10))
+		startTestDownloadQueue(t, q)
+		first, second := newModelDownloadDGD(), newModelDownloadDGD()
+		first.Name, second.Name = "first", "second"
+		calls := 0
+		run := func(context.Context) (bool, error) {
+			calls++
+			if calls == 2 {
+				return true, nil
+			}
+			return false, context.DeadlineExceeded
+		}
+		q.ensure(first, "build", run)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		completed := time.Now()
+		time.Sleep(23 * time.Hour)
+		checked, _ := q.ensure(second, "build", run)
+		require.Equal(t, completed, checked)
+		q.releaseExcept(client.ObjectKeyFromObject(first), nil)
+		time.Sleep(time.Hour)
 		synctest.Wait()
 		require.Equal(t, 3, calls)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		_, exhausted := q.ensure(second, "build", run)
+		require.True(t, exhausted)
+		require.Equal(t, 5, calls)
 	})
 }
 
 func TestEndpointChangeRequiresConfirmation(t *testing.T) {
 	child, dgd, _ := newLPXTestDGD(t, lpx.PipelineSingle)
 	dgd.Spec.Components[0].LPX.BuildID = modelDownloadTestBuildID
-	registry := newModelDownloadRegistry(t, nil, map[string]error{modelDownloadTestBuildID: errors.New("unavailable")})
+	registry := newModelDownloadRegistry(t)
+	registry.err = map[string]error{modelDownloadTestBuildID: errors.New("unavailable")}
 	r := newLPXTestReconciler(t, registry, child, dgd)
 	child.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: []string{modelDownloadTestBuildID}, LastCheckedAt: new(metav1.Now())}
 	child.Status.ObservedGeneration = child.Generation
 	require.NoError(t, r.Status().Update(t.Context(), child))
 	r.config.Infrastructure.ModelExpressURL = checkpointTestModelExpressURL
-	revision, err := dynamo.ConfiguredLPXInputRevision(dgd, "", r.config)
-	require.NoError(t, err)
-	require.NotEqual(t, child.Spec.InputRevision, revision)
-	child.Spec.InputRevision = revision
-	child.Generation++
-	require.NoError(t, r.Update(t.Context(), child))
-
-	recorder := events.NewFakeRecorder(10)
-	r.downloads = newDownloadQueue(recorder)
+	recorder := r.recorder.(*events.FakeRecorder)
 	startTestDownloadQueue(t, r.downloads)
 	ctx := t.Context()
 	key := client.ObjectKeyFromObject(child)
@@ -97,18 +160,20 @@ func TestEndpointChangeRequiresConfirmation(t *testing.T) {
 
 func TestDownloadCapacityAndRelease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		q := newDownloadQueue(events.NewFakeRecorder(1))
+		recorder := events.NewFakeRecorder(10)
+		q := newDownloadQueue(recorder)
+		t.Cleanup(func() { require.Empty(t, recorder.Events) })
 		startTestDownloadQueue(t, q)
 		owner := newModelDownloadDGD()
 		started := make(chan string, 5)
 		for _, key := range []string{"one", "two", "three", "four", "five"} {
-			ready, err := q.ensure(owner, key, func(ctx context.Context) (bool, error) {
+			completed, exhausted := q.ensure(owner, key, func(ctx context.Context) (bool, error) {
 				started <- key
 				<-ctx.Done()
 				return false, ctx.Err()
 			})
-			require.NoError(t, err)
-			require.False(t, ready)
+			require.False(t, exhausted)
+			require.True(t, completed.IsZero())
 		}
 		synctest.Wait()
 		require.Len(t, started, 4)
@@ -117,6 +182,5 @@ func TestDownloadCapacityAndRelease(t *testing.T) {
 		q.releaseExcept(client.ObjectKeyFromObject(owner), keep)
 		synctest.Wait()
 		require.Len(t, started, 4)
-		q.releaseExcept(client.ObjectKeyFromObject(owner), nil)
 	})
 }

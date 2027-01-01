@@ -273,8 +273,11 @@ func TestLPXCyborgPlacementDoesNotWaitForDesiredState(t *testing.T) {
 			return delegated.Patch(ctx, object, patch, opts...)
 		},
 	})
-	_, err = r.Reconcile(ctx, key)
-	require.ErrorContains(t, err, "place Cyborg Pod")
+	result, err = r.Reconcile(ctx, key)
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
+	require.Contains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, "place Cyborg Pod")
 }
 
 func TestLPXCyborgPlacementErrorDoesNotStopItsCorrection(t *testing.T) {

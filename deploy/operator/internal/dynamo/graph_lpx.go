@@ -127,8 +127,6 @@ func LPXRestartToken(source *v1beta1.DynamoGraphDeployment, previous string) str
 // Keep complete selection and rendering inputs so nested role templates and build
 // settings cannot silently fall out of the revision.
 type lpxInputRevisionPayload struct {
-	ModelExpressURL       string `json:",omitempty"`
-	ModelRegistryURL      string `json:",omitempty"`
 	Components            []v1beta1.DynamoComponentDeploymentSharedSpec
 	Labels                map[string]string
 	Annotations           map[string]string
@@ -149,12 +147,6 @@ type lpxInputRevisionPayload struct {
 // LPXInputRevision hashes LPX intent, shared render inputs, and cooperating workers.
 // restart is the effective token selected by persisted DGD restart state.
 func LPXInputRevision(dgd *v1beta1.DynamoGraphDeployment, restart string) (string, error) {
-	return ConfiguredLPXInputRevision(dgd, restart, nil)
-}
-
-// ConfiguredLPXInputRevision includes operator settings that select the source
-// and destination of a download. A nil config selects the default endpoints.
-func ConfiguredLPXInputRevision(dgd *v1beta1.DynamoGraphDeployment, restart string, config *configv1alpha1.OperatorConfiguration) (string, error) {
 	components := dynamolpx.Components(dgd)
 	if len(components) == 0 {
 		return "", fmt.Errorf("LPX component is required")
@@ -200,10 +192,6 @@ func ConfiguredLPXInputRevision(dgd *v1beta1.DynamoGraphDeployment, restart stri
 		AlphaLabels:           make(map[string]map[string]string),
 		AlphaAnnotations:      make(map[string]map[string]string),
 		AlphaSubComponentType: make(map[string]string),
-	}
-	if config != nil {
-		input.ModelExpressURL = config.Infrastructure.ModelExpressURL
-		input.ModelRegistryURL = config.LPX.ModelRegistryURL
 	}
 	// The shared role renderer also reads preserved alpha component metadata.
 	// Use the same conversion reader, excluding ordinary component payloads and
