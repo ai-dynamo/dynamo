@@ -49,17 +49,34 @@ func newLPXModelRegistry(config *configv1alpha1.OperatorConfiguration) (lpx.Mode
 }
 
 type downloadProgress struct {
-	keys    map[string]bool
-	cold    bool
-	waiting bool
-	retry   bool
+	keys              map[string]bool
+	checkpointSources map[string][]string
+	cold              bool
+	waiting           bool
+	retry             bool
+}
+
+// A manifest outage leaves the checkpoint set incomplete. Each unchanged
+// immutable build still owns its previously discovered checkpoint.
+func (p downloadProgress) retains(key string, ref downloadOwner) bool {
+	if p.keys[key] {
+		return true
+	}
+	if p.checkpointSources == nil {
+		for _, source := range ref.checkpointSources {
+			if p.keys[source] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func checkDownloads[T any](q *downloadQueue, owner *v1beta1.DynamoGraphDeployment, progress *downloadProgress, items []T, key func(T) string, run func(context.Context, T) (bool, error)) (confirmed, pending []string, oldest *metav1.Time) {
 	for _, item := range items {
 		k := key(item)
 		progress.keys[k] = true
-		completed, exhausted := q.ensure(owner, k, func(ctx context.Context) (bool, error) { return run(ctx, item) })
+		completed, exhausted := q.ensure(owner, k, func(ctx context.Context) (bool, error) { return run(ctx, item) }, progress.checkpointSources[k]...)
 		if time.Since(completed) >= modelDownloadRefreshInterval {
 			pending = append(pending, k)
 			progress.cold = progress.cold || completed.IsZero()
@@ -75,7 +92,8 @@ func checkDownloads[T any](q *downloadQueue, owner *v1beta1.DynamoGraphDeploymen
 	return confirmed, pending, oldest
 }
 
-func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistry) ([]url.URL, error) {
+func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistry) ([]url.URL, map[string]string, error) {
+	byComponent := make(map[string]string)
 	buildsByKey := make(map[string]url.URL)
 
 	for _, component := range dgd.Spec.Components {
@@ -87,9 +105,10 @@ func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistr
 		// Each LPX component owns one build, including an agent-only draft.
 		buildURL, err := registry.BuildURL(config.BuildID)
 		if err != nil {
-			return nil, fmt.Errorf("resolve LPX build URL %q: %w", config.BuildID, err)
+			return nil, nil, fmt.Errorf("resolve LPX build URL %q: %w", config.BuildID, err)
 		}
 
+		byComponent[component.ComponentName] = buildURL.String()
 		if buildURL.Scheme == lpx.BuildSchemeGCS {
 			buildsByKey[buildURL.String()] = *buildURL
 		}
@@ -103,5 +122,5 @@ func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistr
 		return builds[i].String() < builds[j].String()
 	})
 
-	return builds, nil
+	return builds, byComponent, nil
 }

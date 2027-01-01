@@ -193,7 +193,7 @@ func TestDownloadCapacityAndRelease(t *testing.T) {
 		require.Len(t, started, 4)
 		keep := map[string]bool{"one": true, "two": true, "three": true, "four": true, "five": true}
 		delete(keep, <-started)
-		q.releaseExcept(client.ObjectKeyFromObject(owner), keep)
+		q.releaseExcept(client.ObjectKeyFromObject(owner), func(key string, _ downloadOwner) bool { return keep[key] })
 		synctest.Wait()
 		require.Len(t, started, 4)
 	})

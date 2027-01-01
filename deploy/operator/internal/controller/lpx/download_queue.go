@@ -20,9 +20,14 @@ var downloadRetryDelays = [...]time.Duration{30 * time.Second, 2 * time.Minute}
 
 const maxDownloadAttempts = len(downloadRetryDelays) + 1
 
+type downloadOwner struct {
+	dgd               *v1beta1.DynamoGraphDeployment
+	checkpointSources []string
+}
+
 type download struct {
 	run       func(context.Context) (bool, error)
-	owners    map[client.ObjectKey]*v1beta1.DynamoGraphDeployment
+	owners    map[client.ObjectKey]downloadOwner
 	cancel    context.CancelFunc
 	completed time.Time
 	err       error
@@ -89,7 +94,7 @@ func (q *downloadQueue) process(ctx context.Context, key string) {
 	if err != nil {
 		job.failures++
 		for _, owner := range job.owners {
-			q.warn(owner, key, job)
+			q.warn(owner.dgd, key, job)
 		}
 		if job.failures < maxDownloadAttempts {
 			q.queue.AddAfter(key, downloadRetryDelays[job.failures-1])
@@ -116,37 +121,36 @@ func (q *downloadQueue) warn(owner *v1beta1.DynamoGraphDeployment, key string, j
 // ensure returns the last success, even after expiry, so an existing graph can
 // retire capacity. The worker uses the manager context. The owner and run must
 // remain valid after reconciliation returns.
-func (q *downloadQueue) ensure(owner *v1beta1.DynamoGraphDeployment, key string, run func(context.Context) (bool, error)) (completed time.Time, exhausted bool) {
+func (q *downloadQueue) ensure(owner *v1beta1.DynamoGraphDeployment, key string, run func(context.Context) (bool, error), sources ...string) (completed time.Time, exhausted bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	name := client.ObjectKeyFromObject(owner)
 	job := q.jobs[key]
 	// Deletion and recreation can coalesce into one watch notification.
 	if job != nil && len(job.owners) == 1 {
-		if previous := job.owners[name]; previous != nil && previous.UID != owner.UID {
+		if previous := job.owners[name].dgd; previous != nil && previous.UID != owner.UID {
 			q.drop(key, job)
 			job = nil
 		}
 	}
 	if job == nil {
-		job = &download{run: run, owners: make(map[client.ObjectKey]*v1beta1.DynamoGraphDeployment)}
+		job = &download{run: run, owners: make(map[client.ObjectKey]downloadOwner)}
 		q.jobs[key] = job
 		q.queue.Add(key)
 	}
-	if prev := job.owners[name]; prev == nil || prev.UID != owner.UID {
-		job.owners[name] = owner
-		if job.err != nil {
-			q.warn(owner, key, job)
-		}
+	previous := job.owners[name].dgd
+	job.owners[name] = downloadOwner{dgd: owner, checkpointSources: sources}
+	if job.err != nil && (previous == nil || previous.UID != owner.UID) {
+		q.warn(owner, key, job)
 	}
 	return job.completed, job.failures == maxDownloadAttempts
 }
 
-func (q *downloadQueue) releaseExcept(owner client.ObjectKey, keep map[string]bool) {
+func (q *downloadQueue) releaseExcept(owner client.ObjectKey, keep func(string, downloadOwner) bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for key, job := range q.jobs {
-		if keep[key] {
+		if ref, ok := job.owners[owner]; !ok || keep != nil && keep(key, ref) {
 			continue
 		}
 		delete(job.owners, owner)

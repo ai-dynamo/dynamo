@@ -7,6 +7,7 @@ package lpx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"testing"
@@ -26,13 +27,49 @@ func TestCollectBuilds(t *testing.T) {
 	registry := newModelDownloadRegistry(t)
 	dgd := newModelDownloadDGD(modelDownloadTestSecondBuildID, modelDownloadTestLocalBuildID, modelDownloadTestBuildID, modelDownloadTestBuildID)
 	dgd.Spec.Components = append(dgd.Spec.Components, v1beta1.DynamoComponentDeploymentSharedSpec{ComponentName: "worker", ComponentType: v1beta1.ComponentTypeWorker})
-	builds, err := collectBuilds(dgd, registry)
+	builds, _, err := collectBuilds(dgd, registry)
 	require.NoError(t, err)
 	require.Len(t, builds, 2)
 	require.Equal(t, modelDownloadTestBuildID, builds[0].String())
 	require.Equal(t, modelDownloadTestSecondBuildID, builds[1].String())
-	_, err = collectBuilds(newModelDownloadDGD("relative-build-id"), registry)
+	_, _, err = collectBuilds(newModelDownloadDGD("relative-build-id"), registry)
 	require.ErrorContains(t, err, "model registry URL is not configured")
+}
+
+func TestRemovedBuildDuringManifestFailure(t *testing.T) {
+	child, dgd, _ := newLPXTestDGD(t, lpx.PipelineSingle)
+	registry := newModelDownloadRegistry(t)
+	registry.ModelRegistry = &snapshotFailureRegistry{ModelRegistry: registry.ModelRegistry, err: errors.New("manifest offline")}
+	registry.ready = map[string]bool{modelDownloadTestSecondBuildID: true}
+	registry.err = map[string]error{modelDownloadTestBuildID: errors.New("download offline")}
+	r := newLPXTestReconciler(t, registry, child, dgd)
+	component := dgd.GetComponentByName("lpx")
+	component.LPX.BuildID = modelDownloadTestBuildID
+	_, _, err := r.prepareWorkloads(t.Context(), child, dgd, false)
+	require.NoError(t, err)
+	processDownloads(t, r.downloads)
+	for range maxDownloadAttempts - 1 {
+		r.downloads.process(t.Context(), modelDownloadTestBuildID)
+	}
+
+	t.Log("Switch to a build already confirmed for a different owner")
+	other := dgd.DeepCopy()
+	other.Name = "other"
+	other.GetComponentByName("lpx").LPX.BuildID = modelDownloadTestSecondBuildID
+	_, _, err = r.prepareWorkloads(t.Context(), child, other, false)
+	require.NoError(t, err)
+	processDownloads(t, r.downloads)
+	component.LPX.BuildID = modelDownloadTestSecondBuildID
+	_, _, err = r.prepareWorkloads(t.Context(), child, dgd, false)
+	require.ErrorContains(t, err, "manifest offline")
+
+	t.Log("The original build gets a fresh attempt after its last owner left")
+	component.LPX.BuildID = modelDownloadTestBuildID
+	registry.calls = nil
+	_, _, err = r.prepareWorkloads(t.Context(), child, dgd, false)
+	require.NoError(t, err)
+	processDownloads(t, r.downloads)
+	require.Equal(t, []string{modelDownloadTestBuildID}, registry.calls)
 }
 
 type fakeModelDownloadRegistry struct {

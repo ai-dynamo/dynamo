@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
@@ -176,10 +178,14 @@ func TestPendingCheckpointKeepsReleasingAgentPods(t *testing.T) {
 func TestPendingCheckpointHoldsAnAddedWorkload(t *testing.T) {
 	t.Log("Publish one hybrid workload whose checkpoint is downloaded")
 	ctx := t.Context()
-	_, dgd, baseRegistry := newLPXCheckpointTestDGD(t, lpx.PipelineHybrid)
+	root := t.TempDir()
+	writeLPXCheckpointTestBuild(t, root, "first", lpx.PipelineHybrid, checkpointTestModel, checkpointTestRevision)
+	writeLPXCheckpointTestBuild(t, root, "second", lpx.PipelineHybrid, "openai/gpt-oss-120b", "0000000000000000000000000000000000000000")
+	dgd := loadTestDGD(t, lpx.PipelineHybrid, filepath.Join(root, "first"))
 	dgd.Spec.Components[0].Replicas = new(int32(1))
 	child := newLPXTestDeployment(t, dgd)
-	registry := &fakeModelDownloadRegistry{ModelRegistry: baseRegistry, ready: map[string]bool{checkpointTestKey: true}}
+	registry := newModelDownloadRegistry(t)
+	registry.ready = map[string]bool{checkpointTestKey: true}
 	r := newLPXCheckpointTestReconciler(t, registry, child, dgd)
 	selected := resolveLPXTestWorkload(t, r, ctx, child, dgd)
 	objects := lpxMaterializedObjects(t, r, child, dgd, selected)
@@ -188,26 +194,44 @@ func TestPendingCheckpointHoldsAnAddedWorkload(t *testing.T) {
 	key := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
 	_, err := r.Reconcile(ctx, key)
 	require.NoError(t, err)
+	processDownloads(t, r.downloads)
+	_, err = r.Reconcile(ctx, key)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
+	require.Equal(t, []string{checkpointTestKey}, child.Status.CheckpointDownload.Checkpoints)
 	before := findLPXTestPodCliqueSet(t, objects)
 
 	t.Log("Add a second workload, which renames the scaling groups, while its checkpoint download is pending")
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dgd), dgd))
 	second := dgd.Spec.Components[0].DeepCopy()
 	second.ComponentName = "second"
+	second.LPX.BuildID = modelDownloadTestBuildID
 	dgd.Spec.Components = append(dgd.Spec.Components, *second)
 	require.NoError(t, r.Update(ctx, dgd))
 	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
 	child.Spec.InputRevision = mustLPXInputRevision(t, dgd)
 	child.Generation++
 	require.NoError(t, r.Update(ctx, child))
-	child.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{}
-	require.NoError(t, r.Status().Update(ctx, child))
-	registry.ready = nil
+	registry.checkpointCalls = nil
+
+	t.Log("Keep the first confirmation while a cold build prevents checkpoint discovery")
+	_, err = r.Reconcile(ctx, key)
+	require.NoError(t, err)
+	processDownloads(t, r.downloads)
+	require.Equal(t, []string{modelDownloadTestBuildID}, registry.calls)
+	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
+	dgd.Spec.Components[1].LPX.BuildID = filepath.Join(root, "second")
+	require.NoError(t, r.Update(ctx, dgd))
+	child.Spec.InputRevision = mustLPXInputRevision(t, dgd)
+	child.Generation++
+	require.NoError(t, r.Update(ctx, child))
 
 	t.Log("Hold the existing PodCliqueSet without deriving capacity for the new layout")
 	result, err := r.Reconcile(ctx, key)
 	require.NoError(t, err)
 	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
+	processDownloads(t, r.downloads)
+	require.Equal(t, []string{checkpointTestOtherKey}, registry.checkpointCalls)
 	live := &grovev1alpha1.PodCliqueSet{}
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(before), live))
 	require.True(t, live.DeletionTimestamp.IsZero())
@@ -215,43 +239,48 @@ func TestPendingCheckpointHoldsAnAddedWorkload(t *testing.T) {
 }
 
 func TestPendingCheckpointReusesConfirmedCheckpoints(t *testing.T) {
-	t.Log("Deploy two hybrid workloads whose builds name different checkpoints")
-	const otherBuildID = "build-v1-other"
-	root := t.TempDir()
-	writeLPXCheckpointTestBuild(t, root, "build-v1", lpx.PipelineHybrid, checkpointTestModel, checkpointTestRevision)
-	writeLPXCheckpointTestBuild(t, root, otherBuildID, lpx.PipelineHybrid, "openai/gpt-oss-120b", "0000000000000000000000000000000000000000")
-	baseRegistry, err := lpx.NewModelRegistry((&url.URL{Scheme: lpx.BuildSchemeFile, Path: root}).String(), nil)
-	require.NoError(t, err)
-	dgd := loadTestDGD(t, lpx.PipelineHybrid, "build-v1")
-	second := dgd.Spec.Components[0].DeepCopy()
-	second.ComponentName = "second"
-	second.LPX.BuildID = otherBuildID
-	dgd.Spec.Components = append(dgd.Spec.Components, *second)
-	child := newLPXTestDeployment(t, dgd)
-	registry := &fakeModelDownloadRegistry{ModelRegistry: baseRegistry, ready: map[string]bool{checkpointTestKey: true}}
-	reconciler := newLPXCheckpointTestReconciler(t, registry, child, dgd)
-	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
+	synctest.Test(t, func(t *testing.T) {
+		t.Log("Deploy two hybrid workloads whose builds name different checkpoints")
+		const otherBuildID = "build-v1-other"
+		root := t.TempDir()
+		writeLPXCheckpointTestBuild(t, root, "build-v1", lpx.PipelineHybrid, checkpointTestModel, checkpointTestRevision)
+		writeLPXCheckpointTestBuild(t, root, otherBuildID, lpx.PipelineHybrid, "openai/gpt-oss-120b", "0000000000000000000000000000000000000000")
+		baseRegistry, err := lpx.NewModelRegistry((&url.URL{Scheme: lpx.BuildSchemeFile, Path: root}).String(), nil)
+		require.NoError(t, err)
+		dgd := loadTestDGD(t, lpx.PipelineHybrid, "build-v1")
+		second := dgd.Spec.Components[0].DeepCopy()
+		second.ComponentName = "second"
+		second.LPX.BuildID = otherBuildID
+		dgd.Spec.Components = append(dgd.Spec.Components, *second)
+		child := newLPXTestDeployment(t, dgd)
+		registry := &fakeModelDownloadRegistry{ModelRegistry: baseRegistry, ready: map[string]bool{checkpointTestKey: true}}
+		reconciler := newLPXCheckpointTestReconciler(t, registry, child, dgd)
+		request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
 
-	_, err = reconciler.Reconcile(t.Context(), request)
-	require.NoError(t, err)
-	processDownloads(t, reconciler.downloads)
-	require.Equal(t, []string{checkpointTestOtherKey, checkpointTestKey}, registry.checkpointCalls)
-	t.Log("Record the confirmed checkpoint and its confirmation time while the other downloads")
-	result, err := reconciler.Reconcile(t.Context(), request)
-	require.NoError(t, err)
-	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
-	require.NoError(t, reconciler.Get(t.Context(), request.NamespacedName, child))
-	require.Equal(t, []string{checkpointTestKey}, child.Status.CheckpointDownload.Checkpoints)
-	confirmedAt := child.Status.CheckpointDownload.LastCheckedAt
-	require.NotNil(t, confirmedAt)
+		_, err = reconciler.Reconcile(t.Context(), request)
+		require.NoError(t, err)
+		processDownloads(t, reconciler.downloads)
+		require.Equal(t, []string{checkpointTestOtherKey, checkpointTestKey}, registry.checkpointCalls)
+		t.Log("Record the confirmed checkpoint and its confirmation time while the other downloads")
+		result, err := reconciler.Reconcile(t.Context(), request)
+		require.NoError(t, err)
+		require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
+		require.NoError(t, reconciler.Get(t.Context(), request.NamespacedName, child))
+		require.Equal(t, []string{checkpointTestKey}, child.Status.CheckpointDownload.Checkpoints)
+		confirmedAt := child.Status.CheckpointDownload.LastCheckedAt
+		require.NotNil(t, confirmedAt)
 
-	t.Log("Check only the pending checkpoint on the next pass and keep the original confirmation time")
-	registry.checkpointCalls = nil
-	_, err = reconciler.Reconcile(t.Context(), request)
-	require.NoError(t, err)
-	require.Empty(t, registry.checkpointCalls)
-	require.NoError(t, reconciler.Get(t.Context(), request.NamespacedName, child))
-	require.True(t, confirmedAt.Equal(child.Status.CheckpointDownload.LastCheckedAt))
+		t.Log("Check only the pending checkpoint on the next pass and keep the original confirmation time")
+		registry.checkpointCalls = nil
+		time.Sleep(modelDownloadRequeueAfter)
+		synctest.Wait()
+		processDownloads(t, reconciler.downloads)
+		require.Equal(t, []string{checkpointTestOtherKey}, registry.checkpointCalls)
+		_, err = reconciler.Reconcile(t.Context(), request)
+		require.NoError(t, err)
+		require.NoError(t, reconciler.Get(t.Context(), request.NamespacedName, child))
+		require.True(t, confirmedAt.Equal(child.Status.CheckpointDownload.LastCheckedAt))
+	})
 }
 
 // newLPXCheckpointTestDGD returns a deployment of a deployment.v1 build that
