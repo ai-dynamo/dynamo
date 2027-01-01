@@ -89,15 +89,18 @@ impl RankTails {
         &self,
         anchor: Option<ExternalSequenceBlockHash>,
         unit_hashes: &[LocalBlockHash],
+        mut can_resume: impl FnMut(ExternalSequenceBlockHash) -> bool,
     ) -> usize {
         let mut parent = anchor;
         let mut matched = 0;
-        for &unit_hash in unit_hashes {
+        for (offset, &unit_hash) in unit_hashes.iter().enumerate() {
             let Some(&child) = self.children.get(&(parent, unit_hash)) else {
                 break;
             };
             parent = Some(child);
-            matched += 1;
+            if can_resume(child) {
+                matched = offset + 1;
+            }
         }
         matched
     }
@@ -234,6 +237,8 @@ impl PartialTailIndex {
     /// Record in `tiered.partial_tail_tokens` the tail tokens each rank holds
     /// past the end of its full-block match, per tier.
     ///
+    /// `can_resume` must confirm that a hybrid rank holds a complete recurrent
+    /// checkpoint at the tail endpoint in the same tier.
     /// `tokens` and `options` are the request's, as hashed for `tiered`;
     /// multimodal requests are not credited, so `block_mm_infos` is ignored.
     /// The unit hashes of one block window are computed once per request and
@@ -245,6 +250,7 @@ impl PartialTailIndex {
         tokens: &[u32],
         block_size: u32,
         options: BlockHashOptions<'_>,
+        mut can_resume: impl FnMut(WorkerWithDpRank, StorageTier, ExternalSequenceBlockHash) -> bool,
     ) {
         if block_size == 0 {
             return;
@@ -297,7 +303,11 @@ impl PartialTailIndex {
                 continue;
             };
             let unit_hashes = &windows[&(start, unit)];
-            let matched = rank.walk(anchor, &unit_hashes[..max_units.min(unit_hashes.len())]);
+            let matched = rank.walk(
+                anchor,
+                &unit_hashes[..max_units.min(unit_hashes.len())],
+                |hash| can_resume(worker, tier, hash),
+            );
             if matched > 0 {
                 tiered
                     .partial_tail_tokens
@@ -459,7 +469,13 @@ mod tests {
         mut tiered: TieredMatchDetails,
         tokens: &[u32],
     ) -> FxHashMap<(WorkerWithDpRank, StorageTier), usize> {
-        index.credit(&mut tiered, tokens, BLOCK, BlockHashOptions::default());
+        index.credit(
+            &mut tiered,
+            tokens,
+            BLOCK,
+            BlockHashOptions::default(),
+            |_, _, _| true,
+        );
         tiered.partial_tail_tokens
     }
 
@@ -711,6 +727,80 @@ mod tests {
                 assert!(!before.1.is_empty());
                 assert_eq!(tail_tokens(&recovered, probe).await, before);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn hybrid_tails_require_a_current_checkpoint_on_the_same_rank_and_tier() {
+        use crate::prelude::{KvCacheGroupKind, KvCacheGroupTag};
+        let tokens = [20, 21, 22, 23, 24, 25, 26];
+        for threads in [1, 2] {
+            let indexer = create_indexer_with_policy(
+                BLOCK,
+                threads,
+                Arc::new(KvIndexerMetrics::new_unregistered()),
+                &IndexerPolicy {
+                    partial_tails: true,
+                    ..IndexerPolicy::event_driven()
+                },
+            );
+            for worker in [A, B] {
+                indexer
+                    .apply_event_routed(tail_store(worker, None, &tokens[..6], &[31, 32, 33]))
+                    .await
+                    .unwrap();
+            }
+            indexer
+                .apply_event_routed(in_tier(
+                    tail_store(A, None, &tokens[..6], &[31, 32, 33]),
+                    StorageTier::HostPinned,
+                ))
+                .await
+                .unwrap();
+            let checkpoint = |worker, hashes: &[u64], tier| {
+                let mut event = in_tier(
+                    tail_store(worker, None, &tokens[..hashes.len() * 2], hashes),
+                    tier,
+                );
+                event.partial_tail_unit = None;
+                event.with_kv_cache_group(KvCacheGroupTag {
+                    kind: KvCacheGroupKind::RecurrentCheckpoint,
+                })
+            };
+            indexer
+                .apply_event_routed(checkpoint(A, &[], StorageTier::Device))
+                .await
+                .unwrap();
+            let (_, tails) = tail_tokens(&indexer, &tokens).await;
+            assert!(!tails.contains_key(&(A, StorageTier::Device)));
+            assert!(!tails.contains_key(&(A, StorageTier::HostPinned)));
+            assert_eq!(tails[&(B, StorageTier::Device)], 6);
+
+            indexer
+                .apply_event_routed(checkpoint(B, &[31, 32, 33], StorageTier::Device))
+                .await
+                .unwrap();
+            indexer
+                .apply_event_routed(checkpoint(A, &[31, 32], StorageTier::HostPinned))
+                .await
+                .unwrap();
+            let (_, tails) = tail_tokens(&indexer, &tokens).await;
+            assert!(!tails.contains_key(&(A, StorageTier::Device)));
+            assert_eq!(tails[&(A, StorageTier::HostPinned)], 4);
+
+            indexer
+                .apply_event_routed(checkpoint(A, &[31], StorageTier::Device))
+                .await
+                .unwrap();
+            let (_, tails) = tail_tokens(&indexer, &tokens).await;
+            assert_eq!(tails[&(A, StorageTier::Device)], 2);
+            let removal = remove(A, &[31]).with_kv_cache_group(KvCacheGroupTag {
+                kind: KvCacheGroupKind::RecurrentCheckpoint,
+            });
+            indexer.apply_event_routed(removal).await.unwrap();
+            let (_, tails) = tail_tokens(&indexer, &tokens).await;
+            assert!(!tails.contains_key(&(A, StorageTier::Device)));
+            assert_eq!(tails[&(A, StorageTier::HostPinned)], 4);
         }
     }
 

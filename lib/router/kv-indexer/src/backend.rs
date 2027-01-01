@@ -699,7 +699,32 @@ impl Indexer {
         options: BlockHashOptions<'_>,
     ) {
         if let Some(tails) = self.partial_tails() {
-            tails.credit(tiered, tokens, block_size, options);
+            let checkpoints = match self {
+                Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                    Some(lower_tier.group_residency().read_view())
+                }
+                Self::Remote { .. } | Self::None => None,
+            };
+            tails.credit(tiered, tokens, block_size, options, |worker, tier, hash| {
+                let Some(view) = &checkpoints else {
+                    return false;
+                };
+                let owner = crate::prelude::ResidencyOwner::Worker(worker);
+                if !view.capture_hybrid(owner) {
+                    return true;
+                }
+                let mut held = false;
+                if tier == crate::prelude::StorageTier::Device {
+                    view.device_records().visit(hash, u64::MAX, |workers| {
+                        held = workers.contains(&worker);
+                    });
+                } else {
+                    view.visit_owners(hash, tier, |owners| {
+                        held = owners.contains(&owner);
+                    });
+                }
+                held
+            });
         }
     }
 
