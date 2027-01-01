@@ -349,6 +349,39 @@ async fn a_guided_decode_preserves_the_session_and_salt_even_on_rejection() {
     }
 }
 
+#[tokio::test]
+async fn an_oversized_json_request_releases_the_staged_session_before_returning_the_size_error() {
+    let fake = FakeEngine::new(DECODE);
+    *fake.0.model_info.lock().unwrap() =
+        model_with_guide_and_cache_salt(pb::GuidedDecodingMode::JsonObject);
+    let server = FakeServer::start(fake).await;
+    let mut options = options(&server.endpoint);
+    options.worker.disaggregation_mode = DECODE;
+    options.transport = transport();
+    options.transport.max_message_size_bytes = NonZeroUsize::new(4096).unwrap();
+    let (engine, _) = discover(options).await.unwrap();
+    engine.start(0).await.unwrap();
+
+    let (mut request, kv) = namespaced_decode_request(Some("tenant"));
+    // The one-token cleanup keeps the prompt and session but omits the stops.
+    request.stop_conditions.stop_token_ids = Some((0..1024).collect());
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(json!({"type":"object"})),
+        ..Default::default()
+    });
+    let outputs = collect(&engine, request).await;
+    let [Err(error)] = outputs.as_slice() else {
+        panic!("expected only the size rejection, got {outputs:?}");
+    };
+    assert_backend(error, BackendError::InvalidArgument);
+    assert!(error.message().contains("exceeds the 4096-byte limit"));
+    let sent = server.fake.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].kv, Some(kv));
+    assert_eq!(sent[0].stopping.as_ref().unwrap().max_tokens, Some(1));
+    assert!(sent[0].guided.is_none());
+}
+
 /// A local rejection still dispatches the handoff, then drops the stream
 /// without waiting for tokens or for the frontend to consume the error.
 #[tokio::test]

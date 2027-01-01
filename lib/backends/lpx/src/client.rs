@@ -70,6 +70,13 @@ impl OpenEngineClient {
         self.pool.len()
     }
 
+    pub(crate) fn check_request_size(
+        &self,
+        request: &pb::GenerateRequest,
+    ) -> Result<(), DynamoError> {
+        self.pool.check_request_size(request)
+    }
+
     fn control(&self) -> ControlClient<Channel> {
         ControlClient::new(self.pool.next_channel())
             .max_decoding_message_size(self.pool.max_message_size())
