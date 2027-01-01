@@ -35,7 +35,7 @@ fn json_object_requires_explicit_support_and_keeps_the_output_budget() {
     for unsupported in [
         engine(None, vec![JsonObject as i32]),
         engine(Some(false), vec![JsonObject as i32]),
-        engine(Some(true), vec![Choice as i32, JsonSchema as i32]),
+        engine(Some(true), vec![Choice as i32]),
     ] {
         assert!(!unsupported.supports_json_object);
         assert!(build_generate_request(&request, "test", &unsupported).is_err());
@@ -46,6 +46,12 @@ fn json_object_requires_explicit_support_and_keeps_the_output_budget() {
                 .contains_key("tool_call_structural_tag_reasoning_gate")
         );
     }
+    let schema_only = engine(Some(true), vec![JsonSchema as i32]);
+    assert!(build_generate_request(&request, "test", &schema_only).is_err());
+    assert_eq!(
+        schema_only.engine_config().runtime_data["tool_call_structural_tag_reasoning_gate"],
+        false
+    );
     let supported = engine(
         Some(true),
         vec![0, Choice as i32, i32::MAX, JsonObject as i32],
@@ -506,6 +512,27 @@ fn engine_usage(prompt: u32, completion: u32, cached: Option<u32>) -> pb::Usage 
         total_tokens: prompt + completion,
         cached_prompt_tokens: cached,
         reasoning_tokens: None,
+    }
+}
+
+#[test]
+fn advertised_modes_do_not_allow_conflicting_or_serialized_guides() {
+    let mut engine = discovered(AGG);
+    engine.supports_json_schema = true;
+    engine.supports_json_object = true;
+    engine.supports_structural_tag = true;
+    for (json, structural_tag) in [
+        (Some(json!({"type":"object"})), Some(json!({}))),
+        (Some(json!("{}")), None),
+        (None, Some(json!("{}"))),
+    ] {
+        let mut request = request();
+        request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+            json,
+            structural_tag,
+            ..Default::default()
+        });
+        assert!(build_generate_request(&request, "test", &engine).is_err());
     }
 }
 

@@ -15,20 +15,25 @@
 //!
 //! # Guided decoding
 //!
-//! LPX logs support for JSON objects at startup. Restart the worker after
+//! LPX logs support for objects, schemas and structural tags at startup. Restart the worker after
 //! a capability change. For split serving, prefill must also support the guide.
 //!
 //! Use `response_format: {"type":"json_object"}` in chat. Dynamo sends the
 //! same value for object mode and the exact schema `{"type":"object"}`.
-//! LPX accepts only this object value. It rejects serialized schemas,
-//! additional keys, choices, regex, grammars and structural tags.
+//! Any additional fields require JSON Schema support. Pass a JSON object,
+//! not a serialized string. The engine checks the schema and tag dialect.
+//!
+//! To constrain Hermes calls on a compatible worker, set
+//! `--dyn-tool-call-parser hermes --dyn-structural-tag '{"scope":"always"}'`.
+//! This includes automatic, required and named calls. The frontend selects
+//! the reasoning boundary. LPX rejects backend deferral, choices, regex and grammars.
 //! Omit `backend` (even `""`), `whitespace_pattern` and `ebnf_full_assistant=true`.
 //!
 //! Use one guide per request. In chat without tools, a top-level
 //! `guided_json` takes precedence over a named `response_format` schema.
 //! If the first field requests any object, even `{}` is valid. LPX sees
 //! only the selected constraint. GPT-OSS chat can wrap the object in a
-//! Harmony structural tag. LPX rejects the tag to preserve its semantics.
+//! Harmony structural tag. This requires an engine that supports Harmony.
 //!
 //! The mask applies from the first token. For a direct answer on Qwen3,
 //! include `"chat_template_kwargs": {"enable_thinking": false}`.

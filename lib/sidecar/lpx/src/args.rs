@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Command-line arguments for the LPX sidecar.
@@ -44,8 +44,6 @@ impl Args {
     /// sidecar's, not the engine's.
     pub fn engine_options(self) -> LpxEngineOptions {
         let common = self.sidecar.common;
-        // Structural tags are off unless the flag turns them on, which the
-        // engine then rejects.
         let structural_tag = common.structural_tag(false);
         LpxEngineOptions {
             endpoint: self.sidecar.grpc_endpoint,
@@ -126,7 +124,6 @@ mod tests {
         assert_eq!(options.served_model_name.as_deref(), Some("served-model"));
 
         let worker = options.worker;
-        // The engine's `validate()` rejects these two; the flags still reach the options.
         assert!(worker.structural_tag.is_some());
         assert!(worker.route_to_encoder);
         assert_eq!(worker.runtime.request_plane.as_deref(), Some("tcp"));

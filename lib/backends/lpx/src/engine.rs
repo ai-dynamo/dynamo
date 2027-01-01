@@ -62,7 +62,8 @@ pub struct LpxEngineOptions {
     /// worker's `component` with the decode role's, and sets the KV-routing,
     /// indexer and metrics-label settings from what the engine reports. A
     /// parser the caller set is kept; one left unset is the engine's.
-    /// `route_to_encoder` and `structural_tag` are not supported.
+    /// Structural tags require a capable engine and a frontend-owned reasoning
+    /// boundary. Route-to-encoder requests are unsupported.
     pub worker: WorkerConfig,
 }
 
@@ -93,9 +94,12 @@ impl LpxEngineOptions {
                 "route-to-encoder is not supported by the LPX sidecar",
             ));
         }
-        if worker.structural_tag.is_some() {
+        use dynamo_model_card::local_model::runtime_config::StructuralTagReasoningBoundary;
+        if worker.structural_tag.as_ref().is_some_and(|config| {
+            config.reasoning_boundary == StructuralTagReasoningBoundary::Backend
+        }) {
             return Err(invalid_argument(
-                "--dyn-structural-tag is not supported by the LPX sidecar",
+                "LPX applies guides at the first token and cannot use reasoning_boundary=backend",
             ));
         }
         Ok(())
@@ -184,6 +188,11 @@ async fn discover(options: LpxEngineOptions) -> Result<(LpxEngine, WorkerConfig)
     let server_info = probe.server_info(deadline).await?;
     let discovered = DiscoveredEngine::check(server_info, model_info, mode)?;
     discovered.check_served_name(options.served_model_name.as_deref())?;
+    if options.worker.structural_tag.is_some() && !discovered.supports_structural_tag {
+        return Err(invalid_argument(
+            "--dyn-structural-tag requires engine support for GUIDED_DECODING_MODE_STRUCTURAL_TAG",
+        ));
+    }
     let load = probe
         .load(deadline.min(Instant::now() + load::GET_LOAD_TIMEOUT))
         .await?;
@@ -231,6 +240,8 @@ impl LLMEngine for LpxEngine {
             reports_load = discovered.load.is_some(),
             supports_cache_salt = discovered.supports_cache_salt,
             supports_json_object = discovered.supports_json_object,
+            supports_json_schema = discovered.supports_json_schema,
+            supports_structural_tag = discovered.supports_structural_tag,
             connections,
             "LPX OpenEngine server identified"
         );
@@ -304,6 +315,8 @@ impl LLMEngine for LpxEngine {
         // Dropping a hybrid engine's stream only detaches delivery; a request
         // already dispatched runs until its own stopping conditions are met.
         let needs_handoff_dispatch = request.prefill_result.is_some();
+        // The RPC owns the serialized guide. Release the JSON tree before we wait.
+        drop(request);
         let stopped_ctx = ctx.inner_arc();
         // Hoisted so the loop below does not rebuild the boxed future per token.
         let mut request_cancellation = Box::pin(async move { stopped_ctx.stopped().await });

@@ -1,5 +1,5 @@
 ---
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Structural Tag (Guided Decoding for Tool Calls)
 subtitle: Constrain model output to valid tool call format using xgrammar structural tags
@@ -377,7 +377,7 @@ and the engine version. Versions below are the ones Dynamo's images pin.
 | vLLM sidecar (`dynamo-vllm-sidecar`) | On for vLLM 0.33 or later, including release candidates and development builds; off for older vLLM | Older vLLM gRPC servers reject these tags. |
 | SGLang sidecar (`dynamo-sglang-sidecar`) | On | |
 | TensorRT-LLM sidecar (`dynamo-trtllm-sidecar`) | Off | Enable with `--dyn-structural-tag` or `DYN_STRUCTURAL_TAG=true`. |
-| LPX sidecar (`dynamo-lpx-sidecar`) | Not supported | Rejects any `--dyn-structural-tag` value other than `false`. |
+| LPX sidecar (`dynamo-lpx-sidecar`) | Off | The engine must advertise structural tags. For Hermes, use `--dyn-tool-call-parser hermes --dyn-structural-tag '{"scope":"always"}'`. Guidance starts at the first token. LPX rejects `reasoning_boundary=backend`. |
 
 The `vllm` and `sglang` chat processors apply the same scope and schema policy,
 with these differences:

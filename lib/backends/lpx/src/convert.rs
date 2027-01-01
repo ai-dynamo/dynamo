@@ -241,36 +241,62 @@ fn guided_decoding(
         ));
     }
 
-    if guided.choice.is_some()
-        || guided.regex.is_some()
-        || guided.grammar.is_some()
-        || guided.structural_tag.is_some()
-    {
+    use pb::guided_decoding::Guide;
+    if guided.choice.is_some() || guided.regex.is_some() || guided.grammar.is_some() {
         return Err(invalid_argument(
-            "LPX guided decoding does not support choice, regex, grammar or structural_tag",
+            "LPX guided decoding does not support choice, regex or grammar",
         ));
     }
-    let Some(json) = &guided.json else {
-        return Ok(None);
+    // Only the exact object sentinel can use JsonObject. Preserve every
+    // additional field and let the engine check the requested schema or tag.
+    let guide = match (&guided.json, &guided.structural_tag) {
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => {
+            return Err(invalid_argument(
+                "LPX guided decoding cannot combine JSON Schema and structural_tag",
+            ));
+        }
+        (Some(json), None)
+            if json.as_object().is_some_and(|schema| {
+                schema.len() == 1 && schema.get("type").is_some_and(|kind| kind == "object")
+            }) =>
+        {
+            if !engine.supports_json_object {
+                return Err(invalid_argument(
+                    "engine does not advertise guided decoding mode GUIDED_DECODING_MODE_JSON_OBJECT",
+                ));
+            }
+            Guide::JsonObject(pb::JsonObjectConstraint {})
+        }
+        (Some(schema), None) => {
+            if !engine.supports_json_schema {
+                return Err(invalid_argument(
+                    "engine does not advertise guided decoding mode GUIDED_DECODING_MODE_JSON_SCHEMA (JSON Schema)",
+                ));
+            }
+            if !schema.is_object() {
+                return Err(invalid_argument(
+                    "LPX guided decoding requires a JSON Schema object",
+                ));
+            }
+            Guide::JsonSchema(schema.to_string())
+        }
+        (None, Some(tag)) => {
+            if !engine.supports_structural_tag {
+                return Err(invalid_argument(
+                    "engine does not advertise guided decoding mode GUIDED_DECODING_MODE_STRUCTURAL_TAG (structural_tag)",
+                ));
+            }
+            if !tag.is_object() {
+                return Err(invalid_argument(
+                    "LPX guided decoding requires a structural_tag object",
+                ));
+            }
+            Guide::StructuralTag(tag.to_string())
+        }
     };
-    // The frontend uses this exact value for object mode. Dropping any
-    // additional key could weaken the requested schema.
-    if !json.as_object().is_some_and(|schema| {
-        schema.len() == 1 && schema.get("type").is_some_and(|kind| kind == "object")
-    }) {
-        return Err(invalid_argument(
-            "LPX guided decoding does not support JSON Schema",
-        ));
-    }
-    if !engine.supports_json_object {
-        return Err(invalid_argument(
-            "engine does not advertise guided decoding mode GUIDED_DECODING_MODE_JSON_OBJECT",
-        ));
-    }
     Ok(Some(pb::GuidedDecoding {
-        guide: Some(pb::guided_decoding::Guide::JsonObject(
-            pb::JsonObjectConstraint {},
-        )),
+        guide: Some(guide),
         backend: String::new(),
     }))
 }
@@ -444,7 +470,7 @@ impl ResponseState {
                     .and_then(|details| details.cached_tokens)
             }),
             kept_stops: KeptStops::new(request),
-            // LPX accepts only bare JSON objects and starts them at token zero.
+            // Bare JSON starts at token zero. Tags keep their reasoning and tool parsers.
             immediate_json: request
                 .sampling_options
                 .guided_decoding

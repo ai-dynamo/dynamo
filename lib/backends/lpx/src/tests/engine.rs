@@ -188,7 +188,60 @@ fn model_with_guide_and_cache_salt(mode: pb::GuidedDecodingMode) -> pb::ModelInf
 }
 
 #[tokio::test]
-async fn only_object_mode_reaches_an_engine_that_also_offers_choices_schema_and_regex() {
+async fn structural_tag_registration_requires_explicit_support() {
+    use pb::GuidedDecodingMode::{JsonSchema, StructuralTag};
+    for mode in [JsonSchema, StructuralTag] {
+        let fake = FakeEngine::new(AGG);
+        *fake.0.model_info.lock().unwrap() = model_with_guide_and_cache_salt(mode);
+        let server = FakeServer::start(fake).await;
+        let mut config = options(&server.endpoint);
+        config.worker.structural_tag = Some(Default::default());
+        let result = discover(config).await;
+        if mode == StructuralTag {
+            let (engine, worker) = result.unwrap();
+            assert!(worker.structural_tag.is_some());
+            engine.start(0).await.unwrap();
+            let tag = json!({"type":"structural_tag", "format":{"type":"sequence","elements":[
+                {"type":"tag","begin":"","content":{"type":"any_text","excludes":[]},"end":"</think>"},
+                {
+                "type":"triggered_tags", "triggers":["<tool_call>"],
+                "at_least_one":true, "stop_after_first":true,
+                "tags":[{"type":"tag","begin":"<tool_call>\n{\"name\": \"weather\", \"arguments\": ",
+                    "content":{"type":"json_schema","style":"json","json_schema":{
+                        "type":"object","properties":{"city":{"type":"string"}},
+                        "required":["city"],"additionalProperties":false
+                    }}, "end":"}\n</tool_call>"}]
+            }]}});
+            let mut request = request();
+            request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+                structural_tag: Some(tag.clone()),
+                ..Default::default()
+            });
+            let outputs = tokio::time::timeout(Duration::from_secs(5), collect(&engine, request))
+                .await
+                .unwrap();
+            assert!(outputs[0].as_ref().unwrap().extra_args.is_none());
+            let sent = server.fake.requests();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(
+                sent[0].guided.as_ref().unwrap().guide,
+                Some(pb::guided_decoding::Guide::StructuralTag(tag.to_string()))
+            );
+            engine.cleanup().await.unwrap();
+        } else {
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("GUIDED_DECODING_MODE_STRUCTURAL_TAG")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn json_guides_reach_the_engine_but_backend_overrides_choices_and_regex_do_not() {
     use pb::GuidedDecodingMode::{Choice, JsonObject, JsonSchema, Regex};
     let fake = FakeEngine::new(AGG);
     let mut model = model_with_guide_and_cache_salt(JsonObject);
@@ -218,10 +271,6 @@ async fn only_object_mode_reaches_an_engine_that_also_offers_choices_schema_and_
             ..Default::default()
         },
         GuidedDecodingOptions {
-            json: Some(serde_json::json!({"type":"object","required":["answer"]})),
-            ..Default::default()
-        },
-        GuidedDecodingOptions {
             regex: Some("A+".into()),
             ..Default::default()
         },
@@ -234,6 +283,20 @@ async fn only_object_mode_reaches_an_engine_that_also_offers_choices_schema_and_
         );
     }
     assert!(server.fake.requests().is_empty());
+    let schema = json!({"type":"object","required":["answer"]});
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(schema.clone()),
+        ..Default::default()
+    });
+    let outputs = send(request.clone()).await.expect("schema");
+    assert_eq!(
+        outputs[0].as_ref().unwrap().extra_args.as_deref(),
+        Some(&json!({"immediate_json":true}))
+    );
+    assert_eq!(
+        outputs.last().unwrap().as_ref().unwrap().finish_reason,
+        Some(FinishReason::Stop)
+    );
     request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
         json: Some(serde_json::json!({"type":"object"})),
         ..Default::default()
@@ -244,13 +307,20 @@ async fn only_object_mode_reaches_an_engine_that_also_offers_choices_schema_and_
         Some(FinishReason::Stop)
     );
     let sent = server.fake.requests();
-    assert_eq!(sent.len(), 1);
+    assert_eq!(sent.len(), 2);
     assert_eq!(
-        sent[0].kv.as_ref().unwrap().cache_salt.as_deref(),
-        Some("tenant")
+        sent[0].guided.as_ref().unwrap().guide,
+        Some(pb::guided_decoding::Guide::JsonSchema(schema.to_string()))
     );
+    for rpc in &sent {
+        assert_eq!(
+            rpc.kv.as_ref().unwrap().cache_salt.as_deref(),
+            Some("tenant")
+        );
+        assert!(rpc.guided.as_ref().unwrap().backend.is_empty());
+    }
     assert_eq!(
-        sent[0].guided,
+        sent[1].guided,
         Some(pb::GuidedDecoding {
             guide: Some(pb::guided_decoding::Guide::JsonObject(
                 pb::JsonObjectConstraint {}
