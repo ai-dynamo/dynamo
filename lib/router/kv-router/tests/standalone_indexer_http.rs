@@ -93,7 +93,7 @@ async fn bind_localhost() -> (TcpListener, std::net::SocketAddr) {
 
 /// Poll `/health` until the service responds 200 or the timeout elapses.
 async fn wait_for_health(base_url: &str) {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let url = format!("{base_url}/health");
     let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
     loop {
@@ -490,7 +490,7 @@ async fn query_uses_the_registered_hash_lookahead() {
         ));
         registry.signal_ready();
         let (base_url, cancel, task) = spawn_indexer_http(make_app_state(registry.clone())).await;
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let registration = json!({
             "instance_id": 7, "endpoint": reserve_zmq_endpoint(),
             "model_name": "model", "block_size": 4,

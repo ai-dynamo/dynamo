@@ -54,7 +54,7 @@ pub struct VllmEngine {
     /// they exclude the reasoning phase; set by `from_discovered`.
     engine_gates_reasoning: bool,
     hash_lookahead_tokens: Option<u32>,
-    /// Whether the worker routes on KV, as in its `WorkerConfig`; set by `from_discovered`.
+    /// Gates the missing-lookahead warning on the worker’s effective routing setting.
     kv_routing: bool,
 }
 

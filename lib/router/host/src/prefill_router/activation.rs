@@ -632,6 +632,7 @@ impl PrefillRouter {
             endpoint_id,
             router,
             prefill_router_mode,
+            hash_geometry: (prefill_block_size as usize, advertisement.lookahead_tokens),
             encoder_result_requires_prefill: advertisement.encoder_result_requires_prefill,
             owns_request_classifier,
         })

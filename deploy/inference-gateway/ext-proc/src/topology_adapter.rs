@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Feeds discovered vLLM pods into the selection-service worker catalog.
@@ -23,6 +23,7 @@ use crate::selector::Selector;
 pub struct RegistrationDefaults {
     pub model_name: String,
     pub block_size: u32,
+    pub hash_lookahead_tokens: Option<u32>,
     pub total_kv_blocks: Option<u64>,
     pub max_num_batched_tokens: Option<u64>,
     /// The pods send one remove per block however many times they stored it, as SGLang
@@ -35,6 +36,7 @@ impl RegistrationDefaults {
         Self {
             model_name: cfg.model_name.clone(),
             block_size: cfg.block_size,
+            hash_lookahead_tokens: cfg.hash_lookahead_tokens,
             total_kv_blocks: cfg.total_kv_blocks,
             max_num_batched_tokens: cfg.max_num_batched_tokens,
             // The SGLang renderer serves SGLang pods, which send one remove per block.
@@ -118,6 +120,7 @@ fn worker_request(w: RawWorker, defaults: &RegistrationDefaults) -> WorkerReques
         routing_group: DEFAULT_ROUTING_GROUP.to_string(),
         endpoint: Some(w.http_endpoint),
         block_size: Some(defaults.block_size),
+        lookahead_tokens: defaults.hash_lookahead_tokens,
         data_parallel_start_rank: Some(0),
         data_parallel_size: Some((w.kv_events_endpoints.len() as u32).max(1)),
         kv_events_endpoints: w.kv_events_endpoints,
@@ -148,6 +151,7 @@ mod tests {
             tokenizer_max_response_bytes: 16 * 1024 * 1024,
             tokenization_timeout_ms: 5_000,
             block_size: 16,
+            hash_lookahead_tokens: Some(2),
             data_parallel_size: 1,
             kv_event_port_stride: 1,
             kv_event_port: 5557,
@@ -163,6 +167,7 @@ mod tests {
         RegistrationDefaults {
             model_name: "Qwen/Qwen3-0.6B".to_string(),
             block_size: 16,
+            hash_lookahead_tokens: Some(2),
             total_kv_blocks: Some(1000),
             max_num_batched_tokens: None,
             idempotent_stores: false,
@@ -190,6 +195,7 @@ mod tests {
         assert_eq!(request.model_name, "Qwen/Qwen3-0.6B");
         assert_eq!(request.endpoint.as_deref(), Some("http://10.0.0.1:8000"));
         assert_eq!(request.block_size, Some(16));
+        assert_eq!(request.lookahead_tokens, Some(2));
         assert_eq!(request.data_parallel_size, Some(2));
         assert_eq!(
             request.kv_events_endpoints.get(&0).unwrap(),

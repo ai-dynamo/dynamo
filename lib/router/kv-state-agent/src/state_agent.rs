@@ -2113,7 +2113,14 @@ mod tests {
     #[test]
     fn source_applies_registered_lookahead_to_framework_and_cache_owner() {
         let worker = WorkerWithDpRank::new(17, 0);
-        for hash_lookahead_tokens in [None, Some(0), Some(2)] {
+        for (hash_lookahead_tokens, event_lookahead, expected_events) in [
+            (None, 0, 2),
+            (Some(0), 0, 2),
+            (Some(2), 0, 0),
+            (None, 2, 2),
+            (Some(0), 2, 0),
+            (Some(2), 2, 2),
+        ] {
             let source = KvStateAgentVllmSource {
                 endpoint: String::new(),
                 topic: String::new(),
@@ -2124,11 +2131,24 @@ mod tests {
                 mm_request_cache_scope: false,
                 ingress_protocol: KvStateIngressProtocol::VllmResidencyV1,
             };
+            let events = [
+                raw_store(None, None, 101),
+                raw_store(Some("CPU"), Some("kvcr"), 102),
+            ]
+            .map(|mut event| {
+                if let RawKvEvent::BlockStored {
+                    lookahead_tokens,
+                    token_ids,
+                    ..
+                } = &mut event
+                {
+                    *lookahead_tokens = Some(event_lookahead);
+                    token_ids.extend(14..14 + event_lookahead);
+                }
+                event
+            });
             let normalized = normalize_raw_batch(
-                vec![
-                    raw_store(None, None, 101),
-                    raw_store(Some("CPU"), Some("kvcr"), 102),
-                ],
+                events.into(),
                 worker,
                 4,
                 source.ingress_protocol,
@@ -2137,14 +2157,7 @@ mod tests {
             );
             assert_eq!(normalized.source_fault, None);
             assert_eq!(normalized.cache_owner_fault, None);
-            assert_eq!(
-                normalized.events.len(),
-                if hash_lookahead_tokens == Some(2) {
-                    0
-                } else {
-                    2
-                }
-            );
+            assert_eq!(normalized.events.len(), expected_events);
         }
     }
 

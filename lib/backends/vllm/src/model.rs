@@ -423,12 +423,13 @@ fn parse_proto_version(version: &str) -> Option<(u64, u64, u64)> {
 /// caching, vLLM hashes blocks over `block_size + L` tokens; the router must use the same `L`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum HashLookahead {
-    /// vLLM reported `L`, and no different value was configured.
     Reported(u32),
     /// vLLM reported `L`, which wins over a different configured value: vLLM's own value is the
     /// one its block hashes use.
-    ReportedOverConfigured { reported: u32, configured: u32 },
-    /// vLLM did not report `L`, so the configured value is used.
+    ReportedOverConfigured {
+        reported: u32,
+        configured: u32,
+    },
     Configured(u32),
     /// vLLM did not report `L` and none was configured, so 0 is registered, with a warning:
     /// if the engine uses nonzero hash lookahead, the router cannot match its cached blocks.

@@ -344,6 +344,7 @@ async fn shutdown_cancels_listeners_but_keeps_parent_alive() {
 async fn upsert_carries_engine_owned_mm_identity_to_the_listener() {
     let (core, ingress) = local_core_with_ingress(test_config(true), 1, CancellationToken::new());
     core.upsert_worker(WorkerRequest {
+        lookahead_tokens: Some(3),
         engine_owned_mm_identity: Some(true),
         mm_request_cache_scope: Some(true),
         ..worker_with_kv_events(1)
@@ -351,6 +352,15 @@ async fn upsert_carries_engine_owned_mm_identity_to_the_listener() {
     .await
     .expect("worker upsert");
 
+    let registry = ingress.listeners().expect("attached");
+    assert_eq!(registry.listener_hash_lookahead_for_test(1, 0), Some(3));
+    assert_eq!(
+        registry
+            .get_indexer(&default_key())
+            .unwrap()
+            .hash_lookahead_tokens,
+        Some(3)
+    );
     let listed = serde_json::to_value(ingress.listeners().expect("attached").list()).unwrap();
     assert_eq!(
         listed[0]["listeners"]["0"]["engine_owned_mm_identity"],

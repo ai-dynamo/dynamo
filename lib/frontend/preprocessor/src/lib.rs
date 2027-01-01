@@ -8963,7 +8963,7 @@ impl
         >,
     ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
         // unpack the request
-        let (mut request, context) = request.into_parts();
+        let (mut request, mut context) = request.into_parts();
         let lifecycle = preprocessing_lifecycle(&context);
         let preprocessing = lifecycle.start(LifecycleStage::RequestPreprocessing);
 
@@ -9195,6 +9195,15 @@ impl
             } else {
                 (0, 0)
             };
+        if dynamo_telemetry::request_trace::policy().emit_request_end_records() {
+            context.insert(
+                dynamo_telemetry::request_trace::REQUEST_TRACE_HASH_GEOMETRY_CONTEXT_KEY,
+                dynamo_telemetry::request_trace::RequestTraceHashGeometry::new((
+                    trace_block_size,
+                    trace_lookahead_tokens,
+                )),
+            );
+        }
         let trace_state =
             dynamo_telemetry::request_trace::build_request_end_trace_state_with_hash_lookahead(
                 &common_request,
@@ -9361,7 +9370,7 @@ impl
         let _stage_guard = StageGuard::new(STAGE_PREPROCESS, "");
 
         // unpack the request
-        let (mut request, context) = request.into_parts();
+        let (mut request, mut context) = request.into_parts();
         let request_id = context.id().to_string();
 
         // Preserve original streaming flag
@@ -9437,6 +9446,15 @@ impl
             } else {
                 (0, 0)
             };
+        if dynamo_telemetry::request_trace::policy().emit_request_end_records() {
+            context.insert(
+                dynamo_telemetry::request_trace::REQUEST_TRACE_HASH_GEOMETRY_CONTEXT_KEY,
+                dynamo_telemetry::request_trace::RequestTraceHashGeometry::new((
+                    trace_block_size,
+                    trace_lookahead_tokens,
+                )),
+            );
+        }
         let trace_state =
             dynamo_telemetry::request_trace::build_request_end_trace_state_with_hash_lookahead(
                 &common_request,
@@ -18182,14 +18200,15 @@ mod tests {
 
     #[test]
     fn request_trace_uses_current_router_geometry() {
-        let preprocessor = mock_llama_preprocessor();
-        assert_eq!(
-            preprocessor.request_trace_hash_geometry(),
-            (
-                preprocessor.kv_cache_block_size,
-                preprocessor.runtime_config.hash_lookahead_tokens()
-            )
-        );
+        let mut card = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.kv_cache_block_size = 128;
+        card.runtime_config.set_hash_lookahead_tokens(2);
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+        assert_eq!(preprocessor.request_trace_hash_geometry(), (128, 2));
         let geometry = Arc::new(Mutex::new(Some((64, 0))));
         preprocessor
             .set_request_trace_hash_geometry(Arc::new({

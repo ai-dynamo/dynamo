@@ -320,10 +320,7 @@ impl PreprocessedRouting {
             card.kv_cache_block_size as usize,
             card.runtime_config.hash_lookahead_tokens(),
         ));
-        let prefill_router = self.prefill_router.clone();
-        preprocessor.set_request_trace_hash_geometry(Arc::new(move || {
-            prefill_router.request_trace_hash_geometry(fallback)
-        }))?;
+        preprocessor.set_request_trace_hash_geometry(Arc::new(move || Some(fallback)))?;
         let frontend = SegmentSource::<SingleIn<Req>, ManyOut<Annotated<Resp>>>::new();
         let preprocessor_op = preprocessor.into_operator();
         let token_backend = Backend::from_tokenizer(tokenizer).into_operator();

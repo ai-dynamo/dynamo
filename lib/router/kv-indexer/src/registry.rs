@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! One indexer per routing partition, created on demand with the registry's policy and
@@ -21,15 +21,25 @@ use crate::backend::{Indexer, IndexerPolicy, create_indexer_with_policy};
 use crate::metrics::KvIndexerMetrics;
 use dynamo_router_protocol::identity::RoutingPartitionId;
 
-/// A partition's indexer and the block size it was created for.
+/// A partition's indexer and block hashing geometry.
 pub struct IndexerEntry {
     pub indexer: Indexer,
     pub block_size: u32,
+    pub hash_lookahead_tokens: Option<u32>,
 }
 
 /// Why a claim could not hand out a partition's indexer.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum IndexClaimError {
+    #[error(
+        "hash lookahead mismatch for model={model_name} routing_group={routing_group}: existing={existing}, requested={requested}"
+    )]
+    HashLookaheadMismatch {
+        model_name: String,
+        routing_group: String,
+        existing: u32,
+        requested: u32,
+    },
     #[error(
         "block_size mismatch for model={model_name} routing_group={routing_group}: existing={existing}, requested={requested}"
     )]
@@ -122,51 +132,107 @@ impl IndexRegistry {
     /// error; nothing is created or changed in that case.
     pub fn claim(
         &self,
-        _lifecycle: &LifecycleGuard<'_>,
+        lifecycle: &LifecycleGuard<'_>,
         key: &RoutingPartitionId,
         block_size: u32,
     ) -> Result<Indexer, IndexClaimError> {
+        self.claim_with_hash_lookahead(lifecycle, key, block_size, 0)
+    }
+
+    /// Claim a partition with the engine's block hashing geometry.
+    pub fn claim_with_hash_lookahead(
+        &self,
+        _lifecycle: &LifecycleGuard<'_>,
+        key: &RoutingPartitionId,
+        block_size: u32,
+        hash_lookahead_tokens: u32,
+    ) -> Result<Indexer, IndexClaimError> {
         let _publication = self.publication.lock();
-        self.claim_locked(key, block_size)
+        self.claim_locked(key, block_size, hash_lookahead_tokens)
     }
 
     /// Validate and publish a recovery batch as one operation against all creators.
     /// A rejected batch leaves no new partitions behind for the next peer attempt.
     pub fn claim_all(
         &self,
-        _lifecycle: &LifecycleGuard<'_>,
+        lifecycle: &LifecycleGuard<'_>,
         partitions: &[(RoutingPartitionId, u32)],
     ) -> Result<Vec<Indexer>, IndexClaimError> {
+        let partitions: Vec<_> = partitions
+            .iter()
+            .map(|(key, size)| (key.clone(), *size, 0))
+            .collect();
+        self.claim_all_with_hash_lookahead(lifecycle, &partitions)
+    }
+
+    /// Recover partitions while preserving their block hashing geometry.
+    pub fn claim_all_with_hash_lookahead(
+        &self,
+        _lifecycle: &LifecycleGuard<'_>,
+        partitions: &[(RoutingPartitionId, u32, u32)],
+    ) -> Result<Vec<Indexer>, IndexClaimError> {
         let _publication = self.publication.lock();
-        let mut sizes = std::collections::HashMap::with_capacity(partitions.len());
-        for (key, requested) in partitions {
-            let existing = sizes
-                .insert(key, *requested)
-                .or_else(|| self.block_size(key));
-            if let Some(existing) = existing
-                && existing != *requested
-            {
-                return Err(IndexClaimError::BlockSizeMismatch {
-                    model_name: key.model_name.clone(),
-                    routing_group: key.routing_group.clone(),
-                    existing,
-                    requested: *requested,
+        let mut geometry = std::collections::HashMap::with_capacity(partitions.len());
+        for (key, block_size, lookahead) in partitions {
+            let existing = geometry
+                .insert(key, (*block_size, Some(*lookahead)))
+                .or_else(|| {
+                    self.indexers
+                        .get(key)
+                        .map(|entry| (entry.block_size, entry.hash_lookahead_tokens))
                 });
+            if let Some((existing_size, existing_lookahead)) = existing {
+                Self::validate_geometry(
+                    key,
+                    existing_size,
+                    existing_lookahead,
+                    *block_size,
+                    *lookahead,
+                )?;
             }
         }
         partitions
             .iter()
-            .map(|(key, size)| self.claim_locked(key, *size))
+            .map(|(key, size, lookahead)| self.claim_locked(key, *size, *lookahead))
             .collect()
+    }
+
+    fn validate_geometry(
+        key: &RoutingPartitionId,
+        existing_size: u32,
+        existing_lookahead: Option<u32>,
+        block_size: u32,
+        lookahead: u32,
+    ) -> Result<(), IndexClaimError> {
+        if existing_size != block_size {
+            return Err(IndexClaimError::BlockSizeMismatch {
+                model_name: key.model_name.clone(),
+                routing_group: key.routing_group.clone(),
+                existing: existing_size,
+                requested: block_size,
+            });
+        }
+        if let Some(existing_lookahead) = existing_lookahead
+            && existing_lookahead != lookahead
+        {
+            return Err(IndexClaimError::HashLookaheadMismatch {
+                model_name: key.model_name.clone(),
+                routing_group: key.routing_group.clone(),
+                existing: existing_lookahead,
+                requested: lookahead,
+            });
+        }
+        Ok(())
     }
 
     fn claim_locked(
         &self,
         key: &RoutingPartitionId,
         block_size: u32,
+        hash_lookahead_tokens: u32,
     ) -> Result<Indexer, IndexClaimError> {
         let policy = self.policy.lock().clone();
-        let entry = self.indexers.entry(key.clone()).or_insert_with(|| {
+        let mut entry = self.indexers.entry(key.clone()).or_insert_with(|| {
             tracing::info!(
                 model_name = %key.model_name,
                 routing_group = %key.routing_group,
@@ -181,16 +247,17 @@ impl IndexRegistry {
                     &policy,
                 ),
                 block_size,
+                hash_lookahead_tokens: Some(hash_lookahead_tokens),
             }
         });
-        if entry.block_size != block_size {
-            return Err(IndexClaimError::BlockSizeMismatch {
-                model_name: key.model_name.clone(),
-                routing_group: key.routing_group.clone(),
-                existing: entry.block_size,
-                requested: block_size,
-            });
-        }
+        Self::validate_geometry(
+            key,
+            entry.block_size,
+            entry.hash_lookahead_tokens,
+            block_size,
+            hash_lookahead_tokens,
+        )?;
+        entry.hash_lookahead_tokens = Some(hash_lookahead_tokens);
         Ok(entry.indexer.clone())
     }
 
@@ -253,6 +320,7 @@ impl IndexRegistry {
                     &policy,
                 ),
                 block_size,
+                hash_lookahead_tokens: None,
             }
         });
         Self::warn_size_mismatch(&key, entry.block_size, block_size);
@@ -286,6 +354,7 @@ impl IndexRegistry {
             .or_insert(IndexerEntry {
                 indexer,
                 block_size,
+                hash_lookahead_tokens: None,
             })
             .indexer
             .clone()
@@ -299,6 +368,21 @@ impl IndexRegistry {
                     entry.key().clone(),
                     entry.value().indexer.clone(),
                     entry.value().block_size,
+                )
+            })
+            .collect()
+    }
+
+    /// Snapshot each partition's handle and hashing geometry together.
+    pub fn all_indexers_with_geometry(&self) -> Vec<(RoutingPartitionId, Indexer, u32, u32)> {
+        self.indexers
+            .iter()
+            .map(|entry| {
+                (
+                    entry.key().clone(),
+                    entry.indexer.clone(),
+                    entry.block_size,
+                    entry.hash_lookahead_tokens.unwrap_or(0),
                 )
             })
             .collect()

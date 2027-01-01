@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
@@ -137,6 +137,7 @@ pub(super) async fn local_prefill_binding(namespace: &str) -> Arc<PrefillBinding
         endpoint_id: endpoint.id(),
         router: Arc::new(host),
         prefill_router_mode: RouterMode::RoundRobin,
+        hash_geometry: (16, 0),
         encoder_result_requires_prefill: false,
         owns_request_classifier: false,
     })
@@ -345,6 +346,7 @@ impl ConditionalFixture {
             endpoint_id: self.endpoint.id(),
             router: self.host.clone(),
             prefill_router_mode: RouterMode::KV,
+            hash_geometry: (16, 0),
             encoder_result_requires_prefill: requires_prefill,
             owns_request_classifier: false,
         })
@@ -443,6 +445,7 @@ async fn retired_prefill_enforces_handoff_consumption_policy() {
             endpoint_id: endpoint.id(),
             router: prefill_host.clone(),
             prefill_router_mode: RouterMode::RoundRobin,
+            hash_geometry: (16, 0),
             encoder_result_requires_prefill: requires_prefill,
             owns_request_classifier: false,
         });

@@ -753,13 +753,12 @@ impl WorkerRegistry {
             }
         }
 
-        if let Some(registered) = self.partition_hash_lookahead(&key)
-            && registered != hash_lookahead_tokens.unwrap_or(0)
-        {
-            bail!("hash lookahead does not match the registered partition width {registered}");
-        }
-
-        let indexer = self.index.claim(&registration, &key, block_size)?;
+        let indexer = self.index.claim_with_hash_lookahead(
+            &registration,
+            &key,
+            block_size,
+            hash_lookahead_tokens.unwrap_or(0),
+        )?;
         let record = Arc::new(ListenerRecord::new(
             endpoint,
             replay_endpoint,
@@ -1127,19 +1126,6 @@ impl WorkerRegistry {
         self.index.get_indexer(key)
     }
 
-    pub(super) fn partition_hash_lookahead(&self, key: &RoutingPartitionId) -> Option<u32> {
-        self.workers.iter().find_map(|entry| {
-            if entry.key != *key {
-                return None;
-            }
-            entry
-                .listeners
-                .values()
-                .next()
-                .map(|record| record.hash_lookahead_tokens.unwrap_or(0))
-        })
-    }
-
     pub fn get_or_create_indexer(&self, key: RoutingPartitionId, block_size: u32) -> Indexer {
         self.index.get_or_create_indexer(key, block_size)
     }
@@ -1153,6 +1139,16 @@ impl WorkerRegistry {
         if let Some(mut entry) = self.workers.get_mut(&instance_id) {
             entry.listeners.remove(&dp_rank);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn listener_hash_lookahead_for_test(
+        &self,
+        instance_id: WorkerId,
+        dp_rank: u32,
+    ) -> Option<u32> {
+        self.record_for_test(instance_id, dp_rank)
+            .and_then(|record| record.hash_lookahead_tokens)
     }
 
     #[cfg(test)]

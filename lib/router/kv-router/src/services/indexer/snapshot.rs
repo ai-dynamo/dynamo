@@ -64,9 +64,12 @@ impl ListenerCheckpoint {
 
 impl ListenerSnapshot {
     #[cfg(feature = "peer-recovery")]
-    pub(super) fn validate(&self, block_size: u32) -> Result<()> {
+    pub(super) fn validate(&self, block_size: u32, hash_lookahead_tokens: u32) -> Result<()> {
         if self.block_size != block_size {
             anyhow::bail!("listener snapshot block size does not match its partition");
+        }
+        if self.hash_lookahead_tokens.unwrap_or(0) != hash_lookahead_tokens {
+            anyhow::bail!("listener snapshot hash lookahead does not match its partition");
         }
         self.decode().map(drop)
     }
@@ -280,7 +283,7 @@ impl WorkerRegistry {
             }
         }
         let mut captures = tokio::task::JoinSet::new();
-        for (key, indexer, block_size) in self.index.all_indexers_with_block_size() {
+        for (key, indexer, block_size, lookahead) in self.index.all_indexers_with_geometry() {
             let sources = records.remove(&key).unwrap_or_default();
             captures.spawn(async move {
                 let mut guards = Vec::with_capacity(sources.len());
@@ -290,7 +293,8 @@ impl WorkerRegistry {
                 }
                 // The dump drains this partition's admissions while each listener
                 // is between batches. Other partitions can continue ingesting.
-                let partition = super::server::capture_partition(&indexer, block_size).await;
+                let partition =
+                    super::server::capture_partition(&indexer, block_size, lookahead).await;
                 let checkpoints: Vec<_> = guards
                     .into_iter()
                     .map(|(worker_id, dp_rank, record, guard)| ListenerCheckpoint {
@@ -381,18 +385,29 @@ mod tests {
         let snapshot = ListenerCheckpoint {
             worker_id: 7,
             dp_rank: 0,
-            record,
-            watermark: 0,
+            record: record.clone(),
+            watermark: 42,
             state: ListenerIngestState::new(2, false, false, Some(1)),
         }
         .encode()
         .unwrap();
         let bytes = rmp_serde::to_vec_named(&snapshot).unwrap();
         let restored: ListenerSnapshot = rmp_serde::from_slice(&bytes).unwrap();
+        let key = RoutingPartitionId::new("model", "default");
+        registry
+            .recovered
+            .lock()
+            .insert((key.clone(), worker), Arc::new(restored));
+        registry
+            .restore_listener(&key, 7, 0, &record)
+            .await
+            .unwrap();
+        assert_eq!(record.watermark.load(Ordering::Acquire), 42);
         assert_eq!(
-            restored
-                .decode()
-                .unwrap()
+            record
+                .ingest
+                .lock()
+                .await
                 .normalizer
                 .preprocess_with_reason(plain(), worker)
                 .err(),
