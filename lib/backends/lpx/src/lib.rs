@@ -15,21 +15,23 @@
 //!
 //! # Guided decoding
 //!
-//! LPX logs the guide modes from model discovery at startup. Restart the
-//! worker after a capability change. For split serving, the prefill engine
-//! must also support the guide.
+//! LPX logs support for JSON objects at startup. Restart the worker after
+//! a capability change. For split serving, prefill must also support the guide.
 //!
-//! Send a nonempty list of literal choices or request JSON object mode.
-//! The frontend sends the same value for object mode and the exact
-//! schema `{"type":"object"}`. LPX sends both as a JSON object constraint.
-//! LPX rejects other schemas, regex, grammars and structural tags, even
-//! if the engine advertises them. Omit the choice list for object mode.
-//! LPX rejects an explicit `backend` (even `""`), `whitespace_pattern` and
-//! `ebnf_full_assistant=true`.
+//! Use `response_format: {"type":"json_object"}` in chat. Dynamo sends the
+//! same value for object mode and the exact schema `{"type":"object"}`.
+//! LPX accepts only this object value. It rejects serialized schemas,
+//! additional keys, choices, regex, grammars and structural tags.
+//! Omit `backend` (even `""`), `whitespace_pattern` and `ebnf_full_assistant=true`.
 //!
-//! OpenEngine cannot use `require_reasoning` to delay a guide. A Qwen3
-//! response can start with JSON. For a direct answer, include
-//! `"chat_template_kwargs": {"enable_thinking": false}` in the chat request.
+//! Use one guide per request. In chat without tools, a top-level
+//! `guided_json` takes precedence over a named `response_format` schema.
+//! If the first field requests any object, even `{}` is valid. LPX sees
+//! only the selected constraint. GPT-OSS chat can wrap the object in a
+//! Harmony structural tag. LPX rejects the tag to preserve its semantics.
+//!
+//! The mask applies from the first token. For a direct answer on Qwen3,
+//! include `"chat_template_kwargs": {"enable_thinking": false}`.
 
 mod client;
 mod convert;

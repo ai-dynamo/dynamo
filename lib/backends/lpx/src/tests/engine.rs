@@ -188,59 +188,8 @@ fn model_with_guide_and_cache_salt(mode: pb::GuidedDecodingMode) -> pb::ModelInf
 }
 
 #[tokio::test]
-async fn a_choice_uses_the_engine_default_and_preserves_cache_isolation() {
-    let fake = FakeEngine::new(AGG);
-    *fake.0.model_info.lock().unwrap() =
-        model_with_guide_and_cache_salt(pb::GuidedDecodingMode::Choice);
-    let server = FakeServer::start(fake).await;
-    let engine = discover_and_start(&server, AGG).await;
-    let mut request = request();
-    request.routing_mut().cache_namespace = Some("tenant".into());
-    let choices = vec!["New York".to_owned(), "New York City".to_owned()];
-    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
-        choice: Some(choices.clone()),
-        backend: Some("llguidance".into()),
-        ..Default::default()
-    });
-    let send = |request| tokio::time::timeout(Duration::from_secs(5), collect(&engine, request));
-    let outputs = send(request.clone()).await.expect("rejection");
-    assert_backend(
-        outputs[0].as_ref().expect_err("backend override"),
-        BackendError::InvalidArgument,
-    );
-    assert!(server.fake.requests().is_empty());
-
-    request
-        .sampling_options
-        .guided_decoding
-        .as_mut()
-        .unwrap()
-        .backend = None;
-    let outputs = send(request).await.expect("completion");
-    assert_eq!(
-        outputs.last().unwrap().as_ref().unwrap().finish_reason,
-        Some(FinishReason::Stop)
-    );
-    let sent = server.fake.requests();
-    assert_eq!(sent.len(), 1);
-    assert_eq!(
-        sent[0].kv.as_ref().unwrap().cache_salt.as_deref(),
-        Some("tenant")
-    );
-    assert_eq!(
-        sent[0].guided,
-        Some(pb::GuidedDecoding {
-            guide: Some(pb::guided_decoding::Guide::Choice(pb::ChoiceConstraint {
-                choices
-            })),
-            ..Default::default()
-        })
-    );
-}
-
-#[tokio::test]
-async fn only_object_mode_reaches_an_engine_that_also_offers_schema_and_regex() {
-    use pb::GuidedDecodingMode::{JsonObject, JsonSchema, Regex};
+async fn only_object_mode_reaches_an_engine_that_also_offers_choices_schema_and_regex() {
+    use pb::GuidedDecodingMode::{Choice, JsonObject, JsonSchema, Regex};
     let fake = FakeEngine::new(AGG);
     let mut model = model_with_guide_and_cache_salt(JsonObject);
     model
@@ -251,13 +200,23 @@ async fn only_object_mode_reaches_an_engine_that_also_offers_schema_and_regex() 
         .as_mut()
         .unwrap()
         .modes
-        .extend([JsonSchema as i32, Regex as i32]);
+        .extend([Choice as i32, JsonSchema as i32, Regex as i32]);
     *fake.0.model_info.lock().unwrap() = model;
     let server = FakeServer::start(fake).await;
     let engine = discover_and_start(&server, AGG).await;
     let mut request = request();
     let send = |request| tokio::time::timeout(Duration::from_secs(5), collect(&engine, request));
+    request.routing_mut().cache_namespace = Some("tenant".into());
     for options in [
+        GuidedDecodingOptions {
+            choice: Some(vec!["A".into(), "B".into()]),
+            ..Default::default()
+        },
+        GuidedDecodingOptions {
+            json: Some(json!({"type":"object"})),
+            backend: Some(String::new()),
+            ..Default::default()
+        },
         GuidedDecodingOptions {
             json: Some(serde_json::json!({"type":"object","required":["answer"]})),
             ..Default::default()
@@ -287,6 +246,10 @@ async fn only_object_mode_reaches_an_engine_that_also_offers_schema_and_regex() 
     let sent = server.fake.requests();
     assert_eq!(sent.len(), 1);
     assert_eq!(
+        sent[0].kv.as_ref().unwrap().cache_salt.as_deref(),
+        Some("tenant")
+    );
+    assert_eq!(
         sent[0].guided,
         Some(pb::GuidedDecoding {
             guide: Some(pb::guided_decoding::Guide::JsonObject(
@@ -309,9 +272,8 @@ async fn a_guided_decode_preserves_the_session_and_salt_even_on_rejection() {
         let (mut request, kv) = namespaced_decode_request(Some("tenant"));
         request.stop_conditions.max_tokens = Some(7);
         request.require_reasoning = true;
-        let choices = vec!["New York".to_owned(), "London".to_owned()];
         request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
-            choice: Some(choices.clone()),
+            json: Some(json!({"type":"object"})),
             ..Default::default()
         });
 
@@ -322,7 +284,7 @@ async fn a_guided_decode_preserves_the_session_and_salt_even_on_rejection() {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].kv, Some(kv));
         let budget = sent[0].stopping.as_ref().unwrap().max_tokens;
-        if mode == Choice {
+        if mode == JsonObject {
             assert_eq!(
                 outputs.last().unwrap().as_ref().unwrap().finish_reason,
                 Some(FinishReason::Stop)
@@ -330,9 +292,9 @@ async fn a_guided_decode_preserves_the_session_and_salt_even_on_rejection() {
             assert_eq!(budget, Some(7));
             assert_eq!(
                 sent[0].guided.as_ref().unwrap().guide,
-                Some(pb::guided_decoding::Guide::Choice(pb::ChoiceConstraint {
-                    choices
-                }))
+                Some(pb::guided_decoding::Guide::JsonObject(
+                    pb::JsonObjectConstraint {}
+                ))
             );
         } else {
             let [Err(error)] = outputs.as_slice() else {
@@ -341,7 +303,7 @@ async fn a_guided_decode_preserves_the_session_and_salt_even_on_rejection() {
             assert_backend(error, BackendError::InvalidArgument);
             assert_eq!(
                 error.message(),
-                "engine does not advertise guided decoding mode GUIDED_DECODING_MODE_CHOICE"
+                "engine does not advertise guided decoding mode GUIDED_DECODING_MODE_JSON_OBJECT"
             );
             assert_eq!(budget, Some(1));
             assert!(sent[0].guided.is_none());

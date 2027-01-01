@@ -18,6 +18,7 @@ mm-routing = ["dynamo-trtllm/mm-routing"]
 
 [dependencies]
 dynamo-backend-common = { workspace = true, features = ["tonic-v14"] }
+dynamo-model-card = { workspace = true }
 # `logging::get_distributed_tracing_context` for W3C trace metadata and the
 # metrics label names.
 dynamo-runtime = { workspace = true }

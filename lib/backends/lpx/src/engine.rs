@@ -230,7 +230,7 @@ impl LLMEngine for LpxEngine {
             max_running_requests = ?discovered.max_running_requests,
             reports_load = discovered.load.is_some(),
             supports_cache_salt = discovered.supports_cache_salt,
-            guided_modes = ?discovered.guided_modes,
+            supports_json_object = discovered.supports_json_object,
             connections,
             "LPX OpenEngine server identified"
         );
@@ -239,15 +239,15 @@ impl LLMEngine for LpxEngine {
 
     async fn generate(
         &self,
-        mut request: PreprocessedRequest,
+        request: PreprocessedRequest,
         ctx: GenerateContext,
     ) -> Result<OutputStream, DynamoError> {
         let client = self.connected()?;
         let request_id = ctx.id().to_string();
         // A request this sidecar rejects is a deterministic 4xx: deliver it as
         // the first stream item so the frontend does not migrate it.
-        let prepared = build_generate_request(&mut request, &request_id, &self.discovered)
-            .and_then(|proto| {
+        let prepared =
+            build_generate_request(&request, &request_id, &self.discovered).and_then(|proto| {
                 // A local size error occurs before the RPC and still needs a
                 // handoff. Never resend a session after a transport failure.
                 if request.prefill_result.is_some() {

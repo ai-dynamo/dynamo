@@ -27,15 +27,13 @@ use crate::model::{DiscoveredEngine, engine_label};
 use crate::pb;
 
 pub(crate) fn build_generate_request(
-    request: &mut PreprocessedRequest,
+    request: &PreprocessedRequest,
     request_id: &str,
     engine: &DiscoveredEngine,
 ) -> Result<pb::GenerateRequest, DynamoError> {
     let cache_salt = cache_salt(request, engine)?;
     validate_request(request)?;
-    // Move the guide without copying its strings. The caller still needs the
-    // request for response tracking and decode handoff cleanup.
-    let guided = guided_decoding(request.sampling_options.guided_decoding.take(), engine)?;
+    let guided = guided_decoding(request.sampling_options.guided_decoding.as_ref(), engine)?;
 
     let sampling = &request.sampling_options;
     let stop = &request.stop_conditions;
@@ -226,12 +224,9 @@ fn cache_salt(
 }
 
 fn guided_decoding(
-    guided: Option<GuidedDecodingOptions>,
+    guided: Option<&GuidedDecodingOptions>,
     engine: &DiscoveredEngine,
 ) -> Result<Option<pb::GuidedDecoding>, DynamoError> {
-    use pb::GuidedDecodingMode as Mode;
-    use pb::guided_decoding::Guide;
-
     let Some(guided) = guided else {
         return Ok(None);
     };
@@ -246,52 +241,36 @@ fn guided_decoding(
         ));
     }
 
-    if guided.regex.is_some() || guided.grammar.is_some() || guided.structural_tag.is_some() {
+    if guided.choice.is_some()
+        || guided.regex.is_some()
+        || guided.grammar.is_some()
+        || guided.structural_tag.is_some()
+    {
         return Err(invalid_argument(
-            "LPX guided decoding does not support regex, grammar or structural_tag",
+            "LPX guided decoding does not support choice, regex, grammar or structural_tag",
         ));
     }
-
-    let require = |mode: Mode| {
-        if engine.guided_modes.contains(&mode) {
-            Ok(())
-        } else {
-            Err(invalid_argument(format!(
-                "engine does not advertise guided decoding mode {}",
-                mode.as_str_name()
-            )))
-        }
+    let Some(json) = &guided.json else {
+        return Ok(None);
     };
-    let guide = match (guided.choice, guided.json) {
-        (None, None) => return Ok(None),
-        (Some(_), Some(_)) => {
-            return Err(invalid_argument(
-                "LPX guided decoding requires a single constraint",
-            ));
-        }
-        (Some(choices), None) => {
-            require(Mode::Choice)?;
-            if choices.is_empty() || choices.iter().any(String::is_empty) {
-                return Err(invalid_argument("guided decoding choices must be nonempty"));
-            }
-            Guide::Choice(pb::ChoiceConstraint { choices })
-        }
-        (None, Some(json)) => {
-            // Dynamo represents JSON object mode with just the object type.
-            // Dropping any additional key could weaken the user's constraint.
-            if !json.as_object().is_some_and(|schema| {
-                schema.len() == 1 && schema.get("type").is_some_and(|kind| kind == "object")
-            }) {
-                return Err(invalid_argument(
-                    "LPX guided decoding does not support JSON Schema",
-                ));
-            }
-            require(Mode::JsonObject)?;
-            Guide::JsonObject(pb::JsonObjectConstraint {})
-        }
-    };
+    // The frontend uses this exact value for object mode. Dropping any
+    // additional key could weaken the requested schema.
+    if !json.as_object().is_some_and(|schema| {
+        schema.len() == 1 && schema.get("type").is_some_and(|kind| kind == "object")
+    }) {
+        return Err(invalid_argument(
+            "LPX guided decoding does not support JSON Schema",
+        ));
+    }
+    if !engine.supports_json_object {
+        return Err(invalid_argument(
+            "engine does not advertise guided decoding mode GUIDED_DECODING_MODE_JSON_OBJECT",
+        ));
+    }
     Ok(Some(pb::GuidedDecoding {
-        guide: Some(guide),
+        guide: Some(pb::guided_decoding::Guide::JsonObject(
+            pb::JsonObjectConstraint {},
+        )),
         backend: String::new(),
     }))
 }
