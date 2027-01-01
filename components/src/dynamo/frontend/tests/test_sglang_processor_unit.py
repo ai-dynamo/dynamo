@@ -10,6 +10,7 @@ Parallels test_vllm_unit.py for the vLLM backend.
 """
 
 import asyncio
+import base64
 import copy
 import json
 import shutil
@@ -7080,15 +7081,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         assert steps[0]["engine_data"] == {"prompt_logprobs": payload}
         assert _reported_tokens(steps) == 2
 
-    @pytest.mark.parametrize("worker_end", ["finish", "error"])
-    @pytest.mark.parametrize(
-        "nvext",
-        [
-            pytest.param({"metadata_upload": {"url": "s3://bucket/key"}}, id="upload"),
-            pytest.param({"extra_fields": ["routed_experts"]}, id="routed-experts"),
-            pytest.param({"extra_fields": ["engine_data"]}, id="engine-data"),
-        ],
-    )
+    @pytest.mark.parametrize("worker_end", ["finish", "upload-error"])
     @pytest.mark.parametrize(
         ("stop", "frames"),
         [
@@ -7097,23 +7090,16 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             pytest.param("string", [b"a", b"END", b"cd"], id="stop-string-shape"),
         ],
     )
-    def test_local_stop_waits_for_what_the_last_frame_brings(
-        self, stop, frames, nvext, worker_end
-    ):
-        """The worker uploads just before its last frame, which has the engine data."""
-        engine_data = {"routed_experts": "AAAA"}
+    def test_local_stop_waits_for_the_metadata_upload(self, stop, frames, worker_end):
+        """The worker uploads just before its last frame."""
         items = [{"token_ids": list(frame), "finish_reason": None} for frame in frames]
         if frames[-1] == b"cd":
             # A frame with another logprob shape flushes the batch with the stop.
             items[-1]["log_probs"] = [-0.1, -0.1]
         items.append(
-            {
-                "token_ids": list(b"gh"),
-                "finish_reason": "length",
-                "engine_data": engine_data,
-            }
+            {"token_ids": list(b"gh"), "finish_reason": "length"}
             if worker_end == "finish"
-            else FakeRoutedItem(None, is_error=True, comments=["worker failed"])
+            else FakeRoutedItem(None, is_error=True, comments=["upload failed"])
         )
         routed_engine = FakeRoutedEngine(items=items)
         processor = SglangProcessor(
@@ -7127,7 +7113,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
         request = {
             "model": "test-model",
             "logprobs": True,
-            "nvext": nvext,
+            "nvext": {"metadata_upload": {"url": "s3://bucket/key"}},
         }
         if stop == "token":
             request |= {"min_tokens": 1, "stop_token_ids": [44]}
@@ -7144,7 +7130,7 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
             return [
                 item
                 async for item in processor._generate_and_stream(
-                    "req-last-frame", request, {}, post
+                    "req-metadata-upload", request, {}, post
                 )
             ]
 
@@ -7152,16 +7138,82 @@ class TestIncrementalDetokenization:  # FRONTEND.6 — token-id stream → text
 
         assert routed_engine.yielded == len(items)
         finishes = [s["finish_reason"] for s in steps if s.get("finish_reason")]
-        if worker_end == "error":
+        if worker_end == "upload-error":
             assert steps[-1]["event"] == "error"
-            assert "worker failed" in steps[-1]["comment"][0]
+            assert "upload failed" in steps[-1]["comment"][0]
             assert not finishes
             return
         assert finishes == ["stop"]
-        assert steps[-1]["engine_data"] == engine_data
         text = "".join((s.get("delta") or {}).get("content") or "" for s in steps)
         assert text == ("ab" if stop == "token" else "a")
         assert _reported_tokens(steps) == (3 if stop == "token" else 4)
+
+    @pytest.mark.parametrize("rows", ["match", "mismatch"])
+    @pytest.mark.parametrize("prompt_logprobs", [False, True])
+    @pytest.mark.parametrize("stop", ["token", "string", "none"])
+    def test_routed_experts_end_at_a_local_stop(self, stop, prompt_logprobs, rows):
+        """The worker sends one row per token but the last, also after the stop."""
+        prompt_tokens, row_size = 3, 4
+        # The stop is in the last frame, or before it while prompt scores are due.
+        frames = [b"aEND,c", b"ef"] if prompt_logprobs else [b"a", b"END,cd"]
+        generated = sum(map(len, frames))
+        size = row_size * (prompt_tokens + generated - 1)
+        data = bytes(range(size if rows == "match" else size - 1))
+        engine_data = {"routed_experts": base64.b64encode(data).decode()}
+        if prompt_logprobs:
+            engine_data["prompt_logprobs"] = [None]
+        items = [{"token_ids": list(frame), "finish_reason": None} for frame in frames]
+        items[-1] |= {
+            "finish_reason": "length",
+            "engine_data": engine_data,
+            "completion_usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": generated,
+                "total_tokens": prompt_tokens + generated,
+            },
+        }
+        processor = SglangProcessor(
+            tokenizer=self.ByteTokenizer(),
+            routed_engine=FakeRoutedEngine(items=items),
+            tool_call_parser_name=None,
+            reasoning_parser_name=None,
+            eos_token_ids=[0],
+            stream_interval=20,
+        )
+        request = {"model": "test-model"}
+        if prompt_logprobs:
+            request["prompt_logprobs"] = 0
+        if stop == "token":
+            request |= {"min_tokens": 1, "stop_token_ids": [44]}
+        post = SglangStreamingPostProcessor(
+            tokenizer=self.ByteTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=None,
+            eos_token_ids=[0],
+            stop_token_ids={44} if stop == "token" else None,
+            stop_strings={"END"} if stop == "string" else None,
+        )
+
+        async def collect():
+            return [
+                item
+                async for item in processor._generate_and_stream(
+                    "req-routed-experts", request, {}, post
+                )
+            ]
+
+        steps = asyncio.run(collect())
+
+        kept = {"token": 5, "string": 4, "none": generated}[stop]
+        assert _reported_tokens(steps) == kept
+        routed = steps[-1]["engine_data"].get("routed_experts")
+        if stop == "none":
+            assert base64.b64decode(routed) == data
+        elif rows == "mismatch":
+            assert routed is None
+        else:
+            expected = data[: row_size * (prompt_tokens + kept - 1)]
+            assert base64.b64decode(routed) == expected
 
     @pytest.mark.parametrize(
         ("stop", "frames", "output_tokens"),

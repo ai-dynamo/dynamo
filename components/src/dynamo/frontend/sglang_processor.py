@@ -6,6 +6,7 @@
 #
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -108,11 +109,12 @@ def _merge_engine_report(
             )
 
 
-def _cap_reasoning_tokens(step: dict[str, Any], output_tokens: int) -> None:
-    """Limit the worker's reasoning count to the ``output_tokens`` of the choice.
+def _fit_report_to_output(step: dict[str, Any], output_tokens: int) -> None:
+    """Cut the worker's report to the ``output_tokens`` that a local stop keeps.
 
-    The worker also counts tokens that a local stop dropped. It counts reasoning from
-    the start of the output, so the cap is the count for the tokens that are kept.
+    The worker also reports on the tokens it generated after the stop. Reasoning is
+    counted from the start of the output. Routed experts have one row for each prompt
+    and output token except the last.
     """
     usage = step.get("completion_usage") or {}
     details = usage.get("completion_tokens_details") or {}
@@ -121,6 +123,15 @@ def _cap_reasoning_tokens(step: dict[str, Any], output_tokens: int) -> None:
             **details,
             "reasoning_tokens": output_tokens,
         }
+    engine_data = step.get("engine_data") or {}
+    generated = usage.get("completion_tokens") or 0
+    if engine_data.get("routed_experts") and generated > output_tokens:
+        before_output = usage["prompt_tokens"] - 1
+        rows = base64.b64decode(engine_data.pop("routed_experts"))
+        row_size, rest = divmod(len(rows), before_output + generated)
+        if not rest:
+            kept = rows[: row_size * (before_output + output_tokens)]
+            engine_data["routed_experts"] = base64.b64encode(kept).decode()
 
 
 def _request_logprobs_count(request: dict[str, Any]) -> int | None:
@@ -220,19 +231,6 @@ def _request_stop_token_ids(request: dict[str, Any]) -> list[int]:
     ):
         values.extend(stop)
     return _normalize_eos_token_ids(values)
-
-
-def _needs_last_worker_frame(request: dict[str, Any]) -> bool:
-    """Whether the client asked for data that SGLang has only when it finishes.
-
-    The worker reports routed experts and the rest of its engine data with its last
-    frame, and uploads metadata just before it. All of it is lost if the stream is
-    closed at a local stop.
-    """
-    return bool((request.get("nvext") or {}).get("metadata_upload")) or any(
-        nvext_extra_field_requested(request, field)
-        for field in ("routed_experts", "engine_data")
-    )
 
 
 class _MinTokensStop:
@@ -1038,7 +1036,9 @@ class SglangProcessor:
         post_proc_total_ms = 0.0
         stream_interval = self.stream_interval
         prompt_logprobs = PromptLogprobsAccumulator(request)
-        needs_last_frame = _needs_last_worker_frame(request)
+        # The worker uploads just before its last frame, and not at all if its
+        # stream is closed first.
+        uploads_metadata = bool((request.get("nvext") or {}).get("metadata_upload"))
         min_tokens_stop = _MinTokensStop(request, self.eos_token_ids)
         logprobs_count = _request_logprobs_count(request)
         include_completion_ids = nvext_extra_field_requested(
@@ -1161,7 +1161,6 @@ class SglangProcessor:
                     "token_ids": step_token_ids,
                     **engine_report,
                 }
-                _cap_reasoning_tokens(step, reported_tokens)
                 if include_completion_ids:
                     # IDs go out with the text they belong to.
                     step["completion_token_ids"] = completion_ids if choice else []
@@ -1251,13 +1250,13 @@ class SglangProcessor:
                 prompt_logprobs.update(engine_response)
                 # A choice that ends here still waits for what the worker owes.
                 awaits_worker = raw_finish_reason is None and (
-                    prompt_logprobs.needs_payload or needs_last_frame
+                    prompt_logprobs.needs_payload or uploads_metadata
                 )
                 if pending_terminal is not None:
                     # The held step ends the choice, so the worker's late reports
                     # go on it.
                     _merge_engine_report(pending_terminal, engine_response)
-                    _cap_reasoning_tokens(pending_terminal, reported_tokens)
+                    _fit_report_to_output(pending_terminal, reported_tokens)
                     if awaits_worker:
                         continue
                     yield pending_terminal
@@ -1311,7 +1310,7 @@ class SglangProcessor:
                             # This frame's tokens follow the stop and are dropped,
                             # so its report goes on the choice's last step.
                             _merge_engine_report(step, engine_response)
-                            _cap_reasoning_tokens(step, reported_tokens)
+                            _fit_report_to_output(step, reported_tokens)
                         if post.locally_finished and awaits_worker:
                             pending_terminal = step
                             continue
@@ -1349,6 +1348,8 @@ class SglangProcessor:
                     for prefix in prefixes:
                         yield prefix
                     locally_finished = post.locally_finished or token_stop is not None
+                    if locally_finished:
+                        _fit_report_to_output(step, reported_tokens)
                     if locally_finished and awaits_worker:
                         # Preserve terminal metadata without emitting post-stop text.
                         pending_terminal = step
