@@ -4286,13 +4286,14 @@ func TestIndependentLPXWorkloadsScaleAndReportReadiness(t *testing.T) {
 	t.Log("Scheduler progress and failure affect only their own workload, preserving its healthy neighbor")
 	healthy := child.Status.Components["lpx"]
 	bound := meta.FindStatusCondition(child.Status.Components["second-engine"].Conditions, v1alpha1.LPXReadyCondition).DeepCopy()
-	var secondRequest *lpxv1alpha1.LPUPipelineRequest
+	var firstRequest, secondRequest *lpxv1alpha1.LPUPipelineRequest
 	for _, request := range requests {
-		if target := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef; target.Name == secondWorkload.ScalingGroup() && target.ReplicaIndex == 0 {
+		if request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name == firstWorkload.ScalingGroup() {
+			firstRequest = request
+		} else {
 			secondRequest = request
 		}
 	}
-	require.NotNil(t, secondRequest)
 	for _, observation := range []struct {
 		phase   lpxv1alpha1.RequestPhase
 		status  metav1.ConditionStatus
@@ -4317,6 +4318,16 @@ func TestIndependentLPXWorkloadsScaleAndReportReadiness(t *testing.T) {
 		require.Equal(t, healthy, child.Status.Components["lpx"])
 		require.Equal(t, observation.status, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Status)
 	}
+
+	t.Log("A failure in the second workload outranks the first workload's pending request")
+	firstRequest.Status.Phase, secondRequest.Status.Phase = lpxv1alpha1.RequestPhasePending, lpxv1alpha1.RequestPhaseUnsupported
+	require.NoError(t, r.Update(t.Context(), firstRequest))
+	require.NoError(t, r.Update(t.Context(), secondRequest))
+	checkLPXReconcile(t, r, child, nil, v1alpha1.LPXReadyReasonFailed)
+	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition).Reason)
+	firstRequest.Status.Phase, secondRequest.Status.Phase = lpxv1alpha1.RequestPhaseBound, lpxv1alpha1.RequestPhaseBound
+	require.NoError(t, r.Update(t.Context(), firstRequest))
+	require.NoError(t, r.Update(t.Context(), secondRequest))
 
 	t.Log("A missing role in the second workload leaves the first workload's readiness intact")
 	clique := &grovev1alpha1.PodClique{}

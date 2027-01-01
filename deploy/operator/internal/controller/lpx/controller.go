@@ -664,7 +664,8 @@ func (r *graphReconciler) reconcileReadiness(
 	}
 
 	members := lpx.ComponentGroups(dgd)
-	all := make([]*lpxv1alpha1.LPUPipelineRequest, 0, len(requests))
+	var scheduler *metav1.Condition
+	var expected int
 	readiness := dynamo.GroveReadiness{Ready: true}
 	deployment.Status.Components = make(map[string]v1alpha1.LPXComponentStatus)
 
@@ -675,8 +676,13 @@ func (r *graphReconciler) reconcileReadiness(
 			state = v1beta1.DGDStateSuccessful
 		}
 		conditions := []metav1.Condition{readyCondition(deployment.Generation, state, observed.Message)}
-		setPipelineRequestReadyCondition(&conditions, deployment.Generation, receipts)
-		all = append(all, receipts...)
+		expected += len(receipts)
+		if !setPipelineRequestReadyCondition(&conditions, deployment.Generation, receipts) {
+			// A current scheduler failure outranks earlier pending groups.
+			if scheduler == nil || scheduler.Reason != v1alpha1.LPXReadyReasonFailed && conditions[0].Reason == v1alpha1.LPXReadyReasonFailed {
+				scheduler = &conditions[0]
+			}
+		}
 		for name, status := range observed.ComponentStatuses {
 			deployment.Status.Components[name] = v1alpha1.LPXComponentStatus{ComponentReplicaStatus: status, Conditions: conditions}
 		}
@@ -686,14 +692,15 @@ func (r *graphReconciler) reconcileReadiness(
 		}
 	}
 
-	if !setPipelineRequestReadyCondition(&deployment.Status.Conditions, deployment.Generation, all) {
+	if scheduler != nil {
+		meta.SetStatusCondition(&deployment.Status.Conditions, *scheduler)
 		return
 	}
 	if !readiness.Ready {
 		setReadyCondition(deployment, v1beta1.DGDStatePending, readiness.Message)
 		return
 	}
-	if len(requests) > len(all) {
+	if len(requests) > expected {
 		setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for removed LPX requests to finish deletion")
 		return
 	}
