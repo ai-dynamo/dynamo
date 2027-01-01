@@ -53,7 +53,11 @@ func (r *graphReconciler) getPipelineRequests(ctx context.Context, pcs *grovev1a
 
 // During a compatible roll the request name survives a change of build.
 // Without a manifest, use the applied Agent template to identify current receipts.
-func appliedPipelineRequests(pcs *grovev1alpha1.PodCliqueSet, groups map[string]*grovev1alpha1.PodCliqueScalingGroup, requests map[string]*lpxv1alpha1.LPUPipelineRequest) map[string]*lpxv1alpha1.LPUPipelineRequest {
+func appliedPipelineRequests(pcs *grovev1alpha1.PodCliqueSet, groups map[string]*grovev1alpha1.PodCliqueScalingGroup, requests map[string]*lpxv1alpha1.LPUPipelineRequest, workloads []*lpx.Workload) map[string]*lpxv1alpha1.LPUPipelineRequest {
+	selected := make(map[string]*lpx.Workload, len(workloads))
+	for _, workload := range workloads {
+		selected[workload.ScalingGroup()] = workload
+	}
 	current := make(map[string]*lpxv1alpha1.LPUPipelineRequest)
 	for key, request := range requests {
 		ref, local := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef, request.Spec.NodeLocal
@@ -63,6 +67,14 @@ func appliedPipelineRequests(pcs *grovev1alpha1.PodCliqueSet, groups map[string]
 		group := groups[ref.Name]
 		if group == nil || ref.ReplicaIndex < 0 || ref.ReplicaIndex >= int64(group.Spec.Replicas) {
 			continue
+		}
+		if workloads != nil {
+			workload := selected[ref.Name]
+			if workload == nil || !slices.ContainsFunc(workload.ModelProjections(), func(projection *lpx.ModelProjection) bool {
+				return projection.Model() == request.Annotations[pipelineRequestModelAnnotation] && projection.Digest().String() == request.Annotations[lpx.WorkloadDigestAnnotation]
+			}) {
+				continue
+			}
 		}
 		for _, template := range pcs.Spec.Template.Cliques {
 			if template.Annotations[lpxv1alpha1.PodRoleAnnotation] != lpxv1alpha1.PodRoleAgent || !slices.Contains(group.Spec.CliqueNames, template.Name) {

@@ -279,7 +279,9 @@ SPDX-License-Identifier: Apache-2.0
 - Persist `SchedulingFailed` and observe it in a later reconciliation before
   cleanup. Its timestamp must cover the expired scheduling cycles; a newer cycle
   needs a renewed failure record.
-- Re-evaluate expiry from current request status on every pass. Do not delete
+- Evaluate deadlines only for selected ordinals. A Coherent update can
+  keep a removed ordinal alive while its deadline no longer applies.
+  Re-evaluate expiry from current request status on every pass. Do not delete
   a request solely because it expired in an earlier pass. The condition records
   failure, not a deletion queue; do not persist an expired-request UID list.
 - Evaluate deadline cleanup independently for each workload. One expired model
@@ -340,7 +342,9 @@ SPDX-License-Identifier: Apache-2.0
   minutes. Success or release by the last owner resets the attempt count.
 - Release removed build URLs when inputs change. During partial discovery,
   retain the checkpoints of immutable builds that the DGD still selects.
-- Observe live Grove roles and matching LPRs before manifest resolution.
+- Read owned Grove roles and LPRs before manifest resolution. Evaluate
+  these observations even if a manifest read fails. A resolved build
+  excludes superseded scheduler receipts.
   WorkloadApplied records the generation whose rendered layout and spec
   match the observed PCS. It does not certify live capacity.
   Preserve current scheduling failures. A draft
