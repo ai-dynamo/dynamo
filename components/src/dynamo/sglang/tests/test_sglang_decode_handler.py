@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import base64
 import json
 import logging
 from contextlib import aclosing, asynccontextmanager
@@ -1871,6 +1872,116 @@ def test_build_sampling_params_holds_tokenizer_free_engine_open_for_min_tokens()
     from sglang.srt.sampling.sampling_params import SamplingParams
 
     SamplingParams(**sampling_params).normalize(tokenizer=None)
+
+
+def _min_tokens_engine(frames, last_reason):
+    """A fake engine that ignores stops and ends after *frames* or an abort."""
+    handler = _new_decode_handler(skip_tokenizer_init=True)
+    aborted = []
+    handler.engine = SimpleNamespace(
+        tokenizer_manager=SimpleNamespace(abort_request=aborted.append)
+    )
+
+    async def stream():
+        generated = 0
+        # An abort takes effect one step later.
+        for position, frame in enumerate(frames):
+            generated += len(frame)
+            last = bool(aborted) or position == len(frames) - 1
+            meta_info = {
+                "id": "rid",
+                "finish_reason": None,
+                "prompt_tokens": 3,
+                "completion_tokens": generated,
+                "output_token_logprobs": [(-float(t), t, None) for t in frame],
+            }
+            if last:
+                meta_info |= {
+                    "finish_reason": {"type": "abort"} if aborted else last_reason,
+                    "reasoning_tokens": generated,
+                    "routed_experts": base64.b64encode(
+                        bytes(2 * (3 + generated - 1))
+                    ).decode(),
+                }
+            yield {"output_ids": list(frame), "meta_info": meta_info}
+            if last:
+                return
+
+    return handler, stream(), aborted
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("upload", [False, True])
+@pytest.mark.parametrize(
+    ("frames", "stops", "output", "stop_reason", "aborts"),
+    [
+        # Stop 7 after two tokens; the earlier 7 is below the minimum.
+        ([[7, 1], [7, 5], [5], [5]], {"stop_token_ids": [7]}, [7, 1, 7], 7, True),
+        ([[1], [2], [7], [5], [5]], {"stop_token_ids": [7]}, [1, 2, 7], 7, True),
+        # The stop is in the engine's last frame.
+        ([[1, 2], [3, 7, 5]], {"stop_token_ids": [7]}, [1, 2, 3, 7], 7, False),
+        # A model EOS is not reported as a stop reason.
+        ([[1, 2, 9, 5], [5]], {"stop_token_ids_hidden": [9]}, [1, 2, 9], None, True),
+        ([[1, 2, 8, 5], [5]], {"stop_token_ids_visible": [8]}, [1, 2, 8], None, True),
+        ([[1, 2, 0, 5], [5]], {}, [1, 2, 0], None, True),
+        ([[1, 2, 0, 5], [5]], {"ignore_eos": True}, [1, 2, 0, 5, 5], None, False),
+        ([[1, 2], [3]], {"stop_token_ids": [7]}, [1, 2, 3], None, False),
+    ],
+)
+async def test_min_tokens_stop_ends_a_tokenizer_free_engine(
+    frames, stops, output, stop_reason, aborts, upload
+):
+    """The response and the upload look as if SGLang had stopped there."""
+    handler, stream, aborted = _min_tokens_engine(frames, {"type": "length"})
+    request = {"stop_conditions": {"min_tokens": 2, **stops}, "eos_token_ids": [0]}
+    uploaded = {}
+
+    class Uploader:
+        async def upload_choice(self, _index, metadata):
+            uploaded.update(metadata)
+
+    chunks = await _collect(
+        handler._process_token_stream(
+            handler._stop_after_min_tokens(stream, request),
+            SimpleNamespace(
+                id=lambda: "request-id",
+                is_stopped=lambda: False,
+                notify_first_token=lambda: None,
+            ),
+            user_stop_token_ids=set(stops.get("stop_token_ids", [])),
+            metadata_uploader=Uploader() if upload else None,
+            report_kv_cache_hit=False,
+        )
+    )
+
+    stopped = len(output) < sum(map(len, frames))
+    assert [t for chunk in chunks for t in chunk["token_ids"]] == output
+    assert aborted == (["rid"] if aborts else [])
+    last = chunks[-1]
+    assert last["finish_reason"] == ("stop" if stopped else "length")
+    assert last.get("stop_reason") == stop_reason
+    usage = last["completion_usage"]
+    assert usage["completion_tokens"] == len(output)
+    assert usage["completion_tokens_details"] == {"reasoning_tokens": len(output)}
+    routed = uploaded if upload else last["engine_data"]
+    assert len(base64.b64decode(routed["routed_experts"])) == 2 * (3 + len(output) - 1)
+    if upload:
+        assert uploaded["completion_tokens"] == len(output)
+    else:
+        assert [p for chunk in chunks for p in chunk["log_probs"]] == [
+            -float(t) for t in output
+        ]
+
+
+@pytest.mark.asyncio
+async def test_min_tokens_stop_keeps_an_engine_error():
+    error = {"type": "abort", "status_code": 500, "message": "engine failed"}
+    handler, stream, _ = _min_tokens_engine([[1, 2, 7, 5]], error)
+    request = {"stop_conditions": {"min_tokens": 2, "stop_token_ids": [7]}}
+
+    chunks = await _collect(handler._stop_after_min_tokens(stream, request))
+
+    assert [chunk["meta_info"]["finish_reason"] for chunk in chunks] == [error]
 
 
 def test_build_sampling_params_forwards_min_tokens_when_engine_has_tokenizer():

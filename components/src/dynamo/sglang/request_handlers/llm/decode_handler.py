@@ -65,6 +65,7 @@ from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     raise_if_unextracted_multimodal,
     reject_unconsumed_media,
 )
+from dynamo.sglang.request_handlers.llm.token_stop import end_at_token_stop
 from dynamo.sglang.request_utils import request_cache_salt
 from dynamo.sglang.thinking_budget import (
     apply_thinking_budget,
@@ -657,6 +658,36 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         self.engine.shutdown()
         logging.info("Engine shutdown")
 
+    def _holds_engine_open(self, stop_conditions: Dict[str, Any]) -> bool:
+        """Whether the worker, not SGLang, applies token stops to this request."""
+        return bool(
+            (stop_conditions.get("min_tokens") or 0) > 0
+            and self.config.server_args.skip_tokenizer_init
+        )
+
+    def _stop_after_min_tokens(
+        self, stream: AsyncIterator[Dict[str, Any]], request: Dict[str, Any]
+    ) -> AsyncIterator[Dict[str, Any]]:
+        """Apply the token stops that ``_build_sampling_params`` held back."""
+        stop_conditions = request.get("stop_conditions", {})
+        if not self._holds_engine_open(stop_conditions) or stop_conditions.get(
+            "ignore_eos"
+        ):
+            return stream
+        stop_token_ids = set(request.get("eos_token_ids") or [])
+        for key in (
+            "stop_token_ids",
+            "stop_token_ids_hidden",
+            "stop_token_ids_visible",
+        ):
+            stop_token_ids.update(stop_conditions.get(key) or [])
+        return end_at_token_stop(
+            stream,
+            stop_token_ids,
+            stop_conditions["min_tokens"],
+            self.engine.tokenizer_manager.abort_request,
+        )
+
     def _build_sampling_params(self, request: Dict[str, Any]) -> Dict[str, Any]:
         """Build sampling params from request format.
 
@@ -675,15 +706,10 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             _plain = stop_conditions.get("stop_token_ids") or []
             _merged = list(set(_hidden).union(_plain))
             stop_token_ids = _merged if _merged else None
-            # A tokenizer-free SGLang rejects positive min_new_tokens. Let
-            # Dynamo's decoder enforce the floor and keep the engine running so
-            # it cannot stop before Dynamo reaches it.
+            # A tokenizer-free SGLang rejects positive min_new_tokens. Keep the
+            # engine running; _stop_after_min_tokens ends the request.
             min_tokens = stop_conditions.get("min_tokens")
-            hold_engine_open = bool(
-                min_tokens
-                and min_tokens > 0
-                and self.config.server_args.skip_tokenizer_init
-            )
+            hold_engine_open = self._holds_engine_open(stop_conditions)
             if hold_engine_open:
                 stop_token_ids = None
 
@@ -1004,7 +1030,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 input_param.clear()
                 if not self.use_sglang_tokenizer:
                     async for out in self._process_token_stream(
-                        decode,
+                        self._stop_after_min_tokens(decode, request),
                         context,
                         return_tokens_as_token_ids,
                         user_stop_token_ids=user_stop_token_ids,
@@ -1117,7 +1143,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 )
                 if not self.use_sglang_tokenizer:
                     async for out in self._process_token_stream(
-                        agg,
+                        self._stop_after_min_tokens(agg, request),
                         context,
                         return_tokens_as_token_ids,
                         user_stop_token_ids=user_stop_token_ids,
