@@ -4307,6 +4307,17 @@ fn finish_unterminated_choices(
                 // Native completion evidence remains authoritative; backend-only calls
                 // use the family policy so default-on parsers retain their EOF contract.
                 let mut flushed = state.choices_for(&base, deltas, true, None);
+                // A choice whose trailing chunks were all swallowed reaches EOF with
+                // ids still buffered: `choices_for` drains them onto a choice it
+                // emits, and here it may emit none. They are generated tokens the
+                // client asked for, so give them a carrier instead of dropping them
+                // with the state.
+                if state.pending_token_ids.is_some() {
+                    if flushed.is_empty() {
+                        flushed.push(empty_choice(index));
+                    }
+                    carry_stranded_token_ids(state, &mut flushed[0]);
+                }
                 state.resolve_complete_parsed_tool_calls_at_eof();
                 if let Some(reason) = state.unterminated_finish_reason() {
                     if let Some(last_position) = flushed.len().checked_sub(1) {
@@ -4914,6 +4925,10 @@ where
                             }
                         }
                         record.remember_state(&state);
+                        // This detour discards the state too, so its buffered ids need
+                        // the same rescue the already-parsed-terminal detour below
+                        // gives them.
+                        carry_stranded_token_ids(&mut state, &mut original);
                     }
                     if let Some(state) = states.get(&original.index) {
                         record.remember_state(state);
@@ -10209,6 +10224,110 @@ pub(crate) mod tests {
             ids,
             vec![11, 12, 13],
             "a discarded state must hand on the ids it was holding"
+        );
+    }
+
+    /// The same buffer, emptied by the other exit: a stream that just stops.
+    /// The last chunk is swallowed whole, so no choice carries its ids, and EOF
+    /// recovery has no text or tool output of its own to flush. Without a
+    /// carrier of its own the run is lost, and the client's ids end short of
+    /// the text it was shown.
+    #[tokio::test]
+    async fn swallowed_ids_survive_a_stream_that_ends_without_a_finish_chunk() {
+        let swallowed = {
+            // A reasoning terminator produces no content of its own, so this
+            // chunk emits no choice and leaves its ids buffered.
+            let mut value = chunk("</think>", false);
+            let choice = &mut value.data.as_mut().unwrap().inner.choices[0];
+            choice.delta.role = None;
+            choice.token_ids = Some(vec![21, 22]);
+            value
+        };
+
+        let responses = apply_stream(
+            stream::iter([swallowed]),
+            None,
+            None,
+            false,
+            UnifiedParserStartingState::Reasoning,
+            QWEN3_UNIFIED_FAMILY,
+        )
+        .collect::<Vec<_>>()
+        .await;
+
+        let ids: Vec<_> = collect_choices(&responses)
+            .iter()
+            .filter_map(|choice| choice.token_ids.clone())
+            .flatten()
+            .collect();
+        assert_eq!(
+            ids,
+            vec![21, 22],
+            "ids buffered at EOF must reach the client, not go out with the state"
+        );
+    }
+
+    /// The third exit from the same buffer. A buffered Kimi native call is
+    /// flushed early when an already-parsed chunk arrives carrying tool calls of
+    /// its own, and that detour discards the state as well.
+    #[tokio::test]
+    async fn swallowed_ids_survive_a_buffered_kimi_call_flushed_by_a_parsed_chunk() {
+        let buffering = {
+            // Opens a native call but never closes it, so it stays buffered and
+            // this chunk emits nothing.
+            let mut value = chunk(
+                concat!(
+                    "<|open|>tools<|sep|>",
+                    "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+                    "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo first",
+                ),
+                false,
+            );
+            let choice = &mut value.data.as_mut().unwrap().inner.choices[0];
+            choice.delta.role = None;
+            choice.token_ids = Some(vec![31, 32]);
+            value
+        };
+        let already_parsed = {
+            let mut value = chunk("", false);
+            let choice = &mut value.data.as_mut().unwrap().inner.choices[0];
+            choice.delta.role = None;
+            choice.delta.content = None;
+            choice.delta.tool_calls = Some(vec![ChatCompletionMessageToolCallChunk {
+                custom: None,
+                index: 0,
+                id: Some("upstream-call".to_string()),
+                r#type: Some(FunctionType::Function),
+                function: Some(FunctionCallStream {
+                    name: Some("upstream".to_string()),
+                    arguments: Some("{}".to_string()),
+                }),
+            }]);
+            choice.token_ids = Some(vec![33]);
+            value
+        };
+
+        let responses = apply_stream_with_kimi_native_tool_call_streaming(
+            stream::iter([buffering, already_parsed]),
+            None,
+            GuidedToolConstraint::None,
+            UnifiedParserStartingState::None,
+            KIMI_K3_UNIFIED_FAMILY,
+            true,
+            false,
+        )
+        .collect::<Vec<_>>()
+        .await;
+
+        let ids: Vec<_> = collect_choices(&responses)
+            .iter()
+            .filter_map(|choice| choice.token_ids.clone())
+            .flatten()
+            .collect();
+        assert_eq!(
+            ids,
+            vec![31, 32, 33],
+            "the Kimi flush detour must hand on the ids its state was holding"
         );
     }
 
