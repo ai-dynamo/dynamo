@@ -156,16 +156,11 @@ func TestPendingCheckpointKeepsReleasingAgentPods(t *testing.T) {
 	publishSelectedLPXForTest(t, ctx, r, child, selected)
 
 	t.Log("Journal one Agent Pod for release")
-	agentClique := getResource[*grovev1alpha1.PodClique](t, objects, lpxTestAgentCliqueName(selected.workload, 0, 0))
-	pod := &corev1.Pod{
-		Namespace: child.Namespace, Name: "released", UID: "released-uid",
-		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(agentClique, grovev1alpha1.SchemeGroupVersion.WithKind("PodClique"))}}
+	pod, _ := journalLPXTestAgent(t, r, child, selected, objects, 0)
 	sibling := pod.DeepCopy()
+	sibling.ResourceVersion = ""
 	sibling.Name, sibling.UID = "sibling", "sibling-uid"
-	createLPXTestObjects(t, ctx, r.Client, pod, sibling)
-	request := getTestPipelineRequest(t, ctx, r, child.Namespace, selected.requests[0].Name)
-	request.Status = newLPXTestReleaseRequest(pod).Status
-	require.NoError(t, r.Update(ctx, request))
+	require.NoError(t, r.Create(ctx, sibling))
 
 	t.Log("Release the journaled Pod once while the checkpoint holds forward publication")
 	result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
@@ -212,9 +207,12 @@ func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
 			require.False(t, progress.retry)
 
 			t.Log("A replacement owner cannot inherit a checkpoint through an unreadable manifest")
+			registry.ModelRegistry = &snapshotFailureRegistry{ModelRegistry: registry.ModelRegistry, err: errors.New("manifest offline")}
+			_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
+			require.ErrorContains(t, err, "manifest offline")
+			require.Contains(t, r.downloads.jobs, checkpointTestKey)
 			dgd = dgd.DeepCopy()
 			dgd.UID = "replacement"
-			registry.ModelRegistry = &snapshotFailureRegistry{ModelRegistry: registry.ModelRegistry, err: errors.New("manifest offline")}
 			_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
 			require.ErrorContains(t, err, "manifest offline")
 			require.NotContains(t, r.downloads.jobs, checkpointTestKey)
@@ -254,11 +252,7 @@ func TestPendingCheckpointHoldsAnAddedWorkload(t *testing.T) {
 	second.ComponentName = "second"
 	second.LPX.BuildID = modelDownloadTestBuildID
 	dgd.Spec.Components = append(dgd.Spec.Components, *second)
-	require.NoError(t, r.Update(ctx, dgd))
-	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
-	child.Spec.InputRevision = mustLPXInputRevision(t, dgd)
-	child.Generation++
-	require.NoError(t, r.Update(ctx, child))
+	updateTestDGD(t, r, child, dgd)
 	registry.checkpointCalls = nil
 
 	t.Log("Keep the first confirmation while a cold build prevents checkpoint discovery")
@@ -268,10 +262,7 @@ func TestPendingCheckpointHoldsAnAddedWorkload(t *testing.T) {
 	require.Equal(t, []string{modelDownloadTestBuildID}, registry.calls)
 	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
 	dgd.Spec.Components[1].LPX.BuildID = filepath.Join(root, "second")
-	require.NoError(t, r.Update(ctx, dgd))
-	child.Spec.InputRevision = mustLPXInputRevision(t, dgd)
-	child.Generation++
-	require.NoError(t, r.Update(ctx, child))
+	updateTestDGD(t, r, child, dgd)
 
 	t.Log("Hold the existing PodCliqueSet without deriving capacity for the new layout")
 	result, err := r.Reconcile(ctx, key)

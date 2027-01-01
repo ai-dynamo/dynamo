@@ -137,13 +137,11 @@ func (r *graphReconciler) beginObservation(deployment *v1alpha1.LPXGraphDeployme
 // These observations are not an atomic snapshot; watches converge later edits.
 func (r *graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	deployment := &v1alpha1.LPXGraphDeployment{}
-	if err := r.Get(ctx, req.NamespacedName, deployment); err != nil {
-		if apierrors.IsNotFound(err) && r.downloads != nil {
-			r.downloads.releaseExcept(req.NamespacedName, nil)
-		}
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+	err := r.Get(ctx, req.NamespacedName, deployment)
+	if client.IgnoreNotFound(err) != nil {
+		return ctrl.Result{}, err
 	}
-	if !deployment.DeletionTimestamp.IsZero() {
+	if err != nil || !deployment.DeletionTimestamp.IsZero() {
 		if r.downloads != nil {
 			r.downloads.releaseExcept(req.NamespacedName, nil)
 		}
@@ -325,10 +323,13 @@ func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1al
 	for _, key := range byComponent {
 		progress.keys[key] = true
 	}
+	owner := client.ObjectKeyFromObject(dgd)
+	// A manifest read can block. Stop obsolete builds now, but keep pins until discovery ends.
+	r.downloads.releaseExcept(owner, func(key string, ref downloadOwner) bool {
+		return ref.dgd.UID == dgd.UID && (progress.keys[key] || len(ref.checkpointSources) > 0)
+	})
 	defer func() {
-		r.downloads.releaseExcept(client.ObjectKeyFromObject(dgd), func(key string, ref downloadOwner) bool {
-			return ref.dgd.UID == dgd.UID && progress.retains(key, ref)
-		})
+		r.downloads.releaseExcept(owner, progress.retains)
 	}()
 	deployment.Status.ModelDownload = nil
 	if len(builds) > 0 {

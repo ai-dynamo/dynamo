@@ -12,6 +12,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
@@ -174,20 +175,24 @@ func TestEndpointChangeRequiresConfirmation(t *testing.T) {
 	require.NoError(t, r.Status().Update(t.Context(), child))
 	r.config.Infrastructure.ModelExpressURL = checkpointTestModelExpressURL
 	recorder := r.recorder.(*events.FakeRecorder)
-	startTestDownloadQueue(t, r.downloads)
+
 	ctx := t.Context()
 	key := client.ObjectKeyFromObject(child)
 	result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
 	require.NoError(t, err)
 	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
-	select {
-	case event := <-recorder.Events:
-		require.Contains(t, event, "Warning ModelDownloadFailed")
-		require.Contains(t, event, "unavailable")
-		require.LessOrEqual(t, len(event), 1024+len("Warning ModelDownloadFailed "))
-		require.Contains(t, event, "...")
-	case <-time.After(5 * time.Second):
-		t.Fatal("missing download warning")
+	processDownloads(t, r.downloads)
+	exhaustDownload(t, r.downloads, modelDownloadTestBuildID)
+	for _, reason := range []string{"ModelDownloadFailed", "ModelDownloadFailed", "ModelDownloadExhausted"} {
+		require.NotEmpty(t, recorder.Events)
+		event := <-recorder.Events
+		prefix := "Warning " + reason + " "
+		require.True(t, strings.HasPrefix(event, prefix))
+		note := strings.TrimSpace(strings.TrimPrefix(event, prefix))
+		require.Contains(t, note, "unavailable")
+		require.LessOrEqual(t, len(note), 1024)
+		require.True(t, utf8.ValidString(note))
+		require.True(t, strings.HasSuffix(note, "..."))
 	}
 	require.NoError(t, r.Get(ctx, key, child))
 	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)

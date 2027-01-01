@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"testing"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
@@ -55,15 +56,20 @@ func TestRemovedBuildDuringManifestFailure(t *testing.T) {
 	invalid.ComponentName = "invalid"
 	invalid.LPX.BuildID = "relative-build-id"
 	dgd.Spec.Components = append(dgd.Spec.Components, *invalid)
-	_, progress, err := r.prepareWorkloads(t.Context(), child, dgd, false)
-	require.ErrorContains(t, err, "relative-build-id")
-	require.False(t, progress.retry)
+	for range 2 {
+		slices.Reverse(dgd.Spec.Components)
+		_, progress, err := r.prepareWorkloads(t.Context(), child, dgd, false)
+		require.ErrorContains(t, err, "relative-build-id")
+		require.True(t, progress.waiting)
+		require.False(t, progress.retry)
+		require.Equal(t, maxDownloadAttempts, r.downloads.jobs[modelDownloadTestBuildID].failures)
+	}
 	component = &dgd.Spec.Components[0]
 	component.LPX.BuildID = "invalid"
 	_, _, err = r.prepareWorkloads(t.Context(), child, dgd, false)
 	require.Error(t, err)
 	component.LPX.BuildID = modelDownloadTestBuildID
-	_, progress, err = r.prepareWorkloads(t.Context(), child, dgd, false)
+	_, progress, err := r.prepareWorkloads(t.Context(), child, dgd, false)
 	require.ErrorContains(t, err, "relative-build-id")
 	require.True(t, progress.retry)
 	processDownloads(t, r.downloads)
@@ -97,17 +103,26 @@ type fakeModelDownloadRegistry struct {
 	calls           []string
 	checkpointCalls []string
 
-	acquireBuildCalls int
+	buildURL *url.URL
+	order    []string
 }
 
 func (r *fakeModelDownloadRegistry) AcquireBuild(ctx context.Context, id string) (*lpx.Build, error) {
-	r.acquireBuildCalls++
+	r.order = append(r.order, "snapshot")
 	return r.ModelRegistry.AcquireBuild(ctx, id)
+}
+
+func (r *fakeModelDownloadRegistry) BuildURL(id string) (*url.URL, error) {
+	if r.buildURL != nil {
+		return r.buildURL, nil
+	}
+	return r.ModelRegistry.BuildURL(id)
 }
 
 func (r *fakeModelDownloadRegistry) EnsureDownloaded(ctx context.Context, buildURL url.URL) (bool, error) {
 	build := buildURL.String()
 	r.calls = append(r.calls, build)
+	r.order = append(r.order, "download")
 
 	return r.ready[build], r.err[build]
 }

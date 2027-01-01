@@ -517,7 +517,7 @@ func TestIndependentLPXRoleScalingAndReadiness(t *testing.T) {
 	t.Log("An explicit worker count is pending until the live cliques match")
 	dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXConductor).Replicas = new(int32(1))
 	updateTestDGD(t, r, child, dgd)
-	r.modelRegistry = &downloadOrderedLPXRegistry{ModelRegistry: registry, buildURL: url.URL{Scheme: "gs", Host: "bucket", Path: "/pending"}, downloaded: true}
+	r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/pending"}}
 	_, err = r.Reconcile(t.Context(), key)
 	require.NoError(t, err)
 	require.NoError(t, r.Get(t.Context(), key.NamespacedName, child))
@@ -533,7 +533,7 @@ func TestIndependentLPXRoleScalingAndReadiness(t *testing.T) {
 	t.Log("Keep a current deadline failure and observe the healthy sibling while the new queue waits")
 	setSchedulingFailedCondition(child, true)
 	require.NoError(t, r.Status().Update(t.Context(), child))
-	r.modelRegistry = &downloadOrderedLPXRegistry{ModelRegistry: registry, buildURL: url.URL{Scheme: "gs", Host: "bucket", Path: "/cold"}}
+	r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/cold"}}
 	require.NoError(t, r.Delete(t.Context(), agent))
 	result, err = r.Reconcile(t.Context(), key)
 	require.NoError(t, err)
@@ -610,8 +610,7 @@ func TestLPXExternalCyborgCapacityValidation(t *testing.T) {
 	firstWorker := &grovev1alpha1.PodClique{}
 	firstWorkerKey := client.ObjectKey{Namespace: pcs.Namespace, Name: lpxTestWorkloadByName(t, workloads, "lpx").ConductorCliqueName(0)}
 	require.NoError(t, r.Get(t.Context(), firstWorkerKey, firstWorker))
-	remote := &downloadOrderedLPXRegistry{ModelRegistry: registry, buildURL: url.URL{Scheme: "gs", Host: "bucket", Path: "/offline"}, downloaded: true}
-	r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: remote, err: map[string]error{"gs://bucket/offline": errors.New("offline")}}
+	r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/offline"}, err: map[string]error{"gs://bucket/offline": errors.New("offline")}}
 	_, err = r.Reconcile(t.Context(), key)
 	require.NoError(t, err)
 	exhaustDownload(t, r.downloads, "gs://bucket/offline")
@@ -871,7 +870,7 @@ func TestPipelineRequestDeadlineFailureMustPersistBeforeCleanup(t *testing.T) {
 	pending.Status = newTestPipelineRequest(child, pcs, pending.Name, time.Now().Add(-time.Hour), lpxv1alpha1.RequestPhasePending).Status
 	require.NoError(t, r.Update(ctx, pending))
 
-	r.modelRegistry = &downloadOrderedLPXRegistry{ModelRegistry: registry, buildURL: url.URL{Scheme: "gs", Host: "bucket", Path: "/pending"}, downloaded: true}
+	r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/pending"}, ready: map[string]bool{"gs://bucket/pending": true}}
 	t.Log("Reject the status write and forbid cleanup until the failure becomes durable")
 	statusErr := errors.New("status write unavailable")
 	failStatus := true
@@ -1103,7 +1102,7 @@ func TestLPXDownloadsBeforePublication(t *testing.T) {
 				}
 				require.Empty(t, observedRegistry.calls)
 			}
-			require.Zero(t, observedRegistry.acquireBuildCalls)
+			require.NotContains(t, observedRegistry.order, "snapshot")
 			pcs := &grovev1alpha1.PodCliqueSetList{}
 			requests := &lpxv1alpha1.LPUPipelineRequestList{}
 			require.NoError(t, r.List(t.Context(), pcs))
@@ -2169,8 +2168,7 @@ func TestLPXNativeScaleToZeroPreservesPodCliqueSetTemplate(t *testing.T) {
 	request.Finalizers = []string{"scheduling.lpu.nvidia.com/plan-protection"}
 	request.Status = newTestPipelineRequest(child, pcs, request.Name, time.Now(), lpxv1alpha1.RequestPhaseBound).Status
 	require.NoError(t, r.Update(ctx, request))
-	remote := &downloadOrderedLPXRegistry{ModelRegistry: registry, buildURL: url.URL{Scheme: "gs", Host: "bucket", Path: "/cold"}}
-	cold := &fakeModelDownloadRegistry{ModelRegistry: &snapshotFailureRegistry{ModelRegistry: remote, err: errors.New("manifest unavailable")}, err: map[string]error{"gs://bucket/cold": errors.New("offline")}}
+	cold := &fakeModelDownloadRegistry{buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/cold"}, ModelRegistry: &snapshotFailureRegistry{ModelRegistry: registry, err: errors.New("manifest unavailable")}, err: map[string]error{"gs://bucket/cold": errors.New("offline")}}
 	r.modelRegistry = cold
 	_, err = r.Reconcile(ctx, key)
 	require.NoError(t, err)
@@ -2249,7 +2247,7 @@ func TestExhaustedRefreshAllowsScaleIn(t *testing.T) {
 			dgd.GetComponentByName("lpx").Replicas = nil
 			registry := &fakeModelDownloadRegistry{ModelRegistry: base, ready: map[string]bool{artifact: true, checkpointTestKey: true}}
 			if artifact == modelDownloadTestBuildID {
-				registry.ModelRegistry = &downloadOrderedLPXRegistry{ModelRegistry: base, buildURL: url.URL{Scheme: "gs", Host: "bucket", Path: "/model/build"}, downloaded: true}
+				registry.buildURL = &url.URL{Scheme: "gs", Host: "bucket", Path: "/model/build"}
 			}
 			r := newLPXCheckpointTestReconciler(t, registry, child, dgd)
 			selected := resolveLPXTestWorkload(t, r, ctx, child, dgd)
@@ -3230,41 +3228,12 @@ func (r *snapshotFailureRegistry) AcquireBuild(context.Context, string) (*lpx.Bu
 	return nil, r.err
 }
 
-type downloadOrderedLPXRegistry struct {
-	lpx.ModelRegistry
-	buildURL   url.URL
-	downloaded bool
-	calls      []string
-}
-
-func (r *downloadOrderedLPXRegistry) AcquireBuild(
-	ctx context.Context,
-	buildID string,
-) (*lpx.Build, error) {
-	r.calls = append(r.calls, "snapshot")
-	if !r.downloaded {
-		return nil, errors.New("LPX snapshot acquired before Model Express download")
-	}
-	return r.ModelRegistry.AcquireBuild(ctx, buildID)
-}
-
-func (r *downloadOrderedLPXRegistry) BuildURL(string) (*url.URL, error) {
-	buildURL := r.buildURL
-	return &buildURL, nil
-}
-
-func (r *downloadOrderedLPXRegistry) EnsureDownloaded(context.Context, url.URL) (bool, error) {
-	r.calls = append(r.calls, "download")
-	r.downloaded = true
-	return true, nil
-}
-
 func TestSelectedLPXColdCacheDownloadsBeforeSnapshot(t *testing.T) {
 	t.Log("Build a selected LPX deployment backed by an initially cold Model Express cache")
 	child, dgd, baseRegistry := newLPXTestDGD(t, lpx.PipelineSingle)
-	registry := &downloadOrderedLPXRegistry{
-		ModelRegistry: baseRegistry,
-		buildURL: url.URL{
+	registry := &fakeModelDownloadRegistry{
+		ModelRegistry: baseRegistry, ready: map[string]bool{"gs://test-bucket/build-v2": true},
+		buildURL: &url.URL{
 			Scheme: lpx.BuildSchemeGCS,
 			Host:   "test-bucket",
 			Path:   "/build-v2",
@@ -3290,7 +3259,7 @@ func TestSelectedLPXColdCacheDownloadsBeforeSnapshot(t *testing.T) {
 	processDownloads(t, reconciler.downloads)
 	_, err = reconciler.Reconcile(t.Context(), request)
 	require.NoError(t, err)
-	require.Equal(t, []string{"download", "snapshot"}, registry.calls)
+	require.Equal(t, []string{"download", "snapshot"}, registry.order)
 	require.NoError(t, reconciler.Get(t.Context(), request.NamespacedName, child))
 	require.NotNil(t, child.Status.ModelDownload)
 	require.Equal(t, []string{registry.buildURL.String()}, child.Status.ModelDownload.Builds)
