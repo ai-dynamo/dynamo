@@ -388,13 +388,15 @@ func TestScalePodCliqueScalingGroup(t *testing.T) {
 func TestScalePodCliques(t *testing.T) {
 	conflict := errors.New("scale conflict")
 	for _, tc := range []struct {
-		name        string
-		replicas    int32
-		failOnWrite int
-		wantWrites  int
-		wantApplied int
+		name          string
+		replicas      int32
+		failOnWrite   int
+		wantWrites    int
+		wantApplied   int
+		scaleDownOnly bool
 	}{
 		{name: "converged", replicas: 1},
+		{name: "hold expansion during download", replicas: 3, scaleDownOnly: true},
 		{name: "scaled", replicas: 3, wantWrites: 2, wantApplied: 2},
 		{name: "scale failure", replicas: 3, failOnWrite: 1, wantWrites: 1},
 		{name: "partial scale failure", replicas: 3, failOnWrite: 2, wantWrites: 2, wantApplied: 1},
@@ -434,7 +436,7 @@ func TestScalePodCliques(t *testing.T) {
 			})
 
 			t.Log("Report successful writes, including partial progress, without mutating observations")
-			changed, err := scalePodCliques(t.Context(), cl, pcsg, pclqs, "worker", tc.replicas, false)
+			changed, err := scalePodCliques(t.Context(), cl, pcsg, pclqs, "worker", tc.replicas, tc.scaleDownOnly)
 			if tc.failOnWrite > 0 {
 				require.ErrorIs(t, err, conflict)
 			} else {

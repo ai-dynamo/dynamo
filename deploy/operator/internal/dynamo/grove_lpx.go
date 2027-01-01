@@ -109,9 +109,7 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 
 			clique := pclqs[name]
 			readiness := lpxCliqueReadiness(ctx, clique, name, *hash, isDraft)
-			if template.Annotations[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleCyborgWorker && clique != nil &&
-				clique.Labels[lpx.CyborgPlacementLabel] != lpx.CyborgPlacementPerFabricPod && conductor != nil &&
-				conductor.Replicas != nil && clique.Spec.Replicas != *conductor.Replicas {
+			if workerCountPending(clique, conductor) {
 				readiness.ready = false
 				readiness.reason = fmt.Sprintf("Waiting for %s to apply the requested worker count", name)
 			}
@@ -146,6 +144,13 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 		return pending(unreadyMessage)
 	}
 	return result(pcsgStatusReady(pcsg, replicas))
+}
+
+func workerCountPending(clique *grovev1alpha1.PodClique, conductor *v1beta1.ComponentRoleSpec) bool {
+	return conductor != nil && conductor.Replicas != nil && clique != nil &&
+		clique.Annotations[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleCyborgWorker &&
+		clique.Labels[lpx.CyborgPlacementLabel] != lpx.CyborgPlacementPerFabricPod &&
+		clique.Spec.Replicas != *conductor.Replicas
 }
 
 func lpxCliqueReadiness(ctx context.Context, pclq *grovev1alpha1.PodClique, name, hash string, draft bool) groveComponentReadiness {
