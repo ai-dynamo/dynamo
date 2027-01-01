@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Running the standalone indexer: the CLI-shaped config, the worker list parser, and the
@@ -21,6 +21,7 @@ use axum::http::header::HeaderName;
 
 pub struct IndexerConfig {
     pub block_size: Option<u32>,
+    pub hash_lookahead_tokens: Option<u32>,
     pub port: u16,
     pub threads: usize,
     pub workers: Option<String>,
@@ -159,7 +160,7 @@ async fn run_common(
         for (instance_id, dp_rank, endpoint) in parse_workers(workers_str)? {
             tracing::info!(instance_id, dp_rank, endpoint, "Registering initial worker");
             registry
-                .register(
+                .register_with_hash_lookahead(
                     instance_id,
                     endpoint,
                     dp_rank,
@@ -170,6 +171,7 @@ async fn run_common(
                     config.engine_owned_mm_identity,
                     config.mm_request_cache_scope,
                     config.idempotent_stores,
+                    config.hash_lookahead_tokens,
                 )
                 .await?;
         }

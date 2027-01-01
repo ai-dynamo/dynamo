@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -669,6 +669,34 @@ impl PrefillRouter {
             ))
             .build()
             .into())
+    }
+
+    pub fn request_trace_hash_geometry(&self, fallback: (usize, u32)) -> Option<(usize, u32)> {
+        let target = self.target.lock();
+        if target.is_none() {
+            return Some(fallback);
+        }
+        if self.lifecycle_state() != PrefillLifecycleState::Active {
+            return None;
+        }
+        if let Some(target_tx) = &self.target_tx
+            && let Some(WorkerSetTarget::Committed(target)) = target_tx.borrow().as_ref()
+        {
+            let block_size = match target.card.kv_cache_block_size {
+                0 => fallback.0,
+                block_size => block_size as usize,
+            };
+            return Some((
+                block_size,
+                target.card.runtime_config.hash_lookahead_tokens(),
+            ));
+        }
+        self.binding.load().as_ref().and_then(|binding| {
+            binding
+                .router
+                .kv_router_if_enabled()
+                .map(|router| (router.block_size() as usize, router.lookahead_tokens()))
+        })
     }
 
     pub fn conditional_disagg_enabled(&self) -> bool {

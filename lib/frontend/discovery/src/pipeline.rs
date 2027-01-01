@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! The routed pipeline of one WorkerSet: the chain from a request to the workers of one
@@ -68,6 +68,7 @@ pub struct PreprocessedRouting {
     backend_engine:
         ServiceEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutput>>>,
     prefill_router: Arc<PrefillRouter>,
+    local_hash_geometry: Option<(usize, u32)>,
     encoder_router: Arc<EncoderRouter>,
 }
 
@@ -267,6 +268,9 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
             )
         })
         .transpose()?;
+    let local_hash_geometry = chooser
+        .as_ref()
+        .map(|router| (router.block_size() as usize, router.lookahead_tokens()));
     let routing_host = Arc::new(
         RoutingHost::builder(router_client, router_mode)
             .kv_router(chooser)
@@ -286,6 +290,7 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
     Ok(PreprocessedRouting {
         backend_engine,
         prefill_router,
+        local_hash_geometry,
         encoder_router,
     })
 }
@@ -311,6 +316,14 @@ impl PreprocessedRouting {
                 Pin<Box<dyn AsyncEngineStream<Annotated<BackendOutput>>>>,
             >,
     {
+        let fallback = self.local_hash_geometry.unwrap_or((
+            card.kv_cache_block_size as usize,
+            card.runtime_config.hash_lookahead_tokens(),
+        ));
+        let prefill_router = self.prefill_router.clone();
+        preprocessor.set_request_trace_hash_geometry(Arc::new(move || {
+            prefill_router.request_trace_hash_geometry(fallback)
+        }))?;
         let frontend = SegmentSource::<SingleIn<Req>, ManyOut<Annotated<Resp>>>::new();
         let preprocessor_op = preprocessor.into_operator();
         let token_backend = Backend::from_tokenizer(tokenizer).into_operator();

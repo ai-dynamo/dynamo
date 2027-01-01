@@ -753,6 +753,12 @@ impl WorkerRegistry {
             }
         }
 
+        if let Some(registered) = self.partition_hash_lookahead(&key)
+            && registered != hash_lookahead_tokens.unwrap_or(0)
+        {
+            bail!("hash lookahead does not match the registered partition width {registered}");
+        }
+
         let indexer = self.index.claim(&registration, &key, block_size)?;
         let record = Arc::new(ListenerRecord::new(
             endpoint,
@@ -1119,6 +1125,19 @@ impl WorkerRegistry {
         key: &RoutingPartitionId,
     ) -> Option<Ref<'_, RoutingPartitionId, IndexerEntry>> {
         self.index.get_indexer(key)
+    }
+
+    pub(super) fn partition_hash_lookahead(&self, key: &RoutingPartitionId) -> Option<u32> {
+        self.workers.iter().find_map(|entry| {
+            if entry.key != *key {
+                return None;
+            }
+            entry
+                .listeners
+                .values()
+                .next()
+                .map(|record| record.hash_lookahead_tokens.unwrap_or(0))
+        })
     }
 
     pub fn get_or_create_indexer(&self, key: RoutingPartitionId, block_size: u32) -> Indexer {

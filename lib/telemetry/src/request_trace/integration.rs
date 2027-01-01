@@ -52,11 +52,18 @@ fn shared_replay_metrics(
     token_ids: &[dynamo_frontend_protocols::TokenIdType],
     trace_block_size: usize,
     hash_lookahead_tokens: u32,
+    request_id: &str,
 ) -> Option<Arc<RequestReplayMetrics>> {
     if trace_block_size == 0 {
         return None;
     }
-    super::replay_metrics(token_ids, trace_block_size, hash_lookahead_tokens).map(Arc::new)
+    super::replay_metrics(
+        token_ids,
+        trace_block_size,
+        hash_lookahead_tokens,
+        request_id,
+    )
+    .map(Arc::new)
 }
 
 pub fn build_request_end_trace_state(
@@ -130,6 +137,7 @@ fn build_request_end_trace_state_for_policy(
         &common_request.token_ids,
         trace_block_size,
         hash_lookahead_tokens,
+        request_id,
     ) {
         Some(metrics) => metrics,
         None => {
@@ -396,9 +404,9 @@ mod tests {
 
     #[test]
     fn replay_hashing_requires_block_size() {
-        assert!(shared_replay_metrics(&[1, 2, 3], 0, 0).is_none());
+        assert!(shared_replay_metrics(&[1, 2, 3], 0, 0, "first").is_none());
 
-        let replay = shared_replay_metrics(&[1, 2, 3], 2, 0).unwrap();
+        let replay = shared_replay_metrics(&[1, 2, 3], 2, 0, "first").unwrap();
         assert_eq!(replay.input_sequence_hashes.len(), 2);
     }
 
@@ -407,11 +415,11 @@ mod tests {
         let token_ids = (0..131_072_u32).collect::<Vec<_>>();
 
         let started = Instant::now();
-        let request_only = shared_replay_metrics(&token_ids, 64, 0).unwrap();
+        let request_only = shared_replay_metrics(&token_ids, 64, 0, "first").unwrap();
         let request_elapsed = started.elapsed();
 
         let started = Instant::now();
-        let repeated = shared_replay_metrics(&token_ids, 64, 0).unwrap();
+        let repeated = shared_replay_metrics(&token_ids, 64, 0, "first").unwrap();
         let repeated_elapsed = started.elapsed();
 
         eprintln!(

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use dynamo_kv_router::config::KvRouterConfig;
@@ -1373,6 +1373,9 @@ mod tests {
         let target = |generation, block_size, admitted_ids| {
             let mut selected = card(Some(RouterConfig::new(RouterMode::KV, kv_config.clone())));
             selected.kv_cache_block_size = block_size;
+            selected
+                .runtime_config
+                .set_hash_lookahead_tokens(generation as u32);
             WorkerSetTarget::Committed(CommittedWorkerSetTarget {
                 endpoint: endpoint.clone(),
                 group: endpoint.id().to_string(),
@@ -1422,9 +1425,11 @@ mod tests {
             drt.child_token(),
             None,
         );
+        assert_eq!(router.request_trace_hash_geometry((16, 3)), Some((16, 3)));
         let (admissions, admitted_ids) = watch::channel(vec![ids[0]]);
         router.set_target(Some(target(1, 64, admitted_ids)));
         await_activation(&router, 0).await;
+        assert_eq!(router.request_trace_hash_geometry((16, 3)), Some((64, 1)));
         let classifier_runtime = |binding: &PrefillBinding| {
             assert!(binding.owns_request_classifier);
             binding
@@ -1532,6 +1537,7 @@ mod tests {
         );
         let (_successor_admissions, successor_ids) = watch::channel(vec![ids[2]]);
         router.set_target(Some(target(2, 32, successor_ids)));
+        assert_eq!(router.request_trace_hash_geometry((16, 3)), None);
         assert_eq!(
             router.available_worker_ids_for(&group_id, &endpoint.id()),
             Some(HashSet::new())
@@ -1542,6 +1548,7 @@ mod tests {
                 .is_none()
         );
         await_activation(&router, 2).await;
+        assert_eq!(router.request_trace_hash_geometry((16, 3)), Some((32, 2)));
         assert_eq!(
             router.available_worker_ids_for(&group_id, &endpoint.id()),
             Some(HashSet::from([ids[2]]))

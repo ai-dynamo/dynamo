@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! HTTP-level integration tests for the standalone KV indexer.
@@ -478,6 +478,76 @@ async fn query_leaves_the_final_tokens_block_out_for_a_hybrid_worker() {
 
     cancel.cancel();
     task.await.expect("server task join");
+}
+
+#[tokio::test]
+async fn query_uses_the_registered_hash_lookahead() {
+    for lookahead in [0, 3] {
+        let root_cancel = CancellationToken::new();
+        let registry = Arc::new(WorkerRegistry::new_with_cancel_token(
+            1,
+            root_cancel.clone(),
+        ));
+        registry.signal_ready();
+        let (base_url, cancel, task) = spawn_indexer_http(make_app_state(registry.clone())).await;
+        let client = reqwest::Client::new();
+        let registration = json!({
+            "instance_id": 7, "endpoint": reserve_zmq_endpoint(),
+            "model_name": "model", "block_size": 4,
+            "hash_lookahead_tokens": lookahead,
+        });
+        let response = client
+            .post(format!("{base_url}/register"))
+            .json(&registration)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CREATED);
+        let mut mismatched = registration.clone();
+        mismatched["instance_id"] = json!(8);
+        mismatched["hash_lookahead_tokens"] = json!(lookahead + 1);
+        let response = client
+            .post(format!("{base_url}/register"))
+            .json(&mismatched)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+        let tokens = (1..=13).collect::<Vec<u32>>();
+        let hashes = compute_block_hash_for_seq(
+            &tokens,
+            4,
+            BlockHashOptions {
+                lookahead_tokens: Some(lookahead),
+                ..Default::default()
+            },
+        )
+        .iter()
+        .map(|hash| hash.0)
+        .collect::<Vec<_>>();
+        add_group_events(
+            &registry,
+            "model",
+            "default",
+            4,
+            vec![store_event(7, 0, 1, &[], &hashes, StorageTier::Device)],
+        )
+        .await;
+        for _ in 0..2 {
+            let response = client
+                .post(format!("{base_url}/query"))
+                .json(&json!({"token_ids": tokens, "model_name": "model"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["scores"]["7"]["0"], (hashes.len() * 4) as u64);
+        }
+        root_cancel.cancel();
+        cancel.cancel();
+        task.await.unwrap();
+    }
 }
 
 /// `/query_by_hash` cannot apply a cache salt after token hashes have already been produced.

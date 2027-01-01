@@ -263,7 +263,6 @@ impl LlmRegistration {
                 max_gpu_lora_count,
                 data_parallel_size,
                 data_parallel_start_rank,
-                // `enable_eagle` is the older way to write one lookahead token.
                 hash_lookahead_tokens: hash_lookahead_tokens.unwrap_or(u32::from(enable_eagle)),
                 bootstrap_host,
                 bootstrap_port,

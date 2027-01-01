@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Command-line arguments for the SGLang sidecar.
@@ -90,7 +90,7 @@ mod tests {
     use std::path::Path;
     use std::time::Duration;
 
-    use clap::Parser;
+    use clap::{CommandFactory, FromArgMatches, Parser};
     use dynamo_backend_common::structural_tag::StructuralTagFlag;
 
     use super::*;
@@ -211,9 +211,14 @@ mod tests {
 
     #[test]
     fn structural_tags_are_left_to_the_engine_when_the_flag_is_absent() {
-        let options = Args::try_parse_from(["sidecar", "--grpc-endpoint", "worker.example:30001"])
-            .unwrap()
-            .engine_options();
+        let matches = Args::command()
+            .mut_arg("dyn_structural_tag", |arg| arg.env(None))
+            .mut_arg("bootstrap_host", |arg| arg.env(None))
+            .mut_arg("encoder_model_path", |arg| arg.env(None))
+            .mut_arg("native_http_max_event_bytes", |arg| arg.env(None))
+            .try_get_matches_from(["sidecar", "--grpc-endpoint", "worker.example:30001"])
+            .unwrap();
+        let options = Args::from_arg_matches(&matches).unwrap().engine_options();
         assert_eq!(options.structural_tag, None);
         assert_eq!(options.bootstrap_host, None);
         assert_eq!(options.encoder.model_path, None);

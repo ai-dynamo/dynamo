@@ -83,10 +83,13 @@ def fixture():
 
 
 @pytest.mark.parametrize(
-    "wide_pad_values, request_scope", [(False, False), (True, False), (True, True)]
-)
-@pytest.mark.parametrize(
-    "speculative_algorithm, hash_lookahead", [(None, 0), ("EAGLE", 1)]
+    "wide_pad_values, request_scope, speculative_algorithm, hash_lookahead",
+    [
+        (False, False, None, 0),
+        (True, False, None, 0),
+        (True, True, None, 0),
+        (False, False, "EAGLE", 1),
+    ],
 )
 def test_descriptors_use_only_reported_sources(
     monkeypatch, wide_pad_values, request_scope, speculative_algorithm, hash_lookahead

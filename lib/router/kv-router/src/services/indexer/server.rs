@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
@@ -94,6 +94,7 @@ struct RegisterRequest {
     _tenant_id: String,
     block_size: u32,
     dp_rank: Option<u32>,
+    hash_lookahead_tokens: Option<u32>,
     replay_endpoint: Option<String>,
     /// The source derives multimodal pad values from engine identities (SGLang
     /// after sgl-project/sglang#43043): exclude every event token at or above
@@ -185,7 +186,7 @@ async fn register(
 
     let resp = match state
         .registry
-        .register(
+        .register_with_hash_lookahead(
             req.instance_id,
             req.endpoint,
             req.dp_rank.unwrap_or(0),
@@ -196,6 +197,7 @@ async fn register(
             req.engine_owned_mm_identity,
             req.mm_request_cache_scope,
             req.idempotent_stores,
+            req.hash_lookahead_tokens,
         )
         .await
     {
@@ -356,12 +358,14 @@ async fn query(State(state): State<Arc<AppState>>, Json(req): Json<QueryRequest>
     let indexer = ie.indexer.clone();
     drop(ie);
 
+    let hash_lookahead_tokens = state.registry.partition_hash_lookahead(&key).unwrap_or(0);
     let block_hashes = compute_block_hash_for_seq(
         &req.token_ids,
         block_size,
         BlockHashOptions {
             lora_name: req.lora_name.as_deref(),
             cache_namespace: req.cache_salt.as_deref(),
+            lookahead_tokens: Some(hash_lookahead_tokens),
             ..Default::default()
         },
     );

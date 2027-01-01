@@ -306,6 +306,10 @@ struct KvIndexerCli {
     #[arg(long)]
     idempotent_stores: bool,
 
+    /// Hash lookahead used by initial workers registered via --workers
+    #[arg(long)]
+    hash_lookahead_tokens: Option<u32>,
+
     /// Legacy compatibility input; accepted but ignored
     #[arg(long = "tenant-id", default_value = "default", hide = true)]
     _tenant_id: String,
@@ -350,6 +354,7 @@ where
         let rt = tokio::runtime::Runtime::new()?;
         rt.block_on(indexer::run_server(IndexerConfig {
             block_size: cli.block_size,
+            hash_lookahead_tokens: cli.hash_lookahead_tokens,
             port: cli.port,
             threads: cli.threads,
             workers: cli.workers,

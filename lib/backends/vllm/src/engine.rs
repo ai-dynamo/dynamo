@@ -53,7 +53,6 @@ pub struct VllmEngine {
     /// vLLM's reasoning parser decides when Dynamo's tool grammars apply, so
     /// they exclude the reasoning phase; set by `from_discovered`.
     engine_gates_reasoning: bool,
-    /// [`VllmEngineOptions::hash_lookahead_tokens`]; set by `from_discovered`.
     hash_lookahead_tokens: Option<u32>,
     /// Whether the worker routes on KV, as in its `WorkerConfig`; set by `from_discovered`.
     kv_routing: bool,

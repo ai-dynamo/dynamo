@@ -89,7 +89,7 @@ impl ListenerSnapshot {
     fn matches(&self, record: &ListenerRecord) -> bool {
         self.endpoint == record.endpoint
             && self.block_size == record.block_size
-            && self.hash_lookahead_tokens == record.hash_lookahead_tokens
+            && self.hash_lookahead_tokens.unwrap_or(0) == record.hash_lookahead_tokens.unwrap_or(0)
             && self.engine_owned_mm_identity == record.engine_owned_mm_identity
             && self.mm_request_cache_scope == record.mm_request_cache_scope
             && self.idempotent_stores == record.idempotent_stores
@@ -135,7 +135,10 @@ impl WorkerRegistry {
             .as_ref()
             .filter(|snapshot| snapshot.matches(record))
         {
-            let state = snapshot.decode()?;
+            let mut state = snapshot.decode()?;
+            state.normalizer = state
+                .normalizer
+                .with_hash_lookahead_tokens(record.hash_lookahead_tokens);
             let routing_ids = state.normalizer.uses_routing_block_ids();
             record
                 .checkpoint_block_ids
@@ -331,13 +334,13 @@ impl WorkerRegistry {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http"))]
 mod tests {
     use super::*;
     use dynamo_kv_events::zmq_wire::{RawKvEvent, ZmqEventFilterReason};
 
-    #[test]
-    fn live_and_restored_listeners_filter_the_registered_lookahead() {
+    #[tokio::test]
+    async fn live_and_restored_listeners_filter_the_registered_lookahead() {
         let worker = WorkerWithDpRank::new(7, 0);
         let plain = || -> RawKvEvent {
             serde_json::from_value(serde_json::json!({
@@ -346,26 +349,44 @@ mod tests {
             }))
             .unwrap()
         };
-        let mut live = ListenerIngestState::new(2, false, false, Some(1));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let registry = WorkerRegistry::new_with_cancel_token(1, cancel.clone());
+        registry
+            .register_with_hash_lookahead(
+                7,
+                "tcp://127.0.0.1:5557".into(),
+                0,
+                "model".into(),
+                "default".into(),
+                2,
+                None,
+                false,
+                false,
+                false,
+                Some(1),
+            )
+            .await
+            .unwrap();
+        let record = registry.record_for_test(7, 0).unwrap();
         assert_eq!(
-            live.normalizer
+            record
+                .ingest
+                .lock()
+                .await
+                .normalizer
                 .preprocess_with_reason(plain(), worker)
                 .err(),
             Some(ZmqEventFilterReason::LookaheadMismatch)
         );
-        let snapshot = ListenerSnapshot {
+        let snapshot = ListenerCheckpoint {
             worker_id: 7,
             dp_rank: 0,
-            endpoint: "tcp://127.0.0.1:5557".into(),
-            block_size: 2,
-            hash_lookahead_tokens: Some(1),
-            engine_owned_mm_identity: false,
-            mm_request_cache_scope: false,
-            idempotent_stores: false,
+            record,
             watermark: 0,
-            normalizer: live.normalizer.snapshot().unwrap(),
-            dedup: rmp_serde::to_vec_named(&live.dedup).unwrap(),
-        };
+            state: ListenerIngestState::new(2, false, false, Some(1)),
+        }
+        .encode()
+        .unwrap();
         let bytes = rmp_serde::to_vec_named(&snapshot).unwrap();
         let restored: ListenerSnapshot = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(
@@ -377,5 +398,74 @@ mod tests {
                 .err(),
             Some(ZmqEventFilterReason::LookaheadMismatch)
         );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn legacy_zero_lookahead_checkpoint_keeps_the_cursor_and_validates_events() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let registry = WorkerRegistry::new_with_cancel_token(1, cancel.clone());
+        registry
+            .register_with_hash_lookahead(
+                7,
+                "tcp://127.0.0.1:5557".into(),
+                0,
+                "model".into(),
+                "default".into(),
+                2,
+                None,
+                false,
+                false,
+                false,
+                Some(0),
+            )
+            .await
+            .unwrap();
+        let record = registry.record_for_test(7, 0).unwrap();
+        let snapshot = ListenerCheckpoint {
+            worker_id: 7,
+            dp_rank: 0,
+            record: record.clone(),
+            watermark: 42,
+            state: ListenerIngestState::new(2, false, false, None),
+        }
+        .encode()
+        .unwrap();
+        let mut legacy = serde_json::to_value(&snapshot).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("hash_lookahead_tokens");
+        let legacy: ListenerSnapshot = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.matches(&record));
+        let mut mismatch = legacy.clone();
+        mismatch.hash_lookahead_tokens = Some(1);
+        assert!(!mismatch.matches(&record));
+        let key = RoutingPartitionId::new("model", "default");
+        registry
+            .recovered
+            .lock()
+            .insert((key.clone(), WorkerWithDpRank::new(7, 0)), Arc::new(legacy));
+        registry
+            .restore_listener(&key, 7, 0, &record)
+            .await
+            .unwrap();
+        assert_eq!(record.watermark.load(Ordering::Acquire), 42);
+        let wide = serde_json::from_value(serde_json::json!({
+            "type": "BlockStored", "block_hashes": [11], "parent_block_hash": null,
+            "token_ids": [10, 11], "block_size": 2, "lookahead_token_ids": [[12]],
+        }))
+        .unwrap();
+        assert_eq!(
+            record
+                .ingest
+                .lock()
+                .await
+                .normalizer
+                .preprocess_with_reason(wide, WorkerWithDpRank::new(7, 0),)
+                .err(),
+            Some(ZmqEventFilterReason::LookaheadMismatch),
+        );
+        cancel.cancel();
     }
 }

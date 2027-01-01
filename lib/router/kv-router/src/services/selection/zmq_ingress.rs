@@ -114,7 +114,8 @@ impl KvEventIngress for ZmqDirectIngress {
                     && ranks.contains(&rank)
                     && old_endpoints.get(&rank) == endpoints.get(&rank)
                     && previous.replay_endpoint == record.replay_endpoint
-                    && previous.lookahead_tokens == record.lookahead_tokens
+                    && previous.lookahead_tokens.unwrap_or(0)
+                        == record.lookahead_tokens.unwrap_or(0)
                     && previous.engine_owned_mm_identity.unwrap_or(false)
                         == record.engine_owned_mm_identity.unwrap_or(false)
                     && previous.mm_request_cache_scope.unwrap_or(false)
