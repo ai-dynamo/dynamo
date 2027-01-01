@@ -836,9 +836,9 @@ mod tests {
 
     use super::LocalKvIndexer;
     use crate::prelude::{
-        ExternalSequenceBlockHash, KvCacheEvent, KvCacheEventData, KvCacheStoreData,
-        KvCacheStoredBlockData, LocalBlockHash, ResetScope, ResidencyDomain, ResidencyProjection,
-        RouterEvent, StorageTier, WorkerWithDpRank,
+        ExternalSequenceBlockHash, KvCacheEvent, KvCacheEventData, KvCacheRemoveData,
+        KvCacheStoreData, KvCacheStoredBlockData, LocalBlockHash, ResetScope, ResidencyDomain,
+        ResidencyProjection, RouterEvent, StorageTier, WorkerWithDpRank,
     };
     use crate::{
         KvIndexerInterface, KvIndexerMetrics, LowerTierContinuation, WorkerKvQueryResponse,
