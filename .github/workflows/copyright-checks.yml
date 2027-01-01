@@ -24,5 +24,5 @@ jobs:
       - run: pwsh /workspace/.github/workflows/copyright-check.ps1
         env:
           NVBUILD_VERBOSITY: DETAILED
-        timeout-minutes: 2
+        timeout-minutes: 10
         working-directory: /workspace

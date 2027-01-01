@@ -53,7 +53,7 @@ impl RequestTraceHashGeometry {
 enum ReplayCapture {
     Fixed(Arc<RequestReplayMetrics>),
     Routed {
-        token_ids: Vec<dynamo_frontend_protocols::TokenIdType>,
+        token_ids: Arc<Vec<dynamo_frontend_protocols::TokenIdType>>,
         geometry: Arc<RequestTraceHashGeometry>,
     },
 }
@@ -494,7 +494,7 @@ mod tests {
             true,
         )
         .expect("capture survives a pending prefill target");
-        request.token_ids.push(99);
+        Arc::make_mut(&mut request.token_ids).push(99);
         geometry.set((2, 1));
         tracker.record_finish();
         state.emit();
