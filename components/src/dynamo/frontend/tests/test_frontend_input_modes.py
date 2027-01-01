@@ -30,48 +30,25 @@ def clear_input_mode_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "DYN_PREPROCESS_WORKERS",
         "DYN_TOOL_CALL_PARSER",
         "DYN_REASONING_PARSER",
-        "DYN_ENABLE_ANTHROPIC_API",
     ):
         monkeypatch.delenv(name, raising=False)
 
 
 @pytest.mark.parametrize(
-    ("argv", "env_value", "deprecated_name"),
-    [
-        (["--enable-anthropic-api"], None, "--enable-anthropic-api"),
-        (["--no-enable-anthropic-api"], None, "--no-enable-anthropic-api"),
-        ([], "0", "DYN_ENABLE_ANTHROPIC_API"),
-    ],
+    "flag", ["--enable-anthropic-api", "--no-enable-anthropic-api"]
 )
-def test_anthropic_enablement_options_warn_once(
+def test_removed_anthropic_enablement_flags_are_rejected(
     monkeypatch: pytest.MonkeyPatch,
-    argv: list[str],
-    env_value: str | None,
-    deprecated_name: str,
+    caplog: pytest.LogCaptureFixture,
+    flag: str,
 ) -> None:
-    monkeypatch.setattr(sys, "argv", ["dynamo.frontend", *argv])
-    if env_value is not None:
-        monkeypatch.setenv("DYN_ENABLE_ANTHROPIC_API", env_value)
-
-    with pytest.warns(
-        FutureWarning,
-        match=rf"{deprecated_name} is deprecated.*v1\.9.*/v1/messages is on by default",
-    ) as warnings:
-        parse_args()
-
-    assert len(warnings) == 1
-
-
-def test_anthropic_enablement_flag_is_hidden(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setattr(sys, "argv", ["dynamo.frontend", "--help"])
+    monkeypatch.setattr(sys, "argv", ["dynamo.frontend", flag])
 
     with pytest.raises(SystemExit) as exc:
         parse_args()
 
-    assert exc.value.code == 0
-    assert "enable-anthropic-api" not in capsys.readouterr().out
+    assert exc.value.code == 1
+    assert f"Unknown arguments specified: ['{flag}']" in caplog.text
 
 
 @pytest.mark.parametrize("mode", ["--interactive", "--kserve-grpc-server"])

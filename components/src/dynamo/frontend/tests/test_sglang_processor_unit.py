@@ -28,6 +28,7 @@ from _routed_engine_fakes import reported_tokens as _reported_tokens
 from _thinking_parity import RESOLVED_DISABLED, RESOLVED_ENABLED, THINKING_PARITY_CASES
 from _tool_guidance_parity import (
     TOOL_GUIDANCE_PARITY_CASES,
+    ToolChoice,
     assistant_response_format,
     classify_guidance_source,
     parity_tool,
@@ -3100,6 +3101,61 @@ class TestBuildToolCallGuidedDecoding:  # FRONTEND.3 — guided-decoding setup f
         assert isinstance(guided, dict)
         assert "json" in guided
 
+    @staticmethod
+    def _function_tool(name, parameters):
+        return {
+            "type": "function",
+            "function": {"name": name, "parameters": parameters},
+        }
+
+    @pytest.mark.parametrize("choice", ["required", "named"])
+    def test_forced_tool_choice_preserves_local_references(
+        self, choice: ToolChoice
+    ) -> None:
+        parameters = {
+            "type": "object",
+            "properties": {"value": {"$ref": "#/definitions/value"}},
+            "definitions": {"value": {"type": "string", "enum": ["a", "b"]}},
+        }
+        raw_tools = [self._function_tool("get_weather", parameters)]
+        tools = convert_tools(raw_tools)
+
+        guided = build_tool_call_guided_decoding(
+            {
+                "tool_choice": tool_choice_value(choice),
+                "tools": raw_tools,
+                "parallel_tool_calls": False,
+            },
+            tool_call_parser_name=None,
+            sglang_tools=tools,
+        )
+
+        assert guided is not None
+        schema = guided["json"]
+        assert schema["maxItems"] == 1
+        xgr.Grammar.from_json_schema(json.dumps(schema))
+        entry = schema["items"]["anyOf"][0]
+        assert entry["properties"]["parameters"] == {"$ref": "#/$defs/tool_0"}
+        assert schema["$defs"]["tool_0"]["properties"]["value"]["$ref"] == (
+            "#/$defs/tool_0/definitions/value"
+        )
+        assert tools[0].function.parameters == parameters
+
+    @pytest.mark.parametrize("choice", ["required", "named"])
+    def test_forced_tool_choice_rejects_non_object_defs(
+        self, choice: ToolChoice
+    ) -> None:
+        raw_tools = [
+            self._function_tool("get_weather", {"type": "object", "$defs": []})
+        ]
+
+        with pytest.raises(InvalidArgument, match=r"tool 'get_weather' must be an"):
+            build_tool_call_guided_decoding(
+                {"tool_choice": tool_choice_value(choice), "tools": raw_tools},
+                tool_call_parser_name=None,
+                sglang_tools=convert_tools(raw_tools),
+            )
+
     def test_named_closed_zero_arg_tool_uses_exact_regex_guidance(self):
         tools = convert_tools(
             [
@@ -3145,42 +3201,65 @@ class TestBuildToolCallGuidedDecoding:  # FRONTEND.3 — guided-decoding setup f
 
         assert guided == {"regex": r"\{\}"}
 
-    def test_required_tool_choice_supports_older_sglang_constraint_signature(
-        self, monkeypatch
-    ):
-        tools = convert_tools(
-            [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "get_weather",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"city": {"type": "string"}},
-                        },
-                    },
-                }
-            ]
+    def test_named_tool_choice_rejects_missing_function(self) -> None:
+        with pytest.raises(InvalidArgument, match="missing"):
+            build_tool_call_guided_decoding(
+                {"tool_choice": {"type": "function", "function": {"name": "missing"}}},
+                tool_call_parser_name=None,
+                sglang_tools=convert_tools([self._function_tool("lookup", {})]),
+            )
+
+    @pytest.mark.filterwarnings(
+        "ignore:max_rollback_tokens is deprecated.*:DeprecationWarning"
+    )
+    @pytest.mark.parametrize("empty_first", [False, True])
+    def test_named_tool_choice_uses_first_matching_schema(
+        self,
+        empty_first: bool,
+        tool_grammar_backend: XGrammarGrammarBackend,
+    ) -> None:
+        parameters = {
+            "type": "object",
+            "properties": {"city": {"$ref": "#/$defs/City"}},
+            "required": ["city"],
+            "$defs": {"City": {"type": "string"}},
+        }
+        empty = self._function_tool(
+            "lookup", {"type": "object", "additionalProperties": False}
         )
-
-        def old_get_json_schema_constraint(sglang_tools, tool_choice):
-            assert sglang_tools == tools
-            assert tool_choice == "required"
-            return {"type": "array", "items": {"type": "object"}}
-
-        monkeypatch.setattr(
-            sglang_prepost_module,
-            "get_json_schema_constraint",
-            old_get_json_schema_constraint,
-        )
-
+        city = self._function_tool("lookup", parameters)
+        raw_tools = [
+            self._function_tool("other", {"$defs": []}),
+            *([empty, city] if empty_first else [city, empty]),
+        ]
+        request = {
+            "tools": raw_tools,
+            "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+        }
+        original = copy.deepcopy(request)
         guided = build_tool_call_guided_decoding(
-            {"tool_choice": "required", "parallel_tool_calls": False},
+            request,
             tool_call_parser_name=None,
-            sglang_tools=tools,
+            sglang_tools=convert_tools(raw_tools),
         )
 
-        assert guided == {"json": {"type": "array", "items": {"type": "object"}}}
+        assert request == original
+        assert sglang_prepost_module.named_closed_zero_arg_tool(request) == (
+            "lookup" if empty_first else None
+        )
+        if empty_first:
+            assert guided == {"regex": r"\{\}"}
+            return
+
+        assert guided is not None
+        schema = guided["json"]
+        assert "maxItems" not in schema
+        grammar = tool_grammar_backend.dispatch_json(json.dumps(schema))
+        assert isinstance(grammar, XGrammarGrammar)
+        call = '[{"name":"lookup","parameters":{"city":"Boston"}}]'
+        assert grammar.copy().matcher.accept_string(call)
+        assert not grammar.copy().matcher.accept_string(call.replace('"Boston"', "1"))
+        assert not grammar.copy().matcher.accept_string(call.replace("lookup", "other"))
 
     def test_auto_tool_choice_supports_older_structure_constraint_signature(
         self, monkeypatch
