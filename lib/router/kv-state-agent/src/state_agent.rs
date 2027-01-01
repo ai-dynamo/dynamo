@@ -126,11 +126,14 @@ impl KvStateAgentVllmSource {
             .with_mm_request_cache_scope(self.mm_request_cache_scope)
     }
 
-    /// The normalizer of the framework (worker-owned) stream, the only one
-    /// that may carry sub-block tails.
-    fn framework_normalizer(&self, kv_block_size: u32) -> ZmqEventNormalizer {
-        self.normalizer(kv_block_size)
-            .with_partial_tails(self.partial_tails)
+    /// The framework (worker-owned) and KVCR normalizers. Only the framework
+    /// stream may carry sub-block tails.
+    fn normalizers(&self, kv_block_size: u32) -> (ZmqEventNormalizer, ZmqEventNormalizer) {
+        (
+            self.normalizer(kv_block_size)
+                .with_partial_tails(self.partial_tails),
+            self.normalizer(kv_block_size),
+        )
     }
 }
 
@@ -671,6 +674,9 @@ impl<P: RouterEventBatchSink + 'static> Coordinator<P> {
                 self.identity.cache_owner_id,
                 placement_event.placement.tier,
                 placement_event.placement.kv_cache_group,
+                // A tail chained under a full block must not merge into it:
+                // the merged event would carry the full block's untagged placement.
+                placement_event.placement.partial_tail_unit,
             );
             coalesced.extend(coalescer.push(key, placement_event).into_iter().flatten());
         }
@@ -1712,8 +1718,7 @@ async fn run_vllm_listener(task: VllmListenerTask<'_>) -> Result<()> {
         status,
         cancel,
     } = task;
-    let mut framework_normalizer = source.framework_normalizer(kv_block_size);
-    let mut cache_owner_normalizer = source.normalizer(kv_block_size);
+    let (mut framework_normalizer, mut cache_owner_normalizer) = source.normalizers(kv_block_size);
     loop {
         if !status
             .load()
@@ -2119,11 +2124,13 @@ mod tests {
         }
     }
 
-    /// With the source's opt-in, a framework store of half a block is
-    /// published as a tagged tail. A KVCR store of that size still withdraws
-    /// the cache owner, because the router keeps worker-owned tails only.
-    #[test]
-    fn framework_tails_are_published_only_when_the_source_opts_in() {
+    /// With the source's opt-in, a framework store of half a block chained
+    /// under a full block in the same batch is published as its own tagged
+    /// tail, not coalesced into the full block's untagged store. A KVCR store
+    /// of that size still withdraws the cache owner, because the router keeps
+    /// worker-owned tails only.
+    #[tokio::test]
+    async fn framework_tails_are_published_only_when_the_source_opts_in() {
         let worker = WorkerWithDpRank::new(17, 0);
         for partial_tails in [false, true] {
             let source = KvStateAgentVllmSource {
@@ -2136,34 +2143,111 @@ mod tests {
                 partial_tails,
                 ingress_protocol: KvStateIngressProtocol::VllmResidencyV1,
             };
+            let mut full = raw_store(None, None, 101);
+            if let RawKvEvent::BlockStored {
+                token_ids,
+                block_size,
+                ..
+            } = &mut full
+            {
+                *token_ids = (10..18).collect();
+                *block_size = 8;
+            }
+            let mut tail = raw_store(None, None, 102);
+            if let RawKvEvent::BlockStored {
+                parent_block_hash, ..
+            } = &mut tail
+            {
+                *parent_block_hash = Some(BlockHashValue::Unsigned(101));
+            }
+            let (mut framework, mut cache_owner) = source.normalizers(8);
             let normalized = normalize_raw_batch(
-                vec![
-                    raw_store(None, None, 101),
-                    raw_store(Some("CPU"), Some("kvcr"), 102),
-                ],
+                vec![full, tail, raw_store(Some("CPU"), Some("kvcr"), 103)],
                 worker,
                 8,
                 source.ingress_protocol,
-                &mut source.framework_normalizer(8),
-                &mut source.normalizer(8),
+                &mut framework,
+                &mut cache_owner,
             );
             assert_eq!(
                 normalized.cache_owner_fault,
                 Some("KVCR block size is incompatible")
             );
-            let tails: Vec<_> = normalized
+
+            let identity = KvStateAgentIdentity {
+                cache_owner_id: cache_owner_id(),
+                publisher_id: 41,
+                protocol_version: KvStateProtocolVersion::V2,
+            };
+            let status = Arc::new(KvStateAgentStatusCell::new(KvStateAgentStatus {
+                identity: identity.clone(),
+                attachment: None,
+                cache_owner_ready: true,
+                outbound_cursor: 0,
+            }));
+            let (_control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE_CAPACITY);
+            let (_ingress_tx, ingress_rx) = mpsc::unbounded_channel();
+            let sink = RecordingSink::default();
+            let mut coordinator = Coordinator {
+                publisher: sink.clone(),
+                local_indexer: Arc::new(LocalKvIndexer::new(
+                    CancellationToken::new(),
+                    8,
+                    Arc::new(KvIndexerMetrics::new_unregistered()),
+                    32,
+                )),
+                identity,
+                slot_dp_rank: 0,
+                process_local_inventory: false,
+                status,
+                withdrawal_tx: mpsc::unbounded_channel().0,
+                control_rx,
+                ingress_rx,
+                attachment: None,
+                ingress_generation: None,
+                next_outbound_id: 1,
+                next_attachment_generation: 1,
+                source_cursor: SourceCursorState::default(),
+                dedup: EventDedupFilter::new(),
+                worker_domain_failed: false,
+                cache_owner_domain_failed: false,
+                source_failed: false,
+            };
+            let mut attachment = test_attachment(worker, "tcp://framework");
+            coordinator.attach(&mut attachment).await.unwrap();
+            coordinator
+                .handle_ingress(IngressBatch {
+                    generation: attachment.generation,
+                    source_cursor: 1,
+                    chunk_index: 0,
+                    final_chunk: true,
+                    events: normalized.events,
+                    source_fault: normalized.source_fault,
+                    cache_owner_fault: normalized.cache_owner_fault,
+                })
+                .await
+                .unwrap();
+
+            let stores: Vec<_> = sink
                 .events
+                .lock()
+                .unwrap()
                 .iter()
-                .filter_map(|event| event.placement.partial_tail_unit)
+                .filter_map(|event| match &event.event.data {
+                    KvCacheEventData::Stored(data) => Some((
+                        data.blocks
+                            .iter()
+                            .map(|block| block.block_hash.0)
+                            .collect::<Vec<_>>(),
+                        event.partial_tail_unit.map(std::num::NonZeroU32::get),
+                    )),
+                    _ => None,
+                })
                 .collect();
             if partial_tails {
-                assert_eq!(tails, [std::num::NonZeroU32::new(4).unwrap()]);
-                assert_eq!(
-                    normalized.events[0].placement.residency_domain,
-                    ResidencyDomain::Worker
-                );
+                assert_eq!(stores, [(vec![101], None), (vec![102], Some(4))]);
             } else {
-                assert!(tails.is_empty());
+                assert_eq!(stores, [(vec![101], None)]);
             }
         }
     }
