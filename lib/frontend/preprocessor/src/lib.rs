@@ -6199,13 +6199,14 @@ impl OpenAIPreprocessor {
             uses_tool_call_structural_tag,
         )?;
         let tool_processing_route = self.tool_processing_route(request, &guided_tool_constraint)?;
-        // Standalone callers do not have the final tool grammar. Only an explicit
-        // answer format outside a tool envelope can establish bare JSON here.
-        let json =
-            matches!(
+        // Without the final guide, automatic tools can still emit a native
+        // envelope. Only bypass their parser when preprocessing proves JSON.
+        let json = !Self::tool_call_parsing_enabled(request)
+            && matches!(
                 guided_tool_constraint,
                 dynamo_frontend_protocols::openai::GuidedToolConstraint::None
-            ) && Self::has_json_answer(request, Self::has_structured_response_format(request));
+            )
+            && Self::has_json_answer(request, Self::has_structured_response_format(request));
         self.postprocessor_parsing_stream_with_constraint(
             stream,
             request,
