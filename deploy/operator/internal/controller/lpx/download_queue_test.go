@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -59,8 +60,8 @@ func TestSharedDownload(t *testing.T) {
 		first, second := newModelDownloadDGD(), newModelDownloadDGD()
 		first.Namespace, first.Name, first.UID = "a", "graph", "first"
 		second.Namespace, second.Name, second.UID = "b", "graph", "second"
-		calls := 0
-		run := func(context.Context) (bool, error) { calls++; return false, errors.New("offline") }
+		var calls atomic.Int32
+		run := func(context.Context) (bool, error) { calls.Add(1); return false, errors.New("offline") }
 		q.ensure(first, "build", run)
 		q.ensure(second, "build", run)
 		synctest.Wait()
@@ -71,7 +72,7 @@ func TestSharedDownload(t *testing.T) {
 		q.releaseExcept(client.ObjectKeyFromObject(first), nil)
 		time.Sleep(time.Minute)
 		synctest.Wait()
-		require.Equal(t, 3, calls)
+		require.EqualValues(t, 3, calls.Load())
 		require.Len(t, recorder.warnings, 4)
 		require.Contains(t, recorder.warnings[2], "b/graph/second Warning ModelDownloadFailed")
 		require.Contains(t, recorder.warnings[3], "b/graph/second Warning ModelDownloadExhausted")
@@ -87,12 +88,12 @@ func TestSharedDownload(t *testing.T) {
 		q.releaseExcept(client.ObjectKeyFromObject(second), nil)
 		q.ensure(first, "build", run)
 		synctest.Wait()
-		require.Equal(t, 4, calls)
+		require.EqualValues(t, 4, calls.Load())
 		replacement := first.DeepCopy()
 		replacement.UID = "recreated"
 		q.ensure(replacement, "build", run)
 		synctest.Wait()
-		require.Equal(t, 5, calls)
+		require.EqualValues(t, 5, calls.Load())
 	})
 }
 
@@ -102,10 +103,9 @@ func TestSharedDownloadRefresh(t *testing.T) {
 		startTestDownloadQueue(t, q)
 		first, second := newModelDownloadDGD(), newModelDownloadDGD()
 		first.Name, second.Name = "first", "second"
-		calls := 0
+		var calls atomic.Int32
 		run := func(context.Context) (bool, error) {
-			calls++
-			if calls == 2 {
+			if calls.Add(1) == 2 {
 				return true, nil
 			}
 			return false, context.DeadlineExceeded
@@ -120,12 +120,12 @@ func TestSharedDownloadRefresh(t *testing.T) {
 		q.releaseExcept(client.ObjectKeyFromObject(first), nil)
 		time.Sleep(time.Hour)
 		synctest.Wait()
-		require.Equal(t, 3, calls)
+		require.EqualValues(t, 3, calls.Load())
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		_, exhausted := q.ensure(second, "build", run)
 		require.True(t, exhausted)
-		require.Equal(t, 5, calls)
+		require.EqualValues(t, 5, calls.Load())
 	})
 }
 
