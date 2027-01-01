@@ -25,6 +25,7 @@ import (
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	commoncapnpv1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/manifest/common/v1"
 	deploymentcapnpv1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/manifest/deployment/v1"
@@ -320,8 +321,8 @@ func TestPendingCheckpointKeepsReleasingAgentPods(t *testing.T) {
 			ctx := t.Context()
 			child, dgd, baseRegistry := newLPXCheckpointTestDGD(t, lpx.PipelineHybrid)
 			registry := &fakeModelDownloadRegistry{ModelRegistry: baseRegistry, err: map[string]error{checkpointTestKey: test.err}}
-			r, selected := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
-			r.config.Infrastructure.ModelExpressURL = checkpointTestModelExpressURL
+			r := newLPXCheckpointTestReconciler(t, registry, child, dgd)
+			selected := resolveLPXTestWorkload(t, r, ctx, child, dgd)
 			objects := lpxMaterializedObjects(t, r, child, dgd, selected)
 			createLPXTestObjects(t, ctx, r.Client, objects...)
 			publishSelectedLPXForTest(t, ctx, r, child, selected)
@@ -360,8 +361,8 @@ func TestPendingCheckpointHoldsAnAddedWorkload(t *testing.T) {
 	dgd.Spec.Components[0].Replicas = new(int32(1))
 	child := newLPXTestDeployment(t, dgd)
 	registry := &fakeModelDownloadRegistry{ModelRegistry: baseRegistry, ready: map[string]bool{checkpointTestKey: true}}
-	r, selected := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
-	r.config.Infrastructure.ModelExpressURL = checkpointTestModelExpressURL
+	r := newLPXCheckpointTestReconciler(t, registry, child, dgd)
+	selected := resolveLPXTestWorkload(t, r, ctx, child, dgd)
 	objects := lpxMaterializedObjects(t, r, child, dgd, selected)
 	createLPXTestObjects(t, ctx, r.Client, objects...)
 	publishSelectedLPXForTest(t, ctx, r, child, selected)
@@ -377,7 +378,8 @@ func TestPendingCheckpointHoldsAnAddedWorkload(t *testing.T) {
 	dgd.Spec.Components = append(dgd.Spec.Components, *second)
 	require.NoError(t, r.Update(ctx, dgd))
 	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
-	child.Spec.InputRevision = mustLPXInputRevision(t, dgd)
+	child.Spec.InputRevision, err = dynamo.ConfiguredLPXInputRevision(dgd, "", r.config)
+	require.NoError(t, err)
 	child.Generation++
 	require.NoError(t, r.Update(ctx, child))
 	child.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{}
@@ -484,6 +486,10 @@ func newLPXCheckpointTestReconciler(
 	t.Helper()
 	reconciler := newLPXTestReconciler(t, registry, deployment, dgd)
 	reconciler.config.Infrastructure.ModelExpressURL = checkpointTestModelExpressURL
+	revision, err := dynamo.ConfiguredLPXInputRevision(dgd, "", reconciler.config)
+	require.NoError(t, err)
+	deployment.Spec.InputRevision = revision
+	require.NoError(t, reconciler.Update(t.Context(), deployment))
 	return reconciler
 }
 

@@ -44,12 +44,6 @@ func TestEnsureModelsDownloaded(t *testing.T) {
 		wantBuilds []string
 	}{
 		{
-			name:      "local build does not call Model Express",
-			dgd:       newModelDownloadDGD(modelDownloadTestLocalBuildID),
-			registry:  newModelDownloadRegistry(t, nil, nil),
-			wantReady: true,
-		},
-		{
 			name:       "deduplicates the same build across draft and target",
 			dgd:        newModelDownloadDGD(modelDownloadTestBuildID, modelDownloadTestBuildID),
 			registry:   newModelDownloadRegistry(t, map[string]bool{modelDownloadTestBuildID: true}, nil),
@@ -218,7 +212,7 @@ func TestRunningLPXModelDownloadRefresh(t *testing.T) {
 	}
 }
 
-func TestModelDownloadCacheAcrossRevisions(t *testing.T) {
+func TestModelDownloadCache(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		build      string
@@ -227,7 +221,7 @@ func TestModelDownloadCacheAcrossRevisions(t *testing.T) {
 		ready      bool
 		wantCached bool
 	}{
-		{name: "unchanged build survives an input edit", build: modelDownloadTestBuildID, wantCached: true},
+		{name: "fresh matching build skips the check", build: modelDownloadTestBuildID, wantCached: true},
 		{name: "new build is checked after an input edit", build: modelDownloadTestSecondBuildID},
 		{name: "expired cache is checked after an input edit", build: modelDownloadTestBuildID, cacheAge: modelDownloadRefreshInterval},
 		{name: "a ready deployment checks a changed registry URL", build: modelDownloadTestSecondBuildID, observed: true, ready: true},

@@ -103,7 +103,7 @@ func (r *DynamoGraphDeploymentReconciler) newGroveProgram() *groveProgram {
 		rollout:            rollout,
 		restart:            newDGDRestartReconciler(),
 		restartProgress:    newGroveRestartProgressResolver(r.Client),
-		lpxRestartProgress: newLPXRestartProgressResolver(r.Client),
+		lpxRestartProgress: &lpxRestartProgressResolver{reader: r.Client, config: r.Config},
 		workloads: newGroveWorkloadsReconciler(
 			r.Client,
 			r.Recorder,
@@ -115,7 +115,7 @@ func (r *DynamoGraphDeploymentReconciler) newGroveProgram() *groveProgram {
 		scalingAdapters: newDGDScalingAdaptersReconciler(r.Client, r.Recorder),
 		topology:        newDGDGroveTopologyConditionReconciler(r.Client),
 		gate:            r.RuntimeConfig.Gate,
-		lpx:             &dgdLPXHandoff{client: r.Client},
+		lpx:             &dgdLPXHandoff{client: r.Client, config: r.Config},
 	}
 }
 

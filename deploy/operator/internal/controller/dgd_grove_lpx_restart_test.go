@@ -21,7 +21,7 @@ func TestLPXRestartRequiresCurrentInputRevision(t *testing.T) {
 			ctx := t.Context()
 			_, dgd, kube := newLPXHandoffFixture(t, "node-local-v2-lpu-only")
 			dgd.Spec.Restart = &v1beta1.Restart{ID: "restart-1", Strategy: &v1beta1.RestartStrategy{Type: strategy}}
-			resolver := newLPXRestartProgressResolver(kube)
+			resolver := &lpxRestartProgressResolver{reader: kube}
 			dgd.Status.Restart = newDGDRestartReconciler().Resolve(ctx, dgd, &dgd.Status, resolver.Resolve).Status
 			handoff := &dgdLPXHandoff{client: kube}
 			child, err := handoff.Reconcile(ctx, dgd)

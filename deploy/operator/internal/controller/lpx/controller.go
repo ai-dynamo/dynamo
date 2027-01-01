@@ -174,6 +174,14 @@ func (r graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 		deployment.Status.Components[name] = component
 	}
 
+	// A new input can select a different ModelExpress server for the same URLs.
+	// Active downloads for unchanged URLs are shared by the process queue.
+	if deployment.Generation != deployment.Status.ObservedGeneration {
+		deployment.Status.ModelDownload = nil
+		if deployment.Status.CheckpointDownload != nil {
+			deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{}
+		}
+	}
 	markBuildCheckpointAdoption(r.config.Infrastructure.ModelExpressURL, deployment)
 
 	if !r.runtimeConfig.Gate.Enabled(features.Grove) {
@@ -196,7 +204,7 @@ func (r graphReconciler) Reconcile(ctx context.Context, req ctrl.Request) (resul
 	}
 
 	restartToken := dynamo.LPXRestartToken(dgd, deployment.Annotations[dynamo.LPXRestartAnnotation])
-	if revision, err := dynamo.LPXInputRevision(dgd, restartToken); err != nil {
+	if revision, err := dynamo.ConfiguredLPXInputRevision(dgd, restartToken, r.config); err != nil {
 		return ctrl.Result{}, fmt.Errorf("compute DynamoGraphDeployment input revision: %w", err)
 	} else if deployment.Spec.InputRevision != revision {
 		log.FromContext(ctx).V(4).Info("LPXDynamoGraphDeployment is outdated", "expectedRevision", revision, "inputRevision", deployment.Spec.InputRevision)

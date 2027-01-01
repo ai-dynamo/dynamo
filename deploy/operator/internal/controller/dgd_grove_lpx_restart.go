@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 
+	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
@@ -15,11 +16,8 @@ import (
 )
 
 type lpxRestartProgressResolver struct {
+	config *configv1alpha1.OperatorConfiguration
 	reader client.Reader
-}
-
-func newLPXRestartProgressResolver(reader client.Reader) *lpxRestartProgressResolver {
-	return &lpxRestartProgressResolver{reader: reader}
 }
 
 // Resolve returns LPX components whose current child has not completed the selected restart.
@@ -104,7 +102,7 @@ func (r *lpxRestartProgressResolver) observeRestart(
 	}
 
 	// Restart progress is resolved before handoff; an old Ready child cannot cover a newer DGD input.
-	revision, err := dynamo.LPXInputRevision(source, source.Spec.Restart.ID)
+	revision, err := dynamo.ConfiguredLPXInputRevision(source, source.Spec.Restart.ID, r.config)
 	if err != nil || child.Spec.InputRevision != revision {
 		return nil
 	}
