@@ -287,7 +287,10 @@ spec:
                   type: object
                 conditions:
                   description: |-
-                    conditions reports readiness and scheduling deadline failures.
+                    conditions reports readiness, workload synchronization and scheduling failures.
+                    WorkloadApplied identifies the generation synchronized with Grove.
+                    For that generation, live Grove replicas and pipeline requests determine
+                    readiness during a download outage. Download errors produce DGD warning events.
                     Ready uses reason Ready, Pending, or Failed and a diagnostic message.
                     SchedulingFailed independently retains deadline failure and retry state.
                   items:
@@ -348,7 +351,7 @@ spec:
                     - type
                   x-kubernetes-list-type: map
                 modelDownload:
-                  description: modelDownload retains the existing remote-build download progress.
+                  description: modelDownload reports the last observed progress for remote builds.
                   properties:
                     builds:
                       description: |-
@@ -358,13 +361,13 @@ spec:
                         type: string
                       type: array
                     lastCheckedAt:
-                      description: lastCheckedAt is the last time all remote LPU builds were checked with ModelExpress.
+                      description: lastCheckedAt is the oldest ModelExpress confirmation of the listed builds.
                       format: date-time
                       type: string
                   type: object
                 observedGeneration:
                   description: |-
-                    observedGeneration is the child generation processed successfully.
+                    observedGeneration is the processed child generation. Downloads can still be pending.
                     Every spec.inputRevision change advances the child generation.
                   format: int64
                   type: integer

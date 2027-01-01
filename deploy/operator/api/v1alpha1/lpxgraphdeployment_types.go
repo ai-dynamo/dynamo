@@ -58,11 +58,14 @@ type LPXComponentStatus struct {
 // LPXGraphDeploymentStatus is the LPX controller's durable lifecycle state.
 // Dynamo consumes readiness only for the current generation and input revision.
 type LPXGraphDeploymentStatus struct {
-	// observedGeneration is the child generation processed successfully.
+	// observedGeneration is the processed child generation. Downloads can still be pending.
 	// Every spec.inputRevision change advances the child generation.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
-	// conditions reports readiness and scheduling deadline failures.
+	// conditions reports readiness, workload synchronization and scheduling failures.
+	// WorkloadApplied identifies the generation synchronized with Grove.
+	// For that generation, live Grove replicas and pipeline requests determine
+	// readiness during a download outage. Download errors produce DGD warning events.
 	// Ready uses reason Ready, Pending, or Failed and a diagnostic message.
 	// SchedulingFailed independently retains deadline failure and retry state.
 	// +optional
@@ -72,7 +75,7 @@ type LPXGraphDeploymentStatus struct {
 	// components reports logical replicas by authored component name, never Agent Pods.
 	// +optional
 	Components map[string]LPXComponentStatus `json:"components,omitempty"`
-	// modelDownload retains the existing remote-build download progress.
+	// modelDownload reports the last observed progress for remote builds.
 	// +optional
 	ModelDownload *ModelDownloadStatus `json:"modelDownload,omitempty"`
 	// checkpointDownload retains download progress for the checkpoints that
@@ -89,7 +92,7 @@ type ModelDownloadStatus struct {
 	// +optional
 	Builds []string `json:"builds,omitempty"`
 
-	// lastCheckedAt is the last time all remote LPU builds were checked with ModelExpress.
+	// lastCheckedAt is the oldest ModelExpress confirmation of the listed builds.
 	// +optional
 	LastCheckedAt *metav1.Time `json:"lastCheckedAt,omitempty"`
 }
