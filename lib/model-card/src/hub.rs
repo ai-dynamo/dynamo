@@ -1,8 +1,9 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::env;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use hf_hub::Cache;
 use modelexpress_client::{
@@ -13,6 +14,8 @@ use modelexpress_common::{cache as mx_cache, download as mx, envs as mx_envs};
 use dynamo_runtime::config::environment_names::model as env_model;
 
 const NGC_URI_PREFIX: &str = "ngc://";
+
+const CACHE_HIT_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn provider_for(model_name: &str) -> MxModelProvider {
     if model_name.starts_with(NGC_URI_PREFIX) {
@@ -151,31 +154,7 @@ fn is_no_shared_storage() -> bool {
     dynamo_runtime::config::env_is_truthy(env_model::model_express::MODEL_EXPRESS_NO_SHARED_STORAGE)
 }
 
-/// Download a model using ModelExpress client. The client first requests for the model
-/// from the server and fallbacks to direct download in case of server failure.
-/// `ngc://` names are downloaded from NGC; all other names are Hugging Face repos.
-/// If ignore_weights is true, model weight files will be skipped
-/// Returns the path to the model files
-///
-/// If the model is already cached locally with the required files, returns the cached
-/// path without making any network calls, regardless of HF_HUB_OFFLINE.
-pub async fn from_hf(name: impl AsRef<Path>, ignore_weights: bool) -> anyhow::Result<PathBuf> {
-    let name = name.as_ref();
-    let model_name = name.display().to_string();
-    let provider = provider_for(&model_name);
-
-    // Cache-first in all modes: if the snapshot is already on disk with the files we
-    // need, return it without touching the network.
-    if let Some(cached_path) = get_cached_model_path(&model_name, provider, ignore_weights) {
-        return Ok(cached_path);
-    }
-
-    if is_offline_mode() {
-        tracing::warn!(
-            "Offline mode enabled but model '{model_name}' not found in cache, attempting download anyway"
-        );
-    }
-
+fn mx_client_config(provider: MxModelProvider) -> MxClientConfig {
     let mut config: MxClientConfig = MxClientConfig::default();
     if provider == MxModelProvider::Ngc {
         config.cache.local_path = get_model_express_cache_dir(provider);
@@ -186,6 +165,66 @@ pub async fn from_hf(name: impl AsRef<Path>, ignore_weights: bool) -> anyhow::Re
     if is_no_shared_storage() {
         config.cache.shared_storage = false;
     }
+    config
+}
+
+/// Tell the Model Express server that a model in the shared cache is being used.
+///
+/// The server evicts models that nobody has requested for a while, and it cannot
+/// see a worker loading one straight from the shared volume. Best effort: errors
+/// and timeouts are logged and do not affect the caller.
+async fn report_cache_hit(model_name: &str, provider: MxModelProvider, ignore_weights: bool) {
+    // Without shared storage the local cache is not the one the server evicts from.
+    if env::var_os(env_model::model_express::MODEL_EXPRESS_URL).is_none()
+        || is_no_shared_storage()
+        || is_offline_mode()
+    {
+        return;
+    }
+
+    let report = async {
+        let mut client = MxClient::new(mx_client_config(provider)).await?;
+        client
+            .request_model(model_name, provider, ignore_weights)
+            .await
+    };
+    match tokio::time::timeout(CACHE_HIT_REPORT_TIMEOUT, report).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(model_name, error = %e, "Could not report model use to ModelExpress")
+        }
+        Err(_) => tracing::warn!(model_name, "Timed out reporting model use to ModelExpress"),
+    }
+}
+
+/// Download a model using ModelExpress client. The client first requests for the model
+/// from the server and fallbacks to direct download in case of server failure.
+/// `ngc://` names are downloaded from NGC; all other names are Hugging Face repos.
+/// If ignore_weights is true, model weight files will be skipped
+/// Returns the path to the model files
+///
+/// If the model is already cached locally with the required files, returns the cached
+/// path. With MODEL_EXPRESS_URL set and shared storage, the server is also told about
+/// the use (unless HF_HUB_OFFLINE is set); otherwise no network calls are made.
+pub async fn from_hf(name: impl AsRef<Path>, ignore_weights: bool) -> anyhow::Result<PathBuf> {
+    let name = name.as_ref();
+    let model_name = name.display().to_string();
+    let provider = provider_for(&model_name);
+
+    // Cache-first in all modes: if the snapshot is already on disk with the files we
+    // need, return it without downloading anything.
+    if let Some(cached_path) = get_cached_model_path(&model_name, provider, ignore_weights) {
+        report_cache_hit(&model_name, provider, ignore_weights).await;
+        return Ok(cached_path);
+    }
+
+    if is_offline_mode() {
+        tracing::warn!(
+            "Offline mode enabled but model '{model_name}' not found in cache, attempting download anyway"
+        );
+    }
+
+    let config = mx_client_config(provider);
 
     let result = match MxClient::new(config).await {
         Ok(mut client) => {
@@ -477,6 +516,64 @@ mod tests {
             },
         )
         .await;
+    }
+
+    /// Whether a cache hit under `vars` tries to reach the Model Express server.
+    /// The listener never answers, so this also covers an unresponsive server.
+    async fn cache_hit_contacts_server(vars: &[(&str, &str)]) -> bool {
+        let temp_dir = TempDir::new().unwrap();
+        let model = "test-org/reported-model";
+        let snapshot = build_hf_cache(
+            temp_dir.path(),
+            model,
+            &["config.json", "tokenizer.json", "model.safetensors"],
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let cache = temp_dir.path().to_str().unwrap();
+
+        let mut env_vars = vec![
+            (env_model::huggingface::HF_HUB_CACHE, Some(cache)),
+            (env_model::huggingface::HF_HUB_OFFLINE, None),
+            (
+                env_model::model_express::MODEL_EXPRESS_NO_SHARED_STORAGE,
+                None,
+            ),
+            (
+                env_model::model_express::MODEL_EXPRESS_URL,
+                Some(url.as_str()),
+            ),
+        ];
+        for (key, value) in vars {
+            env_vars.retain(|(k, _)| k != key);
+            env_vars.push((key, Some(value)));
+        }
+
+        temp_env::async_with_vars(env_vars, async {
+            let path = from_hf(PathBuf::from(model), false).await.unwrap();
+            assert_eq!(path, snapshot);
+        })
+        .await;
+
+        listener.accept().is_ok()
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn test_cache_hit_is_reported_to_model_express() {
+        assert!(cache_hit_contacts_server(&[]).await);
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn test_cache_hit_is_not_reported_when_offline_or_not_shared() {
+        for var in [
+            env_model::huggingface::HF_HUB_OFFLINE,
+            env_model::model_express::MODEL_EXPRESS_NO_SHARED_STORAGE,
+        ] {
+            assert!(!cache_hit_contacts_server(&[(var, "1")]).await, "{var}");
+        }
     }
 
     #[test]

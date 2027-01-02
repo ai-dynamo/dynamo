@@ -1,5 +1,5 @@
 ---
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: How Model Express Works
 subtitle: The model-file path, the weight loader's strategy chain, and the fallback at each step
@@ -17,7 +17,7 @@ Every Dynamo component resolves the model before it starts serving. The frontend
 
 The order of operations in each component:
 
-1. **Check the local cache.** If the model is already in the component's Hugging Face cache with its configuration, a tokenizer, and (for a full fetch) every weight shard the index lists, the component uses it, logs `Found cached model ... skipping download`, and makes no network call. This check runs even with `HF_HUB_OFFLINE` unset. It reads the cache's `refs/main` pointer, which a direct hub download writes; the Model Express 0.7.0 server records the snapshot under its commit hash instead, so a model the server delivered does not match and the component goes on to step 2 on every start.
+1. **Check the local cache.** If the model is already in the component's Hugging Face cache with its configuration, a tokenizer, and (for a full fetch) every weight shard the index lists, the component uses it, logs `Found cached model ... skipping download`, and downloads nothing. With `MODEL_EXPRESS_URL` set, shared storage, and `HF_HUB_OFFLINE` unset, it still sends the server the step 2 request, waiting at most 5 seconds, so that the server counts the use and does not evict a model that is in service. The request is best effort: on an error or timeout the component logs a warning and still uses the cached model, and the server may not record the use. Otherwise it makes no network call. The cache check runs even with `HF_HUB_OFFLINE` unset. It reads the cache's `refs/main` pointer, which a direct hub download writes; the Model Express 0.7.0 server records the snapshot under its commit hash instead, so a model the server delivered does not match and the component goes on to step 2 on every start.
 2. **Ask the Model Express server.** The component sends a download request to the server at `MODEL_EXPRESS_URL` (step 1). The server downloads the model from the hub once (step 2) and records it in its registry, so concurrent and later requests for the same model wait on, or reuse, that one download. A request for a model already in the server's cache returns without a hub download. It writes the snapshot to its cache directory (step 3).
 3. **Read the files.** How the component gets the files depends on the storage mode (step 4):
    - **Shared storage** (the default): the server and the component see the same volume, and the component reads the snapshot from it.
