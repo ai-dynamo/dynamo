@@ -238,13 +238,18 @@ impl BenchHost {
         })
     }
 
-    /// Events the index has applied, keyed `type/outcome`.
+    /// Events the index has applied, keyed `type/outcome` and summed over tiers.
     pub fn index_events_applied(&self) -> std::collections::BTreeMap<String, u64> {
         use prometheus::core::Collector;
         let mut applied = std::collections::BTreeMap::new();
         for family in self.index_metrics.kv_cache_events_applied.collect() {
             for metric in family.get_metric() {
-                let labels: Vec<&str> = metric.get_label().iter().map(|l| l.value()).collect();
+                let labels: Vec<&str> = metric
+                    .get_label()
+                    .iter()
+                    .filter(|l| l.name() != "tier")
+                    .map(|l| l.value())
+                    .collect();
                 *applied.entry(labels.join("/")).or_default() +=
                     metric.get_counter().value() as u64;
             }

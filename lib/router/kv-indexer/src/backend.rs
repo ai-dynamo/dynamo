@@ -3049,7 +3049,11 @@ mod tests {
             assert_eq!(
                 metrics
                     .kv_cache_events_applied
-                    .get_metric_with_label_values(&[METRIC_EVENT_CLEARED, METRIC_STATUS_OK])
+                    .get_metric_with_label_values(&[
+                        METRIC_EVENT_CLEARED,
+                        METRIC_STATUS_OK,
+                        "device"
+                    ])
                     .unwrap()
                     .get(),
                 1,

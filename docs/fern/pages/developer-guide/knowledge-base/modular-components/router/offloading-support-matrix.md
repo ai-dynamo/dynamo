@@ -41,12 +41,16 @@ After sending requests, confirm that the router is applying KV events:
 curl -s localhost:8000/metrics | grep kv_cache_events_applied
 ```
 
-A rising `event_type="stored",status="ok"` counter confirms event ingestion,
-but not which tiers are visible. For tier-aware backends, run the frontend with
-`DYN_LOG=debug` and look for `Queried lower-tier indexer` messages such as
-`storage_tier=HostPinned`. TensorRT-LLM uses a merged GPU + RAM view, so it has
-no separate CPU-tier signal. The router does not currently compare a worker's
-offloading configuration with the tiers it observes.
+With the frontend flags above, a rising `event_type="stored",status="ok"` counter
+confirms event ingestion, and its `tier` label shows which tiers the router
+indexes: `device` for GPU memory, `host_pinned`, `disk` or `external` for the
+lower tiers. For tier-aware backends, a rising `tier="host_pinned"` series
+confirms that CPU-tier events arrive. With `--no-router-kv-events` or
+`--router-predicted-ttl-secs`, the router counts its own predicted stores as
+`tier="device"`, so a rising `device` series there does not show that worker
+events arrive. TensorRT-LLM uses a merged GPU + RAM view, so it has no separate
+CPU-tier signal. The router does not currently compare a worker's offloading
+configuration with the tiers it observes.
 
 ## vLLM
 

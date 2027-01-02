@@ -481,7 +481,11 @@ fn new_event_errors_have_finite_metric_labels() {
     assert_eq!(
         metrics
             .kv_cache_events_applied
-            .with_label_values(&[METRIC_EVENT_STORED, METRIC_STATUS_CAPACITY_EXHAUSTED])
+            .with_label_values(&[
+                METRIC_EVENT_STORED,
+                METRIC_STATUS_CAPACITY_EXHAUSTED,
+                "device"
+            ])
             .get(),
         1
     );
@@ -491,6 +495,7 @@ fn new_event_errors_have_finite_metric_labels() {
             .with_label_values(&[
                 METRIC_EVENT_STORED,
                 METRIC_STATUS_INDEXER_INVARIANT_VIOLATION,
+                "device",
             ])
             .get(),
         1

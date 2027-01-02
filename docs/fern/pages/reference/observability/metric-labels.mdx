@@ -145,6 +145,12 @@ Added by an individual metric family. Each label appears only on the metrics not
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>stored</Badge> <Badge intent="note" minimal>removed</Badge> <Badge intent="note" minimal>cleared</Badge></span>
 </ParamField>
 
+<ParamField path="tier" type="string">
+  `[Shared]` On `dynamo_component_kv_cache_events_applied` — the storage tier of the index the event is for, whatever its `status`.
+
+  <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>device</Badge> <Badge intent="note" minimal>host_pinned</Badge> <Badge intent="note" minimal>disk</Badge> <Badge intent="note" minimal>external</Badge></span>
+</ParamField>
+
 ## Scraper-injected labels (Kubernetes)
 
 Attached by the Prometheus scraper, not present in the exposition text the process emits. These appear only when Prometheus scrapes the pod in a Kubernetes deployment.

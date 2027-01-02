@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use prometheus::{IntCounter, IntCounterVec, Opts};
 
 use dynamo_kv_events::event::{KvCacheEventData, KvCacheEventError, RouterEvent};
+use dynamo_kv_events::residency::StorageTier;
 
 static IGNORED_RESIDENCY_EVENT_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -63,10 +64,12 @@ impl std::fmt::Display for EventKind {
 /// canonical residency model. The metric label has fixed cardinality.
 pub fn record_unsupported_residency_event(metrics: Option<&KvIndexerMetrics>, event: &RouterEvent) {
     if let Some(metrics) = metrics {
-        metrics.increment_event_applied(
-            EventKind::of(&event.event.data).label(),
-            Err(KvCacheEventError::UnsupportedResidencyDomain),
-        );
+        metrics
+            .for_tier(event.storage_tier)
+            .increment_event_applied(
+                EventKind::of(&event.event.data).label(),
+                Err(KvCacheEventError::UnsupportedResidencyDomain),
+            );
     }
 
     let ignored_count = IGNORED_RESIDENCY_EVENT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -168,6 +171,20 @@ pub struct KvIndexerMetrics {
     /// Counter of suspicious-but-valid KV events.
     #[cfg(feature = "export")]
     pub kv_cache_event_warnings: IntCounterVec,
+    /// `tier` label of the events this handle counts.
+    #[cfg(feature = "export")]
+    tier: &'static str,
+}
+
+/// `tier` label value of a storage tier, as the tier is spelled on the wire.
+#[cfg(feature = "export")]
+fn tier_label(tier: StorageTier) -> &'static str {
+    match tier {
+        StorageTier::Device => "device",
+        StorageTier::HostPinned => "host_pinned",
+        StorageTier::Disk => "disk",
+        StorageTier::External => "external",
+    }
 }
 
 /// Metric status labels.
@@ -199,7 +216,7 @@ const KV_CACHE_EVENTS_APPLIED_NAME: &str = "dynamo_kvrouter_kv_cache_events_appl
 #[cfg(feature = "export")]
 pub const KV_CACHE_EVENTS_APPLIED_HELP: &str = "Total number of KV cache events applied to index";
 #[cfg(feature = "export")]
-pub const KV_CACHE_EVENTS_APPLIED_LABELS: &[&str] = &["event_type", "status"];
+pub const KV_CACHE_EVENTS_APPLIED_LABELS: &[&str] = &["event_type", "status", "tier"];
 #[cfg(feature = "export")]
 const KV_CACHE_EVENT_WARNINGS_NAME: &str = "dynamo_kvrouter_kv_cache_event_warnings";
 #[cfg(feature = "export")]
@@ -218,6 +235,23 @@ impl KvIndexerMetrics {
         Self {
             kv_cache_events_applied,
             kv_cache_event_warnings,
+            tier: tier_label(StorageTier::Device),
+        }
+    }
+
+    /// A handle on the same counters that labels the events it counts with `tier`.
+    pub fn for_tier(&self, tier: StorageTier) -> Self {
+        #[cfg(feature = "export")]
+        {
+            Self {
+                tier: tier_label(tier),
+                ..self.clone()
+            }
+        }
+        #[cfg(not(feature = "export"))]
+        {
+            let _ = tier;
+            self.clone()
         }
     }
 
@@ -267,7 +301,7 @@ impl KvIndexerMetrics {
             match result {
                 Ok(_) => {
                     self.kv_cache_events_applied
-                        .with_label_values(&[event_type, METRIC_STATUS_OK])
+                        .with_label_values(&[event_type, METRIC_STATUS_OK, self.tier])
                         .inc_by(1);
                 }
                 Err(e) => {
@@ -289,7 +323,7 @@ impl KvIndexerMetrics {
                         _ => METRIC_STATUS_UNKNOWN,
                     };
                     self.kv_cache_events_applied
-                        .with_label_values(&[event_type, error_label])
+                        .with_label_values(&[event_type, error_label, self.tier])
                         .inc_by(1);
                 }
             }
@@ -352,25 +386,50 @@ struct ResultCounters {
 
 #[cfg(feature = "export")]
 impl ResultCounters {
-    fn new(counters: &IntCounterVec, event_type: &'static str) -> Self {
+    fn new(counters: &IntCounterVec, event_type: &'static str, tier: &'static str) -> Self {
         Self {
-            ok: counters.with_label_values(&[event_type, METRIC_STATUS_OK]),
-            parent_not_found: counters
-                .with_label_values(&[event_type, METRIC_STATUS_PARENT_NOT_FOUND]),
-            block_not_found: counters
-                .with_label_values(&[event_type, METRIC_STATUS_BLOCK_NOT_FOUND]),
-            invalid_block: counters.with_label_values(&[event_type, METRIC_STATUS_INVALID_BLOCK]),
-            capacity_exhausted: counters
-                .with_label_values(&[event_type, METRIC_STATUS_CAPACITY_EXHAUSTED]),
-            allocation_failed: counters
-                .with_label_values(&[event_type, METRIC_STATUS_ALLOCATION_FAILED]),
-            ownership_degree_overflow: counters
-                .with_label_values(&[event_type, METRIC_STATUS_OWNERSHIP_DEGREE_OVERFLOW]),
-            indexer_invariant_violation: counters
-                .with_label_values(&[event_type, METRIC_STATUS_INDEXER_INVARIANT_VIOLATION]),
-            unsupported_residency_domain: counters
-                .with_label_values(&[event_type, METRIC_STATUS_UNSUPPORTED_RESIDENCY_DOMAIN]),
-            unknown: counters.with_label_values(&[event_type, METRIC_STATUS_UNKNOWN]),
+            ok: counters.with_label_values(&[event_type, METRIC_STATUS_OK, tier]),
+            parent_not_found: counters.with_label_values(&[
+                event_type,
+                METRIC_STATUS_PARENT_NOT_FOUND,
+                tier,
+            ]),
+            block_not_found: counters.with_label_values(&[
+                event_type,
+                METRIC_STATUS_BLOCK_NOT_FOUND,
+                tier,
+            ]),
+            invalid_block: counters.with_label_values(&[
+                event_type,
+                METRIC_STATUS_INVALID_BLOCK,
+                tier,
+            ]),
+            capacity_exhausted: counters.with_label_values(&[
+                event_type,
+                METRIC_STATUS_CAPACITY_EXHAUSTED,
+                tier,
+            ]),
+            allocation_failed: counters.with_label_values(&[
+                event_type,
+                METRIC_STATUS_ALLOCATION_FAILED,
+                tier,
+            ]),
+            ownership_degree_overflow: counters.with_label_values(&[
+                event_type,
+                METRIC_STATUS_OWNERSHIP_DEGREE_OVERFLOW,
+                tier,
+            ]),
+            indexer_invariant_violation: counters.with_label_values(&[
+                event_type,
+                METRIC_STATUS_INDEXER_INVARIANT_VIOLATION,
+                tier,
+            ]),
+            unsupported_residency_domain: counters.with_label_values(&[
+                event_type,
+                METRIC_STATUS_UNSUPPORTED_RESIDENCY_DOMAIN,
+                tier,
+            ]),
+            unknown: counters.with_label_values(&[event_type, METRIC_STATUS_UNKNOWN, tier]),
         }
     }
 
@@ -400,9 +459,9 @@ impl PreBoundEventCounters {
             let warnings = &metrics.kv_cache_event_warnings;
             Self {
                 inner: PreBoundMetricCounters {
-                    stored: ResultCounters::new(cv, METRIC_EVENT_STORED),
-                    removed: ResultCounters::new(cv, METRIC_EVENT_REMOVED),
-                    cleared: ResultCounters::new(cv, METRIC_EVENT_CLEARED),
+                    stored: ResultCounters::new(cv, METRIC_EVENT_STORED, metrics.tier),
+                    removed: ResultCounters::new(cv, METRIC_EVENT_REMOVED, metrics.tier),
+                    cleared: ResultCounters::new(cv, METRIC_EVENT_CLEARED, metrics.tier),
                     duplicate_store_warning: warnings
                         .with_label_values(&[METRIC_WARNING_DUPLICATE_STORE]),
                 },

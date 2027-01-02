@@ -137,7 +137,9 @@ impl LowerTierIndexers {
                     LowerTierIndexer::new(),
                     self.num_threads,
                     self.block_size,
-                    self.metrics.clone(),
+                    self.metrics
+                        .as_ref()
+                        .map(|metrics| Arc::new(metrics.for_tier(storage_tier))),
                 ))
             })
             .clone()
@@ -725,6 +727,29 @@ mod tests {
                 ),
             }),
         )
+    }
+
+    #[cfg(feature = "export")]
+    #[tokio::test]
+    async fn lower_tier_events_count_under_their_tier() {
+        use crate::{METRIC_EVENT_STORED, METRIC_STATUS_OK};
+
+        let metrics = Arc::new(KvIndexerMetrics::new_unregistered());
+        let indexers = LowerTierIndexers::new_with_metrics(1, 4, Some(metrics.clone()));
+        indexers
+            .get_or_create(StorageTier::HostPinned)
+            .apply_event_and_wait(store_event(7, 0, 1, None, &[11], &[101]))
+            .await
+            .unwrap();
+
+        let stored = |tier| {
+            metrics
+                .kv_cache_events_applied
+                .with_label_values(&[METRIC_EVENT_STORED, METRIC_STATUS_OK, tier])
+                .get()
+        };
+        assert_eq!(stored("host_pinned"), 1);
+        assert_eq!(stored("device"), 0);
     }
 
     #[tokio::test]

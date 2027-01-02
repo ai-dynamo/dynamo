@@ -3417,7 +3417,11 @@ mod tests {
         // The counters every frontend index in this process reports to.
         let stored = KvIndexerMetrics::from_component(&component)
             .kv_cache_events_applied
-            .with_label_values(&[METRIC_EVENT_STORED, dynamo_kv_indexer::METRIC_STATUS_OK]);
+            .with_label_values(&[
+                METRIC_EVENT_STORED,
+                dynamo_kv_indexer::METRIC_STATUS_OK,
+                "device",
+            ]);
         let router = KvRouter::new_with_worker_role_and_scheduler_load(
             endpoint,
             client,
