@@ -136,6 +136,10 @@ pub struct Worker<'a> {
     /// The workers advertise `REQUIRES_ENCODER_RESULT`: they take media only
     /// as the result of the worker set's encoder.
     pub requires_encoder_result: bool,
+    /// The frontend may retry this request on another worker: the worker
+    /// set's generate pipeline has a migration limit above 0. When `false`,
+    /// the frontend never retries, so a format need not build migration state.
+    pub can_migrate: bool,
     /// Exact KV routing for raw images; `None` when the frontend has none for
     /// this worker set.
     pub image_routing: Option<&'a dyn ImageRouting>,
@@ -198,7 +202,8 @@ pub trait GenerateExchange: Send {
     ) -> Result<(), DynamoError>;
 
     /// `Ok` when a failed attempt may continue on another worker; `Err` says
-    /// why not. Asked once, before dispatch. The default refuses.
+    /// why not. Asked once, before dispatch. The default refuses. The
+    /// frontend never retries when [`Worker::can_migrate`] is `false`.
     ///
     /// The migration guards in Dynamo read only canonical fields. A format
     /// that keeps structured output or other engine state in its native body

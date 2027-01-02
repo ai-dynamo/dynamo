@@ -102,9 +102,40 @@ The handler owns the Server-Sent Events (SSE) transport and client disconnect ha
 
 ## Migration
 
-Requests on `/generate` routes do not migrate to another worker. The frontend sets the migration limit to 0 for these routes.
+A request on a `/generate` route can continue on another worker after a worker failure only when both of these conditions are true:
+
+- The `--migration-limit` of the frontend is greater than 0. The default is 0, which turns migration off.
+- The format supports migration for the request.
+
+The `sglang` format supports migration. The `vllm` format does not, so requests on `/inference/v1/generate` do not migrate.
 
 The native body holds request state that the canonical fields do not describe. An example is the token budget in `sglang_tito.sampling_params.max_new_tokens`. A retry must update that state, and only the format can read it. Thus, migration support for a format needs changes in the code of that format.
+
+A format supports migration through two `GenerateExchange` methods:
+
+- `migration` returns `Ok` when the request can migrate, or an error that tells why not. The handler asks one time, before dispatch. The default implementation refuses.
+- `migrate` updates the native body for the next attempt.
+
+`Worker::can_migrate` tells the format whether the frontend can retry the request: the generate pipeline of the worker set has a migration limit greater than 0. When it is `false`, the frontend never retries, and the format does not need to keep state for a retry.
+
+### SGLang Migration
+
+When the frontend can retry, the SGLang format accepts a native request for migration unless one of these conditions is true:
+
+- The worker does not advertise `generate_engine_info` in its runtime data. Only workers that the Rust SGLang engine serves advertise it.
+- The engine does not report `skip_tokenizer_init: true`. Text cannot continue across workers.
+- `preferred_sampling_params` of the engine is present but is neither `null` nor an object.
+- `max_new_tokens` has no finite value, or the request omits it and the engine has no preferred value.
+- The worker does not report `combined_token_limit`, or the prompt length plus `max_new_tokens` reaches that limit.
+- `min_new_tokens` is not a non-negative integer.
+- A field in `migration.block_unless_default` of `merge_rules.json` is not at its default value. For a `sampling_params` field, the request value counts, or the preferred value of the engine when the request omits the field. These fields keep engine state that a retry cannot rebuild, such as penalties, seeds, grammars, and sessions.
+- The request sets a `return_*` flag that the format does not classify.
+
+The frontend limits still apply to a request that the format accepts. For example, a request that grows past `--migration-max-seq-len` does not migrate.
+
+On a retry, the format sets `sampling_params.max_new_tokens` and `sampling_params.min_new_tokens` to the remaining budgets. If the format already holds prompt-side outputs, such as input log probabilities, the retry also sets `logprob_start_len` to `-1`.
+
+After a migration inside a reasoning span, `reasoning_tokens` in the response is a lower bound.
 
 ## Errors
 

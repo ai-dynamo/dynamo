@@ -16,6 +16,7 @@ fn routing_metadata(
         lora_name,
         supports_content_parts: true,
         requires_encoder_result: false,
+        can_migrate: false,
         image_routing: None,
     }
 }

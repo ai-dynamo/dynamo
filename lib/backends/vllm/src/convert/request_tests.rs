@@ -72,6 +72,7 @@ fn plugin_request(body: serde_json::Value) -> PreprocessedRequest {
         tower_connector_lora_enabled: false,
         supports_content_parts: false,
         requires_encoder_result: false,
+        can_migrate: false,
         image_routing: None,
     })
     .unwrap()
