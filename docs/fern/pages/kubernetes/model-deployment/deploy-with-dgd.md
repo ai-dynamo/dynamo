@@ -1,5 +1,5 @@
 ---
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Deploy with DGD
 subtitle: Author a DynamoGraphDeployment spec step by step — choose a model and backend, size parallelism for your hardware, then apply it and send requests.
@@ -376,7 +376,7 @@ Now decide how many GPUs each worker needs and how to split the model across the
 
 **Will it fit?** A rough lower bound for the weights is `parameters × bytes-per-parameter`: 2 bytes for BF16/FP16, 1 for FP8. Qwen3-32B in BF16 is ~64 GB of weights, so it needs at least two 40 GB GPUs or one 80 GB GPU — and that is before the KV cache, which grows with context length and concurrency. Leave headroom.
 
-**The parallelism knobs.** A worker's total GPUs equals the product of its parallel sizes; when it spans machines, that product also equals `multinode.nodeCount × per-node GPUs`. Five knobs do different jobs:
+**The parallelism knobs.** A worker's total GPU count depends on the backend. For TensorRT-LLM, it equals TP × PP × `context_parallel_size`; MoE TP and EP split those GPUs and do not add GPUs. When a worker spans machines, its total also equals `multinode.nodeCount × per-node GPUs`. Five knobs do different jobs:
 
 - **Tensor parallelism (TP)** splits every layer's weight matrices across GPUs so one model copy spans them, cutting memory per GPU. The split is communication-heavy (an all-reduce every layer), so TP wants fast intra-node interconnect (NVLink) — keep it **within a node**.
 - **Pipeline parallelism (PP)** splits the model into sequential stages — contiguous blocks of layers, one block per GPU or node. It also cuts memory per GPU, but only passes activations at stage boundaries, so it tolerates slower links and is how you span **across nodes**.
@@ -471,14 +471,14 @@ To pick actual numbers, start from a **[recipe](https://github.com/ai-dynamo/dyn
           - ./engine_configs/qwen3/agg.yaml  # set tensor_parallel_size: 2 here
           resources:
             limits:
-              nvidia.com/gpu: "2"            # must equal TP × PP from the engine config
+              nvidia.com/gpu: "2"            # must equal TP × PP (× CP if above 1) from the engine config
 ```
 
 </Tab>
 </Tabs>
 
 > [!IMPORTANT]
-> **For TensorRT-LLM, set parallelism in the engine config.** TP, PP, and MoE parallelism are keys in the engine-config YAML referenced by `--extra-engine-args`: `tensor_parallel_size`, `pipeline_parallel_size`, `moe_tensor_parallel_size`, and `moe_expert_parallel_size`. A key in that file replaces the value from the worker flag that sets the same engine argument, such as `--tensor-parallel-size`, so edit the YAML file. See [Engine argument precedence](../../reference/backends/tensorrt-llm-configuration.mdx#engine-argument-precedence). Start from a per-model config under [`examples/backends/trtllm/engine_configs/`](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends/trtllm/engine_configs/README.md) (it ships `agg.yaml`, `prefill.yaml`, and `decode.yaml` variants), and keep the worker's `nvidia.com/gpu` limit equal to the product of those sizes.
+> **For TensorRT-LLM, set parallelism in the engine config.** TP, PP, and MoE parallelism are keys in the engine-config YAML referenced by `--extra-engine-args`: `tensor_parallel_size`, `pipeline_parallel_size`, `moe_tensor_parallel_size`, and `moe_expert_parallel_size`. A key in that file replaces the value from the worker flag that sets the same engine argument, such as `--tensor-parallel-size`, so edit the YAML file. See [Engine argument precedence](../../reference/backends/tensorrt-llm-configuration.mdx#engine-argument-precedence). Start from a per-model config under [`examples/backends/trtllm/engine_configs/`](https://github.com/ai-dynamo/dynamo/tree/main/examples/backends/trtllm/engine_configs/README.md) (it ships `agg.yaml`, `prefill.yaml`, and `decode.yaml` variants), and set the worker's `nvidia.com/gpu` limit to `tensor_parallel_size` × `pipeline_parallel_size` (times `context_parallel_size` when it is above 1). That product is the worker's total; for a multinode worker, set each pod's limit to the product divided by `multinode.nodeCount`. The MoE sizes do not add GPUs. With `moe_cluster_parallel_size` at its default of 1 and the default (Ulysses) context-parallel type, `moe_tensor_parallel_size` × `moe_expert_parallel_size` must equal `tensor_parallel_size`, so TP 4 with MoE TP 2 and EP 2 needs 4 GPUs. With Helix context parallelism and the same default MoE cluster size of 1, that MoE product must equal `tensor_parallel_size` × `context_parallel_size`; TP 2 with CP 2 requires an MoE product of 4. TensorRT-LLM rejects `moe_expert_parallel_size` above 1 when `context_parallel_size` is above 1 with the default (Ulysses) context-parallel type, so keep EP at 1 in that case.
 
 **Context length.** There is no uniform DGD field for maximum context length — it is an engine flag: `--max-model-len` (vLLM), `--context-length` (SGLang), or `max_seq_len` in the engine config (TensorRT-LLM). Longer context needs more free GPU memory for the KV cache, so it trades off against parallel size and concurrency. Set it when the default does not match your workload, for example `--max-model-len 32000`.
 
@@ -516,7 +516,7 @@ kubectl wait --for=condition=Ready dynamographdeployment/qwen3-32b-agg \
   -n ${NAMESPACE} --timeout=600s
 ```
 
-If it stalls, `kubectl describe dynamographdeployment <name> -n ${NAMESPACE}` and the operator events surface the cause. Common rejections: a multinode component with neither Grove nor LWS installed, an `nvidia.com/gpu` limit that does not equal tensor-parallel × pipeline-parallel size, or a required Secret reference that cannot be resolved.
+If it stalls, `kubectl describe dynamographdeployment <name> -n ${NAMESPACE}` and the operator events surface the cause. Common rejections: a multinode component with neither Grove nor LWS installed, an `nvidia.com/gpu` limit that does not equal tensor-parallel × pipeline-parallel size (for TensorRT-LLM, times `context_parallel_size` when it is above 1), or a required Secret reference that cannot be resolved.
 
 </Step>
 
@@ -847,7 +847,7 @@ spec:
             requests:
               nvidia.com/gpu: "2"
             limits:
-              nvidia.com/gpu: "2"              # substitute: must equal TP × PP from the engine config
+              nvidia.com/gpu: "2"              # substitute: must equal TP × PP (× CP if above 1) from the engine config
           volumeMounts:
           - name: model-cache                  # substitute: drop the volume + mount if not caching
             mountPath: /home/dynamo/.cache/huggingface
