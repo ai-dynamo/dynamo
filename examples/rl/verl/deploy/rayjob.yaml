@@ -1,0 +1,190 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# GRPO on GSM8K with verl's PPO trainer and the verl-recipe Dynamo rollout
+# backend, as a KubeRay RayJob on one 8-GPU node. Inside the Ray head Pod the
+# recipe starts etcd, NATS, a Dynamo frontend with the KV router, and four vLLM
+# engines (tensor parallel 2). The engines share the GPUs with the FSDP
+# trainer: they sleep while it trains and receive the new weights over CUDA
+# IPC. No DynamoGraphDeployment is involved. KubeRay deletes the Ray cluster,
+# and every Dynamo process with it, after the job ends.
+#
+# The entrypoint is verl's trainer module with Hydra overrides. Keys under
+# engine_kwargs.dynamo need the ++ prefix. KubeRay pastes the entrypoint
+# unquoted into a bash script, so keep "#" out of it.
+apiVersion: ray.io/v1
+kind: RayJob
+metadata:
+  name: verl-grpo
+spec:
+  entrypoint: >-
+    python3 -m verl.trainer.main_ppo
+    --config-path /opt/verl/recipe/dynamo/config
+    --config-name dynamo_trainer_v1_colocate
+    hydra.run.dir=/data/runs/verl-grpo/hydra
+    algorithm.adv_estimator=grpo
+    algorithm.use_kl_in_reward=False
+    data.train_files=/data/gsm8k/train.parquet
+    data.val_files=/data/gsm8k/test.parquet
+    data.train_batch_size=64
+    data.max_prompt_length=512
+    data.max_response_length=1024
+    data.filter_overlong_prompts=True
+    data.truncation=error
+    actor_rollout_ref.model.path=/data/models/Qwen2.5-7B-Instruct
+    actor_rollout_ref.model.use_remove_padding=True
+    actor_rollout_ref.model.enable_gradient_checkpointing=True
+    actor_rollout_ref.actor.optim.lr=1e-6
+    actor_rollout_ref.actor.ppo_mini_batch_size=16
+    actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=4
+    actor_rollout_ref.actor.use_kl_loss=True
+    actor_rollout_ref.actor.kl_loss_coef=0.001
+    actor_rollout_ref.actor.kl_loss_type=low_var_kl
+    actor_rollout_ref.actor.entropy_coeff=0
+    actor_rollout_ref.actor.fsdp_config.param_offload=False
+    actor_rollout_ref.actor.fsdp_config.optimizer_offload=False
+    actor_rollout_ref.ref.fsdp_config.param_offload=True
+    actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=8
+    actor_rollout_ref.rollout.name=dynamo
+    actor_rollout_ref.rollout.mode=async
+    actor_rollout_ref.rollout.tensor_model_parallel_size=2
+    actor_rollout_ref.rollout.gpu_memory_utilization=0.6
+    actor_rollout_ref.rollout.n=8
+    actor_rollout_ref.rollout.calculate_log_probs=True
+    actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=8
+    ++actor_rollout_ref.rollout.engine_kwargs.dynamo.router_mode=kv
+    ++actor_rollout_ref.rollout.engine_kwargs.dynamo.thunderagent.enabled=false
+    ++actor_rollout_ref.rollout.engine_kwargs.dynamo.request_engine_data=true
+    ++actor_rollout_ref.rollout.engine_kwargs.dynamo.request_completion_token_ids=true
+    ++actor_rollout_ref.rollout.engine_kwargs.dynamo.request_timeout_s=1800
+    ++actor_rollout_ref.rollout.engine_kwargs.dynamo.free_engine_on_train=true
+    ++ray_kwargs.ray_init.runtime_env.env_vars.VERL_DYNAMO_LOG_DIR=/data/runs/verl-grpo/dynamo-logs
+    "trainer.logger=[console]"
+    trainer.project_name=verl-dynamo
+    trainer.experiment_name=gsm8k-grpo
+    trainer.n_gpus_per_node=8
+    trainer.nnodes=1
+    trainer.val_before_train=True
+    trainer.test_freq=5
+    trainer.save_freq=-1
+    trainer.total_training_steps=15
+    trainer.default_local_dir=/data/runs/verl-grpo/checkpoints
+    trainer.rollout_data_dir=/data/runs/verl-grpo/rollouts
+    trainer.validation_data_dir=/data/runs/verl-grpo/validation
+  submissionMode: K8sJobMode
+  shutdownAfterJobFinishes: true
+  ttlSecondsAfterFinished: 30
+  # Caps the whole run, startup included; KubeRay then stops the job and
+  # deletes the cluster.
+  activeDeadlineSeconds: 3600
+  backoffLimit: 0
+  submitterPodTemplate:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: ray-job-submitter
+          # Runs only the ray CLI. Keep the tag at the Ray version of the
+          # trainer image; without this template the submitter would pull the
+          # trainer image.
+          image: rayproject/ray:2.60.0-py312
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+  rayClusterSpec:
+    # The Ray version in the trainer image (image label ai.dynamo.rl.ray-version).
+    # 2.53 or later also gives HTTP health probes; the image has no wget.
+    rayVersion: "2.60.0"
+    headGroupSpec:
+      rayStartParams: {}
+      template:
+        spec:
+          # Keeps service-link variables such as ETCD_PORT out of the
+          # environment of the etcd, NATS and Dynamo processes the recipe starts.
+          enableServiceLinks: false
+          # The trainer image is linux/amd64 only.
+          nodeSelector:
+            kubernetes.io/arch: amd64
+          # The image user (uid 1000, gid 0). fsGroup makes the volume writable.
+          securityContext:
+            runAsUser: 1000
+            runAsNonRoot: true
+            fsGroup: 1000
+            fsGroupChangePolicy: OnRootMismatch
+          # Tolerates a NoSchedule taint on key nvidia.com/gpu with any value.
+          # Adapt it to the taints of your GPU nodes.
+          tolerations:
+            - key: nvidia.com/gpu
+              operator: Exists
+              effect: NoSchedule
+          containers:
+            - name: ray-head
+              image: ${VERL_TRAINER_IMAGE}
+              # No command: KubeRay supplies its own `ray start`. The recipe
+              # reads these variables before Ray starts its workers.
+              env:
+                - name: VERL_USE_EXTERNAL_MODULES
+                  value: recipe.dynamo.register
+                - name: PYTHONUNBUFFERED
+                  value: "1"
+                # A failed weight-update self-test stops the run instead of
+                # only logging a warning.
+                - name: VERL_DYNAMO_REFIT_STRICT
+                  value: "1"
+                - name: HF_DATASETS_CACHE
+                  value: /tmp/hf-datasets-cache
+                - name: HF_HOME
+                  value: /data/hf-home
+                - name: POD_IP
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: status.podIP
+                # Binds Dynamo's request plane to the Pod IP.
+                - name: DYN_TCP_RPC_HOST
+                  value: $(POD_IP)
+                - name: HF_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: hf-token-secret
+                      key: HF_TOKEN
+                      optional: true
+              resources:
+                requests:
+                  cpu: "64"
+                  memory: 800Gi
+                  nvidia.com/gpu: "8"
+                limits:
+                  cpu: "64"
+                  memory: 800Gi
+                  nvidia.com/gpu: "8"
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                - name: dshm
+                  mountPath: /dev/shm
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: verl-dynamo-data
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 256Gi
+    # One node holds the 7B run. More nodes need a worker group with the same
+    # Pod template, a ReadWriteMany volume and a matching trainer.nnodes.
+    workerGroupSpecs: []

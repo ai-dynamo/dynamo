@@ -82,6 +82,7 @@ api_docs:
   - '**/Cargo.toml'
 
 examples:
+  - 'tests/rl/test_*_example.py'
   - '.github/workflows/pre-merge.yml'
   - 'recipes/**'
   - 'recipes/**/.kustomize-matrix.yaml'
