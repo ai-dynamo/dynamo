@@ -97,6 +97,14 @@ async fn paused_http_tool_progress(
             if only_family.is_some_and(|only| family != only) {
                 continue;
             }
+            let glm_native = family == "glm47" && !guided;
+            if glm_native {
+                for marker in [" STAGE_TWO ", " END"] {
+                    let (prefix, _) = native.split_once(marker).unwrap();
+                    assert!(prefix.rfind("<arg_value>") > prefix.rfind("</arg_value>"));
+                    assert!(!prefix.contains("</tool_call>"));
+                }
+            }
             for named in if guided {
                 vec![false, true]
             } else {
@@ -178,6 +186,12 @@ async fn paused_http_tool_progress(
                     .await
                     .unwrap_or(false);
                     progress.push(reached);
+                    if glm_native && reached {
+                        assert_eq!(ids.len(), 1, "{shape}: stable tool-call ID");
+                        assert!(!ids[0].is_empty(), "{shape}: empty tool-call ID");
+                        assert!(finishes.is_empty(), "{shape}: finished before closing tags");
+                        assert!(serde_json::from_str::<serde_json::Value>(&arguments).is_err());
+                    }
                     if buffered_kimi_native && !reached {
                         assert!(
                             names.is_empty(),
@@ -488,6 +502,105 @@ async fn eight_family_http_sse_replay() {
             .unwrap()
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn glm_native_arguments_stream_before_closing_tags_over_http_sse() {
+    if crate::test_utils::run_isolated(
+        concat!(
+            module_path!(),
+            "::glm_native_arguments_stream_before_closing_tags_over_http_sse"
+        ),
+        &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
+    ) {
+        return;
+    }
+    paused_http_tool_progress(false, Some("glm47"), false).await;
+}
+
+#[tokio::test]
+async fn glm_unclosed_opener_preserves_engine_stop_over_http() {
+    if crate::test_utils::run_isolated(
+        concat!(
+            module_path!(),
+            "::glm_unclosed_opener_preserves_engine_stop_over_http"
+        ),
+        &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "2")],
+    ) {
+        return;
+    }
+    let (port, cancel, join) = start_unified_replay(
+        "glm47",
+        "The tag is <tool_call>shell".into(),
+        "{}".into(),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let body = client
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model":"replay",
+            "messages":[{"role":"user","content":"explain the tag"}],
+            "stream":true,
+            "tools":[{"type":"function","function":{"name":"shell","parameters":{"type":"object","properties":{}}}}],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/v1/responses"))
+        .json(&serde_json::json!({
+            "model":"replay",
+            "input":"explain the tag",
+            "store":false,
+            "tools":[{"type":"function","name":"shell","parameters":{"type":"object","properties":{}}}],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    cancel.cancel();
+    tokio::time::timeout(std::time::Duration::from_secs(5), join)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    let mut events = body.lines().filter_map(|line| line.strip_prefix("data: "));
+    assert_eq!(events.next_back(), Some("[DONE]"));
+    let mut text = String::new();
+    let mut finishes = Vec::new();
+    for data in events {
+        let event: serde_json::Value = serde_json::from_str(data).unwrap();
+        for choice in event["choices"].as_array().unwrap() {
+            assert!(choice["delta"]["tool_calls"].is_null(), "{choice}");
+            text.push_str(choice["delta"]["content"].as_str().unwrap_or_default());
+            if let Some(finish) = choice["finish_reason"].as_str() {
+                finishes.push(finish.to_owned());
+            }
+        }
+    }
+    assert_eq!(text, "The tag is ");
+    assert_eq!(finishes, ["stop"], "{body}");
+    assert_eq!(response["status"], "completed", "{response}");
+    assert!(response["incomplete_details"].is_null(), "{response}");
 }
 
 #[tokio::test]

@@ -3482,8 +3482,7 @@ impl ChoiceState {
     }
 
     pub(crate) fn unterminated_finish_reason(&self) -> Option<FinishReason> {
-        self.normalize_finish_reason(Some(FinishReason::Stop))
-            .filter(|reason| *reason == FinishReason::Length || *reason == FinishReason::ToolCalls)
+        unterminated_tool_finish_reason(self.tool_emitted, self.has_truncation_evidence(None))
     }
 
     /// Whether this choice has emitted a tool-call delta so far.
@@ -3515,13 +3514,17 @@ impl ChoiceState {
         normalize_tool_finish_reason(
             finish_reason,
             self.tool_emitted,
-            self.incomplete_native_call
-                || !self.pending_tool_calls.is_empty()
-                || !self.pending_parsed_tool_calls.is_empty()
-                || !self.pending_kimi_native_tool_calls.is_empty()
-                || !self.abandoned_kimi_parser_indices.is_empty()
-                || has_incomplete_call_evidence(&self.parser_call_completion),
+            self.has_truncation_evidence(finish_reason),
         )
+    }
+
+    fn has_truncation_evidence(&self, finish_reason: Option<FinishReason>) -> bool {
+        (self.incomplete_native_call && !is_glm_engine_stop(&self.family, finish_reason))
+            || !self.pending_tool_calls.is_empty()
+            || !self.pending_parsed_tool_calls.is_empty()
+            || !self.pending_kimi_native_tool_calls.is_empty()
+            || !self.abandoned_kimi_parser_indices.is_empty()
+            || has_incomplete_call_evidence(&self.parser_call_completion)
     }
 }
 
@@ -3642,6 +3645,7 @@ fn text_delta(text: String) -> Vec<UnifiedParserEvent> {
 #[derive(Debug)]
 pub struct CompleteOutput {
     pub incomplete_native_call: bool,
+    pub streamable_incomplete: bool,
     pub text: String,
     pub reasoning: String,
     pub tool_calls: Vec<ChatCompletionMessageToolCall>,
@@ -3833,10 +3837,7 @@ fn parse_complete_in_mode(
         });
         kimi_native && incomplete_kimi_native_call(&parsed.events)
     };
-    let mut output = UnifiedParserOutput::default();
-    output.push_text(structured_json);
-    output.append(&mut parsed);
-    let completed_indices: HashSet<_> = output
+    let completed_indices: HashSet<_> = parsed
         .events
         .iter()
         .filter_map(|event| match event {
@@ -3844,6 +3845,15 @@ fn parse_complete_in_mode(
             _ => None,
         })
         .collect();
+    // GLM's tail suppression leaves previously emitted argument deltas in parsed.events.
+    let streamable_incomplete = glm_native
+        && incomplete_native_call
+        && parsed.events.iter().any(|event| {
+            matches!(event, UnifiedParserEvent::ToolCall(call) if !completed_indices.contains(&call.tool_index))
+        });
+    let mut output = UnifiedParserOutput::default();
+    output.push_text(structured_json);
+    output.append(&mut parsed);
     let mut seen = HashSet::new();
     let mut completed_indices = output.events.iter().filter_map(|event| match event {
         UnifiedParserEvent::ToolCall(call)
@@ -3918,6 +3928,7 @@ fn parse_complete_in_mode(
     Ok(CompleteOutput {
         events: ordered_events,
         incomplete_native_call,
+        streamable_incomplete,
         text,
         reasoning,
         tool_calls,
@@ -4189,17 +4200,25 @@ fn stream_chunks_for_choices(
 }
 
 impl ChoiceRecord {
-    fn normalize_finish_reason(&self, finish_reason: Option<FinishReason>) -> Option<FinishReason> {
+    fn normalize_finish_reason(
+        &self,
+        finish_reason: Option<FinishReason>,
+        family: &str,
+    ) -> Option<FinishReason> {
         normalize_tool_finish_reason(
             finish_reason,
             self.tool_emitted,
-            self.incomplete_native_call
-                || !self.pending_tool_calls.is_empty()
-                || !self.pending_parsed_tool_calls.is_empty()
-                || self.pending_kimi_native_tool_call
-                || !self.abandoned_kimi_parser_indices.is_empty()
-                || has_incomplete_call_evidence(&self.parser_call_completion),
+            self.has_truncation_evidence(finish_reason, family),
         )
+    }
+
+    fn has_truncation_evidence(&self, finish_reason: Option<FinishReason>, family: &str) -> bool {
+        (self.incomplete_native_call && !is_glm_engine_stop(family, finish_reason))
+            || !self.pending_tool_calls.is_empty()
+            || !self.pending_parsed_tool_calls.is_empty()
+            || self.pending_kimi_native_tool_call
+            || !self.abandoned_kimi_parser_indices.is_empty()
+            || has_incomplete_call_evidence(&self.parser_call_completion)
     }
 
     fn remember_state(&mut self, state: &ChoiceState) {
@@ -4313,9 +4332,10 @@ fn finish_unterminated_choices(
                     &mut record.pending_parsed_tool_calls,
                     family,
                 );
-                if let Some(reason @ (FinishReason::Length | FinishReason::ToolCalls)) =
-                    record.normalize_finish_reason(Some(FinishReason::Stop))
-                {
+                if let Some(reason) = unterminated_tool_finish_reason(
+                    record.tool_emitted,
+                    record.has_truncation_evidence(None, family),
+                ) {
                     let mut choice = base;
                     choice.finish_reason = Some(reason);
                     chunks.push(FinishedStreamChunk::Choice(choice));
@@ -4324,6 +4344,19 @@ fn finish_unterminated_choices(
         }
     }
     chunks
+}
+
+// A suppressed GLM opener does not by itself override explicit engine EOS.
+pub(super) fn is_glm_engine_stop(family: &str, finish_reason: Option<FinishReason>) -> bool {
+    family == GLM47_UNIFIED_FAMILY && finish_reason == Some(FinishReason::Stop)
+}
+
+fn unterminated_tool_finish_reason(tool_emitted: bool, incomplete: bool) -> Option<FinishReason> {
+    if incomplete {
+        Some(FinishReason::Length)
+    } else {
+        tool_emitted.then_some(FinishReason::ToolCalls)
+    }
 }
 
 // Live and history-only choices must expose the same unfinished-call outcome.
@@ -5084,7 +5117,7 @@ where
                         }
                         record.remember_state(&state);
                     }
-                    original.finish_reason = record.normalize_finish_reason(original.finish_reason);
+                    original.finish_reason = record.normalize_finish_reason(original.finish_reason, family);
                     if original.finish_reason.is_some() {
                         record.finished = true;
                     }
@@ -5409,7 +5442,16 @@ where
                 // Pass-through indices are assigned by choices_for, so completion
                 // evidence must be remapped before accepting its terminal decision.
                 for choice in &mut choices {
-                    choice.finish_reason = state.normalize_finish_reason(choice.finish_reason);
+                    // A normalized ToolCalls can still have come from an explicit GLM Stop.
+                    let reason = if state.incomplete_native_call
+                        && choice.finish_reason == Some(FinishReason::ToolCalls)
+                        && is_glm_engine_stop(family, terminal)
+                    {
+                        terminal
+                    } else {
+                        choice.finish_reason
+                    };
+                    choice.finish_reason = state.normalize_finish_reason(reason);
                 }
                 let mut parsed = Vec::new();
                 let record = records.entry(original.index).or_default();
@@ -7761,7 +7803,7 @@ pub(crate) mod tests {
                     Some(FinishReason::Length)
                 );
                 assert_eq!(
-                    record.normalize_finish_reason(Some(FinishReason::Stop)),
+                    record.normalize_finish_reason(Some(FinishReason::Stop), &state.family),
                     Some(FinishReason::Length)
                 );
             }
@@ -15168,17 +15210,168 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn glm_unfinished_sibling_preserves_completed_call_and_length() {
+    async fn glm_unfinished_call_finish_reason_matches_stream_and_batch_at_every_split() {
+        use dynamo_protocols::types::responses::Status;
+
+        use crate::openai::{
+            ParsingOptions,
+            chat_completions::aggregator::DeltaAggregator,
+            responses::{ResponseParams, chat_completion_to_response},
+        };
+
+        let tools = vec![
+            ToolDefinition {
+                name: "get_time".into(),
+                parameters: Some(serde_json::json!({"type":"object","properties":{}})),
+                strict: None,
+            },
+            ToolDefinition {
+                name: "run".into(),
+                parameters: Some(serde_json::json!({
+                    "type": "object",
+                    "properties": {"cmd": {"type":"string"}},
+                })),
+                strict: None,
+            },
+        ];
+        let batch_options = ParsingOptions::new(Some("glm47".into()), Some("glm45".into()))
+            .with_tools(tools.clone());
+        for (input, on_stop, streamed_call, completed_count) in [
+            (
+                "<think>The tag is <tool_call>shell",
+                FinishReason::Stop,
+                None,
+                0,
+            ),
+            ("Reply: <tool_call>", FinishReason::Stop, None, 0),
+            (
+                "<tool_call>get_time</tool_call><tool_call>",
+                FinishReason::ToolCalls,
+                Some(("get_time", "{}")),
+                1,
+            ),
+            (
+                "<tool_call>run<arg_key>cmd</arg_key><arg_value>ls",
+                FinishReason::Length,
+                Some(("run", r#"{"cmd":"ls"#)),
+                0,
+            ),
+        ] {
+            for terminal in [Some(FinishReason::Stop), Some(FinishReason::Length), None] {
+                let expected = if terminal == Some(FinishReason::Stop) {
+                    on_stop
+                } else {
+                    FinishReason::Length
+                };
+                for split in input
+                    .char_indices()
+                    .map(|(at, _)| at)
+                    .chain(std::iter::once(input.len()))
+                {
+                    let context = format!("{input:?} split={split} terminal={terminal:?}");
+                    let mut tail = chunk(&input[split..], false);
+                    tail.data.as_mut().unwrap().inner.choices[0].finish_reason = terminal;
+                    let raw = [chunk(&input[..split], false), tail];
+                    let output = apply_stream(
+                        stream::iter(raw.clone()),
+                        Some(tools.clone()),
+                        None,
+                        false,
+                        UnifiedParserStartingState::None,
+                        GLM47_UNIFIED_FAMILY,
+                    )
+                    .collect::<Vec<_>>()
+                    .await;
+                    let choices = collect_choices(&output);
+                    assert_eq!(
+                        choices
+                            .iter()
+                            .filter_map(|c| c.finish_reason)
+                            .collect::<Vec<_>>(),
+                        [expected],
+                        "stream: {context}"
+                    );
+                    assert_eq!(
+                        streamed_calls(&choices),
+                        streamed_call
+                            .map(|(name, args)| (name.to_string(), args.to_string()))
+                            .as_slice(),
+                        "stream calls: {context}"
+                    );
+                    let aggregated =
+                        DeltaAggregator::apply(stream::iter(output), ParsingOptions::default())
+                            .await
+                            .unwrap();
+                    let batch = DeltaAggregator::apply(stream::iter(raw), batch_options.clone())
+                        .await
+                        .unwrap();
+                    for (path, result) in [("aggregated stream", aggregated), ("batch", batch)] {
+                        let choice = &result.inner.choices[0];
+                        assert_eq!(choice.finish_reason, Some(expected), "{path}: {context}");
+                        assert_eq!(
+                            choice
+                                .message
+                                .tool_calls
+                                .as_deref()
+                                .unwrap_or_default()
+                                .len(),
+                            completed_count,
+                            "{path}: {context}"
+                        );
+                        let response =
+                            chat_completion_to_response(result, &ResponseParams::default(), None)
+                                .unwrap();
+                        if expected == FinishReason::Length {
+                            assert_eq!(
+                                response.inner.status,
+                                Status::Incomplete,
+                                "{path}: {context}"
+                            );
+                            assert_eq!(
+                                response
+                                    .inner
+                                    .incomplete_details
+                                    .as_ref()
+                                    .map(|details| details.reason.as_str()),
+                                Some("max_output_tokens"),
+                                "{path}: {context}"
+                            );
+                        } else {
+                            assert_eq!(
+                                response.inner.status,
+                                Status::Completed,
+                                "{path}: {context}"
+                            );
+                            assert!(
+                                response.inner.incomplete_details.is_none(),
+                                "{path}: {context}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn glm_unfinished_sibling_preserves_completed_call() {
         let tools = write_file_tools();
         let complete = eight_family_calls("done")
             .into_iter()
             .find(|(family, _)| *family == GLM47_UNIFIED_FAMILY)
             .unwrap()
             .1;
-        for unfinished in [
-            "<tool_call>",
-            "<tool_call>write_file<arg_key>content</arg_key><arg_value>unfinished",
-            "<tool_call>write_file{\"count\":2,\"content\":\"valid JSON\"}",
+        // Only a sibling that has streamed partial arguments overrides engine EOS.
+        for (unfinished, expected) in [
+            ("<tool_call>", FinishReason::ToolCalls),
+            (
+                "<tool_call>write_file<arg_key>content</arg_key><arg_value>unfinished",
+                FinishReason::Length,
+            ),
+            (
+                "<tool_call>write_file{\"count\":2,\"content\":\"valid JSON\"}",
+                FinishReason::ToolCalls,
+            ),
         ] {
             let input = format!("{complete}kept {unfinished}");
             let batch = parse_complete(
@@ -15204,8 +15397,8 @@ pub(crate) mod tests {
                 .await;
                 assert_eq!(
                     collect_choices(&output).last().unwrap().finish_reason,
-                    Some(FinishReason::Length),
-                    "split={split}"
+                    Some(expected),
+                    "split={split} unfinished={unfinished}"
                 );
                 let aggregated = super::super::aggregator::DeltaAggregator::apply(
                     stream::iter(output),
@@ -15249,9 +15442,15 @@ pub(crate) mod tests {
             .collect::<Vec<_>>()
             .await;
             let choices = collect_choices(&responses);
+            // A detoured engine Stop is genuine EOS; bare stream EOF is not.
+            let expected = if terminal_detour {
+                FinishReason::Stop
+            } else {
+                FinishReason::Length
+            };
             assert_eq!(
                 choices.last().and_then(|choice| choice.finish_reason),
-                Some(FinishReason::Length),
+                Some(expected),
                 "terminal_detour={terminal_detour}"
             );
             assert!(
@@ -17309,7 +17508,7 @@ pub(crate) mod tests {
         record.remember_state(&state);
         assert_eq!(record.parser_call_completion.get(&0), Some(&true));
         assert_eq!(
-            record.normalize_finish_reason(Some(FinishReason::Stop)),
+            record.normalize_finish_reason(Some(FinishReason::Stop), &state.family),
             Some(FinishReason::ToolCalls)
         );
         assert_eq!(
@@ -17384,7 +17583,10 @@ pub(crate) mod tests {
                     other => other,
                 };
                 assert_eq!(state.normalize_finish_reason(finish), expected);
-                assert_eq!(record.normalize_finish_reason(finish), expected);
+                assert_eq!(
+                    record.normalize_finish_reason(finish, &state.family),
+                    expected
+                );
             }
             assert_eq!(
                 state.unterminated_finish_reason(),
@@ -17626,7 +17828,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn glm_reasoning_then_unclosed_tool_call_preserves_reasoning_text_and_length() {
+    async fn glm_reasoning_then_unclosed_tool_call_preserves_reasoning_and_tracks_emitted_deltas() {
         let tools = write_file_tools();
         // The truncated call streams its argument deltas unless an open prose quote
         // held it until EOF.
@@ -17664,7 +17866,8 @@ pub(crate) mod tests {
                 r#"{"content":"\"Bos""#,
             ),
         ] {
-            let streamed = if held && quote_aware_parsing() {
+            let held = held && quote_aware_parsing();
+            let streamed = if held {
                 vec![]
             } else {
                 vec![("write_file".to_string(), arguments.to_string())]
@@ -17715,9 +17918,15 @@ pub(crate) mod tests {
                     streamed,
                     "split={split} input={input}"
                 );
+                // A held call emitted nothing, so the engine's Stop remains valid.
+                let expected = if held {
+                    FinishReason::Stop
+                } else {
+                    FinishReason::Length
+                };
                 assert_eq!(
                     choices.last().and_then(|c| c.finish_reason),
-                    Some(FinishReason::Length),
+                    Some(expected),
                     "split={split} input={input}"
                 );
             }
@@ -17794,9 +18003,14 @@ pub(crate) mod tests {
             assert_eq!(calls(&batch.tool_calls), completed, "batch: {input}");
 
             let mut streamed = completed.clone();
-            if !quote_aware_parsing() {
+            let expected = if !quote_aware_parsing() {
                 streamed.push(truncated);
-            }
+                FinishReason::Length
+            } else if completed.is_empty() {
+                FinishReason::Stop
+            } else {
+                FinishReason::ToolCalls
+            };
             for split in input
                 .char_indices()
                 .map(|(at, _)| at)
@@ -17817,7 +18031,7 @@ pub(crate) mod tests {
                 assert_eq!(streamed_calls(&choices), streamed, "{context}");
                 assert_eq!(
                     choices.last().and_then(|choice| choice.finish_reason),
-                    Some(FinishReason::Length),
+                    Some(expected),
                     "{context}"
                 );
                 let aggregated = super::super::aggregator::DeltaAggregator::apply(
@@ -17827,11 +18041,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
                 let choice = &aggregated.inner.choices[0];
-                assert_eq!(
-                    choice.finish_reason,
-                    Some(FinishReason::Length),
-                    "{context}"
-                );
+                assert_eq!(choice.finish_reason, Some(expected), "{context}");
                 assert_eq!(
                     choice.message.reasoning_content.as_deref(),
                     Some(r#"Check "quote"#),
@@ -17859,25 +18069,28 @@ pub(crate) mod tests {
         let literal = r#"The literal "<tool_call>" stays visible."#;
         let example =
             r#"The syntax is "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Boston""#;
-        // Without quote-aware parsing the quoted opener starts an unfinished call.
-        for (input, quote_aware, plain, call_count) in [
+        // A literal opener can be suppressed without changing EOS when it emits no deltas.
+        for (input, quote_aware, plain, call_count, plain_unfinished) in [
             (
                 format!("<think>plan</think>{call}Done in Paris"),
                 ("Done in Paris", FinishReason::ToolCalls),
                 ("Done in Paris", FinishReason::ToolCalls),
                 1,
+                false,
             ),
             (
                 format!("{call}{literal}"),
                 (literal, FinishReason::ToolCalls),
-                (r#"The literal ""#, FinishReason::Length),
+                (r#"The literal ""#, FinishReason::ToolCalls),
                 1,
+                true,
             ),
             (
                 example.to_string(),
                 (example, FinishReason::Stop),
                 (r#"The syntax is ""#, FinishReason::Length),
                 0,
+                true,
             ),
         ] {
             let (expected_text, finish) = if quote_aware_parsing() {
@@ -17894,7 +18107,7 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!(
                 batch.incomplete_native_call,
-                finish == FinishReason::Length,
+                !quote_aware_parsing() && plain_unfinished,
                 "batch: {input}"
             );
             assert_eq!(batch.text, expected_text, "batch: {input}");
