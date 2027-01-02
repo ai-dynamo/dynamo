@@ -268,9 +268,11 @@ pub(super) fn replay_selector_with_seed(
         ));
     }
 
+    // The default policy scores by this label, so replay passes the one the live router does.
+    let label = worker_type.default_selector_label();
     Ok(match selector_seed {
-        Some(seed) => DefaultWorkerSelector::new_seeded(Some(selection_config), "replay", seed),
-        None => DefaultWorkerSelector::new(Some(selection_config), "replay"),
+        Some(seed) => DefaultWorkerSelector::new_seeded(Some(selection_config), label, seed),
+        None => DefaultWorkerSelector::new(Some(selection_config), label),
     })
 }
 
@@ -339,7 +341,11 @@ pub(crate) fn replay_router_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dynamo_scheduler::host::WorkerSelector;
+    use dynamo_kv_router::plugins::worker_selection::WorkerSelectionPolicyContext;
+    use dynamo_scheduler::host::{
+        OverlapSignals, ScheduleMode, SchedulingRequest, WorkerSelectionInput, WorkerSelector,
+    };
+    use dynamo_slot_tracker::host::WorkerLoadProjection;
 
     #[test]
     fn router_hint_metadata_covers_each_rank_and_keys_are_built_once() {
@@ -394,6 +400,66 @@ mod tests {
                 .to_string()
                 .contains("offline replay does not support request_classifier")
         );
+    }
+
+    /// With prefill tracking off, the live default subtracts the cached blocks of an aggregated
+    /// worker from its decode load.
+    #[test]
+    fn default_replay_selector_picks_the_worker_the_live_default_picks() {
+        let config = KvRouterConfig {
+            router_track_prefill_tokens: false,
+            ..Default::default()
+        };
+        let workers = replay_workers_with_configs(&MockerConfig::default(), 2);
+        // `cached` holds 8 of the prompt's 10 blocks and runs 5 more blocks than `other`.
+        let [cached, other] = [0, 1].map(WorkerWithDpRank::from_worker_id);
+        let load = |active_decode_blocks| WorkerLoadProjection {
+            active_decode_blocks,
+            ..Default::default()
+        };
+        let mut overlap = OverlapSignals::default();
+        overlap.tier_overlap_blocks.device.insert(cached, 8);
+        overlap.effective_overlap_blocks.insert(cached, 8.0);
+        overlap.effective_cached_tokens.insert(cached, 128);
+        let request = SchedulingRequest {
+            mode: ScheduleMode::QueryOnly { request_id: None },
+            token_seq: None,
+            isl_tokens: 160,
+            caller_hints: Default::default(),
+            affinity_target: None,
+            pinned_worker: None,
+            allowed_worker_ids: None,
+            routing_constraints: Default::default(),
+            router_config_override: None,
+            track_prefill_tokens: config.router_track_prefill_tokens,
+            policy_class: None,
+            session_context: None,
+            overlap,
+            kv_transfer_candidates: None,
+            retain_kv_transfer_chain: false,
+            shared_cache_hits: None,
+            worker_loads: [(cached, load(20)), (other, load(15))]
+                .into_iter()
+                .collect(),
+            resp_tx: None,
+        };
+        let pick = |selector: &dyn WorkerSelector<ReplayWorkerConfig>| {
+            let eligibility = request.eligibility();
+            let input = WorkerSelectionInput::configured(&workers, &request, eligibility, 16);
+            selector.select_worker(input).unwrap().worker
+        };
+
+        let live = dynamo_router_policies::default_factory()(WorkerSelectionPolicyContext::new(
+            &SelectionConfig::from(&config),
+            WorkerType::Aggregated,
+            RoutingPartitionRef::new("replay", "default"),
+        ));
+        assert_eq!(pick(&live), cached);
+        for seed in [None, Some(42)] {
+            let replay =
+                replay_selector_with_seed(&config, WorkerType::Aggregated, None, seed).unwrap();
+            assert_eq!(pick(&replay), cached, "seed {seed:?}");
+        }
     }
 
     fn policy_config(yaml: &str) -> (tempfile::NamedTempFile, KvRouterConfig) {
