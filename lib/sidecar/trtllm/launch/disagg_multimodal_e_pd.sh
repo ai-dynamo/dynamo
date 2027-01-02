@@ -177,6 +177,6 @@ if [[ "$EPD_MODE" == e_p_d ]]; then
         --served_model_name "$MODEL" --max_seq_len "$CONTEXT" --extra_llm_api_options "$RUN_DIR/pd.yaml" &
     DYN_SYSTEM_PORT="$DECODE_SYSTEM_PORT" "${SIDECAR_CMD[@]}" \
         --grpc-endpoint "127.0.0.1:$DECODE_GRPC_PORT" --model-path "$MODEL_PATH" \
-        --disaggregation-mode decode --context-length "$CONTEXT" &
+        --disaggregation-mode decode --epd-decode --context-length "$CONTEXT" &
 fi
 wait_any_exit
