@@ -21,6 +21,11 @@ trap 'rm -rf "$tmp_dir"' EXIT
 mkdir -p "$tmp_dir/first" "$tmp_dir/second"
 cp -R docs "$tmp_dir/first/docs"
 cp -R docs "$tmp_dir/second/docs"
+# gen_llms_tables.py imports its shared write helper from the root scripts/.
+for tree in first second; do
+  mkdir -p "$tmp_dir/$tree/scripts"
+  cp scripts/generated_output.py "$tmp_dir/$tree/scripts/"
+done
 
 outputs=(
   docs/fern/pages/reference/general/compatibility.mdx
