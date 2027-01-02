@@ -191,6 +191,82 @@ func TestFailoverCascade_MultipleFailedPodsAllDeleted(t *testing.T) {
 	assert.Empty(t, remaining.Items, "all pods in the engine group should be deleted")
 }
 
+func TestFailoverCascade_MaxLostMembers(t *testing.T) {
+	tests := []struct {
+		name          string
+		maxLost       string
+		failedMembers int
+		wantErr       bool
+		wantRemaining int
+	}{
+		{name: "one lost member within a tolerance of one keeps the group", maxLost: "1", failedMembers: 1, wantRemaining: 4},
+		{name: "two lost members within a tolerance of two keep the group", maxLost: "2", failedMembers: 2, wantRemaining: 4},
+		{name: "two lost members beyond a tolerance of one delete the group", maxLost: "1", failedMembers: 2, wantRemaining: 0},
+		{name: "an explicit tolerance of zero deletes the group", maxLost: "0", failedMembers: 1, wantRemaining: 0},
+		{name: "an invalid tolerance is an error and deletes nothing", maxLost: "many", failedMembers: 1, wantErr: true, wantRemaining: 4},
+		{name: "a negative tolerance is an error and deletes nothing", maxLost: "-1", failedMembers: 1, wantErr: true, wantRemaining: 4},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Build a four-member engine group that carries the tolerance, with the first members failed")
+			members := make([]client.Object, 0, 4)
+			for i, name := range []string{"ldr-0", "wkr-1-0", "wkr-2-0", "wkr-3-0"} {
+				phase := corev1.PodRunning
+				if i < tt.failedMembers {
+					phase = corev1.PodFailed
+				}
+				member := newFailoverPod(name, phase, "0", "0")
+				member.Annotations = map[string]string{
+					commonconsts.KubeAnnotationDynamoFailoverMaxLostMembers: tt.maxLost,
+				}
+				members = append(members, member)
+			}
+			r, c := newCascadeReconciler(members...)
+
+			t.Log("Reconcile the member that failed last")
+			_, err := r.Reconcile(context.Background(), ctrl.Request{
+				NamespacedName: client.ObjectKeyFromObject(members[tt.failedMembers-1]),
+			})
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			t.Log("Verify the group is kept or deleted as a whole")
+			var remaining corev1.PodList
+			require.NoError(t, c.List(context.Background(), &remaining, client.InNamespace(cascadeTestNamespace)))
+			assert.Len(t, remaining.Items, tt.wantRemaining)
+		})
+	}
+}
+
+func TestFailoverCascade_MaxLostMembersCountsOnlyOwnGroup(t *testing.T) {
+	t.Log("Build a group with one failed member next to failed members of another engine and another replica")
+	annotations := map[string]string{commonconsts.KubeAnnotationDynamoFailoverMaxLostMembers: "1"}
+	failedPod := newFailoverPod("ldr-0", corev1.PodFailed, "0", "0")
+	failedPod.Annotations = annotations
+	sibling := newFailoverPod("wkr-1-0", corev1.PodRunning, "0", "0")
+	sibling.Annotations = annotations
+	otherEngine := newFailoverPod("ldr-1", corev1.PodFailed, "0", "1")
+	otherEngine.Annotations = annotations
+	otherReplica := newFailoverPod("ldr-r1-0", corev1.PodFailed, "1", "0")
+	otherReplica.Annotations = annotations
+	r, c := newCascadeReconciler(failedPod, sibling, otherEngine, otherReplica)
+
+	t.Log("Reconcile the failed member")
+	_, err := r.Reconcile(context.Background(), ctrl.Request{
+		NamespacedName: client.ObjectKeyFromObject(failedPod),
+	})
+	require.NoError(t, err)
+
+	t.Log("Verify failed pods of other groups did not count against this group")
+	var remaining corev1.PodList
+	require.NoError(t, c.List(context.Background(), &remaining, client.InNamespace(cascadeTestNamespace)))
+	assert.Len(t, remaining.Items, 4)
+}
+
 func TestFailoverCascade_PodWithoutLabelIgnored(t *testing.T) {
 
 	unlabeled := &corev1.Pod{

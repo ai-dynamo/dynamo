@@ -933,6 +933,7 @@ _Appears in:_
 | `enabled` _boolean_ | Enabled activates failover mode. |  | Required: \{\} <br /> |
 | `mode` _[GPUMemoryServiceMode](#gpumemoryservicemode)_ | Mode selects the failover deployment topology.<br />intraPod: engine containers run within the same pod (requires gpuMemoryService.enabled).<br />interPod: a dedicated GMS weight server pod + engine pods per rank (requires Grove). | intraPod | Enum: [intraPod interPod] <br />Optional: \{\} <br /> |
 | `numShadows` _integer_ | NumShadows is the number of shadow (standby) engine pods per rank.<br />Total engine pods per rank = NumShadows + 1 (1 primary + NumShadows shadows).<br />NumShadows is only meaningful for mode=interPod; intraPod uses a fixed<br />1 primary + 1 shadow sidecar layout and any value other than 1 is<br />rejected at admission time. | 1 | Minimum: 1 <br />Optional: \{\} <br /> |
+| `maxLostMembers` _integer_ | MaxLostMembers is the number of member pods of one engine group that<br />may end before the operator deletes the whole group. An engine group is<br />the set of pods, one per rank, that form one engine. The default of 0<br />deletes the group as soon as any member ends. Set a higher value only<br />when the engine keeps serving without the lost members. It applies to<br />every engine group of the service, to the primary and to its shadows<br />alike. It is valid only for mode=interPod and must be less than<br />multinode.nodeCount. A member counts as lost while its ended pod<br />exists. Once that pod is deleted and replaced, the member counts as<br />present again. Changing the value rolls the engine pods. | 0 | Minimum: 0 <br />Optional: \{\} <br /> |
 
 
 #### FrontendSidecarSpec
@@ -2483,6 +2484,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `mode` _[GPUMemoryServiceMode](#gpumemoryservicemode)_ | mode selects the failover deployment topology. Must match<br />`spec.experimental.gpuMemoryService.mode` (or<br />`spec.components[*].experimental.gpuMemoryService.mode` inside a<br />DynamoGraphDeployment). | IntraPod | Enum: [IntraPod InterPod] <br />Optional: \{\} <br /> |
 | `numShadows` _integer_ | numShadows is the number of shadow (standby) engine containers per<br />rank. Reserved for future use; the operator currently creates exactly<br />one shadow. | 1 | Maximum: 1 <br />Minimum: 1 <br />Optional: \{\} <br /> |
+| `maxLostMembers` _integer_ | maxLostMembers is the number of member pods of one engine group that<br />may end before the operator deletes the whole group. An engine group is<br />the set of pods, one per rank, that form one engine. The default of 0<br />deletes the group as soon as any member ends. Set a higher value only<br />when the engine keeps serving without the lost members. It applies to<br />every engine group of the component, to the primary and to its shadows<br />alike. It is valid only for mode InterPod and must be less than<br />`multinode.nodeCount`. A member counts as lost while its ended pod<br />exists. Once that pod is deleted and replaced, the member counts as<br />present again. Changing the value rolls the engine pods. | 0 | Minimum: 0 <br />Optional: \{\} <br /> |
 
 
 #### FeaturesSpec
