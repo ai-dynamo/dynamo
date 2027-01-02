@@ -25,6 +25,7 @@ from .utils import (
     DynamoFrontendProcess,
     expected_ongoing_migrations,
     managed_processes_concurrently,
+    run_exact_continuation_test,
     run_migration_test,
     wait_for_endpoint_instances,
 )
@@ -38,6 +39,16 @@ DECODE_MAX_TOKENS = 512
 KV_TRANSFER_MAX_MODEL_LEN = 1024
 KV_TRANSFER_MAX_TOKENS = 192
 KV_TRANSFER_PROMPT_REPETITIONS = 800
+EXACT_MAX_MODEL_LEN = 1024
+EXACT_MAX_TOKENS = 384
+EXACT_FAULT_AFTER_TOKENS = 160
+EXACT_SAMPLING_PARAMETERS = pytest.mark.parametrize(
+    "sampling",
+    [
+        pytest.param({"temperature": 0.0}, id="greedy"),
+        pytest.param({"temperature": 1.0, "seed": 19213}, id="seeded"),
+    ],
+)
 
 # Cover each distinct migration policy with complementary lifecycle, API,
 # response, and transport values. Together these eight rows cover every pair
@@ -241,6 +252,9 @@ class DynamoWorkerProcess(ManagedProcess):
         frontend_port: Port where the frontend is running
         is_prefill: None for aggregated mode, True for prefill worker, False for decode worker
         max_model_len: Maximum input-plus-output context exposed by the worker
+        batch_invariant: Run vLLM with VLLM_BATCH_INVARIANT=1
+        enforce_eager: Disable CUDA graphs and torch.compile
+        prefix_caching: Keep vLLM's prefix cache enabled
     """
 
     def __init__(
@@ -250,6 +264,9 @@ class DynamoWorkerProcess(ManagedProcess):
         frontend_port: int,
         is_prefill: bool | None = None,
         max_model_len: int = 8192,
+        batch_invariant: bool = False,
+        enforce_eager: bool = True,
+        prefix_caching: bool = True,
     ):
         self.worker_id = worker_id
         allocated_ports: list[int] = []
@@ -288,7 +305,8 @@ class DynamoWorkerProcess(ManagedProcess):
             "dynamo.vllm",
             "--model",
             FAULT_TOLERANCE_MODEL_NAME,
-            "--enforce-eager",
+            *(["--enforce-eager"] if enforce_eager else []),
+            *([] if prefix_caching else ["--no-enable-prefix-caching"]),
             "--max-model-len",
             str(max_model_len),
             "--max-num-seqs",
@@ -331,6 +349,8 @@ class DynamoWorkerProcess(ManagedProcess):
 
         # Set environment variables
         env["DYN_REQUEST_PLANE"] = request.getfixturevalue("request_plane")
+        if batch_invariant:
+            env["VLLM_BATCH_INVARIANT"] = "1"
 
         # All workers need unique NIXL side channel ports for KV transfer
         env["VLLM_NIXL_SIDE_CHANNEL_PORT"] = str(self.nixl_side_channel_port)
@@ -613,4 +633,60 @@ def test_request_migration_vllm_decode(
                 expected_ongoing_request_count=expected_ongoing_migrations(
                     migration_limit, migration_max_seq_len
                 ),
+            )
+
+
+@pytest.mark.timeout(300)  # ~63 s per case; headroom for a cold compile cache
+@pytest.mark.nightly
+@pytest.mark.h100  # validated on H100 only
+@pytest.mark.profiled_vram_gib(4.9)  # measured NVML peak with two workers
+@pytest.mark.requested_vllm_kv_cache_bytes(331_711_000)
+@EXACT_SAMPLING_PARAMETERS
+def test_request_migration_vllm_exact_continuation(
+    request,
+    runtime_services_dynamic_ports,
+    set_ucx_tls_no_mm,
+    predownload_models,
+    sampling,
+):
+    """A migrated request reproduces the uninterrupted tokens and logprobs exactly.
+
+    The retry recomputes the delivered tokens with a prefill pass on another
+    worker. With VLLM_BATCH_INVARIANT=1, vLLM's prefill and decode give
+    bit-identical logits, and seeded sampling draws its noise from the seed and
+    the token's position, so the continuation must match token for token.
+    """
+    with DynamoFrontendProcess(
+        request, migration_limit=3, migration_max_seq_len=None
+    ) as frontend:
+        worker1, worker2 = (
+            DynamoWorkerProcess(
+                request,
+                worker_id,
+                frontend.frontend_port,
+                max_model_len=EXACT_MAX_MODEL_LEN,
+                batch_invariant=True,
+                # Keep CUDA graphs on (the serving default). With prefix caching on and
+                # --enforce-eager, this test also passed without VLLM_BATCH_INVARIANT=1.
+                enforce_eager=False,
+                # The replacement worker served the uninterrupted run; with its
+                # prefix cache on, it would reuse that run's KV instead of
+                # recomputing the delivered tokens.
+                prefix_caching=False,
+            )
+            for worker_id in ("worker1", "worker2")
+        )
+        with managed_processes_concurrently(worker1, worker2):
+            wait_for_endpoint_instances(
+                frontend.frontend_port,
+                {("backend", "generate"): 2},
+            )
+            run_exact_continuation_test(
+                frontend,
+                worker1,
+                worker2,
+                receiving_pattern="Decode Request ID: ",
+                sampling=sampling,
+                max_tokens=EXACT_MAX_TOKENS,
+                fault_after_tokens=EXACT_FAULT_AFTER_TOKENS,
             )
