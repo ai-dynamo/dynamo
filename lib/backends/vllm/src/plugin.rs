@@ -7,6 +7,7 @@
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dynamo_backend_common::plugins::*;
 use dynamo_backend_common::structural_tag::StructuralTagFlag;
@@ -31,6 +32,7 @@ pub struct VllmParameters {
     pub http_endpoint: Option<String>,
     pub rl_world_size: Option<NonZeroU32>,
     pub structural_tag: Option<StructuralTagFlag>,
+    pub decode_cancel_drain_timeout: Option<Duration>,
 }
 
 impl VllmParameters {
@@ -44,6 +46,7 @@ impl VllmParameters {
             http_endpoint,
             rl_world_size,
             structural_tag,
+            decode_cancel_drain_timeout,
             worker: _,
         } = options;
         Self {
@@ -53,6 +56,7 @@ impl VllmParameters {
                 .map(|endpoint| endpoint.as_str().to_string()),
             rl_world_size: *rl_world_size,
             structural_tag: structural_tag.clone(),
+            decode_cancel_drain_timeout: Some(*decode_cancel_drain_timeout),
         }
     }
 
@@ -63,6 +67,7 @@ impl VllmParameters {
             http_endpoint,
             rl_world_size,
             structural_tag,
+            decode_cancel_drain_timeout,
         } = self;
         options.transport = transport;
         options.http_endpoint = http_endpoint
@@ -70,6 +75,9 @@ impl VllmParameters {
             .transpose()?;
         options.rl_world_size = rl_world_size;
         options.structural_tag = structural_tag;
+        if let Some(timeout) = decode_cancel_drain_timeout {
+            options.decode_cancel_drain_timeout = timeout;
+        }
         Ok(())
     }
 
@@ -144,6 +152,7 @@ mod tests {
         );
         options.rl_world_size = NonZeroU32::new(8);
         options.structural_tag = Some(StructuralTagFlag(None));
+        options.decode_cancel_drain_timeout = Duration::from_millis(1700);
         options
     }
 
@@ -158,6 +167,10 @@ mod tests {
         assert_eq!(rebuilt.http_endpoint, expected.http_endpoint);
         assert_eq!(rebuilt.rl_world_size, expected.rl_world_size);
         assert_eq!(rebuilt.structural_tag, expected.structural_tag);
+        assert_eq!(
+            rebuilt.decode_cancel_drain_timeout,
+            expected.decode_cancel_drain_timeout
+        );
     }
 
     #[test]
@@ -171,6 +184,10 @@ mod tests {
         assert_eq!(rebuilt.http_endpoint, None);
         assert_eq!(rebuilt.rl_world_size, None);
         assert_eq!(rebuilt.structural_tag, None);
+        assert_eq!(
+            rebuilt.decode_cancel_drain_timeout,
+            defaults.decode_cancel_drain_timeout
+        );
     }
 
     #[test]

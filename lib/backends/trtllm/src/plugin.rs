@@ -7,6 +7,7 @@
 //! node-local telemetry. Direct mode is not built for TensorRT-LLM.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use dynamo_backend_common::BackendError;
 use dynamo_backend_common::error::backend_error;
@@ -37,6 +38,7 @@ pub struct TrtllmParameters {
     pub structural_tag: Option<StructuralTagFlag>,
     /// Unset keeps the engine's default, which allows them.
     pub allow_remote_media_urls: Option<bool>,
+    pub decode_cancel_drain_timeout: Option<Duration>,
 }
 
 impl TrtllmParameters {
@@ -52,6 +54,7 @@ impl TrtllmParameters {
             subagent_affinity_auth_key,
             structural_tag,
             allow_remote_media_urls,
+            decode_cancel_drain_timeout,
             worker: _,
         } = options;
         Self {
@@ -61,6 +64,7 @@ impl TrtllmParameters {
             subagent_affinity_auth_key: subagent_affinity_auth_key.clone(),
             structural_tag: structural_tag.clone(),
             allow_remote_media_urls: Some(*allow_remote_media_urls),
+            decode_cancel_drain_timeout: Some(*decode_cancel_drain_timeout),
         }
     }
 
@@ -73,6 +77,7 @@ impl TrtllmParameters {
             subagent_affinity_auth_key,
             structural_tag,
             allow_remote_media_urls,
+            decode_cancel_drain_timeout,
         } = self;
         let mut options = TrtllmEngineOptions::new(endpoint, model_path);
         options.transport = transport;
@@ -81,6 +86,9 @@ impl TrtllmParameters {
         options.structural_tag = structural_tag;
         if let Some(allow) = allow_remote_media_urls {
             options.allow_remote_media_urls = allow;
+        }
+        if let Some(timeout) = decode_cancel_drain_timeout {
+            options.decode_cancel_drain_timeout = timeout;
         }
         options
     }
@@ -164,6 +172,7 @@ mod tests {
         expected.subagent_affinity_auth_key = Some("secret".to_string());
         expected.structural_tag = Some(StructuralTagFlag(None));
         expected.allow_remote_media_urls = false;
+        expected.decode_cancel_drain_timeout = Duration::from_millis(1700);
         let rebuilt = TrtllmParameters::from_options(&expected).into_options(endpoint);
         assert_eq!(rebuilt.transport, expected.transport);
         assert_eq!(rebuilt.model_path, "org/model");
@@ -174,6 +183,10 @@ mod tests {
         );
         assert_eq!(rebuilt.structural_tag, expected.structural_tag);
         assert!(!rebuilt.allow_remote_media_urls);
+        assert_eq!(
+            rebuilt.decode_cancel_drain_timeout,
+            expected.decode_cancel_drain_timeout
+        );
     }
 
     #[test]
@@ -192,6 +205,10 @@ mod tests {
         // The engine allows remote media URLs unless a host turns them off.
         assert!(defaults.allow_remote_media_urls);
         assert!(rebuilt.allow_remote_media_urls);
+        assert_eq!(
+            rebuilt.decode_cancel_drain_timeout,
+            defaults.decode_cancel_drain_timeout
+        );
     }
 
     #[test]

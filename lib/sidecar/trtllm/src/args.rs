@@ -4,7 +4,8 @@
 use dynamo_backend_common::error::invalid_argument;
 use dynamo_backend_common::{DynamoError, WorkerConfig};
 use dynamo_sidecar_common::SidecarArgs;
-use dynamo_trtllm::TrtllmEngineOptions;
+use dynamo_trtllm::{DEFAULT_DECODE_CANCEL_DRAIN_TIMEOUT_SECS, TrtllmEngineOptions};
+use std::time::Duration;
 
 /// The shared media policy's variable. It has no flag.
 const ALLOW_REMOTE_URLS_ENV: &str = "DYN_MM_ALLOW_REMOTE_URLS";
@@ -50,6 +51,25 @@ pub struct Args {
     /// `max_tokens` are rejected.
     #[arg(long, env = "TRTLLM_CONTEXT_LENGTH", value_parser = clap::value_parser!(u32).range(1..))]
     pub context_length: Option<u32>,
+
+    /// Seconds a cancelled decode request that took a KV handoff waits for
+    /// TensorRT-LLM's response headers and first token before the sidecar
+    /// sends `Control.Abort` and releases it.
+    ///
+    /// The wait lets the KV transfer land, because the cache transceiver
+    /// releases transferred blocks when the engine finishes the request, not
+    /// when the client goes away. The default matches the default
+    /// `cache_transceiver_config.kv_transfer_timeout_ms` (60 000 ms), after
+    /// which the transceiver gives up on the transfer itself, and the abort
+    /// then finishes the request so the engine frees its blocks. If you raise
+    /// `kv_transfer_timeout_ms`, raise this to match.
+    #[arg(
+        long,
+        env = "DYN_TRTLLM_DECODE_CANCEL_DRAIN_TIMEOUT_SECS",
+        default_value_t = DEFAULT_DECODE_CANCEL_DRAIN_TIMEOUT_SECS,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub decode_cancel_drain_timeout_secs: u64,
 }
 
 impl Args {
@@ -83,6 +103,7 @@ impl Args {
             subagent_affinity_auth_key: self.subagent_affinity_auth_key,
             structural_tag: common.dyn_structural_tag.take(),
             allow_remote_media_urls: allow_remote_media_urls(allow_remote_urls)?,
+            decode_cancel_drain_timeout: Duration::from_secs(self.decode_cancel_drain_timeout_secs),
             worker: WorkerConfig {
                 default_thinking_mode: self.default_thinking_mode,
                 ..common.worker_config()
@@ -128,6 +149,8 @@ mod tests {
             "model-source",
             "--context-length",
             "4096",
+            "--decode-cancel-drain-timeout-secs",
+            "17",
             "--subagent-affinity-auth-key",
             "secret",
             "--dyn-default-thinking-mode",
@@ -171,6 +194,7 @@ mod tests {
         assert_eq!(options.transport.startup_deadline, Duration::from_secs(11));
         assert_eq!(options.model_path, "model-source");
         assert_eq!(options.context_length, Some(4096));
+        assert_eq!(options.decode_cancel_drain_timeout, Duration::from_secs(17));
         assert_eq!(
             options.subagent_affinity_auth_key.as_deref(),
             Some("secret")

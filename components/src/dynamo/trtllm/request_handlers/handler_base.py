@@ -249,9 +249,10 @@ class _DeferredAbort:
     first result arrives, then calls the real abort().
     """
 
-    def __init__(self, generation_result: GenerationResult):
+    def __init__(self, generation_result: GenerationResult, drain_timeout: float = 60):
         self._generation_result = generation_result
         self._first_token_received = False
+        self._drain_timeout = drain_timeout
 
     def signal_first_token(self) -> None:
         """Called by generate_locally() when first generation result is yielded."""
@@ -273,10 +274,17 @@ class _DeferredAbort:
             asyncio.create_task(self._wait_and_abort())
 
     async def _wait_and_abort(self) -> None:
-        """Background task: read from GenerationResult until first token, then abort."""
+        """Wait for the first token within the drain deadline, then abort."""
         try:
-            async for _ in self._generation_result:
-                break  # First result = KV transfer complete
+            async with asyncio.timeout(self._drain_timeout):
+                async for _ in self._generation_result:
+                    break  # First result = KV transfer complete
+        except TimeoutError:
+            logging.warning(
+                "Cancelled TensorRT-LLM decode produced no first token within %s "
+                "seconds; forcing abort",
+                self._drain_timeout,
+            )
         except Exception:
             pass
         if self._generation_result.finished:
@@ -362,6 +370,13 @@ class HandlerBase(BaseGenerativeHandler):
         self.runtime = config.runtime
         self.kv_block_size: int = config.kv_block_size
         self.shutdown_event = config.shutdown_event
+        self._decode_cancel_drain_timeout = int(
+            os.environ.get("DYN_TRTLLM_DECODE_CANCEL_DRAIN_TIMEOUT_SECS", "60")
+        )
+        if self._decode_cancel_drain_timeout < 1:
+            raise ValueError(
+                "DYN_TRTLLM_DECODE_CANCEL_DRAIN_TIMEOUT_SECS must be at least 1"
+            )
         self.generate_endpoint = config.generate_endpoint
         self.additional_metrics = config.additional_metrics
         self.max_seq_len = config.max_seq_len
@@ -1500,7 +1515,7 @@ class HandlerBase(BaseGenerativeHandler):
             # In disagg decode mode with remote prefill, wrap abort() to defer
             # until the first token is received (KV transfer complete).
             abort_guard = (
-                _DeferredAbort(generation_result)
+                _DeferredAbort(generation_result, self._decode_cancel_drain_timeout)
                 if self.disaggregation_mode == DisaggregationMode.DECODE
                 and disaggregated_params is not None
                 and not bypass_remote_prefill
