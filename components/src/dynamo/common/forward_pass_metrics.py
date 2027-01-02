@@ -202,6 +202,14 @@ class ForwardPassMetrics(
     # read as one iteration.
     iteration_id: int | None = None
 
+    # Cumulative completed passes (wall_time > 0) per (worker_id, dp_rank) that ran
+    # decode and no prefill. Heartbeats repeat it; None if uncounted (e.g. SGLang).
+    num_decode_only_passes: int | None = None
+
+    # Cumulative completed passes that ran decode requests and also computed
+    # prefill tokens. Counted and reported like num_decode_only_passes.
+    num_mixed_passes: int | None = None
+
     def is_idle(self) -> bool:
         """Whether both scheduled and queued work are empty."""
         return (
