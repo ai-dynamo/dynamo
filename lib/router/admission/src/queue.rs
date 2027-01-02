@@ -178,6 +178,16 @@ impl RecheckPlan {
             && self.lanes.is_empty()
     }
 
+    fn single_worker(&self) -> Option<WorkerWithDpRank> {
+        if self.all || self.capacity || self.affinity || !self.lanes.is_empty() {
+            return None;
+        }
+        if self.workers.len() != 1 {
+            return None;
+        }
+        self.workers.iter().next().copied()
+    }
+
     /// Whether the plan re-asks `lane`, blocked on capacity or fallback: a session lane waits
     /// on whichever worker frees. The gate's holds are not asked here; only a full recheck
     /// re-asks them.
@@ -548,6 +558,8 @@ struct PolicyClassQueue<T> {
     stats: PublishedStats,
     deficit: usize,
     ready_by_lane: FxHashMap<LaneId, BinaryHeap<PolicyQueueEntry<T>>>,
+    /// Any keyed lane may need to run when a rank frees, even if it arrived after the wake.
+    keyed_lanes: usize,
     /// Lanes whose head could not dispatch for capacity or fallback, with the reason the last
     /// check gave. The shared-capacity group and the gate's holds are kept apart, below.
     blocked_lanes: FxHashMap<LaneId, BlockReason>,
@@ -662,6 +674,9 @@ impl<T> PolicyClassQueue<T> {
             return;
         };
         let ready = self.ready_by_lane.entry(key).or_default();
+        if ready.is_empty() && matches!(key, LaneId::Keyed(_)) {
+            self.keyed_lanes += 1;
+        }
         if ready.is_empty() && key.is_affinity() {
             self.affinity_lanes.insert(key);
         }
@@ -873,10 +888,7 @@ impl<T> PolicyClassQueue<T> {
                 fallback_heads,
                 ..
             } = self;
-            blocked_lanes.retain(|lane, reason| {
-                if !plan.covers(*lane) {
-                    return true;
-                }
+            let mut keep_blocked = |lane: &LaneId, reason: &mut BlockReason| {
                 let root = lane_root(ready_by_lane, *lane);
                 let head = LaneHead::new(*lane, root);
                 match is_dispatchable(class_index, config, root.payload()).into() {
@@ -906,7 +918,32 @@ impl<T> PolicyClassQueue<T> {
                         true
                     }
                 }
-            });
+            };
+            // A rank can wake at most three worker lanes. Scan small maps and any
+            // class with session lanes, which can run on an arbitrary worker.
+            match plan.single_worker() {
+                Some(worker) if self.keyed_lanes == 0 && blocked_lanes.len() > 3 => {
+                    let whole = WorkerAffinityTarget::new(worker.worker_id, None);
+                    for target in [
+                        WorkerLane::exact(worker),
+                        WorkerLane::affinity(worker.into()),
+                        WorkerLane::affinity(whole),
+                    ] {
+                        let lane = LaneId::Worker(target);
+                        if let Some(reason) = blocked_lanes.get_mut(&lane)
+                            && !keep_blocked(&lane, reason)
+                        {
+                            blocked_lanes.remove(&lane);
+                        }
+                    }
+                }
+                Some(worker) => blocked_lanes.retain(|lane, reason| {
+                    matches!(lane, LaneId::Worker(w) if !w.waits_on(worker))
+                        || keep_blocked(lane, reason)
+                }),
+                None => blocked_lanes
+                    .retain(|lane, reason| !plan.covers(*lane) || keep_blocked(lane, reason)),
+            }
             for (head, reason) in refiled {
                 self.block_lane(head, reason);
             }
@@ -1122,8 +1159,7 @@ impl<T> PolicyClassQueue<T> {
                 if let Some(next_head) = next_head {
                     self.candidate_lane_heads.insert(next_head);
                 } else {
-                    self.ready_by_lane.remove(&key);
-                    self.affinity_lanes.remove(&key);
+                    self.remove_empty_lane(key);
                     // The shared group's stand-in expired without dispatching: hand the role
                     // on, or the room it stood for waits for the next capacity change.
                     self.stand_in_left(key, None);
@@ -1154,10 +1190,15 @@ impl<T> PolicyClassQueue<T> {
         if let Some(next_head) = next_head {
             self.candidate_lane_heads.insert(next_head);
         } else {
-            self.ready_by_lane.remove(&key);
-            self.affinity_lanes.remove(&key);
+            self.remove_empty_lane(key);
         }
         entry
+    }
+
+    fn remove_empty_lane(&mut self, key: LaneId) {
+        self.ready_by_lane.remove(&key);
+        self.keyed_lanes -= usize::from(matches!(key, LaneId::Keyed(_)));
+        self.affinity_lanes.remove(&key);
     }
 
     /// Rebuilds the lane indexes after entries left from anywhere in the class: emptied lanes
@@ -1189,7 +1230,9 @@ impl<T> PolicyClassQueue<T> {
                     .insert(LaneHead::new(old_head.lane, root));
             }
         }
+        self.keyed_lanes = 0;
         for (&lane, ready) in &self.ready_by_lane {
+            self.keyed_lanes += usize::from(matches!(lane, LaneId::Keyed(_)));
             if !self.blocked_lanes.contains_key(&lane)
                 && !self.shared_blocked.contains_key(&lane)
                 && !self.gate_held.contains(&lane)
@@ -1268,6 +1311,7 @@ impl<T> PolicyQueue<T> {
                     config,
                     pending: BinaryHeap::new(),
                     ready_by_lane: FxHashMap::default(),
+                    keyed_lanes: 0,
                     blocked_lanes: FxHashMap::default(),
                     shared_blocked: FxHashMap::default(),
                     shared_heads: BTreeSet::new(),
@@ -1999,6 +2043,14 @@ impl<T> PolicyQueue<T> {
     pub fn assert_indexes_match_entries(&self) {
         let mut queued = 0;
         for class in &self.classes {
+            assert_eq!(
+                class.keyed_lanes,
+                class
+                    .ready_by_lane
+                    .keys()
+                    .filter(|lane| matches!(lane, LaneId::Keyed(_)))
+                    .count()
+            );
             let entries = class.entries().collect::<Vec<_>>();
             queued += entries.len();
             let mut totals = PolicyQueueStats::default();
@@ -2068,6 +2120,73 @@ mod tests {
             );
         }
         assert_eq!(DueKey::NONE.due_at(origin), None);
+    }
+
+    #[test]
+    fn single_worker_wake_matches_a_scan_and_preserves_session_wakes() {
+        let worker = WorkerWithDpRank::new(7, 1);
+        let other_rank = WorkerWithDpRank::new(7, 0);
+        let other_worker = WorkerWithDpRank::new(8, 1);
+        for force_scan in [false, true] {
+            let mut queue =
+                PolicyQueue::new(&PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs));
+            let push = |queue: &mut PolicyQueue<usize>, lane, id| {
+                queue
+                    .enqueue_with_due_at(
+                        QueueMetadata {
+                            class_index: 0,
+                            snapshot: QueueSnapshot::new(1, 0),
+                            due_at: None,
+                            class_due_at: None,
+                            arrival_offset_secs: id as f64,
+                            lane_key: None,
+                        },
+                        3,
+                        0.0,
+                        0,
+                        lane,
+                        id,
+                    )
+                    .unwrap();
+            };
+            for (id, lane) in [
+                QueueLane::Exact(other_rank),
+                QueueLane::Affinity(WorkerAffinityTarget::new(7, None)),
+                QueueLane::Affinity(other_rank.into()),
+                QueueLane::Affinity(worker.into()),
+                QueueLane::Exact(other_worker),
+                QueueLane::Exact(worker),
+                QueueLane::Affinity(other_worker.into()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                push(&mut queue, lane, id);
+            }
+            assert!(queue.pop_next(|_, _, _| false).is_none());
+            queue.recheck_worker(worker);
+            if force_scan {
+                // A second rank with no waiting requests forces the general plan.
+                queue.recheck_worker(WorkerWithDpRank::new(9, 0));
+            }
+            for expected in [1, 3, 5] {
+                assert_eq!(
+                    queue.pop_next(|_, _, _| true).unwrap().into_payload(),
+                    expected
+                );
+            }
+            assert!(queue.pop_next(|_, _, _| true).is_none());
+
+            let session = QueueLane::Keyed(LaneKey::new("s"));
+            push(&mut queue, session, 7);
+            push(&mut queue, session, 8);
+            assert!(queue.pop_next(|_, _, _| false).is_none());
+            queue.recheck_worker(worker);
+            assert_eq!(queue.pop_next(|_, _, _| true).unwrap().into_payload(), 7);
+            queue.assert_indexes_match_entries();
+            queue.retain(|&id| id != 8);
+            queue.assert_indexes_match_entries();
+        }
     }
 
     #[test]
