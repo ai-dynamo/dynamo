@@ -4,18 +4,22 @@ name: Cross-version compatibility
 on:
   workflow_dispatch:
     inputs:
+      published_release:
+        description: Published stable Dynamo tag (for example v1.8.0). Leave candidate tags empty.
+        type: string
+        required: false
       frontend_tag:
         description: Candidate frontend image tag in ACR
         type: string
-        required: true
+        required: false
       worker_tag:
         description: Candidate SGLang image tag in ACR
         type: string
-        required: true
+        required: false
       operator_tag:
         description: Candidate operator tag in ACR
         type: string
-        required: true
+        required: false
       release_line:
         description: Optional compatibility baseline override; leave empty to use the suite default
         type: string
@@ -64,15 +68,71 @@ jobs:
     name: Validate SGLang N-2 matrix
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      release_sha: ${{ steps.release.outputs.sha }}
+      release_version: ${{ steps.release.outputs.version }}
+      release_line: ${{ steps.release.outputs.line }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           ref: ${{ inputs.source_ref || github.sha }}
           persist-credentials: false
+      - name: Resolve release source and compatibility line
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHED_RELEASE: ${{ inputs.published_release }}
+          RELEASE_LINE: ${{ inputs.release_line }}
+          FRONTEND_TAG: ${{ inputs.frontend_tag }}
+          WORKER_TAG: ${{ inputs.worker_tag }}
+          OPERATOR_TAG: ${{ inputs.operator_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$PUBLISHED_RELEASE" ]]; then
+            if [[ -z "$FRONTEND_TAG" || -z "$WORKER_TAG" || -z "$OPERATOR_TAG" ]]; then
+              echo "::error::Supply all three candidate tags or select a published release."
+              exit 1
+            fi
+            if [[ -n "$RELEASE_LINE" && ! "$RELEASE_LINE" =~ ^[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Use a major.minor release line such as 1.8."
+              exit 1
+            fi
+            printf 'line=%s\n' "$RELEASE_LINE" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ -n "$FRONTEND_TAG$WORKER_TAG$OPERATOR_TAG" ]]; then
+            echo "::error::Leave the candidate tags empty when selecting a published release."
+            exit 1
+          fi
+          if [[ ! "$PUBLISHED_RELEASE" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Select a stable Dynamo release tag such as v1.8.0."
+            exit 1
+          fi
+
+          version="${PUBLISHED_RELEASE#v}"
+          line="${version%.*}"
+          if [[ -n "$RELEASE_LINE" && "$RELEASE_LINE" != "$line" ]]; then
+            echo "::error::The release line must match the selected published release."
+            exit 1
+          fi
+          gh api "repos/ai-dynamo/dynamo/releases/tags/$PUBLISHED_RELEASE" |
+            jq -e --arg tag "$PUBLISHED_RELEASE" '
+              .tag_name == $tag and .draft == false and .prerelease == false and .published_at != null
+            ' >/dev/null
+          sha=$(gh api "repos/ai-dynamo/dynamo/commits/$PUBLISHED_RELEASE" --jq .sha)
+          if [[ "${#sha}" != 40 || "$sha" == *[!0-9a-f]* ]]; then
+            echo "::error::The published release did not resolve to a commit SHA."
+            exit 1
+          fi
+
+          printf 'sha=%s\nversion=%s\nline=%s\n' "$sha" "$version" "$line" >> "$GITHUB_OUTPUT"
+          echo "Validating Dynamo $PUBLISHED_RELEASE ($sha) against the $line compatibility window."
       - name: Check release window and historical image manifests
         env:
           GH_TOKEN: ${{ github.token }}
-          N2_RELEASE_LINE: ${{ inputs.release_line }}
+          N2_RELEASE_LINE: ${{ steps.release.outputs.line }}
+          PUBLISHED_VERSION: ${{ steps.release.outputs.version }}
         run: |
           set -euo pipefail
           images="${RUNNER_TEMP}/n2-historical-images.txt"
@@ -83,10 +143,15 @@ jobs:
               --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' \
               | python3 -m tests.deploy.n2_matrix > "$images"
           fi
+          if [[ -n "$PUBLISHED_VERSION" ]]; then
+            for component in dynamo-frontend sglang-runtime kubernetes-operator; do
+              printf 'nvcr.io/nvidia/ai-dynamo/%s:%s\n' "$component" "$PUBLISHED_VERSION" >> "$images"
+            done
+          fi
           while IFS= read -r image; do
             echo "Checking $image"
             if ! docker manifest inspect "$image" >/dev/null; then
-              echo "::error::Cannot read N-2 image manifest: $image. Check the pin in tests/deploy/n2/releases.json and confirm the image is published."
+              echo "::error::Cannot read N-2 image manifest: $image. Confirm the image is published and check the selected release or historical pin."
               exit 1
             fi
           done < "$images"
@@ -95,17 +160,31 @@ jobs:
     needs: validate-matrix
     runs-on: prod-deploy-tester-v1
     timeout-minutes: 240
+    env:
+      FRONTEND_IMAGE: ${{ needs.validate-matrix.outputs.release_version != '' && format('nvcr.io/nvidia/ai-dynamo/dynamo-frontend:{0}', needs.validate-matrix.outputs.release_version) || format('{0}/{1}:{2}', secrets.AZURE_ACR_HOSTNAME, vars.ACR_REPOSITORY, inputs.frontend_tag) }}
+      WORKER_IMAGE: ${{ needs.validate-matrix.outputs.release_version != '' && format('nvcr.io/nvidia/ai-dynamo/sglang-runtime:{0}', needs.validate-matrix.outputs.release_version) || format('{0}/{1}:{2}', secrets.AZURE_ACR_HOSTNAME, vars.ACR_REPOSITORY, inputs.worker_tag) }}
+      OPERATOR_REGISTRY: ${{ needs.validate-matrix.outputs.release_version != '' && 'nvcr.io' || secrets.AZURE_ACR_HOSTNAME }}
+      OPERATOR_TAG: ${{ needs.validate-matrix.outputs.release_version || inputs.operator_tag }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           ref: ${{ inputs.source_ref || github.sha }}
+          persist-credentials: false
+      - name: Check out the matching release chart and CRDs
+        if: needs.validate-matrix.outputs.release_sha != ''
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: ai-dynamo/dynamo
+          ref: ${{ needs.validate-matrix.outputs.release_sha }}
+          path: published-release
+          sparse-checkout: deploy/helm/charts/platform
           persist-credentials: false
       - name: Require shared model cache
         env:
           CACHE_SERVER: ${{ vars.AZURE_MODEL_CACHE_SERVER }}
           CACHE_PATH: ${{ vars.AZURE_MODEL_CACHE_PATH }}
         run: test -n "$CACHE_SERVER" && test -n "$CACHE_PATH"
-      - name: Create isolated vCluster with candidate operator
+      - name: Create isolated vCluster with the selected operator
         uses: $/.github/actions/setup-dynamo-operator
         with:
           reset_existing: 'true'
@@ -113,9 +192,10 @@ jobs:
           model_cache_path: ${{ vars.AZURE_MODEL_CACHE_PATH }}
           vcluster_name: ci-${{ github.run_id }}-${{ github.run_attempt }}-n2-static
           vcluster_namespace: gh-id-${{ github.run_id }}-${{ github.run_attempt }}-n2-static-dt
-          registry: ${{ secrets.AZURE_ACR_HOSTNAME }}
-          repository: ${{ vars.ACR_REPOSITORY }}
-          operator_tag: ${{ inputs.operator_tag }}
+          registry: ${{ env.OPERATOR_REGISTRY }}
+          repository: ${{ needs.validate-matrix.outputs.release_version != '' && 'nvidia/ai-dynamo/kubernetes-operator' || vars.ACR_REPOSITORY }}
+          platform_chart_path: ${{ needs.validate-matrix.outputs.release_version != '' && 'published-release/deploy/helm/charts/platform' || 'deploy/helm/charts/platform' }}
+          operator_tag: ${{ env.OPERATOR_TAG }}
           hf_token: ${{ secrets.HF_TOKEN }}
           dockerhub_username: ${{ secrets.DOCKERHUB_LOGIN_USER }}
           dockerhub_password: ${{ secrets.DOCKERHUB_ACCESS_TOKEN }}
@@ -132,7 +212,6 @@ jobs:
       - name: Prepare fixed model snapshots on the shared cache
         env:
           KUBECONFIG_B64: ${{ steps.connect.outputs.kubeconfig_base64 }}
-          WORKER_IMAGE: ${{ secrets.AZURE_ACR_HOSTNAME }}/${{ vars.ACR_REPOSITORY }}:${{ inputs.worker_tag }}
         run: |
           set -euo pipefail
           export KUBECONFIG="${RUNNER_TEMP}/n2-kubeconfig"
@@ -148,15 +227,15 @@ jobs:
         with:
           kubeconfig_base64: ${{ steps.connect.outputs.kubeconfig_base64 }}
           namespace: default
-          registry: ${{ secrets.AZURE_ACR_HOSTNAME }}
-          operator_tag: ${{ inputs.operator_tag }}
-          image: ${{ secrets.AZURE_ACR_HOSTNAME }}/${{ vars.ACR_REPOSITORY }}:${{ inputs.worker_tag }}
+          registry: ${{ env.OPERATOR_REGISTRY }}
+          operator_tag: ${{ env.OPERATOR_TAG }}
+          image: ${{ env.WORKER_IMAGE }}
           framework: sglang
           profile: agg
           model_cache_pvc: model-cache
           test_name: n2-candidate-chat
           extra_pytest_args: >-
-            --frontend-image=${{ secrets.AZURE_ACR_HOSTNAME }}/${{ vars.ACR_REPOSITORY }}:${{ inputs.frontend_tag }}
+            --frontend-image=${{ env.FRONTEND_IMAGE }}
             -m framework_only -n 0
           cleanup_deployment: 'false'
       - name: Run candidate embedding control for manual validation
@@ -165,33 +244,33 @@ jobs:
         with:
           kubeconfig_base64: ${{ steps.connect.outputs.kubeconfig_base64 }}
           namespace: default
-          registry: ${{ secrets.AZURE_ACR_HOSTNAME }}
-          operator_tag: ${{ inputs.operator_tag }}
-          image: ${{ secrets.AZURE_ACR_HOSTNAME }}/${{ vars.ACR_REPOSITORY }}:${{ inputs.worker_tag }}
+          registry: ${{ env.OPERATOR_REGISTRY }}
+          operator_tag: ${{ env.OPERATOR_TAG }}
+          image: ${{ env.WORKER_IMAGE }}
           framework: sglang
           profile: agg_embed
           model_cache_pvc: model-cache
           test_name: n2-candidate-embedding
           extra_pytest_args: >-
-            --frontend-image=${{ secrets.AZURE_ACR_HOSTNAME }}/${{ vars.ACR_REPOSITORY }}:${{ inputs.frontend_tag }}
+            --frontend-image=${{ env.FRONTEND_IMAGE }}
             -m framework_only -n 0
           cleanup_deployment: 'false'
       - name: Test four mixed version pairs for embedding and chat
         uses: $/.github/actions/dynamo-deploy-test
         env:
-          N2_RELEASE_LINE: ${{ inputs.release_line }}
+          N2_RELEASE_LINE: ${{ needs.validate-matrix.outputs.release_line }}
         with:
           kubeconfig_base64: ${{ steps.connect.outputs.kubeconfig_base64 }}
           namespace: default
-          registry: ${{ secrets.AZURE_ACR_HOSTNAME }}
-          operator_tag: ${{ inputs.operator_tag }}
-          image: ${{ secrets.AZURE_ACR_HOSTNAME }}/${{ vars.ACR_REPOSITORY }}:${{ inputs.worker_tag }}
+          registry: ${{ env.OPERATOR_REGISTRY }}
+          operator_tag: ${{ env.OPERATOR_TAG }}
+          image: ${{ env.WORKER_IMAGE }}
           model_cache_pvc: model-cache
           dd_api_key: ${{ secrets.DD_API_KEY }}
           dd_env: ${{ inputs.dd_env || 'ci' }}
           test_name: n2-compatibility
           test_file: tests/deploy/test_n2_compatibility.py
-          extra_pytest_args: --frontend-image=${{ secrets.AZURE_ACR_HOSTNAME }}/${{ vars.ACR_REPOSITORY }}:${{ inputs.frontend_tag }} -m k8s -n 0
+          extra_pytest_args: --frontend-image=${{ env.FRONTEND_IMAGE }} -m k8s -n 0
           # Each parameter owns one Frontend and one GPU Worker. The outer
           # cleanup also runs on a job timeout or interrupted pytest process.
           cleanup_deployment: 'false'

@@ -367,12 +367,56 @@ def test_deploy_fixture_overrides_frontend_separately():
         "worker:candidate",
         "test",
         request,
+        "sglang",
+        "agg_embed",
     )
     assert spec["Frontend"].image == "frontend:candidate"
     assert spec["decode"].image == "worker:candidate"
     assert spec["decode"].model == "Qwen/Qwen3-Embedding-0.6B"
     assert "--embedding-worker" in spec["decode"]._get_args()
     assert "--use-sglang-tokenizer" in spec["decode"]._get_args()
+    assert all(
+        env["name"] != "DYN_HEALTH_CHECK_PAYLOAD"
+        for env in spec.get_service_env_vars("decode")
+    )
+
+
+@pytest.mark.parametrize(
+    "framework,profile,tag,expected_payload",
+    [
+        (
+            "sglang",
+            "agg_embed",
+            "1.5.1",
+            {"model": "Qwen/Qwen3-Embedding-0.6B", "input": "Test"},
+        ),
+        ("sglang", "agg_embed", "1.6.2", None),
+        ("sglang", "agg", "1.5.1", None),
+    ],
+)
+def test_deploy_fixture_sets_legacy_sglang_embedding_canary(
+    framework, profile, tag, expected_payload
+):
+    root = Path(__file__).resolve().parents[2]
+    options = {"--frontend-image": None, "--model-cache-pvc": ""}
+    request = SimpleNamespace(config=SimpleNamespace(getoption=options.__getitem__))
+    spec = deployment_spec.__wrapped__(
+        root / f"examples/backends/{framework}/deploy/{profile}.yaml",
+        f"nvcr.io/nvidia/ai-dynamo/sglang-runtime:{tag}",
+        "test",
+        request,
+        framework,
+        profile,
+    )
+    canary_payload = next(
+        (
+            json.loads(env["value"])
+            for env in spec.get_service_env_vars("decode")
+            if env["name"] == "DYN_HEALTH_CHECK_PAYLOAD"
+        ),
+        None,
+    )
+    assert canary_payload == expected_payload
 
 
 @pytest.mark.parametrize("content", ["The", "The "])
