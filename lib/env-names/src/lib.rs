@@ -44,7 +44,7 @@ pub mod logging {
     /// Use local timezone for logging timestamps (default is UTC)
     pub const DYN_LOG_USE_LOCAL_TZ: &str = "DYN_LOG_USE_LOCAL_TZ";
 
-    /// Enable span event logging (create/close events)
+    /// Enable span entry/close event logging; applies only with trace context (JSONL console, legacy JSONL, or OTLP export)
     pub const DYN_LOGGING_SPAN_EVENTS: &str = "DYN_LOGGING_SPAN_EVENTS";
 
     /// OTLP (OpenTelemetry Protocol) tracing and logging configuration
