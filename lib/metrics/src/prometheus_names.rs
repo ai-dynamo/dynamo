@@ -115,6 +115,9 @@ pub mod name_prefix {
 ///
 /// Python codegen: These constants are exported to lib/bindings/python/src/dynamo/prometheus_names.py
 pub mod labels {
+    /// Bounded reason for filtering an event.
+    pub const REASON: &str = "reason";
+
     /// Label for component identification
     pub const COMPONENT: &str = "dynamo_component";
 
@@ -639,8 +642,25 @@ pub mod routing_overhead {
     /// Time spent querying the shared KV cache (Mooncake)
     pub const SHARED_CACHE_QUERY_MS: &str = "overhead_shared_cache_query_ms";
 
+    /// Elapsed time matching precomputed page hashes against the local HiCache index.
+    pub const SHARED_CACHE_MATCH_SECONDS: &str = "overhead_shared_cache_match_seconds";
+
     /// Total shared cache failures (query and subscriber failures)
     pub const SHARED_CACHE_ERRORS_TOTAL: &str = "shared_cache_errors_total";
+
+    /// Mooncake subscriptions with a completed ZMTP handshake.
+    pub const SHARED_CACHE_CONNECTED: &str = "shared_cache_connected";
+    /// Successful handshakes after the first per subscriber.
+    pub const SHARED_CACHE_RECONNECTS_TOTAL: &str = "shared_cache_reconnects_total";
+    /// Decoded Mooncake events before filtering.
+    pub const SHARED_CACHE_EVENTS_RECEIVED_TOTAL: &str = "shared_cache_events_received_total";
+    /// Ignored Mooncake events by reason.
+    pub const SHARED_CACHE_EVENTS_FILTERED_TOTAL: &str = "shared_cache_events_filtered_total";
+    /// Entries counted against the Mooncake index limit.
+    pub const SHARED_CACHE_INDEX_ENTRIES: &str = "shared_cache_index_entries";
+    /// Unix time in seconds of the latest decoded Mooncake event.
+    pub const SHARED_CACHE_LAST_EVENT_TIMESTAMP_SECONDS: &str =
+        "shared_cache_last_event_timestamp_seconds";
 }
 
 /// Router request metrics (component-scoped aggregate histograms + counters)

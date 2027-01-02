@@ -6,8 +6,9 @@
 
 use super::{MultipartMessage, ipv6_option_for};
 use anyhow::{Context as _, Result};
+use futures::StreamExt;
 use tmq::{
-    AsZmqSocket, Context, Multipart, SocketBuilder,
+    AsZmqSocket, Context, FromZmqSocket, Multipart, SocketBuilder,
     pull::{Pull, pull},
     subscribe::{Subscribe, subscribe},
 };
@@ -72,6 +73,69 @@ pub async fn connect_sub_socket(endpoint: &str, topic: Option<&str>) -> Result<S
         .connect(endpoint)?
         .subscribe(topic.unwrap_or("").as_bytes())?;
     Ok(socket)
+}
+
+/// Lifecycle notifications for a single upstream peer, independent of application traffic.
+pub struct SubMonitor(futures::stream::SelectAll<tmq::pair::Pair>);
+
+pub enum SubConnectionEvent {
+    HandshakeSucceeded,
+    Disconnected,
+}
+
+impl SubMonitor {
+    pub async fn next_event(&mut self) -> Result<SubConnectionEvent> {
+        let message = self
+            .0
+            .next()
+            .await
+            .context("ZMQ subscriber monitor ended")??;
+        // libzmq monitor v1 encodes a native-endian u16 event followed by an i32 value.
+        let frame = message.iter().next().context("empty ZMQ monitor event")?;
+        anyhow::ensure!(frame.len() >= 6, "short ZMQ monitor event");
+        match u16::from_ne_bytes([frame[0], frame[1]]) {
+            kind if kind == zmq::SocketEvent::HANDSHAKE_SUCCEEDED as u16 => {
+                Ok(SubConnectionEvent::HandshakeSucceeded)
+            }
+            kind if kind == zmq::SocketEvent::DISCONNECTED as u16 => {
+                Ok(SubConnectionEvent::Disconnected)
+            }
+            kind => anyhow::bail!("unexpected ZMQ subscriber monitor event {kind}"),
+        }
+    }
+}
+
+/// Heartbeats detect a dead connection even when the publisher has no events to send.
+/// Keep the ordinary and replay SUB constructors unchanged for their existing users.
+pub fn connect_heartbeat_sub_socket(
+    endpoint: &str,
+    topic: &str,
+) -> Result<(SubSocket, SubMonitor)> {
+    let ctx = Context::new();
+    // tmq 0.5 lacks heartbeat setters. libzmq snapshots these options at connect time.
+    let socket = ctx.socket(zmq::SUB)?;
+    socket.set_linger(ZMQ_LINGER_MS)?;
+    socket.set_reconnect_ivl(ZMQ_RECONNECT_IVL_MS)?;
+    socket.set_reconnect_ivl_max(ZMQ_RECONNECT_IVL_MAX_MS)?;
+    socket.set_tcp_keepalive(ZMQ_TCP_KEEPALIVE)?;
+    socket.set_rcvtimeo(ZMQ_RCVTIMEOUT_MS)?;
+    socket.set_ipv6(ipv6_option_for(endpoint)?)?;
+    socket.set_heartbeat_ivl(5_000)?;
+    socket.set_heartbeat_timeout(15_000)?;
+    socket.set_heartbeat_ttl(15_000)?;
+
+    let monitor_endpoint = "inproc://heartbeat-sub-monitor";
+    socket.monitor(
+        monitor_endpoint,
+        zmq::SocketEvent::HANDSHAKE_SUCCEEDED as i32 | zmq::SocketEvent::DISCONNECTED as i32,
+    )?;
+    let monitor = tmq::pair(&ctx).set_linger(0).connect(monitor_endpoint)?;
+    let sub = tmq::subscribe::SubscribeWithoutTopic::from_zmq_socket(socket)?
+        .subscribe(topic.as_bytes())?;
+    sub.get_socket().connect(endpoint)?;
+    // Even for one stream, SelectAll only polls tmq after a wake. Otherwise every KV
+    // batch would query libzmq for events on the idle monitor socket.
+    Ok((sub, SubMonitor(futures::stream::select_all([monitor]))))
 }
 
 /// Connect using the ordinary SUB options plus connection notifications for replay recovery.
@@ -152,6 +216,25 @@ mod tests {
     use super::*;
     use futures::StreamExt;
     use tmq::AsZmqSocket;
+
+    #[tokio::test]
+    async fn heartbeats_are_opt_in_for_subscribers() {
+        let publisher = bind_pub_socket("tcp://127.0.0.1:*").await.unwrap();
+        let endpoint = publisher
+            .lock()
+            .await
+            .get_socket()
+            .get_last_endpoint()
+            .unwrap()
+            .unwrap();
+        let (subscriber, _monitor) = connect_heartbeat_sub_socket(&endpoint, "").unwrap();
+        let socket = subscriber.get_socket();
+        assert_eq!(socket.get_heartbeat_ivl().unwrap(), 5_000);
+        assert_eq!(socket.get_heartbeat_timeout().unwrap(), 15_000);
+        assert_eq!(socket.get_heartbeat_ttl().unwrap(), 15_000);
+        let ordinary = connect_sub_socket(&endpoint, None).await.unwrap();
+        assert_eq!(ordinary.get_socket().get_heartbeat_ivl().unwrap(), 0);
+    }
 
     #[tokio::test]
     async fn bracketed_ipv6_endpoints_connect() {
