@@ -3,6 +3,7 @@
 
 """Tests for Dynamo's external custom-encoder handoff contract."""
 
+import struct
 from copy import deepcopy
 from typing import Any
 
@@ -204,12 +205,15 @@ class _Backend(VisionEncoderBackend):
         self.closed = True
 
 
-async def test_handoff_encodes_and_sanitizes_downstream_request() -> None:
+@pytest.mark.parametrize(
+    "token_ids", [[1, 99, 2, 99], struct.pack("<4i", 1, 99, 2, 99)]
+)
+async def test_handoff_encodes_and_sanitizes_downstream_request(token_ids) -> None:
     backend = _Backend()
     handoff = ExternalEncoderHandoff(backend)
     request = {
         "model": "encoder-model",
-        "token_ids": [1, 99, 2, 99],
+        "token_ids": token_ids,
         "multi_modal_data": {"image_url": [{"Url": "first"}, {"Url": "second"}]},
         "multi_modal_uuids": {"image": ["one", "two"]},
         "mm_processor_kwargs": {"unused": True},
@@ -239,7 +243,7 @@ async def test_handoff_encodes_and_sanitizes_downstream_request() -> None:
         "second",
     ]
     assert downstream["model"] == "decoder-model"
-    assert downstream["token_ids"] == [1, 99, 2, 99]
+    assert downstream["token_ids"] == token_ids
     assert downstream["sampling_options"] == {"max_tokens": 7}
     assert downstream["extra_args"] == {"keep": "value"}
     assert "multi_modal_data" not in downstream

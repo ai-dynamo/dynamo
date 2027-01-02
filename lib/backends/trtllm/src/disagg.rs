@@ -141,7 +141,10 @@ pub(crate) fn session_from_json(value: &Value) -> Result<pb::KvSessionRef, Dynam
             })
             .collect(),
         dp_rank: handoff.dp_rank,
-        attributes_struct: Some(json_to_struct_v14(handoff.attributes, ATTRIBUTES)?),
+        attributes_struct: Some(
+            json_to_struct_v14(handoff.attributes, ATTRIBUTES)
+                .map_err(|error| client::protocol_error(error.to_string()))?,
+        ),
     })
 }
 

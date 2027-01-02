@@ -14,6 +14,7 @@ from typing import Any, cast
 import torch
 
 from dynamo.common.backend import GenerateRequest
+from dynamo.common.utils.token_ids import token_ids_to_list
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.vllm.multimodal_utils.custom_encoder.async_encoder import AsyncVisionEncoder
 from dynamo.vllm.multimodal_utils.custom_encoder.backend import VisionEncoderBackend
@@ -425,8 +426,8 @@ class ExternalEncoderHandoff:
             )
 
         image_urls = _extract_image_urls(request)
-        token_ids = request.get("token_ids")
-        if not isinstance(token_ids, list):
+        token_ids = token_ids_to_list(request.get("token_ids"))
+        if token_ids is None:
             raise InvalidArgument("external encoder results require token_ids")
         if token_ids.count(self._image_token_id) != len(image_urls):
             raise InvalidArgument(
