@@ -478,9 +478,9 @@ async def test_changed_enrollment_fails_closed(backend, change):
     elif change == "worker_hash":
         graph["metadata"]["annotations"]["nvidia.com/current-worker-hash"] = "different"
     else:
-        adapter["metadata"]["annotations"][PLANNER_WRITER_FENCE_ANNOTATION] = (
-            "different"
-        )
+        adapter["metadata"]["annotations"][
+            PLANNER_WRITER_FENCE_ANNOTATION
+        ] = "different"
     with pytest.raises(ManagedCapacityError):
         await capacity.observe()
 
@@ -855,9 +855,9 @@ async def test_hami_memory_exception_only_applies_to_live_pods():
         "spec"
     ]
     resources = spec["containers"][0]["resources"]
-    resources["requests"][f"{key}-memory"] = resources["limits"][f"{key}-memory"] = (
-        "65536"
-    )
+    resources["requests"][f"{key}-memory"] = resources["limits"][
+        f"{key}-memory"
+    ] = "65536"
     with pytest.raises(ManagedCapacityError, match="unexpected accelerator"):
         await capacity.acquire("writer")
     api.custom_api.patch_namespaced_custom_object.assert_not_called()
