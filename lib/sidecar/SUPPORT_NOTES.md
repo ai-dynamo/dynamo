@@ -36,6 +36,10 @@ The sidecar follows vLLM's `readiness` gRPC health service, which reports whethe
 
 ## SGLang
 
+With `--controller-managed`, the sidecar starts outside discovery. This requires the native gRPC `WatchEngineState` RPC ([sgl-project/sglang#59119](https://github.com/sgl-project/sglang/pull/59119)) on every local DP listener. HTTP-only encoders cannot use this mode. The default mode does not call this RPC.
+
+The controller should withdraw the worker before a weight update, wait for `published: false` and handle any in-flight work. After a successful update, check `/engine/admission/status` for the intended weight version and pass the returned `observed` identity to `/engine/admission/admit`. Admission reads every local scheduler again. An observed pause or version change invalidates approval, as does a broken stream. Snapshots can coalesce, so the controller must still withdraw before updating weights. Reconnecting to the same runtime requires a new approval. A runtime replacement requires restarting the sidecar.
+
 The standard gRPC generation path requires one completion per request (`n=1`). It accepts image, video, and audio input as `http://`, `https://`, or `data:` URLs. The sidecar rejects per-request `mm_processor_kwargs` on media inputs. Per-request `media_io_kwargs` accept only video sampling: `fps`, `num_frames`, `min_frames`, `max_frames`, and `max_tokens_per_frame`. The sidecar sends them with each video to SGLang, which checks the values. SGLang 1.0.0 applies video sampling, and v0.5.23 ignores it. SGLang applies the frame sampling when its Rust server processes the model's video itself, as for Qwen3-VL, and refuses `max_tokens_per_frame` there with a 400. Models that use SGLang's Python multimodal processor ignore these fields. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend.
 
 Dynamo can select a standalone SGLang encoder (E) for an aggregated language worker (PD). Split prefill and decode workers with an external encoder are not supported: the sidecar refuses `--route-to-encoder` on a prefill or decode worker, and the launcher refuses `--split-pd`.

@@ -515,6 +515,7 @@ impl WorkerConfig {
             })?;
         Ok(Self {
             inner: RsWorkerConfig {
+                controller_managed: false,
                 namespace,
                 component,
                 endpoint,

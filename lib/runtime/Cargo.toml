@@ -39,7 +39,7 @@ dynamo-planes.workspace = true
 dynamo-transports.workspace = true
 dynamo-pipeline = { workspace = true, features = ["runtime-errors"] }
 dynamo-env-names = { workspace = true }
-dynamo-error = { workspace = true }
+dynamo-error = { workspace = true, features = ["http"] }
 dynamo-metrics = { workspace = true }
 dynamo-router-protocol = { workspace = true }
 dynamo-truthy = { workspace = true }

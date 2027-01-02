@@ -21,6 +21,15 @@ pub struct Args {
     #[command(flatten)]
     pub sidecar: SidecarArgs,
 
+    /// Wait for controller approval of the observed SGLang weight version before discovery.
+    #[arg(long, env = "DYN_SGLANG_CONTROLLER_MANAGED")]
+    pub controller_managed: bool,
+
+    // Older launchers pass this explicitly. Withdrawal is mandatory in managed mode.
+    #[arg(long, hide = true, env = "DYN_SGLANG_UNREGISTER_ON_PAUSE",
+          requires = "controller_managed", value_parser = ["true"])]
+    pub unregister_on_pause: Option<String>,
+
     /// Reachable host that decode workers use to connect to this prefill node's
     /// SGLang disaggregation bootstrap port. By default this is derived from
     /// SGLang's concrete `host`, then `dist_init_addr`, then a routable local
@@ -66,6 +75,9 @@ impl Args {
     /// The engine options these arguments describe.
     pub fn engine_options(self) -> SglangEngineOptions {
         let mut common = self.sidecar.common;
+        let structural_tag = common.dyn_structural_tag.take();
+        let mut worker = common.worker_config();
+        worker.controller_managed = self.controller_managed;
         SglangEngineOptions {
             endpoint: self.sidecar.grpc_endpoint,
             transport: self.sidecar.grpc.config(),
@@ -73,14 +85,14 @@ impl Args {
             // The sidecar runs beside SGLang, so its own address is SGLang's.
             bootstrap_host_fallback: BootstrapHostFallback::LocalAddress,
             native_http_max_event_bytes: self.native_http_max_event_bytes,
-            structural_tag: common.dyn_structural_tag.take(),
+            structural_tag,
             encoder: SglangEncoderOptions {
                 model_path: self.encoder_model_path,
                 tokenizer_path: self.encoder_tokenizer_path,
                 served_model_name: self.encoder_served_model_name,
                 advertise_endpoint: self.encoder_advertise_endpoint,
             },
-            worker: common.worker_config(),
+            worker,
         }
     }
 }
@@ -94,6 +106,22 @@ mod tests {
     use dynamo_backend_common::structural_tag::StructuralTagFlag;
 
     use super::*;
+
+    #[test]
+    fn managed_launcher_requires_withdrawal_on_pause() {
+        let args = [
+            "sidecar",
+            "--grpc-endpoint",
+            "http://localhost:30001",
+            "--controller-managed",
+            "--unregister-on-pause",
+        ];
+        let options = Args::try_parse_from(args.into_iter().chain(["true"]))
+            .unwrap()
+            .engine_options();
+        assert!(options.worker.controller_managed);
+        assert!(Args::try_parse_from(args.into_iter().chain(["false"])).is_err());
+    }
 
     #[test]
     fn engine_options_carry_every_argument() {

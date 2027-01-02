@@ -10350,9 +10350,8 @@ dependencies = [
 
 [[package]]
 name = "sglang-api-types"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b462f263e6dba95ec71800833d934c474a77003b54c8c50461adfc8632bf6c68"
+version = "0.3.0"
+source = "git+https://github.com/sgl-project/sglang.git?rev=540d6a4fac674f13ad293777557d7bc78e012ada#540d6a4fac674f13ad293777557d7bc78e012ada"
 dependencies = [
  "bytes",
  "prost 0.14.6",

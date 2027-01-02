@@ -26,6 +26,7 @@ use tokio::sync::OnceCell;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::admission::Admission;
 use crate::client::{self, AbortRpc, Client, GRPC_SERVICE, Pool, Retry, WORKER_GROUP_KEY};
 use crate::discovery::{self, EngineInfo, sglang_eagle_enabled};
 use crate::encoder::{self, Encoder};
@@ -41,6 +42,7 @@ pub struct SglangEngine {
     disaggregation_mode: DisaggregationMode,
     bootstrap_host: Option<String>,
     service: NativeService,
+    controller_managed: bool,
     /// Media requests must carry an encoder result, which SGLang then consumes.
     route_to_encoder: bool,
     native_http_max_event_bytes: usize,
@@ -59,6 +61,7 @@ enum NativeService {
 }
 
 struct StartedState {
+    admission: Option<Admission>,
     listeners: NodeListeners,
     kv_event_sources: Vec<DiscoveredKvEventSource>,
     combined_token_limit: Option<u32>,
@@ -178,6 +181,11 @@ impl SglangEngineOptions {
             }
             return Ok(());
         }
+        if self.worker.controller_managed {
+            return Err(client::invalid_argument(
+                "--controller-managed requires a gRPC SGLang language worker",
+            ));
+        }
         if self.worker.route_to_encoder {
             return Err(client::invalid_argument(
                 "--route-to-encoder is not meaningful on an encode worker",
@@ -271,6 +279,7 @@ impl SglangEngine {
                 disaggregation_mode,
                 bootstrap_host: None,
                 service: NativeService::Encoder(Box::new(service)),
+                controller_managed: false,
                 route_to_encoder: false,
                 native_http_max_event_bytes: native_http_max_event_bytes.get(),
                 state: OnceCell::new(),
@@ -352,6 +361,7 @@ impl SglangEngine {
                 disaggregation_mode,
                 bootstrap_host,
                 service: NativeService::Language(discovery.table),
+                controller_managed: config.controller_managed,
                 route_to_encoder,
                 native_http_max_event_bytes: native_http_max_event_bytes.get(),
                 state: OnceCell::new(),
@@ -390,8 +400,11 @@ impl SglangEngine {
         async {
             let pool = Pool::connect(endpoint, &self.transport, deadline).await?;
             let mut control = pool.control_client();
-            self.await_ready(&control, deadline, dp_rank, endpoint)
-                .await?;
+            // HealthCheck generates a token. A controller may start us paused.
+            if !self.controller_managed {
+                self.await_ready(&control, deadline, dp_rank, endpoint)
+                    .await?;
+            }
             let info = discovery::engine_info(client::discover(&mut control, deadline).await?)?;
             if info.disaggregation_mode != self.disaggregation_mode {
                 return Err(client::invalid_argument(format!(
@@ -472,9 +485,13 @@ impl SglangEngine {
             };
             native.push(http);
         }
-        let ready = native
-            .iter()
-            .map(|http| http.await_ready(deadline, self.transport.retry_interval));
+        let ready = native.iter().map(|http| {
+            http.await_ready(
+                deadline,
+                self.transport.retry_interval,
+                self.controller_managed,
+            )
+        });
         if let Err(error) = futures::future::try_join_all(ready).await {
             tracing::warn!(
                 %error,
@@ -528,6 +545,19 @@ impl LLMEngine for SglangEngine {
         // Before native HTTP readiness, which may spend the rest of the
         // startup deadline: the worker group's DNS lookup needs some of it.
         let kv_event_sources = discover_kv_event_sources(&node, &mut config, deadline).await?;
+        let admission = if self.controller_managed {
+            Some(
+                Admission::start(
+                    &started,
+                    deadline,
+                    self.transport.retry_interval,
+                    self.cancel.child_token(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let native_http = self.native_http(&started, &endpoints, deadline).await?;
         if self.route_to_encoder {
             encoder::require_encoder_result(&mut config);
@@ -576,6 +606,7 @@ impl LLMEngine for SglangEngine {
         }
         self.state
             .set(StartedState {
+                admission,
                 listeners,
                 kv_event_sources,
                 combined_token_limit,
@@ -787,6 +818,28 @@ impl LLMEngine for SglangEngine {
             .listeners
             .abort(&ctx, self.transport.connect_attempt_timeout)
             .await;
+    }
+
+    fn serving_states(&self) -> Option<dynamo_backend_common::serving::EngineServingStates> {
+        Some(self.state.get()?.admission.as_ref()?.states.clone())
+    }
+
+    async fn verify_serving_admission(
+        &self,
+        expected: &dynamo_backend_common::admission::AdmissionIdentity,
+    ) -> Result<(), DynamoError> {
+        self.state
+            .get()
+            .and_then(|s| s.admission.as_ref())
+            .ok_or_else(|| client::invalid_argument("SGLang admission is disabled"))?
+            .verify(expected)
+            .await
+    }
+
+    async fn begin_shutdown(&self) {
+        if let Some(admission) = self.state.get().and_then(|s| s.admission.as_ref()) {
+            admission.stop.cancel();
+        }
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {

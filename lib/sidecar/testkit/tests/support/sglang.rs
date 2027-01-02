@@ -51,6 +51,7 @@ pub struct Fixture {
     scripted: Arc<Mutex<HashMap<String, Vec<pb::GenerateStreamItem>>>>,
     model_info: Arc<Mutex<Option<ModelInfoPatch>>>,
     server_info: Arc<Mutex<VecDeque<ServerInfoPatch>>>,
+    pub weights: watch::Sender<Result<Option<String>, Status>>,
     health: watch::Sender<Option<bool>>,
     health_calls: watch::Receiver<usize>,
     aborts: watch::Receiver<Vec<(String, bool)>>,
@@ -218,6 +219,7 @@ impl Fixture {
         let scripted = Arc::new(Mutex::new(HashMap::new()));
         let model_info = Arc::new(Mutex::new(None));
         let server_info = Arc::new(Mutex::new(VecDeque::new()));
+        let (weights, versions) = watch::channel(Ok(None));
         let (health, health_rx) = watch::channel(Some(true));
         let (health_tx, health_calls) = watch::channel(0);
         let (abort_tx, aborts) = watch::channel(Vec::new());
@@ -228,6 +230,7 @@ impl Fixture {
             scripted: scripted.clone(),
             model_info: model_info.clone(),
             server_info: server_info.clone(),
+            versions,
             health: health_rx,
             health_calls: health_tx,
             aborts: abort_tx,
@@ -253,6 +256,7 @@ impl Fixture {
             scripted,
             model_info,
             server_info,
+            weights,
             health,
             health_calls,
             aborts,
@@ -622,6 +626,7 @@ struct ControlledService {
     scripted: Arc<Mutex<HashMap<String, Vec<pb::GenerateStreamItem>>>>,
     model_info: Arc<Mutex<Option<ModelInfoPatch>>>,
     server_info: Arc<Mutex<VecDeque<ServerInfoPatch>>>,
+    versions: watch::Receiver<Result<Option<String>, Status>>,
     health: watch::Receiver<Option<bool>>,
     health_calls: watch::Sender<usize>,
     aborts: watch::Sender<Vec<(String, bool)>>,
@@ -632,6 +637,30 @@ struct ControlledService {
 
 dynamo_sglang_mocker::impl_sglang_service! {
     impl ControlledService {
+        type WatchEngineStateStream = BoxStream<'static, Result<pb::EngineStateSnapshot, Status>>;
+
+        async fn watch_engine_state(
+            &self,
+            _: Request<pb::WatchEngineStateRequest>,
+        ) -> Result<Response<Self::WatchEngineStateStream>, Status> {
+            let mut versions = self.versions.clone();
+            let instance_id = format!("runtime-{}", self.index);
+            Ok(Response::new(Box::pin(async_stream::try_stream! {
+                let mut revision = 0;
+                loop {
+                    let result = versions.borrow_and_update().clone();
+                    let weight_version = result?;
+                    revision += 1;
+                    yield pb::EngineStateSnapshot {
+                        instance_id: instance_id.clone(), revision, ready: weight_version.is_some(), weight_version,
+                    };
+                    if versions.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })))
+        }
+
         type GenerateStream = BoxStream<'static, Result<pb::GenerateStreamItem, Status>>;
 
         async fn generate(
@@ -688,6 +717,7 @@ dynamo_sglang_mocker::impl_sglang_service! {
             request: Request<pb::GetServerInfoRequest>,
         ) -> Result<Response<pb::GetServerInfoResponse>, Status> {
             let mut response = self.inner.get_server_info(request).await?.into_inner();
+            response.instance_id = format!("runtime-{}", self.index);
             let table = self.table.lock().unwrap().clone();
             let port = table
                 .get(self.index)
