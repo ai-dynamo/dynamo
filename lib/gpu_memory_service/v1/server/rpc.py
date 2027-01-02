@@ -83,6 +83,7 @@ class SessionSnapshot:
     ro_sessions: int
     waiting_writers: int
     writer_reserved: bool
+    weight_layout: int | None = None
 
 
 class GMSSessionManager:
@@ -108,6 +109,7 @@ class GMSSessionManager:
         self._ro_sessions: set[ServerSession] = set()
         self._writer_reserved = False
         self._waiting_writers = 0
+        self._weight_layout: int | None = None
         self._committed = False
 
     def acquire(
@@ -164,13 +166,14 @@ class GMSSessionManager:
             self._reserve_writer()
         return self._start_writer()
 
-    def commit(self, session: ServerSession) -> None:
+    def commit(self, session: ServerSession, weight_layout: int | None = None) -> None:
         with self._condition:
             if session is not self._rw_session:
                 raise RuntimeError("operation requires an RW session")
             self._rw_session = None
             session.mode = GrantedLockType.RO
             self._ro_sessions.add(session)
+            self._weight_layout = weight_layout
             self._committed = True
             self._condition.notify_all()
 
@@ -180,6 +183,7 @@ class GMSSessionManager:
                 self._rw_session = None
                 self._writer_reserved = True
                 self._committed = False
+                self._weight_layout = None
             elif session in self._ro_sessions:
                 self._ro_sessions.remove(session)
                 self._condition.notify_all()
@@ -206,6 +210,7 @@ class GMSSessionManager:
         with self._condition:
             return SessionSnapshot(
                 committed=self._committed,
+                weight_layout=self._weight_layout,
                 rw_sessions=int(self._rw_session is not None),
                 ro_sessions=len(self._ro_sessions),
                 waiting_writers=self._waiting_writers,
@@ -240,6 +245,7 @@ class GMSSessionManager:
 
     def _reserve_writer(self) -> None:
         self._writer_reserved = True
+        self._weight_layout = None
         self._committed = False
 
     def _start_writer(self) -> ServerSession:
@@ -364,10 +370,15 @@ class GMSServerMemoryManager:
                 AllocationRecord(allocation_id, aligned_size)
                 for allocation_id, aligned_size in self._allocation_sizes.items()
             )
-            return ListAllocationsResponse(allocations), -1
+            return (
+                ListAllocationsResponse(
+                    allocations, self._sessions.snapshot().weight_layout
+                ),
+                -1,
+            )
         if isinstance(request, CommitRequest):
             self._require_rw(session)
-            self._sessions.commit(session)
+            self._sessions.commit(session, request.weight_layout)
             return SuccessResponse(), -1
         if isinstance(request, AbortRequest):
             self._require_rw(session)

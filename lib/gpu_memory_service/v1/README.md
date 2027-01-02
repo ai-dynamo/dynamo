@@ -316,7 +316,14 @@ Device N's loader listens on `--mx-listen-port` (default 25555) + N. It fills
 from the peer's device N, so the peer must hold the same rank on its N-th GPU
 in bus order, as pods of one deployment do. Ranks of equal size cannot be told
 apart. The loader does not fall back to another backend: it fails if no peer
-serves the key.
+serves the key. A checkpoint pairs only with peers that run the GMS weight
+layout it was saved with, which its manifest records. Checkpoints saved before
+the layout was recorded restore only from disk. To use `mx`, capture a new
+checkpoint from a fresh model load. Disk restores keep the checkpoint's layout
+revision, including an unknown revision. Saving those weights keeps that revision,
+and `mx_source` refuses to publish weights without the current revision.
+The V1 client and server must both support the layout fields; older servers
+reject the new commit request.
 
 The operator has no MX field. Declare the loader and the source as your own
 containers and list them under `experimental.gpuMemoryService.extraClientContainers`.

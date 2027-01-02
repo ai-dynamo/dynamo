@@ -12,7 +12,8 @@ creation order, which an identical model load reproduces, and every pair must
 agree on size. The checkpoint's shard files are not read.
 
 ``backend_config`` keys: ``mx_rank`` (the restoring rank), ``mx_source_key``
-(which peers serve these weights), ``mx_listen_port`` and optionally
+(which peers serve these weights), ``mx_weight_layout`` (the GMS weight-layout
+revision both sides must share), ``mx_listen_port`` and optionally
 ``mx_server_url`` (default: ModelExpress's own environment).
 """
 
@@ -41,13 +42,16 @@ def allocation_tensor_name(index: int) -> str:
     return f"gms.{index:05d}"
 
 
-def source_identity(source_key: str):
+def source_identity(source_key: str, weight_layout: int):
     """The ModelExpress identity of GMS weights published under ``source_key``.
 
     ModelExpress finds peers by a hash of this identity. GMS needs no model
     metadata from it: the key names the weights, typically the checkpoint they
     were captured in, and the restore checks every allocation's size. So the
     key stands in for the model name and every other field keeps its default.
+    Sizes cannot tell two byte layouts of the same allocations apart, so the
+    layout revision is part of the identity: peers with different layouts get
+    different source IDs and never pair.
     """
     from modelexpress import p2p_pb2
 
@@ -61,6 +65,7 @@ def source_identity(source_key: str):
         model_name=source_key,
     )
     identity.extra_parameters["memory"] = "gms-v1"
+    identity.extra_parameters["weight_layout"] = str(weight_layout)
     return identity
 
 
@@ -99,7 +104,7 @@ def mx_load_context(
     from modelexpress.load_strategy.context import LoadContext
     from modelexpress.metadata.client_factory import create_metadata_client
 
-    identity = source_identity(config["mx_source_key"])
+    identity = source_identity(config["mx_source_key"], config["mx_weight_layout"])
 
     class _AllocationsAdapter(EngineAdapter):
         def build_identity(self):
@@ -230,9 +235,12 @@ class MXTransferBackend:
     """
 
     def __init__(self, *, config: GMSSnapshotConfig) -> None:
-        missing = {"mx_rank", "mx_source_key", "mx_listen_port"} - set(
-            config.backend_config
-        )
+        missing = {
+            "mx_rank",
+            "mx_source_key",
+            "mx_weight_layout",
+            "mx_listen_port",
+        } - set(config.backend_config)
         if missing:
             raise ValueError(f"ModelExpress transfer backend needs {sorted(missing)}")
         self._config = config

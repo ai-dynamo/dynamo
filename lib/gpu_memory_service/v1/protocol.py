@@ -13,6 +13,9 @@ from typing import TypeAlias
 import msgspec
 from gpu_memory_service.common.locks import GrantedLockType, RequestedLockType
 
+# V1 weight-domain byte layout; bump when a model load changes its bytes.
+WEIGHT_LAYOUT_REVISION = 1
+
 MAX_FRAME = 1 << 20
 _INT_SIZE = struct.calcsize("i")
 _ANCILLARY_SIZE = socket.CMSG_SPACE(16 * _INT_SIZE)
@@ -55,7 +58,7 @@ class ListAllocationsRequest(
 
 
 class CommitRequest(msgspec.Struct, tag="commit_request", forbid_unknown_fields=True):
-    pass
+    weight_layout: int | None = None
 
 
 class AbortRequest(msgspec.Struct, tag="abort_request", forbid_unknown_fields=True):
@@ -105,6 +108,7 @@ class ListAllocationsResponse(
     msgspec.Struct, tag="list_allocations_response", forbid_unknown_fields=True
 ):
     allocations: tuple[AllocationRecord, ...]
+    weight_layout: int | None = None
 
 
 class CheckpointStateResponse(

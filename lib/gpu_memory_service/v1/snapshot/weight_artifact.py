@@ -39,6 +39,7 @@ from gpu_memory_service.v1.client.mapping import (
 )
 from gpu_memory_service.v1.client.session import _GMSClientSession
 from gpu_memory_service.v1.protocol import (
+    WEIGHT_LAYOUT_REVISION,
     AllocationRecord,
     ListAllocationsRequest,
     ListAllocationsResponse,
@@ -105,6 +106,8 @@ class WeightArtifactManifest(msgspec.Struct, frozen=True, forbid_unknown_fields=
     version: int
     allocations: tuple[WeightArtifactAllocation, ...]
     shards: tuple[WeightArtifactShard, ...]
+    # None: saved before the layout revision was recorded; layout unknown.
+    weight_layout: int | None = None
 
 
 class _ManifestHeader(msgspec.Struct):
@@ -163,7 +166,8 @@ def save_weights(
             )
             resources.callback(session.close)
             _verify_session_device(session, device)
-            records = _list_allocations(session)
+            allocation_state = _list_allocations(session)
+            records = allocation_state.allocations
             if not records:
                 raise RuntimeError("GMS V1 weights server has no committed allocations")
 
@@ -223,6 +227,7 @@ def save_weights(
             _MANIFEST_VERSION,
             tuple(allocations),
             shards,
+            weight_layout=allocation_state.weight_layout,
         )
         _write_manifest(staging_path, manifest)
         staging_path.rename(artifact_path)
@@ -272,33 +277,27 @@ def load_weights(
         granularity,
         roots,
     )
-    backend = create_transfer_backend(
-        transfer_backend,
-        GMSSnapshotConfig(
-            device=device,
-            max_workers=max_workers,
-            backend_config={**backend_config, "sharded_ssd_roots": list(roots)},
-        ),
-    )
-    try:
-        session = _GMSClientSession(socket_path, RequestedLockType.RW_OR_RO)
-    except BaseException:
-        try:
-            backend.close()
-        except BaseException:
-            logger.exception(
-                "GMS V1 backend cleanup failed while preserving a session error"
-            )
-        raise
-
+    session = _GMSClientSession(socket_path, RequestedLockType.RW_OR_RO)
     with _Cleanup() as resources:
         resources.callback(session.close)
-        backend_holder = [backend]
-        resources.callback(_close_backend, backend_holder)
         _verify_session_device(session, device)
         if session.lock_type is GrantedLockType.RO:
             logger.info("GMS V1 weights already committed on device=%d", device)
             return
+        backend = create_transfer_backend(
+            transfer_backend,
+            GMSSnapshotConfig(
+                device=device,
+                max_workers=max_workers,
+                backend_config={
+                    **backend_config,
+                    **_peer_layout_config(manifest, transfer_backend, artifact_dir),
+                    "sharded_ssd_roots": list(roots),
+                },
+            ),
+        )
+        backend_holder = [backend]
+        resources.callback(_close_backend, backend_holder)
         logger.info(
             "GMS V1 loader RW granted device=%d elapsed=%.3fs",
             device,
@@ -353,7 +352,7 @@ def load_weights(
             )
 
         _close_backend(backend_holder)
-        session.commit()
+        session.commit(weight_layout=getattr(manifest, "weight_layout", None))
 
     total_bytes = sum(record.aligned_size for record in expected_records)
     logger.info(
@@ -364,6 +363,31 @@ def load_weights(
         total_bytes,
         monotonic() - started_at,
     )
+
+
+def _peer_layout_config(
+    manifest: WeightArtifactManifest | _LegacyWeightArtifactManifest,
+    transfer_backend: str,
+    artifact_dir: str,
+) -> dict[str, int]:
+    """The ``mx`` backend's ``mx_weight_layout``; empty for disk backends.
+
+    A peer fills every allocation byte for byte, so it must share the
+    checkpoint's layout. Disk backends read the checkpoint's own bytes.
+    """
+    if transfer_backend != TransferBackendKind.MX.value:
+        return {}
+    weight_layout = getattr(manifest, "weight_layout", None)
+    if weight_layout != WEIGHT_LAYOUT_REVISION:
+        raise RuntimeError(
+            f"GMS V1 weight artifact {artifact_dir} records no known GMS "
+            f"weight layout (found {weight_layout}, expected "
+            f"{WEIGHT_LAYOUT_REVISION}), so it cannot be filled from a "
+            "ModelExpress peer. Restore it with a disk transfer backend "
+            "or capture a new checkpoint from a fresh model load, not from a "
+            "server restored from this checkpoint."
+        )
+    return {"mx_weight_layout": weight_layout}
 
 
 def _release_mapping(
@@ -383,9 +407,8 @@ def _release_mapping(
 
 def _list_allocations(
     session: _GMSClientSession,
-) -> tuple[AllocationRecord, ...]:
-    response = session._call(ListAllocationsRequest(), ListAllocationsResponse)
-    return response.allocations
+) -> ListAllocationsResponse:
+    return session._call(ListAllocationsRequest(), ListAllocationsResponse)
 
 
 def _load_manifest(

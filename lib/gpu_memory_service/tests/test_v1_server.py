@@ -227,7 +227,8 @@ def test_sessions_commit_share_prioritize_writer_and_release_on_disconnect(
         replacement.export("aborted")
 
     replacement.allocate("committed", 64)
-    replacement.commit()
+    replacement.commit(weight_layout=1)
+    assert manager.session_snapshot().weight_layout == 1
     assert replacement.lock_type is GrantedLockType.RO
     reader = _GMSClientSession(path, RequestedLockType.RO)
     fd = reader.export("committed")
@@ -262,8 +263,10 @@ def test_sessions_commit_share_prioritize_writer_and_release_on_disconnect(
     assert not late_reader_connected.is_set()
 
     next_writer = next_writer_result.pop()
+    assert manager.session_snapshot().weight_layout is None
     next_writer.allocate("replacement", 64)
     next_writer.commit()
+    assert manager.session_snapshot().weight_layout is None
     assert late_reader_connected.wait(5)
     late_reader = late_reader_result.pop()
     fd = late_reader.export("replacement")

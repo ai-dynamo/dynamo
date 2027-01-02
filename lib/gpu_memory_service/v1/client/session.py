@@ -126,8 +126,8 @@ class _GMSClientSession:
     def free(self, allocation_id: str) -> None:
         self._call(FreeRequest(allocation_id), SuccessResponse)
 
-    def commit(self) -> None:
-        self._call(CommitRequest(), SuccessResponse)
+    def commit(self, *, weight_layout: int | None = None) -> None:
+        self._call(CommitRequest(weight_layout), SuccessResponse)
         self._granted_lock_type = GrantedLockType.RO
 
     def close(self) -> None:

@@ -30,6 +30,7 @@ from gpu_memory_service.snapshot.transfer import (
     GMSTransferTarget,
 )
 from gpu_memory_service.v1.snapshot import loader, mx_source
+from gpu_memory_service.v1.snapshot.weight_artifact import WEIGHT_LAYOUT_REVISION
 
 if HAS_TORCH:
     import torch
@@ -40,9 +41,10 @@ try:
     from modelexpress.load_strategy import base as strategy_base
     from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
     from modelexpress.metadata import client_factory, publish
+    from modelexpress.metadata.source_id import compute_mx_source_id
 except ImportError:  # The ModelExpress tests skip without the package.
     p2p_pb2 = StrategyFailed = strategy_base = RdmaStrategy = None
-    client_factory = publish = None
+    client_factory = publish = compute_mx_source_id = None
 
 pytestmark = [
     pytest.mark.pre_merge,
@@ -229,9 +231,17 @@ def test_mx_source_fails_without_gpus(monkeypatch):
     importlib.util.find_spec("modelexpress") is None or not HAS_TORCH,
     reason="modelexpress and torch required",
 )
-@pytest.mark.parametrize("publish_error", [None, RuntimeError("port in use")])
+@pytest.mark.parametrize(
+    "weight_layout, publish_error",
+    [
+        (None, None),
+        (WEIGHT_LAYOUT_REVISION + 1, None),
+        (WEIGHT_LAYOUT_REVISION, None),
+        (WEIGHT_LAYOUT_REVISION, RuntimeError("port in use")),
+    ],
+)
 def test_mx_source_stops_advertising_before_releasing_its_weights(
-    monkeypatch, publish_error
+    monkeypatch, publish_error, weight_layout
 ):
     import threading
 
@@ -262,16 +272,17 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
         runtime_set_device=lambda _device: None,
         get_allocation_granularity=lambda _device: 2**21,
     )
-    session = SimpleNamespace(close=lambda: events.append("close session"))
+    session = SimpleNamespace(
+        close=lambda: events.append("close session"),
+        _call=lambda *_args: SimpleNamespace(
+            allocations=[SimpleNamespace(aligned_size=2**21)],
+            weight_layout=weight_layout,
+        ),
+    )
     monkeypatch.setattr(torch.cuda, "set_device", lambda _device: None)
     monkeypatch.setattr(mx_source, "get_vmm", lambda: vmm)
     monkeypatch.setattr(mx_source, "_GMSClientSession", lambda *_args: session)
     monkeypatch.setattr(mx_source, "_verify_session_device", lambda *_args: None)
-    monkeypatch.setattr(
-        mx_source,
-        "_list_allocations",
-        lambda _session: [SimpleNamespace(aligned_size=2**21)],
-    )
     monkeypatch.setattr(
         mx_source, "_map_export", lambda *_args: [SimpleNamespace(base=0x1000)]
     )
@@ -279,7 +290,12 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
         mx_source, "_release_mapping", lambda *_args: events.append("unmap")
     )
     monkeypatch.setattr(mx_source, "byte_tensors", lambda *_args: {})
-    monkeypatch.setattr(mx_source, "mx_load_context", lambda *_args: ctx)
+
+    def load_context(config, *_args):
+        assert config["mx_weight_layout"] == WEIGHT_LAYOUT_REVISION
+        return ctx
+
+    monkeypatch.setattr(mx_source, "mx_load_context", load_context)
     monkeypatch.setattr(strategy_base, "register_tensors", register)
     monkeypatch.setattr(
         strategy_base, "unpublish_metadata", lambda _ctx: events.append("unpublish")
@@ -287,6 +303,12 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
     monkeypatch.setattr(publish, "publish_metadata_and_ready", publish_and_ready)
     stop = threading.Event()
     stop.set()
+
+    if weight_layout != WEIGHT_LAYOUT_REVISION:
+        with pytest.raises(RuntimeError, match="no known GMS weight layout"):
+            mx_source.serve("/tmp/gms.sock", 0, 0, {}, stop)
+        assert events == ["close session"]
+        return
 
     if publish_error is None:
         mx_source.serve("/tmp/gms.sock", 0, 0, {}, stop)
@@ -306,14 +328,26 @@ def test_mx_source_stops_advertising_before_releasing_its_weights(
 @pytest.mark.skipif(
     importlib.util.find_spec("modelexpress") is None, reason="modelexpress required"
 )
-def test_source_key_is_the_whole_identity():
-    identity = mx.source_identity("ckpt-1")
+def test_source_key_and_weight_layout_are_the_whole_identity():
+    identity = mx.source_identity("ckpt-1", 1)
 
     assert identity.model_name == "ckpt-1"
     assert identity.tensor_parallel_size == 0
-    assert dict(identity.extra_parameters) == {"memory": "gms-v1"}
-    assert mx.source_identity("ckpt-1") == identity
-    assert mx.source_identity("ckpt-2") != identity
+    assert dict(identity.extra_parameters) == {
+        "memory": "gms-v1",
+        "weight_layout": "1",
+    }
+    assert mx.source_identity("ckpt-1", 1) == identity
+    assert mx.source_identity("ckpt-2", 1) != identity
+    # ModelExpress lists only peers with the same source ID, so a peer with
+    # another layout, or one from before the layout was recorded, never pairs.
+    other_layout = mx.source_identity("ckpt-1", 2)
+    unversioned = mx.source_identity("ckpt-1", 1)
+    del unversioned.extra_parameters["weight_layout"]
+    source_ids = {
+        compute_mx_source_id(each) for each in (identity, other_layout, unversioned)
+    }
+    assert len(source_ids) == 3
 
 
 class _FakeAgent:
@@ -356,14 +390,16 @@ def test_mx_restore_retries_the_next_source_on_its_listen_port(monkeypatch):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
     monkeypatch.setattr(client_factory, "create_metadata_client", lambda **_: None)
     monkeypatch.setattr(RdmaStrategy, "is_available", lambda _self, _ctx: True)
-    monkeypatch.setattr(
-        RdmaStrategy,
-        "_find_source_instances",
-        lambda _self, _ctx: [
+    looked_up = []
+
+    def find_sources(_self, ctx):
+        looked_up.append(dict(ctx.identity.extra_parameters))
+        return [
             p2p_pb2.SourceInstanceRef(mx_source_id="src", worker_id=f"peer-{i}")
             for i in range(2)
-        ],
-    )
+        ]
+
+    monkeypatch.setattr(RdmaStrategy, "_find_source_instances", find_sources)
     monkeypatch.setattr(
         RdmaStrategy,
         "_fetch_worker_metadata",
@@ -379,6 +415,7 @@ def test_mx_restore_retries_the_next_source_on_its_listen_port(monkeypatch):
             backend_config={
                 "mx_rank": 2,
                 "mx_source_key": "ckpt-1",
+                "mx_weight_layout": 1,
                 "mx_listen_port": 25557,
             },
         )
@@ -387,6 +424,9 @@ def test_mx_restore_retries_the_next_source_on_its_listen_port(monkeypatch):
     session.restore({"a0": GMSTransferTarget("a0", 0x1000, 0, 64)})
     backend.close()
 
+    assert looked_up and all(
+        params == {"memory": "gms-v1", "weight_layout": "1"} for params in looked_up
+    )
     assert tried == [("peer-0", 25557), ("peer-1", 25557)]
     assert [agent.port for agent in agents] == [25557, 25557]
     assert all(agent.shut_down for agent in agents)
@@ -396,7 +436,9 @@ def test_mx_restore_retries_the_next_source_on_its_listen_port(monkeypatch):
     importlib.util.find_spec("modelexpress") is None or not HAS_TORCH,
     reason="modelexpress and torch required",
 )
-def test_mx_restore_requires_the_peer_to_name_every_allocation(monkeypatch):
+def test_mx_restore_requires_the_peer_to_name_every_allocation(
+    monkeypatch, unused_tcp_port
+):
     # By default ModelExpress fills only the tensors both sides name. GMS must
     # ask it to reject a peer whose allocations differ.
     exact = []
@@ -434,19 +476,31 @@ def test_mx_restore_requires_the_peer_to_name_every_allocation(monkeypatch):
     )
     monkeypatch.setattr(RdmaStrategy, "_accelerator_compatible", lambda *_args: True)
 
+    backend_config = {
+        "mx_rank": 0,
+        "mx_source_key": "ckpt-1",
+        "mx_weight_layout": 1,
+        "mx_listen_port": unused_tcp_port,
+    }
     backend = mx.MXTransferBackend(
-        config=GMSSnapshotConfig(
-            device=0,
-            max_workers=1,
-            backend_config={
-                "mx_rank": 0,
-                "mx_source_key": "ckpt-1",
-                "mx_listen_port": 25557,
-            },
-        )
+        config=GMSSnapshotConfig(device=0, max_workers=1, backend_config=backend_config)
     )
     session = backend.start_restore([FileTransferSource("a0", "", 0, 64)])
     session.restore({"a0": GMSTransferTarget("a0", 0x1000, 0, 64)})
     backend.close()
 
     assert exact == [True]
+
+    # Without a layout the backend cannot tell which peers share it.
+    with pytest.raises(ValueError, match="mx_weight_layout"):
+        mx.MXTransferBackend(
+            config=GMSSnapshotConfig(
+                device=0,
+                max_workers=1,
+                backend_config={
+                    key: value
+                    for key, value in backend_config.items()
+                    if key != "mx_weight_layout"
+                },
+            )
+        )
