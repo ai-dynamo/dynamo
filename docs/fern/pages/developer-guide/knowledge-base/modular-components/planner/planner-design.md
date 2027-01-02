@@ -327,7 +327,7 @@ The load-based mode uses ForwardPassMetrics (FPM) from the Dynamo event plane to
 
 ### Metrics
 
-Each engine emits per-iteration `ForwardPassMetrics` via ZMQ -> FpmEventRelay -> event plane. The planner subscribes via `FpmEventSubscriber` with automatic engine discovery and MDC-based lifecycle tracking. Key fields used:
+Each worker publishes per-iteration `ForwardPassMetrics` on the event plane. SGLang, and vLLM with `InstrumentedScheduler`, emit them over ZMQ from the engine process, and `FpmEventRelay` forwards them. vLLM 0.36 and later, TensorRT-LLM, and the mocker publish them from the worker process through `FpmDirectPublisher`. See [vLLM Sources](../../../../reference/observability/forward-pass-metrics-traces.mdx#vllm-sources) for when vLLM uses which. The planner subscribes via `FpmEventSubscriber` with automatic engine discovery and MDC-based lifecycle tracking. Key fields used:
 - **wall_time**: per-iteration execution time (regression target)
 - **scheduled_requests.sum_prefill_tokens**: prefill regression input
 - **scheduled_requests.sum_decode_kv_tokens**: decode regression input
@@ -336,11 +336,13 @@ Each engine emits per-iteration `ForwardPassMetrics` via ZMQ -> FpmEventRelay ->
 
 A worker with several data-parallel ranks publishes one frame per rank, and the frames of one engine iteration reach the planner at slightly different times. On each load tick the planner reads every rank at the newest `iteration_id` that all ranks of the worker have reported, and each rank's latest frame when there is none.
 
-The vLLM scheduler suppresses empty heartbeats while requests remain in its running or waiting queues, a scheduled batch still awaits output processing, or the parent scheduler reports pending connector work. This includes finished requests retained for connector cleanup and pending KV or encoder-cache pushes. Nonempty heartbeats carry the latest queue snapshot. The scheduler reuses completed-pass snapshots and limits extra queue scans to once per heartbeat interval, plus when an empty snapshot first gains waiting work. That transition scan ensures a new long pass reports waiting load; later steps reuse it. Counts can lag changes between snapshots. All mutable queue traversal stays on the scheduler thread.
+`InstrumentedScheduler` suppresses empty heartbeats while requests remain in its running or waiting queues, a scheduled batch still awaits output processing, or the parent scheduler reports pending connector work. This includes finished requests retained for connector cleanup and pending KV or encoder-cache pushes. Nonempty heartbeats carry the latest queue snapshot. It reuses completed-pass snapshots and limits extra queue scans to once per heartbeat interval, plus when an empty snapshot first gains waiting work. That transition scan ensures a new long pass reports waiting load; later steps reuse it. Counts can lag changes between snapshots. All mutable queue traversal stays on the scheduler thread.
 
 This is a partial fix for scheduler-visible work. It does not establish EngineCore idleness across input-queue work, data-parallel dummy execution, or independent timing and result lifecycles. Suppressing a new empty heartbeat does not invalidate an idle frame already cached by Planner. Those lifecycles, cached-frame handling, and the Rust publisher's own heartbeat need follow-up work. Heartbeats do not prove end-to-end autoscaling correctness.
 
-The Rust publisher, which the mocker and TensorRT-LLM workers use, sends an empty heartbeat after one second without a pass, also during a pass that takes longer. TensorRT-LLM 1.4.0rc5 and later exports its own heartbeat once per second, only while every attention-DP rank is idle. When a TensorRT-LLM worker receives the first one, the Rust publisher stops its own heartbeat. One case remains: while the engine reports queued work for some ranks and sends nothing for a rank without work, the Rust publisher keeps that rank's heartbeat.
+For the mocker and TensorRT-LLM, the Rust publisher sends an empty heartbeat after one second without a pass, also during a pass that takes longer. TensorRT-LLM 1.4.0rc5 and later exports its own heartbeat once per second, only while every attention-DP rank is idle. When a TensorRT-LLM worker receives the first one, the Rust publisher stops its own heartbeat. One case remains: while the engine reports queued work for some ranks and sends nothing for a rank without work, the Rust publisher keeps that rank's heartbeat.
+
+For vLLM 0.36 and later, the Rust publisher sends a rank's heartbeat only while vLLM reports the rank as idle, so none is sent during a long pass. The heartbeat carries the queue that vLLM reported when it went idle. vLLM reports a pass with a later one, so the last passes before the engine goes idle reach the planner when it next has work.
 
 ### Diagnostics
 

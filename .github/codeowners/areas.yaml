@@ -842,6 +842,10 @@ shared:
   owners:
   - backend-vllm
   - kv-memory
+- glob: components/src/dynamo/vllm/engine_fpm.py
+  owners:
+  - backend-vllm
+  - observability
 - glob: components/src/dynamo/vllm/instrumented_scheduler.py
   owners:
   - backend-vllm

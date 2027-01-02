@@ -88,6 +88,9 @@ async fn filtered_pass_reaches_full_trace_and_canary() -> Result<()> {
                     break;
                 }
             }
+            // An engine whose reports arrive late tells the canary of a pass first.
+            publisher.note_progress();
+            progress.notified().await;
             for _ in 0..2 {
                 rank.publish(ForwardPassSnapshot {
                     wall_time_secs: 0.01,

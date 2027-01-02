@@ -69,7 +69,7 @@ kubectl logs -n "$NAMESPACE" <planner-pod> -c main | grep -E "FPM tracker starte
 
 On Kubernetes the operator sets `DYN_FORWARDPASS_METRIC_PORT` on every worker. Outside Kubernetes, set it yourself. Per engine:
 
-- **vLLM**: Dynamo injects its `InstrumentedScheduler`. If you pass your own `--scheduler-cls`, the worker logs `... but scheduler_cls is already '<class>'. InstrumentedScheduler will NOT be injected` and publishes nothing; subclass `InstrumentedScheduler` instead.
+- **vLLM**: with vLLM 0.36 or later, Dynamo publishes vLLM's own iteration stats, and the worker logs `Forward pass metrics enabled: published from vLLM's own stats`. With an older vLLM, a Ray executor, or `--benchmark-mode`, Dynamo injects its `InstrumentedScheduler` instead. If you then pass your own `--scheduler-cls`, the worker logs `... but scheduler_cls is already '<class>'. InstrumentedScheduler will NOT be injected` and publishes nothing; subclass `InstrumentedScheduler` instead.
 - **SGLang**: needs SGLang 0.5.13 or later; see the [SGLang FPM section](../backends/observability.mdx#forward-pass-metrics-fpm).
 - **TensorRT-LLM**: see the FPM requirements in [Current Limitations](overview.md#current-limitations).
 

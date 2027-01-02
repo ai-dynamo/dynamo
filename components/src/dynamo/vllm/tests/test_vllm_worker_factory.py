@@ -1765,7 +1765,11 @@ async def test_realtime_serves_endpoint_types_on_a_sibling_endpoint(
         )
 
     register = AsyncMock()
-    factory = _make_factory(register_vllm_model_fn=register)
+    fpm_publisher = Mock()
+    setup_fpm_relay = Mock(return_value=[fpm_publisher])
+    factory = _make_factory(
+        register_vllm_model_fn=register, setup_fpm_relay_fn=setup_fpm_relay
+    )
     runtime = Mock(endpoint=Mock(side_effect=endpoint))
     config = _make_config(
         realtime=True,
@@ -1787,6 +1791,11 @@ async def test_realtime_serves_endpoint_types_on_a_sibling_endpoint(
 
     realtime = endpoints["dyn.backend.generate"]
     realtime.serve_bidirectional_endpoint.assert_awaited_once()
+    engine_setup, stat_logger = snapshot
+    setup_fpm_relay.assert_called_once_with(
+        config, realtime, engine_setup[1], stat_logger
+    )
+    fpm_publisher.shutdown.assert_called_once_with()
     if endpoint_types == "none":
         assert "dyn.backend.generate_chat" not in endpoints
         assert [call.args[2] for call in register.await_args_list] == [realtime]

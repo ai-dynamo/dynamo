@@ -16,8 +16,12 @@ use super::{
 };
 use dynamo_tokenizers::traits::Tokenizer;
 
+/// Frames in one temporal patch (`temporal_patch_size`) of every Qwen3 video model.
+const TEMPORAL_PATCH_FRAMES: usize = 2;
+
 pub(super) struct Qwen3VideoRoutingSpec {
     video: DmmQwenVideo,
+    resize_mode: QwenVideoResizeMode,
     placeholder_target: QwenVideoPlaceholderTarget,
     runless_boundary_hash: QwenVideoRunlessBoundaryHash,
     sglang_preprocess: Option<SglangVideoPreprocess>,
@@ -82,12 +86,13 @@ impl Qwen3VideoRoutingSpec {
             .map(sglang_preprocess)
             .transpose()?;
         anyhow::ensure!(
-            processor_contract.resize_mode == QwenVideoResizeMode::RoundTiesEven,
+            processor_contract.resize_mode != QwenVideoResizeMode::LegacyCeil,
             "mm-routing: Qwen video resize mode legacy_ceil (transformers 5.0 to 5.14) is not supported"
         );
         let video = DmmQwenVideo::try_new(model_dir)?;
         Ok(Self {
             video,
+            resize_mode: processor_contract.resize_mode,
             placeholder_target: processor_contract.placeholder_target,
             runless_boundary_hash: processor_contract.runless_boundary_hash,
             sglang_preprocess,
@@ -99,7 +104,16 @@ impl Qwen3VideoRoutingSpec {
         &self,
         input: &VideoRoutingInput<'_>,
     ) -> Result<VideoRoutingReplacement> {
-        let prepared = self.prepare_input(input)?;
+        let mut prepared = self.prepare_input(input)?;
+        // `dynamo-multimodal` sizes a clip by its own frame count. A padded clip
+        // gets the padded size, with the timestamps and patches of the short one.
+        let frames = &mut prepared.frame_indices;
+        if self.resize_mode == QwenVideoResizeMode::PaddedFrames
+            && frames.len() >= TEMPORAL_PATCH_FRAMES
+            && let Some(&last) = frames.last()
+        {
+            frames.resize(frames.len().next_multiple_of(TEMPORAL_PATCH_FRAMES), last);
+        }
         let replacement_tokens = self.video.expand(
             prepared.width,
             prepared.height,
@@ -624,6 +638,65 @@ mod tests {
                 "geometry mismatch for {frame_count} frames at {width}x{height}"
             );
         }
+    }
+
+    /// Expected grids are from `smart_resize` of transformers 5.27.1.
+    #[test]
+    fn padded_frames_mode_matches_transformers_golden_cases() {
+        let cases = [
+            // frames, width, height, expected [T, H, W]
+            (30, 1280, 720, (15, 42, 76)),
+            (5, 641, 359, (3, 22, 40)),
+            (31, 1920, 1080, (16, 40, 72)),
+            (3, 224, 224, (2, 14, 14)),
+            (5, 3760, 1120, (3, 68, 234)),
+        ];
+        let spec = spec_for(
+            PRODUCTION,
+            QwenVideoProcessorContract {
+                resize_mode: QwenVideoResizeMode::PaddedFrames,
+                ..contract(QwenVideoPlaceholderTarget::VisionWrappedVideoToken)
+            },
+            timestamp_tokenizer(),
+        );
+        for (frame_count, width, height, (t, h, w)) in cases {
+            let timestamps = vec![0.0; frame_count];
+            let input = VideoRoutingInput {
+                frame_count,
+                width,
+                height,
+                source_fps: 24.0,
+                sampled_timestamps: &timestamps,
+            };
+            assert_eq!(
+                group_shape(&spec, &input).unwrap(),
+                (t, h * w / 4),
+                "geometry mismatch for {frame_count} frames at {width}x{height}"
+            );
+        }
+    }
+
+    /// Padding changes the size of an odd clip, not its timestamps.
+    #[test]
+    fn padded_frames_mode_keeps_the_timestamps_of_an_odd_clip() {
+        let timestamps = [0.0, 1.0, 2.5];
+        let input = VideoRoutingInput {
+            frame_count: 3,
+            width: 32,
+            height: 32,
+            source_fps: 2.0,
+            sampled_timestamps: &timestamps,
+        };
+        let mut spec = spec();
+        let expected = spec.build_replacement(&input).unwrap().replacement_tokens;
+        spec.resize_mode = QwenVideoResizeMode::PaddedFrames;
+
+        assert_eq!(
+            spec.build_replacement(&input).unwrap().replacement_tokens,
+            expected
+        );
+        // Labels "<0.5 seconds>" and "<2.5 seconds>".
+        assert!(expected.contains(&10) && expected.contains(&20));
     }
 
     #[test]

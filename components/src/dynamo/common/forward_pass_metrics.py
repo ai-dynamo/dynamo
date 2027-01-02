@@ -11,16 +11,23 @@ We do not use prometheus for forward pass metrics because:
     2. Push based prometheus uses HTTP and might not scale as well as ZMQ.
     3. Existing KV event infra can be reused for forward pass metrics.
 
-Data flow (two-layer relay, same architecture as KV events)::
+Data flow for vLLM 0.36 and later, whose engine reports its iterations to
+the stat loggers of the Dynamo process (``dynamo.vllm.engine_fpm``)::
+
+    Dynamo process:
+        stat logger -> FpmDirectPublisher -> Event Plane (NATS/ZMQ)
+
+    Consumer (planner, etc.):
+        FpmEventSubscriber (auto-discovered) -> decode() -> ForwardPassMetrics
+
+Data flow where vLLM does not report them (two-layer relay, same architecture
+as KV events)::
 
     EngineCore child process:
         InstrumentedScheduler -> _FpmPublisherThread -> ZMQ PUB (localhost)
 
     Dynamo parent process:
         FpmEventRelay (ZMQ SUB) -> EventPublisher -> Event Plane (NATS/ZMQ)
-
-    Consumer (planner, etc.):
-        FpmEventSubscriber (auto-discovered) -> decode() -> ForwardPassMetrics
 
 The raw ZMQ hop is needed because the scheduler runs in a forked child
 process without access to the Dynamo runtime.  The FpmEventRelay bridge
@@ -99,7 +106,8 @@ class ScheduledRequestMetrics(
 
     # Population variance of total prompt lengths (not chunk sizes) across
     # prefill requests. A request with a 10k-token prompt counts as 10k even
-    # if only a 2k chunk is computed this iteration.
+    # if only a 2k chunk is computed this iteration. vLLM's own stats give the
+    # variance of cached context plus half of the chunk instead.
     var_prefill_length: float = 0.0
 
     # Total KV cache tokens that must be read (not computed) for prefill
@@ -155,17 +163,20 @@ class ForwardPassMetrics(
     frozen=True,  # type: ignore[call-arg]
     gc=False,
 ):
-    """Per-iteration metrics emitted by InstrumentedScheduler.
+    """Per-iteration metrics of an engine.
 
     One message is emitted per scheduler iteration (one per forward pass).
-    A heartbeat is emitted when no message has been sent for about one
-    second, which includes while a long forward pass is still running.
-    A heartbeat has wall_time=0 and empty scheduled_requests. vLLM heartbeats
-    carry its latest waiting-queue snapshot; empty heartbeats are suppressed
-    while scheduler-visible requests, scheduled batches, or pending connector
-    work remain. Other
-    publishers may still emit empty heartbeats during work. Heartbeats alone
-    do not establish EngineCore idleness or clear Planner's cached idle frame.
+    A heartbeat has wall_time=0 and empty scheduled_requests. A vLLM worker that
+    publishes vLLM's own stats sends one per second while the engine is idle,
+    and none during a forward pass.
+
+    InstrumentedScheduler emits a heartbeat when no message has been sent for
+    about one second, which includes while a long forward pass is still running.
+    Its heartbeats carry the latest waiting-queue snapshot; empty heartbeats are
+    suppressed while scheduler-visible requests, scheduled batches, or pending
+    connector work remain. Other publishers may still emit empty heartbeats
+    during work. Heartbeats alone do not establish EngineCore idleness or clear
+    Planner's cached idle frame.
     """
 
     # Schema version. Consumers must check this before interpreting
@@ -183,8 +194,9 @@ class ForwardPassMetrics(
     # have not been stamped (e.g. unit-test fixtures).
     counter_id: int = 0
 
-    # Wall-clock time of this iteration: from schedule() to update_from_output().
-    # Covers scheduling + model forward pass + output processing.
+    # Time of this iteration in seconds. InstrumentedScheduler measures it from
+    # schedule() to update_from_output(), or between two outputs. vLLM's own
+    # stats give the GPU time of the forward pass and sampling.
     # 0.0 for heartbeat messages, which report no finished pass.
     wall_time: float = 0.0
 

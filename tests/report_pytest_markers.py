@@ -349,6 +349,7 @@ STUB_MODULES = [
     "vllm.v1.engine.utils",
     "vllm.v1.executor",
     "vllm.v1.metrics",
+    "vllm.v1.metrics.iteration_workload",
     "vllm.v1.metrics.loggers",
     "vllm.v1.metrics.stats",
     "vllm.v1.kv_cache_interface",

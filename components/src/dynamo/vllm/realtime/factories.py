@@ -420,17 +420,28 @@ def build_realtime_text_factories(
                 async for frame in stream:
                     yield frame
 
-    chat_template = load_chat_template(chat_template_path)
+    template_options: dict[str, Any] = {
+        "chat_template": load_chat_template(chat_template_path),
+        "chat_template_content_format": "auto",
+        "default_chat_template_kwargs": default_chat_template_kwargs,
+    }
+    if hasattr(engine_client.renderer, "set_chat_template_config"):
+        from vllm.renderers.types import ChatTemplateConfig
+
+        engine_client.renderer.set_chat_template_config(
+            ChatTemplateConfig(**template_options)
+        )
+        # vLLM up to 0.35 (enterprise, CPU and XPU images) takes them below;
+        # remove template_options there once they ship 0.36.
+        template_options = {}
     online_renderer = OnlineRenderer(
         model_config=engine_client.model_config,
         renderer=engine_client.renderer,
         request_logger=None,
-        chat_template=chat_template,
-        chat_template_content_format="auto",
         enable_auto_tools=bool(tool_parser),
         tool_parser=tool_parser,
         reasoning_parser=reasoning_parser,
-        default_chat_template_kwargs=default_chat_template_kwargs,
+        **template_options,
     )
     serving = RealtimeServingChat(
         engine_client=_HeldRequestEngine(engine_client),
@@ -442,12 +453,10 @@ def build_realtime_text_factories(
         response_role="assistant",
         online_renderer=online_renderer,
         request_logger=None,
-        chat_template=chat_template,
-        chat_template_content_format="auto",
         reasoning_parser=reasoning_parser or "",
         enable_auto_tools=bool(tool_parser),
         tool_parser=tool_parser,
-        default_chat_template_kwargs=default_chat_template_kwargs,
+        **template_options,
     )
     # vLLM resolves omitted budgets against this ceiling, so leave the request field unset.
     serving.override_max_tokens = cap_output_tokens(

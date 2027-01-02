@@ -3,7 +3,7 @@
 
 import asyncio
 import logging
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from prometheus_client import CollectorRegistry
 from vllm.config import VllmConfig
@@ -13,6 +13,9 @@ from vllm.v1.metrics.stats import IterationStats, SchedulerStats
 from dynamo.common.utils.prometheus import LLMBackendMetrics
 from dynamo.llm import WorkerMetricsPublisher
 from dynamo.runtime import Endpoint
+
+if TYPE_CHECKING:
+    from .engine_fpm import EngineFpm
 
 # Create a dedicated registry for dynamo_component metrics
 # This ensures these metrics are isolated and can be exposed via their own callback
@@ -27,8 +30,10 @@ class DynamoStatLoggerPublisher(StatLoggerBase):
         endpoint: Optional[Endpoint],
         dp_rank: int = 0,
         component_gauges: Optional[LLMBackendMetrics] = None,
+        fpm: Optional["EngineFpm"] = None,
     ) -> None:
         self.inner = WorkerMetricsPublisher()
+        self.fpm = fpm
         self._endpoint = endpoint
         self._endpoint_task: Optional[asyncio.Task[None]] = None
         self.dp_rank = dp_rank
@@ -71,6 +76,9 @@ class DynamoStatLoggerPublisher(StatLoggerBase):
     ) -> None:
         if scheduler_stats is None:
             return
+
+        if self.fpm is not None:
+            self.fpm.record(self.dp_rank, scheduler_stats)
 
         active_decode_blocks = int(self.num_gpu_block * scheduler_stats.kv_cache_usage)
         self.inner.publish(self.dp_rank, kv_used_blocks=active_decode_blocks)
@@ -152,6 +160,9 @@ class StatLoggerFactory:
         self.endpoint = endpoint
         self.component_gauges = component_gauges
         self.embedding_worker = embedding_worker
+        # Set by setup_vllm_engine() when vLLM's stats feed the forward pass
+        # metrics.
+        self.fpm: Optional["EngineFpm"] = None
         self.created_loggers: dict[int, DynamoStatLoggerPublisher] = {}
 
     def create_stat_logger(self, dp_rank: int) -> StatLoggerBase:
@@ -169,6 +180,7 @@ class StatLoggerFactory:
             endpoint=self.endpoint,
             dp_rank=dp_rank,
             component_gauges=self.component_gauges,
+            fpm=self.fpm,
         )
         self.created_loggers[dp_rank] = logger
 

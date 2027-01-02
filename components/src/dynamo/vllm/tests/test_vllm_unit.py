@@ -435,6 +435,9 @@ def _pd_connector_children(*classes):
         self._connectors = [Mock(spec=cls) for cls in classes]
         self._requests_to_connector = {}
         self._extra_async_saves = {}
+        self._range_load = False
+        self._load_plans = {}
+        self._async_load_connectors_to_send = {}
 
     return init
 
@@ -1340,6 +1343,7 @@ def _engine_setup(monkeypatch, tmp_path, *, kv_transfer_config=None, dp_size=1):
         engine_args=_FakeEngineArgs(vllm_config, order),
         embedding_worker=False,
         embedding_worker_processes=1,
+        engine_fpm=False,
         systemone_serial=False,
         dyn_tool_call_parser=None,
         dyn_reasoning_parser=None,
@@ -1748,7 +1752,7 @@ class TestBenchmarkConfig:
         assert config.engine_args.worker_extension_cls == "example.ServingExtension"
         expected_scheduler = (
             "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
-            if trace
+            if trace and not config.engine_fpm
             else None
         )
         assert config.engine_args.scheduler_cls == expected_scheduler
@@ -2821,8 +2825,122 @@ class TestRunnerPreservation:
         assert engine_cfg.runner == runner
 
 
+class TestEngineForwardPassMetricsActivation:
+    """vLLM's own stats feed the FPMs where the installed version has them."""
+
+    @pytest.fixture(autouse=True)
+    def _vllm_reports_idle_state(self, monkeypatch):
+        monkeypatch.setattr(
+            "dynamo.vllm.args.SchedulerStats",
+            SimpleNamespace(__dataclass_fields__={"engine_idle": None}),
+        )
+        monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
+
+    @pytest.mark.parametrize("source", ["trace", "port"])
+    def test_engine_keeps_its_scheduler(self, monkeypatch, caplog, source):
+        if source == "port":
+            monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", "23456")
+        dynamo_cfg = _make_dynamo_config(fpm_trace=source == "trace")
+        engine_cfg = _make_engine_config_with_runner(
+            scheduler_cls="example.CustomScheduler",
+            enable_logging_iteration_details=False,
+        )
+
+        with caplog.at_level(logging.WARNING, logger="dynamo.vllm.args"):
+            update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
+
+        assert dynamo_cfg.engine_fpm is True
+        assert engine_cfg.scheduler_cls == "example.CustomScheduler"
+        assert caplog.text == ""
+        # setup_vllm_engine decides once it knows how the engine runs.
+        assert engine_cfg.enable_logging_iteration_details is False
+
+    def test_headless_node_times_iterations_for_the_leader(self, caplog):
+        dynamo_cfg = _make_dynamo_config(fpm_trace=True, headless=True)
+        engine_cfg = _make_engine_config_with_runner(
+            scheduler_cls=None, enable_logging_iteration_details=False
+        )
+
+        with caplog.at_level(logging.WARNING, logger="dynamo.vllm.args"):
+            update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
+
+        assert engine_cfg.enable_logging_iteration_details is True
+        assert engine_cfg.scheduler_cls is None
+        assert caplog.text == ""
+
+    def test_self_benchmark_keeps_the_instrumented_scheduler(self, tmp_path):
+        dynamo_cfg = _make_dynamo_config(
+            fpm_trace=True,
+            benchmark_mode="agg",
+            benchmark_output_path=str(tmp_path / "benchmark_results.json"),
+        )
+        engine_cfg = _make_engine_config_with_runner(scheduler_cls=None)
+
+        update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
+
+        assert dynamo_cfg.engine_fpm is False
+        assert (
+            engine_cfg.scheduler_cls
+            == "dynamo.vllm.instrumented_scheduler.InstrumentedScheduler"
+        )
+
+    def test_disabled_metrics_leave_the_engine_alone(self):
+        dynamo_cfg = _make_dynamo_config()
+        engine_cfg = _make_engine_config_with_runner(scheduler_cls=None)
+
+        update_engine_config_with_dynamo(dynamo_cfg, engine_cfg)
+
+        assert dynamo_cfg.engine_fpm is False
+
+    def test_engine_setup_selects_the_source_before_the_engine_starts(
+        self, monkeypatch, tmp_path
+    ):
+        setup = _engine_setup(monkeypatch, tmp_path)
+        setup.config.engine_fpm = True
+        fpm = Mock()
+
+        def select(vllm_config):
+            assert vllm_config is setup.vllm_config
+            setup.order.append("select_fpm_source")
+            return fpm
+
+        monkeypatch.setattr(setup.main, "select_fpm_source", select)
+        stat_logger = SimpleNamespace(embedding_worker=False, fpm=None)
+
+        setup.main.setup_vllm_engine(setup.config, stat_logger)
+
+        assert setup.order == [
+            "create_engine_config",
+            "select_fpm_source",
+            "engine_factory",
+        ]
+        assert stat_logger.fpm is fpm
+
+    def test_relay_setup_starts_the_engine_metrics(self):
+        vllm_main = _load_vllm_main()
+        endpoint = SimpleNamespace(connection_id=lambda: 42)
+        fpm = Mock()
+
+        relays = vllm_main.setup_fpm_relay(
+            _make_dynamo_config(fpm_trace=True),
+            endpoint,
+            SimpleNamespace(),
+            SimpleNamespace(fpm=fpm),
+        )
+
+        fpm.start.assert_called_once_with(endpoint, "42")
+        assert relays == [fpm.start.return_value]
+
+
 class TestForwardPassMetricsActivation:
-    """FPM tracing should activate vLLM's existing FPM instrumentation."""
+    """FPM tracing should activate InstrumentedScheduler on a vLLM without the
+    stats that replace it."""
+
+    @pytest.fixture(autouse=True)
+    def _vllm_without_idle_state(self, monkeypatch):
+        monkeypatch.setattr(
+            "dynamo.vllm.args.SchedulerStats", SimpleNamespace(__dataclass_fields__={})
+        )
 
     def test_cli_flag_enables_trace_and_exports_env(self, monkeypatch, mock_vllm_cli):
         monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)

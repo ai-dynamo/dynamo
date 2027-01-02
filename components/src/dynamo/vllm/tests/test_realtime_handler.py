@@ -5,8 +5,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import logging
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -2511,18 +2513,26 @@ def test_text_prefill_commit_during_prefix_cleanup_stops_prefill(monkeypatch):
     ]
 
 
-def test_text_factories_configure_tool_and_reasoning_parsers(monkeypatch):
+def test_text_factories_configure_parsers_and_chat_template(monkeypatch):
     from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+    from vllm.renderers.base import BaseRenderer
+    from vllm.renderers.online_renderer import OnlineRenderer
 
     from dynamo.vllm.realtime.factories import build_realtime_text_factories
 
     serving_kwargs = {}
     renderer_kwargs = {}
+    serving_signature = inspect.signature(OpenAIServingChat.__init__)
+    renderer_signature = inspect.signature(OnlineRenderer)
+    base_renderer = Mock(spec=BaseRenderer)
 
+    # Bind to the installed vLLM's signatures: they differ between versions.
     def serving_init(self, **kwargs):
+        serving_signature.bind(self, **kwargs)
         serving_kwargs.update(kwargs)
 
     def renderer(**kwargs):
+        renderer_signature.bind(**kwargs)
         renderer_kwargs.update(kwargs)
 
     monkeypatch.setattr(OpenAIServingChat, "__init__", serving_init)
@@ -2532,22 +2542,31 @@ def test_text_factories_configure_tool_and_reasoning_parsers(monkeypatch):
     )
 
     build_realtime_text_factories(
-        engine_client=SimpleNamespace(model_config=None, renderer=None),
+        engine_client=SimpleNamespace(model_config=None, renderer=base_renderer),
         model_name=TEXT_MODEL,
         model_path=TEXT_MODEL,
-        chat_template_path=None,
+        chat_template_path="{{ messages }}",
         tool_parser="hermes",
         reasoning_parser="qwen3",
         default_chat_template_kwargs={"enable_thinking": False},
     )
 
-    expected = {
+    parsers = {
         "enable_auto_tools": True,
         "tool_parser": "hermes",
         "reasoning_parser": "qwen3",
+    }
+    template = {
+        "chat_template": "{{ messages }}",
+        "chat_template_content_format": "auto",
         "default_chat_template_kwargs": {"enable_thinking": False},
     }
+    if hasattr(BaseRenderer, "set_chat_template_config"):
+        (config,) = base_renderer.set_chat_template_config.call_args.args
+        assert {key: getattr(config, key) for key in template} == template
+        template = {}
     for kwargs in (serving_kwargs, renderer_kwargs):
+        expected = parsers | template
         assert {key: kwargs[key] for key in expected} == expected
 
 

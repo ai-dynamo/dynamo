@@ -394,7 +394,6 @@ class TestVllmRendererApi:
         expected_output_fields = (
             "request_id",
             "new_token_ids",
-            "new_logprobs",
             "new_prompt_logprobs_tensors",
             "pooling_output",
             "finish_reason",
@@ -412,12 +411,19 @@ class TestVllmRendererApi:
             "prompt_token_id_logprobs",
             "error",
             "watermarking",
+            "aux_objects",
         )
+        if Version(_vllm.__version__) < Version("0.36.0rc0"):
+            # The enterprise image still ships vLLM 0.35.
+            expected_output_fields = (
+                *expected_output_fields[:2],
+                "new_logprobs",
+                *expected_output_fields[2:-1],
+            )
 
         if EngineCoreRequest.__module__ == "vllm_omni.engine":
-            is_omni_035 = Version(importlib_metadata.version("vllm-omni")) >= Version(
-                "0.35.0.dev0"
-            )
+            omni_version = Version(importlib_metadata.version("vllm-omni"))
+            is_omni_035 = omni_version >= Version("0.35.0.dev0")
             expected_request_fields += (
                 "additional_information",
                 "model_intermediate_buffer",
@@ -443,6 +449,9 @@ class TestVllmRendererApi:
                 "stage_work",
                 "segment_generation",
             )
+            if omni_version >= Version("0.36.0.dev0"):
+                # vLLM 0.36 dropped new_logprobs; Omni adds it back at the end.
+                expected_output_fields += ("skip_generation", "new_logprobs")
 
         actual_request_fields = EngineCoreRequest.__struct_fields__
         assert actual_request_fields == expected_request_fields, (

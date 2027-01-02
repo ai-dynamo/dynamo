@@ -132,6 +132,56 @@ def test_async_scheduler_has_methods_instrumented_scheduler_overrides():
         )
 
 
+def test_stats_have_the_fields_forward_pass_metrics_read():
+    """``dynamo.vllm.engine_fpm`` builds FPMs from these stats, and a missing
+    field stops the metrics at runtime."""
+    from vllm.config import VllmConfig
+    from vllm.v1.metrics import loggers, stats
+
+    if "engine_idle" not in stats.SchedulerStats.__dataclass_fields__:
+        pytest.skip("this vLLM uses InstrumentedScheduler for FPMs")
+    # vLLM 0.34 (CPU and XPU images) has no such module.
+    from vllm.v1.metrics import iteration_workload
+
+    needed = {
+        stats.SchedulerStats: {
+            "engine_idle",
+            "iteration_records",
+            "num_running_reqs",
+            "queued_workload",
+        },
+        stats.SchedulerIterationDetails: {
+            "elapsed_ms",
+            "iteration_index",
+            "num_ctx_requests",
+            "num_ctx_tokens",
+            "num_generation_requests",
+            "scheduled_workload",
+        },
+        iteration_workload.ScheduledWorkload: {
+            "sum_decode_kv_tokens",
+            "sum_prefill_kv_tokens",
+            "var_decode_kv_tokens",
+            "var_prefill_length",
+        },
+        iteration_workload.QueuedWorkload: {
+            "num_decode_requests",
+            "num_prefill_requests",
+            "sum_decode_kv_tokens",
+            "sum_prefill_tokens",
+            "var_decode_kv_tokens",
+            "var_prefill_length",
+        },
+    }
+    missing = {
+        cls.__name__: sorted(fields - {f.name for f in dataclasses.fields(cls)})
+        for cls, fields in needed.items()
+    }
+    assert not any(missing.values()), missing
+    assert isinstance(VllmConfig.gpu_iteration_timing, property)
+    assert hasattr(loggers.LoggingStatLogger, "_log_iteration")
+
+
 def test_kv_cache_manager_has_methods_instrumented_scheduler_uses():
     """Guard the ``KVCacheManager`` methods the InstrumentedScheduler calls through
     ``self.kv_cache_manager`` while building synthetic benchmark batches."""

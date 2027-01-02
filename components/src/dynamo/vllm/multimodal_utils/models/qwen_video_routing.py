@@ -31,6 +31,7 @@ QWEN_VIDEO_TARGET_BARE = "bare_video_token"
 QWEN_VIDEO_TARGET_WRAPPED = "vision_wrapped_video_token"
 QWEN_VIDEO_RESIZE_LEGACY_CEIL = "legacy_ceil"
 QWEN_VIDEO_RESIZE_ROUND_TIES_EVEN = "round_ties_even"
+QWEN_VIDEO_RESIZE_PADDED_FRAMES = "padded_frames"
 QWEN_VIDEO_MODEL_TYPES = {"qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe"}
 QWEN_VIDEO_ARCHITECTURES = {
     "Qwen3VLForConditionalGeneration",
@@ -69,6 +70,9 @@ def _resolve_qwen_video_resize_mode() -> Optional[str]:
         return QWEN_VIDEO_RESIZE_LEGACY_CEIL
     if result == (1120, 3776):
         return QWEN_VIDEO_RESIZE_ROUND_TIES_EVEN
+    # Transformers 5.27 counts the frame that pads an odd clip.
+    if result == (1088, 3744):
+        return QWEN_VIDEO_RESIZE_PADDED_FRAMES
     logger.warning(
         "Exact video-aware KV routing disabled because the installed Qwen "
         "smart_resize behavior is unsupported: %s",
