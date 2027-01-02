@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use super::*;
 use crate::client::{SupportedInputs, SupportedMedia};
 use crate::test_fixtures::*;
-use dynamo_backend_common::MultimodalItemRef;
+use dynamo_backend_common::{ErrorType, MultimodalItemRef};
 use serde_json::json;
 
 #[test]
