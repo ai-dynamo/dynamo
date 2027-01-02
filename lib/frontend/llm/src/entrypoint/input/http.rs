@@ -90,6 +90,7 @@ impl FrontendInput for HttpInput {
             )?)
             .enable_systemone(config.frontend_api_config().systemone_enabled())
             .enable_chat_engine_factory()
+            .propagation_delay(service_v2::propagation_delay_from_env())
             .embed_system_routes();
         Ok(())
     }

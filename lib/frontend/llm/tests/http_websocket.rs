@@ -798,6 +798,52 @@ async fn openpi_route_names_an_unknown_policy() {
 }
 
 #[tokio::test]
+async fn realtime_websocket_accepts_upgrades_during_propagation() {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder().port(port).build().unwrap();
+    service
+        .enable_model_endpoint(EndpointType::Realtime, true)
+        .unwrap();
+    register_echo(&service);
+    let state = service.state_clone();
+    let cancel = CancellationToken::new();
+    let server = service.spawn_with_listener(cancel.clone(), listener).await;
+    wait_for_health(port).await;
+
+    let url = format!("ws://127.0.0.1:{port}/v1/realtime");
+    state.start_propagating();
+    assert!(!state.is_ready());
+    let (mut socket, _) = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio_tungstenite::connect_async(&url),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    expect_text_event(&mut socket, "session.created").await;
+
+    state.start_draining();
+    let upgrade = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio_tungstenite::connect_async(&url),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        upgrade,
+        Err(tokio_tungstenite::tungstenite::Error::Http(response))
+            if response.status() == 503
+    ));
+    drop(socket);
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 #[serial_test::serial]
 async fn realtime_shutdown_closes_upgrades_before_and_after_engine_selection() {
     temp_env::async_with_vars(
