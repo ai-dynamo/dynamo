@@ -2700,8 +2700,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
             self._track_lora_request_activation(admitted_lora_request)
             self._lora_state.begin_request(admitted_lora_request.lora_name)
 
-        engine_generator = create_generator(admitted_lora_request)
+        engine_generator = None
         try:
+            engine_generator = create_generator(admitted_lora_request)
             async for result in engine_generator:
                 yield result
         finally:
