@@ -458,7 +458,8 @@ impl RoutingHost {
     }
 
     /// The group key for a subagent: a request that carries a parent session id binds under the
-    /// parent's group for decode, while prefill uses the parent's own binding to reuse its cache.
+    /// parent's group for decode and aggregated routing, while prefill uses the parent's own
+    /// binding to reuse its cache.
     /// An explicit per-request target stays on the request's own session so
     /// it cannot be rejected against, or rebind, the group.
     fn group_binding_id(
