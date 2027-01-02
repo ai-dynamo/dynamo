@@ -25,6 +25,10 @@ cryptography>=50.0.0
 # requires, at an older patch release. Pin it so the --no-deps install moves it
 # to the current patch release. dnspython has no required dependencies.
 dnspython==2.9.2
+# The upstream vllm-openai base bundles filelock at an older release. Floor it so
+# the --no-deps install moves it to a release with the 4.3.0 security fixes.
+# filelock has no dependencies.
+filelock>=4.3.0,<5
 # Direct runtime dependency for video encoding in dynamo.common.utils.video_utils
 # (previously pulled in transitively via vllm-omni).
 imageio==2.38.2
