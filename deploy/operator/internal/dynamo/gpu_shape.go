@@ -65,8 +65,10 @@ func ResolveGroveGPUShapes(
 				multiplicity = roleCounts[clique.Name]
 			}
 			pods = append(pods, PodSpecMultiplicity{
-				PodSpec: &clique.Spec.PodSpec,
-				Count:   multiplicity,
+				PodSpec:     &clique.Spec.PodSpec,
+				Count:       multiplicity,
+				Labels:      clique.Labels,
+				Annotations: clique.Annotations,
 			})
 		}
 		if len(pods) == 0 {
@@ -77,43 +79,105 @@ func ResolveGroveGPUShapes(
 		if err != nil {
 			return nil, fmt.Errorf("resolve Grove GPU shape for component %q: %w", component.ComponentName, err)
 		}
+		if shape == nil {
+			continue
+		}
 		if component.IsInterPodGMSEnabled() {
 			shape.GPUsPerReplica += shape.GPUsPerEngine
 		}
-		shapes[component.ComponentName] = shape
+		shapes[component.ComponentName] = *shape
 	}
 	return shapes, nil
 }
 
 type PodSpecMultiplicity = dra.PodSpecMultiplicity
 
+// RenderedPods preserves sharing metadata from the non-nil workload template.
+func RenderedPods(template *corev1.PodTemplateSpec, count int32) PodSpecMultiplicity {
+	return PodSpecMultiplicity{
+		PodSpec:     &template.Spec,
+		Count:       count,
+		Labels:      template.Labels,
+		Annotations: template.Annotations,
+	}
+}
+
 // ResolveGPUShape computes the engine width from the component's main
-// containers and the replica cost from rendered Pod specs.
+// containers and the replica cost from rendered Pod specs. Mixed or partitioned
+// Ascend resources have no single device budget and return a nil shape.
 func ResolveGPUShape(
 	ctx context.Context,
 	reader client.Reader,
 	namespace string,
 	component *v1beta1.DynamoComponentDeploymentSharedSpec,
 	pods []PodSpecMultiplicity,
-) (GPUShape, error) {
+) (*GPUShape, error) {
 	if component == nil {
-		return GPUShape{}, fmt.Errorf("component is nil")
+		return nil, fmt.Errorf("component is nil")
 	}
+
+	// Resolve both views before deciding whether the component is homogeneous.
 	enginePods, err := engineMainContainerPods(component)
 	if err != nil {
-		return GPUShape{}, err
+		return nil, err
 	}
-	engineGPUs, err := dra.ResolvePodSetGPUCount(ctx, reader, namespace, enginePods)
+	engine, err := dra.ResolvePodSetAcceleratorCounts(ctx, reader, namespace, enginePods)
 	if err != nil {
-		return GPUShape{}, err
+		return nil, err
 	}
-	shape := GPUShape{GPUsPerEngine: int64(engineGPUs)}
-	replicaGPUs, err := dra.ResolvePodSetGPUCount(ctx, reader, namespace, pods)
+	replica, err := dra.ResolvePodSetAcceleratorCounts(ctx, reader, namespace, pods)
 	if err != nil {
-		return GPUShape{}, err
+		return nil, err
 	}
-	shape.GPUsPerReplica = int64(replicaGPUs)
-	return shape, nil
+
+	// Omit both fields for mixed devices without blocking workload reconciliation.
+	// A device-free component still publishes explicit zeros.
+	if engine.Unsupported || replica.Unsupported {
+		return nil, nil
+	}
+	if engine.AscendResource != "" && replica.AscendResource != "" && engine.AscendResource != replica.AscendResource {
+		return nil, nil
+	}
+
+	// Sharing can be declared by the component or inherited during rendering.
+	if engine.NPUs > 0 || replica.NPUs > 0 {
+		if engine.GPUs > 0 || replica.GPUs > 0 || engine.HasOtherGPU || replica.HasOtherGPU {
+			return nil, nil
+		}
+		for _, template := range ComponentPodTemplates(component) {
+			if hasAscendSharing(template.Labels, template.Annotations) {
+				return nil, nil
+			}
+		}
+		for _, pod := range pods {
+			if hasAscendSharing(pod.Labels, pod.Annotations) {
+				return nil, nil
+			}
+		}
+	}
+	return &GPUShape{
+		GPUsPerEngine:  int64(engine.GPUs + engine.NPUs),
+		GPUsPerReplica: int64(replica.GPUs + replica.NPUs),
+	}, nil
+}
+
+func hasAscendSharing(labels, annotations map[string]string) bool {
+	// MindCluster's scheduler reads labels and its device plugin reads annotations.
+	if annotations["huawei.com/schedule_policy"] == "chip1-softShareDev" {
+		return true
+	}
+	for _, fields := range []map[string]string{labels, annotations} {
+		for key := range fields {
+			if strings.HasPrefix(key, "huawei.com/scheduler.softShareDev.") {
+				return true
+			}
+		}
+	}
+
+	// HAMi template mode still requires a separate resource for partial memory.
+	_, policy := annotations["huawei.com/enpu-policy"]
+	mode := strings.TrimSpace(annotations["huawei.com/vnpu-mode"])
+	return policy || (mode != "" && mode != "template")
 }
 
 // engineMainContainerPods returns only the engine containers and their

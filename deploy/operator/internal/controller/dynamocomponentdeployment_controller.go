@@ -417,17 +417,16 @@ func (r *DynamoComponentDeploymentReconciler) reconcileDeploymentResources(ctx c
 		&deployment.Spec.Template.Spec,
 		deployment.Spec.Template.Annotations,
 	))
-	gpuShape, err := dynamo.ResolveGPUShape(
+	gpuShapeStatus, err := dynamo.ResolveGPUShape(
 		ctx,
 		r.Client,
 		dynamoComponentDeployment.Namespace,
 		&dynamoComponentDeployment.Spec.DynamoComponentDeploymentSharedSpec,
-		[]dynamo.PodSpecMultiplicity{{PodSpec: &deployment.Spec.Template.Spec, Count: 1}},
+		[]dynamo.PodSpecMultiplicity{dynamo.RenderedPods(&deployment.Spec.Template, 1)},
 	)
 	if err != nil {
 		return ComponentReconcileResult{}, fmt.Errorf("resolve Deployment GPU shape: %w", err)
 	}
-	gpuShapeStatus := &gpuShape
 
 	if ready {
 		return ComponentReconcileResult{
@@ -506,20 +505,19 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 		lwsObj.Spec.LeaderWorkerTemplate.LeaderTemplate.Annotations,
 	))
 	groupSize := dynamoComponentDeployment.GetNumberOfNodes()
-	gpuShape, err := dynamo.ResolveGPUShape(
+	gpuShapeStatus, err := dynamo.ResolveGPUShape(
 		ctx,
 		r.Client,
 		dynamoComponentDeployment.Namespace,
 		&dynamoComponentDeployment.Spec.DynamoComponentDeploymentSharedSpec,
 		[]dynamo.PodSpecMultiplicity{
-			{PodSpec: &lwsObj.Spec.LeaderWorkerTemplate.LeaderTemplate.Spec, Count: 1},
-			{PodSpec: &lwsObj.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec, Count: groupSize - 1},
+			dynamo.RenderedPods(lwsObj.Spec.LeaderWorkerTemplate.LeaderTemplate, 1),
+			dynamo.RenderedPods(&lwsObj.Spec.LeaderWorkerTemplate.WorkerTemplate, groupSize-1),
 		},
 	)
 	if err != nil {
 		return ComponentReconcileResult{}, fmt.Errorf("resolve LeaderWorkerSet GPU shape: %w", err)
 	}
-	gpuShapeStatus := &gpuShape
 	if IsLeaderWorkerSetReady(lwsObj) {
 		return ComponentReconcileResult{
 			modified:             leaderWorkerSetModified,

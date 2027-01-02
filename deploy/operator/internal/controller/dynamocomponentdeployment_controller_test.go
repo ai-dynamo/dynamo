@@ -1155,7 +1155,9 @@ func multinodeLWSTestReconciler(objects ...client.Object) *DynamoComponentDeploy
 			commonconsts.KubeLabelDynamoComponentPod: commonconsts.KubeLabelValueTrue,
 		},
 	})
-	kubeClient := fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(objects...).WithStatusSubresource(objects...).Build()
+	kubeClient := fake.NewClientBuilder().
+		WithIndex(&corev1.Pod{}, podcontroller.SelectorIndex, podcontroller.SelectorIndexValues).
+		WithScheme(scheme.Scheme).WithObjects(objects...).WithStatusSubresource(objects...).Build()
 	return &DynamoComponentDeploymentReconciler{
 		Client:        kubeClient,
 		APIReader:     kubeClient,
@@ -3542,6 +3544,58 @@ func Test_setStatusConditionAndServiceReplicaStatus(t *testing.T) {
 
 			// Assert the observed generation
 			g.Expect(updatedDCD.Status.ObservedGeneration).To(gomega.Equal(generation))
+		})
+	}
+}
+
+func TestDCDReconcilesMixedAccelerators(t *testing.T) {
+	require.NoError(t, leaderworkersetv1.AddToScheme(scheme.Scheme))
+	for _, kind := range []v1beta1.ComponentKind{v1beta1.ComponentKindDeployment, v1beta1.ComponentKindLeaderWorkerSet} {
+		t.Run(string(kind), func(t *testing.T) {
+			t.Log("Add an Ascend sidecar to a previously GPU-only worker")
+			dcd := multinodeLWSTestDCD(t, "worker")
+			if kind == v1beta1.ComponentKindDeployment {
+				dcd.Spec.Multinode = nil
+			}
+			dcd.Status.Component = &v1beta1.ComponentReplicaStatus{
+				GPUsPerEngine: new(int64(1)), GPUsPerReplica: new(int64(1)),
+			}
+			pod := &dcd.Spec.PodTemplate.Spec
+			pod.Containers = append(pod.Containers, corev1.Container{
+				Name: "sidecar", Image: "test-image:latest",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+					"huawei.com/Ascend910": resource.MustParse("1"),
+				}},
+			})
+			r := multinodeLWSTestReconciler(dcd)
+			r.Config.Discovery.Backend = configv1alpha1.DiscoveryBackendKubernetes
+			r.RuntimeConfig.Gate = features.Gates{LWS: true}
+
+			t.Log("Reconcile the workload and its Service while clearing stale device counts")
+			key := client.ObjectKeyFromObject(dcd)
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+			require.NoError(t, r.Get(t.Context(), key, &corev1.Service{}))
+			var stored v1beta1.DynamoComponentDeployment
+			require.NoError(t, r.Get(t.Context(), key, &stored))
+			require.NotNil(t, stored.Status.Component)
+			assert.Equal(t, kind, stored.Status.Component.ComponentKind)
+			assert.Nil(t, stored.Status.Component.GPUsPerEngine)
+			assert.Nil(t, stored.Status.Component.GPUsPerReplica)
+
+			t.Log("Restore counts when the main container also switches to Ascend")
+			stored.Spec.PodTemplate.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{"huawei.com/Ascend910": resource.MustParse("4")},
+			}
+			require.NoError(t, r.Update(t.Context(), &stored))
+			_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+			var updated v1beta1.DynamoComponentDeployment
+			require.NoError(t, r.Get(t.Context(), key, &updated))
+			require.NotNil(t, updated.Status.Component)
+			nodes := int64(dcd.GetNumberOfNodes())
+			assert.Equal(t, new(4*nodes), updated.Status.Component.GPUsPerEngine)
+			assert.Equal(t, new(5*nodes), updated.Status.Component.GPUsPerReplica)
 		})
 	}
 }

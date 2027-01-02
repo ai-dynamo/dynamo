@@ -181,8 +181,10 @@ func ResolveGPUCount(
 // PodSpecMultiplicity describes how many copies of a rendered Pod spec belong
 // to one component replica.
 type PodSpecMultiplicity struct {
-	PodSpec *corev1.PodSpec
-	Count   int32
+	PodSpec     *corev1.PodSpec
+	Count       int32
+	Labels      map[string]string
+	Annotations map[string]string
 }
 
 // AllContainers returns regular and init containers in one Pod spec.
@@ -200,16 +202,19 @@ func AllContainers(podSpec *corev1.PodSpec) []*corev1.Container {
 	return containers
 }
 
-// effectivePodScalarGPUCount mirrors Kubernetes Pod scheduling semantics for
-// scalar GPUs. Regular containers run concurrently. Restartable init
+// effectivePodScalarCount mirrors Kubernetes Pod scheduling semantics for
+// a single scalar device type. Regular containers run concurrently. Restartable init
 // containers accumulate as native sidecars, while each one-shot init runs
 // alongside the native sidecars that precede it. The Pod footprint is the
 // maximum of every init phase and the steady-state application phase.
-func effectivePodScalarGPUCount(podSpec *corev1.PodSpec) (int, error) {
+func effectivePodScalarCount(
+	podSpec *corev1.PodSpec,
+	extract func(corev1.ResourceRequirements) (int, error),
+) (int, error) {
 	applicationGPUs := 0
 	for i := range podSpec.Containers {
 		container := &podSpec.Containers[i]
-		count, err := ExtractGPUCountFromResourceRequirements(container.Resources)
+		count, err := extract(container.Resources)
 		if err != nil {
 			return 0, fmt.Errorf("container %q: %w", container.Name, err)
 		}
@@ -220,7 +225,7 @@ func effectivePodScalarGPUCount(podSpec *corev1.PodSpec) (int, error) {
 	initPeakGPUs := 0
 	for i := range podSpec.InitContainers {
 		container := &podSpec.InitContainers[i]
-		count, err := ExtractGPUCountFromResourceRequirements(container.Resources)
+		count, err := extract(container.Resources)
 		if err != nil {
 			return 0, fmt.Errorf("init container %q: %w", container.Name, err)
 		}
@@ -275,6 +280,93 @@ func ResolvePodGPUCount(
 	}})
 }
 
+// Accept whole-device model names from MindCluster, CCE and HAMi. Partition
+// names such as Ascend910-4c must never contribute to a whole-device budget.
+var scalarAscendResource = regexp.MustCompile(`^huawei\.com/(Ascend[0-9]{3,4}([A-Z]([0-9](-[0-9])?)?|DT)?|ascend-[0-9]{3,4})$`)
+
+// AcceleratorCounts retains the exact Ascend resource across all Pods in one
+// view of the component. Unsupported views cannot be reported as scalar costs.
+type AcceleratorCounts struct {
+	GPUs           int
+	NPUs           int
+	AscendResource corev1.ResourceName
+	Unsupported    bool
+	HasOtherGPU    bool
+}
+
+// ResolvePodSetAcceleratorCounts keeps GPU and Ascend allocations separate
+// so the Planner never receives a sum of different device types.
+func ResolvePodSetAcceleratorCounts(
+	ctx context.Context,
+	cl client.Reader,
+	namespace string,
+	pods []PodSpecMultiplicity,
+) (AcceleratorCounts, error) {
+	// Reuse GPU claim deduplication and Pod multiplicity validation.
+	gpus, err := ResolvePodSetGPUCount(ctx, cl, namespace, pods)
+	if err != nil {
+		return AcceleratorCounts{}, err
+	}
+
+	// Track the same resource through all scheduling phases and roles.
+	counts := AcceleratorCounts{GPUs: gpus}
+	for _, pod := range pods {
+		count, err := effectivePodScalarCount(pod.PodSpec, counts.ascendCount)
+		if err != nil {
+			return AcceleratorCounts{}, err
+		}
+		counts.NPUs += count * int(pod.Count)
+	}
+	return counts, nil
+}
+
+// AMD's mixed naming strategy identifies GPUs by compute and memory partition.
+var amdPartitionResource = regexp.MustCompile(`^amd\.com/[a-z]+px_nps[0-9]+$`)
+
+func (c *AcceleratorCounts) ascendCount(resources corev1.ResourceRequirements) (int, error) {
+	// Prefer limits and fall back to requests without counting a key twice.
+	count := 0
+	for i, list := range []corev1.ResourceList{resources.Limits, resources.Requests} {
+		for name, quantity := range list {
+			if _, limited := resources.Limits[name]; i == 1 && limited {
+				continue
+			}
+
+			// Detect NVIDIA sharing and AMD product or partition keys without
+			// changing GPU-only accounting or DRA conversion.
+			key := strings.ToLower(string(name))
+			if key == "nvidia.com/gpu.shared" || strings.HasPrefix(key, "amd.com/gpu-") || amdPartitionResource.MatchString(key) {
+				c.HasOtherGPU = true
+				continue
+			}
+
+			// Omit the shape for virtual or unknown Ascend devices, even in sidecars.
+			if !strings.HasPrefix(key, "huawei.com/ascend") && key != "huawei.com/npu" && key != "huawei.com/npu-core" {
+				continue
+			}
+			if !scalarAscendResource.MatchString(string(name)) {
+				c.Unsupported = true
+				continue
+			}
+
+			// Equivalent whole quantities such as 4000m can miss the AsInt64 fast path.
+			value := quantity.Value()
+			if value < 0 || quantity.CmpInt64(value) != 0 {
+				return 0, fmt.Errorf("resource %q quantity %q must be a non-negative integer", name, quantity.String())
+			}
+
+			// Distinct model keys cannot share a single status count.
+			if c.AscendResource != "" && c.AscendResource != name {
+				c.Unsupported = true
+				continue
+			}
+			c.AscendResource = name
+			count = int(value)
+		}
+	}
+	return count, nil
+}
+
 // ResolvePodSetGPUCount returns the effective scalar GPU scheduling footprint
 // plus unique DRA allocations across all rendered Pods in one component
 // replica. ResourceClaimTemplates are charged per Pod; repeated references to
@@ -300,7 +392,7 @@ func ResolvePodSetGPUCount(
 		for _, podClaim := range pod.PodSpec.ResourceClaims {
 			podClaims[podClaim.Name] = podClaim
 		}
-		scalarCount, err := effectivePodScalarGPUCount(pod.PodSpec)
+		scalarCount, err := effectivePodScalarCount(pod.PodSpec, ExtractGPUCountFromResourceRequirements)
 		if err != nil {
 			return 0, err
 		}
