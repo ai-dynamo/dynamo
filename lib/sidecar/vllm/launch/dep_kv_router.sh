@@ -47,6 +47,7 @@ while [[ $# -gt 0 ]]; do
             echo "  MAX_CONCURRENT_SEQS     Maximum concurrent sequences per rank (default: 2)"
             echo "  DEFAULT_KV_CACHE_BYTES  KV cache cap when not profiling (default: 1119388000)"
             echo "  DYNAMO_SIDECAR_BIN      Require this absolute native binary path (no fallback)"
+            echo "  DYN_FORWARDPASS_METRIC_PORT  Publish forward-pass metrics for Planner (default: off)"
             exit 0
             ;;
         *)
@@ -80,6 +81,13 @@ fi
 
 KV_EVENTS_CONFIG="{\"publisher\":\"zmq\",\"topic\":\"kv-events\",\"endpoint\":\"tcp://*:${VLLM_KV_EVENT_PORT}\",\"replay_endpoint\":\"tcp://*:${VLLM_KV_REPLAY_PORT}\",\"enable_kv_cache_events\":true}"
 
+FPM_ARGS=()
+if [[ -n "${DYN_FORWARDPASS_METRIC_PORT:-}" ]]; then
+    DYN_FORWARDPASS_METRIC_PORT=$(fpm_base_port "$DYN_FORWARDPASS_METRIC_PORT" 0)
+    export DYN_FORWARDPASS_METRIC_PORT
+    FPM_ARGS=(--scheduler-cls dynamo.vllm.instrumented_scheduler.InstrumentedScheduler)
+fi
+
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
 print_launch_banner "Launching vLLM Native-gRPC Sidecar with DEP KV Routing (${VLLM_DATA_PARALLEL_SIZE} GPUs)" "$MODEL" "$HTTP_PORT" \
     "vLLM HTTP:  http://127.0.0.1:${VLLM_RS_HTTP_PORT}" \
@@ -106,6 +114,7 @@ vllm-rs serve "$MODEL" \
     --enable-expert-parallel \
     --block-size "$VLLM_BLOCK_SIZE" \
     --kv-events-config "$KV_EVENTS_CONFIG" \
+    "${FPM_ARGS[@]}" \
     $GPU_MEM_ARGS \
     "${EXTRA_ARGS[@]}" &
 

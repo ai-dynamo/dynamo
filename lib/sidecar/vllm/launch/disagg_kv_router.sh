@@ -66,6 +66,8 @@ while [[ $# -gt 0 ]]; do
             echo "  MAX_MODEL_LEN                      Maximum model length (default: 4096)"
             echo "  MAX_CONCURRENT_SEQS                Maximum concurrent sequences per engine (default: 2)"
             echo "  DEFAULT_KV_CACHE_BYTES             KV cache cap when not profiling (default: 1119388000)"
+            echo "  DYN_FORWARDPASS_METRIC_PORT        Publish forward-pass metrics for Planner: decode 1,"
+            echo "                                     decode 2, prefill 1, prefill 2 on this port + 0-3 (default: off)"
             exit 0
             ;;
         *)
@@ -104,6 +106,22 @@ if [[ -z "$GPU_MEM_ARGS" ]]; then
     GPU_MEM_ARGS="--kv-cache-memory-bytes $DEFAULT_KV_CACHE_BYTES --gpu-memory-utilization 0.01"
 fi
 
+# Forward-pass metrics (FPM): each engine runs Dynamo's InstrumentedScheduler,
+# which publishes on its own port, and its sidecar relays them to Planner.
+FPM_ARGS=()
+DECODE1_FPM_ENV=()
+DECODE2_FPM_ENV=()
+PREFILL1_FPM_ENV=()
+PREFILL2_FPM_ENV=()
+if [[ -n "${DYN_FORWARDPASS_METRIC_PORT:-}" ]]; then
+    DYN_FORWARDPASS_METRIC_PORT=$(fpm_base_port "$DYN_FORWARDPASS_METRIC_PORT" 3)
+    FPM_ARGS=(--scheduler-cls dynamo.vllm.instrumented_scheduler.InstrumentedScheduler)
+    DECODE1_FPM_ENV=("DYN_FORWARDPASS_METRIC_PORT=$DYN_FORWARDPASS_METRIC_PORT")
+    DECODE2_FPM_ENV=("DYN_FORWARDPASS_METRIC_PORT=$((DYN_FORWARDPASS_METRIC_PORT + 1))")
+    PREFILL1_FPM_ENV=("DYN_FORWARDPASS_METRIC_PORT=$((DYN_FORWARDPASS_METRIC_PORT + 2))")
+    PREFILL2_FPM_ENV=("DYN_FORWARDPASS_METRIC_PORT=$((DYN_FORWARDPASS_METRIC_PORT + 3))")
+fi
+
 KV_TRANSFER_CONFIG_PREFILL='{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
 KV_TRANSFER_CONFIG_DECODE='{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
 KV_EVENTS_CONFIG_1="{\"publisher\":\"zmq\",\"topic\":\"kv-events\",\"endpoint\":\"tcp://*:${VLLM_PREFILL1_KV_EVENT_PORT}\",\"replay_endpoint\":\"tcp://*:${VLLM_PREFILL1_KV_REPLAY_PORT}\",\"enable_kv_cache_events\":true}"
@@ -121,6 +139,7 @@ python -m dynamo.frontend --router-mode kv &
 # vllm-rs manages the headless Python engines and exposes native gRPC on loopback.
 # Arguments after -- are forwarded to each managed engine.
 # shellcheck disable=SC2086 # GPU_MEM_ARGS intentionally expands into multiple flags.
+env "${DECODE1_FPM_ENV[@]}" \
 CUDA_VISIBLE_DEVICES="$VLLM_DECODE1_GPU" \
 VLLM_NIXL_SIDE_CHANNEL_PORT="$VLLM_DECODE1_NIXL_SIDE_CHANNEL_PORT" \
 vllm-rs serve "$MODEL" \
@@ -134,10 +153,12 @@ vllm-rs serve "$MODEL" \
     --max-num-seqs "$MAX_CONCURRENT_SEQS" \
     --block-size "$VLLM_BLOCK_SIZE" \
     --kv-transfer-config "$KV_TRANSFER_CONFIG_DECODE" \
+    "${FPM_ARGS[@]}" \
     $GPU_MEM_ARGS \
     "${EXTRA_ARGS[@]}" &
 
 # shellcheck disable=SC2086 # GPU_MEM_ARGS intentionally expands into multiple flags.
+env "${DECODE2_FPM_ENV[@]}" \
 CUDA_VISIBLE_DEVICES="$VLLM_DECODE2_GPU" \
 VLLM_NIXL_SIDE_CHANNEL_PORT="$VLLM_DECODE2_NIXL_SIDE_CHANNEL_PORT" \
 vllm-rs serve "$MODEL" \
@@ -151,10 +172,12 @@ vllm-rs serve "$MODEL" \
     --max-num-seqs "$MAX_CONCURRENT_SEQS" \
     --block-size "$VLLM_BLOCK_SIZE" \
     --kv-transfer-config "$KV_TRANSFER_CONFIG_DECODE" \
+    "${FPM_ARGS[@]}" \
     $GPU_MEM_ARGS \
     "${EXTRA_ARGS[@]}" &
 
 # shellcheck disable=SC2086 # GPU_MEM_ARGS intentionally expands into multiple flags.
+env "${PREFILL1_FPM_ENV[@]}" \
 CUDA_VISIBLE_DEVICES="$VLLM_PREFILL1_GPU" \
 VLLM_NIXL_SIDE_CHANNEL_PORT="$VLLM_PREFILL1_NIXL_SIDE_CHANNEL_PORT" \
 vllm-rs serve "$MODEL" \
@@ -169,10 +192,12 @@ vllm-rs serve "$MODEL" \
     --block-size "$VLLM_BLOCK_SIZE" \
     --kv-transfer-config "$KV_TRANSFER_CONFIG_PREFILL" \
     --kv-events-config "$KV_EVENTS_CONFIG_1" \
+    "${FPM_ARGS[@]}" \
     $GPU_MEM_ARGS \
     "${EXTRA_ARGS[@]}" &
 
 # shellcheck disable=SC2086 # GPU_MEM_ARGS intentionally expands into multiple flags.
+env "${PREFILL2_FPM_ENV[@]}" \
 CUDA_VISIBLE_DEVICES="$VLLM_PREFILL2_GPU" \
 VLLM_NIXL_SIDE_CHANNEL_PORT="$VLLM_PREFILL2_NIXL_SIDE_CHANNEL_PORT" \
 vllm-rs serve "$MODEL" \
@@ -187,25 +212,30 @@ vllm-rs serve "$MODEL" \
     --block-size "$VLLM_BLOCK_SIZE" \
     --kv-transfer-config "$KV_TRANSFER_CONFIG_PREFILL" \
     --kv-events-config "$KV_EVENTS_CONFIG_2" \
+    "${FPM_ARGS[@]}" \
     $GPU_MEM_ARGS \
     "${EXTRA_ARGS[@]}" &
 
+env "${DECODE1_FPM_ENV[@]}" \
 DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT1:-8081}" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "${VLLM_HOST}:${VLLM_DECODE1_GRPC_PORT}" \
     --disaggregation-mode decode &
 
+env "${DECODE2_FPM_ENV[@]}" \
 DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT2:-8082}" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "${VLLM_HOST}:${VLLM_DECODE2_GRPC_PORT}" \
     --disaggregation-mode decode &
 
+env "${PREFILL1_FPM_ENV[@]}" \
 DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT3:-8083}" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "${VLLM_HOST}:${VLLM_PREFILL1_GRPC_PORT}" \
     --component prefill \
     --disaggregation-mode prefill &
 
+env "${PREFILL2_FPM_ENV[@]}" \
 DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT4:-8084}" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "${VLLM_HOST}:${VLLM_PREFILL2_GRPC_PORT}" \

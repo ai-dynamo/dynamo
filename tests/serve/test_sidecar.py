@@ -3,16 +3,21 @@
 
 """E2E coverage for native-gRPC sidecar launch scripts."""
 
+import asyncio
 import importlib.util
 import json
 import os
 import pathlib
+import time
 from dataclasses import dataclass, field, replace
+from functools import partial
 
 import pytest
 from huggingface_hub import snapshot_download
 
 from dynamo.common.utils.install_media_decoders import VALIDATED_SPECS
+from dynamo.llm import FpmEventSubscriber
+from dynamo.runtime import DistributedRuntime
 from tests.router.helper import generate_random_suffix
 from tests.serve.common import WORKSPACE_DIR, run_serve_deployment
 from tests.serve.lora_utils import MinioLoraConfig
@@ -214,6 +219,8 @@ class SidecarConfig(EngineConfig):
     engine_args: dict | None = None
     chat_template: str | None = None
     payload_fixture: str | None = None
+    # Components whose FPM is checked after the test payloads run.
+    fpm_components: tuple[str, ...] = ()
 
 
 def _on_first_gpu(*names: str) -> dict[str, tuple[int, ...]]:
@@ -463,6 +470,49 @@ sidecar_configs = {
         )
         for topology in ("e_pd", "e_p_d")
     },
+    **{
+        f"vllm_image_{topology}": SidecarConfig(
+            name=f"vllm_image_{topology}",
+            directory=vllm_sidecar_dir,
+            script_name=f"disagg_multimodal_{topology}.sh",
+            model="Qwen/Qwen2-VL-2B-Instruct",
+            gpu_env=_on_first_gpu(
+                "VLLM_ENCODER_GPU", "VLLM_PD_GPU", "VLLM_PREFILL_GPU", "VLLM_DECODE_GPU"
+            ),
+            port_env={
+                "DYN_FORWARDPASS_METRIC_PORT": (
+                    2 if topology == "epd" else 1,
+                    DynamoPortRange.FPM,
+                )
+            },
+            fpm_components=("prefill", "backend")
+            if topology == "epd"
+            else ("backend",),
+            marks=[
+                pytest.mark.vllm,
+                pytest.mark.multimodal,
+                pytest.mark.gpu_1,
+                pytest.mark.nightly,
+                pytest.mark.timeout(1800),
+                pytest.mark.requested_vllm_kv_cache_bytes(1119388000),
+            ],
+            timeout=1200,
+            health_check_workers=True,
+            health_check_worker_count=3 if topology == "epd" else 2,
+            env={
+                "PYTHONUNBUFFERED": "1",
+                "DYN_COMPONENT": "backend",
+                "DYN_ENDPOINT": "generate",
+                "DYN_REQUEST_PLANE": "tcp",
+                "DYN_FPM_PUBLISH_MODE": "on_change",
+                "DYN_FPM_MIN_PUBLISH_INTERVAL_MS": "10",
+                "DYN_FPM_MAX_PUBLISH_INTERVAL_MS": "500",
+                "MAX_MODEL_LEN": "2048",
+            },
+            request_payloads=make_encoder_image_payloads(split=topology == "epd"),
+        )
+        for topology in ("e_pd", "epd")
+    },
     # Migration coverage only; KV-routing payloads run for vLLM and SGLang.
     "trtllm_kv_router": SidecarConfig(
         name="trtllm_kv_router",
@@ -522,6 +572,9 @@ sidecar_configs = {
         directory=vllm_sidecar_dir,
         script_name="disagg.sh",
         gpu_env=_on_first_gpu("VLLM_PREFILL_GPU", "VLLM_DECODE_GPU"),
+        # disagg.sh gives decode the first FPM port and prefill the second.
+        port_env={"DYN_FORWARDPASS_METRIC_PORT": (2, DynamoPortRange.FPM)},
+        fpm_components=("prefill", "backend"),
         marks=[
             pytest.mark.core,
             pytest.mark.vllm,
@@ -537,6 +590,11 @@ sidecar_configs = {
             "PYTHONUNBUFFERED": "1",
             "DYN_REQUEST_PLANE": "tcp",
             "MAX_MODEL_LEN": "2048",
+            "DYN_COMPONENT": "backend",
+            "DYN_ENDPOINT": "generate",
+            "DYN_FPM_PUBLISH_MODE": "on_change",
+            "DYN_FPM_MIN_PUBLISH_INTERVAL_MS": "10",
+            "DYN_FPM_MAX_PUBLISH_INTERVAL_MS": "500",
         },
         # disagg.sh launches decode as worker 1 and prefill as worker 2.
         request_payloads=_disaggregated_payloads(
@@ -892,6 +950,53 @@ for name, config in sidecar_configs.items():
     )
 
 
+def check_fpm_identity(
+    components: tuple[str, ...], event_plane: str | None, timeout: float = 30
+) -> None:
+    """Every discovered worker of `components` has a fresh FPM sample, and no
+    sample carries a worker ID that discovery does not know, such as the
+    empty ID of an engine that cannot learn its worker's ID."""
+    loop = asyncio.new_event_loop()
+    runtime = DistributedRuntime(
+        loop, os.environ["DYN_DISCOVERY_BACKEND"], "tcp", event_plane=event_plane
+    )
+    namespace = os.environ["DYN_NAMESPACE"]
+    subscribers = {
+        component: FpmEventSubscriber(
+            runtime.endpoint(f"{namespace}.{component}.generate")
+        )
+        for component in components
+    }
+    try:
+        for subscriber in subscribers.values():
+            subscriber.start_tracking()
+        deadline = time.monotonic() + timeout
+        while True:
+            health = {
+                component: subscriber.get_recent_stats_with_health()
+                for component, subscriber in subscribers.items()
+            }
+            if all(
+                h.snapshot and not h.unjoined_worker_ids and h.missing_rank_count == 0
+                for h in health.values()
+            ):
+                break
+            assert time.monotonic() < deadline, {
+                component: {
+                    "fresh": sorted(h.snapshot),
+                    "unjoined": h.unjoined_worker_ids,
+                    "missing_ranks": h.missing_rank_count,
+                }
+                for component, h in health.items()
+            }
+            time.sleep(0.5)
+    finally:
+        for subscriber in subscribers.values():
+            subscriber.shutdown()
+        runtime.shutdown()
+        loop.close()
+
+
 @pytest.fixture
 def trtllm_image_routing_payload(httpserver):
     payload = make_sidecar_image_identity_payload(httpserver)
@@ -989,6 +1094,7 @@ def sidecar_config_test(request, monkeypatch, discovery_backend):
 @pytest.mark.parametrize("num_system_ports", [4], indirect=True)
 def test_serve_deployment(
     sidecar_config_test,
+    event_plane,
     request,
     runtime_services_dynamic_ports,
     dynamo_dynamic_ports,
@@ -1034,4 +1140,11 @@ def test_serve_deployment(
                 baseline_env.delenv(name, raising=False)
             run_serve_deployment(baseline, request, ports=dynamo_dynamic_ports)
         config = replace(config, request_payloads=payloads)
-    run_serve_deployment(config, request, ports=dynamo_dynamic_ports)
+    post_validation = None
+    if config.fpm_components:
+        post_validation = partial(
+            check_fpm_identity, config.fpm_components, event_plane
+        )
+    run_serve_deployment(
+        config, request, ports=dynamo_dynamic_ports, post_validation=post_validation
+    )

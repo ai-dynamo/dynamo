@@ -53,6 +53,8 @@ while [[ $# -gt 0 ]]; do
             echo "  MAX_MODEL_LEN               Maximum model length (default: 4096)"
             echo "  MAX_CONCURRENT_SEQS         Maximum concurrent sequences per engine (default: 2)"
             echo "  DEFAULT_KV_CACHE_BYTES      KV cache cap when not profiling (default: 1119388000)"
+            echo "  DYN_FORWARDPASS_METRIC_PORT Publish forward-pass metrics for Planner: worker 1"
+            echo "                              on this port, worker 2 on the next (default: off)"
             exit 0
             ;;
         *)
@@ -93,6 +95,18 @@ if [[ -z "$GPU_MEM_ARGS" ]]; then
     GPU_MEM_ARGS="--kv-cache-memory-bytes $DEFAULT_KV_CACHE_BYTES --gpu-memory-utilization 0.01"
 fi
 
+# Forward-pass metrics (FPM): each engine runs Dynamo's InstrumentedScheduler,
+# which publishes on its own port, and its sidecar relays them to Planner.
+FPM_ARGS=()
+WORKER1_FPM_ENV=()
+WORKER2_FPM_ENV=()
+if [[ -n "${DYN_FORWARDPASS_METRIC_PORT:-}" ]]; then
+    DYN_FORWARDPASS_METRIC_PORT=$(fpm_base_port "$DYN_FORWARDPASS_METRIC_PORT" 1)
+    FPM_ARGS=(--scheduler-cls dynamo.vllm.instrumented_scheduler.InstrumentedScheduler)
+    WORKER1_FPM_ENV=("DYN_FORWARDPASS_METRIC_PORT=$DYN_FORWARDPASS_METRIC_PORT")
+    WORKER2_FPM_ENV=("DYN_FORWARDPASS_METRIC_PORT=$((DYN_FORWARDPASS_METRIC_PORT + 1))")
+fi
+
 KV_EVENTS_CONFIG_1="{\"publisher\":\"zmq\",\"topic\":\"kv-events\",\"endpoint\":\"tcp://*:${VLLM_WORKER1_KV_EVENT_PORT}\",\"replay_endpoint\":\"tcp://*:${VLLM_WORKER1_KV_REPLAY_PORT}\",\"enable_kv_cache_events\":true}"
 KV_EVENTS_CONFIG_2="{\"publisher\":\"zmq\",\"topic\":\"kv-events\",\"endpoint\":\"tcp://*:${VLLM_WORKER2_KV_EVENT_PORT}\",\"replay_endpoint\":\"tcp://*:${VLLM_WORKER2_KV_REPLAY_PORT}\",\"enable_kv_cache_events\":true}"
 
@@ -106,6 +120,7 @@ python -m dynamo.frontend --router-mode kv &
 # vllm-rs manages each headless Python engine and exposes native gRPC on loopback.
 # Arguments after -- are forwarded to the managed engine.
 # shellcheck disable=SC2086 # GPU_MEM_ARGS intentionally expands into multiple flags.
+env "${WORKER1_FPM_ENV[@]}" \
 CUDA_VISIBLE_DEVICES="$VLLM_WORKER1_GPU" \
 vllm-rs serve "$MODEL" \
     --host "$VLLM_HOST" \
@@ -118,10 +133,12 @@ vllm-rs serve "$MODEL" \
     --max-num-seqs "$MAX_CONCURRENT_SEQS" \
     --block-size "$VLLM_BLOCK_SIZE" \
     --kv-events-config "$KV_EVENTS_CONFIG_1" \
+    "${FPM_ARGS[@]}" \
     $GPU_MEM_ARGS \
     "${EXTRA_ARGS[@]}" &
 
 # shellcheck disable=SC2086 # GPU_MEM_ARGS intentionally expands into multiple flags.
+env "${WORKER2_FPM_ENV[@]}" \
 CUDA_VISIBLE_DEVICES="$VLLM_WORKER2_GPU" \
 vllm-rs serve "$MODEL" \
     --host "$VLLM_HOST" \
@@ -134,13 +151,16 @@ vllm-rs serve "$MODEL" \
     --max-num-seqs "$MAX_CONCURRENT_SEQS" \
     --block-size "$VLLM_BLOCK_SIZE" \
     --kv-events-config "$KV_EVENTS_CONFIG_2" \
+    "${FPM_ARGS[@]}" \
     $GPU_MEM_ARGS \
     "${EXTRA_ARGS[@]}" &
 
+env "${WORKER1_FPM_ENV[@]}" \
 DYN_SYSTEM_PORT="$SYSTEM_PORT1" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "${VLLM_HOST}:${VLLM_WORKER1_GRPC_PORT}" &
 
+env "${WORKER2_FPM_ENV[@]}" \
 DYN_SYSTEM_PORT="$SYSTEM_PORT2" \
     "${SIDECAR_CMD[@]}" \
     --grpc-endpoint "${VLLM_HOST}:${VLLM_WORKER2_GRPC_PORT}" &

@@ -91,6 +91,7 @@ from __future__ import annotations
 
 import ctypes
 import enum
+import errno
 import hashlib
 import inspect
 import json
@@ -2600,7 +2601,14 @@ class _FpmPublisherThread:
 
         self._ctx = zmq.Context.instance()
         self._pub = self._ctx.socket(zmq.PUB)
-        self._pub.bind(endpoint)
+        self._pub.setsockopt(zmq.IPV6, 1)
+        try:
+            self._pub.bind(endpoint)
+        except zmq.ZMQError as error:
+            if error.errno != errno.EAFNOSUPPORT:
+                raise
+            self._pub.setsockopt(zmq.IPV6, 0)
+            self._pub.bind(endpoint)
         # Read socket metadata before the publisher thread takes ownership.
         self.endpoint = self._pub.getsockopt_string(zmq.LAST_ENDPOINT)
 

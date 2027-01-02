@@ -306,6 +306,21 @@ Every Dynamo process reads its own environment at startup, so set these on each 
 
 ## Forward Pass Metrics publication
 
+<ParamField path="DYN_FORWARDPASS_METRIC_PORT" type="integer">
+  Enables Forward Pass Metrics (FPM) on in-process workers. For vLLM, it is also the base port of the
+  publishers: data-parallel rank `r` publishes on `DYN_FORWARDPASS_METRIC_PORT + r`. SGLang and
+  TensorRT-LLM workers ignore the port number. When it is unset, `--fpm-trace` or
+  `DYN_FPM_TRACE=true` enables FPM on supported in-process workers, and vLLM uses base port `20380`.
+  SGLang uses a per-worker IPC endpoint, and TensorRT-LLM publishes in-process.
+
+  The vLLM sidecar (`python -m dynamo.vllm.sidecar`) relays FPM only when this variable is set.
+  Set the same value for the sidecar and its engine, and start the engine with
+  `--scheduler-cls dynamo.vllm.instrumented_scheduler.InstrumentedScheduler`. The sidecar connects
+  to these ports on the host of its `--grpc-endpoint`. When the variable is unset, the sidecar
+  publishes no FPM. A value that is not a port, or leaves no room for every local rank, stops the
+  sidecar at startup. See [vLLM sidecar](forward-pass-metrics-traces.mdx#vllm-sidecar).
+</ParamField>
+
 <ParamField path="DYN_FPM_PUBLISH_MODE" type="string" default="on_change">
   Workers with Forward Pass Metrics (FPM) enabled use `on_change` by default. Significant load
   changes can publish once 10 ms have elapsed per rank, and the next eligible sample refreshes

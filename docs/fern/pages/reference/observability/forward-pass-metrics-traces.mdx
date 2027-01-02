@@ -34,6 +34,7 @@ precedence when set. It cannot add a missing Dynamo relay to an unsupported topo
 | --- | --- | --- |
 | vLLM (`python -m dynamo.vllm`) | Aggregated, prefill, or decode, including native multimodal workers | Supported |
 | vLLM (`python -m dynamo.vllm`) | Embedding, multimodal encode, or headless | Not supported; Dynamo warns and does not inject the FPM scheduler |
+| vLLM sidecar (`python -m dynamo.vllm.sidecar`) | Aggregated, prefill, or decode | Supported when the engine runs Dynamo's `InstrumentedScheduler` and both the engine and the sidecar set `DYN_FORWARDPASS_METRIC_PORT`; see [vLLM sidecar](#vllm-sidecar). `DYN_FPM_TRACE` alone does not enable it |
 | SGLang (`python -m dynamo.sglang`) | Aggregated, prefill, decode, or LLM diffusion, including `--enable-multimodal` without a dedicated encoder | Supported, except with attention context parallelism (effective `attn_cp_size` greater than 1 after SGLang resolves the model and flags); Dynamo then warns and does not auto-enable FPM, and an explicit `--enable-forward-pass-metrics` fails at startup |
 | SGLang (`python -m dynamo.sglang`) | Embedding or dedicated multimodal encoder | Not supported; Dynamo warns and does not auto-enable FPM |
 | SGLang (`python -m dynamo.sglang`) | Image diffusion, video generation, or snapshot mode | Not supported |
@@ -43,6 +44,24 @@ precedence when set. It cannot add a missing Dynamo relay to an unsupported topo
 For vLLM, an explicit `DYN_FORWARDPASS_METRIC_PORT` wins; otherwise trace activation uses port
 `20380`. SGLang uses its existing per-worker IPC endpoint. TensorRT-LLM publishes in-process, so
 the port value is unused, but setting the variable still opts the worker in.
+
+### vLLM Sidecar
+
+The vLLM sidecar relays the forward-pass metrics of a vLLM engine that runs in another process or
+container. To enable it, start the engine with
+`--scheduler-cls dynamo.vllm.instrumented_scheduler.InstrumentedScheduler` and set the same
+`DYN_FORWARDPASS_METRIC_PORT` for the engine and its sidecar. Data-parallel rank `r` publishes on
+`DYN_FORWARDPASS_METRIC_PORT + r` on the engine host, and the sidecar connects to the host of its
+`--grpc-endpoint`. The engine starts before the worker has an ID, so the sidecar writes its own
+discovery instance ID into the `worker_id` of every relayed payload.
+
+The engine image must contain the Dynamo Python package, such as the vLLM runtime image. The
+upstream `vllm/vllm-openai` image cannot run `InstrumentedScheduler`, so its workers publish no
+forward-pass metrics. When the port is set and the engine does not publish, the sidecar serves
+normally without forward-pass metrics.
+
+To also write trace files, set `DYN_FPM_TRACE=true` on the sidecar. The sidecar writes the files, so
+set `DYN_FPM_OUTPUT_PATH` and the other trace variables there too.
 
 ## Capture Modes
 

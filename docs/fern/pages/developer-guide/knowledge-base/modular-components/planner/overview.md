@@ -101,7 +101,9 @@ on traffic that must not be interrupted.
 
 The Planner scales workers that run in process (`dynamo.vllm`, `dynamo.sglang`,
 `dynamo.trtllm`). [Sidecar engines](../../concepts/system-architecture/sidecar-backends.mdx)
-do not support the Planner yet.
+do not support the Planner yet. The vLLM sidecar can publish the forward-pass metrics that
+load-based scaling reads; see
+[vLLM sidecar](../../../../reference/observability/forward-pass-metrics-traces.mdx#vllm-sidecar).
 
 ## Monitoring
 

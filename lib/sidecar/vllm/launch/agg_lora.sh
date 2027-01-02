@@ -49,6 +49,7 @@ while [[ $# -gt 0 ]]; do
             echo "  MAX_MODEL_LEN           Maximum model length (default: 4096)"
             echo "  MAX_CONCURRENT_SEQS     Maximum concurrent sequences (default: 2)"
             echo "  DEFAULT_KV_CACHE_BYTES  KV cache cap when not profiling (default: 1119388000)"
+            echo "  DYN_FORWARDPASS_METRIC_PORT  Publish forward-pass metrics for Planner (default: off)"
             exit 0
             ;;
         *)
@@ -86,6 +87,13 @@ DEFAULT_KV_CACHE_BYTES="${DEFAULT_KV_CACHE_BYTES:-1119388000}"
 GPU_MEM_ARGS=$(build_vllm_gpu_mem_args)
 if [[ -z "$GPU_MEM_ARGS" ]]; then
     GPU_MEM_ARGS="--kv-cache-memory-bytes $DEFAULT_KV_CACHE_BYTES --gpu-memory-utilization 0.01"
+fi
+
+FPM_ARGS=()
+if [[ -n "${DYN_FORWARDPASS_METRIC_PORT:-}" ]]; then
+    DYN_FORWARDPASS_METRIC_PORT=$(fpm_base_port "$DYN_FORWARDPASS_METRIC_PORT" 0)
+    export DYN_FORWARDPASS_METRIC_PORT
+    FPM_ARGS=(--scheduler-cls dynamo.vllm.instrumented_scheduler.InstrumentedScheduler)
 fi
 
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
@@ -135,6 +143,7 @@ vllm-rs serve "$MODEL" \
     --enable-lora \
     --max-loras "$MAX_LORAS" \
     --max-lora-rank "$MAX_LORA_RANK" \
+    "${FPM_ARGS[@]}" \
     $GPU_MEM_ARGS \
     "${EXTRA_ARGS[@]}" &
 

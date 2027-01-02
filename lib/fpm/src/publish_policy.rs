@@ -11,7 +11,9 @@ use dynamo_runtime::config::environment_names::llm::{
 use serde::Deserialize;
 use tokio::time::Instant;
 
-use super::{FPM_VERSION, PendingFpm};
+use super::FPM_VERSION;
+#[cfg(feature = "direct")]
+use super::PendingFpm;
 
 // Independent relays see the same engine iteration IDs without a cross-rank barrier.
 const SYNC_ITERATION_STRIDE: u64 = 16;
@@ -50,6 +52,7 @@ impl Frame {
         (frame.version == FPM_VERSION).then_some(frame)
     }
 
+    #[cfg(feature = "direct")]
     pub(super) fn from_direct(pending: &PendingFpm) -> Self {
         let snapshot = &pending.snapshot;
         Self {
@@ -521,7 +524,7 @@ impl PublishPolicy {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "direct"))]
 mod tests {
     use super::*;
     use crate::serialize_fpm_into;

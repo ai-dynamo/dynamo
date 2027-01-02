@@ -64,6 +64,22 @@ resolve_sidecar() {
     fi
 }
 
+# Normalize an FPM base port and leave room for the last engine offset.
+fpm_base_port() {
+    local value="$1"
+    local last_offset="$2"
+    if [[ ! "$value" =~ ^0*([0-9]{1,5})$ ]]; then
+        echo "Invalid DYN_FORWARDPASS_METRIC_PORT: $value" >&2
+        return 1
+    fi
+    local port=$((10#${BASH_REMATCH[1]}))
+    if (( port == 0 || port + last_offset > 65535 )); then
+        echo "DYN_FORWARDPASS_METRIC_PORT must be positive and leave room for offset $last_offset: $value" >&2
+        return 1
+    fi
+    printf '%s\n' "$port"
+}
+
 # Resolve an indexed managed port, retaining a standalone fallback.
 # Usage: dyn_port DYN_SYSTEM_PORT 1 8081
 dyn_port() {
