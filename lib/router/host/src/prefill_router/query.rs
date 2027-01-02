@@ -343,6 +343,7 @@ mod tests {
         let prefill =
             PrefillRouter::disabled(Arc::new(TestEndpointProvider::default()), mode, None);
         prefill.set_test_binding(Some(Arc::new(crate::prefill_router::PrefillBinding {
+            admission_source: None,
             target_id: crate::worker_set_target::WorkerSetTargetId::Legacy(
                 dynamo_runtime::protocols::EndpointId {
                     namespace: namespace.to_string(),
@@ -419,6 +420,7 @@ mod tests {
             .await
             .unwrap();
         let binding = Arc::new(PrefillBinding {
+            admission_source: None,
             target_id: crate::worker_set_target::WorkerSetTargetId::Legacy(endpoint_id.clone()),
             endpoint_id,
             router: Arc::new(router),

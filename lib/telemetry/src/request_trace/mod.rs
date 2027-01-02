@@ -37,7 +37,8 @@ pub use config::{
     is_enabled, policy,
 };
 pub use integration::{
-    RequestEndTraceState, build_request_end_trace_state, finish_reason_metadata_handle,
+    RequestEndTraceState, build_request_end_trace_state,
+    build_request_end_trace_state_with_lookahead, finish_reason_metadata_handle,
     wrap_chat_request_end_stream, wrap_completion_request_end_stream,
 };
 pub use record::emit_router_selection;

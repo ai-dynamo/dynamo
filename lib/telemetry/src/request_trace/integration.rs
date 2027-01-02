@@ -51,11 +51,12 @@ fn request_trace_rejection(common_request: &PreprocessedRequest) -> Option<&'sta
 fn shared_replay_metrics(
     token_ids: &[dynamo_frontend_protocols::TokenIdType],
     trace_block_size: usize,
+    hash_lookahead_tokens: u32,
 ) -> Option<Arc<RequestReplayMetrics>> {
     if trace_block_size == 0 {
         return None;
     }
-    super::replay_metrics(token_ids, trace_block_size).map(Arc::new)
+    super::replay_metrics(token_ids, trace_block_size, hash_lookahead_tokens).map(Arc::new)
 }
 
 pub fn build_request_end_trace_state(
@@ -73,12 +74,47 @@ pub fn build_request_end_trace_state(
     )
 }
 
+pub fn build_request_end_trace_state_with_lookahead(
+    common_request: &PreprocessedRequest,
+    tracker: &Option<Arc<RequestTracker>>,
+    context: &Context<()>,
+    trace_block_size: usize,
+    hash_lookahead_tokens: u32,
+) -> Option<RequestEndTraceState> {
+    build_request_end_trace_state_for_policy_and_lookahead(
+        common_request,
+        tracker,
+        context,
+        trace_block_size,
+        super::policy().emit_request_end_records(),
+        hash_lookahead_tokens,
+    )
+}
+
 fn build_request_end_trace_state_for_policy(
     common_request: &PreprocessedRequest,
     tracker: &Option<Arc<RequestTracker>>,
     context: &Context<()>,
     trace_block_size: usize,
     request_trace_enabled: bool,
+) -> Option<RequestEndTraceState> {
+    build_request_end_trace_state_for_policy_and_lookahead(
+        common_request,
+        tracker,
+        context,
+        trace_block_size,
+        request_trace_enabled,
+        0,
+    )
+}
+
+fn build_request_end_trace_state_for_policy_and_lookahead(
+    common_request: &PreprocessedRequest,
+    tracker: &Option<Arc<RequestTracker>>,
+    context: &Context<()>,
+    trace_block_size: usize,
+    request_trace_enabled: bool,
+    hash_lookahead_tokens: u32,
 ) -> Option<RequestEndTraceState> {
     let has_agent_context = common_request.agent_context.is_some();
 
@@ -107,7 +143,11 @@ fn build_request_end_trace_state_for_policy(
         }
     };
 
-    let replay_metrics = match shared_replay_metrics(&common_request.token_ids, trace_block_size) {
+    let replay_metrics = match shared_replay_metrics(
+        &common_request.token_ids,
+        trace_block_size,
+        hash_lookahead_tokens,
+    ) {
         Some(metrics) => metrics,
         None => {
             tracing::warn!(
@@ -373,9 +413,9 @@ mod tests {
 
     #[test]
     fn replay_hashing_requires_block_size() {
-        assert!(shared_replay_metrics(&[1, 2, 3], 0).is_none());
+        assert!(shared_replay_metrics(&[1, 2, 3], 0, 0).is_none());
 
-        let replay = shared_replay_metrics(&[1, 2, 3], 2).unwrap();
+        let replay = shared_replay_metrics(&[1, 2, 3], 2, 0).unwrap();
         assert_eq!(replay.input_sequence_hashes.len(), 2);
     }
 
@@ -384,11 +424,11 @@ mod tests {
         let token_ids = (0..131_072_u32).collect::<Vec<_>>();
 
         let started = Instant::now();
-        let request_only = shared_replay_metrics(&token_ids, 64).unwrap();
+        let request_only = shared_replay_metrics(&token_ids, 64, 0).unwrap();
         let request_elapsed = started.elapsed();
 
         let started = Instant::now();
-        let repeated = shared_replay_metrics(&token_ids, 64).unwrap();
+        let repeated = shared_replay_metrics(&token_ids, 64, 0).unwrap();
         let repeated_elapsed = started.elapsed();
 
         eprintln!(

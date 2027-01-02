@@ -474,6 +474,8 @@ impl ModelWatcher {
         // Project only onto this generation's serving card after metadata resolution.
         // The reserved representative and canonical MDC/cache identity stay unchanged.
         spec.encoder_policy.project(card);
+        card.runtime_config
+            .set_hash_lookahead_tokens(spec.hash_lookahead_tokens);
 
         let native_parser_overrides = (self.chat_engine_factory.is_none()
             && card.model_input == ModelInput::Tokens
@@ -2098,6 +2100,7 @@ mod tests {
             generation: 1,
             video_contract: desired.video_contract.clone(),
             excludes_images: false,
+            hash_lookahead_tokens: 0,
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             representative: desired,
         };
@@ -2228,6 +2231,7 @@ mod tests {
                 generation: 1,
                 video_contract: desired.video_contract.clone(),
                 excludes_images: desired.excludes_images,
+                hash_lookahead_tokens: 0,
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 representative: desired,
             };
@@ -2475,6 +2479,7 @@ mod tests {
                 generation: 1,
                 video_contract: desired.video_contract.clone(),
                 excludes_images: desired.excludes_images,
+                hash_lookahead_tokens: 0,
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 representative: desired,
             };
@@ -2862,6 +2867,7 @@ mod tests {
             generation: 1,
             video_contract: desired.video_contract.clone(),
             excludes_images: desired.excludes_images,
+            hash_lookahead_tokens: 0,
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             representative: desired,
         };
@@ -4129,6 +4135,7 @@ request_classifier:
                 video_contract: desired.video_contract.clone(),
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 excludes_images: desired.excludes_images,
+                hash_lookahead_tokens: 0,
                 representative: desired,
             };
             let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![worker_id]);
@@ -4299,6 +4306,7 @@ request_classifier:
             video_contract: desired.video_contract.clone(),
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             excludes_images: desired.excludes_images,
+            hash_lookahead_tokens: 0,
         };
         let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
         let prepared = watcher
@@ -4401,6 +4409,7 @@ request_classifier:
                 video_contract: desired.video_contract.clone(),
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 excludes_images: desired.excludes_images,
+                hash_lookahead_tokens: 0,
             };
             let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
             let prepared = watcher
@@ -4480,6 +4489,7 @@ request_classifier:
             video_contract: desired.video_contract.clone(),
             encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
             excludes_images: desired.excludes_images,
+            hash_lookahead_tokens: 0,
         };
         let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
         let prepared = watcher
@@ -4822,6 +4832,7 @@ request_classifier:
                 video_contract: None,
                 encoder_policy: policy,
                 excludes_images: desired.excludes_images,
+                hash_lookahead_tokens: index as u32,
             };
             let (_tx, rx) = tokio::sync::watch::channel(vec![1]);
             let prepared = tokio::time::timeout(
@@ -4839,6 +4850,26 @@ request_classifier:
                 EncoderPolicy::from_card(&workers.topology_target().unwrap().card),
                 policy
             );
+            assert_eq!(
+                workers.card().runtime_config.hash_lookahead_tokens(),
+                spec.hash_lookahead_tokens
+            );
+            assert_eq!(
+                workers
+                    .topology_target()
+                    .unwrap()
+                    .card
+                    .runtime_config
+                    .hash_lookahead_tokens(),
+                spec.hash_lookahead_tokens
+            );
+            assert_eq!(
+                spec.representative
+                    .card
+                    .runtime_config
+                    .hash_lookahead_tokens(),
+                0
+            );
             assert!(
                 !spec
                     .representative
@@ -4850,14 +4881,14 @@ request_classifier:
             prepared_generations.push(prepared);
         }
         // Later generations with the same metadata cache must not mutate earlier cards.
-        for (prepared, expected) in prepared_generations
+        for ((prepared, expected), lookahead) in prepared_generations
             .iter()
             .zip([EncoderPolicy::InlineAllowed, EncoderPolicy::EncoderRequired])
+            .zip([0, 1])
         {
-            assert_eq!(
-                EncoderPolicy::from_card(prepared.worker_set.as_ref().unwrap().card()),
-                expected
-            );
+            let card = prepared.worker_set.as_ref().unwrap().card();
+            assert_eq!(EncoderPolicy::from_card(card), expected);
+            assert_eq!(card.runtime_config.hash_lookahead_tokens(), lookahead);
         }
         drop(prepared_generations);
         runtime.shutdown();
@@ -4939,6 +4970,7 @@ request_classifier:
             representative: desired,
             video_contract: None,
             excludes_images: false,
+            hash_lookahead_tokens: 0,
         };
         let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
 
@@ -5052,6 +5084,7 @@ request_classifier:
             representative: desired,
             video_contract: None,
             excludes_images: false,
+            hash_lookahead_tokens: 0,
         };
         let (_admission_tx, admission_rx) = tokio::sync::watch::channel(vec![1]);
 
@@ -5696,6 +5729,7 @@ request_classifier:
                 video_contract: desired.video_contract.clone(),
                 encoder_policy: crate::controller::EncoderPolicy::from_card(&desired.card),
                 excludes_images: desired.excludes_images,
+                hash_lookahead_tokens: 0,
                 representative: desired.clone(),
             };
             let (_tx, rx) = tokio::sync::watch::channel(vec![worker_id]);
