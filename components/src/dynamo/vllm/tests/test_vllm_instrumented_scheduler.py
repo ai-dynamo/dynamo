@@ -11715,8 +11715,10 @@ def test_prefill_power_window_builds_more_when_steps_run_fast(monkeypatch):
 
     assert stub._bench_power_result["status"] == "measured"
     assert stub._bench_power_result["window_s"] >= 1.0
-    assert [repeat for repeat, _ in built] == list(range(len(built)))
-    assert len(ran) > 2 and len(set(ran)) == len(ran)
+    assert [repeat for repeat, _ in built] == [0, 1, 2, 3]
+    # The decision that stops the window builds nothing to throw away.
+    assert ran == [req_id for _, req_id in built]
+    assert len(set(ran)) == 4
 
 
 def test_prefill_power_prebuild_stops_in_time_for_the_group_round(monkeypatch):

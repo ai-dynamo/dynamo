@@ -8393,10 +8393,12 @@ class InstrumentedScheduler(AsyncScheduler):
             if window.prebuilt:
                 candidate = window.prebuilt.popleft()
             elif point.point_type == "prefill":
-                # The prebuilt repeats ran out.
-                candidate, cause = self._bench_power_prefill_requests(
-                    point, window.prompts, window.salts, window.dispatched
-                )
+                # The prebuilt repeats ran out. Build another inside the window
+                # only if this rank, or possibly a peer, still wants one.
+                if want or self._bench_synchronizer is not None:
+                    candidate, cause = self._bench_power_prefill_requests(
+                        point, window.prompts, window.salts, window.dispatched
+                    )
             else:
                 candidate, cause = self._bench_power_decode_step(point)
         any_want, all_ok = self._bench_power_window_round(
