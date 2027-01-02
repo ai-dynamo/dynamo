@@ -156,18 +156,29 @@ async fn probes_work_before_engine_is_available() {
             .unwrap();
     // DRT binds before engine bootstrap. Read the allocated port from its log;
     // the OS owns the reservation continuously, with no test/child bind race.
-    let log = std::fs::read_to_string(logs.path()).unwrap();
-    let address = log
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find_map(|event| {
-            event["message"]
-                .as_str()?
-                .strip_prefix("[spawn_system_status_server] system status server bound to: ")?
-                .parse::<std::net::SocketAddr>()
-                .ok()
-        })
-        .unwrap_or_else(|| panic!("missing bound address in sidecar log: {log}"));
+    // Console lines reach the file from a writer thread, so poll for the line.
+    let bound_address = |log: &str| {
+        log.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find_map(|event| {
+                event["message"]
+                    .as_str()?
+                    .strip_prefix("[spawn_system_status_server] system status server bound to: ")?
+                    .parse::<std::net::SocketAddr>()
+                    .ok()
+            })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let address = loop {
+        let log = std::fs::read_to_string(logs.path()).unwrap();
+        if let Some(address) = bound_address(&log) {
+            break address;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("missing bound address in sidecar log: {log}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
     assert_ne!(address.port(), 0);
     let base = format!("http://{address}");
     wait_status(&mut child, &client, &format!("{base}/live"), 200).await;
