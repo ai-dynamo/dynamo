@@ -227,6 +227,49 @@ func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
 	}
 }
 
+func TestPartialCheckpointDiscovery(t *testing.T) {
+	root := t.TempDir()
+	for _, id := range []string{"first", "second"} {
+		writeLPXCheckpointTestBuild(t, root, id, lpx.PipelineHybrid, checkpointTestModel, checkpointTestRevision)
+	}
+	writeLPXCheckpointTestBuild(t, root, "next", lpx.PipelineHybrid, "openai/gpt-oss-120b", "0000000000000000000000000000000000000000")
+	for _, name := range []string{"a", "z"} {
+		t.Run(name, func(t *testing.T) {
+			dgd := loadTestDGD(t, lpx.PipelineHybrid, filepath.Join(root, "first"))
+			other := dgd.Spec.Components[0].DeepCopy()
+			other.ComponentName = name
+			other.LPX.BuildID = filepath.Join(root, "second")
+			dgd.Spec.Components = append(dgd.Spec.Components, *other)
+			child := newLPXTestDeployment(t, dgd)
+			registry := newModelDownloadRegistry(t)
+			registry.ready = map[string]bool{checkpointTestKey: true, checkpointTestOtherKey: true}
+			r := newLPXCheckpointTestReconciler(t, registry, child, dgd)
+			r.beginObservation(child)
+			_, _, err := r.prepareWorkloads(t.Context(), child, dgd, true)
+			require.NoError(t, err)
+			processDownloads(t, r.downloads)
+			pin := r.downloads.jobs[checkpointTestKey]
+			pin.completed = time.Now().Add(-time.Hour).Truncate(time.Second)
+			registry.ModelRegistry = &snapshotFailureRegistry{ModelRegistry: registry.ModelRegistry, id: other.LPX.BuildID, err: errors.New("manifest offline")}
+			dgd.Spec.Components[0].LPX.BuildID = filepath.Join(root, "next")
+			for range 2 {
+				_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
+				require.ErrorContains(t, err, "manifest offline")
+				processDownloads(t, r.downloads)
+			}
+			require.Same(t, pin, r.downloads.jobs[checkpointTestKey])
+			status := child.Status.CheckpointDownload
+			require.Equal(t, []string{checkpointTestOtherKey, checkpointTestKey}, status.Checkpoints)
+			require.Equal(t, pin.completed, status.LastCheckedAt.Time)
+			dgd.Spec.Components[1].LPX.BuildID = filepath.Join(root, "unavailable")
+			_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
+			require.ErrorIs(t, err, lpx.ErrBuildSnapshotAcquisition)
+			require.NotContains(t, r.downloads.jobs, checkpointTestKey)
+			require.Equal(t, []string{checkpointTestOtherKey}, child.Status.CheckpointDownload.Checkpoints)
+		})
+	}
+}
+
 func TestPendingCheckpointHoldsReplacement(t *testing.T) {
 	t.Log("Publish one hybrid workload whose checkpoint is downloaded")
 	ctx := t.Context()

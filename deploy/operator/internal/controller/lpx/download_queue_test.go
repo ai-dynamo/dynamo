@@ -192,7 +192,11 @@ func TestEndpointChangeRequiresConfirmation(t *testing.T) {
 		require.Contains(t, note, "unavailable")
 		require.LessOrEqual(t, len(note), 1024)
 		require.True(t, utf8.ValidString(note))
-		require.True(t, strings.HasSuffix(note, "..."))
+		if reason == "ModelDownloadExhausted" {
+			require.True(t, strings.HasSuffix(note, "... Restore access and restart the operator or remove all references before retrying."))
+		} else {
+			require.True(t, strings.HasSuffix(note, "..."))
+		}
 	}
 	require.NoError(t, r.Get(ctx, key, child))
 	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)

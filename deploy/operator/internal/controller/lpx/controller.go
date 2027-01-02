@@ -347,6 +347,9 @@ func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1al
 		return selected
 	})
 	defer func() {
+		if progress.incomplete && deployment.Status.CheckpointDownload != nil {
+			deployment.Status.CheckpointDownload = r.downloads.checkpointStatus(progress.checkpointSources)
+		}
 		r.downloads.releaseExcept(owner, func(key string, _ downloadOwner) bool {
 			_, selected := progress.selected[key]
 			return selected || len(progress.checkpointSources[key]) > 0
