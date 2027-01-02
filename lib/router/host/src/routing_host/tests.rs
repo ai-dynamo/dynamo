@@ -2544,10 +2544,14 @@ async fn aggregated_prompt_logprobs_deny_cache_credit_in_selection_and_booking()
     runtime.shutdown();
 }
 
+type FanoutRequestRecord = (Option<u8>, Option<u8>, bool);
+
 /// A dispatch plane that yields before completing, unlike [`CompletedBuiltinDispatch`].
 /// A recorded worker id therefore means the dispatch survived, not merely started.
 #[derive(Default)]
 struct PendingThenCompletedDispatch {
+    fanout_requests: Mutex<Vec<FanoutRequestRecord>>,
+    drained: Arc<AtomicUsize>,
     worker_ids: Mutex<Vec<u64>>,
     elapsed_since_arrival_ms: Mutex<Vec<Option<f64>>>,
     priorities: Mutex<Vec<Option<i32>>>,
@@ -2564,6 +2568,11 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
         tokio::task::yield_now().await;
         let (addressed, context) = request.transfer(());
         let (content, _, instance) = addressed.into_parts();
+        self.fanout_requests.lock().unwrap().push((
+            content.parallel_sampling_n,
+            content.sampling_options.n,
+            context.context().is_stopped(),
+        ));
         self.elapsed_since_arrival_ms
             .lock()
             .unwrap()
@@ -2582,8 +2591,12 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>>
             finish_reason: Some(FinishReason::Stop),
             ..Default::default()
         });
+        let drained = self.drained.clone();
         Ok(ResponseStream::new(
-            Box::pin(stream::once(async move { output })),
+            Box::pin(async_stream::stream! {
+                yield output;
+                drained.fetch_add(1, Ordering::SeqCst);
+            }),
             context.context(),
         ))
     }
@@ -6952,4 +6965,111 @@ async fn check_classifier_token_inputs(multimodal: bool, worker_expands: bool) {
         if multimodal { &[42][..] } else { &[] }
     );
     runtime.shutdown();
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn parallel_sampling_capability_rejection_preserves_staged_kv_cleanup() {
+    use crate::prefill_router::TestEndpointProvider;
+    use dynamo_model_card::local_model::runtime_config::VLLM_PARALLEL_SAMPLING_CAPABILITY;
+
+    for kv in [false, true] {
+        let (host, dispatch, worker_id, runtime) = if kv {
+            router_with_recorded_dispatch("fanout-capability-kv").await
+        } else {
+            builtin_host_with_recorded_dispatch("fanout-capability-builtin", RouterMode::RoundRobin)
+                .await
+        };
+        let mut supported = ModelRuntimeConfig::default();
+        supported.runtime_data.insert(
+            VLLM_PARALLEL_SAMPLING_CAPABILITY.into(),
+            serde_json::json!(true),
+        );
+        let old_worker_id = worker_id.wrapping_add(1);
+        let (configs_tx, configs) = watch::channel(HashMap::from([
+            (worker_id, supported),
+            (old_worker_id, ModelRuntimeConfig::default()),
+        ]));
+        host.inner
+            .client
+            .override_discovered_instances(vec![worker_id, old_worker_id]);
+        host.inner
+            .client
+            .override_instance_avail(vec![worker_id, old_worker_id]);
+        // A compatible pinned worker remains usable in a mixed-version pool.
+        // Initialization must not reject unrelated, incompatible workers.
+        host.set_parallel_sampling_configs_for_test(configs);
+        host.initialize_parallel_sampling_validation(&TestEndpointProvider::default())
+            .await
+            .unwrap();
+        let mut input = request();
+        input.sampling_options.n = Some(1);
+        input.parallel_sampling_n = Some(4);
+        input.routing_mut().backend_instance_id = Some(worker_id);
+        let mut response = host.generate(Context::new(input)).await.unwrap();
+        while response.next().await.is_some() {}
+        assert_eq!(dispatch.worker_ids.lock().unwrap().as_slice(), &[worker_id]);
+        assert!(host.validate_parallel_sampling_worker(worker_id).is_ok());
+        // A worker can lose its capability after initialization, before dispatch.
+        configs_tx
+            .send(HashMap::from([(worker_id, ModelRuntimeConfig::default())]))
+            .unwrap();
+        for (marker, staged) in [(None, false), (Some(4), false), (Some(4), true)] {
+            let tracker = Arc::new(RequestTracker::new());
+            drop(tracker.set_phase(RequestPhase::Decode).await);
+            let mut input = request();
+            input.sampling_options.n = Some(1);
+            input.parallel_sampling_n = marker;
+            input.routing_mut().backend_instance_id = Some(worker_id);
+            input.staged_kv_cleanup = staged;
+            input.tracker = Some(tracker);
+            let context = Context::new(input);
+            let parent = context.context();
+            let before = dispatch.drained.load(Ordering::SeqCst);
+            let result = host.generate(context).await;
+            if marker.is_some() {
+                let Err(error) = result else {
+                    panic!("unsupported fanout must fail");
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .contains(VLLM_PARALLEL_SAMPLING_CAPABILITY)
+                );
+                assert_eq!(
+                    dispatch.drained.load(Ordering::SeqCst),
+                    before + usize::from(staged)
+                );
+                assert_eq!(parent.is_stopped(), staged);
+            } else {
+                let mut response = result.unwrap();
+                while response.next().await.is_some() {}
+            }
+        }
+        assert_eq!(
+            dispatch.fanout_requests.lock().unwrap().as_slice(),
+            &[
+                (Some(4), Some(1), false),
+                (None, Some(1), false),
+                (None, Some(1), true),
+            ]
+        );
+        assert_eq!(host.occupancy_for_test(worker_id), 0);
+        let mut supported = ModelRuntimeConfig::default();
+        supported.runtime_data.insert(
+            VLLM_PARALLEL_SAMPLING_CAPABILITY.into(),
+            serde_json::json!(true),
+        );
+        configs_tx
+            .send(HashMap::from([(worker_id, supported)]))
+            .unwrap();
+        assert!(host.validate_parallel_sampling_worker(worker_id).is_ok());
+        drop(configs_tx);
+        assert!(
+            host.validate_parallel_sampling_worker(worker_id).is_err(),
+            "closed watches cannot prove current support"
+        );
+        drop(host);
+        runtime.shutdown();
+    }
 }

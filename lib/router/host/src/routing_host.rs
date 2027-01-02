@@ -4,7 +4,7 @@
 use std::{
     collections::HashSet,
     future::{Future, ready},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -302,6 +302,7 @@ struct HostedSelection {
 /// owns optional KV candidate state. `RoutingHost` owns the common request
 /// lifecycle regardless of which policy selected the worker.
 pub struct RoutingHost {
+    parallel_sampling_configs: OnceLock<dynamo_state_sync::runtime_configs::RuntimeConfigWatch>,
     inner: PushRouter<PreprocessedRequest, Annotated<LLMEngineOutput>>,
     policy: RoutingPolicy,
     request_metrics: Arc<RouterRequestMetrics>,
@@ -398,6 +399,84 @@ impl RoutePlan {
 pub type KvPushRouter = RoutingHost;
 
 impl RoutingHost {
+    #[cfg(test)]
+    pub(crate) fn set_parallel_sampling_configs_for_test(
+        &self,
+        configs: dynamo_state_sync::runtime_configs::RuntimeConfigWatch,
+    ) {
+        let _ = self.parallel_sampling_configs.set(configs);
+    }
+
+    pub(crate) async fn initialize_parallel_sampling_validation(
+        &self,
+        provider: &dyn crate::prefill_router::PrefillEndpointProvider,
+    ) -> Result<(), Error> {
+        if self.parallel_sampling_configs.get().is_none() {
+            let configs = provider
+                .get_or_create_runtime_config_watcher(&self.inner.client.endpoint)
+                .await?;
+            let _ = self.parallel_sampling_configs.set(configs);
+        }
+        // Validate the selected worker at dispatch, not every available worker:
+        // a request can be pinned to a compatible member of a mixed-version pool.
+        Ok(())
+    }
+
+    fn validate_parallel_sampling_worker(&self, worker: u64) -> Result<(), Error> {
+        use dynamo_model_card::local_model::runtime_config::VLLM_PARALLEL_SAMPLING_CAPABILITY;
+        let supported = self.parallel_sampling_configs.get().is_some_and(|configs| {
+            configs.has_changed().is_ok()
+                && configs.borrow().get(&worker).is_some_and(|config| {
+                    config.supports_runtime_capability(VLLM_PARALLEL_SAMPLING_CAPABILITY)
+                })
+        });
+        if !supported {
+            return Err(invalid_argument(format!(
+                "disaggregated parallel sampling requires {VLLM_PARALLEL_SAMPLING_CAPABILITY} on worker {worker}"
+            )));
+        }
+        Ok(())
+    }
+
+    // Check the selected worker's current capability immediately before dispatch.
+    // If prefill already staged KV, finish the single-consumer transfer before
+    // surfacing the incompatibility; cancellation already owns bounded cleanup.
+    fn prepare_parallel_sampling_dispatch(
+        &self,
+        request: &mut PreprocessedRequest,
+        worker: u64,
+        context: &dyn AsyncEngineContext,
+    ) -> Result<Option<Error>, Error> {
+        if request.parallel_sampling_n.is_none() {
+            return Ok(None);
+        }
+        match self.validate_parallel_sampling_worker(worker) {
+            Ok(()) => Ok(None),
+            Err(error) if request.staged_kv_cleanup => {
+                context.stop_generating();
+                request.parallel_sampling_n = None;
+                Ok(Some(error))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn drain_parallel_sampling_cleanup(
+        mut response: ManyOut<Annotated<LLMEngineOutput>>,
+        error: Error,
+        budget: &CleanupBudget,
+        mut guard: RequestGuard,
+    ) -> Error {
+        // Drain the worker stream directly: the client-facing monitor stops
+        // immediately on this already-stopped context.
+        let _ = tokio::time::timeout(budget.remaining(), async {
+            while response.next().await.is_some() {}
+        })
+        .await;
+        guard.abort(Some(error.as_ref())).await;
+        error
+    }
+
     pub fn required_worker_inputs(&self) -> WorkerInputs {
         match &self.policy {
             RoutingPolicy::Kv(chooser) => chooser.required_worker_inputs(),

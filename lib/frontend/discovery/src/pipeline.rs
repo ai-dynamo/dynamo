@@ -277,11 +277,11 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
             .build()
             .await?,
     );
-    if router_mode.is_kv_routing() && prefill_router.conditional_disagg_enabled() {
-        prefill_router
-            .set_decode_routing_host(routing_host.clone())
-            .context("install conditional-disagg decode RoutingHost")?;
-    }
+    // Parallel sampling validates the selected decode workers in every routing
+    // mode. Conditional-disagg planning keeps its own policy and KV-mode gates.
+    prefill_router
+        .set_decode_routing_host(routing_host.clone())
+        .context("install preprocessed decode RoutingHost")?;
     let backend_engine: ServiceEngine<_, _> = routing_host;
     Ok(PreprocessedRouting {
         backend_engine,
@@ -316,7 +316,7 @@ impl PreprocessedRouting {
         let token_backend = Backend::from_tokenizer(tokenizer).into_operator();
         let migration = Migration::from_mdc(card, migration_limit, migration_max_seq_len, metrics)
             .into_operator_for::<BackendOutput>();
-        let prefill_op = self.prefill_router.into_operator();
+        let prefill_op = self.prefill_router.into_operator_for(card);
         let encoder_op = self.encoder_router.into_operator();
         let backend = ServiceBackend::from_engine(self.backend_engine.clone());
 
@@ -359,7 +359,7 @@ impl PreprocessedRouting {
             Migration::from_mdc(card, migration_limit, migration_max_seq_len, metrics)
         }
         .into_operator_for::<LLMEngineOutput>();
-        let prefill_op = self.prefill_router.into_operator();
+        let prefill_op = self.prefill_router.into_operator_for(card);
         let encoder_op = self.encoder_router.into_operator();
         let backend = ServiceBackend::from_engine(self.backend_engine.clone());
 
@@ -461,6 +461,73 @@ mod tests {
                 .to_string()
                 .contains("requires DYN_LORA_ENABLED")
         );
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn nonconditional_pipeline_installs_decode_host_for_parallel_sampling() {
+        let runtime = dynamo_runtime::Runtime::from_current().unwrap();
+        let distributed = DistributedRuntime::new(
+            runtime.clone(),
+            dynamo_runtime::distributed::DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let endpoint = distributed
+            .namespace("parallel-sampling-pipeline".to_string())
+            .unwrap()
+            .component("workers")
+            .unwrap()
+            .endpoint("generate");
+        let client = endpoint.client().await.unwrap();
+        endpoint.register_endpoint_instance().await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.wait_for_instances(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let load_context = RoutingLoadContext::start(
+            client.clone(),
+            dynamo_state_sync::load::RouterLoadSource::Aggregated,
+            dynamo_state_sync::load::LoadThresholdHandle::new(Default::default()),
+            &distributed.child_token(),
+            None,
+        )
+        .await
+        .unwrap();
+        let routing = build_preprocessed_routing(
+            &client,
+            Arc::new(ModelManager::new()),
+            RouterMode::RoundRobin,
+            load_context.clone(),
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!routing.prefill_router.conditional_disagg_enabled());
+        let replacement = Arc::new(
+            RoutingHost::builder(client, RouterMode::RoundRobin)
+                .load_context(load_context)
+                .build()
+                .await
+                .unwrap(),
+        );
+        // Installing a different host succeeds only if construction omitted the
+        // actual backend host. Exercise the production builder, not manual wiring.
+        assert!(
+            routing
+                .prefill_router
+                .set_decode_routing_host(replacement)
+                .is_err()
+        );
+        drop(routing);
         runtime.shutdown();
     }
 

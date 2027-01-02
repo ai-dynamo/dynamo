@@ -14,6 +14,29 @@ use crate::{
     worker::llm_backend::BackendOutput,
 };
 
+/// Add completion counts from an independent choice or prompt snapshot.
+/// Callers own prompt and total accounting: choices share a prompt, batches do not.
+pub fn accumulate_completion_usage(total: &mut CompletionUsage, usage: &CompletionUsage) {
+    total.completion_tokens = total
+        .completion_tokens
+        .saturating_add(usage.completion_tokens);
+    if let Some(details) = &usage.completion_tokens_details {
+        let total = total.completion_tokens_details.get_or_insert_default();
+        macro_rules! add {
+            ($field:ident) => {
+                if let Some(value) = details.$field {
+                    total.$field = Some(total.$field.unwrap_or_default().saturating_add(value));
+                }
+            };
+        }
+        add!(accepted_prediction_tokens);
+        add!(audio_tokens);
+        add!(reasoning_tokens);
+        add!(rejected_prediction_tokens);
+        add!(text_tokens);
+    }
+}
+
 /// Configuration options for the [`DeltaGenerator`], controlling response behavior.
 #[derive(Debug, Clone, Default)]
 pub struct DeltaGeneratorOptions {

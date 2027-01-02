@@ -1413,9 +1413,11 @@ class VllmProcessor:
                     break
 
                 prompt_logprobs.update(engine_response)
+                # Parsers may emit another choice or buffer all visible output.
+                # Attribute these tokens to the routed engine frame itself.
                 engine_report = {
                     key: engine_response[key]
-                    for key in ("completion_usage", "engine_data")
+                    for key in ("completion_usage", "engine_data", "routing_data")
                     if engine_response.get(key) is not None
                 }
 
@@ -1463,7 +1465,11 @@ class VllmProcessor:
                     if locally_finished and not pending_terminals:
                         break
                     # The choice ended here, but the worker's late usage still counts.
-                    if engine_report:
+                    # Routing metadata alone must not emit another step after its finish.
+                    if (
+                        "completion_usage" in engine_report
+                        or "engine_data" in engine_report
+                    ):
                         yield {
                             "_dynamo_parsed": True,
                             "index": output_idx,
@@ -1589,6 +1595,13 @@ class VllmProcessor:
                     ):
                         # vLLM removed this choice's state at the local stop.
                         # Keep its last step until the worker's metadata arrives.
+                        # A sibling can release it: retain only this choice's
+                        # identity here; tokens, timing and usage count below.
+                        routing_choice = (engine_report.get("routing_data") or {}).get(
+                            "choice"
+                        )
+                        if step_idx == output_idx and routing_choice is not None:
+                            step["routing_data"] = {"choice": routing_choice}
                         pending_terminals[step_idx] = step
                         continue
                     if step_idx == output_idx and accounting is not None:
