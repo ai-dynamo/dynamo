@@ -287,6 +287,39 @@ class TestDiffusionFormatterImage:
             )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("output_format", ["png", "jpeg"])
+    async def test_image_generation_returns_every_layer(self, output_format):
+        """A layered model returns one list of RGBA layers per sample."""
+        reds = [10, 80, 150, 220]
+        layers = [Image.new("RGBA", (16, 12), (red, 0, 0, 255)) for red in reds]
+        result = await _make_diffusion_formatter().format(
+            SimpleNamespace(final_output_type="image", images=[layers[:2], layers[2:]]),
+            "req-layers",
+            request_type=RequestType.IMAGE_GENERATION,
+            response_format="b64_json",
+            output_format=output_format,
+        )
+
+        assert result["size"] == "16x12"
+        assert result["nvext"]["usage"]["output_images"] == len(layers)
+        assert len(result["data"]) == len(layers)
+        for item, red in zip(result["data"], reds, strict=True):
+            with Image.open(BytesIO(base64.b64decode(item["b64_json"]))) as decoded:
+                assert abs(decoded.convert("RGB").getpixel((0, 0))[0] - red) < 6
+
+    @pytest.mark.asyncio
+    async def test_chat_returns_every_layer(self):
+        layers = [Image.new("RGBA", (16, 12), color) for color in ("red", "blue")]
+        chunk = await _make_diffusion_formatter().format(
+            SimpleNamespace(final_output_type="image", images=[layers]),
+            "req-layers",
+            request_type=RequestType.CHAT_COMPLETION,
+        )
+
+        content = chunk["choices"][0]["delta"]["content"]
+        assert [part["type"] for part in content] == ["image_url"] * len(layers)
+
+    @pytest.mark.asyncio
     async def test_b64_outputs_omit_size_for_mixed_dimensions(self):
         from dynamo.common.utils.output_modalities import RequestType
 
