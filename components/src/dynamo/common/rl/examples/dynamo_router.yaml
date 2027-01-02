@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Example configuration for Dynamo's KV-aware RL session admission router.
+# Load via your Ray RL framework's router plugin hook, e.g. in verl:
+#   actor_rollout_ref.rollout.router_config_path=/path/to/dynamo_router.yaml
+
+router_class: dynamo.common.rl.kv_admission_router.DynamoRLRayRouter
+
+# --- In-process Rust dynamo._core.SelectionService settings ---
+model_name: default
+block_size: 16
+total_kv_blocks: 520000
+indexer_threads: 4
+use_selection_service: true
+# Keep false for lightweight /metrics-driven RL without NATS/etcd KV event streams.
+use_kv_events: false
+# Set true when Turn-1 prompts share long common prefixes across sessions (e.g., 32K repo context).
+enable_prompt_overlap: false
+session_affinity_ttl_secs: 18000.0
+
+# --- Per-worker session capacity bounds ---
+# Match max_sessions_per_worker to the engine's max_running_requests / max_num_seqs.
+max_sessions_per_worker: 128
+min_sessions_per_worker: 16
+initial_sessions_per_worker: 64
+cold_start_max_sessions_per_worker: 80
+cold_start_min_completions: 64
+
+# --- Engine-KV MPC setpoints & safety guards ---
+kv_target: 0.72          # Target per-worker steady-state KV usage (72%)
+hard_block_kv: 0.82      # Stop admitting new Turn-1 sessions on a worker above 82% KV
+emergency_kv: 0.88       # Immediately clamp a worker's target above 88% KV
+mamba_high_water: 0.80   # Hybrid Attention+SSM/Mamba guard (SGLang sglang:mamba_usage)
+step_up: 2               # Max target increase per adjust_interval_s when KV has headroom
+pace_completions_per_step_up: 1
+adjust_interval_s: 15.0
+lookahead_s: 20.0
+ema_alpha: 0.15
+kv_ema_alpha: 0.25
+rate_ema_alpha: 0.08
+k_bar_min_kv_mean: 0.25  # Start calibrating per-session KV share k_bar once mean KV >= 25%
+
+# --- Colocated RL sleep / wake-up re-prefill & sustained-queue guards ---
+re_prefill_queue_ratio: 0.10
+re_prefill_queue_min: 16
+re_prefill_max_kv: 0.62
+sustained_queue_ratio: 0.15
+sustained_queue_min: 8
+sustained_queue_polls: 2
+
+# --- Telemetry scraping & fallback session cleanup ---
+poll_interval_s: 2.0
+http_timeout_s: 1.5
+log_interval_s: 30.0
+session_idle_ttl_secs: 18000.0
+enable_polling: true
