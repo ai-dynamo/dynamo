@@ -230,8 +230,30 @@ Updates apply to one frontend process and are not saved. The listener has no aut
 
 The router's metrics are on the frontend's HTTP port (default 8000) at `/metrics`:
 
-- **`dynamo_component_router_*`**: per-request router metrics, bridged through `drt_metrics`. Populated in KV mode; zero in other modes. The standalone router registers them on `DYN_SYSTEM_PORT` when set.
+- **`dynamo_component_router_*`**: per-request router metrics, bridged through `drt_metrics`. Both KV and non-KV modes populate request counts, latency, and sequence lengths. The standalone router registers them on `DYN_SYSTEM_PORT` when set.
 - **`dynamo_router_overhead_*`** and **`dynamo_frontend_worker_*`**: routing overhead and per-worker gauges. Frontend only.
 - **`dynamo_frontend_router_admission_rejected_total`**: requests a policy class rejected, by `reason`.
+
+These metrics report observations; they do not control routing and have no configured default values. The table compares the default `round-robin` mode with `kv` mode. Names omit the `dynamo_component_router_` prefix. Histogram values below describe observations; before the first observation, their `_count` and `_sum` are zero if the series exists.
+
+| Metric | What it measures | Round-robin routing | KV-aware routing |
+|---|---|---|---|
+| `requests_started_total` | Requests admitted by the router | Starts at 0; increments on admission | Starts at 0; increments on admission |
+| `requests_total` | Dispatched requests whose streams end or are dropped | Starts at 0; increments when the router finishes the stream | Same |
+| `time_to_first_token_seconds` | Time until the first output token | Observed when a tracked request emits its first token | Same |
+| `inter_token_latency_seconds` | Average time between output tokens | Observed when the tracker can compute it | Same |
+| `input_sequence_tokens` | Input token count, by `phase` and `model` | No series until a request is routed; observes its input length | Same |
+| `output_sequence_tokens` | Output token count | Observed when a dispatched request produces output | Same |
+| `kv_hit_rate` | Predicted fraction of prompt blocks already cached | No observations; `_count` and `_sum` stay 0 | Observes the predicted fraction at routing time when a tracker is present; it can be 0 |
+| `kv_best_eligible_cached_prefix_tokens_total` | Cached prefix tokens on the best eligible worker | No series | Counts the router estimate per tracked selection, by `phase` and `model` |
+| `kv_selected_cached_prefix_tokens_total` | Cached prefix tokens on the selected worker | No series | Counts the router estimate per tracked selection, by `phase` and `model` |
+| `kv_worker_reused_tokens_total` | Tokens the worker reports reusing | No series | Counts worker reports per tracked attempt; remains 0 if the worker reports none |
+| `non_max_overlap_selections_total` | Selections that give up available cache overlap | The `prefill` series stays 0 | Increments when prefill selects a worker with less overlap than the best eligible worker |
+| `overlap_blocks_lost` | Cache overlap given up by those selections | The `prefill` series has no observations; `_count` and `_sum` stay 0 | Observes the difference for those prefill selections |
+| `shared_cache_hit_rate` | Fraction of request blocks found in shared cache | No observations; `_count` and `_sum` stay 0 | Observed when shared-cache lookup returns a result |
+| `shared_cache_beyond_blocks` | Shared-cache blocks beyond the selected worker's local prefix | No observations; `_count` and `_sum` stay 0 | Observed when shared-cache lookup returns a result |
+| `kv_transfer_estimated_latency_seconds` | Upper bound on transfer time from prefill completion to first token | Can be observed in disaggregated serving when both timestamps are available | Same |
+
+Unlabelled metrics are registered at startup. The two overlap metrics also create a `prefill` series at startup. The input-length histogram and the three KV token counters create labelled series only when their recording paths run. An absent series cannot be scraped as zero. KV-aware routing does not guarantee a nonzero cache hit or reuse value.
 
 The full list is in the [Metrics Catalog](../../../../reference/observability/metrics-catalog.mdx#router-metrics). To check that routing works, see [Verify and Monitor the Router](verify-and-monitor-the-router.mdx).
