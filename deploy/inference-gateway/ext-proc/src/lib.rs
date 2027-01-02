@@ -22,6 +22,7 @@ pub mod peer_discovery;
 pub mod picker;
 pub mod pod_discovery;
 pub mod proto;
+pub mod rejection;
 pub mod render_client;
 pub mod render_http;
 mod runner;

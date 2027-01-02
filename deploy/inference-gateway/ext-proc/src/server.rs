@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use axum::http::StatusCode;
 use bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
@@ -32,7 +33,6 @@ use crate::proto::envoy::service::ext_proc::v3::{
     external_processor_server::{ExternalProcessor, ExternalProcessorServer},
     processing_request,
 };
-use crate::proto::envoy::r#type::v3::StatusCode;
 use crate::tokio_runtime::{self, TaskKind};
 use dynamo_frontend_protocols::nvext::HEADER_ELAPSED_SINCE_ARRIVAL_MS;
 use dynamo_kv_events::zmq_wire::DYNAMO_CACHE_SALT_PREFIX;
@@ -1379,41 +1379,45 @@ impl ExtProcError {
     fn from_pick_error(e: PickError) -> Self {
         match e {
             PickError::NoEndpoints => Self {
-                status_code: StatusCode::ServiceUnavailable,
+                status_code: StatusCode::SERVICE_UNAVAILABLE,
                 message: e.to_string(),
             },
             PickError::RoutingFailed(msg) => Self {
-                status_code: StatusCode::ServiceUnavailable,
+                status_code: StatusCode::SERVICE_UNAVAILABLE,
                 message: msg,
             },
             PickError::InvalidRequest(msg) => Self {
-                status_code: StatusCode::BadRequest,
+                status_code: StatusCode::BAD_REQUEST,
                 message: msg,
             },
             PickError::MetadataHeadersTooLarge(err) => Self {
-                status_code: StatusCode::RequestHeaderFieldsTooLarge,
+                status_code: StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                 message: err.to_string(),
             },
             // Upstream tokenizer failures are not client errors: preserve their
             // semantics so clients retry appropriately. `e.to_string()` is the
             // client-safe variant message; the detailed cause is logged upstream.
             PickError::TokenizerUnavailable => Self {
-                status_code: StatusCode::ServiceUnavailable,
+                status_code: StatusCode::SERVICE_UNAVAILABLE,
                 message: e.to_string(),
             },
             PickError::TokenizerTimeout => Self {
-                status_code: StatusCode::GatewayTimeout,
+                status_code: StatusCode::GATEWAY_TIMEOUT,
                 message: e.to_string(),
             },
             PickError::TokenizerUpstreamError => Self {
-                status_code: StatusCode::BadGateway,
+                status_code: StatusCode::BAD_GATEWAY,
                 message: e.to_string(),
             },
             // In-flight limit saturated: shed as retryable backpressure. The
             // variant message ("endpoint picker overloaded") is client-safe.
             PickError::Overloaded => Self {
-                status_code: StatusCode::ServiceUnavailable,
+                status_code: StatusCode::SERVICE_UNAVAILABLE,
                 message: e.to_string(),
+            },
+            PickError::Rejected(rejection) => Self {
+                status_code: rejection.status(),
+                message: rejection.to_string(),
             },
         }
     }
@@ -2130,7 +2134,39 @@ mod tests {
     #[test]
     fn overloaded_pick_error_maps_to_503() {
         let err = ExtProcError::from_pick_error(PickError::Overloaded);
-        assert_eq!(err.status_code, StatusCode::ServiceUnavailable);
+        assert_eq!(err.status_code, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// A request the router drops gets the overload status, which Envoy's own `StatusCode` enum
+    /// does not have; an expired deadline gets 429. As on the Frontend, neither has `Retry-After`.
+    #[test]
+    fn router_rejections_answer_with_the_frontend_statuses() {
+        use crate::proto::envoy::service::ext_proc::v3::processing_response::Response;
+        use crate::rejection::RouterRejection;
+
+        for (rejection, status, body) in [
+            (
+                RouterRejection::Overloaded,
+                529,
+                "Service temporarily overloaded",
+            ),
+            (RouterRejection::QueueRejected, 529, "router queue is full"),
+            (
+                RouterRejection::DeadlineExceeded,
+                429,
+                "request deadline exceeded",
+            ),
+        ] {
+            let response = ExtProcError::from_pick_error(PickError::Rejected(rejection))
+                .into_processing_response()
+                .response;
+            let Some(Response::ImmediateResponse(response)) = response else {
+                panic!("{rejection:?} must end the request, got {response:?}");
+            };
+            assert_eq!(response.status.expect("status is set").code, status);
+            assert_eq!(response.body, body.as_bytes());
+            assert_eq!(response.headers, None);
+        }
     }
 
     #[test]
@@ -2138,7 +2174,7 @@ mod tests {
         let err = ExtProcError::from_pick_error(PickError::MetadataHeadersTooLarge(
             dynamo_llm::http::service::metadata::MetadataHeaderError::TooManyEntries { limit: 64 },
         ));
-        assert_eq!(err.status_code, StatusCode::RequestHeaderFieldsTooLarge);
+        assert_eq!(err.status_code, StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
     }
 
     /// Cache salt is injected as a top-level field and tagged with the Dynamo

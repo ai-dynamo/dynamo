@@ -113,15 +113,7 @@ impl PrefillRouter {
                     booking: Some(booking),
                 })
             }
-            crate::FindBestMatchOutcome::QueueRejected { rejection } => {
-                anyhow::bail!(
-                    "prefill router policy-class queue rejection: policy_class={}, limit_kind={}, current={}, limit={}",
-                    rejection.policy_class,
-                    rejection.limit_kind,
-                    rejection.current,
-                    rejection.limit,
-                )
-            }
+            crate::FindBestMatchOutcome::QueueRejected { rejection } => Err(rejection.into()),
         }
     }
 }
@@ -365,6 +357,13 @@ mod tests {
     }
 
     async fn tracked_binding(label: &str) -> (Arc<PrefillBinding>, Arc<KvRouter>) {
+        tracked_binding_with_policy(label, None).await
+    }
+
+    async fn tracked_binding_with_policy(
+        label: &str,
+        router_policy_config: Option<String>,
+    ) -> (Arc<PrefillBinding>, Arc<KvRouter>) {
         let runtime = Runtime::from_current().unwrap();
         let distributed = DistributedRuntime::new(runtime, DistributedConfig::process_local())
             .await
@@ -391,6 +390,7 @@ mod tests {
             router_track_active_blocks: false,
             router_track_prefill_tokens: true,
             skip_initial_worker_wait: true,
+            router_policy_config,
             ..Default::default()
         };
         let chooser = Arc::new(
@@ -621,6 +621,56 @@ mod tests {
             loads.iter().all(|load| load.potential_prefill_tokens == 0),
             "a rejected class must not book prefill load: {loads:?}"
         );
+    }
+
+    /// The Runtime EPP tells a refused request from an unavailable prefill pool by this type.
+    #[tokio::test]
+    async fn prefill_reservation_keeps_the_queue_rejection_typed() {
+        use dynamo_admission::host::{QueueLimitKind, QueueRejection};
+
+        // The class never queues, and a worker with any prompt in prefill is busy.
+        let policy_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            policy_file.path(),
+            "default_policy_class: shed\npolicy_classes:\n  - name: shed\n    quantum: 1\n    prefill_busy_threshold_frac: 0.0\n    request_queue_limit_per_worker: 0\n",
+        )
+        .unwrap();
+        let (binding, _chooser) = tracked_binding_with_policy(
+            "queue-rejection",
+            Some(policy_file.path().display().to_string()),
+        )
+        .await;
+        let router = PrefillRouter::disabled(
+            Arc::new(TestEndpointProvider::default()),
+            RouterMode::KV,
+            None,
+        );
+        router.set_test_binding(Some(binding));
+        let reserve = |reservation_id: &'static str| {
+            router.reserve_prefill_worker(
+                reservation_id,
+                &[1u32; 64],
+                None,
+                None,
+                None,
+                0.0,
+                0,
+                None,
+                Some(HashSet::from([7])),
+                RoutingConstraints::default(),
+            )
+        };
+
+        let _held = reserve("epp-prefill/held").await.unwrap();
+        let error = reserve("epp-prefill/refused")
+            .await
+            .err()
+            .expect("a class that never queues must refuse a busy worker");
+        let rejection = error
+            .downcast_ref::<QueueRejection>()
+            .expect("the refusal must stay a top-level QueueRejection");
+        assert_eq!(rejection.policy_class, "shed");
+        assert_eq!(rejection.limit_kind, QueueLimitKind::Requests);
     }
 
     #[tokio::test]

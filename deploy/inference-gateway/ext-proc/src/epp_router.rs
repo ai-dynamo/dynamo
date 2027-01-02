@@ -41,10 +41,25 @@ use crate::picker::{
     resolve_cache_namespace,
 };
 use crate::pod_discovery::PodDiscovery;
+use crate::rejection::RouterRejection;
 use crate::render_client::RenderClient;
 use crate::render_http::RenderError;
 use crate::selector::{SelectRequest, Selector};
 use crate::topology_adapter::{RegistrationDefaults, TopologyAdapter};
+
+/// Maps a selection service error to the pick error.
+fn selection_pick_error(error: SelectionError, request_id: &str) -> PickError {
+    match error {
+        SelectionError::BadRequest(message) => PickError::InvalidRequest(message),
+        SelectionError::Scheduler(KvSchedulerError::UnknownPolicyClass(_)) => {
+            PickError::InvalidRequest(error.to_string())
+        }
+        error => match RouterRejection::from_selection_error(&error) {
+            Some(rejection) => rejection.into_pick_error(&error, request_id),
+            None => PickError::RoutingFailed(error.to_string()),
+        },
+    }
+}
 
 /// Resolve the request's scheduling policy class from the Dynamo metadata
 /// headers. Goes through the frontend's metadata extractor (rather than a
@@ -373,16 +388,11 @@ impl EndpointPicker for EppRouter {
 
         // On either error return below the guard (still armed) frees the booking.
 
-        let resp = match self.selector.select_and_reserve(select_req).await {
-            Ok(resp) => resp,
-            Err(SelectionError::BadRequest(message)) => {
-                return Err(PickError::InvalidRequest(message));
-            }
-            Err(error @ SelectionError::Scheduler(KvSchedulerError::UnknownPolicyClass(_))) => {
-                return Err(PickError::InvalidRequest(error.to_string()));
-            }
-            Err(e) => return Err(PickError::RoutingFailed(e.to_string())),
-        };
+        let resp = self
+            .selector
+            .select_and_reserve(select_req)
+            .await
+            .map_err(|error| selection_pick_error(error, &req.request_id))?;
 
         // The reflector owns the address + readiness. If it can no longer resolve
         // the selected worker, the pod left Ready in the race, so the selection is
@@ -610,6 +620,27 @@ mod tests {
             ),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn only_a_refusal_for_lack_of_capacity_is_a_rejection() {
+        let pick = |error: SelectionError| selection_pick_error(error, "req");
+        let scheduler = |error| pick(SelectionError::Scheduler(error));
+
+        assert!(matches!(
+            scheduler(KvSchedulerError::AllEligibleWorkersOverloaded),
+            PickError::Rejected(RouterRejection::Overloaded)
+        ));
+        assert!(matches!(
+            scheduler(KvSchedulerError::NoEndpoints),
+            PickError::RoutingFailed(_)
+        ));
+        for error in [
+            pick(SelectionError::BadRequest("bad input".to_string())),
+            scheduler(KvSchedulerError::UnknownPolicyClass("gold".to_string())),
+        ] {
+            assert!(matches!(error, PickError::InvalidRequest(_)), "{error}");
+        }
     }
 
     #[test]

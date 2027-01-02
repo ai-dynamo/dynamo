@@ -112,7 +112,7 @@ Added by an individual metric family. Each label appears only on the metrics not
 </ParamField>
 
 <ParamField path="reason" type="string">
-  `[Shared]` On `dynamo_frontend_router_queue_backpressure_total` — the configured queue limit that rejected the request. On `dynamo_frontend_router_admission_rejected_total` — why admission rejected the attempt: `due_time_passed`, `queue_size_exceeded`, or the reserved `predicted_miss`.
+  `[Shared]` On `dynamo_frontend_router_queue_backpressure_total` — the configured queue limit that rejected the request. On `dynamo_frontend_router_admission_rejected_total` — why admission rejected the attempt: `due_time_passed`, `queue_size_exceeded`, or the reserved `predicted_miss`. On `dynamo_epp_router_rejections_total` — why the KV router in the endpoint picker (EPP) refused the request; see [EPP rejection reasons](#epp-rejection-reasons).
 </ParamField>
 
 <ParamField path="migration_type" type="string">
@@ -326,6 +326,16 @@ The label of `dynamo_planner_throughput_scaling_decision`, set on every throughp
 | `gpu_budget_reconcile` | The current allocation is outside the GPU budget; the Planner moves it back into the budget. |
 | `missing_engine_metadata` | The workers have not published the engine limits that the capacity estimate needs. |
 | `capacity_misses_sla` | With `throughput_require_eligible_capacity: true`, the capacity estimate misses the SLA and the pool is not sized. |
+
+### EPP rejection reasons
+
+The `reason` label on `dynamo_epp_router_rejections_total`, and the status the EPP returns for each. The overload status is `DYN_HTTP_OVERLOAD_STATUS_CODE`, 529 by default.
+
+| Reason | Meaning | Status |
+|---|---|---|
+| `overloaded` | No eligible worker has capacity for the request | Overload status |
+| `queue_rejected` | The request's policy class is at one of its queue limits | Overload status |
+| `deadline_exceeded` | The request's deadline passed while it waited in the router queue | 429 |
 
 ### EPP stage values
 

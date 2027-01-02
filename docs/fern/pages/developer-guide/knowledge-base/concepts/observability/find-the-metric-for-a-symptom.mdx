@@ -101,6 +101,9 @@ sum by (model) (rate(dynamo_frontend_model_rejection_total[5m]))
 # The KV router's queue rejected the request
 sum by (reason) (rate(dynamo_frontend_router_admission_rejected_total[5m]))
 
+# Behind a Gateway, the endpoint picker's KV router refused the request
+sum by (reason) (rate(dynamo_epp_router_rejections_total[5m]))
+
 # The worker's own admission gate or its TCP work queue rejected it
 sum by (instance) (rate(dynamo_backend_admission_rejection_total[5m]))
 sum by (instance) (rate(dynamo_work_handler_enqueue_rejected_total[5m]))

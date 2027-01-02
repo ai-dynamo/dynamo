@@ -150,6 +150,17 @@ The following settings add diagnostics for tracing latency through the EPP. The 
 
 The summary line carries the request's `x-request-id` as `request_id`, its gateway connection (`conn_id`, `conn_streams`), its outcome, its body sizes, and offsets in microseconds from the request headers' arrival to the end of the body, the routing decision, the response headers, the first response chunk and the end of the stream, plus its largest response-chunk gap. The "Request routed" line carries the same `request_id` and the time each step of the pick took. The "ext_proc connection opened" and "ext_proc connection closed" lines name each connection's `conn_id`, peer and `task_id`.
 
+The following setting controls what the EPP answers when its KV router refuses a request.
+
+<ParamField path="DYN_HTTP_OVERLOAD_STATUS_CODE" type="integer" default="529">
+  HTTP status for a request refused for lack of capacity: no eligible worker has room for it, or its
+  policy class is at a queue limit. The accepted values are those of the
+  [Frontend setting](frontend-configuration.mdx#http-and-networking) of the same name. A request whose
+  deadline passes in the router queue gets 429, and one for which no decode or aggregated worker is
+  available gets 503. A refusal by the prefill router fails the request; any other prefill routing
+  failure falls back to aggregated routing.
+</ParamField>
+
 For the full shared configuration surface and tuning guidance, see
 [Configuration and Tuning](../../developer-guide/knowledge-base/modular-components/router/configuration-and-tuning.md).
 
