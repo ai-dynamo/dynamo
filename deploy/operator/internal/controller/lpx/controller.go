@@ -378,12 +378,7 @@ func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1al
 			return nil, progress, err
 		}
 		// A ready successor can share an old checkpoint while another build is cold.
-		groups := lpx.ComponentGroups(dgd)
-		dgd = dgd.DeepCopy()
-		dgd.Spec.Components = slices.DeleteFunc(dgd.Spec.Components, func(c v1beta1.DynamoComponentDeploymentSharedSpec) bool {
-			key := byComponent[c.ComponentName]
-			return len(groups[c.ComponentName]) != 1 || key == "" || slices.Contains(pendingBuilds, key)
-		})
+		dgd = availableCheckpointSources(dgd, byComponent, pendingBuilds)
 	}
 	workloads, evidence, failures := lpx.ResolveWorkloadGroups(ctx, r.Client, dgd, dynamo.PCSNameForLPX(deployment), r.workloadRegistry(deployment))
 	progress.invalidGroups = evidence.InvalidGroups
@@ -924,11 +919,7 @@ func (r *graphReconciler) reconcileReadiness(
 		maps.Copy(applicable, groupRequests)
 		current = current && !invalidGroups[name] && matching && slices.Equal(members, groups[name])
 		checkConvergence(&observed, name, pendingPlacement[pcsg.Name] || placementWidthPending(pcs, selected.workload), current && verified && len(selected.missing) == 0)
-		state := v1beta1.DGDStatePending
-		if observed.Ready {
-			state = v1beta1.DGDStateSuccessful
-		}
-		conditions := []metav1.Condition{readyCondition(deployment.Generation, state, observed.Message)}
+		conditions := []metav1.Condition{readyCondition(deployment.Generation, readinessState(observed), observed.Message)}
 		setPipelineRequestReadyCondition(&conditions, deployment.Generation, groupRequests)
 		for name, status := range observed.ComponentStatuses {
 			status.RuntimeNamespace = cmp.Or(status.RuntimeNamespace, previous[name].RuntimeNamespace, dgd.Status.Components[name].RuntimeNamespace)
@@ -975,13 +966,15 @@ func (r *graphReconciler) reconcileReadiness(
 		return byComponent, external
 	}
 
-	if !readiness.Ready {
-		setReadyCondition(deployment, v1beta1.DGDStatePending, readiness.Message)
-		return byComponent, external
-	}
-
-	setReadyCondition(deployment, v1beta1.DGDStateSuccessful, readiness.Message)
+	setReadyCondition(deployment, readinessState(readiness), readiness.Message)
 	return byComponent, external
+}
+
+func readinessState(observed dynamo.GroveReadiness) v1beta1.DGDState {
+	if observed.Ready {
+		return v1beta1.DGDStateSuccessful
+	}
+	return v1beta1.DGDStatePending
 }
 
 // podCliqueSetLayoutMatches compares the variable immutable fields emitted by LPX.
@@ -1057,4 +1050,14 @@ func invalidateChangedReplicas(deployment *v1alpha1.LPXGraphDeployment, dgd *v1b
 			}
 		}
 	}
+}
+
+func availableCheckpointSources(dgd *v1beta1.DynamoGraphDeployment, byComponent map[string]string, pendingBuilds []string) *v1beta1.DynamoGraphDeployment {
+	groups := lpx.ComponentGroups(dgd)
+	dgd = dgd.DeepCopy()
+	dgd.Spec.Components = slices.DeleteFunc(dgd.Spec.Components, func(c v1beta1.DynamoComponentDeploymentSharedSpec) bool {
+		key := byComponent[c.ComponentName]
+		return len(groups[c.ComponentName]) != 1 || key == "" || slices.Contains(pendingBuilds, key)
+	})
+	return dgd
 }

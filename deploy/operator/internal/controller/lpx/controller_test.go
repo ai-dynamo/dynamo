@@ -5429,21 +5429,7 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 				}
 			}
 			if tc.failWrite != "" {
-				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-					SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-						if tc.failWrite == "scale" && sub == "scale" && obj.GetName() == firstWorkload.ScalingGroup() {
-							return errors.New("scale conflict")
-						}
-						return cl.SubResource(sub).Update(ctx, obj, opts...)
-					},
-					Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-						if req, ok := obj.(*lpxv1alpha1.LPUPipelineRequest); ok && req.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name == firstWorkload.ScalingGroup() {
-							require.Equal(t, "delete", tc.failWrite, "failed capacity reduction must prevent deletion")
-							return errors.New("delete conflict")
-						}
-						return cl.Delete(ctx, obj, opts...)
-					},
-				})
+				r.Client = failLPXGroupWrite(t, r.Client.(client.WithWatch), firstWorkload.ScalingGroup(), tc.failWrite)
 			}
 			_, err = r.Reconcile(t.Context(), key)
 			if tc.failWrite != "" {
@@ -6194,4 +6180,23 @@ func lpxTestWorkloadByName(t *testing.T, workloads []*lpx.Workload, name string)
 
 func lpxTestAgentCliqueName(workload *lpx.Workload, model int, replica int32) string {
 	return workload.RequestSpec(model, replica).NodeLocal.AgentPodCliqueRef.Name
+}
+
+func failLPXGroupWrite(t *testing.T, base client.WithWatch, group, write string) client.Client {
+	t.Helper()
+	return interceptor.NewClient(base, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if write == "scale" && sub == "scale" && obj.GetName() == group {
+				return errors.New("scale conflict")
+			}
+			return cl.SubResource(sub).Update(ctx, obj, opts...)
+		},
+		Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if req, ok := obj.(*lpxv1alpha1.LPUPipelineRequest); ok && req.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name == group {
+				require.Equal(t, "delete", write, "failed capacity reduction must prevent deletion")
+				return errors.New("delete conflict")
+			}
+			return cl.Delete(ctx, obj, opts...)
+		},
+	})
 }
