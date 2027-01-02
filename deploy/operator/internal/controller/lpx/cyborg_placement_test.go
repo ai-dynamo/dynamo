@@ -610,6 +610,16 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			want:     []string{"0 a 0/0", "1 b 0/1", "2 c 0/2"}, wantCapacity: 3,
 		},
 		{
+			name:     "the surviving labels establish width two",
+			replicas: 2, capacity: 4, templateDigest: "later", nodes: nodes("a", "b"),
+			pods: []*corev1.Pod{placed(0, "a", 0), placed(1, "a", 1), placed(2, "b", 0), gated(3, placement)},
+			want: []string{"0 a 0/0", "1 a 1/1", "2 b 0/2", "3 b 1/3"}, wantCapacity: 4,
+		}, {
+			name:     "skip full rank zero for either possible width",
+			replicas: 2, capacity: 4, templateDigest: "later", nodes: nodes("c", "d"),
+			pods: []*corev1.Pod{placed(6, "c", 0), placed(8, "c", 2), placed(12, "d", 0), gated(1, placement)},
+			want: []string{"1 c 1/1", "6 c 0/6", "8 c 2/8", "12 d 0/12"}, wantCapacity: 4,
+		}, {
 			name:     "the old width must exceed the highest surviving rank",
 			replicas: 1, capacity: 4, templateDigest: "later", nodes: nodes("a", "b"),
 			pods: []*corev1.Pod{placed(0, "a", 0), gated(1, placement), placed(2, "b", 0), placed(3, "b", 1)},

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -542,9 +543,14 @@ func (r *graphReconciler) placeCyborgPods(
 		open[fabricPod] = replicas
 	}
 	ranks, indexes := make(map[string]map[int]bool), make(map[int]bool)
-	maxRank := 0
+	maxRank, stride := 0, 0
 	hold := func(fabricPod string, rank, index int) {
 		maxRank = max(maxRank, rank)
+		if retiring && index > rank {
+			for delta := index - rank; delta != 0; {
+				stride, delta = delta, stride%delta
+			}
+		}
 		if ranks[fabricPod] == nil {
 			ranks[fabricPod] = make(map[int]bool)
 		}
@@ -674,6 +680,10 @@ func (r *graphReconciler) placeCyborgPods(
 		}
 	}
 
+	width := int(replicas)
+	if retiring {
+		width = retiringRankLimit(stride, maxRank)
+	}
 	for _, pod := range unplaced {
 		switch {
 		// Kubernetes accepts a gate only at Pod creation, and a node selector only on a
@@ -698,39 +708,36 @@ func (r *graphReconciler) placeCyborgPods(
 		// each Pod a position from its index alone, in whatever order the Pods appear.
 		// Grove's scale-in removes a Pod that finds no open position.
 		podIndex := number(pod, grovecommon.LabelPodCliquePodIndex)
+		fabricPod, rank, index := "", 0, 0
 		if retiring {
-			// Every possible old width exceeds each observed rank. At a lower
-			// index the rank is the index itself for every such width.
-			podIndex = 0
-			for indexes[podIndex] {
-				podIndex++
-			}
-			if podIndex > maxRank || podIndex >= int(replicas) {
+			fabricPod, rank, index = retiringPosition(fabricPods, ranks, indexes, width, stride, int(replicas))
+			if fabricPod == "" {
 				continue
 			}
-		}
-		candidates := fabricPods
-		if block := podIndex / max(int(replicas), 1); block < len(fabricPods) {
-			candidates = append([]string{fabricPods[block]}, fabricPods...)
-		}
-		candidate := slices.IndexFunc(candidates, func(fabricPod string) bool { return open[fabricPod] > 0 && (!retiring || !ranks[fabricPod][podIndex]) })
-		if candidate < 0 {
-			continue
-		}
-		fabricPod := candidates[candidate]
+		} else {
+			candidates := fabricPods
+			if block := podIndex / max(int(replicas), 1); block < len(fabricPods) {
+				candidates = append([]string{fabricPods[block]}, fabricPods...)
+			}
+			candidate := slices.IndexFunc(candidates, func(fabricPod string) bool { return open[fabricPod] > 0 })
+			if candidate < 0 {
+				continue
+			}
+			fabricPod = candidates[candidate]
 
-		// The Pod takes the rank and the replica index of its Grove index when they
-		// are free, and otherwise the lowest free rank and the lowest free replica
-		// index of that rank. A replacement Pod thus takes the rank that was lost.
-		rank := podIndex % int(replicas)
-		for candidate := 0; ranks[fabricPod][rank]; candidate++ {
-			rank = candidate
-		}
-		index := podIndex
-		for candidate := rank; indexes[index] || index%int(replicas) != rank; candidate += int(replicas) {
-			index = candidate
-		}
+			// The Pod takes the rank and the replica index of its Grove index when they
+			// are free, and otherwise the lowest free rank and the lowest free replica
+			// index of that rank. A replacement Pod thus takes the rank that was lost.
+			rank = podIndex % int(replicas)
+			for candidate := 0; ranks[fabricPod][rank]; candidate++ {
+				rank = candidate
+			}
+			index = podIndex
+			for candidate := rank; indexes[index] || index%int(replicas) != rank; candidate += int(replicas) {
+				index = candidate
+			}
 
+		}
 		// A Pod with a version conflict can have a position from an earlier pass, which
 		// this pass does not know. A missing Pod holds nothing. Each other refusal keeps
 		// the position in this pass, and the pins of the other Pods continue.
@@ -809,4 +816,46 @@ func (r *graphReconciler) pinCyborgPod(ctx context.Context, pod *corev1.Pod, fab
 	}
 	log.FromContext(ctx).Info("Placed Cyborg Pod in fabric pod", "pod", pod.Name, "fabricPod", fabricPod, "rank", rank, "replicaIndex", index)
 	return nil
+}
+
+// Every possible old width divides the common stride of index minus rank,
+// and exceeds every occupied rank. With no nonzero difference only the
+// first block of ranks is known.
+func retiringRankLimit(stride, highest int) int {
+	if stride == 0 {
+		return highest + 1
+	}
+	if stride <= highest || stride > math.MaxInt32 {
+		return 0
+	}
+	smallest := stride
+	for d := 1; d <= stride/d; d++ {
+		if stride%d == 0 {
+			if d > highest {
+				return d
+			}
+			if stride/d > highest {
+				smallest = stride / d
+			}
+		}
+	}
+	return smallest
+}
+
+func retiringPosition(fabrics []string, ranks map[string]map[int]bool, indexes map[int]bool, width, stride, total int) (string, int, int) {
+	for rank := 0; rank < width && rank < total; rank++ {
+		index := rank
+		for indexes[index] && stride > 0 {
+			index += stride
+		}
+		if index >= total || indexes[index] {
+			continue
+		}
+		for _, fabric := range fabrics {
+			if !ranks[fabric][rank] {
+				return fabric, rank, index
+			}
+		}
+	}
+	return "", 0, 0
 }
