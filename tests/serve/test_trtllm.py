@@ -17,6 +17,7 @@ from tests.serve.common import (
     run_serve_deployment,
 )
 from tests.serve.conftest import (
+    HF_INPAINT_IMG_URL,
     MULTIMODAL_VIDEO_EXPECTED,
     MULTIMODAL_VIDEO_H264_URL,
     MULTIMODAL_VIDEO_H265_URL,
@@ -326,7 +327,8 @@ trtllm_configs = {
         frontend_port=DefaultPort.FRONTEND.value,
         timeout=900,
         delayed_start=60,
-        request_payloads=[multimodal_payload_default()],
+        request_payloads=[multimodal_payload_default(HF_INPAINT_IMG_URL)],
+        env={"DYN_MM_ALLOW_INTERNAL": "1"},
     ),
     "aggregated_multimodal_router": TRTLLMConfig(
         name="aggregated_multimodal_router",
@@ -429,11 +431,13 @@ trtllm_configs = {
         delayed_start=120,
         request_payloads=[
             multimodal_payload_default(
+                HF_INPAINT_IMG_URL,
                 text="Describe what you see in this image.",
                 expected_response=["mountain", "rock", "trees", "road"],
             )
         ],
         env={
+            "DYN_MM_ALLOW_INTERNAL": "1",
             "PREFILL_CUDA_VISIBLE_DEVICES": "0",
             "DECODE_CUDA_VISIBLE_DEVICES": "0",
             "ENCODE_CUDA_VISIBLE_DEVICES": "0",
@@ -458,11 +462,13 @@ trtllm_configs = {
         health_check_workers=True,
         request_payloads=[
             multimodal_payload_default(
+                HF_INPAINT_IMG_URL,
                 text="Describe what you see in this image.",
                 expected_response=["mountain", "rock", "trees", "road"],
             )
         ],
         env={
+            "DYN_MM_ALLOW_INTERNAL": "1",
             "PREFILL_CUDA_VISIBLE_DEVICES": "0",
             "DECODE_CUDA_VISIBLE_DEVICES": "0",
             # Make worker /health readiness depend on a successful one-token
@@ -488,11 +494,13 @@ trtllm_configs = {
         delayed_start=120,
         request_payloads=[
             multimodal_payload_default(
+                HF_INPAINT_IMG_URL,
                 text="Describe what you see in this image.",
                 expected_response=["mountain", "rock", "trees", "road"],
             )
         ],
         env={
+            "DYN_MM_ALLOW_INTERNAL": "1",
             "ENCODE_CUDA_VISIBLE_DEVICES": "0",
         },
     ),
@@ -542,6 +550,7 @@ trtllm_configs = {
             )
         ],
         env={
+            "TEST_IMAGE_URL": HF_INPAINT_IMG_URL,
             "ENCODE_CUDA_VISIBLE_DEVICES": "0",
             "PD_CUDA_VISIBLE_DEVICES": "1",
         },
@@ -701,6 +710,7 @@ trtllm_configs = {
         delayed_start=60,
         request_payloads=[
             multimodal_payload_default(
+                HF_INPAINT_IMG_URL,
                 text="Describe what you see in this image.",
                 expected_response=["mountain", "rock", "trees", "road"],
             ),
@@ -708,6 +718,7 @@ trtllm_configs = {
         ],
         env={
             "AGG_ENGINE_ARGS": "/workspace/examples/backends/trtllm/engine_configs/qwen3-vl-2b-instruct/agg.yaml",
+            "DYN_MM_ALLOW_INTERNAL": "1",
             "DYN_TRTLLM_FRONTEND_DECODING": "true",
         },
     ),
@@ -744,7 +755,17 @@ trtllm_configs = {
 @pytest.fixture(params=params_with_model_mark(trtllm_configs))
 def trtllm_config_test(request):
     """Fixture that provides different trtllm test configurations"""
-    return trtllm_configs[request.param]
+    config = trtllm_configs[request.param]
+    if (config.env or {}).get("TEST_IMAGE_URL") == HF_INPAINT_IMG_URL or any(
+        part.get("image_url", {}).get("url") == HF_INPAINT_IMG_URL
+        for payload in config.request_payloads
+        for message in payload.body.get("messages", ())
+        for part in (
+            message["content"] if isinstance(message.get("content"), list) else ()
+        )
+    ):
+        request.getfixturevalue("require_inpaint_image")
+    return config
 
 
 @pytest.mark.trtllm
