@@ -17,6 +17,7 @@ spec:
     plural: dynamopoolrelays
     shortNames:
       - dprelay
+      - dpr
     singular: dynamopoolrelay
   scope: Namespaced
   versions:
