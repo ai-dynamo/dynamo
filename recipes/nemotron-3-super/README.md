@@ -5,25 +5,26 @@ SPDX-License-Identifier: Apache-2.0
 
 # Nemotron-3-Super Recipes
 
-Recipes for **nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4** (B200) and **nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8** (H200) — a ~120B hybrid Mamba/Attention/MoE model (~12B active).
+Recipes for **nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4** (B200 and GB300) and **nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8** (H200) — a ~120B hybrid Mamba/Attention/MoE model (~12B active).
 
-We ship Dynamo + vLLM deployment profiles across two GPU SKUs and two serving modes.
+Choose chat or agentic on B200, H200 or GB300. Both [GB300 profiles](#gb300-deployment) run on two ARM64 nodes with four GPUs each.
 
 ## Configurations
 
-|                          | B200 chat                    | H200 chat                     | B200 agentic                 | H200 agentic                 |
-|--------------------------|------------------------------|-------------------------------|------------------------------|------------------------------|
-| **GPU** (per worker)     | 4× B200                      | 4× H200                       | 4× B200                      | 4× H200                      |
-| **Mode**                 | aggregated                   | aggregated                    | aggregated                   | aggregated                   |
-| **Framework**            | vLLM 0.21.0                  | vLLM 0.21.0                   | vLLM 0.21.0                  | vLLM 0.21.0                  |
-| **Precision**            | NVFP4 + FP8 KV               | FP8 + FP8 KV                  | NVFP4 + FP8 KV               | FP8 + FP8 KV                 |
-| **Parallelism**          | TP4 + EP                     | TP4 + EP                      | TP4 + EP                     | TP4 + EP                     |
-| **MoE backend**          | FLASHINFER_TRTLLM            | FLASHINFER_CUTLASS (default)  | FLASHINFER_TRTLLM            | FLASHINFER_CUTLASS (default) |
-| **Attention backend**    | FLASH_ATTN                   | FLASH_ATTN (default)          | FLASH_ATTN                   | FLASH_ATTN (default)         |
-| **AllReduce backend**    | FlashInfer TRTLLM            | FlashInfer TRTLLM (default)   | FlashInfer TRTLLM            | FlashInfer TRTLLM (default)  |
-| **All2All backend**      | DeepEP high-throughput       | FlashInfer NVLink one-sided   | DeepEP low-latency           | DeepEP high-throughput       |
-| **Routing**              | KV-aware                     | KV-aware                      | KV-aware                     | KV-aware                     |
-| **Speculative decoding** | MTP (DL=3)                   | MTP (DL=3)                    | MTP (DL=3)                   | MTP (DL=3)                   |
+|                          | B200 chat                    | H200 chat                     | B200 agentic                 | H200 agentic                 | GB300 agentic                     | GB300 chat                            |
+|--------------------------|------------------------------|-------------------------------|------------------------------|------------------------------|-----------------------------------|---------------------------------------|
+| **GPU** (per worker)     | 4× B200                      | 4× H200                       | 4× B200                      | 4× H200                      | 4× GB300                          | 4× GB300                              |
+| **Mode**                 | aggregated                   | aggregated                    | aggregated                   | aggregated                   | aggregated                        | aggregated                            |
+| **Framework**            | vLLM 0.21.0                  | vLLM 0.21.0                   | vLLM 0.21.0                  | vLLM 0.21.0                  | vLLM 0.35.0                       | vLLM 0.35.0                           |
+| **Precision**            | NVFP4 + FP8 KV               | FP8 + FP8 KV                  | NVFP4 + FP8 KV               | FP8 + FP8 KV                 | NVFP4 + FP8 KV                    | NVFP4 + FP8 KV                        |
+| **Context (tokens)**     | 131,072                      | 131,072                       | 131,072                      | 131,072                      | 262,144                           | 262,144                               |
+| **Parallelism**          | TP4 + EP                     | TP4 + EP                      | TP4 + EP                     | TP4 + EP                     | TP4 + EP                          | TP4 + EP                              |
+| **MoE backend**          | FLASHINFER_TRTLLM            | FLASHINFER_CUTLASS (default)  | FLASHINFER_TRTLLM            | FLASHINFER_CUTLASS (default) | FLASHINFER_TRTLLM                 | FLASHINFER_TRTLLM                     |
+| **Attention backend**    | FLASH_ATTN                   | FLASH_ATTN (default)          | FLASH_ATTN                   | FLASH_ATTN (default)         | FlashInfer TRT-LLM                | FlashInfer TRT-LLM                    |
+| **AllReduce backend**    | FlashInfer TRTLLM            | FlashInfer TRTLLM (default)   | FlashInfer TRTLLM            | FlashInfer TRTLLM (default)  | FlashInfer TRT-LLM                | FlashInfer TRT-LLM                    |
+| **All2All backend**      | DeepEP high-throughput       | FlashInfer NVLink one-sided   | DeepEP low-latency           | DeepEP high-throughput       | DeepEP low-latency (configured)   | DeepEP high-throughput (configured)   |
+| **Routing**              | KV-aware                     | KV-aware                      | KV-aware                     | KV-aware                     | KV-aware (worker events)          | KV-aware (worker events)              |
+| **Speculative decoding** | MTP (DL=3)                   | MTP (DL=3)                    | MTP (DL=3)                   | MTP (DL=3)                   | BF16 MTPv2 (DL=3)                 | BF16 MTPv2 (DL=3)                     |
 
 ## Supported features
 
@@ -32,7 +33,55 @@ We ship Dynamo + vLLM deployment profiles across two GPU SKUs and two serving mo
 - Tool calling
 - Function calling with JSON arguments
 
-## Prerequisites
+## GB300 Deployment
+
+The [chat](vllm/agg-gb300-chat/deploy.yaml) and [agentic](vllm/agg-gb300-agentic/deploy.yaml) deployments run Dynamo 1.8.0 with vLLM 0.35.0. Each of the two workers uses tensor parallelism across four GPUs (TP4) and expert parallelism. Chat requests `deepep_high_throughput` for all-to-all communication and agentic requests `deepep_low_latency`. With one data-parallel rank per worker, the engine can use a local path. These runs do not establish a DeepEP speedup. The NVFP4 target verifies up to three speculative tokens from the separate [BF16 MTPv2 head](https://huggingface.co/nvidia/Nemotron-3-Super-120B-A12B-BF16-MTPv2). Workers use FP8 KV cache and a 262,144-token context.
+
+Each GB300 worker caches prefixes locally and publishes attention KV events over ZeroMQ. The frontend consumes events from both workers with `DYN_ROUTER_MODE=kv` and `DYN_ROUTER_USE_KV_EVENTS=true` to route requests by prefix overlap and load.
+
+### Prerequisites
+
+- Install the Dynamo Kubernetes Platform with the `nvidia.com/v1beta1` DynamoGraphDeployment (DGD) API.
+- Reserve two ARM64 nodes labeled `nvidia.com/gpu.product=NVIDIA-GB300`. Each worker needs four free NVLink-connected GPUs, 24 CPU cores and 256 GiB of host memory including 16 GiB of shared memory. The operator manages `/dev/shm`.
+- Allow 8 cores and 8 GiB for the frontend, plus 12 cores and 24 GiB on the same host for AIPerf. The download Job requests 4 cores and 8 GiB. All components tolerate the `nvidia.com/gpu` and `kubernetes.io/arch` NoSchedule taints.
+- Provide access to the image registries, PyPI, Debian package repositories and the two public Hugging Face repositories. No token is required. Install Bash, Python 3, kubectl 1.30 or later, curl, gzip and Git LFS locally.
+
+### Deployment and Smoke Test
+
+Run these commands from the repository root. Start in a dedicated namespace. If your cluster uses KAI, also run `kubectl label namespace "$NAMESPACE" kai.scheduler/enabled=true` before creating pods.
+
+```bash
+export NAMESPACE=nemotron-super-gb300
+export BASE=recipes/nemotron-3-super
+kubectl create namespace "$NAMESPACE"
+```
+
+Set `storageClassName` in [model-cache.yaml](model-cache/model-cache.yaml) to a class supporting a 200 GiB ReadWriteMany volume across both nodes. The [download Job](model-cache/model-download-gb300.yaml) verifies both pinned snapshots, records their offline references and isolates them under `gb300-mtpv2/` on the `model-cache` claim. Reuse this directory on subsequent deployments.
+
+```bash
+kubectl apply -n "$NAMESPACE" -f "$BASE/model-cache/model-cache.yaml"
+bash "$BASE/gb300.sh" download
+```
+
+Deploy one workload at a time. If you are switching workloads, wait for the running benchmark Job to finish. Set `PREVIOUS_PROFILE` to the workload that is still deployed and delete only its DGD. Keep the populated `model-cache` claim. Skip this step on the first deployment.
+
+```bash
+PREVIOUS_PROFILE=agentic  # Use chat if the chat DGD is running.
+kubectl delete -n "$NAMESPACE" "dgd/nemotron-3-super-gb300-$PREVIOUS_PROFILE" --cascade=foreground --wait=true --timeout=15m
+```
+
+Set `PROFILE` to the workload to deploy, either `chat` or `agentic`.
+
+```bash
+export PROFILE=chat
+kubectl apply -n "$NAMESPACE" -f "$BASE/vllm/agg-gb300-$PROFILE/deploy.yaml"
+kubectl wait -n "$NAMESPACE" --for=condition=Ready "dgd/nemotron-3-super-gb300-$PROFILE" --timeout=110m
+bash "$BASE/gb300.sh" smoke "$PROFILE"
+```
+
+The smoke test forwards the operator's frontend Service to a free local port, waits up to 600 seconds for the expected model ID in `/v1/models` and requests a chat completion. Confirm the response contains an answer before running the [selected replay](perf/README.md#gb300-replays). Allow time for cold compilation and graph capture on both workers. The deployment disables the vLLM Omni Quack FP8 override to avoid tuning each new prompt shape during requests.
+
+## B200 and H200 Prerequisites
 
 1. **Dynamo Platform installed** on the target cluster (DGD CRDs registered with `nvidia.com/v1beta1` served).
 2. **Namespace labeled for KAI**:
@@ -49,7 +98,7 @@ We ship Dynamo + vLLM deployment profiles across two GPU SKUs and two serving mo
      -n ${NAMESPACE}
    ```
 
-## Quick Start
+## B200 and H200 Quick Start
 
 ### 1. Create storage
 
@@ -118,6 +167,10 @@ See [`perf/README.md`](perf/README.md) for the full benchmark workflow — stagi
 | Agentic (15% subset) | B200 | 2                    | 192         | 63.16             | 1388.4                  |
 | Chat (15% subset)    | H200 | 2                    | 64          | 56.07             | 404.6                   |
 | Agentic (15% subset) | H200 | 2                    | 128         | 62.94             | 851.0                   |
+| Agentic (15% subset) | GB300 | 2                   | 192         | 70.72             | 1743.35                 |
+| Chat (15% subset)    | GB300 | 2                   | 128         | 60.39             | 901.12                  |
+
+Agentic at concurrency 192 recorded 256.67 ms median time to first token across 3,411 successful requests, with 130 context rejections. Chat at concurrency 128 recorded 308.78 ms median time to first token across 1,767 successful requests, with 38 context rejections. See [GB300 benchmark details](perf/README.md#gb300-replays) for measurement conditions and error counts.
 
 ## Spec-dec toggle (B200)
 
@@ -134,16 +187,22 @@ To turn MTP off, remove the `- --speculative-config=$(SPECULATIVE_CONFIG)` line 
 ```text
 recipes/nemotron-3-super/
   README.md
+  gb300.sh                    # GB300 download, smoke test and replay
   model-cache/
     model-cache.yaml          # PVC (RWX, 200Gi on storageClass vast)
     model-download.yaml       # Job: hf download NVFP4 checkpoint (B200)
     model-download-fp8.yaml   # Job: hf download FP8 checkpoint (H200)
+    model-download-gb300.yaml  # NVFP4 target and BF16 MTPv2 head
   vllm/
+    agg-gb300-agentic/deploy.yaml  # Agentic TP4 workers and benchmark Service
+    agg-gb300-chat/deploy.yaml     # Chat TP4 workers and benchmark Service
     agg-b200-chat/deploy.yaml      # DGD: B200×4, NVFP4, DeepEP high-throughput
     agg-b200-agentic/deploy.yaml   # DGD: B200×4, NVFP4, DeepEP low-latency
     agg-h200-chat/deploy.yaml      # DGD: H200×4, FP8, FlashInfer NVLink one-sided, MTP spec-dec
     agg-h200-agentic/deploy.yaml   # DGD: H200×4, FP8, DeepEP high-throughput, MTP spec-dec
   perf/
     README.md                 # benchmark workflow
-    perf.yaml                 # AIPerf trace-replay Job
+    perf.yaml                 # B200 and H200 replay
+    gb300-agentic.yaml        # GB300 agentic replay
+    gb300-chat.yaml           # GB300 chat replay
 ```

@@ -9,7 +9,7 @@ import { RecipeStyles } from "@/components/RecipeStyles";
 
 <RecipeStyles />
 
-Each target below is a validated aggregated vLLM deployment of Nemotron-3-Super — NVIDIA's ~120B hybrid Mamba/Attention/MoE model (~12B active) — with MTP speculative decoding (DL=3) and KV-aware routing; the B200 agentic target measured 1388.4 system output tok/s per GPU on its trace. B200 serves the NVFP4 checkpoint, H200 the FP8 checkpoint. Pick your GPU and workload; every command on this page updates to match.
+Serve Nemotron 3 Super with NVIDIA Dynamo and two aggregated vLLM workers. Each worker uses four GPUs with tensor parallelism (TP4), expert parallelism (EP) and multi-token prediction (MTP). Choose chat or agentic on B200, H200 or GB300. GB300 uses the NVFP4 target with a separate BF16 MTPv2 head and a 262,144-token context.
 
 <div className="dynamo-target-picker">
 <p className="dynamo-target-picker-title">Choose your deployment target</p>
@@ -19,6 +19,8 @@ Each target below is a validated aggregated vLLM deployment of Nemotron-3-Super 
 <label htmlFor="recipe-sku-h200">H200</label>
 <input type="radio" id="recipe-sku-b200" name="recipe-sku" value="b200" defaultChecked />
 <label htmlFor="recipe-sku-b200">B200 <span className="dynamo-target-picker-hint">Recommended</span></label>
+<input type="radio" id="recipe-sku-gb300" name="recipe-sku" value="gb300" />
+<label htmlFor="recipe-sku-gb300">GB300</label>
 </div>
 <div className="dynamo-target-picker-row">
 <span className="dynamo-target-picker-dim">Workload</span>
@@ -59,7 +61,25 @@ Each target below is a validated aggregated vLLM deployment of Nemotron-3-Super 
 <span><b>Spec decode</b> MTP, DL=3</span>
 <span><b>Workload</b> Agentic 64K/400, 90% KV reuse</span>
 </div>
+<div className="dynamo-target-picker-summary" data-sku="gb300" data-usecase="chat">
+<span><b>Checkpoint</b> nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4</span>
+<span><b>Precision</b> NVFP4 + FP8 KV cache</span>
+<span><b>GPUs</b> 4x GB300 per worker, TP4 + EP (2 replicas)</span>
+<span><b>Runtime</b> Dynamo 1.8.0, vLLM 0.35.0</span>
+<span><b>Spec decode</b> Separate BF16 MTPv2 head, 3 speculative tokens, normal acceptance</span>
+<span><b>Workload</b> Chat 8K/1K, 70% KV reuse target, 262,144-token context</span>
 </div>
+<div className="dynamo-target-picker-summary" data-sku="gb300" data-usecase="agentic">
+<span><b>Checkpoint</b> nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4</span>
+<span><b>Precision</b> NVFP4 + FP8 KV cache</span>
+<span><b>GPUs</b> 4x GB300 per worker, TP4 + EP (2 replicas)</span>
+<span><b>Runtime</b> Dynamo 1.8.0, vLLM 0.35.0</span>
+<span><b>Spec decode</b> Separate BF16 MTPv2 head, 3 speculative tokens, normal acceptance</span>
+<span><b>Workload</b> Agentic 64K/400, 90% KV reuse target, 262,144-token context</span>
+</div>
+</div>
+
+<div data-sku="b200 h200">
 
 ## Prerequisites
 
@@ -235,7 +255,7 @@ curl http://localhost:8000/v1/chat/completions \
 
 ## Benchmark
 
-A single AIPerf trace-replay Job ([`perf/perf.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-super/perf/perf.yaml)) covers every target — only `ENDPOINT`, `TRACE_FILE`, `TARGET_MODEL`, and `CONCURRENCY` change in its env block (`TARGET_MODEL` is the NVFP4 id for B200, FP8 for H200). First stage the bundled traces from [`recipes/nemotron-3-super/perf/traces/`](https://github.com/ai-dynamo/dynamo/tree/main/recipes/nemotron-3-super/perf/traces) onto the `model-cache` PVC:
+B200 and H200 share the [AIPerf trace-replay Job](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-super/perf/perf.yaml). Set `ENDPOINT`, `TRACE_FILE`, `TARGET_MODEL` and `CONCURRENCY` for the selected target. First stage the [bundled traces](https://github.com/ai-dynamo/dynamo/tree/main/recipes/nemotron-3-super/perf/traces) on the `model-cache` PVC.
 
 ```bash
 kubectl run pvc-helper -n ${NAMESPACE} \
@@ -361,18 +381,190 @@ Measured results below replay the **15% trace subsets** (`*_short_15perc.jsonl`)
 </table>
 </div>
 
+</div>
+
+<div data-sku="gb300">
+
+## GB300 Prerequisites
+
+- Install the [Dynamo Kubernetes Platform](../../kubernetes/getting-started/quickstart.mdx) with the operator serving `nvidia.com/v1beta1` DynamoGraphDeployments (DGDs).
+- Use two ARM64 nodes labeled `nvidia.com/gpu.product=NVIDIA-GB300`. Each node needs four free NVLink-connected GPUs, 24 CPU cores and 256 GiB of host memory for one worker, including 16 GiB of shared memory. The pods tolerate GPU and ARM64 `NoSchedule` taints.
+- Reserve 8 cores and 8 GiB for the frontend. On the same node, the benchmark Job requests 12 cores and 24 GiB, with limits of 32 cores and 96 GiB. The download Job needs 4 cores and 8 GiB.
+- Allow workers to run as UID 0. Provide access to NVIDIA NGC, Docker Hub, PyPI, Hugging Face and Debian package repositories. The public checkpoints require no token.
+- Run the commands from the repository root in one shell with Bash, `kubectl` 1.30 or later, Git LFS, Python 3, `curl` and `gzip`.
+
+## Deploy on GB300
+
+Create a dedicated namespace to keep the pinned checkpoints separate from the B200 and H200 caches.
+
+```bash
+export NAMESPACE=nemotron-super-gb300
+export BASE=recipes/nemotron-3-super
+kubectl create namespace "$NAMESPACE"
+```
+
+If your cluster uses KAI, label the namespace before creating pods.
+
+```bash
+kubectl label namespace "$NAMESPACE" kai.scheduler/enabled=true
+```
+
+In `$BASE/model-cache/model-cache.yaml`, set `storageClassName` to a class that supports a 200 GiB ReadWriteMany volume across both nodes. The download Job stages the pinned NVFP4 model, the BF16 MTPv2 head and their Hugging Face cache metadata for offline serving. Wait for the helper to report success before deploying.
+
+```bash
+kubectl apply -n "$NAMESPACE" -f "$BASE/model-cache/model-cache.yaml"
+bash "$BASE/gb300.sh" download
+```
+
+Each GB300 worker caches prefixes locally and publishes attention KV events over ZeroMQ. The frontend consumes events from both workers with `DYN_ROUTER_MODE=kv` and `DYN_ROUTER_USE_KV_EVENTS=true` to route requests by prefix overlap and load.
+
+If you are switching workloads, wait for the previous benchmark Job to finish, then delete only the previous DGD. Keep the populated `model-cache` claim. Skip this step on the first deployment.
+
+<div data-usecase="chat">
+
+```bash
+kubectl delete -n "$NAMESPACE" dgd/nemotron-3-super-gb300-agentic --cascade=foreground --wait=true --timeout=15m
+```
+
+</div>
+
+<div data-usecase="agentic">
+
+```bash
+kubectl delete -n "$NAMESPACE" dgd/nemotron-3-super-gb300-chat --cascade=foreground --wait=true --timeout=15m
+```
+
+</div>
+
+Start the frontend and both workers. Allow up to 110 minutes for readiness, including image pulls, compilation and CUDA graph capture.
+
+<div data-usecase="chat">
+
+```bash
+kubectl apply -n "$NAMESPACE" -f "$BASE/vllm/agg-gb300-chat/deploy.yaml"
+kubectl wait -n "$NAMESPACE" --for=condition=Ready dgd/nemotron-3-super-gb300-chat --timeout=110m
+```
+
+</div>
+
+<div data-usecase="agentic">
+
+```bash
+kubectl apply -n "$NAMESPACE" -f "$BASE/vllm/agg-gb300-agentic/deploy.yaml"
+kubectl wait -n "$NAMESPACE" --for=condition=Ready dgd/nemotron-3-super-gb300-agentic --timeout=110m
+```
+
+</div>
+
+## GB300 Smoke Test
+
+The helper forwards the frontend Service to a free local port, waits up to 600 seconds for the expected model ID in `/v1/models` and requests a chat completion. Verify that the request returns a completion before benchmarking.
+
+<div data-usecase="chat">
+
+```bash
+bash "$BASE/gb300.sh" smoke chat
+```
+
+</div>
+
+<div data-usecase="agentic">
+
+```bash
+bash "$BASE/gb300.sh" smoke agentic
+```
+
+</div>
+
+## GB300 Benchmark
+
+Fetch the 15% trace for the selected workload. The helper verifies its checksum, stores the compressed trace in a ConfigMap and creates a uniquely named AIPerf Job. It waits up to 600 seconds for pod readiness, follows the logs until the benchmark finishes, then waits up to 600 seconds for the Job to report `Complete` or `Failed`. The helper exits with an error on failure or timeout.
+
+<div data-usecase="chat">
+
+```bash
+git lfs pull --include="$BASE/perf/traces/8k_1k_70kv_chat_new_noschedule_short_15perc.jsonl"
+bash "$BASE/gb300.sh" benchmark chat
+```
+
+</div>
+
+<div data-usecase="agentic">
+
+```bash
+git lfs pull --include="$BASE/perf/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl"
+bash "$BASE/gb300.sh" benchmark agentic
+```
+
+</div>
+
+AIPerf 0.12.0 runs two warm-up bursts of five requests each at concurrency one, then replays the full trace. Chat sends 1,805 requests at concurrency 128. Agentic sends 3,541 requests at concurrency 192. The HTTP connection limit is 1,024 per pool. The Job writes measured results to `gb300-mtpv2/perf/<job-name>/full/` on the `model-cache` claim, so they remain available after the benchmark pod exits.
+
+For an independent repeat, remove only this DGD after the Job finishes. Repeat the deployment and readiness commands, smoke test and benchmark with fresh workers and frontend. Keep the model cache.
+
+<div data-usecase="chat">
+
+```bash
+kubectl delete -n "$NAMESPACE" dgd/nemotron-3-super-gb300-chat --cascade=foreground --wait=true --timeout=15m
+```
+
+</div>
+
+<div data-usecase="agentic">
+
+```bash
+kubectl delete -n "$NAMESPACE" dgd/nemotron-3-super-gb300-agentic --cascade=foreground --wait=true --timeout=15m
+```
+
+</div>
+
+## GB300 Expected Performance
+
+Both profiles target median time to first token (TTFT) below 5,000 ms and median AIPerf generation throughput of at least 50 tok/s/user on successful requests. Output throughput includes reasoning tokens.
+
+<div data-usecase="agentic">
+
+The agentic replay met both targets.
+
+| Concurrency | TTFT p50 | Gen tok/s/user p50 | Output tok/s | Output tok/s/GPU |
+|---:|---:|---:|---:|---:|
+| 192 | 256.67 ms | 70.72 | 13,946.83 | 1,743.35 |
+
+Of the 3,541 requests, 3,411 succeeded and 130 exceeded the 262,144-token context limit. There were no other errors. The frontend handled a median of 192 requests in flight during steady state.
+
+</div>
+
+<div data-usecase="chat">
+
+The chat replay met both targets.
+
+| Concurrency | TTFT p50 | Gen tok/s/user p50 | Output tok/s | Output tok/s/GPU |
+|---:|---:|---:|---:|---:|
+| 128 | 308.78 ms | 60.39 | 7,208.95 | 901.12 |
+
+Of the 1,805 requests, 1,767 succeeded and 38 exceeded the 262,144-token context limit. There were no other errors. The frontend handled a median of 128 requests in flight during steady state.
+
+</div>
+
+The benchmark used per-node copies of the pinned snapshots and persistent compiler caches. The portable deployment uses shared storage for checkpoints and pod-local compiler caches, which can change startup time.
+
+</div>
+
 ## Compare All Targets
 
-All four targets run aggregated vLLM 0.21.0 (runtime image `vllm-runtime:1.3.0-nemotron-super-dev.1`) with two TP4 + EP worker replicas, MTP speculative decoding (DL=3), and KV-aware routing. They differ in checkpoint, kernel backends, and the trace they are benchmarked against:
+All six targets use two TP4 workers, three speculative tokens and the KV router. B200 and H200 run vLLM 0.21.0 on `vllm-runtime:1.3.0-nemotron-super-dev.1`. GB300 runs vLLM 0.35.0 on `vllm-runtime:1.8.0`.
 
-| | B200 chat | H200 chat | B200 agentic | H200 agentic |
-|---|---|---|---|---|
-| **GPUs** | 8x B200 (2x TP4) | 8x H200 (2x TP4) | 8x B200 (2x TP4) | 8x H200 (2x TP4) |
-| **Precision** | NVFP4 + FP8 KV | FP8 + FP8 KV | NVFP4 + FP8 KV | FP8 + FP8 KV |
-| **MoE backend** | FLASHINFER_TRTLLM | FLASHINFER_CUTLASS | FLASHINFER_TRTLLM | FLASHINFER_CUTLASS |
-| **Attention backend** | FLASH_ATTN | FLASH_ATTN | FLASH_ATTN | FLASH_ATTN |
-| **All2All backend** | DeepEP high-throughput | FlashInfer NVLink one-sided | DeepEP low-latency | DeepEP high-throughput |
-| **Workload** | Chat trace | Chat trace | Agentic trace | Agentic trace |
+| | B200 chat | H200 chat | B200 agentic | H200 agentic | GB300 agentic | GB300 chat |
+|---|---|---|---|---|---|---|
+| **GPUs** | 8x B200 (2x TP4) | 8x H200 (2x TP4) | 8x B200 (2x TP4) | 8x H200 (2x TP4) | 8x GB300 (2x TP4) | 8x GB300 (2x TP4) |
+| **Precision** | NVFP4 + FP8 KV | FP8 + FP8 KV | NVFP4 + FP8 KV | FP8 + FP8 KV | NVFP4 + FP8 KV | NVFP4 + FP8 KV |
+| **Context (tokens)** | 131,072 | 131,072 | 131,072 | 131,072 | 262,144 | 262,144 |
+| **MoE backend** | FLASHINFER_TRTLLM | FLASHINFER_CUTLASS | FLASHINFER_TRTLLM | FLASHINFER_CUTLASS | FLASHINFER_TRTLLM | FLASHINFER_TRTLLM |
+| **Attention backend** | FLASH_ATTN | FLASH_ATTN | FLASH_ATTN | FLASH_ATTN | FlashInfer TRT-LLM | FlashInfer TRT-LLM |
+| **All2All backend** | DeepEP high-throughput | FlashInfer NVLink one-sided | DeepEP low-latency | DeepEP high-throughput | DeepEP low-latency (configured) | DeepEP high-throughput (configured)   |
+| **Speculative decoding** | MTP | MTP | MTP | MTP | Separate BF16 MTPv2 head | Separate BF16 MTPv2 head |
+
+<div data-sku="b200 h200">
 
 ## Notes
 
@@ -384,12 +576,16 @@ All four targets run aggregated vLLM 0.21.0 (runtime image `vllm-runtime:1.3.0-n
 - Reasoning is controlled per request via `chat_template_kwargs` (`enable_thinking: true|false`); tool calling and function calling with JSON arguments are supported.
 - Both DGDs of a given SKU serve the same `--served-model-name`, so either trace can be replayed against either DGD by swapping `TRACE_FILE`.
 
+</div>
+
 ## Source
 
 - Source README: [recipes/nemotron-3-super/README.md](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-super/README.md)
-- Benchmark workflow: [recipes/nemotron-3-super/perf/README.md](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-super/perf/README.md) and [perf.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-super/perf/perf.yaml)
+- [GB300 chat deployment](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-super/vllm/agg-gb300-chat/deploy.yaml) and [chat benchmark Job](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-super/perf/gb300-chat.yaml)
+- [GB300 agentic deployment](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-super/vllm/agg-gb300-agentic/deploy.yaml), [download Job](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-super/model-cache/model-download-gb300.yaml), [agentic benchmark Job](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-super/perf/gb300-agentic.yaml) and [helper script](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-super/gb300.sh)
+- [Benchmark guide](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-super/perf/README.md) and [B200 and H200 benchmark Job](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-super/perf/perf.yaml)
 - B200 chat: [vllm/agg-b200-chat/deploy.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-super/vllm/agg-b200-chat/deploy.yaml)
 - B200 agentic: [vllm/agg-b200-agentic/deploy.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-super/vllm/agg-b200-agentic/deploy.yaml)
 - H200 chat: [vllm/agg-h200-chat/deploy.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-super/vllm/agg-h200-chat/deploy.yaml)
 - H200 agentic: [vllm/agg-h200-agentic/deploy.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-super/vllm/agg-h200-agentic/deploy.yaml)
-- Model cache setup: [model-cache/](https://github.com/ai-dynamo/dynamo/tree/main/recipes/nemotron-3-super/model-cache) (`model-cache.yaml`, `model-download.yaml`, `model-download-fp8.yaml`)
+- [Model cache manifests](https://github.com/ai-dynamo/dynamo/tree/main/recipes/nemotron-3-super/model-cache)
