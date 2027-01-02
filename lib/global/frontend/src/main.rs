@@ -6,6 +6,8 @@
 mod affinity;
 
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use dynamo_global_common::{PoolIdDeriver, PoolKey, RouterRegistration, V1PoolIdDeriver};
 use dynamo_global_frontend::{
-    Failover, Metrics, PoolSnapshot, RelayGatedPoolCatalog, affinity_store_ms, app,
+    Failover, Metrics, PoolSnapshot, RelayGatedPoolCatalog, Tokenizers, affinity_store_ms, app,
     app_with_selection_core, discover_pools, follow_relays, measure_round_trips, serve,
     serve_relay_views,
 };
@@ -108,8 +110,28 @@ struct Args {
     /// `affinity`: how long a session keeps its pool without a request.
     #[arg(long, default_value_t = 1800, value_parser = clap::value_parser!(u64).range(1..))]
     session_idle_secs: u64,
+    /// Tokenize each text chat request for a model, as the pool frontend
+    /// does, and export the cost in `/metrics`, as `<model>=<directory>`. The
+    /// directory holds the model files of the pool. The request goes to its
+    /// pool unchanged. Repeat the flag for each model.
+    #[arg(long = "tokenize-model", value_parser = parse_tokenize_model)]
+    tokenize_models: Vec<(String, PathBuf)>,
+    /// `--tokenize-model`: the maximum number of requests in preprocessing at
+    /// one time. A request above the limit goes to its pool without
+    /// tokenization.
+    #[arg(long, default_value = "32")]
+    max_concurrent_tokenize: NonZeroUsize,
     #[command(flatten)]
     affinity: affinity::AffinityArgs,
+}
+
+fn parse_tokenize_model(value: &str) -> Result<(String, PathBuf), String> {
+    match value.split_once('=') {
+        Some((model, directory)) if !model.trim().is_empty() && !directory.is_empty() => {
+            Ok((model.to_owned(), directory.into()))
+        }
+        _ => Err(format!("expected <model>=<directory>, got {value}")),
+    }
 }
 
 fn parse_key(key: &str) -> Result<PoolKey, String> {
@@ -206,6 +228,16 @@ async fn run() -> Result<()> {
     if args.router_policy != RouterPolicy::Affinity && args.affinity.uses_dynamodb() {
         bail!("--affinity-store dynamodb requires --router-policy affinity");
     }
+    let tokenizers = if args.tokenize_models.is_empty() {
+        None
+    } else {
+        let tokenizers =
+            Tokenizers::load(&args.tokenize_models, args.max_concurrent_tokenize.get())?;
+        for (model, directory) in &args.tokenize_models {
+            tracing::info!(model, directory = %directory.display(), "tokenizing text chat requests");
+        }
+        Some(tokenizers)
+    };
     let selection_core_policy = (args.use_selection_core)
         .then(|| selection_core_policy(args.router_policy))
         .transpose()?;
@@ -315,7 +347,15 @@ async fn run() -> Result<()> {
             .changed()
             .await
             .context("the router core stopped before applying the first pool snapshot")?;
-        app_with_selection_core(applied, selection_core, in_flight, http, metrics, failover)
+        app_with_selection_core(
+            applied,
+            selection_core,
+            in_flight,
+            http,
+            metrics,
+            failover,
+            tokenizers,
+        )
     } else {
         // Only `affinity` has affinity metrics to export.
         let mut affinity_metrics = None;
@@ -361,7 +401,9 @@ async fn run() -> Result<()> {
         if let Some((counters, store_ms)) = affinity_metrics {
             metrics = metrics.with_affinity(counters.affinity, counters.cache, store_ms);
         }
-        app(pools, selector, in_flight, http, metrics, failover)
+        app(
+            pools, selector, in_flight, http, metrics, failover, tokenizers,
+        )
     };
     let address = format!("{}:{}", args.host, args.port);
     let listener = tokio::net::TcpListener::bind(&address)
@@ -465,6 +507,21 @@ mod tests {
         assert_eq!(args.router_policy, RouterPolicy::Affinity);
         let args = Args::try_parse_from(["global-frontend", pool]).unwrap();
         assert_eq!(args.router_policy, RouterPolicy::RoundRobin);
+    }
+
+    #[test]
+    fn parses_tokenize_models() {
+        let pool = "--pool=ohio/dynamo/blue=qwen@http://blue:8000";
+        let args = Args::try_parse_from(["global-frontend", pool]).unwrap();
+        assert!(args.tokenize_models.is_empty());
+        assert_eq!(args.max_concurrent_tokenize.get(), 32);
+        let model = parse_tokenize_model("Qwen/Qwen3=/models/qwen=3").unwrap();
+        assert_eq!(model, ("Qwen/Qwen3".to_owned(), "/models/qwen=3".into()));
+        for value in ["qwen", "=/models/qwen", "qwen="] {
+            assert!(parse_tokenize_model(value).is_err(), "{value}");
+        }
+        let limit = ["global-frontend", pool, "--max-concurrent-tokenize", "0"];
+        assert!(Args::try_parse_from(limit).is_err());
     }
 
     #[test]

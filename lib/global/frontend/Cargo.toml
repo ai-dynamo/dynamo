@@ -25,6 +25,9 @@ dynamo-global-router-store-dynamodb = { workspace = true }
 # For the PoolRelay protocol.
 dynamo-pool-relay = { workspace = true }
 dynamo-frontend-protocols = { workspace = true }
+# For --tokenize-model: the pool frontend's own preprocessing.
+dynamo-model-card = { workspace = true }
+dynamo-preprocessor = { workspace = true }
 dynamo-runtime = { workspace = true }
 
 anyhow = { workspace = true }
@@ -54,4 +57,4 @@ dynamo-global-view-broadcaster = { path = "../view-broadcaster" }
 dynamo-discovery = { workspace = true }
 # The forwarding test serves a local frontend.
 dynamo-llm = { workspace = true }
-dynamo-model-card = { workspace = true }
+tracing-subscriber = { workspace = true }

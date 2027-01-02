@@ -2959,6 +2959,7 @@ dependencies = [
  "dynamo-metrics",
  "dynamo-model-card",
  "dynamo-pool-relay",
+ "dynamo-preprocessor",
  "dynamo-runtime",
  "futures",
  "hyper-util",
@@ -2974,6 +2975,7 @@ dependencies = [
  "tokio-util",
  "tonic 0.13.1",
  "tracing",
+ "tracing-subscriber",
  "url",
 ]
 

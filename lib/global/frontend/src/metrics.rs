@@ -23,6 +23,7 @@ use prometheus::{
 };
 
 use crate::PoolSnapshot;
+use crate::tokenize::Skip;
 
 const PREFIX: &str = "dynamo_global_frontend";
 const POOL_LABELS: [&str; 2] = ["pool", "region"];
@@ -73,9 +74,22 @@ pub struct Metrics {
     /// Present only with `--router-policy affinity`.
     affinity: Option<AffinityCounters>,
     selection: Histogram,
+    /// Present only with `--tokenize-model`.
+    tokenize: Option<TokenizeMetrics>,
     /// A scrape resets and refills the gauges, so scrapes must not overlap.
     scrape: Mutex<()>,
 }
+
+/// The cost of `--tokenize-model`.
+#[derive(Debug)]
+struct TokenizeMetrics {
+    requests: IntCounterVec,
+    duration: Histogram,
+    tokens: Histogram,
+}
+
+/// `tokenize_requests_total`'s outcome for a tokenized request.
+const TOKENIZED: &str = "tokenized";
 
 /// Where the affinity path keeps its cumulative counts.
 #[derive(Debug)]
@@ -321,6 +335,7 @@ impl Metrics {
             in_flight,
             affinity: None,
             selection,
+            tokenize: None,
             scrape: Mutex::new(()),
         }
     }
@@ -356,6 +371,72 @@ impl Metrics {
             reported: Mutex::new(vec![0; series]),
         });
         self
+    }
+
+    /// Exports the cost of `--tokenize-model`: the outcome of each text chat
+    /// request, the time to tokenize it, and its token count.
+    pub(crate) fn with_tokenize(mut self) -> Self {
+        let requests = register(
+            &self.registry,
+            IntCounterVec::new(
+                Opts::new(
+                    name("tokenize_requests_total"),
+                    "Chat requests for a model with --tokenize-model, by outcome: tokenized, \
+                     or why the Global Frontend did not tokenize the request",
+                ),
+                &["outcome"],
+            ),
+        );
+        for outcome in Skip::ALL.map(Skip::label).into_iter().chain([TOKENIZED]) {
+            requests.with_label_values(&[outcome]);
+        }
+        // The buckets of the pool frontend's `dynamo_frontend_stage_duration_seconds`,
+        // which times the same preprocessing.
+        let duration = register(
+            &self.registry,
+            Histogram::with_opts(
+                HistogramOpts::new(
+                    name("tokenize_duration_seconds"),
+                    "Time to parse, render and tokenize each tokenized chat request",
+                )
+                .buckets(vec![
+                    0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 2.5, 5.0,
+                ]),
+            ),
+        );
+        // The default buckets of the pool frontend's `dynamo_frontend_input_sequence_tokens`.
+        let tokens = register(
+            &self.registry,
+            Histogram::with_opts(
+                HistogramOpts::new(
+                    name("input_sequence_tokens"),
+                    "Prompt tokens of each tokenized chat request",
+                )
+                .buckets(generate_log_buckets(50.0, 128000.0, 12)),
+            ),
+        );
+        self.tokenize = Some(TokenizeMetrics {
+            requests,
+            duration,
+            tokens,
+        });
+        self
+    }
+
+    /// Counts a chat request tokenized to `tokens` tokens since `started`.
+    pub(crate) fn tokenized(&self, started: Instant, tokens: usize) {
+        if let Some(tokenize) = &self.tokenize {
+            tokenize.duration.observe(started.elapsed().as_secs_f64());
+            tokenize.tokens.observe(tokens as f64);
+            tokenize.requests.with_label_values(&[TOKENIZED]).inc();
+        }
+    }
+
+    /// Counts a chat request that the Global Frontend did not tokenize.
+    pub(crate) fn tokenize_skipped(&self, skip: Skip) {
+        if let Some(tokenize) = &self.tokenize {
+            tokenize.requests.with_label_values(&[skip.label()]).inc();
+        }
     }
 
     pub(crate) fn selected(&self, started: Instant) {
