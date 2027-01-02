@@ -69,9 +69,21 @@ pub fn preprocessed_multimodal_cache_keys(request: &PreprocessedRequest) -> Vec<
 
 #[derive(Clone, Default)]
 pub struct EmbeddingCacheIndexer {
-    key_workers: Arc<DashMap<String, HashSet<WorkerId>>>,
-    worker_cache_keys: Arc<DashMap<WorkerId, HashSet<String>>>,
-    started: Arc<AtomicBool>,
+    state: Arc<IndexState>,
+}
+
+#[derive(Default)]
+struct IndexState {
+    key_workers: DashMap<String, HashSet<WorkerId>>,
+    worker_cache_keys: DashMap<WorkerId, HashSet<String>>,
+    started: AtomicBool,
+    dropped: tokio_util::sync::CancellationToken,
+}
+
+impl Drop for IndexState {
+    fn drop(&mut self) {
+        self.dropped.cancel();
+    }
 }
 
 type SharedIndexerKey = (u64, String);
@@ -146,7 +158,7 @@ impl EmbeddingCacheIndexer {
         // prefer workers with more hits.
         let mut worker_hits = HashMap::<WorkerId, usize>::with_capacity(requested.len());
         for key in requested {
-            if let Some(workers) = self.key_workers.get(key) {
+            if let Some(workers) = self.state.key_workers.get(key) {
                 for worker_id in workers.iter() {
                     *worker_hits.entry(*worker_id).or_default() += 1;
                 }
@@ -171,7 +183,7 @@ impl EmbeddingCacheIndexer {
     }
 
     pub fn remove_worker(&self, worker_id: WorkerId) {
-        let Some((_, keys)) = self.worker_cache_keys.remove(&worker_id) else {
+        let Some((_, keys)) = self.state.worker_cache_keys.remove(&worker_id) else {
             return;
         };
 
@@ -181,7 +193,7 @@ impl EmbeddingCacheIndexer {
     }
 
     pub async fn start_subscriber(self: &Arc<Self>, endpoint: &Endpoint) -> anyhow::Result<()> {
-        if self.started.swap(true, Ordering::AcqRel) {
+        if self.state.started.swap(true, Ordering::AcqRel) {
             tracing::debug!("Embedding cache indexer subscriber already started, skipping");
             return Ok(());
         }
@@ -196,12 +208,13 @@ impl EmbeddingCacheIndexer {
         {
             Ok(subscriber) => subscriber.typed::<MultimodalEmbeddingCacheEvent>(),
             Err(error) => {
-                self.started.store(false, Ordering::Release);
+                self.state.started.store(false, Ordering::Release);
                 return Err(error);
             }
         };
 
-        let indexer = Arc::clone(self);
+        let state = Arc::downgrade(&self.state);
+        let dropped = self.state.dropped.clone();
         tokio::spawn(async move {
             let mut subscriber = subscriber;
             const RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
@@ -209,6 +222,7 @@ impl EmbeddingCacheIndexer {
             'reconnect: loop {
                 loop {
                     tokio::select! {
+                        _ = dropped.cancelled() => break 'reconnect,
                         _ = cancellation_token.cancelled() => {
                             tracing::debug!("Embedding cache indexer subscriber cancelled");
                             break 'reconnect;
@@ -222,7 +236,10 @@ impl EmbeddingCacheIndexer {
                             };
 
                             match result {
-                                Ok((_envelope, event)) => indexer.apply_event(&event),
+                                Ok((_envelope, event)) => {
+                                    let Some(state) = state.upgrade() else { break 'reconnect; };
+                                    Self { state }.apply_event(&event);
+                                }
                                 Err(error) => {
                                     tracing::warn!(
                                         "Error receiving multimodal embedding cache event: {error:?}; reconnecting"
@@ -237,18 +254,22 @@ impl EmbeddingCacheIndexer {
                 subscriber = loop {
                     tokio::select! {
                         _ = tokio::time::sleep(RECONNECT_BACKOFF) => {}
+                        _ = dropped.cancelled() => break 'reconnect,
                         _ = cancellation_token.cancelled() => {
                             tracing::debug!("Embedding cache indexer subscriber cancelled");
                             break 'reconnect;
                         }
                     }
 
-                    match EventSubscriber::for_endpoint(
-                        &endpoint,
-                        MULTIMODAL_EMBEDDING_CACHE_SUBJECT,
-                    )
-                    .await
-                    {
+                    let next = tokio::select! {
+                        _ = cancellation_token.cancelled() => break 'reconnect,
+                        _ = dropped.cancelled() => break 'reconnect,
+                        next = EventSubscriber::for_endpoint(
+                            &endpoint,
+                            MULTIMODAL_EMBEDDING_CACHE_SUBJECT,
+                        ) => next,
+                    };
+                    match next {
                         Ok(subscriber) => {
                             break subscriber.typed::<MultimodalEmbeddingCacheEvent>();
                         }
@@ -261,7 +282,9 @@ impl EmbeddingCacheIndexer {
                 };
             }
 
-            indexer.started.store(false, Ordering::Release);
+            if let Some(state) = state.upgrade() {
+                state.started.store(false, Ordering::Release);
+            }
         });
 
         Ok(())
@@ -276,7 +299,7 @@ impl EmbeddingCacheIndexer {
         let should_remove_worker_entry;
 
         {
-            let mut worker_keys = self.worker_cache_keys.entry(worker_id).or_default();
+            let mut worker_keys = self.state.worker_cache_keys.entry(worker_id).or_default();
 
             for key in removed_keys {
                 if worker_keys.remove(&key) {
@@ -293,20 +316,26 @@ impl EmbeddingCacheIndexer {
         }
 
         if should_remove_worker_entry {
-            self.worker_cache_keys
+            self.state
+                .worker_cache_keys
                 .remove_if(&worker_id, |_, keys| keys.is_empty());
         }
     }
 
     fn add_worker_to_key(&self, key: String, worker_id: WorkerId) {
-        self.key_workers.entry(key).or_default().insert(worker_id);
+        self.state
+            .key_workers
+            .entry(key)
+            .or_default()
+            .insert(worker_id);
     }
 
     fn remove_worker_from_key(&self, key: &str, worker_id: WorkerId) {
-        if let Some(mut workers) = self.key_workers.get_mut(key) {
+        if let Some(mut workers) = self.state.key_workers.get_mut(key) {
             workers.remove(&worker_id);
         }
-        self.key_workers
+        self.state
+            .key_workers
             .remove_if(key, |_, workers| workers.is_empty());
     }
 }
@@ -364,7 +393,7 @@ mod tests {
             },
         });
 
-        let worker_keys = indexer.worker_cache_keys.get(&7).unwrap();
+        let worker_keys = indexer.state.worker_cache_keys.get(&7).unwrap();
         assert_eq!(worker_keys.len(), 1);
         assert!(worker_keys.contains("c"));
     }
@@ -423,5 +452,76 @@ mod tests {
 
         assert_eq!(indexer.workers_with_cached_keys(["a"]), vec![3, 4]);
         assert_eq!(indexer.workers_with_cached_keys(["a", "b"]), vec![3, 4]);
+    }
+
+    #[test]
+    fn subscriber_lifetime_follows_shared_state() {
+        let indexer = EmbeddingCacheIndexer::default();
+        let other = indexer.clone();
+        let dropped = indexer.state.dropped.clone();
+        drop(indexer);
+        assert!(!dropped.is_cancelled());
+        drop(other);
+        assert!(dropped.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn shared_registry_evicts_indexer_after_last_consumer_drops() {
+        use dynamo_runtime::{
+            DistributedRuntime, Runtime,
+            config::environment_names::{
+                event_plane::DYN_EVENT_PLANE,
+                zmq_broker::{DYN_ZMQ_BROKER_ENABLED, DYN_ZMQ_BROKER_URL},
+            },
+            distributed::DistributedConfig,
+        };
+
+        temp_env::async_with_vars(
+            [
+                (DYN_EVENT_PLANE, None::<&str>),
+                (DYN_ZMQ_BROKER_URL, None::<&str>),
+                (DYN_ZMQ_BROKER_ENABLED, None::<&str>),
+            ],
+            async {
+                let runtime = Runtime::from_current().unwrap();
+                let drt =
+                    DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+                        .await
+                        .unwrap();
+                let endpoint = drt
+                    .namespace("embedding-cache-eviction-test".to_string())
+                    .unwrap()
+                    .component("workers".to_string())
+                    .unwrap()
+                    .endpoint("generate".to_string());
+
+                let first = try_build_cache_indexer(&endpoint)
+                    .await
+                    .expect("indexer should build under the local event plane");
+                let second = try_build_cache_indexer(&endpoint)
+                    .await
+                    .expect("indexer should build under the local event plane");
+                assert!(
+                    Arc::ptr_eq(&first, &second),
+                    "concurrent consumers must share one live indexer"
+                );
+
+                let weak = Arc::downgrade(&first);
+
+                drop(first);
+                assert!(
+                    weak.upgrade().is_some(),
+                    "the remaining consumer must keep the indexer alive"
+                );
+
+                drop(second);
+                assert!(
+                    weak.upgrade().is_none(),
+                    "subscriber must not keep the indexer alive after the last consumer drops"
+                );
+                runtime.shutdown();
+            },
+        )
+        .await;
     }
 }

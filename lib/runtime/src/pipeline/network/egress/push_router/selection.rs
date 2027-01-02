@@ -436,7 +436,13 @@ mod tests {
             test_support::{options_test_client, test_selectors},
         };
         let (client, rt) = options_test_client(namespace).await;
-        client.wait_for_routable_instances().await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.wait_for_routable_instances(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let worker = client.instance_ids()[0];
         let router = PushRouter::from_client_with_options(
             client,
@@ -457,6 +463,69 @@ mod tests {
         .await
         .unwrap();
         (router, worker, rt)
+    }
+
+    #[tokio::test]
+    async fn cache_cleanup_watcher_stops_with_last_router() {
+        let (router, _, runtime) = cache_router(
+            "cache-watcher-last-router",
+            RouterMode::DeviceAwareWeighted,
+            2,
+        )
+        .await;
+        let index = Arc::downgrade(router.multimodal_cache_indexer.as_ref().unwrap());
+        let watcher = router._cache_watcher.as_ref().unwrap().task.abort_handle();
+        let other = router.clone();
+        drop(router);
+        assert!(index.upgrade().is_some());
+        assert!(!watcher.is_finished());
+        drop(other);
+        assert!(index.upgrade().is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while !watcher.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the watcher must stop before runtime shutdown");
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn replacement_cache_watcher_survives_old_watcher_drop() {
+        use crate::pipeline::{
+            MultimodalCacheIndex,
+            network::egress::push_router::spawn_multimodal_cache_cleanup_watcher,
+        };
+        use crate::traits::DistributedRuntimeProvider;
+        let (router, _, runtime) = cache_router(
+            "cache-watcher-replacement",
+            RouterMode::DeviceAwareWeighted,
+            2,
+        )
+        .await;
+        let endpoint = router.client.endpoint.clone();
+        let register = |index: &Arc<dyn MultimodalCacheIndex>| {
+            spawn_multimodal_cache_cleanup_watcher(
+                endpoint.clone(),
+                index,
+                endpoint.drt().primary_token(),
+            )
+        };
+        let original = router.multimodal_cache_indexer.clone().unwrap();
+        let old_watcher = router._cache_watcher.clone().unwrap();
+        drop(router);
+        let fresh: Arc<dyn MultimodalCacheIndex> = Arc::new(StaticMultimodalCacheIndex {
+            worker_id: 1,
+            hits: 0,
+        });
+        let replacement = register(&fresh);
+        assert!(!Arc::ptr_eq(&replacement, &old_watcher));
+        assert!(Arc::ptr_eq(&old_watcher, &register(&original)));
+        drop(original);
+        drop(old_watcher);
+        assert!(Arc::ptr_eq(&replacement, &register(&fresh)));
+        runtime.shutdown();
     }
 
     #[tokio::test]
