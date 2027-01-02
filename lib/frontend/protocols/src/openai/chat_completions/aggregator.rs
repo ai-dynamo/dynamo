@@ -4127,6 +4127,16 @@ mod tests {
         );
     }
 
+    fn assert_rome_call(calls: &[dynamo_protocols::types::ChatCompletionMessageToolCall]) {
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].id.is_empty());
+        assert_eq!(calls[0].function.name, "weather");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[0].function.arguments).unwrap(),
+            serde_json::json!({"city": "Rome"})
+        );
+    }
+
     async fn truncated_json_is_preserved_per_choice() {
         use dynamo_protocols::types::{FinishReason, Role};
         let mut options = ParsingOptions::new(Some("hermes".into()), Some("qwen3".into()));
@@ -4176,12 +4186,7 @@ mod tests {
             assert!(choice.message.tool_calls.is_none());
             assert_eq!(choice.finish_reason, Some(FinishReason::Length));
         }
-        assert_eq!(
-            choices[3].message.tool_calls.as_ref().unwrap()[0]
-                .function
-                .name,
-            "weather"
-        );
+        assert_rome_call(choices[3].message.tool_calls.as_deref().unwrap());
         assert_eq!(choices[3].finish_reason, Some(FinishReason::ToolCalls));
     }
 
@@ -4261,9 +4266,7 @@ mod tests {
         ] {
             let response = collect(text, constraint).await.unwrap();
             let choice = &response.inner.choices[0];
-            let calls = choice.message.tool_calls.as_ref().unwrap();
-            assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0].function.name, "weather");
+            assert_rome_call(choice.message.tool_calls.as_deref().unwrap());
             assert_eq!(choice.finish_reason, Some(FinishReason::ToolCalls));
         }
     }

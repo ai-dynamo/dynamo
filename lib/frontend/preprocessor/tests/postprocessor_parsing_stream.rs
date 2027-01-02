@@ -4084,8 +4084,11 @@ async fn check_native_tool(path: &str, tool_choice: ChatCompletionToolChoiceOpti
         .unwrap();
     let result = drain_stream(output).await;
     assert!(result.content.is_empty());
-    assert_eq!(result.tool_calls.len(), 1);
-    assert_eq!(result.tool_calls[0].name.as_deref(), Some("get_weather"));
+    assert_clean_tool_call(path, &result.content, &result.tool_calls, "Paris");
+    assert_eq!(
+        result.tool_calls[0].id.as_deref(),
+        Some("functions.get_weather:0")
+    );
     assert_eq!(result.finish_reasons, vec![FinishReason::ToolCalls]);
 }
 
