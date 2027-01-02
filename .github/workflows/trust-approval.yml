@@ -1,0 +1,111 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Decides whether a pull request is trusted and approves the matching
+# environment (trusted or untrusted) for its PR workflow runs, rejecting the
+# other. Runner admission later checks that the approved environment matches
+# the runner pool.
+#
+# pull_request_target runs this workflow from the base branch with secrets. It
+# must never check out or execute pull request content.
+name: Trust approval
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trust-approval-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  approve:
+    runs-on: ubuntu-24.04
+    # Step timeouts leave room for the approval step to run after a hang.
+    timeout-minutes: 20
+    steps:
+      # The base branch checkout supplies contributors.yaml, which the
+      # classifier reads from the base commit and never from the PR head.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        timeout-minutes: 3
+        with:
+          sparse-checkout: |
+            .github/scripts
+            contributors.yaml
+          persist-credentials: false
+      - name: Check out governance
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        timeout-minutes: 3
+        with:
+          repository: ai-dynamo/governance
+          token: ${{ secrets.TRUST_APPROVER_TOKEN }}
+          path: governance
+          persist-credentials: false
+      - name: Install governance
+        timeout-minutes: 3
+        run: python3 -m pip install --quiet ./governance
+      - name: Collect verification facts
+        timeout-minutes: 3
+        id: facts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVER_TOKEN: ${{ secrets.TRUST_APPROVER_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          # True only if every commit in the pull request is verified.
+          states="$(gh api --paginate "repos/${REPOSITORY}/pulls/${PR_NUMBER}/commits?per_page=100" \
+            --jq '.[].commit.verification.verified' | sort -u | tr '\n' ' ')"
+          if [[ "${states}" == "true " ]]; then
+            echo 'verified_commits=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'verified_commits=false' >> "$GITHUB_OUTPUT"
+          fi
+          # A missing list only means fewer contributors count as trusted.
+          if ! GH_TOKEN="${APPROVER_TOKEN}" gh api --paginate "orgs/${REPOSITORY%%/*}/members?per_page=100" \
+            --jq '.[].login' > org-members.txt; then
+            echo "::warning::could not read org members; none will count as trusted"
+            : > org-members.txt
+          fi
+      - name: Decide trust
+        timeout-minutes: 2
+        id: decide
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          VERIFIED_COMMITS: ${{ steps.facts.outputs.verified_commits }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          # The PR workflows run on pull_request, so classify that event. The
+          # untrusted output is false for trusted and true for untrusted. A failed
+          # or unreadable result rejects both environments.
+          decision=reject
+          if result="$(governance contributors classify-trust \
+            --event-name pull_request --repository "${REPOSITORY}" \
+            --head-repository "${HEAD_REPOSITORY}" --author "${PR_AUTHOR}" \
+            --verified-commits "${VERIFIED_COMMITS}" \
+            --base-ref HEAD --repo-dir . --org-members-file org-members.txt \
+            --format json)"; then
+            echo "${result}"
+            decision="$(jq -r 'if .untrusted == false then "trusted"
+              elif .untrusted == true then "untrusted" else "reject" end' <<<"${result}" || echo reject)"
+          else
+            echo "::warning::governance classification failed"
+          fi
+          echo "decision=${decision}" >> "$GITHUB_OUTPUT"
+      # Runs after any earlier failure, with no decision, and then rejects both
+      # environments. A cancelled run (a newer push) is skipped.
+      - name: Approve the matching environment
+        if: ${{ !cancelled() }}
+        env:
+          APPROVER_TOKEN: ${{ secrets.TRUST_APPROVER_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TRUST_DECISION: ${{ steps.decide.outputs.decision || 'reject' }}
+        run: python3 .github/scripts/approve_trust_environment.py
