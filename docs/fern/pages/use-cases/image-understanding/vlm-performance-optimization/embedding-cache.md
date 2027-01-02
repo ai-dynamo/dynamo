@@ -61,10 +61,11 @@ If your workload consists entirely of unique multimodal content, the cache provi
 Set `--multimodal-embedding-cache-capacity-gb` based on your expected working set of unique multimodal content. A larger cache holds more embeddings but consumes more host memory.
 
 <Note>
-If one image URL can return different content for different sessions, enable
+If one media URL can return different content for different sessions, enable
 session-scoped caching as described in [Shared image cache](./shared-image-cache.md).
-Dynamo then partitions its image embedding caches by affinity scope and
-bypasses them when a request has no valid scope.
+Dynamo then partitions its image embedding caches, and the SGLang E/PD video
+embedding cache, by affinity scope and bypasses them when a request has no
+valid scope.
 </Note>
 
 See the backend-specific documentation ([vLLM](../../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx#embedding-cache), [TRT-LLM](../../../developer-guide/knowledge-base/modular-components/backends/multimodal.mdx#embedding-cache)) for more details.
