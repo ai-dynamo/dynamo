@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! The vLLM handoff codec against the golden vectors the engine tests too.
@@ -37,7 +37,7 @@ fn wire(session: &pb::KvSessionRef, key: &str) -> Kind {
 
 fn assert_rejected(disaggregated_params: Value, expect: &str) {
     let error = encode(disaggregated_params).expect_err("the handoff must be rejected");
-    assert_backend(&error, BackendError::InvalidArgument);
+    assert_backend(&error, BackendError::Unknown);
     assert!(
         error.to_string().contains(expect),
         "error {error} should mention {expect:?}"

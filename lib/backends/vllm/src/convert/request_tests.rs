@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
@@ -756,9 +756,29 @@ fn decode_requires_and_preserves_valid_handoff_metadata() {
             disaggregated_params,
             prompt_tokens_details: None,
         });
-        assert_invalid(
+        assert_eq!(
             build_generate_request(request, "bad-handoff".into(), DisaggregationMode::Decode)
-                .unwrap_err(),
+                .unwrap_err()
+                .error_type(),
+            ErrorType::Backend(BackendError::Unknown),
+        );
+    }
+}
+
+#[test]
+fn malformed_encoder_handoffs_are_server_errors() {
+    for mode in [
+        DisaggregationMode::Aggregated,
+        DisaggregationMode::Prefill,
+        DisaggregationMode::Decode,
+    ] {
+        let mut request = decode_request();
+        request.encoder_result = Some(json!([]));
+        assert_eq!(
+            build_generate_request(request, "bad-encoder".into(), mode)
+                .unwrap_err()
+                .error_type(),
+            ErrorType::Backend(BackendError::Unknown),
         );
     }
 }

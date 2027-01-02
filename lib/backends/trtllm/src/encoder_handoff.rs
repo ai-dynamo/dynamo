@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Opaque native encoder handoffs carried through Dynamo requests and responses.
@@ -14,7 +14,7 @@ const MAX_ENCODED_HANDOFF_BYTES: usize = MAX_ENCODER_HANDOFF_BYTES.div_ceil(3) *
 
 fn validate_encoder_handoff(handoff: &pb::EncodedMediaRef) -> Result<(), DynamoError> {
     if handoff.opaque_state.is_empty() || handoff.opaque_state.len() > MAX_ENCODER_HANDOFF_BYTES {
-        return Err(client::invalid_argument(
+        return Err(client::protocol_error(
             "empty or oversized encoder handoff reference",
         ));
     }
@@ -25,16 +25,16 @@ pub(crate) fn from_result(result: &serde_json::Value) -> Result<pb::EncodedMedia
     let object = result
         .as_object()
         .filter(|fields| fields.len() == 1)
-        .ok_or_else(|| client::invalid_argument("invalid encoder_result fields"))?;
+        .ok_or_else(|| client::protocol_error("invalid encoder_result fields"))?;
     let state = object
         .get("opaque_state")
-        .ok_or_else(|| client::invalid_argument("missing encoder_result opaque_state"))?;
+        .ok_or_else(|| client::protocol_error("missing encoder_result opaque_state"))?;
     let opaque_state = match state {
         serde_json::Value::String(encoded) if encoded.len() <= MAX_ENCODED_HANDOFF_BYTES => BASE64
             .decode(encoded)
-            .map_err(|_| client::invalid_argument("invalid encoder_result base64"))?,
+            .map_err(|_| client::protocol_error("invalid encoder_result base64"))?,
         _ => {
-            return Err(client::invalid_argument(
+            return Err(client::protocol_error(
                 "invalid or oversized encoder_result",
             ));
         }
@@ -80,7 +80,12 @@ mod tests {
             serde_json::json!([1, 2]),
             serde_json::json!(BASE64.encode(vec![0; MAX_ENCODER_HANDOFF_BYTES + 1])),
         ] {
-            assert!(from_result(&serde_json::json!({"opaque_state":state})).is_err());
+            assert_eq!(
+                from_result(&serde_json::json!({"opaque_state":state}))
+                    .unwrap_err()
+                    .class(),
+                dynamo_backend_common::ErrorType::Internal,
+            );
         }
     }
 }

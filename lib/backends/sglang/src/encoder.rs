@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! The Dynamo encode worker for SGLang's native HTTP encoder, and the
@@ -128,7 +128,7 @@ struct Descriptor {
 impl Descriptor {
     fn parse(result: &Value) -> Result<Self, DynamoError> {
         let descriptor = Self::deserialize(result)
-            .map_err(|e| client::invalid_argument(format!("invalid SGLang encoder_result: {e}")))?;
+            .map_err(|e| client::protocol_error(format!("invalid SGLang encoder_result: {e}")))?;
         let mut seen = [false; 3];
         let distinct = descriptor.parts.iter().all(|part| {
             part.items > 0 && !std::mem::replace(&mut seen[part.modality as usize], true)
@@ -138,7 +138,7 @@ impl Descriptor {
             || descriptor.request_id.is_empty()
             || !descriptor.encoder_url.starts_with("http://")
         {
-            return Err(client::invalid_request(
+            return Err(client::protocol_error(
                 "invalid SGLang encoder_result request, encoder, or parts",
             ));
         }
@@ -190,20 +190,20 @@ pub(crate) fn validate_consumer(
 ) -> Result<Option<u32>, DynamoError> {
     if let Some(result) = &request.encoder_result {
         if !required {
-            return Err(client::invalid_request(
+            return Err(client::protocol_error(
                 "this SGLang worker consumes encoder_result only with --route-to-encoder",
             ));
         }
         let descriptor = Descriptor::parse(result)?;
         if descriptor.request_id != request_id {
-            return Err(client::invalid_request(
+            return Err(client::protocol_error(
                 "encoder_result was produced for another request",
             ));
         }
         // SGLang counts placeholders in the token IDs. When Dynamo retains
         // the sources, also check each modality's count.
         if request.multi_modal_data.is_some() && media_counts(request)? != descriptor.counts() {
-            return Err(client::invalid_request(
+            return Err(client::protocol_error(
                 "encoder_result does not match the request's media counts",
             ));
         }
@@ -875,12 +875,19 @@ mod tests {
             json!([{"modality": "text", "items": 2}]),
         ] {
             req.encoder_result = Some(descriptor("public", parts.clone()));
-            assert!(validate_consumer(&req, "public", true).is_err(), "{parts}");
+            assert_eq!(
+                validate_consumer(&req, "public", true).unwrap_err().class(),
+                ErrorType::Internal,
+                "{parts}",
+            );
         }
         let mut unknown = descriptor("public", parts.clone());
         unknown["signature"] = json!("ab");
         req.encoder_result = Some(unknown);
-        assert!(validate_consumer(&req, "public", true).is_err());
+        assert_eq!(
+            validate_consumer(&req, "public", true).unwrap_err().class(),
+            ErrorType::Internal
+        );
 
         // A request that kept no sources is checked by SGLang's placeholder count.
         req.multi_modal_data = None;

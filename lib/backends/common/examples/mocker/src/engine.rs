@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Mocker backend — wraps `dynamo-mocker`'s scheduler core in the
@@ -388,7 +388,8 @@ impl LLMEngine for MockerBackend {
         // verify the contents — the synthetic handle is opaque — but its
         // presence is the wire-level invariant we want to test.
         if self.disaggregation_mode.is_decode() && request.prefill_result.is_none() {
-            return Err(invalid_argument(
+            return Err(dynamo_backend_common::error::backend_error(
+                dynamo_backend_common::BackendError::Unknown,
                 "mocker decode worker received request with no prefill_result; \
                  expected the frontend to forward disaggregated_params from a prefill peer",
             ));
@@ -968,7 +969,7 @@ mod tests {
     async fn decode_mode_rejects_request_without_prefill_result() {
         // The frontend's PrefillRouter is responsible for forwarding the
         // prefill peer's disaggregated_params on the decode request. If it
-        // doesn't, generate must fail loudly with InvalidArgument so the
+        // doesn't, generate must fail loudly with a server error so the
         // misconfiguration surfaces immediately instead of producing
         // silently-incorrect tokens.
         let engine = test_engine_with_mode(DisaggregationMode::Decode);
@@ -980,10 +981,7 @@ mod tests {
         let Err(err) = result else {
             panic!("decode without prefill_result must error");
         };
-        assert_eq!(
-            err.error_type(),
-            ErrorType::Backend(BackendError::InvalidArgument)
-        );
+        assert_eq!(err.error_type(), ErrorType::Backend(BackendError::Unknown));
 
         engine.cleanup().await.unwrap();
     }

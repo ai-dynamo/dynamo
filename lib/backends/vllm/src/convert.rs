@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{collections::BTreeMap, sync::Arc};
@@ -1252,7 +1252,7 @@ fn build_kv_parameters(
         DisaggregationMode::Decode => {
             let mut params = prefill_result
                 .ok_or_else(|| {
-                    client::invalid_argument(
+                    client::protocol_error(
                         "decode request is missing the prefill_result KV payload",
                     )
                 })?
@@ -1272,7 +1272,7 @@ fn build_kv_parameters(
             None => None,
             Some(serde_json::Value::Object(params)) => Some(serde_json::Value::Object(params)),
             Some(_) => {
-                return Err(client::invalid_argument(
+                return Err(client::protocol_error(
                     "encoder_result must be a JSON object",
                 ));
             }
@@ -1286,11 +1286,22 @@ fn build_kv_parameters(
             .map(|cache_salt| format!("{DYNAMO_CACHE_SALT_PREFIX}{cache_salt}"))
             .unwrap_or_default(),
         kv_transfer_params_encoding: kv_transfer_params
-            .map(|value| json_to_struct_v14(value, KV_TRANSFER_PARAMS))
+            .map(|value| {
+                json_to_struct_v14(value, KV_TRANSFER_PARAMS).map_err(|error| {
+                    if mode.is_decode() {
+                        client::protocol_error(error.to_string())
+                    } else {
+                        error
+                    }
+                })
+            })
             .transpose()?
             .map(pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams),
         ec_transfer_params_encoding: ec_transfer_params
-            .map(|value| json_to_struct_v14(value, EC_TRANSFER_PARAMS))
+            .map(|value| {
+                json_to_struct_v14(value, EC_TRANSFER_PARAMS)
+                    .map_err(|error| client::protocol_error(error.to_string()))
+            })
             .transpose()?
             .map(pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams),
     })

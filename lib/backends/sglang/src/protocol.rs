@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Pure request lowering and response conversion for SGLang's native
@@ -470,10 +470,10 @@ pub(crate) fn resolve_disaggregated_params(
     }
     if mode.is_prefill() {
         let host = target.bootstrap_host.ok_or_else(|| {
-            client::invalid_argument("prefill request has no bootstrap host from discovery")
+            client::protocol_error("prefill request has no bootstrap host from discovery")
         })?;
         let port = target.bootstrap_port.ok_or_else(|| {
-            client::invalid_argument("prefill request has no bootstrap port from discovery")
+            client::protocol_error("prefill request has no bootstrap port from discovery")
         })?;
         let random = rand::random::<u64>() & (i64::MAX as u64);
         let room = match target.prefill_rank {
@@ -482,7 +482,7 @@ pub(crate) fn resolve_disaggregated_params(
         };
         return rendezvous(host, u64::from(port), room, named_rank).map(Some);
     }
-    Err(client::invalid_argument(
+    Err(client::protocol_error(
         "decode request has neither bootstrap_info nor prefill_result",
     ))
 }
@@ -501,21 +501,15 @@ fn handoff_rendezvous(value: &Value) -> Result<Rendezvous, DynamoError> {
     let host = value
         .get("bootstrap_host")
         .and_then(Value::as_str)
-        .ok_or_else(|| {
-            client::invalid_argument("disaggregated_params.bootstrap_host is missing")
-        })?;
+        .ok_or_else(|| client::protocol_error("disaggregated_params.bootstrap_host is missing"))?;
     let port = value
         .get("bootstrap_port")
         .and_then(Value::as_u64)
-        .ok_or_else(|| {
-            client::invalid_argument("disaggregated_params.bootstrap_port is missing")
-        })?;
+        .ok_or_else(|| client::protocol_error("disaggregated_params.bootstrap_port is missing"))?;
     let room = value
         .get("bootstrap_room")
         .and_then(Value::as_u64)
-        .ok_or_else(|| {
-            client::invalid_argument("disaggregated_params.bootstrap_room is missing")
-        })?;
+        .ok_or_else(|| client::protocol_error("disaggregated_params.bootstrap_room is missing"))?;
     let rank = value
         .get("disagg_prefill_dp_rank")
         .filter(|rank| !rank.is_null())
@@ -523,7 +517,7 @@ fn handoff_rendezvous(value: &Value) -> Result<Rendezvous, DynamoError> {
             rank.as_u64()
                 .and_then(|rank| u32::try_from(rank).ok())
                 .ok_or_else(|| {
-                    client::invalid_argument(format!(
+                    client::protocol_error(format!(
                         "disaggregated_params.disagg_prefill_dp_rank must be a DP rank, got {rank}"
                     ))
                 })
@@ -539,12 +533,12 @@ fn rendezvous(
     disagg_prefill_dp_rank: Option<u32>,
 ) -> Result<Rendezvous, DynamoError> {
     if host.trim().is_empty() {
-        return Err(client::invalid_argument("bootstrap_host must not be empty"));
+        return Err(client::protocol_error("bootstrap_host must not be empty"));
     }
     let bootstrap_port = i32::try_from(port)
-        .map_err(|_| client::invalid_argument(format!("bootstrap_port is out of range: {port}")))?;
+        .map_err(|_| client::protocol_error(format!("bootstrap_port is out of range: {port}")))?;
     let bootstrap_room = i64::try_from(room).map_err(|_| {
-        client::invalid_argument(format!(
+        client::protocol_error(format!(
             "bootstrap_room must fit SGLang's signed int64 field: {room}"
         ))
     })?;
