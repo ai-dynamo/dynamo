@@ -229,6 +229,40 @@ async def test_hot_swap_rejects_paused_adapter_with_active_request(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_hot_swap_clears_connector_cache_with_prefix_cache(monkeypatch):
+    # Same local path: vLLM keys the old and new adapter's blocks identically,
+    # so KV offloaded by a connector must be dropped along with the GPU cache.
+    handler = _make_prefill_handler()
+    handler.config.disaggregation_mode = DisaggregationMode.AGGREGATED
+    handler._lora_state.loaded_loras = {
+        "adapterA": LoRAInfo(id=123, path="/cache/adapter")
+    }
+    handler._engine_loaded_loras = {"adapterA"}
+    manager = SimpleNamespace(
+        download_lora=AsyncMock(
+            return_value={"status": "success", "local_path": "/cache/adapter"}
+        )
+    )
+    monkeypatch.setenv("DYN_LORA_HOTSWAP_ENABLED", "true")
+    monkeypatch.setattr(handlers_mod, "get_lora_manager", lambda: manager)
+    monkeypatch.setattr(handlers_mod, "lora_name_to_id", lambda _name: 123)
+
+    results = [
+        result
+        async for result in handler.load_lora(
+            {"lora_name": "adapterA", "source": {"uri": "file:///adapter"}}
+        )
+    ]
+
+    assert results[-1]["status"] == "success"
+    assert results[-1]["hot_swap"] is True
+    handler.engine_client.remove_lora.assert_awaited_once_with(123)
+    handler.engine_client.reset_prefix_cache.assert_awaited_once_with(
+        reset_connector=True
+    )
+
+
+@pytest.mark.asyncio
 async def test_load_inplace_hot_swap_reloads_under_active_requests(monkeypatch):
     handler = _make_prefill_handler()
     handler.config.disaggregation_mode = DisaggregationMode.AGGREGATED

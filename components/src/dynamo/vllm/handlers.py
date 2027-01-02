@@ -1978,7 +1978,11 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         # weight-update / pause / resume mutating engine cache state.
         async with self._pause_lock:
             try:
-                await self.engine_client.reset_prefix_cache()
+                # Connector resets (e.g. MooncakeStoreConnector) need generation
+                # paused, so an unpaused flush clears only the local cache.
+                await self.engine_client.reset_prefix_cache(
+                    reset_connector=getattr(self, "_paused", False)
+                )
                 logger.debug("[RL] Prefix cache flushed")
                 return {"status": "ok", "message": "Cache flushed"}
             except EngineDeadError as e:
@@ -2078,7 +2082,8 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 # Weights changed: any prefix/KV cache computed under the old
                 # weights is now stale and must not be reused. Invalidate it
                 # while still holding _pause_lock (generation is paused).
-                await self.engine_client.reset_prefix_cache()
+                # The KV connector's cache is not keyed by weights either; clear it.
+                await self.engine_client.reset_prefix_cache(reset_connector=True)
                 if "weight_version" in body:
                     self._weight_version = version
                 logger.info(
@@ -2146,7 +2151,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                 if reset_prefix_cache:
                     # Weights changed: stale prefix/KV cache must be invalidated
                     # before resume so it is not reused under the new weights.
-                    await self.engine_client.reset_prefix_cache()
+                    await self.engine_client.reset_prefix_cache(reset_connector=True)
                 if "weight_version" in body:
                     self._weight_version = version
                 logger.info(
@@ -2918,7 +2923,9 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     if is_hot_swap:
                         try:
                             async with self._pause_lock:
-                                await self.engine_client.reset_prefix_cache()
+                                await self.engine_client.reset_prefix_cache(
+                                    reset_connector=True
+                                )
                         except Exception as e:
                             # The new adapter is already active in the engine, but
                             # the prefix cache still holds entries computed under
