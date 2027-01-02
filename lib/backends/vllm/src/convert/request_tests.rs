@@ -1396,6 +1396,90 @@ fn frontend_router_metadata_rejects_non_array_fields() {
 }
 
 #[test]
+fn media_io_kwargs_must_be_a_json_object() {
+    let mut request = epd_image_request();
+    request.media_io_kwargs = Some(json!([1, 2]));
+    assert_invalid(
+        build_generate_request(
+            request,
+            "invalid-options".into(),
+            DisaggregationMode::Aggregated,
+        )
+        .unwrap_err(),
+    );
+}
+
+#[test]
+fn media_io_kwargs_drop_only_defaults_for_absent_modalities() {
+    let audio = epd_request(vec![(
+        "audio_url",
+        vec![MultimodalData::RawUrl(
+            "https://example.com/clip.wav".into(),
+        )],
+    )]);
+    for (mut request, expected) in [
+        (epd_video_request(), json!({"video":{"fps":2},"unknown":{}})),
+        (
+            epd_image_request(),
+            json!({"image":{"unknown":true},"unknown":{}}),
+        ),
+        (
+            epd_image_video_request(),
+            json!({"image":{"unknown":true},"video":{"fps":2},"unknown":{}}),
+        ),
+        (audio, json!({"audio":{"unknown":true},"unknown":{}})),
+    ] {
+        request.media_io_kwargs = Some(json!({
+            "image":{"unknown":true}, "video":{"fps":2}, "audio":{"unknown":true}, "unknown":{}
+        }));
+        let wire = build_generate_request(
+            request,
+            "modality-options".into(),
+            DisaggregationMode::Aggregated,
+        )
+        .unwrap();
+        assert_eq!(
+            struct_to_json_v14(wire.media_io_kwargs.unwrap(), PEER, "media_io_kwargs").unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn preprocessed_features_do_not_repeat_encoder_media_settings() {
+    let mut request = request_with_preprocessed_features(json!({
+        "mm_hashes": {"image": ["producer-image"]},
+        "mm_placeholders": {"image": [{"offset": 1, "length": 1}]},
+        "kwargs_data": {"image": [VALID_MM_KWARGS_BASE64]}
+    }));
+    request.media_io_kwargs = Some(json!({"video":{"fps":2,"num_frames":256}}));
+    let wire = build_generate_request(
+        request,
+        "preprocessed-options".into(),
+        DisaggregationMode::Aggregated,
+    )
+    .unwrap();
+    assert!(wire.media_io_kwargs.is_none());
+}
+
+#[test]
+fn proto_upgrade_keeps_structured_output_readable_by_older_servers() {
+    use prost_v14::Message as _;
+    let wire = build_generate_request(
+        request(),
+        "legacy-wire".into(),
+        DisaggregationMode::Aggregated,
+    )
+    .unwrap();
+    let decoded =
+        vllm_proto_legacy::GenerateRequest::decode(wire.encode_to_vec().as_slice()).unwrap();
+    assert!(matches!(
+        decoded.decoding.unwrap().structured_output,
+        Some(vllm_proto_legacy::decoding_parameters::StructuredOutput::Json(_))
+    ));
+}
+
+#[test]
 fn the_prompt_codec_writes_the_message_prost_writes() {
     use dynamo_backend_common::transport::v14::encode_prompt_request;
     use pb::generate_request::Prompt;

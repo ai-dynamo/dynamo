@@ -126,6 +126,40 @@ Each sidecar talks to its engine through a public, versioned gRPC contract:
 version each Dynamo and engine release speaks, see
 [Sidecar Protocol Versions](../../../../reference/general/compatibility.mdx#sidecar-protocol-versions).
 
+## vLLM Media Settings
+
+When vLLM decodes raw media, the sidecar forwards `media_io_kwargs` through
+the native gRPC request. Set the options at the top level of the request
+body, as in this video example.
+
+```json
+{
+  "model": "your-model",
+  "messages": [{
+    "role": "user",
+    "content": [
+      {"type": "text", "text": "Describe this video."},
+      {"type": "video_url", "video_url": {"url": "https://example.com/clip.mp4"}}
+    ]
+  }],
+  "media_io_kwargs": {"video": {"fps": 2, "num_frames": 256}}
+}
+```
+
+Forwarding requires a server reporting vLLM `0.34.1rc0` or later and
+`vllm-proto` `0.7.0` or later. vLLM `0.34.0` reports the same proto version
+but cannot read this field. Dynamo rejects applicable options on older or
+unrecognized server versions.
+
+Dynamo omits empty `{}` options and settings for image, video, or audio when
+that modality is absent. For example, image-only requests carrying video
+defaults still work with older servers. Text-only requests omit all media options.
+
+Check which options and decoder backends your vLLM build supports. vLLM
+validates the forwarded options and can reject unsupported settings, including
+those in the example. In an encode/prefill/decode deployment, the encode worker
+applies these settings. Requests carrying preprocessed features skip them.
+
 ## Architecture
 
 ![A client sends OpenAI-compatible HTTP to the frontend, which tokenizes, routes, and sends token IDs over the request plane to the Dynamo Sidecar. The sidecar and the inference engine (vLLM, SGLang or TensorRT-LLM on GPU) run in one worker, on the same host or in one Kubernetes pod. The sidecar calls the engine over its native gRPC API and streams results back. The engine publishes KV events over ZMQ to the sidecar, which forwards them through the event plane to the frontend's router. The sidecar registers its model card in discovery, and the frontend watches discovery.](../../../../../assets/img/sidecar-architecture.svg)

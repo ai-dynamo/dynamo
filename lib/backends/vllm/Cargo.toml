@@ -54,3 +54,5 @@ dynamo-backend-common = { workspace = true, features = ["testing"] }
 dynamo-router-protocol = { workspace = true }
 tempfile = { workspace = true }
 tokio-stream = { workspace = true, features = ["net"] }
+# Verify that the schema upgrade preserves requests sent to older servers.
+vllm-proto-legacy = { package = "vllm-proto", version = "=0.6.0" }
