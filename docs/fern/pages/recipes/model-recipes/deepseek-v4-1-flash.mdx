@@ -9,7 +9,7 @@ import { RecipeStyles } from "@/components/RecipeStyles";
 
 <RecipeStyles />
 
-Deploy DeepSeek-V4.1-Flash with NVIDIA Dynamo. The vLLM B200 and GB200 recipes use eight GPUs, sparse-indexer logits, and DSpark speculative decoding. H200 uses eight GPUs, with CUTLASS MoE, EPLB, and DSpark-3. On GB300, 30-GPU vLLM and SGLang recipes run the stock engine image beside the Dynamo sidecar, with seven DEP2 prefill workers and one DEP16 decode worker. SGLang recipes are also available for GB200.
+Deploy DeepSeek-V4.1-Flash with NVIDIA Dynamo. The vLLM B200 and GB200 recipes use eight GPUs, sparse-indexer logits, and DSpark speculative decoding. H200 uses eight GPUs, with CUTLASS MoE, EPLB, and DSpark-3. On GB300, aggregated vLLM serving uses two TP4 workers over eight GPUs. The 30-GPU disaggregated vLLM and SGLang recipes use the Dynamo sidecar with seven DEP2 prefill workers and one DEP16 decode worker. SGLang recipes are also available for GB200.
 
 <div className="dynamo-target-picker">
 <p className="dynamo-target-picker-title">Choose your deployment target</p>
@@ -50,8 +50,14 @@ Deploy DeepSeek-V4.1-Flash with NVIDIA Dynamo. The vLLM B200 and GB200 recipes u
 <span><b>Layout</b> One TP4 prefill worker and one TP4 decode worker</span>
 <span><b>Configuration</b> MXFP4 sparse-indexer KV and sparse-indexer logits</span>
 </div>
-<div className="dynamo-target-picker-summary" data-recipe-framework="vllm sglang" data-sku="gb300" data-variant="agg">
-<span><b>Status</b> No aggregated GB300 recipe. Select Disaggregated.</span>
+<div className="dynamo-target-picker-summary" data-recipe-framework="vllm" data-sku="gb300" data-variant="agg">
+<span><b>Model</b> deepseek-ai/DeepSeek-V4.1-Flash</span>
+<span><b>GPUs</b> 8x GB300</span>
+<span><b>Layout</b> Two TP4 workers on two ARM64 hosts</span>
+<span><b>Measured operating point</b> Concurrency 144 passed both targets</span>
+</div>
+<div className="dynamo-target-picker-summary" data-recipe-framework="sglang" data-sku="gb300" data-variant="agg">
+<span><b>Status</b> For SGLang on GB300, select Disaggregated.</span>
 </div>
 <div className="dynamo-target-picker-summary" data-recipe-framework="vllm" data-sku="gb300" data-variant="disagg">
 <span><b>Model</b> deepseek-ai/DeepSeek-V4.1-Flash</span>
@@ -111,6 +117,18 @@ Deploy DeepSeek-V4.1-Flash with NVIDIA Dynamo. The vLLM B200 and GB200 recipes u
 
 ## Prerequisites
 
+<div data-recipe-framework="vllm" data-sku="gb300" data-variant="agg">
+
+- A Kubernetes cluster with Dynamo 1.6.0 and two ARM64 nodes, each with four
+  GB300 GPUs and the `nvidia.com/gpu.product=NVIDIA-GB300` label.
+- Per worker: four GPUs, 16 CPU cores, 512 GiB of host memory, 64 GiB of
+  ephemeral storage, and capacity for a 200 GiB shared-memory volume.
+- An additional 16 CPU cores and 128 GiB of host memory on the node that
+  runs the frontend alongside a worker.
+- Kustomize v5.8.1 to render the deployment.
+
+</div>
+
 <div data-sku="gb200 b200 h200">
 
 - A Kubernetes cluster with a compatible Dynamo operator and eight B200, GB200, or H200 GPUs.
@@ -121,7 +139,7 @@ The worker memory and shared-memory requests match the tested configuration.
 
 </div>
 
-<div data-sku="gb300">
+<div data-sku="gb300" data-variant="disagg">
 
 - A Kubernetes cluster with Dynamo operator 1.7.0 or later, for multinode sidecar roles, and 30 GB300 GPUs on ARM64 nodes in one NVLink domain: 11 nodes as written, or 8 with two prefill workers per node.
 - Per frontend: 16 CPU cores and 128 GiB of host memory.
@@ -132,13 +150,13 @@ The worker memory and shared-memory requests match the tested configuration.
 
 </div>
 
-<div data-recipe-framework="vllm" data-sku="gb300">
+<div data-recipe-framework="vllm" data-sku="gb300" data-variant="disagg">
 
 - Each prefill rank keeps a 170 GiB prefix cache in host memory.
 
 </div>
 
-<div data-recipe-framework="sglang" data-sku="gb300">
+<div data-recipe-framework="sglang" data-sku="gb300" data-variant="disagg">
 
 - For `deploy-aws-roce.yaml`, the AWS DRA driver with the
   `roce.networking.k8s.aws` device class: each prefill Pod claims four RoCE
@@ -182,16 +200,26 @@ The worker memory and shared-memory requests match the tested configuration.
 
 ## Deploy
 
-Set the namespace and populate the cache using the [model-cache manifests](https://github.com/ai-dynamo/dynamo/tree/main/recipes/deepseek-v4.1-flash/model-cache). The download Job pins snapshot `dba1be0a40aa45a94ad051997016db3960a90277`.
+Set the namespace and create the `shared-model-cache` PVC if needed using the
+[model-cache manifests](https://github.com/ai-dynamo/dynamo/tree/main/recipes/deepseek-v4.1-flash/model-cache).
+Choose one download path for your target.
+
+- **Aggregated vLLM on GB300** — Skip the default download Job. Use the revision
+  override in the GB300 deployment steps below.
+- **All other targets** — Run the default download Job, which pins snapshot
+  `dba1be0a40aa45a94ad051997016db3960a90277`.
 
 ```bash
 export NAMESPACE=your-namespace
-export CLUSTER_CONFIG=/path/to/your/filled-cluster-kustomization
 ```
 
 <div data-recipe-framework="vllm" data-sku="gb200 b200 h200">
 
-Render the selected configuration to a local file:
+Set the path to your cluster Kustomization and render the selected recipe to a local file.
+
+```bash
+export CLUSTER_CONFIG=/path/to/your/filled-cluster-kustomization
+```
 
 </div>
 <div data-recipe-framework="vllm" data-sku="gb200" data-variant="agg">
@@ -249,6 +277,35 @@ kustomize build recipes/deepseek-v4.1-flash/vllm/disagg-b200-agentic > "${CLUSTE
 [Source Kustomization](https://github.com/ai-dynamo/dynamo/blob/main/recipes/deepseek-v4.1-flash/vllm/disagg-b200-agentic/kustomization.yaml)
 
 </div>
+<div data-recipe-framework="vllm" data-sku="gb300" data-variant="agg">
+
+To reproduce the measured configuration, stage model revision
+`314113f8a7dadb388215396ba5fbee2c610a04d6` on `shared-model-cache`. If the cache
+already resolves this revision, skip the download. Otherwise, start with an empty
+cache in a namespace with `hf-token-secret` and no existing `model-download` Job.
+Run the following command to override the default revision.
+
+```bash
+kubectl set env --local -f recipes/deepseek-v4.1-flash/model-cache/model-download.yaml \
+  MODEL_REVISION=314113f8a7dadb388215396ba5fbee2c610a04d6 -o yaml | \
+  kubectl create -n "${NAMESPACE}" -f -
+kubectl wait --for=condition=Complete job/model-download -n "${NAMESPACE}" --timeout=12h
+```
+
+With the cache ready, apply the aggregated deployment and wait for both workers
+and the frontend to become ready.
+
+```bash
+kustomize build recipes/deepseek-v4.1-flash/vllm/agg-gb300-agentic | \
+  kubectl apply -n "${NAMESPACE}" -f -
+kubectl wait --for=condition=Ready dynamographdeployment/dsv41-flash-vllm-gb300-agg-agentic \
+  -n "${NAMESPACE}" --timeout=1h
+```
+
+[Source Kustomization](https://github.com/ai-dynamo/dynamo/blob/main/recipes/deepseek-v4.1-flash/vllm/agg-gb300-agentic/kustomization.yaml)
+
+</div>
+
 <div data-recipe-framework="vllm" data-sku="gb300" data-variant="disagg">
 
 <Warning>
@@ -441,6 +498,14 @@ kubectl port-forward svc/dsv41-flash-vllm-gb200-disagg-agentic-frontend 8000:800
 
 </div>
 
+<div data-recipe-framework="vllm" data-sku="gb300" data-variant="agg">
+
+```bash
+kubectl port-forward svc/dsv41-flash-vllm-gb300-agg-agentic-frontend 8000:8000 -n "${NAMESPACE}"
+```
+
+</div>
+
 <div data-recipe-framework="vllm" data-sku="gb300" data-variant="disagg">
 
 ```bash
@@ -522,7 +587,26 @@ For disaggregated SGLang, HTTP 200 can still contain `content: null` and zero co
 
 ## Measured Performance
 
-<div data-recipe-framework="vllm" data-sku="gb300">
+<div data-recipe-framework="vllm" data-sku="gb300" data-variant="agg">
+
+**Concurrency 144 passed both targets** on the 3,541-request Mooncake agentic
+trace. The targets were at least 50 tok/s per user at P50 and time to first
+token (TTFT) below 5,000 ms at P50. Both runs completed 3,526 requests and
+recorded 15 expected context-length rejections.
+
+| Concurrency | System output tok/s/GPU | User output tok/s (P50) | TTFT P50 (ms) | TTFT P90 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 144 | 854.53 | 55.59 | 275.71 | 4,364.33 |
+| 168 | 852.34 | 46.83 | 332.53 | 4,958.47 |
+
+At concurrency 168, TTFT met its target and output throughput fell below its
+target. System output throughput includes reasoning tokens.
+
+[Run the GB300 aggregated benchmark and view full TTFT and ITL distributions](https://github.com/ai-dynamo/dynamo/blob/main/recipes/deepseek-v4.1-flash/perf/README.md#gb300-aggregated-recipe).
+
+</div>
+
+<div data-recipe-framework="vllm" data-sku="gb300" data-variant="disagg">
 
 Results for the InferenceX AgentX workload: the public multi-turn coding-agent
 trace (`semianalysis_cc_traces_weka_062126`) replayed for 3,600 s, with mean
@@ -572,7 +656,7 @@ more output tok/s/GPU and 56% more p50 user tok/s. TTFT p90 rises from
 
 </div>
 
-<div data-recipe-framework="sglang" data-sku="gb300">
+<div data-recipe-framework="sglang" data-sku="gb300" data-variant="disagg">
 
 Results for the InferenceX AgentX workload: the public multi-turn coding-agent
 trace (`semianalysis_cc_traces_weka_062126`) replayed for 3,600 s, with mean
@@ -611,7 +695,25 @@ No published benchmark results.
 
 ## Configurations
 
-<div data-recipe-framework="vllm" data-sku="gb300">
+<div data-recipe-framework="vllm" data-sku="gb300" data-variant="agg">
+
+Each worker uses TP4, expert parallelism, and expert load balancing. The
+frontend uses KV-aware routing with a decode-active-request weight of 50.
+
+| Setting | Aggregated GB300 |
+| --- | --- |
+| MoE backend | `deep_gemm_mega_moe` |
+| Attention backend | `FLASHMLA_MEGA_ATTN_DSV41`, MXFP4 indexer KV, sparse logits |
+| KV cache dtype | `fp8_ds_mla` |
+| Speculative decoding | DSpark, 3 draft tokens, probabilistic draft sampling, block rejection sampling, adaptive verification disabled |
+| Max context tokens | 1,048,576 |
+| Max sequences / batched tokens | 1,024 / 16,384 |
+| Max CUDA graph capture size | 512 |
+| GPU memory utilization | 0.92 |
+
+</div>
+
+<div data-recipe-framework="vllm" data-sku="gb300" data-variant="disagg">
 
 The GB300 recipe ports the InferenceX AgentX configuration at concurrency 6600
 from Slurm to Kubernetes without changing engine settings. Each worker Pod runs
@@ -673,7 +775,7 @@ See the linked Kustomize sources for the complete flags and container images.
 
 </div>
 
-<div data-recipe-framework="sglang" data-sku="gb300">
+<div data-recipe-framework="sglang" data-sku="gb300" data-variant="disagg">
 
 The GB300 recipe ports the InferenceX AgentX configuration at concurrency 6600
 from Slurm to Kubernetes without changing engine settings. Each worker Pod runs

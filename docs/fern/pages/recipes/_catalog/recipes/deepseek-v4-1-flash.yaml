@@ -208,6 +208,42 @@ targets:
   expected_performance:
     available: true
     summary: 'Concurrency 64, 359.41 output tok/s/GPU, output per user p50 50.63 tok/s, TTFT p50/p90/p99 177.59/35043.23/82772.24 ms, per-request mean ITL p50/p99 19.75/34.31 ms.'
+- id: vllm-agg-gb300
+  recommended: false
+  badge: community
+  maintainer: hrittikhere
+  hardware:
+    gpu: GB300
+    count: 8
+  runtime:
+    framework: vllm
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.6.0-deepseek-v4.1-flash-dev.2-post.1@sha256:304e7f40c39b6f765a3f7dd2c7dc3793f5e4a9722fa2ddee1a5bb3006ee446d7
+  topology: aggregated
+  techniques:
+  - kv-aware-routing
+  - dspark-speculative-decoding
+  - expert-parallel
+  - eplb
+  - tp4
+  - prefix-caching
+  - mxfp4-indexer-kv
+  - 1m-context
+  - sparse-indexer-logits
+  workload:
+    type: trace-replay
+    traffic: 'Agentic Mooncake trace: 64K median ISL / 400 median OSL, ~90% KV reuse'
+    sla: user output >= 50 tok/s p50 and TTFT p50 < 5 s
+  deploy:
+    asset: recipes/deepseek-v4.1-flash/vllm/agg-gb300-agentic/kustomization.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/deepseek-v4.1-flash/perf/perf.yaml
+  expected_performance:
+    available: true
+    summary: 'Concurrency 144, 854.53 output tok/s/GPU, output per user p50 55.59 tok/s,
+      TTFT p50/p99 275.71/28721.59 ms, per-request mean ITL p50/p99 17.99/156.00 ms.
+      Passes both targets. At concurrency 168, output per user p50 is 46.83 tok/s
+      and TTFT p50 is 332.53 ms.'
 - id: vllm-disagg-gb300-sidecar
   recommended: false
   badge: functional
