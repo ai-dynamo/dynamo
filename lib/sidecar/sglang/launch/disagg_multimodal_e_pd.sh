@@ -111,6 +111,28 @@ if $single_gpu; then
     if ((${#mem_args[@]} == 0)); then mem_args=(--max-total-tokens "$(( 2 * MAX_MODEL_LEN ))"); fi
 fi
 
+sglang_read_launch_options "$sgpy" 0 --dp-size 1 "${engine_args[@]}"
+launch_ranges=()
+http_ports=() nccl_ports=() system_ports=()
+for ((i=1; i<=roles; i++)); do
+    http_ports[i]=$(dyn_port DYN_ENGINE_HTTP_PORT "$i" "$((30000 + 3*i))")
+    nccl_ports[i]=$(dyn_port DYN_NCCL_PORT "$i" "$((29500 + i))")
+    system_ports[i]=$(dyn_port DYN_SYSTEM_PORT "$i" "$((8080 + i))")
+    if ((i <= encoders)); then
+        # A native HTTP encoder has one listener regardless of scheduler width.
+        launch_ranges+=("DYN_ENGINE_HTTP_PORT$i" "${http_ports[i]}" 1)
+    else
+        grpc_port=$(dyn_port DYN_ENGINE_GRPC_PORT "$i" "$((30000 + 3*i + 1))")
+        launch_ranges+=(
+            "DYN_ENGINE_HTTP_PORT$i" "${http_ports[i]}" "$SGLANG_LISTENERS"
+            "DYN_ENGINE_GRPC_PORT$i" "$grpc_port" "$SGLANG_LISTENERS"
+        )
+        sglang_append_kv_ranges "SGLANG_KV_EVENT_PORT$i" none "$SGLANG_LISTENERS"
+    fi
+    launch_ranges+=("DYN_SYSTEM_PORT$i" "${system_ports[i]}" 1)
+done
+sglang_check_port_ranges "${launch_ranges[@]}"
+
 trap dynamo_exit_trap EXIT
 print_launch_banner --multimodal "SGLang native sidecars ($encoders encoders, aggregated PD)" \
     "$model" "${DYN_HTTP_PORT:-8000}"
@@ -122,11 +144,9 @@ for ((i=1; i<=roles; i++)); do
     # Preserve the caller's device order and identifiers (ordinals or GPU UUIDs).
     gpu=$(IFS=,; echo "${group[*]}")
     if ! $single_gpu; then offset=$((offset + tp)); fi
-    http_port=$(dyn_port DYN_ENGINE_HTTP_PORT "$i" "$((30000 + 3*i))")
-    nccl_port=$(dyn_port DYN_NCCL_PORT "$i" "$((29500 + i))")
-    system_port=$(dyn_port DYN_SYSTEM_PORT "$i" "$((8080 + i))")
+    http_port=${http_ports[i]}
     args=(--model-path "$model" --host "$host" --tp-size "$tp" --dp-size 1
-        --encoder-transfer-backend zmq_to_scheduler --nccl-port "$nccl_port" "${engine_args[@]}")
+        --encoder-transfer-backend zmq_to_scheduler --nccl-port "${nccl_ports[i]}" "${engine_args[@]}")
     if ((i <= encoders)); then
         # The unmodified HTTP encoder. Its sidecar has no gRPC service to dial:
         # --grpc-endpoint names the encoder's HTTP listener.
@@ -139,13 +159,11 @@ for ((i=1; i<=roles; i++)); do
             CUDA_VISIBLE_DEVICES="$gpu" "$sgpy" -m sglang.launch_server \
             "${args[@]}" --encoder-only --port "$http_port" &
     else
-        grpc_port=$(dyn_port DYN_ENGINE_GRPC_PORT "$i" "$((30000 + 3*i + 1))")
-        sglang_check_listener_ports "$http_port" "$grpc_port" "$(sglang_listener_count "${args[@]}")"
         sidecar_args=(--grpc-endpoint "$host:$grpc_port" --route-to-encoder)
         CUDA_VISIBLE_DEVICES="$gpu" SGLANG_RUST_SERVER=1 SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF=1 \
             "$sgpy" -m sglang.launch_server \
             "${args[@]}" "${lang_args[@]}" "${mem_args[@]}" --port "$http_port" --grpc-port "$grpc_port" &
     fi
-    DYN_SYSTEM_PORT="$system_port" "${sidecar[@]}" "${sidecar_args[@]}" &
+    DYN_SYSTEM_PORT="${system_ports[i]}" "${sidecar[@]}" "${sidecar_args[@]}" &
 done
 wait_any_exit
