@@ -217,6 +217,7 @@ func TestLPXCyborgPlacementReportsRefusedPlanOneTime(t *testing.T) {
 	require.Equal(t, metav1.ConditionFalse, ready.Status, "the parent reads a failure only from a false Ready")
 	require.Equal(t, v1alpha1.LPXReadyReasonFailed, ready.Reason)
 	require.Contains(t, ready.Message, `gets no pipeline stages: Cyborg partition 0 is in fabric pods "a" and "b"`)
+	require.False(t, meta.IsStatusConditionTrue(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition))
 	require.Equal(t, child.Generation, child.Status.ObservedGeneration, "the refusal is the result for this generation")
 	require.Zero(t, result, "no retry for the refusal")
 
@@ -522,7 +523,8 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 		layout string
 		// wantStages is "<stage>/<stage count> <stages>" for each Pod that stays, in
 		// Grove index order, and "-" for a Pod without a pipeline shape. Nil is no shape on each Pod.
-		wantStages []string
+		wantStages  []string
+		wantPending *bool
 	}{
 		{
 			name:     "in a provision, a Pod takes the fabric pod, the rank and the replica index of its Grove index, also before the Pods with lower indexes exist",
@@ -764,9 +766,10 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 		{
 			name:     "a Pod gets no pipeline shape while a Pod with a stage and its rank has a deletion mark: the Service still has that Pod, and two Pods must not answer as one stage",
 			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,0,0",
-			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
-			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), leaving(staged(placed(2, "a", 0), "0", "2", "1,3"))},
-			want:     []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 2,
+			requests:    []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
+			wantPending: new(true),
+			pods:        []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), leaving(staged(placed(2, "a", 0), "0", "2", "1,3"))},
+			want:        []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 2,
 		},
 		{
 			name:     "the hold is for one rank: the Pods of each other rank get their pipeline shape",
@@ -785,11 +788,18 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			want:     []string{"0 b 0/0", "1 a 0/1"}, wantStages: []string{"1/2 1,3", "-"}, wantCapacity: 2,
 		},
 		{
+			name:     "a departing pod does not hold a completed single stage",
+			replicas: 1, capacity: 1, nodes: nodes("a"), layout: "0,1,1,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "a")}, wantPending: new(false),
+			pods: []*corev1.Pod{staged(placed(0, "a", 0), "0", "1", "4"), leaving(staged(placed(1, "a", 0), "0", "1", "4"))},
+			want: []string{"0 a 0/0"}, wantStages: []string{"0/1 4"}, wantCapacity: 1,
+		}, {
 			name:     "a plan with one stage has no hold: a standalone Cyborg looks for no peer and answers none",
 			replicas: 1, capacity: 1, nodes: nodes("a"), layout: "0,1,1,0",
 			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "a")},
-			pods:     []*corev1.Pod{placed(0, "a", 0), leaving(staged(placed(1, "a", 0), "0", "1", "4"))},
-			want:     []string{"0 a 0/0"}, wantStages: []string{"0/1 4"}, wantCapacity: 1,
+
+			pods: []*corev1.Pod{placed(0, "a", 0), leaving(staged(placed(1, "a", 0), "0", "1", "4"))},
+			want: []string{"0 a 0/0"}, wantStages: []string{"0/1 4"}, wantCapacity: 1,
 		},
 		{
 			name:     "a Pod with a stage and a deletion mark in a terminal phase holds no rank: its Cyborg does not run",
@@ -944,8 +954,11 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			})}
 
 			t.Log("When the controller reconciles the placement")
-			_, refused, err := r.reconcileCyborgPlacement(ctx,
+			pending, refused, err := r.reconcileCyborgPlacement(ctx,
 				pcs, map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg}, map[string]*grovev1alpha1.PodClique{observed.Name: observed}, requests)
+			if tc.wantPending != nil {
+				require.Equal(t, *tc.wantPending, pending[pcsg.Name])
+			}
 			if tc.wantRefused == "" {
 				require.NoError(t, refused)
 			} else {

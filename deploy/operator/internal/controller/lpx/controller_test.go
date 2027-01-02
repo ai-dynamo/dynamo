@@ -1327,6 +1327,7 @@ func TestLPXPublicationChecksLiveChild(t *testing.T) {
 	ctx := t.Context()
 	child, dgd, registry := newLPXTestDGD(t, lpx.PipelineSingle)
 	dgd.Spec.Components[0].Replicas = nil
+	dgd.Annotations[consts.KubeAnnotationGroveUpdateStrategy] = "Coherent"
 	r, selected := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
 	objects := lpxMaterializedObjects(t, r, child, dgd, selected)
 	createLPXTestObjects(t, ctx, r.Client, objects...)
@@ -5085,12 +5086,29 @@ func TestLPXUnobservedDraftReplicas(t *testing.T) {
 	updateTestDGD(t, r, child, dgd)
 	reconcileAndReload(t, r, child)
 	require.EqualValues(t, 2, child.Status.Components["draft"].UpdatedReplicas)
+	prior := child.Status.DeepCopy()
+	dgd.Spec.PriorityClassName = "changed"
+	updateTestDGD(t, r, child, dgd)
+	reconcileAndReload(t, r, child)
+	require.Zero(t, child.Status.Components["draft"].UpdatedReplicas)
+	child.Status = *prior.DeepCopy()
+	require.NoError(t, r.Status().Update(ctx, child))
+	dgd.Spec.PriorityClassName = priority
 	require.NoError(t, r.Delete(ctx, pcs))
 	dgd.GetComponentByName("draft").Replicas = new(int32(1))
 	updateTestDGD(t, r, child, dgd)
 	reconcileAndReload(t, r, child)
 	require.EqualValues(t, 2, child.Status.Components["draft"].Replicas)
 	require.Zero(t, child.Status.Components["draft"].UpdatedReplicas)
+	child.Status = *prior
+	require.NoError(t, r.Status().Update(ctx, child))
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
+	pcs.Finalizers = nil
+	require.NoError(t, r.Update(ctx, pcs))
+	result := reconcileAndReload(t, r, child)
+	require.Positive(t, result.RequeueAfter)
+	require.Zero(t, child.Status.Components["draft"].UpdatedReplicas)
+	require.True(t, apierrors.IsNotFound(r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs)))
 }
 
 func TestLPXWaitsForAllScalingGroups(t *testing.T) {
@@ -5602,7 +5620,10 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 				for name, request := range requests {
 					require.Equal(t, original[name].UID, request.UID)
 				}
-
+				pcsgs, err = getPodCliqueScalingGroups(t.Context(), r.Client, pcs)
+				require.NoError(t, err)
+				require.EqualValues(t, 2, pcsgs[firstWorkload.ScalingGroup()].Spec.Replicas)
+				require.EqualValues(t, 1, pcsgs[secondWorkload.ScalingGroup()].Spec.Replicas)
 			}
 			t.Log("A failed generation must not republish either workload's retired requests")
 			_, err = r.Reconcile(t.Context(), key)
@@ -5974,6 +5995,19 @@ func TestLPXCoherentUpdateDefersCyborgScaleUntilLiveCapacityMatches(t *testing.T
 	pcs.Status.ObservedGeneration = new(pcs.Generation)
 	pcs.Status.UpdateProgress.UpdateEndedAt = new(metav1.Now())
 	require.NoError(t, r.Update(ctx, pcs))
+	live := r.apiReader.(client.WithWatch)
+	r.apiReader = interceptor.NewClient(live, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if err := cl.Get(ctx, key, obj, opts...); err != nil {
+			return err
+		}
+		if latest, ok := obj.(*v1alpha1.LPXGraphDeployment); ok {
+			latest.Generation++
+		}
+		return nil
+	}})
+	reconcileAndReload(t, r, child)
+	require.Zero(t, scaleWrites)
+	r.apiReader = live
 	for range 2 {
 		_, err = r.Reconcile(ctx, key)
 		require.NoError(t, err)

@@ -223,8 +223,12 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 	var pendingPlacement map[string]bool
 	var applied bool
 	if pcs == nil {
-		invalidateChangedReplicas(deployment, dgd, nil)
+		if clearUpdatedReplicas(deployment) {
+			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for PodCliqueSet recreation")
+			return ctrl.Result{RequeueAfter: time.Nanosecond}, nil
+		}
 	} else {
+		adoptCompletedRestart(deployment, dgd, pcs)
 		if !pcs.DeletionTimestamp.IsZero() {
 			invalidateChangedReplicas(deployment, dgd, pcs)
 			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for PodCliqueSet garbage collection")
@@ -281,7 +285,7 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 	}
 	workerErr := validateWorkers(deployment, dgd, pcs, byComponent, pclqs, intent, applied, progress.incomplete)
 	stepErr = errors.Join(stepErr, workerErr)
-	if workloads != nil && !progress.incomplete {
+	if !progress.incomplete {
 		result, err = r.reconcileWorkloads(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests, workloads, external, intent, progress.waiting, applied, workerErr != nil)
 	} else if pcs != nil {
 		if applied && errors.Is(err, lpx.ErrBuildSnapshotAcquisition) {
@@ -323,6 +327,9 @@ func (r *graphReconciler) matchingDGD(ctx context.Context, deployment *v1alpha1.
 	if revision, err := dynamo.LPXInputRevision(dgd, restartToken); err != nil {
 		return nil, fmt.Errorf("compute DynamoGraphDeployment input revision: %w", err)
 	} else if deployment.Spec.InputRevision != revision {
+		if deployment.Status.ObservedGeneration != deployment.Generation {
+			clearUpdatedReplicas(deployment)
+		}
 		log.FromContext(ctx).V(4).Info("LPXDynamoGraphDeployment is outdated", "expectedRevision", revision, "inputRevision", deployment.Spec.InputRevision)
 		return nil, nil
 	}
@@ -340,24 +347,7 @@ func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1al
 
 	owner := client.ObjectKeyFromObject(dgd)
 	// A manifest read can block. Stop obsolete builds now, but keep pins until discovery ends.
-	oldPins := make(map[string]bool)
-	progress.checkpointSources = make(map[string][]string)
-	r.downloads.releaseExcept(owner, func(key string, ref downloadOwner) bool {
-		if ref.dgd.UID != dgd.UID {
-			return false
-		}
-		if len(ref.checkpointSources) > 0 {
-			oldPins[key] = true
-			for _, source := range ref.checkpointSources {
-				if _, selected := progress.selected[source]; selected {
-					progress.checkpointSources[key] = append(progress.checkpointSources[key], source)
-				}
-			}
-			return true
-		}
-		_, selected := progress.selected[key]
-		return selected
-	})
+	oldPins := r.downloads.retainCheckpointSources(dgd, byComponent, &progress)
 	defer func() {
 		if progress.incomplete && deployment.Status.CheckpointDownload != nil {
 			deployment.Status.CheckpointDownload = r.downloads.checkpointStatus(progress.checkpointSources)
@@ -415,6 +405,7 @@ func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1al
 		deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{Checkpoints: confirmed, LastCheckedAt: oldest}
 	}
 	if len(pending) > 0 && !existing {
+		progress.incomplete = true
 		setReadyCondition(deployment, v1beta1.DGDStatePending, checkpointDownloadPendingMessage+": "+strings.Join(pending, ", "))
 		return nil, progress, nil
 	}
@@ -483,7 +474,7 @@ func (r *graphReconciler) reconcileWorkloads(
 			secondsByModel := pipelineRequestDeadlineSeconds(dgd, workload)
 			expired, next := pipelineRequestDeadlines(selected.retained, secondsByModel, deadlineAt)
 			if !scalingRequired && explicit != nil && len(expired) > 0 {
-				remaining, _ := expiredPipelineRequestSuffix(selected.observed(requests, expired), expired, pcsg.Spec.Replicas, pcsg.Spec.MinAvailable)
+				remaining, _ := expiredPipelineRequestSuffix(slices.Collect(maps.Values(selected.retained)), expired, pcsg.Spec.Replicas, pcsg.Spec.MinAvailable)
 				scalingRequired = remaining < pcsg.Spec.Replicas
 			}
 			expiredRequests = append(expiredRequests, expired...)
@@ -546,16 +537,7 @@ func (r *graphReconciler) reconcileWorkloads(
 	}
 	markWorkloadApplied(deployment)
 	// Scale owned groups only when the rollout permits replica writes.
-	capacityChanged, err := r.scaleDownWorkloadCapacity(ctx, pcsgs, explicitReplicas, scalingBlocked)
-	if err != nil {
-		cleanupErr := r.retireExternalRequests(ctx, deployment, external, pcsgs, requests)
-		if len(expiredRequests) > 0 {
-			result, failureErr := r.reconcileSchedulingFailure(ctx, deployment, pcsgs, explicitReplicas, intent, requests, expiredRequests, scalingBlocked)
-			return result, errors.Join(err, cleanupErr, failureErr)
-		}
-		return ctrl.Result{}, errors.Join(err, cleanupErr)
-	}
-
+	capacityChanged, failedScales, scaleErr := r.scaleDownWorkloadCapacity(ctx, pcsgs, explicitReplicas, scalingBlocked)
 	// Retire released requests after scale-down, keeping all removed names pending.
 	if isSchedulingFailedConditionCurrent(deployment) || len(expiredRequests) > 0 && schedulingFailureCoversPipelineRequests(deployment, expiredRequests) {
 		retireReplacedRequests(pcsgs, requests, desiredRequests, missingRequests, expiredRequests)
@@ -564,9 +546,15 @@ func (r *graphReconciler) reconcileWorkloads(
 	// Grove can still need a departing ordinal even though its deadline no longer applies.
 	released := slices.DeleteFunc(slices.Clone(removed), func(request *lpxv1alpha1.LPUPipelineRequest) bool {
 		ref := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef
-		return pipelineRequestCommitted(request) || scalingBlocked && ref != nil && explicitReplicas[ref.Name] != nil && ref.ReplicaIndex < int64(pcsgs[ref.Name].Spec.Replicas)
+		return pipelineRequestCommitted(request) || ref != nil && (scalingBlocked || failedScales[ref.Name]) && explicitReplicas[ref.Name] != nil && ref.ReplicaIndex < int64(pcsgs[ref.Name].Spec.Replicas)
 	})
 	releaseErr := r.deletePipelineRequests(ctx, released)
+	if scaleErr != nil {
+		if len(expiredRequests) > 0 {
+			result, err = r.reconcileSchedulingFailure(ctx, deployment, pcsgs, explicitReplicas, intent, requests, expiredRequests, scalingBlocked)
+		}
+		return result, errors.Join(scaleErr, releaseErr, err)
+	}
 	if releaseErr != nil && (capacityChanged || len(expiredRequests) == 0) {
 		return ctrl.Result{}, releaseErr
 	}
@@ -760,23 +748,25 @@ func (r *graphReconciler) scaleDownWorkloadCapacity(
 	pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup,
 	explicitReplicas map[string]*int32,
 	scalingBlocked bool,
-) (bool, error) {
+) (bool, map[string]bool, error) {
 	if scalingBlocked {
-		return false, nil
+		return false, nil, nil
 	}
 	var capacityChanged bool
+	failed := map[string]bool{}
 	var failures error
 	for _, groupName := range slices.Sorted(maps.Keys(pcsgs)) {
 		pcsg := pcsgs[groupName]
 		if replicas := explicitReplicas[groupName]; replicas != nil {
 			changed, err := scaleDownPodCliqueScalingGroup(ctx, r, pcsg, *replicas)
 			if err != nil {
+				failed[groupName] = true
 				failures = errors.Join(failures, err)
 			}
 			capacityChanged = capacityChanged || changed
 		}
 	}
-	return capacityChanged, failures
+	return capacityChanged, failed, failures
 }
 
 // setScalingDeferredCondition records a capacity wait on the non-nil deployment.
@@ -930,8 +920,7 @@ func (r *graphReconciler) reconcileReadiness(
 		maps.Copy(applicable, groupRequests)
 		current = current && matching && slices.Equal(members, groups[name])
 		if invalidGroups[name] {
-			current = current && selected.workload != nil
-			verified = false
+			current = current && verified
 		}
 		checkConvergence(&observed, name, pendingPlacement[pcsg.Name] || placementWidthPending(pcs, selected.workload), current && verified && len(selected.missing) == 0)
 		conditions := []metav1.Condition{readyCondition(deployment.Generation, readinessState(observed), observed.Message)}
@@ -1048,12 +1037,40 @@ func placementWidthPending(pcs *grovev1alpha1.PodCliqueSet, w *lpx.Workload) boo
 	return false
 }
 
+// A legacy operator can complete a restart with the bare token while leaving
+// the newer child annotation intact. Use that template for this observation.
+func adoptCompletedRestart(child *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet) {
+	restart := dgd.Status.Restart
+	if restart == nil || restart.Phase != v1beta1.RestartPhaseCompleted || restart.ObservedID != child.Annotations[dynamo.LPXRestartAnnotation] || dynamo.LPXRestartRevision(child.Annotations) == "" {
+		return
+	}
+	for _, template := range pcs.Spec.Template.Cliques {
+		if template.Annotations[consts.RestartAnnotation] != restart.ObservedID || template.Annotations[dynamo.LPXRestartRevisionAnnotation] != "" {
+			return
+		}
+	}
+	child.Annotations = maps.Clone(child.Annotations)
+	delete(child.Annotations, dynamo.LPXRestartRevisionAnnotation)
+}
+
+func clearUpdatedReplicas(deployment *v1alpha1.LPXGraphDeployment) bool {
+	changed := false
+	for name, status := range deployment.Status.Components {
+		if status.UpdatedReplicas != 0 {
+			status.UpdatedReplicas = 0
+			deployment.Status.Components[name] = status
+			changed = true
+		}
+	}
+	return changed
+}
+
 func invalidateChangedReplicas(deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet) {
 	if len(deployment.Status.Components) == 0 {
 		return
 	}
 	counts := map[string]int32{}
-	if pcs != nil && pcs.Spec.Template.PriorityClassName == dgd.Spec.PriorityClassName {
+	if pcs.Spec.Template.PriorityClassName == dgd.Spec.PriorityClassName {
 		hash, _ := dynamo.ComputeDGDWorkersSpecHash(dgd)
 		for _, template := range pcs.Spec.Template.Cliques {
 			if templateCurrent(template, hash, deployment.Annotations) {
@@ -1083,4 +1100,32 @@ func availableCheckpointSources(dgd *v1beta1.DynamoGraphDeployment, byComponent 
 		return len(groups[c.ComponentName]) != 1 || key == "" || slices.Contains(pendingBuilds, key)
 	})
 	return dgd
+}
+
+func (q *downloadQueue) retainCheckpointSources(dgd *v1beta1.DynamoGraphDeployment, byComponent map[string]string, progress *downloadProgress) map[string]bool {
+	consumers := map[string]bool{}
+	for name, key := range byComponent {
+		if lpx.CanUseCheckpoint(dgd.GetComponentByName(name)) {
+			consumers[key] = true
+		}
+	}
+	oldPins := make(map[string]bool)
+	progress.checkpointSources = make(map[string][]string)
+	q.releaseExcept(client.ObjectKeyFromObject(dgd), func(key string, ref downloadOwner) bool {
+		if ref.dgd.UID != dgd.UID {
+			return false
+		}
+		if len(ref.checkpointSources) > 0 {
+			oldPins[key] = true
+			for _, source := range ref.checkpointSources {
+				if consumers[source] {
+					progress.checkpointSources[key] = append(progress.checkpointSources[key], source)
+				}
+			}
+			return true
+		}
+		_, selected := progress.selected[key]
+		return selected
+	})
+	return oldPins
 }
