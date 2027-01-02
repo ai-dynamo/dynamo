@@ -182,6 +182,11 @@ class RunResult:
         }
 
 
+def dgd_frontend_endpoint(dgd_name: str) -> str:
+    """The operator forwards Service port 8000 to the Pod's named http port."""
+    return f"{dgd_name}-frontend:8000"
+
+
 @dataclass
 class K8sConfig:
     """K8s-specific configuration."""
@@ -202,6 +207,12 @@ class K8sConfig:
     hf_token: str = ""
     image_pull_secret: str = ""
     export_level: str = "summary"
+
+    @property
+    def default_endpoint(self) -> str:
+        if self.dgd_name:
+            return dgd_frontend_endpoint(self.dgd_name)
+        return f"frontend:{self.frontend_port}"
 
     def to_dict(self) -> dict:
         return {

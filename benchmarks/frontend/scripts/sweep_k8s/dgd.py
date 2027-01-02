@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.request
 
+from sweep_core.models import dgd_frontend_endpoint
 from sweep_k8s.kubectl import (
     delete_pod,
     get_json,
@@ -50,11 +51,13 @@ def wait_model_ready(
     model_name: str,
     max_wait: int = 300,
     namespace: str = "",
+    *,
+    incluster_endpoint: str | None = None,
 ) -> None:
     """Wait for a model to be registered at the frontend /v1/models endpoint.
 
-    Tries direct HTTP first. If the endpoint is not reachable from localhost
-    (in-cluster DNS), falls back to kubectl run to check from inside the cluster.
+    Try direct HTTP first. A host-side port-forward can disappear on restart,
+    so the fallback Pod uses the in-cluster endpoint when provided.
     """
     print(f"  Waiting for model '{model_name}' at http://{endpoint}/v1/models...")
     waited = 0
@@ -75,7 +78,9 @@ def wait_model_ready(
             pass
 
         # Fallback: kubectl-based check for in-cluster endpoints
-        if namespace and _check_model_via_kubectl(endpoint, model_name, namespace):
+        if namespace and _check_model_via_kubectl(
+            incluster_endpoint or endpoint, model_name, namespace
+        ):
             print(f"  Model ready via kubectl (waited {waited}s)")
             return
 
@@ -154,7 +159,13 @@ def dgd_wait_all_ready(
                     f"Worker pods not ready after {retries} retries: {e}"
                 ) from e
 
-    wait_model_ready(endpoint, model_name, max_wait, namespace=namespace)
+    wait_model_ready(
+        endpoint,
+        model_name,
+        max_wait,
+        namespace=namespace,
+        incluster_endpoint=dgd_frontend_endpoint(dgd_name),
+    )
 
 
 def dgd_switch_backend(
