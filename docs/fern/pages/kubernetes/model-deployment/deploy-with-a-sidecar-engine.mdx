@@ -225,6 +225,60 @@ More checks are in [Verify a Worker Registered](../../developer-guide/knowledge-
 </Step>
 </Steps>
 
+## Compare SGLang Weight Checksums
+
+Keep the workers idle with their weights resident during the check. Use the same
+checkpoint, SGLang version, quantization settings, and parallel layout for each load.
+
+To enable weight checks, create a Kubernetes Secret containing a dedicated operator
+token. Set `DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN` on the worker's `runtime` container
+using `env[].valueFrom.secretKeyRef`. The sidecar omits the route when this
+setting is absent or empty.
+
+On SGLang 1.0.0 and later, set `SGLANG_ADMIN_API_KEY` from the same Secret key on
+both the SGLang engine and the `runtime` container. Use a separate Secret key
+for the operator token. If the engine uses `--admin-api-key`, the runtime value
+must match that key. On v0.5.23, the runtime can omit the native admin key.
+If SGLang 1.0.0 or later also uses `--api-key`, set `SGLANG_API_KEY` on the
+runtime from the same Secret key. The sidecar uses it for native HTTP generation
+and the `/server_info` startup and topology checks.
+
+Forward the worker Pod's system port (`9090` by default) and leave the command
+running. Repeat for each worker Pod you want to compare.
+
+```bash
+kubectl port-forward -n "<namespace>" "pod/<worker-pod>" 9090:9090
+```
+
+In a second terminal, load the same token into `WEIGHT_CHECKSUM_TOKEN` and run
+the check. This example uses `raw_checksum` to check
+the tensor bytes as loaded and requires SGLang 1.0.0 or later. On SGLang v0.5.23,
+send `{"action":"checksum"}` instead. Omitting `action` also selects `checksum`.
+
+```bash
+WORKER_URL=http://localhost:9090
+printf 'Authorization: Bearer %s\n' "$WEIGHT_CHECKSUM_TOKEN" |
+  curl --fail-with-body -sS "$WORKER_URL/engine/control/weights_checker" \
+    -H @- -H 'Content-Type: application/json' -d '{"action":"raw_checksum"}'
+```
+
+Weight checks support pipeline parallel size one (`PP=1`). The native SGLang
+listener reports pipeline stage zero and cannot cover multiple independent
+data-parallel replicas in one request. Dynamo rejects multi-replica DP requests
+and reports with missing or duplicate ranks, including repeated records from
+attention-DP listeners. For supported layouts, compare
+`per_engine_checksum` first. If it differs, match entries in `ranks` by
+`parallelism_info` and compare their tensor checksums.
+
+The optional `selector` accepts `all`, `target`, or `draft`. Include a `names`
+list only with `raw_checksum` on deployments with tensor and pipeline parallel
+sizes of one.
+
+Use this route on aggregated, prefill, and decode language sidecars. The native
+SGLang HTTP listeners must be reachable at sidecar startup. Standalone encoder
+sidecars omit the route. The worker returns `503 Service Unavailable` for new
+checks once it starts draining.
+
 ## Clean Up
 
 ```bash

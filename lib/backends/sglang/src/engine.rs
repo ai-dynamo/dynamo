@@ -20,6 +20,8 @@ use dynamo_backend_common::{
 use dynamo_model_card::local_model::runtime_config::{
     TOKEN_BUDGET_RUNTIME_KEY, TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY, TokenBudget,
 };
+use dynamo_runtime::config::environment_names::runtime::system::DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN;
+use dynamo_runtime::prelude::DistributedRuntimeProvider;
 use futures::stream::BoxStream;
 use serde_json::Value;
 use tokio::sync::OnceCell;
@@ -60,6 +62,7 @@ enum NativeService {
 
 struct StartedState {
     listeners: NodeListeners,
+    enable_dp_attention: bool,
     kv_event_sources: Vec<DiscoveredKvEventSource>,
     combined_token_limit: Option<u32>,
 }
@@ -577,6 +580,7 @@ impl LLMEngine for SglangEngine {
         self.state
             .set(StartedState {
                 listeners,
+                enable_dp_attention: node.engine.enable_dp_attention,
                 kv_event_sources,
                 combined_token_limit,
             })
@@ -787,6 +791,51 @@ impl LLMEngine for SglangEngine {
             .listeners
             .abort(&ctx, self.transport.connect_attempt_timeout)
             .await;
+    }
+
+    async fn on_endpoint_ready(
+        &self,
+        endpoint: dynamo_runtime::component::Endpoint,
+    ) -> Result<(), DynamoError> {
+        let Some(state) = self.state.get() else {
+            return Ok(());
+        };
+        let Some(http) = state
+            .listeners
+            .listeners
+            .first()
+            .and_then(|listener| listener.native_http.as_ref())
+        else {
+            return Ok(());
+        };
+        let token = match std::env::var(DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN) {
+            Ok(token) if !token.is_empty() => token,
+            Ok(_) | Err(std::env::VarError::NotPresent) => return Ok(()),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                tracing::warn!(
+                    env_var = DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN,
+                    "SGLang weight checksum route disabled: bearer token must be valid Unicode"
+                );
+                return Ok(());
+            }
+        };
+        let runtime = endpoint.drt();
+        // The diagnostic route is optional, so registration failures must not block model publication.
+        if let Err(error) = http.register_weight_checksums(
+            runtime.engine_routes(),
+            &token,
+            state.listeners.global_dp_size > 1 && !state.enable_dp_attention,
+            runtime.runtime().shutdown_started_token(),
+            self.cancel.clone(),
+            self.lost.clone(),
+        ) {
+            tracing::warn!(
+                env_var = DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN,
+                %error,
+                "SGLang weight checksum route disabled"
+            );
+        }
+        Ok(())
     }
 
     async fn cleanup(&self) -> Result<(), DynamoError> {

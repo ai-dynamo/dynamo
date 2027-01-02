@@ -6,12 +6,13 @@ use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 use axum::{
     Json,
     body::Bytes,
-    http::{Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
 
 /// Legacy body-only callbacks preserve their JSON response and 200/500 status contract.
 pub type EngineRouteCallback =
@@ -42,7 +43,13 @@ pub type EngineHttpCallback = Arc<
 #[derive(Clone)]
 enum Handler {
     Legacy(EngineRouteCallback),
-    Http(EngineHttpCallback),
+    Http(HttpHandler),
+}
+
+#[derive(Clone)]
+struct HttpHandler {
+    callback: EngineHttpCallback,
+    bearer_token: Option<HeaderValue>,
 }
 
 /// Registry for both legacy callbacks and method-aware handlers on `/engine/*`.
@@ -80,6 +87,41 @@ impl EngineRouteRegistry {
 
     /// Register a handler for `/engine/{name}/...` without changing legacy callbacks.
     pub fn register_http(&self, name: String, callback: EngineHttpCallback) -> anyhow::Result<()> {
+        self.register_http_handler(
+            name,
+            HttpHandler {
+                callback,
+                bearer_token: None,
+            },
+        )
+    }
+
+    /// Register a route that requires the supplied operator bearer token.
+    pub fn register_http_with_bearer_token(
+        &self,
+        name: String,
+        token: &str,
+        callback: EngineHttpCallback,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b)),
+            "invalid engine route bearer token"
+        );
+        let mut token = HeaderValue::from_str(token)?;
+        token.set_sensitive(true);
+        self.register_http_handler(
+            name,
+            HttpHandler {
+                callback,
+                bearer_token: Some(token),
+            },
+        )
+    }
+
+    fn register_http_handler(&self, name: String, handler: HttpHandler) -> anyhow::Result<()> {
         anyhow::ensure!(
             name.split('/').all(|segment| {
                 !segment.is_empty()
@@ -99,7 +141,7 @@ impl EngineRouteRegistry {
                 .any(|key| key == &name || key.starts_with(&prefix)),
             "engine route namespace already registered"
         );
-        routes.insert(name, Handler::Http(callback));
+        routes.insert(name, Handler::Http(handler));
         Ok(())
     }
 
@@ -110,14 +152,14 @@ impl EngineRouteRegistry {
         }
     }
 
-    fn get_http(&self, path: &str) -> Option<(EngineHttpCallback, String)> {
+    fn get_http(&self, path: &str) -> Option<(HttpHandler, String)> {
         let (name, suffix) = path.split_once('/').unwrap_or((path, ""));
         let routes = self.routes.read();
-        if let Some(Handler::Http(callback)) = routes.get(path) {
-            return Some((Arc::clone(callback), String::new()));
+        if let Some(Handler::Http(handler)) = routes.get(path) {
+            return Some((handler.clone(), String::new()));
         }
         match routes.get(name) {
-            Some(Handler::Http(callback)) => Some((Arc::clone(callback), suffix.to_owned())),
+            Some(Handler::Http(handler)) => Some((handler.clone(), suffix.to_owned())),
             _ => None,
         }
     }
@@ -138,10 +180,28 @@ fn invalid_json(error: serde_json::Error) -> Response {
         .into_response()
 }
 
+fn has_bearer_token(headers: &HeaderMap, expected: &HeaderValue) -> bool {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(value) = values.next().and_then(|value| value.to_str().ok()) else {
+        return false;
+    };
+    values.next().is_none()
+        && value.split_once(' ').is_some_and(|(scheme, token)| {
+            scheme.eq_ignore_ascii_case("Bearer")
+                && bool::from(
+                    token
+                        .trim_start_matches(' ')
+                        .as_bytes()
+                        .ct_eq(expected.as_bytes()),
+                )
+        })
+}
+
 pub(crate) async fn dispatch(
     registry: &EngineRouteRegistry,
     path: String,
     method: Method,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     // Exact legacy routes keep their precedence and body-only callback contract.
@@ -162,7 +222,7 @@ pub(crate) async fn dispatch(
             }
         };
     }
-    let Some((callback, relative_path)) = registry.get_http(&path) else {
+    let Some((handler, relative_path)) = registry.get_http(&path) else {
         if let Err(error) = parse_json(&body, Value::Null) {
             return invalid_json(error);
         }
@@ -173,6 +233,15 @@ pub(crate) async fn dispatch(
         )
             .into_response();
     };
+    if let Some(token) = &handler.bearer_token
+        && !has_bearer_token(&headers, token)
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response();
+    }
     if body.len() > 64 * 1024 {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     }
@@ -180,7 +249,7 @@ pub(crate) async fn dispatch(
         Ok(value) => value,
         Err(error) => return invalid_json(error),
     };
-    match callback(EngineHttpRequest {
+    match (handler.callback)(EngineHttpRequest {
         method: method.to_string(),
         path: relative_path,
         body: payload,
@@ -223,8 +292,9 @@ mod tests {
                     |State(registry): State<EngineRouteRegistry>,
                      Path(path): Path<String>,
                      method: Method,
+                     headers: HeaderMap,
                      body: Bytes| async move {
-                        dispatch(&registry, path, method, body).await
+                        dispatch(&registry, path, method, headers, body).await
                     },
                 ),
             )
@@ -398,6 +468,7 @@ mod tests {
             &registry,
             "control/pause".into(),
             Method::POST,
+            HeaderMap::new(),
             Bytes::new(),
         )
         .await;

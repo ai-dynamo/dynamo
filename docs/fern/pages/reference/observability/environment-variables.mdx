@@ -82,6 +82,25 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   **Operator preset:** `9090` on worker, prefill, decode, and planner pods.
 </ParamField>
 
+<ParamField path="DYN_SGLANG_WEIGHT_CHECKSUM_TOKEN" type="string" default="unset">
+  Operator bearer token for the SGLang sidecar weight-check route on the worker system listener.
+  An unset or empty value disables the route. A malformed token, including one with a trailing
+  newline, disables the route and logs a warning. The worker still starts and serves inference.
+  Configure this token from a Kubernetes Secret.
+</ParamField>
+
+<ParamField path="SGLANG_ADMIN_API_KEY" type="string" default="unset">
+  Native SGLang admin key used by the sidecar to call `/weights_checker`.
+  Required on SGLang 1.0.0 and later. Set it on the sidecar from the same
+  Secret key as the engine's admin credential.
+</ParamField>
+
+<ParamField path="SGLANG_API_KEY" type="string" default="unset">
+  Native SGLang API key used by the language sidecar for `/generate` and
+  `/server_info`, including the topology lookup for named tensor checks.
+  Set it on the sidecar to match the engine's `--api-key`.
+</ParamField>
+
 <ParamField path="DYN_HTTP_PORT" type="integer" default="8000">
   Frontend HTTP port, where `dynamo_frontend_*` metrics are served at `/metrics`. Also configurable via the `--http-port` flag.
 
