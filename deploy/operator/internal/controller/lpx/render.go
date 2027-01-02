@@ -121,7 +121,7 @@ func (r *graphReconciler) renderPodCliqueSet(
 			// labels of a pin. An authored label would make a new Pod look placed, and no
 			// controller removes an authored gate. Kubernetes accepts a gate only at Pod
 			// creation, so the gate of a placed Cyborg is in its template.
-			for _, label := range []string{cyborgPlacementLabel, cyborgFabricPodLabel, cyborgFabricPodRankLabel, cyborgReplicaIndexLabel} {
+			for _, label := range []string{cyborgPlacementLabel, cyborgFabricPodLabel, cyborgFabricPodRankLabel, cyborgReplicaIndexLabel, cyborgPinWidth} {
 				delete(clique.Labels, label)
 			}
 			clique.Spec.PodSpec.SchedulingGates = slices.DeleteFunc(slices.Clone(clique.Spec.PodSpec.SchedulingGates), func(gate corev1.PodSchedulingGate) bool {

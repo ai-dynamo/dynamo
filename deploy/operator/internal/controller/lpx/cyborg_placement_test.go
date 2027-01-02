@@ -480,6 +480,10 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 		request.Annotations = map[string]string{lpx.WorkloadDigestAnnotation: "earlier"}
 		return request
 	}
+	withWidth := func(pod *corev1.Pod, width int) *corev1.Pod {
+		pod.Labels[cyborgPinWidth] = strconv.Itoa(width)
+		return pod
+	}
 	// A placed Pod with the pipeline shape that its containers read at their start.
 	staged := func(pod *corev1.Pod, stage, count, stages string) *corev1.Pod {
 		pod.Annotations[cyborgPipelineStageAnnotation], pod.Annotations[cyborgPipelineStageCountAnnotation] = stage, count
@@ -630,6 +634,11 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			want:     []string{"0 a 0/0", "1 b 0/1", "2 c 0/2"}, wantCapacity: 3,
 		},
 		{
+			name:     "one survivor records a width of one",
+			replicas: 2, capacity: 2, templateDigest: "later", nodes: nodes("a", "b"),
+			pods: []*corev1.Pod{withWidth(placed(0, "a", 0), 1), gated(1, placement)},
+			want: []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 2,
+		}, {
 			name:     "a pruned clique keeps sparse indices",
 			replicas: 1, capacity: 3, templateDigest: "later", nodes: nodes("a", "c", "e"),
 			pods: []*corev1.Pod{placed(0, "a", 0), placed(2, "c", 0), gated(4, placement)},

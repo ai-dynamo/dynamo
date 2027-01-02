@@ -52,6 +52,7 @@ const (
 	// count, so that the Pods of a fabric pod use each I/O FPGA route equally.
 	cyborgFabricPodLabel     = "lpx.nvidia.com/fabric-pod"
 	cyborgFabricPodRankLabel = "lpx.nvidia.com/fabric-pod-rank"
+	cyborgPinWidth           = "lpx.nvidia.com/pin-width"
 	cyborgReplicaIndexLabel  = "lpx.nvidia.com/replica-index"
 
 	// cyborgPartitionsAnnotation on a placed Cyborg PodClique has, for each Cyborg
@@ -544,6 +545,8 @@ func (r *graphReconciler) placeCyborgPods(
 	}
 	ranks, indexes := make(map[string]map[int]bool), make(map[int]bool)
 	maxRank, stride := 0, 0
+	var knownWidth int
+	var survivors []*corev1.Pod
 	hold := func(fabricPod string, rank, index int) {
 		maxRank = max(maxRank, rank)
 		if retiring && index > rank {
@@ -598,6 +601,16 @@ func (r *graphReconciler) placeCyborgPods(
 				leaving[pod.Labels[cyborgFabricPodRankLabel]] = pod.Name
 			}
 			continue
+		}
+		if retiring {
+			recorded, err := strconv.Atoi(pod.Labels[cyborgPinWidth])
+			if err != nil || recorded <= rank || recorded > math.MaxInt32 || index%recorded != rank || knownWidth != 0 && knownWidth != recorded {
+				knownWidth = -1
+			} else {
+				knownWidth = recorded
+			}
+		} else if pod.Labels[cyborgPinWidth] != "" && pod.Labels[cyborgPinWidth] != strconv.Itoa(int(replicas)) {
+			survivors = append(survivors, pod)
 		}
 		hold(fabricPod, rank, index)
 		if !staged && planned {
@@ -680,9 +693,22 @@ func (r *graphReconciler) placeCyborgPods(
 		}
 	}
 
+	if !unknown && len(surplus) == 0 {
+		for _, pod := range survivors {
+			updated := pod.DeepCopy()
+			updated.Labels[cyborgPinWidth] = strconv.Itoa(int(replicas))
+			if err := r.Patch(ctx, updated, client.MergeFromWithOptions(pod, client.MergeFromWithOptimisticLock{})); client.IgnoreNotFound(err) != nil {
+				errs = append(errs, err)
+				unknown = true
+			}
+		}
+	}
 	width := int(replicas)
 	if retiring {
 		width = retiringRankLimit(stride, maxRank)
+		if knownWidth > 0 {
+			width, stride = knownWidth, knownWidth
+		}
 	}
 	for _, pod := range unplaced {
 		switch {
@@ -741,7 +767,11 @@ func (r *graphReconciler) placeCyborgPods(
 		// A Pod with a version conflict can have a position from an earlier pass, which
 		// this pass does not know. A missing Pod holds nothing. Each other refusal keeps
 		// the position in this pass, and the pins of the other Pods continue.
-		err := r.pinCyborgPod(ctx, pod, fabricPod, rank, index)
+		pinWidth := int(replicas)
+		if retiring {
+			pinWidth = knownWidth
+		}
+		err := r.pinCyborgPod(ctx, pod, fabricPod, rank, index, pinWidth)
 		switch {
 		case apierrors.IsNotFound(err):
 			continue
@@ -792,7 +822,7 @@ func (r *graphReconciler) placeCyborgPods(
 // placement gate: the Pod is never schedulable without its pin, and its
 // containers never start without the labels. A conflict or a missing Pod is the
 // wrapped error of the API server, for the caller to select.
-func (r *graphReconciler) pinCyborgPod(ctx context.Context, pod *corev1.Pod, fabricPod string, rank, index int) error {
+func (r *graphReconciler) pinCyborgPod(ctx context.Context, pod *corev1.Pod, fabricPod string, rank, index, width int) error {
 	pinned := pod.DeepCopy()
 	if pinned.Labels == nil {
 		pinned.Labels = make(map[string]string)
@@ -800,6 +830,9 @@ func (r *graphReconciler) pinCyborgPod(ctx context.Context, pod *corev1.Pod, fab
 	pinned.Labels[cyborgFabricPodLabel] = fabricPod
 	pinned.Labels[cyborgFabricPodRankLabel] = strconv.Itoa(rank)
 	pinned.Labels[cyborgReplicaIndexLabel] = strconv.Itoa(index)
+	if width > 0 {
+		pinned.Labels[cyborgPinWidth] = strconv.Itoa(width)
+	}
 	if pinned.Spec.NodeSelector == nil {
 		pinned.Spec.NodeSelector = make(map[string]string)
 	}
