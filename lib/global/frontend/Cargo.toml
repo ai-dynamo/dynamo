@@ -55,3 +55,4 @@ dynamo-discovery = { workspace = true }
 # The forwarding test serves a local frontend.
 dynamo-llm = { workspace = true }
 dynamo-model-card = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
