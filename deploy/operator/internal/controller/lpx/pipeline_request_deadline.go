@@ -238,9 +238,10 @@ func expiredPipelineRequestSuffix(
 		}
 	}
 	// A failed delete must leave a contiguous live suffix for the next pass.
+	slices.SortFunc(siblings, func(a, b *lpxv1alpha1.LPUPipelineRequest) int { return cmp.Compare(a.Name, b.Name) })
 	removed := append(siblings, expired...)
 	slices.SortFunc(removed[len(siblings):], func(a, b *lpxv1alpha1.LPUPipelineRequest) int {
-		return cmp.Compare(a.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex, b.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex)
+		return cmp.Or(cmp.Compare(a.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex, b.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex), cmp.Compare(a.Name, b.Name))
 	})
 	remaining := min(replicas, int32(first))
 	if minimum != nil && remaining > 0 && remaining < *minimum {

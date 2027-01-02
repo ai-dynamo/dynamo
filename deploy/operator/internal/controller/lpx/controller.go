@@ -222,7 +222,9 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 	var capacityErr error
 	var pendingPlacement map[string]bool
 	var applied bool
-	if pcs != nil {
+	if pcs == nil {
+		invalidateChangedReplicas(deployment, dgd, nil)
+	} else {
 		if !pcs.DeletionTimestamp.IsZero() {
 			invalidateChangedReplicas(deployment, dgd, pcs)
 			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for PodCliqueSet garbage collection")
@@ -763,17 +765,18 @@ func (r *graphReconciler) scaleDownWorkloadCapacity(
 		return false, nil
 	}
 	var capacityChanged bool
+	var failures error
 	for _, groupName := range slices.Sorted(maps.Keys(pcsgs)) {
 		pcsg := pcsgs[groupName]
 		if replicas := explicitReplicas[groupName]; replicas != nil {
 			changed, err := scaleDownPodCliqueScalingGroup(ctx, r, pcsg, *replicas)
 			if err != nil {
-				return false, err
+				failures = errors.Join(failures, err)
 			}
 			capacityChanged = capacityChanged || changed
 		}
 	}
-	return capacityChanged, nil
+	return capacityChanged, failures
 }
 
 // setScalingDeferredCondition records a capacity wait on the non-nil deployment.
@@ -838,6 +841,14 @@ func (r *graphReconciler) reconcileRuntimeResources(ctx context.Context, deploym
 	return nil
 }
 
+func templateCurrent(template *grovev1alpha1.PodCliqueTemplateSpec, hash string, annotations map[string]string) bool {
+	token := annotations[dynamo.LPXRestartAnnotation]
+	revision := dynamo.LPXRestartRevision(annotations)
+	return template.Labels[consts.KubeLabelDynamoWorkerHash] == hash &&
+		(token == "" || template.Annotations[consts.RestartAnnotation] == token) &&
+		(revision == "" || template.Annotations[dynamo.LPXRestartRevisionAnnotation] == revision)
+}
+
 func observedMembers(dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet, group *grovev1alpha1.PodCliqueScalingGroup, hash string, annotations map[string]string) (string, []string, bool) {
 	var owner string
 	var members []string
@@ -856,7 +867,7 @@ func observedMembers(dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodC
 		if template.Labels[dynamo.LPXServingLabel] == consts.KubeLabelValueTrue {
 			owner = name
 		}
-		if template.Labels[consts.KubeLabelDynamoWorkerHash] != hash || annotations[dynamo.LPXRestartAnnotation] != "" && template.Annotations[consts.RestartAnnotation] != annotations[dynamo.LPXRestartAnnotation] || annotations[dynamo.LPXRestartRevisionAnnotation] != "" && template.Annotations[dynamo.LPXRestartRevisionAnnotation] != annotations[dynamo.LPXRestartRevisionAnnotation] {
+		if !templateCurrent(template, hash, annotations) {
 			current = false
 		}
 	}
@@ -917,7 +928,11 @@ func (r *graphReconciler) reconcileReadiness(
 		}
 		groupRequests, matching, verified := selected.forStatus(appliedRequests, pcsg, pcs, dgd, name, len(groups[name]), applied && !invalidGroups[name])
 		maps.Copy(applicable, groupRequests)
-		current = current && !invalidGroups[name] && matching && slices.Equal(members, groups[name])
+		current = current && matching && slices.Equal(members, groups[name])
+		if invalidGroups[name] {
+			current = current && selected.workload != nil
+			verified = false
+		}
 		checkConvergence(&observed, name, pendingPlacement[pcsg.Name] || placementWidthPending(pcs, selected.workload), current && verified && len(selected.missing) == 0)
 		conditions := []metav1.Condition{readyCondition(deployment.Generation, readinessState(observed), observed.Message)}
 		setPipelineRequestReadyCondition(&conditions, deployment.Generation, groupRequests)
@@ -1034,17 +1049,25 @@ func placementWidthPending(pcs *grovev1alpha1.PodCliqueSet, w *lpx.Workload) boo
 }
 
 func invalidateChangedReplicas(deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet) {
-	hash, _ := dynamo.ComputeDGDWorkersSpecHash(dgd)
+	if len(deployment.Status.Components) == 0 {
+		return
+	}
+	counts := map[string]int32{}
+	if pcs != nil && pcs.Spec.Template.PriorityClassName == dgd.Spec.PriorityClassName {
+		hash, _ := dynamo.ComputeDGDWorkersSpecHash(dgd)
+		for _, template := range pcs.Spec.Template.Cliques {
+			if templateCurrent(template, hash, deployment.Annotations) {
+				counts[template.Labels[consts.KubeLabelDynamoComponent]]++
+			}
+		}
+	}
 	for name, members := range lpx.ComponentGroups(dgd) {
 		for _, member := range members {
-			status := deployment.Status.Components[member]
-			count := 0
-			for _, template := range pcs.Spec.Template.Cliques {
-				if template.Labels[consts.KubeLabelDynamoComponent] == member && template.Labels[consts.KubeLabelDynamoWorkerHash] == hash {
-					count++
-				}
+			status, ok := deployment.Status.Components[member]
+			if !ok {
+				continue
 			}
-			if count == 0 || member != name && int32(count) != ptr.Deref(dgd.GetComponentByName(member).Replicas, 1) {
+			if counts[member] == 0 || member != name && counts[member] != ptr.Deref(dgd.GetComponentByName(member).Replicas, 1) {
 				status.UpdatedReplicas = 0
 				deployment.Status.Components[member] = status
 			}

@@ -957,6 +957,7 @@ func TestLPXSharedWorkloadComponentDeadlines(t *testing.T) {
 		target, draft *int64
 		wantSeconds   int64
 		wantFailed    bool
+		onlyDraft     string
 	}{
 		{name: "target wakes first", target: new(int64(120)), draft: new(int64(300)), wantSeconds: 120},
 		{name: "expanded drafts wake first", target: new(int64(300)), draft: new(int64(120)), wantSeconds: 120},
@@ -964,10 +965,12 @@ func TestLPXSharedWorkloadComponentDeadlines(t *testing.T) {
 		{name: "unlimited drafts", target: new(int64(120)), wantSeconds: 120},
 		{name: "all unlimited"},
 		{name: "only target expired", target: new(int64(30)), draft: new(int64(300)), wantFailed: true},
+		{name: "only second draft expired", draft: new(int64(30)), wantFailed: true, onlyDraft: "draft1"},
+		{name: "only first draft expired", draft: new(int64(30)), wantFailed: true, onlyDraft: "draft0"},
 		{name: "only drafts expired", target: new(int64(300)), draft: new(int64(30)), wantFailed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Log("Publish target and two draft requests with the same scheduling start")
+			t.Log("Publish target and two draft requests")
 			child, dgd, registry := newLPXSpecDecodeTestDGD(t)
 			r, selected := newPreparedLPXTestReconciler(t, registry, t.Context(), child, dgd)
 			objects := lpxMaterializedObjects(t, r, child, dgd, selected)
@@ -979,7 +982,11 @@ func TestLPXSharedWorkloadComponentDeadlines(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, requests, 3)
 			for _, request := range requests {
-				request.Status = newTestPipelineRequest(child, pcs, request.Name, started, lpxv1alpha1.RequestPhasePending).Status
+				start := started
+				if tc.onlyDraft != "" && request.Annotations[pipelineRequestModelAnnotation] != tc.onlyDraft {
+					start = time.Now()
+				}
+				request.Status = newTestPipelineRequest(child, pcs, request.Name, start, lpxv1alpha1.RequestPhasePending).Status
 				require.NoError(t, r.Update(t.Context(), request))
 			}
 
@@ -993,6 +1000,9 @@ func TestLPXSharedWorkloadComponentDeadlines(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, r.Get(t.Context(), key.NamespacedName, child))
 			require.Equal(t, tc.wantFailed, meta.IsStatusConditionTrue(child.Status.Conditions, schedulingFailedCondition))
+			if tc.onlyDraft != "" {
+				require.Equal(t, map[string][]int64{selected.workload.ScalingGroup() + "/" + tc.onlyDraft: {started.Unix()}}, child.Status.FailedSchedulingStarts)
+			}
 			if tc.wantFailed {
 				require.Positive(t, result.RequeueAfter)
 			} else if tc.wantSeconds != 0 {
@@ -1311,6 +1321,45 @@ func TestPipelineRequestDeadlineFailureMustPersistBeforeCleanup(t *testing.T) {
 	require.Equal(t, 1, scaleWrites)
 	require.Equal(t, 1, deletes)
 	requirePipelineRequestNotFound(t, ctx, r.Client, pending.Namespace, pending.Name)
+}
+
+func TestLPXPublicationChecksLiveChild(t *testing.T) {
+	ctx := t.Context()
+	child, dgd, registry := newLPXTestDGD(t, lpx.PipelineSingle)
+	dgd.Spec.Components[0].Replicas = nil
+	r, selected := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
+	objects := lpxMaterializedObjects(t, r, child, dgd, selected)
+	createLPXTestObjects(t, ctx, r.Client, objects...)
+	pcs := findLPXTestPodCliqueSet(t, objects)
+	base := r.apiReader.(client.WithWatch)
+	for _, change := range []string{"failed", "replaced", "edited", "deleting", "current"} {
+		r.apiReader = interceptor.NewClient(base, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := cl.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if latest, ok := obj.(*v1alpha1.LPXGraphDeployment); ok {
+				switch change {
+				case "failed":
+					meta.SetStatusCondition(&latest.Status.Conditions, metav1.Condition{Type: schedulingFailedCondition, Reason: pipelineRequestDeadlineExceededReason, Status: metav1.ConditionTrue, ObservedGeneration: latest.Generation})
+				case "replaced":
+					latest.UID = "other"
+				case "edited":
+					latest.Generation++
+				case "deleting":
+					latest.DeletionTimestamp = new(metav1.Now())
+				}
+			}
+			return nil
+		}})
+		reconcileAndReload(t, r, child)
+		requests, err := r.getPipelineRequests(ctx, pcs)
+		require.NoError(t, err)
+		if change == "current" {
+			require.Len(t, requests, 1)
+		} else {
+			require.Empty(t, requests, change)
+		}
+	}
 }
 
 func TestLPXDeadlineWaitsForScalingGroup(t *testing.T) {
@@ -2208,18 +2257,28 @@ func TestLPXExternalScaleRejectsInvalidReplicaCount(t *testing.T) {
 	r, selected := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
 	objects := lpxMaterializedObjects(t, r, child, dgd, selected)
 	pcsg := getResource[*grovev1alpha1.PodCliqueScalingGroup](t, objects, selected.workload.ScalingGroup())
-	pcsg.Spec.Replicas = 1<<31 - 1
+	pcsg.Spec.Replicas = 2497
 	createLPXTestObjects(t, ctx, r.Client, objects...)
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
+	require.ErrorContains(t, err, "between 0 and 2496")
+	empty := &lpxv1alpha1.LPUPipelineRequestList{}
+	require.NoError(t, r.List(ctx, empty))
+	require.Empty(t, empty.Items)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcsg), pcsg))
+	pcsg.Spec.Replicas = 1<<31 - 1
+	require.NoError(t, r.Update(ctx, pcsg))
 
 	publishSelectedLPXForTest(t, ctx, r, child, selected)
-	pod, _ := journalLPXTestAgent(t, r, child, selected, objects, 0)
+	pod, seed := journalLPXTestAgent(t, r, child, selected, objects, 0)
 	r.downloads.ensure(dgd, modelDownloadTestBuildID, func(context.Context) (bool, error) { return true, nil })
 	t.Log("Reject the invalid count but still release the Pod and obsolete build")
-	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
 	require.ErrorContains(t, err, "between 0 and 2496")
 	requests := &lpxv1alpha1.LPUPipelineRequestList{}
 	require.NoError(t, r.List(ctx, requests))
 	require.Len(t, requests.Items, 1)
+	require.Equal(t, seed.UID, requests.Items[0].UID)
+	require.True(t, requests.Items[0].DeletionTimestamp.IsZero())
 	require.True(t, apierrors.IsNotFound(r.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{})))
 	require.NotContains(t, r.downloads.jobs, modelDownloadTestBuildID)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcsg), pcsg))
@@ -3817,7 +3876,7 @@ func TestLPXTemplateChangeDuringDownload(t *testing.T) {
 				require.NotContains(t, pcs.Spec.Template.Cliques[0].Annotations, dynamo.LPXRestartRevisionAnnotation)
 			case "equal restart":
 				require.Equal(t, "manual", pcs.Spec.Template.Cliques[0].Annotations[consts.RestartAnnotation])
-				child.Annotations = map[string]string{dynamo.LPXRestartAnnotation: "manual", dynamo.LPXRestartRevisionAnnotation: "manual"}
+				child.Annotations = map[string]string{dynamo.LPXRestartAnnotation: "manual", dynamo.LPXRestartRevisionAnnotation: dynamo.NewLPXRestartRevision("manual")}
 				require.NoError(t, r.Update(ctx, child))
 			case "restart":
 				child.Annotations = map[string]string{dynamo.LPXRestartAnnotation: "2026-11-15T12:00:00Z"}
@@ -3858,7 +3917,8 @@ func TestLPXTemplateChangeDuringDownload(t *testing.T) {
 			}
 			if change == "equal restart" {
 				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
-				require.Equal(t, "manual", pcs.Spec.Template.Cliques[0].Annotations[dynamo.LPXRestartRevisionAnnotation])
+				require.NotEmpty(t, dynamo.LPXRestartRevision(child.Annotations))
+				require.Equal(t, dynamo.LPXRestartRevision(child.Annotations), pcs.Spec.Template.Cliques[0].Annotations[dynamo.LPXRestartRevisionAnnotation])
 				rv := pcs.ResourceVersion
 				reconcileAndReload(t, r, child)
 				require.EqualValues(t, 1, child.Status.Components["lpx"].UpdatedReplicas)
@@ -4219,6 +4279,15 @@ func TestSpecDecodeStatusCountsCompleteDraftInstances(t *testing.T) {
 				require.True(t, meta.IsStatusConditionTrue(target.Conditions, v1alpha1.LPXReadyCondition))
 				require.Equal(t, int32(2), draft.Replicas)
 				require.Equal(t, int32(2), draft.UpdatedReplicas)
+				if scenario == "updating" {
+					require.Zero(t, target.UpdatedReplicas)
+					completed := observed.DeepCopy()
+					firstDraft.Status.UpdateProgress.UpdateEndedAt = new(metav1.Now())
+					prepare.reconcileReadiness(t.Context(), completed, dgd, pcs, pcsgs, pclqs, appliedPipelineRequests(pcs, pcsgs, requests), nil, nil, nil, true)
+					require.EqualValues(t, 1, completed.Status.Components["lpx"].UpdatedReplicas)
+					require.EqualValues(t, 2, completed.Status.Components["draft"].UpdatedReplicas)
+					firstDraft.Status.UpdateProgress.UpdateEndedAt = nil
+				}
 				require.Equal(t, new(int32(2)), draft.ReadyReplicas)
 				require.Equal(t, new(int32(2)), draft.ScheduledReplicas)
 				require.Equal(t, new(int32(1)), target.AvailableReplicas)
@@ -4998,6 +5067,32 @@ func committedLPXTestPod(pod *corev1.Pod) *lpxv1alpha1.Committed {
 	}
 }
 
+func TestLPXUnobservedDraftReplicas(t *testing.T) {
+	ctx := t.Context()
+	child, dgd, registry := newLPXSpecDecodeTestDGD(t)
+	r, selected := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
+	pcs := findLPXTestPodCliqueSet(t, lpxMaterializedObjects(t, r, child, dgd, selected))
+	pcs.Finalizers = []string{"test.example/hold"}
+	createLPXTestObjects(t, ctx, r.Client, pcs)
+	priority := dgd.Spec.PriorityClassName
+	dgd.Spec.PriorityClassName = "changed"
+	updateTestDGD(t, r, child, dgd)
+	reconcileAndReload(t, r, child)
+	require.Empty(t, child.Status.Components)
+	child.Status.Components = map[string]v1alpha1.LPXComponentStatus{"draft": {ComponentReplicaStatus: v1beta1.ComponentReplicaStatus{Replicas: 2, UpdatedReplicas: 2}}}
+	require.NoError(t, r.Status().Update(ctx, child))
+	dgd.Spec.PriorityClassName = priority
+	updateTestDGD(t, r, child, dgd)
+	reconcileAndReload(t, r, child)
+	require.EqualValues(t, 2, child.Status.Components["draft"].UpdatedReplicas)
+	require.NoError(t, r.Delete(ctx, pcs))
+	dgd.GetComponentByName("draft").Replicas = new(int32(1))
+	updateTestDGD(t, r, child, dgd)
+	reconcileAndReload(t, r, child)
+	require.EqualValues(t, 2, child.Status.Components["draft"].Replicas)
+	require.Zero(t, child.Status.Components["draft"].UpdatedReplicas)
+}
+
 func TestLPXWaitsForAllScalingGroups(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -5429,7 +5524,7 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 				}
 			}
 			if tc.failWrite != "" {
-				r.Client = failLPXGroupWrite(t, r.Client.(client.WithWatch), firstWorkload.ScalingGroup(), tc.failWrite)
+				r.Client = failLPXGroupWrite(t, r.Client.(client.WithWatch), firstWorkload.ScalingGroup(), tc.failWrite, original)
 			}
 			_, err = r.Reconcile(t.Context(), key)
 			if tc.failWrite != "" {
@@ -5500,13 +5595,14 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 
 			if tc.failWrite != "" {
 				r.Client = base
-				if tc.reduce {
-					return
-				}
 				reconcileAndReload(t, r, child)
 				requests, err = r.getPipelineRequests(t.Context(), pcs)
 				require.NoError(t, err)
 				require.Len(t, requests, 3)
+				for name, request := range requests {
+					require.Equal(t, original[name].UID, request.UID)
+				}
+
 			}
 			t.Log("A failed generation must not republish either workload's retired requests")
 			_, err = r.Reconcile(t.Context(), key)
@@ -6182,7 +6278,7 @@ func lpxTestAgentCliqueName(workload *lpx.Workload, model int, replica int32) st
 	return workload.RequestSpec(model, replica).NodeLocal.AgentPodCliqueRef.Name
 }
 
-func failLPXGroupWrite(t *testing.T, base client.WithWatch, group, write string) client.Client {
+func failLPXGroupWrite(t *testing.T, base client.WithWatch, group, write string, original map[string]*lpxv1alpha1.LPUPipelineRequest) client.Client {
 	t.Helper()
 	return interceptor.NewClient(base, interceptor.Funcs{
 		SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
@@ -6194,6 +6290,9 @@ func failLPXGroupWrite(t *testing.T, base client.WithWatch, group, write string)
 		Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			if req, ok := obj.(*lpxv1alpha1.LPUPipelineRequest); ok && req.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name == group {
 				require.Equal(t, "delete", write, "failed capacity reduction must prevent deletion")
+				require.EqualValues(t, 2, req.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex)
+				require.Contains(t, original, req.Name)
+				require.Equal(t, original[req.Name].UID, req.UID)
 				return errors.New("delete conflict")
 			}
 			return cl.Delete(ctx, obj, opts...)

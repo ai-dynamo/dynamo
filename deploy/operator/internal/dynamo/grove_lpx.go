@@ -239,7 +239,7 @@ func setLPXRuntimeNamespaces(pcs *grovev1alpha1.PodCliqueSet, statuses map[strin
 }
 
 func lpxRevisionCurrent(revision groveComponentRevisionState) bool {
-	return revision.currentPCSRevisionHash != nil && revision.updatedReplicas > 0 && revision.updatedReplicas == revision.replicas && (!revision.updateInProgress || revision.updateEnded)
+	return revision.updatedReplicas > 0 && revision.updatedReplicas == revision.replicas && (!revision.updateInProgress || revision.updateEnded)
 }
 
 func groupFullyUpdated(group *grovev1alpha1.PodCliqueScalingGroup, desired int32) bool {
