@@ -43,7 +43,11 @@ from dynamo.vllm.benchmark_additional_config import (
     get_benchmark_config,
 )
 from dynamo.vllm.constants import DisaggregationMode
-from dynamo.vllm.handlers import _build_vllm_kv_hints, _translate_vllm_client_errors
+from dynamo.vllm.handlers import (
+    _build_vllm_kv_hints,
+    _translate_vllm_client_errors,
+    build_sampling_params,
+)
 from dynamo.vllm.headless import build_headless_namespace
 from dynamo.vllm.state_agent import StateAgentSettings, state_agent_settings
 from dynamo.vllm.tests.conftest import make_cli_args_fixture
@@ -2373,6 +2377,48 @@ def test_build_sampling_params_rejects_guided_json_reference_cycles(schema):
         build_sampling_params(request, default_sampling_params={})
 
     assert error.value.code == 400
+
+
+@pytest.mark.parametrize(
+    ("vocab_size", "bad_words_token_ids"),
+    [
+        (32, [[-1]]),
+        (32, [[32]]),
+        (32, [[5, 2**31]]),
+        (32, [[2**63]]),
+        (32, [[True]]),
+        (32, [[1.5]]),
+        (32, [["3"]]),
+        (32, [3]),
+        (32, [[]]),
+        (32, [[5], []]),
+        (None, [[]]),
+        (None, [[-1]]),
+        (None, [[2**31]]),
+    ],
+)
+def test_build_sampling_params_rejects_invalid_bad_words_token_ids(
+    vocab_size, bad_words_token_ids
+):
+    # Without a vocabulary, call as the omni handler does: no vocab_size argument.
+    kwargs = {} if vocab_size is None else {"vocab_size": vocab_size}
+    with pytest.raises(InvalidArgument, match="bad_words_token_ids"):
+        build_sampling_params(
+            _token_request(bad_words_token_ids=bad_words_token_ids),
+            default_sampling_params={},
+            **kwargs,
+        )
+
+
+@pytest.mark.parametrize("bad_words_token_ids", [[], [[0], [5, 31]]])
+def test_build_sampling_params_keeps_in_vocab_bad_words_token_ids(bad_words_token_ids):
+    sp = build_sampling_params(
+        _token_request(bad_words_token_ids=bad_words_token_ids),
+        default_sampling_params={},
+        vocab_size=32,
+    )
+
+    assert sp.bad_words_token_ids == bad_words_token_ids
 
 
 @pytest.mark.parametrize(
