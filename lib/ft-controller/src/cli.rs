@@ -52,7 +52,7 @@ pub struct Cli {
 
     /// Port of the first store rebuild; each rebuild takes the next port.
     /// Worlds that share nodes need ranges that do not overlap.
-    #[arg(long, default_value_t = 29650)]
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..), default_value_t = 29650)]
     pub store_port_base: u16,
 
     /// Time between status polls.
@@ -173,12 +173,13 @@ impl Cli {
         }
         let mut urls = BTreeMap::new();
         for (&rank, member) in &members {
-            let url = member.url.as_str().trim_end_matches('/').to_string();
-            if let Some(other) = urls.insert(url, rank) {
-                bail!(
-                    "--rank {other} and --rank {rank} have the same URL {}",
-                    member.url
-                );
+            // Request URLs drop the query and fragment.
+            let mut url = member.url.clone();
+            url.set_query(None);
+            url.set_fragment(None);
+            let url = url.as_str().trim_end_matches('/').to_string();
+            if let Some(other) = urls.insert(url.clone(), rank) {
+                bail!("--rank {other} and --rank {rank} have the same URL {url}");
             }
         }
         let mut explicit = BTreeSet::new();
@@ -382,8 +383,10 @@ mod tests {
         let duplicate = members_error(&["--rank", "0=http://a:1", "--rank", "0=http://b:1"]);
         assert!(duplicate.contains("more than once"), "{duplicate}");
 
-        let same_url = members_error(&["--rank", "0=http://a:1", "--rank", "1=http://a:1/"]);
-        assert!(same_url.contains("same URL"), "{same_url}");
+        for other in ["1=http://a:1/", "1=http://a:1?x=1", "1=http://a:1/#x"] {
+            let same_url = members_error(&["--rank", "0=http://a:1", "--rank", other]);
+            assert!(same_url.contains("same URL"), "{other}: {same_url}");
+        }
 
         let stranger = members_error(&["--rank", "0=http://a:1", "--store-host", "1=10.0.0.1"]);
         assert!(stranger.contains("not a member"), "{stranger}");
@@ -409,6 +412,14 @@ mod tests {
         ])
         .unwrap();
         assert!(world.members().unwrap_err().to_string().contains("--world"));
+    }
+
+    #[test]
+    fn rejects_store_port_base_zero() {
+        let port = |port| parse(&["--rank", "0=http://a:1", "--store-port-base", port]);
+        assert!(port("0").is_err());
+        assert_eq!(port("1").unwrap().store_port_base, 1);
+        assert_eq!(port("65535").unwrap().store_port_base, 65535);
     }
 
     #[test]

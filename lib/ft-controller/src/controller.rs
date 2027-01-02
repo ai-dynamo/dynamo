@@ -109,6 +109,11 @@ impl Settings {
                 "policy.max_rounds must be at least 1".to_string(),
             ));
         }
+        if self.store_port_base == 0 {
+            return Err(ConfigError(
+                "store_port_base must be at least 1".to_string(),
+            ));
+        }
         Ok(())
     }
 }
@@ -1346,5 +1351,8 @@ mod tests {
         let mut budget = settings();
         budget.policy.max_rounds = 0;
         assert!(budget.validate().unwrap_err().0.contains("max_rounds"));
+        let mut port = settings();
+        port.store_port_base = 0;
+        assert!(port.validate().unwrap_err().0.contains("store_port_base"));
     }
 }

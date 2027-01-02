@@ -372,6 +372,7 @@ pub fn decide(
         return Decision::Escalate("no survivors: every rank is dead".to_string());
     }
     if incident.rounds_sent == 0 && incident.dead.is_empty() && healthy.len() == survivors.len() {
+        incident.fault_since.clear();
         return Decision::Cleared;
     }
     // vLLM reports a fault: a survivor reports one, survivors did before a
@@ -1040,6 +1041,19 @@ mod tests {
         let faulted = world(vec![unhealthy(); 3]);
         let decision = decide(&faulted, &store(3), &mut incident, &policy(), t0 + 11 * S);
         assert_eq!(decision, Decision::Retry { store: None });
+    }
+
+    #[test]
+    fn a_cleared_incident_keeps_no_fault_time() {
+        let t0 = Instant::now();
+        let mut incident = Incident::new(t0);
+        let faulted = world(vec![unhealthy(), healthy(), healthy()]);
+        decide(&faulted, &store(3), &mut incident, &policy(), t0 + S);
+        assert_eq!(incident.faulted_at(), Some(t0 + S));
+        let back = world(vec![healthy(); 3]);
+        let decision = decide(&back, &store(3), &mut incident, &policy(), t0 + 2 * S);
+        assert_eq!(decision, Decision::Cleared);
+        assert_eq!(incident.faulted_at(), None);
     }
 
     #[test]
