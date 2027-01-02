@@ -316,6 +316,7 @@ The annotation and these checks apply only to a change of `spec.backendFramework
 <ParamField path="restart" type="Restart">
   Restart policy for the graph. Must be unset on creation; set or change `restart.id` on an existing DGD to trigger a restart.
   Graphs containing LPX components require explicit `restart.strategy.type: Parallel`; Sequential and omitted strategies are rejected.
+  For the restart procedure, admission rules, and status phases, see [Restart a DGD](../../kubernetes/operations/restart-a-dgd.md).
 </ParamField>
 
 <Indent>

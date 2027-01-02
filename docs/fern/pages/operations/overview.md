@@ -28,6 +28,12 @@ To install the Kubernetes monitoring stack, see [Install the Observability Stack
 
 [Fault Tolerance](../kubernetes/fault-tolerance/introduction.md) covers request migration, request rejection, admission control, and graceful shutdown on a running deployment. To check that recovery works, see [Test Fault Handling on Kubernetes](../developer-guide/knowledge-base/concepts/fault-tolerance/test-fault-handling-on-kubernetes.mdx).
 
+## Lifecycle
+
+| Page | Use it to |
+| --- | --- |
+| [Restart a DGD](../kubernetes/operations/restart-a-dgd.md) | Restart every component of an existing DGD and monitor the restart to completion. |
+
 ## Performance
 
 | Page | Use it to |
