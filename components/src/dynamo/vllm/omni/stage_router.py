@@ -8,7 +8,10 @@ import logging
 import uuid
 from typing import Any, AsyncGenerator, Dict, List
 
-from vllm_omni.distributed.omni_connectors import initialize_orchestrator_connectors
+from vllm_omni.distributed.omni_connectors import (
+    SharedMemoryConnector,
+    initialize_orchestrator_connectors,
+)
 
 from dynamo import prometheus_names
 from dynamo.common.model_taints import register_model_taint_route
@@ -21,7 +24,7 @@ from dynamo.common.utils.output_modalities import (
 )
 from dynamo.llm import ModelInput, WorkerType, register_model
 from dynamo.llm.exceptions import InvalidArgument
-from dynamo.runtime import DistributedRuntime
+from dynamo.runtime import Context, DistributedRuntime
 from dynamo.vllm.main import setup_metrics_collection
 from dynamo.vllm.omni.args import OmniConfig
 from dynamo.vllm.omni.connectors import register_dynamoomni_nixl_connector
@@ -36,8 +39,11 @@ from dynamo.vllm.omni.request_validation import (
 from dynamo.vllm.omni.stage_worker import (
     _connector_key,
     _ensure_stage_connectors,
+    _is_stopped,
     _resolve_model_type,
     _restore_completion_output_attrs,
+    _run_stage,
+    _unlink_shm,
     _uses_nixl_connector,
 )
 from dynamo.vllm.omni.types import StageOutput
@@ -50,6 +56,19 @@ from dynamo.vllm.omni.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+async def _collect_stage(
+    client: Any, stage_request: dict, context: Context | None, output: dict
+) -> bool:
+    if _is_stopped(context):
+        return False
+    async for chunk in await client.round_robin(stage_request, context=context):
+        data = chunk.data()
+        if isinstance(data, (str, bytes)):
+            data = json.loads(data)
+        output.update(data)
+    return True
 
 
 class OmniStageRouter:
@@ -88,7 +107,9 @@ class OmniStageRouter:
                 raise
 
         try:
-            _, self.connectors = initialize_orchestrator_connectors(connector_configs_path)  # type: ignore[arg-type]
+            _, self.connectors = initialize_orchestrator_connectors(
+                connector_configs_path
+            )  # type: ignore[arg-type]
         except FileNotFoundError:
             logger.warning(
                 "Router: connector config %s not found; continuing without connectors",
@@ -115,9 +136,11 @@ class OmniStageRouter:
     async def generate(
         self,
         request: dict,
-        context,  # noqa: ARG002 — context unused; router generates its own request_id
+        context: Context | None,
     ) -> AsyncGenerator[dict, None]:
         """Run the request through each stage and format the final output."""
+        if _is_stopped(context):
+            return
         json_schema_stage_index(
             request,
             self.stage_configs,
@@ -161,24 +184,31 @@ class OmniStageRouter:
                 return
 
             if stage_idx == 0:
-                # This is a workaround for now to pass in the raw request to stage 0. StageRequest validates it but ignores any unknown keys, so it gets passed through.
-                stage_request = {"request_id": request_id, **request}
+                # The producer and every consumer must use the same unique SHM key.
+                stage_request = {**request, "request_id": request_id}
             else:
                 stage_request = stage_outputs[-1].to_next_stage_request(request_id)
 
-            raw_stage_output = {}
             logger.info(
                 "Router: stage %d request keys=%s",
                 stage_idx,
                 list(stage_request.keys()),
             )
-            # For now, it is just one chunk output from the stage. Keeping the loop style in mind if in future we decide to stream multiple chunks from the stage.
-            async for chunk in await client.round_robin(stage_request):
-                data = chunk.data()
-                if isinstance(data, (str, bytes)):
-                    data = json.loads(data)
-                raw_stage_output.update(data)
-            stage_outputs.append(StageOutput.model_validate(raw_stage_output))
+            # Keep received handles even if disconnect wins the race with EOF.
+            raw_stage_output: dict = {}
+            output = None
+            try:
+                completed = await _run_stage(
+                    _collect_stage(client, stage_request, context, raw_stage_output),
+                    context,
+                )
+                if not completed or _is_stopped(context):
+                    return
+                output = StageOutput.model_validate(raw_stage_output)
+            finally:
+                if output is None or not raw_stage_output:
+                    self._discard_stage_output(request_id, stage_idx, raw_stage_output)
+            stage_outputs.append(output)
 
             if stage_outputs[-1].error:
                 yield {"error": stage_outputs[-1].error, "finished": True}
@@ -235,14 +265,50 @@ class OmniStageRouter:
         if output_format is not None:
             fmt_ctx["output_format"] = output_format
 
+        if _is_stopped(context):
+            self._discard_stage_output(request_id, stage_idx, raw_stage_output)
+            return
         async for chunk in self._format_output(
             final,
             request_id,
             request_type,
             fmt_ctx,
             final_stage_id=self.stage_configs[-1].stage_id,
+            context=context,
         ):
+            if _is_stopped(context):
+                return
             yield chunk
+
+    def _discard_stage_output(
+        self, request_id: str, stage_idx: int, output: dict
+    ) -> None:
+        shm_meta = output.get("shm_meta")
+        if isinstance(shm_meta, dict) and shm_meta.get("name") == request_id:
+            _unlink_shm(request_id)
+            return
+
+        # With no reply, the worker may have stopped before get() or the
+        # transport may have dropped its output after put(). Both use our ID.
+        stage_id = self.stage_configs[stage_idx].stage_id
+        if not output and stage_idx:
+            source = self.stage_configs[stage_idx - 1].stage_id
+            incoming = self.connectors.get(_connector_key(source, stage_id))
+            if isinstance(incoming, SharedMemoryConnector) and incoming.cleanup(
+                request_id
+            ):
+                return
+
+        target = (
+            self.stage_configs[stage_idx + 1].stage_id
+            if stage_idx + 1 < len(self.stage_configs)
+            else "router"
+        )
+        outgoing = self.connectors.get(_connector_key(stage_id, target))
+        if isinstance(outgoing, SharedMemoryConnector):
+            outgoing.cleanup(request_id)
+        elif not output and target == "router" and outgoing is None:
+            _unlink_shm(request_id)
 
     async def _format_output(
         self,
@@ -251,6 +317,7 @@ class OmniStageRouter:
         request_type: RequestType,
         ctx: dict,
         final_stage_id: int = 0,
+        context: Context | None = None,
     ) -> AsyncGenerator[dict, None]:
         """Read OmniRequestOutput from connector (multi-node) or SHM (single-node) and format."""
         # --- Connector path (multi-node: router and final stage on different machines) ---
@@ -301,6 +368,8 @@ class OmniStageRouter:
                 logger.warning("Router: no shm_meta in stage output")
                 return
             result = shm_deserialize(shm_meta)
+        if _is_stopped(context):
+            return
         chunk = await self._formatter.format(
             result, request_id, request_type=request_type, **ctx
         )

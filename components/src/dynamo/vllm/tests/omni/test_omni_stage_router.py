@@ -4,6 +4,9 @@
 """Unit tests for OmniStageRouter."""
 
 import asyncio
+import uuid
+from contextlib import closing, suppress
+from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -12,9 +15,13 @@ import pytest
 from dynamo.common.protocols.image_protocol import NvCreateImageRequest
 from dynamo.common.utils.output_modalities import RequestType
 from dynamo.llm.exceptions import InvalidArgument
+from dynamo.runtime import Context
 
 try:
+    from vllm_omni.distributed.omni_connectors import SharedMemoryConnector
+
     from dynamo.vllm.omni import stage_router
+    from dynamo.vllm.omni.stage_worker import OmniStageWorker
 except ImportError:
     pytest.skip("vLLM omni dependencies not available", allow_module_level=True)
 
@@ -41,7 +48,9 @@ class _StageClient:
     def __init__(self, handler):
         self._handler = handler
 
-    async def round_robin(self, request):
+    async def round_robin(self, request, *, context=None):
+        self.context = context
+
         async def _gen():
             payload = await self._handler(request)
             yield _Chunk(payload)
@@ -65,6 +74,7 @@ def _make_router(stage_configs, stage_clients, formatter=None, output_modalities
     )
     router.stage_configs = stage_configs
     router.stage_clients = stage_clients
+    router.connectors = {}
     router._formatter = formatter or AsyncMock()
     return router
 
@@ -183,13 +193,16 @@ async def test_generate_passes_stage_connector_refs_opaquely():
         formatter=mock_formatter,
     )
 
+    context = Context()
     p1, p2 = _patched_generate(router, {"prompt": "x"})
     with p1, p2:
         with patch.object(
             stage_router, "shm_deserialize", return_value=SimpleNamespace()
         ):
-            [c async for c in router.generate({"prompt": "x"}, None)]
+            [c async for c in router.generate({"prompt": "x"}, context)]
 
+    assert router.stage_clients["stage0"].context is context
+    assert router.stage_clients["stage1"].context is context
     # Router must forward stage_connector_refs and original_prompt verbatim — never inspect them.
     assert stage1_received["stage_connector_refs"] == {
         "0": {"shm_name": "abc", "size": 42}
@@ -198,6 +211,210 @@ async def test_generate_passes_stage_connector_refs_opaquely():
     assert stage1_received["request_id"] == "req-1"
     # 'finished' must be stripped — it is a router signal, not a stage protocol field.
     assert "finished" not in stage1_received
+
+
+@pytest.mark.parametrize("stop_at", ["before_reply", "boundary", "before_get"])
+async def test_disconnect_releases_unread_connector_output(stop_at):
+    context = Context()
+    configs = [_make_stage_cfg(0), _make_stage_cfg(1)]
+    receiver = MagicMock()
+    worker = OmniStageWorker(MagicMock(), configs[1], {("0", "1"): receiver}, 1)
+
+    async def finish_stage(request):
+        ok, _, ref = producer.put("0", "1", request["request_id"], {"tokens": [1]})
+        assert ok
+        if stop_at != "before_get":
+            context.stop_generating()
+        if stop_at == "before_reply":
+            await asyncio.Event().wait()
+        return {"stage_connector_refs": {"0": ref}, "finished": True}
+
+    async def dispatch(request, *, context):
+        context.stop_generating()
+        return (_Chunk(c) async for c in worker.generate(request, context))
+
+    first = AsyncMock(side_effect=finish_stage)
+    second = SimpleNamespace(round_robin=AsyncMock(side_effect=dispatch))
+    router = _make_router(
+        configs,
+        {"stage0": _StageClient(first), "stage1": second},
+        output_modalities=["image"],
+    )
+    # The router and producer have separate connector instances in deployment.
+    with (
+        SharedMemoryConnector({}) as producer,
+        SharedMemoryConnector({}) as edge,
+        patch.object(edge, "cleanup", wraps=edge.cleanup) as cleanup,
+    ):
+        router.connectors = {("0", "1"): edge}
+        other_id = str(uuid.uuid4())
+        assert producer.put("0", "1", other_id, {"tokens": [2]})[0]
+        request = {"prompt": "x", "request_id": other_id}
+        async with asyncio.timeout(2):
+            assert [c async for c in router.generate(request, context)] == []
+        request_id = first.call_args.args[0]["request_id"]
+        cleanup.assert_called_once_with(request_id)
+        with pytest.raises(FileNotFoundError):
+            SharedMemory(name=request_id).close()
+        assert producer.get("0", "1", other_id)[0] == {"tokens": [2]}
+
+    if stop_at != "before_get":
+        second.round_robin.assert_not_called()
+    else:
+        second.round_robin.assert_awaited_once()
+        receiver.get.assert_not_called()
+    router._formatter.format.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "stop_at", ["before_reply", "together", "before_eof", "before_format"]
+)
+async def test_disconnect_unlinks_unread_final_shm(stop_at):
+    stopped = asyncio.Event()
+    context = SimpleNamespace(
+        is_stopped=stopped.is_set,
+        is_killed=lambda: False,
+        async_killed_or_stopped=stopped.wait,
+    )
+
+    async def stream():
+        if stop_at != "before_format":
+            # Publish the handle and signal disconnect in the same loop turn.
+            stopped.set()
+        if stop_at == "before_reply":
+            await asyncio.Event().wait()
+        yield _Chunk({"shm_meta": {"name": segment.name, "size": 1}, "finished": True})
+        if stop_at == "before_eof":
+            await asyncio.Event().wait()
+
+    client = SimpleNamespace(round_robin=AsyncMock(return_value=stream()))
+    router = _make_router(
+        [_make_stage_cfg(0)], {"stage0": client}, output_modalities=["image"]
+    )
+    if stop_at != "before_reply":
+        # A legacy SHM reply can arrive even with a router connector configured.
+        # Only the received metadata identifies this as a direct SHM output.
+        router.connectors = {("0", "router"): MagicMock()}
+    validate = stage_router.StageOutput.model_validate
+
+    def validate_output(raw):
+        output = validate(raw)
+        if stop_at == "before_format":
+            stopped.set()
+        return output
+
+    with (
+        closing(SharedMemory(create=True, size=1)) as segment,
+        patch.object(stage_router.uuid, "uuid4", return_value=segment.name),
+        patch.object(
+            stage_router.StageOutput, "model_validate", side_effect=validate_output
+        ),
+        patch.object(stage_router, "shm_deserialize") as read,
+    ):
+        try:
+            async with asyncio.timeout(2):
+                assert [
+                    c async for c in router.generate({"prompt": "x"}, context)
+                ] == []
+            with pytest.raises(FileNotFoundError):
+                SharedMemory(name=segment.name).close()
+        finally:
+            with suppress(FileNotFoundError):
+                segment.unlink()
+    read.assert_not_called()
+    router._formatter.format.assert_not_called()
+
+
+async def test_disconnect_during_formatting_drops_final_chunk():
+    context = Context()
+
+    async def format_output(*args, **kwargs):
+        context.stop_generating()
+        return {"finished": True}
+
+    stage = _StageClient(AsyncMock(return_value={"shm_meta": {"x": 1}}))
+    router = _make_router(
+        [_make_stage_cfg(0)], {"stage0": stage}, output_modalities=["image"]
+    )
+    router._formatter.format.side_effect = format_output
+    with patch.object(stage_router, "shm_deserialize"):
+        assert [c async for c in router.generate({"prompt": "x"}, context)] == []
+    router._formatter.format.assert_awaited_once()
+
+
+@pytest.mark.parametrize("during_dispatch", [False, True], ids=["stream", "dispatch"])
+async def test_disconnect_interrupts_silent_stage(during_dispatch):
+    context = Context()
+    closed = asyncio.Event()
+
+    async def stall(request, **kwargs):
+        try:
+            context.stop_generating()
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    client = (
+        SimpleNamespace(round_robin=stall) if during_dispatch else _StageClient(stall)
+    )
+    router = _make_router(
+        [_make_stage_cfg(0)], {"stage0": client}, output_modalities=["image"]
+    )
+
+    async with asyncio.timeout(2):
+        assert [c async for c in router.generate({"prompt": "x"}, context)] == []
+    assert closed.is_set()
+
+
+async def test_disconnect_aborts_stage_zero_before_stage_one():
+    stopped = asyncio.Event()
+    context = SimpleNamespace(
+        is_stopped=stopped.is_set,
+        is_killed=lambda: False,
+        async_killed_or_stopped=stopped.wait,
+    )
+    steps = []
+    closed = asyncio.Event()
+
+    async def generate(prompt, *, request_id, sampling_params_list):
+        try:
+            for step in range(40):
+                steps.append(step)
+                if step == 3:
+                    stopped.set()
+                await asyncio.sleep(0)
+                yield {"step": step}
+        finally:
+            closed.set()
+
+    engine = SimpleNamespace(
+        generate=generate, abort=AsyncMock(), get_tokenizer=AsyncMock()
+    )
+    connector = MagicMock()
+    connector.put.return_value = (True, 0, {"ref": "x"})
+    configs = [_make_stage_cfg(0), _make_stage_cfg(1)]
+    worker = OmniStageWorker(engine, configs[0], {("0", "1"): connector}, 0, ["image"])
+
+    async def round_robin(request, *, context=None):
+        return (_Chunk(chunk) async for chunk in worker.generate(request, context))
+
+    first = SimpleNamespace(round_robin=AsyncMock(side_effect=round_robin))
+    second = AsyncMock()
+    router = _make_router(
+        configs, {"stage0": first, "stage1": second}, output_modalities=["image"]
+    )
+
+    async with asyncio.timeout(2):
+        assert [c async for c in router.generate({"prompt": "x"}, context)] == []
+
+    assert 4 <= len(steps) < 40
+    assert closed.is_set()
+    engine.abort.assert_awaited_once_with(
+        first.round_robin.call_args.args[0]["request_id"]
+    )
+    connector.put.assert_not_called()
+    second.round_robin.assert_not_called()
+    router._formatter.format.assert_not_called()
 
 
 @pytest.mark.asyncio

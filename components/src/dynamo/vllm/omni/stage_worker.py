@@ -15,7 +15,9 @@ import tempfile
 import uuid
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Any, AsyncGenerator, Iterator
+from functools import partial
+from multiprocessing.shared_memory import SharedMemory
+from typing import Any, AsyncGenerator, Callable, Coroutine, Iterator, TypeVar
 
 import torch
 import yaml
@@ -26,12 +28,13 @@ from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 from vllm_omni.distributed.omni_connectors import initialize_orchestrator_connectors
 from vllm_omni.engine.orchestrator import build_engine_core_request_from_tokens
 from vllm_omni.entrypoints.async_omni import AsyncOmni
+from vllm_omni.entrypoints.async_omni_base import ABORT_TIMEOUT_S
 from vllm_omni.entrypoints.stage_utils import serialize_obj, shm_write_bytes
 from vllm_omni.inputs.data import OmniTokensPrompt
 
 from dynamo import prometheus_names
 from dynamo.llm import ModelType
-from dynamo.runtime import DistributedRuntime
+from dynamo.runtime import Context, DistributedRuntime
 from dynamo.vllm.errors import vllm_client_error_to_public_error
 from dynamo.vllm.health_check import VllmOmniHealthCheckPayload
 from dynamo.vllm.main import setup_metrics_collection
@@ -52,6 +55,75 @@ from dynamo.vllm.omni.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
+
+
+def _is_stopped(context: Context | None) -> bool:
+    return context is not None and (context.is_stopped() or context.is_killed())
+
+
+def _unlink_shm(name: str) -> None:
+    """Discard a final output without copying or decoding the payload."""
+    # The other end of a cancelled stream may have already unlinked it.
+    with contextlib.suppress(FileNotFoundError):
+        with contextlib.closing(SharedMemory(name=name)) as segment:
+            segment.unlink()
+
+
+async def _cleanup_unpublished_output(
+    connector: Any, request_id: str, from_stage: str, to_stage: str
+) -> None:
+    # Transfer engines such as Mooncake key producer buffers by stage pair.
+    # Check the cleanup API only on disconnect, without importing optional engines.
+    cleanup = connector.cleanup
+    if {"from_stage", "to_stage"} <= inspect.signature(cleanup).parameters.keys():
+        result = cleanup(request_id, from_stage=from_stage, to_stage=to_stage)
+    else:
+        result = cleanup(request_id)
+    await ensure_awaited(result)
+
+
+async def _finish_cleanup(cleanup: asyncio.Future[Any]) -> None:
+    """Let a pending abort finish even if the caller drops the stream."""
+    try:
+        await asyncio.shield(cleanup)
+    except asyncio.CancelledError:
+        await asyncio.gather(cleanup, return_exceptions=True)
+        raise
+
+
+async def _run_stage(
+    work: Coroutine[Any, Any, _T],
+    context: Context | None,
+    *,
+    abort: Callable[[], Coroutine[Any, Any, None]] | None = None,
+) -> _T | None:
+    """Race the whole stage against disconnect, even before its first chunk."""
+    if context is None:
+        return await work
+
+    stopped = asyncio.ensure_future(context.async_killed_or_stopped())
+    task = asyncio.create_task(work)
+    try:
+        await asyncio.wait((task, stopped), return_when=asyncio.FIRST_COMPLETED)
+        if stopped.done():
+            stopped.result()
+            return None
+        return task.result()
+    finally:
+        stopped.cancel()
+        try:
+            # Engines with an explicit abort need the reader to stay open.
+            if not task.done() and abort is not None:
+                await abort()
+        finally:
+            cancelling = task.cancel()
+            drain = asyncio.gather(task, stopped, return_exceptions=True)
+            if cancelling:
+                await _finish_cleanup(drain)
+            else:
+                await drain
 
 
 @dataclass
@@ -102,7 +174,12 @@ class OmniStageWorker:
             stage_config, "requires_multimodal_data", False
         )
 
-    async def generate(self, request: dict, context) -> AsyncGenerator[dict, None]:
+    async def generate(
+        self, request: dict, context: Context
+    ) -> AsyncGenerator[dict, None]:
+        if _is_stopped(context):
+            return
+
         schema_stage = json_schema_stage_index(
             request,
             [self.stage_config],
@@ -125,9 +202,12 @@ class OmniStageWorker:
                     self._fetch_stage_inputs(stage_connector_refs, request_id)
                 )
             except RuntimeError as e:
-                yield {"error": str(e), "finished": True}
+                if not _is_stopped(context):
+                    yield {"error": str(e), "finished": True}
                 return
 
+            if _is_stopped(context):
+                return
             if len(stage_list) != len(
                 self._engine_input_source or stage_connector_refs
             ):
@@ -169,6 +249,8 @@ class OmniStageWorker:
                 tokenizer_getter=self.engine.get_tokenizer,
                 stage_config=self.stage_config,
             )
+            if _is_stopped(context):
+                return
             prompt = parsed["engine_inputs"]
             original_prompt = parsed["original_prompt"]
             sampling_params_list_override = parsed["sampling_params_list"]
@@ -191,13 +273,25 @@ class OmniStageWorker:
                 sp = [apply_json_schema_response_format(request, sp[0] if sp else None)]
         except VLLMClientError as e:
             raise vllm_client_error_to_public_error(e) from e
+
         last_result = None
 
-        try:
+        async def generate_stage() -> bool:
+            nonlocal last_result
+            if _is_stopped(context):
+                return False
             async for chunk in self.engine.generate(
                 prompt, request_id=request_id, sampling_params_list=sp
             ):
                 last_result = chunk
+            return True
+
+        try:
+            completed = await _run_stage(
+                generate_stage(),
+                context,
+                abort=partial(self._abort_generation, request_id),
+            )
         except VLLMClientError as e:
             raise vllm_client_error_to_public_error(e) from e
         except Exception as e:
@@ -210,9 +304,12 @@ class OmniStageWorker:
                 e,
                 exc_info=True,
             )
-            yield {"error": str(e), "finished": True}
+            if not _is_stopped(context):
+                yield {"error": str(e), "finished": True}
             return
 
+        if not completed or _is_stopped(context):
+            return
         _ensure_cumulative_token_ids(last_result)
 
         # --- Write output ---
@@ -246,7 +343,14 @@ class OmniStageWorker:
                     e,
                     exc_info=True,
                 )
-                yield {"error": f"connector.put() raised: {e}", "finished": True}
+                if not _is_stopped(context):
+                    yield {"error": f"connector.put() raised: {e}", "finished": True}
+                return
+            if _is_stopped(context):
+                if ok:
+                    await _cleanup_unpublished_output(
+                        connector, request_id, from_s, to_s
+                    )
                 return
             if not ok:
                 yield {"error": "connector.put() failed", "finished": True}
@@ -292,7 +396,17 @@ class OmniStageWorker:
                     e,
                     exc_info=True,
                 )
-                yield {"error": f"router connector.put() raised: {e}", "finished": True}
+                if not _is_stopped(context):
+                    yield {
+                        "error": f"router connector.put() raised: {e}",
+                        "finished": True,
+                    }
+                return
+            if _is_stopped(context):
+                if ok:
+                    await _cleanup_unpublished_output(
+                        router_connector, request_id, from_s, "router"
+                    )
                 return
             if not ok:
                 yield {"error": "router connector.put() failed", "finished": True}
@@ -305,7 +419,26 @@ class OmniStageWorker:
 
         # SHM fallback -- only works when router and final stage are on the same node.
         shm_meta = shm_write_bytes(serialize_obj(last_result), name=request_id)
+        if _is_stopped(context):
+            _unlink_shm(shm_meta["name"])
+            return
         yield {"shm_meta": shm_meta, "finished": True}
+
+    async def _abort_generation(self, request_id: str) -> None:
+        # AsyncOmni.generate() already performs a bounded abort on cancellation.
+        # An explicit abort here can spend a second timeout on the same request.
+        if isinstance(self.engine, AsyncOmni) or not hasattr(self.engine, "abort"):
+            return
+
+        abort = self.engine.abort(request_id)
+        try:
+            await _finish_cleanup(
+                asyncio.create_task(asyncio.wait_for(abort, ABORT_TIMEOUT_S))
+            )
+        except (TimeoutError, RuntimeError):
+            logger.warning(
+                "Stage %d failed to abort %s", self.stage_id, request_id, exc_info=True
+            )
 
     def _build_engine_core_request_from_upstream(
         self,
@@ -347,18 +480,8 @@ class OmniStageWorker:
             prompt=tokens_prompt,
             params=params,
         )
-        # Pre-built EngineCoreRequests skip the output processor registration
-        # in _build_add_request_message (the isinstance(prompt, EngineCoreRequest)
-        # branch bypasses that block).  Register manually so that the engine's
-        # output processor can match the response back to this request.
+        # StagePool.submit_initial() registers the request on admission.
         prompt.external_req_id = prompt.request_id
-        self.engine.engine.output_processors[0].add_request(
-            request=prompt,
-            prompt=None,
-            parent_req=None,
-            request_index=0,
-            queue=None,
-        )
         return prompt
 
     def _process_stage_inputs(self, stage_list: list[_Proxy], original_prompt: Any):
