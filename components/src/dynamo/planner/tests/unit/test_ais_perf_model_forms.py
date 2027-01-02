@@ -238,7 +238,27 @@ def _local_interpolation_config(tmp_path):
         Path(aisim_core.__file__).parent / "systems" / "h200_sxm.yaml",
         root / "h200_sxm.yaml",
     )
-    model_name = "Qwen/Qwen3-0.6B"
+    # Keep model metadata local too: the offline cache has no Hugging Face configs.
+    model_dir = tmp_path / "tiny-qwen3"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen3",
+                "architectures": ["Qwen3ForCausalLM"],
+                "num_hidden_layers": 1,
+                "hidden_size": 256,
+                "intermediate_size": 512,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "max_position_embeddings": 1024,
+                "vocab_size": 256,
+                "torch_dtype": "bfloat16",
+            }
+        )
+    )
+    model_name = str(model_dir)
     model = models.get_model(
         model_name, sdk_config.ModelConfig(forward_model="fpm"), "vllm"
     )

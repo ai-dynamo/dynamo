@@ -340,11 +340,10 @@ in that update. During automatic capture, `Immediate` allows new workers to
 start cold. `WaitForCheckpoint` holds new replicas at zero until the snapshot
 is ready. Availability depends on whether old workers keep serving.
 
-##### AISimulate 0.15.0.dev202612010000000115
+##### AISim 0.15.0
 
-**Change:** Dynamo now pins AISimulate `0.15.0.dev202612010000000115`, replacing
-`0.15.0.dev202611130000000104`. Planner, the DGDR profiler, and mocker workers run the AISimulate
-that their image installs. On `b200_sxm`, `b300_sxm`, `gb200`, `gb300`, `h100_sxm`, `h200_sxm`,
+**Change:** Dynamo pins AISim to `0.15.0`. Planner, the DGDR profiler, and mocker workers use the version in their image.
+On `b200_sxm`, `b300_sxm`, `gb200`, `gb300`, `h100_sxm`, `h200_sxm`,
 `l40s`, and `rtx_pro_6000_server`, the new release accepts these backend versions:
 
 | Backend | Accepted versions | No longer accepted |
@@ -356,8 +355,9 @@ that their image installs. On `b200_sxm`, `b300_sxm`, `gb200`, `gb300`, `h100_sx
 `a100_sxm` and `b60` keep their versions. The profiler writes the current version into
 `--ais-perf-model`, so newly generated deployments move to the versions marked current. An
 execution profile loads only when the pinned release compiles the same engine as the one recorded in
-the profile, so profiles generated with the old pin can fail to load, although both releases use
-engine spec schema version 30.
+the profile. AISim 0.15.0 uses engine spec schema version 32. Profiles from earlier versions can fail to load.
+
+AISim 0.15.0 stores model IDs in a manifest. Offline deployments that use Hugging Face model IDs need the model configurations in `AISIM_DATA_CACHE/model-configs/`.
 
 The new release no longer packages its operation-latency tables. The first process in a container
 that needs them downloads them from the public Hugging Face dataset `ai-dynamo/aisim-data`, at the
@@ -406,6 +406,8 @@ a process that cannot reach `huggingface.co`, or that runs with `HF_HUB_OFFLINE=
    `aisim_core.data.default_systems.op_latency_pin()` returns the repository and the commit.
    `AISIM_DATA_CACHE` must still be writable. To keep the download across Pod restarts elsewhere,
    point `AISIM_DATA_CACHE` at a persistent volume.
+4. For each Hugging Face model ID, run `aisim data fetch --category model-config --model <model-id>` on a host with network access.
+   Mount the resulting `AISIM_DATA_CACHE` directory in the offline Pods.
 
 **Existing deployments:** A running DGD keeps the AISimulate version of the images that it names
 until you change those images. An operator upgrade alone moves new profiling work to the new pin:
