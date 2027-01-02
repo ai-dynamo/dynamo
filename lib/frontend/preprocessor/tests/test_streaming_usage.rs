@@ -1053,6 +1053,47 @@ async fn test_chat_streaming_with_cached_tokens_propagation() {
 }
 
 #[tokio::test]
+async fn test_early_cached_tokens_reach_the_tracker_before_the_terminal() {
+    let request = create_chat_request(Some(true), Some(true));
+    let response_generator = Box::new(request.response_generator("early-cached-1".to_string()));
+    let tracker = response_generator.tracker();
+    let usage = |cached_tokens| AoaiCompletionUsage {
+        prompt_tokens: 0,
+        completion_tokens: 1,
+        total_tokens: 1,
+        prompt_tokens_details: Some(PromptTokensDetails {
+            cached_tokens: Some(cached_tokens),
+            ..Default::default()
+        }),
+        completion_tokens_details: None,
+    };
+    let mut outputs = build_backend_outputs_with_cached_tokens(None);
+    outputs[0].completion_usage = Some(usage(0));
+    outputs[1].completion_usage = Some(usage(7));
+    let ctx = Arc::new(MockContext::new());
+    let backend_stream = dynamo_runtime::engine::ResponseStream::new(
+        Box::pin(stream::iter(outputs.into_iter().map(Annotated::from_data))),
+        ctx.clone(),
+    );
+
+    let mut transformed_stream = Box::pin(OpenAIPreprocessor::transform_postprocessor_stream(
+        backend_stream,
+        response_generator,
+        ctx,
+        false,
+        true,
+        None,
+        Default::default(),
+    ));
+    assert!(transformed_stream.next().await.is_some());
+    assert!(transformed_stream.next().await.is_some());
+    assert_eq!(tracker.cached_tokens(), None);
+    drop(transformed_stream);
+
+    assert_eq!(tracker.cached_tokens(), Some(7));
+}
+
+#[tokio::test]
 async fn test_cmpl_nonstreaming_has_usage_and_cached_tokens() {
     // Non-streaming completions must include usage in final aggregated response and propagate cached_tokens
     let mut request = create_cmpl_request(None, false);

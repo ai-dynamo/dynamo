@@ -1406,6 +1406,9 @@ pub(crate) struct ResponseState {
     prefill_cached_tokens: Option<u32>,
     /// The engine's prefix-cache hit count from `PromptInfo`, when reported early.
     prompt_cached_tokens: Option<u32>,
+    /// Whether the first token chunk is still to be sent, which carries the
+    /// cached count when one is already known.
+    early_usage_pending: bool,
     output_logprobs: Option<u32>,
     expect_prompt_logprobs: bool,
     prompt_info: Option<pb::PromptInfo>,
@@ -1415,6 +1418,11 @@ pub(crate) struct ResponseState {
 
 impl ResponseState {
     pub(crate) fn new(request: &PreprocessedRequest, mode: DisaggregationMode) -> Self {
+        let prefill_cached_tokens = request
+            .prefill_result
+            .as_ref()
+            .and_then(|prefill| prefill.prompt_tokens_details.as_ref())
+            .and_then(|details| details.cached_tokens);
         Self {
             prompt_tokens: request.token_ids.len() as u32,
             has_media: request
@@ -1424,12 +1432,9 @@ impl ResponseState {
             multimodal_prompt_token_ids: None,
             completion_tokens: 0,
             mode,
-            prefill_cached_tokens: request
-                .prefill_result
-                .as_ref()
-                .and_then(|prefill| prefill.prompt_tokens_details.as_ref())
-                .and_then(|details| details.cached_tokens),
+            prefill_cached_tokens,
             prompt_cached_tokens: None,
+            early_usage_pending: true,
             output_logprobs: request.output_options.logprobs,
             expect_prompt_logprobs: request.output_options.prompt_logprobs.is_some(),
             prompt_info: None,
@@ -1551,6 +1556,16 @@ impl ResponseState {
             // the frontend matches a stop string it cancels the stream, and vLLM's
             // terminal response never arrives.
             self.attach_prompt_data(&mut mapped);
+            // The cached count is known before vLLM's terminal, which never
+            // arrives once the client or a stop string ends the stream: from
+            // the prefill leg on a decode leg, from `PromptInfo` otherwise.
+            if std::mem::take(&mut self.early_usage_pending) {
+                let usage =
+                    self.completion_usage(self.completion_tokens, self.prompt_cached_tokens);
+                if usage.prompt_tokens_details.is_some() {
+                    mapped.completion_usage = Some(usage);
+                }
+            }
             return Ok(Some(mapped));
         };
         if finish.num_output_tokens != self.completion_tokens {
