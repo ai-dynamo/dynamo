@@ -523,6 +523,11 @@ impl<C: ClientCodec> GenerateExchange for Exchange<C> {
             .assembler
             .finish()
             .ok_or_else(|| DynamoError::msg("SGLang stream ended without a response"))?;
+        // SGLang answers a unary request that it aborted with an error by that
+        // error, not by the response so far.
+        if let Some(error) = super::inspect::unary_abort_error(&response) {
+            return Err(error);
+        }
         match self.codec.encode_response(&response)? {
             Encoded::Native => Ok(Some(response)),
             Encoded::Replace(value) => Ok(Some(value)),

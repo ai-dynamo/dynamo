@@ -490,3 +490,64 @@ fn migration_keeps_encoder_media_on_the_request() {
     assert!(payload.get("image_data").is_none());
     assert_eq!(payload["sampling_params"]["max_new_tokens"], 3);
 }
+
+/// SGLang answers a unary request that it aborted with an error by the
+/// abort's status and message, not by the response so far. A stream ends on
+/// a frame that carries the abort.
+#[test]
+fn unary_answers_an_errored_abort_with_the_error() {
+    let body = json!({"input_ids": [1], "sampling_params": {"max_new_tokens": 4}});
+    let chunk = |bound: &mut Bound, response: Value, frames: &mut Vec<Value>| {
+        let output = crate::generate_format::inspect(response, false)
+            .unwrap()
+            .output;
+        bound
+            .exchange
+            .chunk(output, false, &mut |frame| frames.push(frame.clone()))
+            .unwrap();
+    };
+    let partial =
+        json!({"output_ids": [2], "text": "partial", "meta_info": {"finish_reason": null}});
+    let last = |finish: &Value| json!({"output_ids": [], "text": "", "meta_info": {"finish_reason": finish}});
+    let abort = |status: u16| json!({"type": "abort", "message": "media decode failed", "status_code": status, "err_type": null});
+
+    for (finish, status) in [
+        (abort(432), Some(StatusCode::BAD_REQUEST)),
+        (abort(500), Some(StatusCode::INTERNAL_SERVER_ERROR)),
+        // SGLang also aborts an ordinary cancellation, without error fields.
+        (json!({"type": "abort"}), None),
+        (json!({"type": "length"}), None),
+    ] {
+        let mut bound = bind_native(&body, false).unwrap();
+        chunk(&mut bound, partial.clone(), &mut Vec::new());
+        chunk(&mut bound, last(&finish), &mut Vec::new());
+        let result = bound.exchange.finish();
+        let Some(status) = status else {
+            let response = result.unwrap().unwrap();
+            assert_eq!(response["meta_info"]["finish_reason"], finish);
+            assert_eq!(response["output_ids"], json!([2]));
+            continue;
+        };
+        let error = result.unwrap_err();
+        let answer =
+            SglangFormat::native().worker_error(&error, ErrorPhase::Stream { cancelled: false });
+        assert_eq!(answer.status, status, "{finish}");
+        // The client's own error keeps SGLang's message; a backend failure is not detailed.
+        assert_eq!(
+            answer.message.contains("media decode failed"),
+            status == StatusCode::BAD_REQUEST,
+            "{}",
+            answer.message
+        );
+    }
+
+    let streamed =
+        json!({"input_ids": [1], "stream": true, "sampling_params": {"max_new_tokens": 4}});
+    let mut bound = bind_native(&streamed, false).unwrap();
+    let mut frames = Vec::new();
+    chunk(&mut bound, partial, &mut frames);
+    chunk(&mut bound, last(&abort(500)), &mut frames);
+    let frame = frames.last().unwrap();
+    assert_eq!(frame["meta_info"]["finish_reason"], abort(500));
+    assert!(bound.exchange.finish().unwrap().is_none());
+}
