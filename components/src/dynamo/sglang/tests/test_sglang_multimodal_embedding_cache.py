@@ -549,7 +549,7 @@ async def test_video_request_skips_cache_key_when_cache_is_disabled(
 
 
 def test_aux_value_for_item_rejects_mismatched_batched_lists() -> None:
-    with pytest.raises(ValueError, match="Auxiliary media metadata length mismatch"):
+    with pytest.raises(RuntimeError, match="Auxiliary media metadata length mismatch"):
         MultimodalEncodeWorkerHandler._aux_value_for_item([0.5], 0, 2)
 
     assert MultimodalEncodeWorkerHandler._aux_value_for_item(0.5, 1, 2) == 0.5

@@ -284,10 +284,12 @@ def _construct_qwen_image_data(
     image_embeds: torch.Tensor, image_grid_thw: Optional[List[Any]]
 ) -> Dict[str, Dict[str, torch.Tensor]]:
     """Construct image data specifically for Qwen models."""
-    if image_grid_thw is None or len(image_grid_thw) == 0:
-        raise RuntimeError("No image grid provided for Qwen model.")
-
-    grid_thw_tensor = torch.tensor(image_grid_thw)
+    try:
+        if image_grid_thw is None or len(image_grid_thw) == 0:
+            raise RuntimeError("No image grid provided for Qwen model.")
+        grid_thw_tensor = torch.tensor(image_grid_thw)
+    except (ValueError, TypeError) as error:
+        raise RuntimeError("Invalid Qwen prefill embedding metadata") from error
 
     return {
         "image": {
