@@ -1,0 +1,85 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version: "0.1"
+name: locality-vs-congestion
+description: Multi-region clients (us-east-2 and us-west-2) with heavy load in East spilling over to West only when headroom justifies WAN cost.
+duration_ms: 180000
+
+topology:
+  regions: [us-east-2, us-west-2]
+  network:
+    defaults:
+      same_zone: { rtt_ms: 0.5, bandwidth_gbps: 100.0 }
+      client_to_ingress: { rtt_ms: 15.0, per_conn_mbps: 100.0 }
+    links:
+      - { from: us-east-2, to: us-west-2, symmetric: true, rtt_ms: 50.0, jitter_ms: 2.0, bandwidth_gbps: 10.0, egress_cost_per_gb: 0.02 }
+
+fleet:
+  pools:
+    - id: us-east-2/dynamo/blue
+      region: us-east-2
+      model: Qwen/Qwen3-0.6B
+      frontends: 2
+      engine: { mode: aggregated, hardware: h100_sxm, backend: vllm, replicas: 2 }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 1000 }
+    - id: us-west-2/dynamo/blue
+      region: us-west-2
+      model: Qwen/Qwen3-0.6B
+      frontends: 2
+      engine: { mode: aggregated, hardware: h100_sxm, backend: vllm, replicas: 4 }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 1000 }
+
+global_router:
+  policy:
+    type: affinity
+    headroom_factor: 2.0
+    affinity_store:
+      type: dynamodb_mrec
+      scope: locality-v1
+      read_latency_ms: 4.0
+      write_latency_ms: 8.0
+      replication_lag_ms: 250.0
+      cache_ttl_ms: 1000
+  ingresses:
+    - { id: gr-east, region: us-east-2, replicas: 2, replica_lb: round_robin }
+    - { id: gr-west, region: us-west-2, replicas: 2, replica_lb: round_robin }
+  endpoints:
+    global: { routing: nearest_ingress }
+
+tenants:
+  - { id: east-heavy, tier: enterprise, credential_id: tok_east }
+  - { id: west-steady, tier: enterprise, credential_id: tok_west }
+
+traffic:
+  streams:
+    - id: east-surge
+      tenant: east-heavy
+      endpoint: global
+      client_regions: { us-east-2: 1.0 }
+      model: { fixed: Qwen/Qwen3-0.6B }
+      session_header: x-dynamo-session-id
+      source: { kind: aiperf_synthetic, generator: agentic_code, num_sessions: 200, turns_per_session: 6 }
+      execution:
+        mode: closed_loop_sessions
+        session_arrival: { type: sinusoidal, base_rate_per_sec: 12.0, amplitude_per_sec: 8.0, period_ms: 90000, seed: 3 }
+    - id: west-baseline
+      tenant: west-steady
+      endpoint: global
+      client_regions: { us-west-2: 1.0 }
+      model: { fixed: Qwen/Qwen3-0.6B }
+      session_header: x-dynamo-session-id
+      source: { kind: aiperf_synthetic, generator: agentic_code, num_sessions: 60, turns_per_session: 6 }
+      execution:
+        mode: closed_loop_sessions
+        session_arrival: { type: poisson, rate_per_sec: 3.0, seed: 4 }
+
+objectives:
+  global:
+    error_rate_max: 0.005
+  per_tenant:
+    west-steady:
+      local_region_share_min: 0.90
+      ttft_p95_ms: 500

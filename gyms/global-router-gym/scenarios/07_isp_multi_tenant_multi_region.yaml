@@ -1,0 +1,159 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+schema_version: "0.1"
+name: isp-multi-tenant-multi-region
+description: Large multi-tenant inference provider (Baseten/Chutes style) with multi-model tenants, heterogeneous regional pools, bandwidth-heavy CUA, and mid-run failover.
+duration_ms: 300000
+
+topology:
+  regions: [us-east-2, us-west-2, eu-west-1]
+  network:
+    defaults:
+      same_zone: { rtt_ms: 0.5, bandwidth_gbps: 100.0 }
+      client_to_ingress: { rtt_ms: 20.0, per_conn_mbps: 100.0 }
+    links:
+      - { from: us-east-2, to: us-west-2, symmetric: true, rtt_ms: 50.0, bandwidth_gbps: 10.0, egress_cost_per_gb: 0.02 }
+      - { from: us-east-2, to: eu-west-1, symmetric: true, rtt_ms: 85.0, bandwidth_gbps: 5.0,  egress_cost_per_gb: 0.02 }
+      - { from: us-west-2, to: eu-west-1, symmetric: true, rtt_ms: 135.0, bandwidth_gbps: 5.0, egress_cost_per_gb: 0.02 }
+
+fleet:
+  pools:
+    - id: us-east-2/dynamo/frontier-disagg
+      region: us-east-2
+      model: frontier-70b
+      frontends: 4
+      engine: { mode: disaggregated, hardware: h200_sxm, backend: vllm, prefill_replicas: 4, decode_replicas: 8, kv_cache: { block_size: 64, prefix_caching: true } }
+      local_router: { mode: kv_router, kv_event_lag_ms: 5.0 }
+      relay: { report_window_ms: 1000, fresh_windows: 3 }
+    - id: us-west-2/dynamo/frontier-disagg
+      region: us-west-2
+      model: frontier-70b
+      frontends: 4
+      engine: { mode: disaggregated, hardware: h200_sxm, backend: vllm, prefill_replicas: 4, decode_replicas: 8, kv_cache: { block_size: 64, prefix_caching: true } }
+      local_router: { mode: kv_router, kv_event_lag_ms: 5.0 }
+      relay: { report_window_ms: 1000, fresh_windows: 3 }
+    - id: eu-west-1/dynamo/frontier-agg
+      region: eu-west-1
+      model: frontier-70b
+      frontends: 2
+      engine: { mode: aggregated, hardware: h100_sxm, backend: vllm, replicas: 4, kv_cache: { block_size: 64, prefix_caching: true } }
+      local_router: { mode: kv_router, kv_event_lag_ms: 5.0 }
+      relay: { report_window_ms: 1000, fresh_windows: 3 }
+    - id: us-east-2/dynamo/fast-8b
+      region: us-east-2
+      model: fast-8b
+      frontends: 2
+      engine: { mode: aggregated, hardware: h100_sxm, backend: vllm, replicas: 8, kv_cache: { block_size: 64, prefix_caching: true } }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 1000, fresh_windows: 3 }
+    - id: us-west-2/dynamo/fast-8b
+      region: us-west-2
+      model: fast-8b
+      frontends: 2
+      engine: { mode: aggregated, hardware: h100_sxm, backend: vllm, replicas: 8, kv_cache: { block_size: 64, prefix_caching: true } }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 1000, fresh_windows: 3 }
+    - id: us-east-2/dynamo/vlm-pool
+      region: us-east-2
+      model: vlm-32b
+      frontends: 2
+      engine: { mode: aggregated, hardware: h200_sxm, backend: vllm, replicas: 4, kv_cache: { block_size: 64, prefix_caching: true } }
+      local_router: { mode: kv_router }
+      relay: { report_window_ms: 1000, fresh_windows: 3 }
+
+global_router:
+  policy:
+    type: affinity
+    headroom_factor: 2.0
+    session_idle_secs: 1800
+    affinity_store:
+      type: dynamodb_mrec
+      scope: isp-prod
+      read_latency_ms: 4.0
+      write_latency_ms: 8.0
+      replication_lag_ms: 250.0
+      timeout_ms: 20
+      cache_ttl_ms: 1000
+      breaker: { failures: 5, cooldown_ms: 5000 }
+  ingresses:
+    - { id: gr-east, region: us-east-2, replicas: 6, replica_lb: round_robin }
+    - { id: gr-west, region: us-west-2, replicas: 6, replica_lb: round_robin }
+    - { id: gr-eu,   region: eu-west-1, replicas: 4, replica_lb: round_robin }
+  endpoints:
+    global-api:  { routing: nearest_ingress }
+    east-pinned: { routing: { fixed: gr-east } }
+
+tenants:
+  - { id: coding-co,    tier: enterprise, credential_id: tok_coding }
+  - { id: support-saas, tier: enterprise, credential_id: tok_support }
+  - { id: batch-api,    tier: standard,   credential_id: tok_batch }
+  - { id: cua-startup,  tier: enterprise, credential_id: tok_cua }
+
+traffic:
+  streams:
+    - id: coding-agents-global
+      tenant: coding-co
+      endpoint: global-api
+      client_regions: { us-east-2: 0.45, us-west-2: 0.35, eu-west-1: 0.20 }
+      model:
+        from_trace:
+          map: { claude-sonnet: frontier-70b, claude-haiku: fast-8b }
+          default: frontier-70b
+      session_header: x-dynamo-session-id
+      source: { kind: aiperf_custom, custom_dataset_type: tracelab, path: traces/syfi_coding_trace.jsonl.gz }
+      execution:
+        mode: closed_loop_sessions
+        session_arrival: { type: poisson, rate_per_sec: 12.0, seed: 101 }
+
+    - id: support-chat
+      tenant: support-saas
+      endpoint: global-api
+      client_regions: { us-east-2: 0.4, eu-west-1: 0.6 }
+      model: { fixed: fast-8b }
+      session_header: x-dynamo-session-id
+      source: { kind: aiperf_custom, custom_dataset_type: bailian_trace, path: traces/bailian_business.jsonl }
+      execution:
+        mode: closed_loop_sessions
+        session_arrival:
+          type: sinusoidal
+          base_rate_per_sec: 25.0
+          amplitude_per_sec: 15.0
+          period_ms: 180000
+
+    - id: bursty-api
+      tenant: batch-api
+      endpoint: east-pinned
+      client_regions: { us-east-2: 0.5, us-west-2: 0.5 }
+      model:
+        mixture:
+          - { model: frontier-70b, weight: 0.3 }
+          - { model: fast-8b, weight: 0.7 }
+      session_header: none
+      source: { kind: aiperf_custom, custom_dataset_type: mooncake_trace, path: traces/chutes_sample.jsonl }
+      execution:
+        mode: closed_loop_sessions
+        session_arrival: { type: gamma, rate_per_sec: 20.0, cv: 3.0, seed: 103 }
+
+    - id: cua-screenshots
+      tenant: cua-startup
+      endpoint: global-api
+      client_regions: { us-east-2: 0.3, us-west-2: 0.5, eu-west-1: 0.2 }
+      model: { fixed: vlm-32b }
+      session_header: x-dynamo-session-id
+      source: { kind: aiperf_public, dataset: h_cua_perf }
+      execution:
+        mode: closed_loop_sessions
+        session_arrival: { type: gamma, rate_per_sec: 4.0, cv: 2.5, seed: 202 }
+
+events:
+  - { at_ms: 120000, type: pool_outage,  pool: us-east-2/dynamo/frontier-disagg, duration_ms: 45000 }
+  - { at_ms: 200000, type: link_degrade, from: us-east-2, to: us-west-2, rtt_ms: 140.0, bandwidth_gbps: 2.0, duration_ms: 60000 }
+
+objectives:
+  global: { error_rate_max: 0.005 }
+  per_tenant:
+    coding-co:    { ttft_p95_ms: 800, session_stickiness_min: 0.85 }
+    support-saas: { ttft_p95_ms: 350, local_region_share_min: 0.80 }
+    batch-api:    { ttft_p95_ms: 2000 }
+    cua-startup:  { ttft_p95_ms: 1200 }
