@@ -1028,6 +1028,21 @@ def test_router_domain_engine_requirements(retune, engine_kwargs, match):
         _controller(_s1(**retune), engine=engine)
 
 
+def test_disagg_decode_rejects_a_zero_request_weight():
+    def router(*weights):
+        return {**ROUTER, "decode_active_request_weight": {"choices": list(weights)}}
+
+    with pytest.raises(ValueError, match="counts a zero weight"):
+        _controller(_s1("disagg", router=router(0.0, 32.0)))
+    controller = _controller(_s1("disagg", router=router(16.0, 32.0)))
+    assert {
+        maps["decode"]["decode_active_request_weight"]
+        for maps in map(controller._router_map, (c.router for c in controller._grid))
+    } == {16.0, 32.0}
+    # Aggregated workers keep a zero weight as written.
+    _controller(_s1(router=router(0.0, 32.0)))
+
+
 @pytest.mark.parametrize("written", [None, "ais", {"choices": ["ais"]}])
 def test_startup_ais_load_model_matches_a_written_ais(written):
     engine = _engine(router_prefill_load_model="ais")

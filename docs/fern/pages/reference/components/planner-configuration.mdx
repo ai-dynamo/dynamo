@@ -1188,7 +1188,7 @@ Router knobs:
 | `overlap_score_credit` | `overlap_score_credit` | `{0, 0.5, 1}`; `{0}` when the startup credit is 0 | Domain; a positive value is rejected when the startup credit is 0 |
 | `prefill_load_scale` | `prefill_load_scale` | `{0, 0.25, 0.5, 1, 2, 4, 8, 16, 32}` | Domain |
 | `temperature` | `router_temperature` | `{0, 0.2, 0.5, 1}` | Domain |
-| `overlap_score_credit_decay`, `decode_active_request_weight` (retune only) | Same | Startup value | Domain, non-negative |
+| `overlap_score_credit_decay`, `decode_active_request_weight` (retune only) | Same | Startup value | Domain, non-negative. With disaggregated decode, a `decode_active_request_weight` of `0` is rejected: the decode router counts it as unset and uses `200` |
 
 `router: default` is 3 × 9 × 4 = 108 points.
 

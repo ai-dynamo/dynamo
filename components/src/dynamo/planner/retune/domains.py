@@ -60,6 +60,7 @@ Section = Literal["router", "planner"]
 PredictorCandidate = tuple[str, dict[str, Any]]
 
 OVERLAP_SCORE_CREDIT = "overlap_score_credit"
+DECODE_ACTIVE_REQUEST_WEIGHT = "decode_active_request_weight"
 LOAD_SCALING_DOWN_SENSITIVITY = "load_scaling_down_sensitivity"
 ENABLE_THROUGHPUT = "enable_throughput_scaling"
 ENABLE_LOAD = "enable_load_scaling"
