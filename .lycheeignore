@@ -4,6 +4,9 @@
 # Ignore URLs in test data files
 .*tests/data.*
 
+# In-cluster etcd service in the frontend crash-loop diagnostic fixture.
+^http://dynamo-platform-etcd:2379/?$
+
 # Ignore placeholder URLs in docs templates
 ^https://\.\.\./
 ^https://github\.com/\.\.\.

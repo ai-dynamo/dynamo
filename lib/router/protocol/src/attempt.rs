@@ -15,6 +15,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct AttemptId(u64);
 
 impl AttemptId {
+    /// Opaque correlation value that a worker can echo to the admitting router.
+    pub fn wire_value(self) -> u64 {
+        self.0
+    }
+
     /// Construct a chosen value. Tests only: a forged attempt id defeats the
     /// `(request_id, attempt_id)` fence in production code.
     #[cfg(feature = "testing")]
