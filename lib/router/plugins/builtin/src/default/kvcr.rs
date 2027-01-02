@@ -48,13 +48,8 @@ impl<const REQUEST_COST: bool> WorkerScorer for CopyCreditScorer<REQUEST_COST> {
         candidates: WorkerCandidates<'_>,
         costs: &mut [f64],
     ) -> Result<(), WorkerSelectionPolicyError> {
-        let prepared = self.0.prepare(request, candidates)?;
-        for (candidate, cost) in candidates.iter().zip(costs) {
-            *cost =
-                self.0
-                    .score_worker(&prepared, request, candidate, copyable_blocks(candidate))?;
-        }
-        Ok(())
+        self.0
+            .score_candidates(request, candidates, costs, copyable_blocks)
     }
 }
 
