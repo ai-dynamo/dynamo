@@ -11,6 +11,7 @@ import pytest
 
 from dynamo.common.forward_pass_metrics import (
     ForwardPassMetrics,
+    PrefillRequestTotals,
     QueuedRequestMetrics,
     ScheduledRequestMetrics,
 )
@@ -122,6 +123,22 @@ def test_best_available_uses_ais_core_wheel_facade(monkeypatch):
 
     assert _FakeAicFacade.last_config is config
     assert model.diagnostics()["readiness"] == "ready"
+
+
+def test_tuning_keeps_planner_request_totals_out_of_ais_payload():
+    model, forward_pass_model = _model(worker_type="prefill", estimate=_sum_prefill_ms)
+    fpm = ForwardPassMetrics(
+        scheduled_requests=ScheduledRequestMetrics(
+            num_prefill_requests=1, sum_prefill_tokens=2048
+        ),
+        prefill_request_totals=PrefillRequestTotals(1, 1, 8192),
+    )
+
+    model.tune_with_fpms([[fpm]])
+
+    [[sample]] = forward_pass_model.tuned_iterations
+    assert sample["scheduled_requests"]["sum_prefill_tokens"] == 2048
+    assert "prefill_request_totals" not in sample
 
 
 def test_queued_prefill_uses_full_chunks_plus_tail():
