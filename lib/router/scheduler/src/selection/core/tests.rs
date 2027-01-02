@@ -5405,4 +5405,121 @@ mod hint_policies {
             "{record:?}"
         );
     }
+
+    #[tokio::test]
+    async fn select_and_reserve_respects_track_active_blocks_disabled() {
+        let prompt_tokens: Vec<u32> = (0..64).collect();
+        let make_worker = || {
+            let mut req = worker_with_kv_events(1);
+            req.block_size = Some(16);
+            req
+        };
+        let make_reserve = |id: &str| {
+            let mut req = reserve_request(id);
+            req.prompt = PromptRequest {
+                token_ids: Some(prompt_tokens.clone()),
+                ..PromptRequest::default()
+            };
+            req
+        };
+
+        let disabled_core = local_core(RouterConfig {
+            track_active_blocks: false,
+            ..test_config(false)
+        });
+        disabled_core
+            .upsert_worker(make_worker())
+            .await
+            .expect("upsert worker");
+        let disabled_resp = disabled_core
+            .select_and_reserve(make_reserve("r-disabled"))
+            .await
+            .expect("select_and_reserve");
+        // SelectResponse still projects this request's own blocks onto the chosen worker;
+        // tracking disabled means the booking adds no active blocks to loads().
+        assert_eq!(disabled_resp.potential_decode_blocks, 4);
+        let load = &disabled_core.loads(Some("model"), Some("default"))[0].loads[0];
+        assert_eq!(load.potential_decode_blocks, 0);
+        assert_eq!(load.potential_prefill_tokens, 64);
+        disabled_core
+            .prefill_complete("r-disabled")
+            .await
+            .expect("prefill_complete");
+        disabled_core
+            .free_reservation("r-disabled")
+            .await
+            .expect("free_reservation");
+
+        let enabled_core = local_core(RouterConfig {
+            track_active_blocks: true,
+            ..test_config(false)
+        });
+        enabled_core
+            .upsert_worker(make_worker())
+            .await
+            .expect("upsert worker");
+        let enabled_resp = enabled_core
+            .select_and_reserve(make_reserve("r-enabled"))
+            .await
+            .expect("select_and_reserve");
+        assert_eq!(enabled_resp.potential_decode_blocks, 4);
+        let load = &enabled_core.loads(Some("model"), Some("default"))[0].loads[0];
+        assert_eq!(load.potential_decode_blocks, 4);
+    }
+
+    #[tokio::test]
+    async fn create_reservation_respects_track_active_blocks_disabled() {
+        let prompt_tokens: Vec<u32> = (0..64).collect();
+        let core = local_core(RouterConfig {
+            track_active_blocks: false,
+            ..test_config(false)
+        });
+        let mut req = worker_with_kv_events(1);
+        req.block_size = Some(16);
+        core.upsert_worker(req).await.expect("upsert worker");
+
+        let mut sel = select_request();
+        sel.selection_id = Some("r-replay".to_string());
+        sel.prompt = PromptRequest {
+            token_ids: Some(prompt_tokens.clone()),
+            ..PromptRequest::default()
+        };
+        let selected = core.select(sel).await.expect("select");
+        assert_eq!(selected.potential_decode_blocks, 4);
+        core.create_reservation(replay_reservation("r-replay"))
+            .await
+            .expect("replay reservation");
+        let load = &core.loads(Some("model"), Some("default"))[0].loads[0];
+        assert_eq!(load.potential_decode_blocks, 0);
+        assert_eq!(load.potential_prefill_tokens, 64);
+        core.free_reservation("r-replay")
+            .await
+            .expect("free replay reservation");
+
+        let explicit = ReservationRequest {
+            model_name: "model".to_string(),
+            routing_group: "default".to_string(),
+            selection_id: "r-explicit".to_string(),
+            worker_id: Some(1),
+            dp_rank: None,
+            prompt: PromptRequest {
+                token_ids: Some(prompt_tokens),
+                ..PromptRequest::default()
+            },
+            router_config_override: None,
+            expected_output_tokens: None,
+            effective_prefill_tokens: Some(64),
+            track_prefill_tokens: None,
+        };
+        core.create_reservation(explicit)
+            .await
+            .expect("explicit reservation");
+        let load = &core.loads(Some("model"), Some("default"))[0].loads[0];
+        assert_eq!(load.active_requests, 1);
+        assert_eq!(load.potential_decode_blocks, 0);
+        assert_eq!(load.potential_prefill_tokens, 64);
+        core.free_reservation("r-explicit")
+            .await
+            .expect("free explicit reservation");
+    }
 }

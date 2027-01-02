@@ -306,13 +306,13 @@ impl SelectionCore {
         let entry = self.ready_entry(&key)?;
         let normalized = req.prompt.view().normalize_for_reservation(
             entry.lookahead_tokens,
-            TrackingHashInput {
+            self.config.track_active_blocks.then(|| TrackingHashInput {
                 context: &self.tracking_hash,
                 scope: tracking_scope(&entry),
                 assume_kv_reuse: self
                     .config
                     .assume_kv_reuse(req.router_config_override.as_ref()),
-            },
+            }),
         )?;
         let prefill_load_hint = req
             .effective_prefill_tokens
@@ -402,7 +402,7 @@ impl SelectionCore {
             .scheduler
             .add_request_if_registered_guarded(SequenceRequest {
                 request_id: selection_id.clone(),
-                token_sequence: Some(sequence_hashes),
+                token_sequence: self.config.track_active_blocks.then_some(sequence_hashes),
                 track_prefill_tokens,
                 expected_output_tokens,
                 prefill_load_hint,
