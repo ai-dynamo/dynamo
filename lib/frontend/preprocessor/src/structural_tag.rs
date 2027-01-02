@@ -136,7 +136,7 @@ fn validate_forced_tool_choice(
         })
 }
 
-fn is_kimi_k3_parser(parser_name: Option<&str>) -> bool {
+pub(crate) fn is_kimi_k3_parser(parser_name: Option<&str>) -> bool {
     parser_name.is_some_and(|parser| matches!(parser, "kimi_k3" | "kimi-k3"))
 }
 
@@ -420,6 +420,30 @@ fn strip_unsupported_patterns(schema: &mut serde_json::Value) -> Result<(), &'st
                 })
         }
         _ => Ok(()),
+    }
+}
+
+/// Remove `uniqueItems` from a schema and its subschemas, in place. Moonshot's API
+/// accepts the keyword in a Kimi K3 `response_format` without enforcing it, while
+/// SGLang rejects a guided-JSON schema that carries a keyword it cannot enforce.
+pub(crate) fn strip_unique_items(schema: &mut serde_json::Value) {
+    match schema {
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip_unique_items),
+        serde_json::Value::Object(map) => {
+            map.remove("uniqueItems");
+            for (key, value) in map.iter_mut() {
+                match (key.as_str(), value) {
+                    (key, _) if INSTANCE_KEYWORDS.contains(&key) => {}
+                    (key, serde_json::Value::Object(subschemas))
+                        if SUBSCHEMA_MAPS.contains(&key) =>
+                    {
+                        subschemas.values_mut().for_each(strip_unique_items)
+                    }
+                    (_, value) => strip_unique_items(value),
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -2293,6 +2317,38 @@ mod tests {
                 "{pattern}"
             );
         }
+    }
+
+    #[test]
+    fn strip_unique_items_reaches_subschemas_and_keeps_names_and_instance_data() {
+        let mut schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "uniqueItems": {"type": "array", "uniqueItems": true, "items": {
+                    "anyOf": [{"type": "array", "uniqueItems": false}, {"type": "null"}]}},
+                "pair": {"type": "array", "prefixItems": [{"type": "string"}],
+                    "unevaluatedItems": {"type": "array", "uniqueItems": true}},
+            },
+            "$defs": {"L": {"type": "array", "uniqueItems": true, "minItems": 1}},
+            "default": {"uniqueItems": [1, 1]},
+            "required": ["uniqueItems"],
+        });
+        strip_unique_items(&mut schema);
+        assert_eq!(
+            schema,
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "uniqueItems": {"type": "array", "items": {
+                        "anyOf": [{"type": "array"}, {"type": "null"}]}},
+                    "pair": {"type": "array", "prefixItems": [{"type": "string"}],
+                        "unevaluatedItems": {"type": "array"}},
+                },
+                "$defs": {"L": {"type": "array", "minItems": 1}},
+                "default": {"uniqueItems": [1, 1]},
+                "required": ["uniqueItems"],
+            })
+        );
     }
 
     #[test]
