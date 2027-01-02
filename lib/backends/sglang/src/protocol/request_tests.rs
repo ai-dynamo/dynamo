@@ -40,8 +40,14 @@ fn build(
     request: &PreprocessedRequest,
     mode: DisaggregationMode,
 ) -> Result<pb::GenerateRequest, DynamoError> {
-    build_generate_request(request, "rid", mode, target(Some("prefill"), Some(5000)))
-        .map(|(generate, _)| generate)
+    build_generate_request(
+        request,
+        "rid",
+        mode,
+        target(Some("prefill"), Some(5000)),
+        &InputTokenLimits::default(),
+    )
+    .map(|(generate, _)| generate)
 }
 
 fn assert_invalid(error: DynamoError, message: &str) {
@@ -128,6 +134,7 @@ fn request_maps_native_fields_and_full_width_room() {
         "rid-1",
         DisaggregationMode::Decode,
         target(None, None),
+        &InputTokenLimits::default(),
     )
     .unwrap();
     assert_eq!(input_ids(&mapped), [1, 2, 3]);
@@ -171,6 +178,7 @@ fn prefill_handoff_round_trips_to_decode_request() {
         "rid-prefill",
         DisaggregationMode::Prefill,
         target(Some("prefill.internal"), Some(5001)),
+        &InputTokenLimits::default(),
     )
     .unwrap();
     let handoff = handoff.unwrap();
@@ -193,6 +201,7 @@ fn decode_requires_rendezvous_params() {
         "rid-3",
         DisaggregationMode::Decode,
         target(None, None),
+        &InputTokenLimits::default(),
     )
     .unwrap_err();
     assert_invalid(error, "neither bootstrap_info nor prefill_result");
@@ -1078,6 +1087,7 @@ fn prefill_names_dispatched_rank() {
         "rid",
         DisaggregationMode::Prefill,
         ranked(Some(3), 31_003, 4),
+        &InputTokenLimits::default(),
     )
     .unwrap();
     assert_eq!(prefill.disagg_prefill_dp_rank, Some(3));
@@ -1115,6 +1125,7 @@ fn handoff_names_rank_only_when_prefill_named_it() {
             "rid",
             DisaggregationMode::Prefill,
             ranked(dispatched, 31_003, size),
+            &InputTokenLimits::default(),
         )
         .unwrap();
         let (_, port, room) = rendezvous(&prefill).unwrap();
@@ -1156,6 +1167,58 @@ fn handoff_names_rank_only_when_prefill_named_it() {
         build(&decode_request, DisaggregationMode::Decode).unwrap_err(),
         "disagg_prefill_dp_rank must be a DP rank",
     );
+}
+
+#[test]
+fn grpc_input_ids_are_checked_with_the_media_sent_to_sglang() {
+    let limits = InputTokenLimits::from_model_config(&json!({
+        "vocab_size": 100,
+        "image_token_id": 100
+    }));
+    let mut canonical = request();
+    for id in [100, u32::MAX] {
+        canonical.token_ids = vec![1, id].into();
+        let error = build_generate_request(
+            &canonical,
+            "rid",
+            DisaggregationMode::Aggregated,
+            target(None, None),
+            &limits,
+        )
+        .unwrap_err();
+        assert_invalid(
+            error,
+            &format!("Token id {id} is out of vocabulary at input_ids[1]"),
+        );
+    }
+    canonical.token_ids = vec![1, 99].into();
+    let (mapped, _) = build_generate_request(
+        &canonical,
+        "rid",
+        DisaggregationMode::Aggregated,
+        target(None, None),
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(input_ids(&mapped), [1, 99]);
+
+    canonical.token_ids = vec![1, 100].into();
+    canonical.multi_modal_data = Some(HashMap::from([(
+        "image_url".to_string(),
+        vec![MultimodalData::Url(
+            "https://example.com/a.png".parse().unwrap(),
+        )],
+    )]));
+    let (mapped, _) = build_generate_request(
+        &canonical,
+        "rid",
+        DisaggregationMode::Aggregated,
+        target(None, None),
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(input_ids(&mapped), [1, 100]);
+    assert!(mapped.image_data.is_some());
 }
 
 #[test]
@@ -1215,7 +1278,17 @@ fn encoder_result_becomes_the_handoff_without_source_media() {
         "encoder_url": "http://e2:30000", "request_id": "public", "token": 0, "parts": parts
     }));
 
-    let generated = build(&req, DisaggregationMode::Aggregated).unwrap();
+    let limits = InputTokenLimits::from_model_config(&json!({
+        "vocab_size": 151655, "image_token_id": 151655
+    }));
+    let (generated, _) = build_generate_request(
+        &req,
+        "public",
+        DisaggregationMode::Aggregated,
+        target(None, None),
+        &limits,
+    )
+    .unwrap();
     // One placeholder per item: SGLang expands them from the encoder's layout.
     assert_eq!(input_ids(&generated), [31, 151655, 32, 151655, 33]);
     assert!(
@@ -1228,6 +1301,18 @@ fn encoder_result_becomes_the_handoff_without_source_media() {
     assert_eq!(
         serde_json::from_str::<Value>(generated.encoder_handoff.as_deref().unwrap()).unwrap(),
         json!({"encoder_url": "http://e2:30000", "parts": parts})
+    );
+
+    req.encoder_result.as_mut().unwrap()["parts"] = json!([{"modality": "audio", "items": 2}]);
+    assert!(
+        build_generate_request(
+            &req,
+            "public",
+            DisaggregationMode::Aggregated,
+            target(None, None),
+            &limits,
+        )
+        .is_err()
     );
 
     req.encoder_result = Some(json!({"encoder_url": "http://e2:30000"}));

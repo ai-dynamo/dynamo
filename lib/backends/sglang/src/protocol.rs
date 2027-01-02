@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 use dynamo_backend_common::transport::v14::PromptField;
 
 use crate::client;
+use crate::native_http::InputTokenLimits;
 use crate::proto as pb;
 use crate::proto::finish_reason::Kind as FinishKind;
 
@@ -53,8 +54,20 @@ pub(crate) fn build_generate_request(
     rid: &str,
     mode: DisaggregationMode,
     target: Target<'_>,
+    limits: &InputTokenLimits,
 ) -> Result<(pb::GenerateRequest, Option<Value>), DynamoError> {
     validate_request(request)?;
+    // SGLang refuses source media beside an encoder handoff.
+    let (encoder_handoff, [image_data, video_data, audio_data], media) =
+        if let Some(result) = &request.encoder_result {
+            let (handoff, media) = crate::encoder::handoff(result)?;
+            (Some(handoff.to_string()), [None, None, None], media)
+        } else {
+            let data = media_data(request)?;
+            let media = data.each_ref().map(Option::is_some);
+            (None, data, media)
+        };
+    limits.check(&request.token_ids, media)?;
     let input_ids = request
         .token_ids
         .iter()
@@ -145,18 +158,6 @@ pub(crate) fn build_generate_request(
     };
     let routing = request.routing.as_ref();
     let disaggregated = resolve_disaggregated_params(request, mode, target)?;
-    // The selected encoder delivers the embeddings. SGLang refuses source
-    // media beside a handoff, though Dynamo retains it for routing and retries.
-    let encoder_handoff = request
-        .encoder_result
-        .as_ref()
-        .map(|result| crate::encoder::handoff(result).map(|handoff| handoff.to_string()))
-        .transpose()?;
-    let [image_data, video_data, audio_data] = if encoder_handoff.is_some() {
-        [None, None, None]
-    } else {
-        media_data(request)?
-    };
 
     // `routed_dp_rank` is not sent: SGLang's Rust listeners run a request on
     // their own rank, so the rank chose the listener.
