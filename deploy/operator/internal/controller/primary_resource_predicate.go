@@ -34,6 +34,9 @@ func dgdPrimaryPredicate() predicate.Predicate {
 		predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
 			old := e.ObjectOld.(*v1beta1.DynamoGraphDeployment)
 			current := e.ObjectNew.(*v1beta1.DynamoGraphDeployment)
+			if current.HasLPXComponent() && (old.Status.State != current.Status.State || !equality.Semantic.DeepEqual(old.Status.Conditions, current.Status.Conditions)) {
+				return true
+			}
 			for _, component := range current.Spec.Components {
 				name := component.ComponentName
 				if component.IsLPX() && !equality.Semantic.DeepEqual(old.Status.Components[name], current.Status.Components[name]) {
