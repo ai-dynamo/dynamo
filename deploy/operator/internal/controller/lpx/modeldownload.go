@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/url"
 	"sort"
+	"strings"
 	"time"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
@@ -54,6 +55,7 @@ type downloadProgress struct {
 	selected          map[string]bool // The value is true while the job can retry.
 	checkpointSources map[string][]string
 	incomplete        bool
+	expires           time.Time
 	waiting           bool
 	retry             bool
 }
@@ -69,6 +71,9 @@ func checkDownloads[T any](q *downloadQueue, owner *v1beta1.DynamoGraphDeploymen
 			progress.waiting = true
 			progress.retry = progress.retry || !exhausted
 			continue
+		}
+		if expires := completed.Add(modelDownloadRefreshInterval); progress.expires.IsZero() || expires.Before(progress.expires) {
+			progress.expires = expires
 		}
 		confirmed = append(confirmed, k)
 		if oldest == nil || completed.Before(oldest.Time) {
@@ -111,4 +116,17 @@ func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistr
 	})
 
 	return builds, byComponent, errors.Join(errs...)
+}
+
+func (p *downloadProgress) checkExpiry() {
+	if !p.waiting && !p.expires.IsZero() && !time.Now().Before(p.expires) {
+		p.waiting, p.retry = true, true
+	}
+}
+
+func checkpointMessage(pending []string) string {
+	if len(pending) == 0 {
+		return ""
+	}
+	return checkpointDownloadPendingMessage + ": " + strings.Join(pending, ", ")
 }

@@ -32,10 +32,16 @@ import (
 func TestDGDPrimaryPredicateObservesMetadataWithoutGenerationChanges(t *testing.T) {
 	t.Log("Observe LPX replica changes and ignore unrelated status writes")
 	old := &v1beta1.DynamoGraphDeployment{Generation: 1}
-	old.Spec.Components = []v1beta1.DynamoComponentDeploymentSharedSpec{{ComponentName: "engine", ComponentType: v1beta1.ComponentTypeLPX}}
+	old.Spec.Components = []v1beta1.DynamoComponentDeploymentSharedSpec{{ComponentName: "engine", ComponentType: v1beta1.ComponentTypeLPX}, {ComponentName: "other", ComponentType: v1beta1.ComponentTypeFrontend}}
 	old.Status.Components = map[string]v1beta1.ComponentReplicaStatus{"engine": {AvailableReplicas: new(int32(0))}}
 	old.Status.Conditions = []metav1.Condition{{Type: "Ready", Message: "first"}}
 	filter := dgdPrimaryPredicate()
+	ordinary := old.DeepCopy()
+	ordinary.Spec.Components = ordinary.Spec.Components[1:]
+	changed := ordinary.DeepCopy()
+	changed.Status.State = v1beta1.DGDStatePending
+	changed.Status.Conditions[0].Message = "next"
+	assert.False(t, filter.Update(event.UpdateEvent{ObjectOld: ordinary, ObjectNew: changed}))
 	for _, test := range []struct {
 		name   string
 		mutate func(*v1beta1.DynamoGraphDeployment)

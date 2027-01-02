@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -118,18 +119,19 @@ func (q *downloadQueue) process(ctx context.Context, key string) {
 
 func (q *downloadQueue) warn(owner *v1beta1.DynamoGraphDeployment, key string, job *download) {
 	cause := strings.ReplaceAll(job.err.Error(), key, "this download")
-	if len(key) > 512 {
+	quoted := strconv.Quote(key)
+	if len(quoted) > 512 {
 		digest := sha256.Sum256([]byte(key))
-		key = fmt.Sprintf("%s#%x", truncateMessage(key, 495), digest[:8])
+		quoted = fmt.Sprintf("%s#%x\"", truncateMessage(quoted, 494), digest[:8])
 	}
 	reason := "ModelDownloadFailed"
 	var note, action string
 	if job.failures == maxDownloadAttempts {
 		reason = "ModelDownloadExhausted"
-		note = fmt.Sprintf("Download %q failed after %d attempts: %v", key, job.failures, cause)
+		note = fmt.Sprintf("Download %s failed after %d attempts: %v", quoted, job.failures, cause)
 		action = " Restore access and restart the operator or remove all references before retrying."
 	} else {
-		note = fmt.Sprintf("Download %q failed on attempt %d/%d: %v", key, job.failures, maxDownloadAttempts, cause)
+		note = fmt.Sprintf("Download %s failed on attempt %d/%d: %v", quoted, job.failures, maxDownloadAttempts, cause)
 	}
 	q.recorder.Eventf(owner, nil, corev1.EventTypeWarning, reason, "Download", "%s%s", truncateMessage(note, 1024-len(action)), action)
 }

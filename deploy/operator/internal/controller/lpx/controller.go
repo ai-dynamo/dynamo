@@ -11,7 +11,6 @@ import (
 	"maps"
 	"net/url"
 	"slices"
-	"strings"
 	"time"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
@@ -225,7 +224,7 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 	if pcs != nil {
 		adoptCompletedRestart(deployment, dgd, pcs)
 		if !pcs.DeletionTimestamp.IsZero() {
-			invalidateChangedReplicas(deployment, dgd, pcs)
+			r.waitForGrove(deployment, dgd, pcs)
 			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for PodCliqueSet garbage collection")
 			return ctrl.Result{}, nil
 		}
@@ -237,7 +236,7 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 		}
 
 		if len(pcsgs) != len(pcs.Spec.Template.PodCliqueScalingGroupConfigs) {
-			invalidateChangedReplicas(deployment, dgd, pcs)
+			r.waitForGrove(deployment, dgd, pcs)
 			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for all LPX scaling groups")
 			return ctrl.Result{}, nil
 		}
@@ -340,9 +339,6 @@ func (r *graphReconciler) matchingDGD(ctx context.Context, deployment *v1alpha1.
 func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, existing bool) ([]*lpx.Workload, downloadProgress, error) {
 	progress := downloadProgress{selected: make(map[string]bool), incomplete: true}
 	builds, byComponent, err := collectBuilds(dgd, r.modelRegistry)
-	for _, key := range byComponent {
-		progress.selected[key] = false
-	}
 	confirmed, pendingBuilds, oldest := checkDownloads(r.downloads, dgd, &progress, builds, func(build url.URL) string { return build.String() }, r.modelRegistry.EnsureDownloaded)
 
 	owner := client.ObjectKeyFromObject(dgd)
@@ -361,6 +357,7 @@ func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1al
 	if len(builds) > 0 {
 		deployment.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: confirmed, LastCheckedAt: oldest}
 	}
+	source := dgd
 	initialWait := !existing && (progress.waiting || err != nil)
 	if initialWait {
 		if err == nil {
@@ -382,7 +379,7 @@ func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1al
 		clear(progress.checkpointSources)
 	}
 	checkpoints := workloadCheckpoints(byComponent, evidence.Checkpoints, progress.checkpointSources)
-	confirmed, pending, oldest := checkDownloads(r.downloads, dgd, &progress, checkpoints, (*lpx.Checkpoint).Key, r.modelRegistry.EnsureCheckpointDownloaded)
+	confirmed, pending, oldest := checkDownloads(r.downloads, source, &progress, checkpoints, (*lpx.Checkpoint).Key, r.modelRegistry.EnsureCheckpointDownloaded)
 	if initialWait {
 		return nil, progress, err
 	}
@@ -404,9 +401,10 @@ func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1al
 	if len(checkpoints) > 0 || deployment.Status.CheckpointDownload != nil {
 		deployment.Status.CheckpointDownload = &v1alpha1.CheckpointDownloadStatus{Checkpoints: confirmed, LastCheckedAt: oldest}
 	}
-	if len(pending) > 0 && !existing {
+	progress.checkExpiry()
+	if progress.waiting && !existing {
 		progress.incomplete = true
-		setReadyCondition(deployment, v1beta1.DGDStatePending, checkpointDownloadPendingMessage+": "+strings.Join(pending, ", "))
+		setReadyCondition(deployment, v1beta1.DGDStatePending, cmp.Or(checkpointMessage(pending), modelDownloadPendingMessage))
 		return nil, progress, nil
 	}
 	return workloads, progress, nil
@@ -1065,7 +1063,11 @@ func clearUpdatedReplicas(deployment *v1alpha1.LPXGraphDeployment) bool {
 	return changed
 }
 
-func invalidateChangedReplicas(deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet) {
+func (r *graphReconciler) waitForGrove(deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet) {
+	builds, _, _ := collectBuilds(dgd, r.modelRegistry)
+	r.downloads.releaseExcept(client.ObjectKeyFromObject(dgd), func(key string, ref downloadOwner) bool {
+		return ref.dgd.UID == dgd.UID && (len(ref.checkpointSources) > 0 || slices.ContainsFunc(builds, func(u url.URL) bool { return u.String() == key }))
+	})
 	if len(deployment.Status.Components) == 0 {
 		return
 	}
@@ -1106,7 +1108,7 @@ func (q *downloadQueue) retainCheckpointSources(dgd *v1beta1.DynamoGraphDeployme
 	groups := lpx.ComponentGroups(dgd)
 	consumers := map[string]bool{}
 	for name, key := range byComponent {
-		if len(groups[name]) == 1 && lpx.CanUseCheckpoint(dgd.GetComponentByName(name)) {
+		if (len(groups[name]) == 1 || len(groups) > 1) && lpx.CanUseCheckpoint(dgd.GetComponentByName(name)) {
 			consumers[key] = true
 		}
 	}

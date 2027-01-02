@@ -40,6 +40,27 @@ const (
 	checkpointTestModelExpressURL = "http://modelexpress.dynamo-system.svc.cluster.local:8001"
 )
 
+func TestLPXBuildExpiresDuringCheckpointDiscovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		child, dgd, base := newLPXCheckpointTestDGD(t, lpx.PipelineHybrid)
+		registry := &fakeModelDownloadRegistry{ModelRegistry: base, ready: map[string]bool{modelDownloadTestBuildID: true, checkpointTestKey: true}, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/model/build"}}
+		r := newLPXCheckpointTestReconciler(t, registry, child, dgd)
+		r.beginObservation(child)
+		_, _, err := r.prepareWorkloads(t.Context(), child, dgd, true)
+		require.NoError(t, err)
+		processDownloads(t, r.downloads)
+		time.Sleep(24*time.Hour - time.Second)
+		registry.beforeAcquire = func(context.Context) {
+			time.Sleep(2 * time.Second)
+			r.downloads.process(t.Context(), checkpointTestKey)
+		}
+		_, progress, err := r.prepareWorkloads(t.Context(), child, dgd, false)
+		require.NoError(t, err)
+		require.True(t, progress.waiting)
+		require.True(t, progress.retry)
+	})
+}
+
 func TestHybridCheckpointDownloadGatesRendering(t *testing.T) {
 	t.Log("Deploy a hybrid build whose deployment contract names a checkpoint that is still downloading")
 	child, dgd, baseRegistry := newLPXCheckpointTestDGD(t, lpx.PipelineHybrid)

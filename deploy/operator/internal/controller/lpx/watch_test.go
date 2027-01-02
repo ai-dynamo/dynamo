@@ -264,6 +264,9 @@ func TestDGDPredicate(t *testing.T) {
 	selectedRestart := restart.DeepCopy()
 	restart.Generation++
 	selectedRestart.Status.Restart = &v1beta1.RestartStatus{ObservedID: "restart", Phase: v1beta1.RestartPhaseRestarting, InProgress: []string{"lpx"}}
+	reselected := selectedRestart.DeepCopy()
+	reselected.Status.Conditions = []metav1.Condition{{Type: "LPXRestartSelected", Status: metav1.ConditionTrue, ObservedGeneration: 9}}
+	require.True(t, filter.Update(event.UpdateEvent{ObjectOld: selectedRestart, ObjectNew: reselected}))
 	replacement := dgd.DeepCopy()
 	replacement.UID = "replacement"
 	labels := dgd.DeepCopy()
