@@ -1497,6 +1497,7 @@ pub mod test_util {
                 block_hash: ExternalSequenceBlockHash(sequence_hash),
                 tokens_hash: LocalBlockHash(local_hash),
                 mm_extra_info: None,
+                lookahead_tokens_hash: None,
             })
             .collect();
 
@@ -1596,6 +1597,7 @@ mod tests {
                                 block_hash: ExternalSequenceBlockHash(hash),
                                 tokens_hash: LocalBlockHash(0),
                                 mm_extra_info: None,
+                                lookahead_tokens_hash: None,
                             })
                             .collect(),
                     }),
@@ -1761,6 +1763,7 @@ mod tests {
                         block_hash: ExternalSequenceBlockHash(77),
                         tokens_hash: LocalBlockHash(11),
                         mm_extra_info: None,
+                        lookahead_tokens_hash: None,
                     }],
                 }),
                 dp_rank: worker.dp_rank,
@@ -1852,6 +1855,7 @@ mod tests {
                         block_hash: ExternalSequenceBlockHash(chain[0]),
                         tokens_hash: LocalBlockHash(local[0]),
                         mm_extra_info: None,
+                        lookahead_tokens_hash: None,
                     }],
                 }),
                 dp_rank: hybrid.dp_rank,
@@ -2548,6 +2552,7 @@ mod tests {
                 block_hash: ExternalSequenceBlockHash(hash),
                 tokens_hash: LocalBlockHash(0),
                 mm_extra_info: None,
+                lookahead_tokens_hash: None,
             })
             .collect();
         RouterEvent::with_storage_tier(

@@ -380,6 +380,7 @@ impl WorkerCache {
                     block_hash: ExternalSequenceBlockHash(sequence),
                     tokens_hash: LocalBlockHash(local),
                     mm_extra_info: None,
+                    lookahead_tokens_hash: None,
                 })
                 .collect(),
         }))

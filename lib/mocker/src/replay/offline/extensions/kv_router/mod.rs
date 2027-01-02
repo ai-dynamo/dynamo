@@ -2565,6 +2565,7 @@ mod tests {
                         block_hash: ExternalSequenceBlockHash(event_id),
                         tokens_hash: LocalBlockHash(tokens_hash),
                         mm_extra_info: None,
+                        lookahead_tokens_hash: None,
                     }],
                 }),
                 dp_rank,
@@ -2795,6 +2796,7 @@ mod tests {
                             block_hash: block_hash(first + offset),
                             tokens_hash: *hash,
                             mm_extra_info: None,
+                            lookahead_tokens_hash: None,
                         })
                         .collect(),
                 }),

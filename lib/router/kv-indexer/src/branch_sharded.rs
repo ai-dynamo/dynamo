@@ -166,7 +166,7 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
         // lands on a shard. If real traces remain imbalanced, add adaptive or
         // deeper hot-branch splitting on top of this deterministic baseline.
         let parent_seq_hash = parent.external_hash.map(|hash| hash.0).unwrap_or(0);
-        let hash = compute_next_seq_hash(parent_seq_hash, block.tokens_hash);
+        let hash = compute_next_seq_hash(parent_seq_hash, block.routing_tokens_hash());
         let slot = (hash as usize) % (self.num_shards - 1);
         if slot >= parent_shard { slot + 1 } else { slot }
     }
@@ -189,13 +189,13 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
         parent: &Arc<RoutingNode>,
         block: &KvCacheStoredBlockData,
     ) -> Arc<RoutingNode> {
-        if let Some(child) = parent.children.get(&block.tokens_hash) {
+        if let Some(child) = parent.children.get(&block.routing_tokens_hash()) {
             return child.clone();
         }
 
         let _guard = parent.create_lock.lock().unwrap();
 
-        if let Some(child) = parent.children.get(&block.tokens_hash) {
+        if let Some(child) = parent.children.get(&block.routing_tokens_hash()) {
             return child.clone();
         }
 
@@ -207,12 +207,14 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
         };
 
         let child = Arc::new(RoutingNode::new(
-            block.tokens_hash,
+            block.routing_tokens_hash(),
             block.block_hash,
             parent.depth + 1,
             shard,
         ));
-        parent.children.insert(block.tokens_hash, child.clone());
+        parent
+            .children
+            .insert(block.routing_tokens_hash(), child.clone());
         child
     }
 
@@ -519,6 +521,7 @@ impl<S: AsyncShardHandle> BranchShardedIndexer<S> {
                 tokens_hash,
                 block_hash,
                 mm_extra_info: None,
+                lookahead_tokens_hash: None,
             };
 
             for worker in &live_workers {

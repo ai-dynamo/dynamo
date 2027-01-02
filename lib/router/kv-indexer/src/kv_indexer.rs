@@ -100,6 +100,7 @@ pub fn apply_routing_decision(
                 tokens_hash: *local_hash,
                 block_hash: ExternalSequenceBlockHash(*sequence_hash),
                 mm_extra_info: None,
+                lookahead_tokens_hash: None,
             })
             .collect(),
     });

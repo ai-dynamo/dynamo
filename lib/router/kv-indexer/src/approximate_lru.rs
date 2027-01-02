@@ -1005,6 +1005,7 @@ impl ApproximateLruLane {
                 tokens_hash: block.local_hash,
                 block_hash: ExternalSequenceBlockHash(block.sequence_hash),
                 mm_extra_info: None,
+                lookahead_tokens_hash: None,
             })
             .collect();
         events.push(RouterEvent::new(

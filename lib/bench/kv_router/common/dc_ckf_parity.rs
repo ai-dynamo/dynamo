@@ -329,6 +329,7 @@ mod tests {
                         block_hash: ExternalSequenceBlockHash(hash ^ EXTERNAL_MASK),
                         tokens_hash: LocalBlockHash(hash),
                         mm_extra_info: None,
+                        lookahead_tokens_hash: None,
                     }],
                 }),
                 dp_rank: 0,

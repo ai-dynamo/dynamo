@@ -1032,6 +1032,7 @@ policy_classes:
                         block_hash: ExternalSequenceBlockHash(event_id),
                         tokens_hash,
                         mm_extra_info: None,
+                        lookahead_tokens_hash: None,
                     }],
                 }),
                 dp_rank,
@@ -1070,6 +1071,7 @@ policy_classes:
                                 block_hash: block_hash(index),
                                 tokens_hash: hashes[index],
                                 mm_extra_info: None,
+                                lookahead_tokens_hash: None,
                             })
                             .collect(),
                     }),

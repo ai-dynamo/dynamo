@@ -318,7 +318,7 @@ impl ConcurrentRadixTreeCompressed {
     ) -> Result<StoreInsertStep, KvCacheEventError> {
         debug_assert!(!remaining.is_empty());
 
-        let first_local = remaining[0].tokens_hash;
+        let first_local = remaining[0].routing_tokens_hash();
         let plan = cursor
             .parent
             .child_lookup_plan(cursor.last_ext_hash, first_local);
@@ -515,7 +515,7 @@ impl ConcurrentRadixTreeCompressed {
                 let SplitStoreOutcome::Done { split, tail_node } = child.split_for_store_tail(
                     worker,
                     scan.match_len,
-                    tail[0].tokens_hash,
+                    tail[0].routing_tokens_hash(),
                     tail_candidate,
                     scan.shape_version,
                 ) else {

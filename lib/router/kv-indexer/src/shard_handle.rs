@@ -179,6 +179,7 @@ mod tests {
                         tokens_hash: th,
                         block_hash: ExternalSequenceBlockHash(sh),
                         mm_extra_info: None,
+                        lookahead_tokens_hash: None,
                     })
                     .collect(),
             }),

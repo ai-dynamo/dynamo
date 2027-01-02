@@ -442,6 +442,35 @@ mod interface_tests {
         assert_no_event_warnings(metrics.as_ref());
     }
 
+    /// A vLLM block hashed with a lookahead of `L > 1` keeps the hash without it in
+    /// `tokens_hash`, for frontends older than v1.8.0. The index keys the block by
+    /// `lookahead_tokens_hash`, which a request hashed with `L` matches.
+    #[tokio::test]
+    #[apply(matching_indexer_template)]
+    async fn test_store_is_indexed_by_lookahead_tokens_hash(variant: &str) {
+        let index = make_indexer(variant);
+        let worker = WorkerWithDpRank::new(0, 0);
+        let mut event = make_store_event(0, &[1, 2, 3]);
+        let KvCacheEventData::Stored(store) = &mut event.event.data else {
+            unreachable!("make_store_event builds a store");
+        };
+        for block in &mut store.blocks {
+            block.lookahead_tokens_hash = Some(block.tokens_hash);
+            block.tokens_hash = LocalBlockHash(block.tokens_hash.0 + 90);
+        }
+
+        index.apply_event(event).await;
+        flush_and_settle(index.as_ref()).await;
+
+        assert_score(index.as_ref(), &[1, 2, 3], worker, 3).await;
+        assert!(
+            query_scores(index.as_ref(), &[91, 92, 93])
+                .await
+                .scores
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     #[apply(tree_size_indexer_template)]
     async fn test_tree_size_accounting_stays_stable(variant: &str) {

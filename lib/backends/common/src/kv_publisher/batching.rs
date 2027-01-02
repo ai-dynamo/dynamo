@@ -320,6 +320,7 @@ mod tests {
                 block_hash: ExternalSequenceBlockHash(block),
                 tokens_hash: LocalBlockHash(block),
                 mm_extra_info: None,
+                lookahead_tokens_hash: None,
             }],
         }))
     }

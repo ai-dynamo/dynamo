@@ -440,7 +440,7 @@ impl Node {
         self.with_shape_plan(|state, _children, shape_version| {
             let mut match_len = 0;
             for (edge_elem, block) in state.edge.iter().zip(blocks) {
-                if edge_elem.0 != block.tokens_hash {
+                if edge_elem.0 != block.routing_tokens_hash() {
                     break;
                 }
                 match_len += 1;
