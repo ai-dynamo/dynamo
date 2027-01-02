@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
-import importlib
 import json
 import logging
 from dataclasses import dataclass
@@ -77,8 +76,11 @@ from dynamo.sglang.request_handlers.llm.mm_disagg_utils import (
     extract_media_urls,
 )
 from dynamo.sglang.request_handlers.multimodal.nvdec_video_decoder import (
-    SGLANG_VIDEO_DECODER_AVAILABLE,
+    NVDEC_UNSAFE_MODEL_TYPES,
     NvdecVideoDecoder,
+    install_load_video_passthrough,
+    software_video_decoder_imports,
+    with_sglang_media_policy,
 )
 
 logger = logging.getLogger(__name__)
@@ -112,27 +114,12 @@ class _ModalityBatch:
 def _software_video_decoder_imports() -> bool:
     """True when SGLang's software video decoder (torchcodec or decord)
     actually imports -- not merely resolves to a spec."""
-    for module in ("torchcodec", "decord"):
-        try:
-            importlib.import_module(module)
-            return True
-        except Exception:  # noqa: BLE001 - broken installs count as absent
-            continue
-    return False
+    return software_video_decoder_imports()
 
 
 # SGLang model types whose video preprocessing needs per-frame timestamps from
-# ``video_metadata``. For these, ``_process_video_items`` runs
-# ``for m in video_metadata: m.get("fps")`` (sglang.srt.disaggregation.encode_server,
-# v0.5.15). With the metadata shim below every pre-decoded frame carries a valid
-# metadata dict (so that branch no longer crashes on ``None``), but routing these
-# models through NVDEC is still gated pending end-to-end timestamp validation. The
-# qwen2.5 family takes the ``video_grid_thw`` branch and does not read the metadata,
-# so it is unaffected either way. SGLang has no in-image software decoder for the
-# gated models either, so keeping them on the URL path is no worse than status quo.
-_NVDEC_UNSAFE_MODEL_TYPES = frozenset(
-    {"qwen3_vl", "qwen3_vl_moe", "qwen3_5", "qwen3_5_moe", "intern_s2_preview"}
-)
+# ``video_metadata`` -- see ``nvdec_video_decoder.NVDEC_UNSAFE_MODEL_TYPES``.
+_NVDEC_UNSAFE_MODEL_TYPES = NVDEC_UNSAFE_MODEL_TYPES
 
 # Fallback source fps stamped into the synthesized ``video_metadata`` for
 # pre-decoded NVDEC frames (see ``_install_nvdec_video_metadata_shim``). The
@@ -144,73 +131,13 @@ _NVDEC_SHIM_FPS = 24.0
 def _install_load_video_passthrough() -> None:
     """Let a pre-constructed decoder survive SGLang's ``load_video``.
 
-    ``load_video`` (sglang.srt.utils.common, v0.5.16) returns
-    ``list``/``tuple``/``Tensor``/``ndarray`` untouched, but has no case for an
-    object that is already a ``VideoDecoderWrapper``: it falls through to
-    ``_normalize_video_input``, which returns ``None`` for that type, and raises
-    ``ValueError: Unsupported video input type``. Dynamo hands the encode path an
-    ``NvdecVideoDecoder`` so SGLang can drive frame selection itself, so teach
-    ``load_video`` to pass such objects through.
-
-    Patch the name **as bound in each importing module**: they do
-    ``from sglang.srt.utils import load_video``, so rebinding
-    ``sglang.srt.utils.load_video`` alone leaves those call sites untouched.
-    The encoder preprocessor calls its own ``load_video`` binding, so patch that
-    module as well as the shared processor and utils bindings. Idempotent; a
-    no-op when SGLang is unavailable.
+    The encode worker requires the encoder-preprocessor binding to be patched:
+    without it the decoder reaches ``load_video`` unpatched and the request
+    fails with "Unsupported video input type". Shared implementation lives in
+    ``nvdec_video_decoder.install_load_video_passthrough``; kept under this
+    name because tests patch it here.
     """
-    if not SGLANG_VIDEO_DECODER_AVAILABLE:
-        return
-    try:
-        from sglang.srt.utils.video_decoder import VideoDecoderWrapper
-    except (ImportError, OSError):
-        return
-
-    def _wrap(module, orig):
-        def _load_video_passthrough(video_file, *args, **kwargs):
-            if isinstance(video_file, VideoDecoderWrapper):
-                return video_file
-            return orig(video_file, *args, **kwargs)
-
-        _load_video_passthrough._dynamo_nvdec_passthrough = True  # type: ignore[attr-defined]
-        module.load_video = _load_video_passthrough
-
-    encoder_modules = get_encoder_preprocessor_modules()
-    modules = list(encoder_modules)
-    for module_path in (
-        "sglang.srt.multimodal.processors.base_processor",
-        "sglang.srt.utils",
-    ):
-        try:
-            modules.append(importlib.import_module(module_path))
-        except (ImportError, OSError):
-            continue
-
-    patched: list[str] = []
-    for module in modules:
-        module_path = module.__name__
-        orig = getattr(module, "load_video", None)
-        if orig is None:
-            continue
-        if getattr(orig, "_dynamo_nvdec_passthrough", False):
-            patched.append(module_path)
-            continue
-        _wrap(module, orig)
-        patched.append(module_path)
-
-    encoder_module_names = {module.__name__ for module in encoder_modules}
-    if not encoder_module_names.intersection(patched):
-        # Without this one the decoder reaches load_video unpatched and the
-        # request fails with "Unsupported video input type" rather than falling
-        # back, so make the gap visible instead of waiting for a 400.
-        logger.warning(
-            "load_video passthrough not installed on encoder preprocessor "
-            "(patched: %s); "
-            "NVDEC video decoding will not work on this SGLang version",
-            patched or "none",
-        )
-    else:
-        logger.debug("load_video passthrough installed on: %s", patched)
+    install_load_video_passthrough(require_encoder_preprocessor=True)
 
 
 def _install_nvdec_video_metadata_shim() -> None:
@@ -298,7 +225,9 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         # this worker and the vLLM/TRT-LLM backends agree on
         # DYN_MM_VIDEO_NUM_FRAMES; VP8/VP9/AV1 stay on the frontend path.
         self.num_video_frames = max(1, VideoLoader.NUM_FRAMES_DEFAULT)
-        self._url_policy = UrlValidationPolicy.from_env()
+        self._url_policy = with_sglang_media_policy(
+            UrlValidationPolicy.from_env(), server_args=config.server_args
+        )
 
         try:
             mm_encoder_class = get_mm_encoder_class()

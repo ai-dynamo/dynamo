@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Final
 from urllib.parse import unquote, urlparse
 
+import idna
+
 from dynamo.common.configuration.utils import parse_bool
 
 logger = logging.getLogger(__name__)
@@ -216,6 +218,49 @@ def is_blocked_ip(ip_text: str) -> bool:
     return any(ip in net for net in _BLOCKED_IP_NETWORKS)
 
 
+def normalize_allowed_domain(domain: str) -> str:
+    """Canonical form of one allowlist entry, matching SGLang's
+    ``sglang.srt.multimodal.media_io._normalize_media_domain``.
+
+    Hosts only: no scheme, port, path, userinfo or surrounding whitespace,
+    so ``"Example.COM."`` and ``"example.com"`` compare equal and a policy
+    entry like ``"https://example.com"`` is rejected instead of silently
+    matching nothing. IP literals (including bracketed IPv6) canonicalize
+    through ``ipaddress``; other names IDNA-encode to lowercase ASCII.
+    Non-ASCII names encode via UTS #46 to match the exact host
+    ``aiohttp``/``yarl`` dials (``"faß.de"`` becomes ``"xn--fa-hia.de"``,
+    not IDNA2003's ``"fass.de"``); pure ASCII names keep the stdlib codec
+    so internal underscore names like ``my_svc.internal`` still normalize.
+    """
+    if not isinstance(domain, str):
+        raise ValueError(f"allowed domain must be a string, got {type(domain)}")
+    domain = domain.strip().rstrip(".")
+    if not domain:
+        raise ValueError("allowed domain is empty")
+    if "://" in domain or any(c in domain for c in "/?#@"):
+        raise ValueError(f"allowed domain must be a bare host: {domain!r}")
+    if domain.startswith("[") and domain.endswith("]"):
+        domain = domain[1:-1]
+    try:
+        return str(ipaddress.ip_address(domain))
+    except ValueError:
+        pass
+    if ":" in domain:
+        raise ValueError(f"allowed domain must not include a port: {domain!r}")
+    try:
+        encoded = (
+            domain.encode("idna")
+            if domain.isascii()
+            else idna.encode(domain, uts46=True)
+        )
+        normalized = encoded.decode("ascii").lower().rstrip(".")
+    except (UnicodeError, idna.IDNAError) as exc:
+        raise ValueError(f"allowed domain is not a valid host: {domain!r}") from exc
+    if not normalized:
+        raise ValueError("allowed domain is empty")
+    return normalized
+
+
 @dataclass(frozen=True)
 class UrlValidationPolicy:
     """Frozen policy describing which media URLs and local paths are allowed."""
@@ -224,6 +269,25 @@ class UrlValidationPolicy:
     allow_private_ips: bool = False
     allowed_local_path: str | None = None
     allow_remote_urls: bool = True
+    # ``None`` = no domain allowlist restriction. A set (even empty, which
+    # fails closed and rejects every host) restricts http(s) URLs to hosts
+    # that normalize to a member. DNS names AND IP literals are checked on
+    # the initial URL and every redirect hop.
+    allowed_domains: frozenset[str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.allowed_domains is not None:
+            if isinstance(self.allowed_domains, (str, bytes)):
+                raise TypeError(
+                    "allowed_domains must be a collection of hostnames, not str/bytes"
+                )
+            object.__setattr__(
+                self,
+                "allowed_domains",
+                frozenset(
+                    normalize_allowed_domain(domain) for domain in self.allowed_domains
+                ),
+            )
 
     @classmethod
     def from_env(cls) -> "UrlValidationPolicy":
@@ -325,6 +389,28 @@ async def validate_url(url: str, policy: UrlValidationPolicy) -> str:
     host = (urlparse(url).hostname or "").lower()
     if not host:
         raise UrlValidationError(f"URL has no host component: {label!r}")
+
+    # Canonicalize non-ASCII hosts via UTS #46 up front so the allowlist,
+    # _BLOCKED_HOSTS, and getaddrinfo all see the exact name aiohttp dials.
+    if not host.isascii():
+        try:
+            host = normalize_allowed_domain(host)
+        except ValueError as exc:
+            raise UrlValidationError(
+                f"Host '{describe_media_source(host)}' is not a valid host"
+            ) from exc
+
+    if policy.allowed_domains is not None:
+        try:
+            normalized_host = normalize_allowed_domain(host)
+        except ValueError as exc:
+            raise UrlValidationError(
+                f"Host '{describe_media_source(host)}' is not allowed"
+            ) from exc
+        if normalized_host not in policy.allowed_domains:
+            raise UrlValidationError(
+                f"Host '{describe_media_source(host)}' is not in allowed_domains"
+            )
 
     if not policy.allow_private_ips and host in _BLOCKED_HOSTS:
         raise UrlValidationError(

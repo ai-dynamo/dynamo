@@ -19,8 +19,10 @@ from unittest.mock import patch
 from urllib.parse import urlparse
 
 import pytest
+import yarl
 
 from dynamo.common.http import HttpStatusError, url_validator
+from dynamo.common.http.base import HttpClient
 from dynamo.common.http.url_validator import (
     UrlValidationError,
     UrlValidationPolicy,
@@ -784,3 +786,262 @@ def test_presigned_url_with_brackets_stays_out_of_http_errors(url) -> None:
     ):
         assert "0123456789abcdef" not in text
         assert "X-Amz" not in text
+
+
+# ---------------------------------------------------------------------------
+# normalize_allowed_domain / UrlValidationPolicy.allowed_domains
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("example.com", "example.com"),
+        (" Example.COM. ", "example.com"),  # whitespace, case, trailing dot
+        ("8.8.8.8", "8.8.8.8"),
+        ("[::1]", "::1"),  # brackets stripped, canonical form
+        ("[2001:0DB8:0:0:0:0:0:1]", "2001:db8::1"),
+        ("bücher.de", "xn--bcher-kva.de"),  # IDNA
+    ],
+)
+def test_normalize_allowed_domain(raw: str, expected: str) -> None:
+    assert url_validator.normalize_allowed_domain(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "   ",
+        ".",
+        "https://example.com",
+        "example.com:8080",
+        "example.com/path",
+        "example.com?q=1",
+        "example.com#f",
+        "user@example.com",
+        "[::1",  # unbalanced bracket -> ip parse fails -> ':' rejected
+    ],
+)
+def test_normalize_allowed_domain_rejects_non_hosts(raw: str) -> None:
+    with pytest.raises(ValueError):
+        url_validator.normalize_allowed_domain(raw)
+
+
+def test_normalize_allowed_domain_rejects_non_string() -> None:
+    with pytest.raises(ValueError):
+        url_validator.normalize_allowed_domain(123)  # type: ignore[arg-type]
+
+
+def test_policy_normalizes_allowed_domains() -> None:
+    policy = UrlValidationPolicy(allowed_domains=frozenset({"Example.COM.", "[::1]"}))
+    assert policy.allowed_domains == frozenset({"example.com", "::1"})
+
+
+def test_policy_rejects_invalid_allowed_domain_entry() -> None:
+    with pytest.raises(ValueError):
+        UrlValidationPolicy(allowed_domains=frozenset({"https://example.com"}))
+
+
+def test_policy_rejects_bare_string_allowed_domains() -> None:
+    # A bare string would silently become single-character domains.
+    with pytest.raises(TypeError, match="not str/bytes"):
+        UrlValidationPolicy(allowed_domains="example.com")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("url", "policy"),
+    [
+        # Allowed host passes (public DNS answer, private-IP check still runs).
+        (
+            "https://Example.COM/x.mp4",
+            UrlValidationPolicy(allowed_domains=frozenset({"example.com"})),
+        ),
+        # An IP literal in the allowlist matches the URL's literal host.
+        (
+            "https://8.8.8.8/x.mp4",
+            UrlValidationPolicy(allowed_domains=frozenset({"8.8.8.8"})),
+        ),
+    ],
+)
+async def test_validate_url_allowed_domains_passes(
+    url: str, policy: UrlValidationPolicy
+) -> None:
+    with patch(
+        "dynamo.common.http.url_validator.socket.getaddrinfo",
+        side_effect=_fake_getaddrinfo(["93.184.216.34"]),
+    ):
+        assert await validate_url(url, policy) == url
+
+
+@pytest.mark.parametrize(
+    ("url", "policy"),
+    [
+        # Host outside the allowlist.
+        (
+            "https://attacker.example.com/x.mp4",
+            UrlValidationPolicy(allowed_domains=frozenset({"example.com"})),
+        ),
+        # Subdomains are not implied by an allowed parent domain.
+        (
+            "https://cdn.example.com/x.mp4",
+            UrlValidationPolicy(allowed_domains=frozenset({"example.com"})),
+        ),
+        # An empty allowlist fails closed: every host is rejected.
+        (
+            "https://example.com/x.mp4",
+            UrlValidationPolicy(allowed_domains=frozenset()),
+        ),
+        # allow_private_ips does not bypass the allowlist.
+        (
+            "https://internal.example.com/x.mp4",
+            UrlValidationPolicy(
+                allow_private_ips=True, allowed_domains=frozenset({"example.com"})
+            ),
+        ),
+        # An allowlisted host that resolves to a private IP is still blocked
+        # by the resolver check when allow_private_ips is False.
+        (
+            "https://rebinding.example.com/x.mp4",
+            UrlValidationPolicy(allowed_domains=frozenset({"rebinding.example.com"})),
+        ),
+    ],
+    ids=[
+        "disallowed",
+        "subdomain",
+        "empty-fails-closed",
+        "private-ips-no-bypass",
+        "allowed-host-private-ip",
+    ],
+)
+async def test_validate_url_allowed_domains_rejects(
+    url: str, policy: UrlValidationPolicy
+) -> None:
+    # The allowlist check runs before DNS: getaddrinfo must never be called
+    # for a host outside it. For the private-resolution case the resolver IS
+    # reached -- but only with the blocked-IP answer, so it still fails.
+    addrs = ["10.0.0.5"] if "rebinding" in url else ["93.184.216.34"]
+    with patch(
+        "dynamo.common.http.url_validator.socket.getaddrinfo",
+        side_effect=_fake_getaddrinfo(addrs),
+    ) as resolver:
+        with pytest.raises(UrlValidationError):
+            await validate_url(url, policy)
+    if "rebinding" not in url:
+        resolver.assert_not_called()
+
+
+async def test_validate_url_data_url_unaffected_by_allowed_domains() -> None:
+    policy = UrlValidationPolicy(allowed_domains=frozenset())
+    url = "data:video/mp4;base64,AAAA"
+    assert await validate_url(url, policy) == url
+
+
+# ---------------------------------------------------------------------------
+# allowed_domains across redirect hops (HttpClient._fetch_with_revalidation)
+# ---------------------------------------------------------------------------
+
+
+class _HopClient(HttpClient):
+    """Scripted hop client: returns queued (body, redirect) results in order."""
+
+    def __init__(self, script):
+        super().__init__()
+        self._script = list(script)
+        self.hops: list[str] = []
+
+    async def _fetch_simple(
+        self, url, timeout, *, max_bytes=None, policy=None, read_timeout=None
+    ):
+        raise AssertionError("unused")
+
+    async def _fetch_body_or_redirect(
+        self, url, timeout, *, max_bytes=None, policy=None, read_timeout=None
+    ):
+        self.hops.append(url)
+        return self._script[len(self.hops) - 1]
+
+    async def close(self):
+        return None
+
+
+async def test_fetch_redirect_to_disallowed_domain_blocked() -> None:
+    """The allowlist revalidates before every redirect hop connects."""
+    policy = UrlValidationPolicy(allowed_domains=frozenset({"example.com"}))
+    client = _HopClient([(None, "https://evil.example.net/payload.mp4")])
+    with (
+        patch(
+            "dynamo.common.http.url_validator.socket.getaddrinfo",
+            side_effect=_fake_getaddrinfo(["93.184.216.34"]),
+        ),
+        pytest.raises(UrlValidationError, match="allowed_domains"),
+    ):
+        await client.fetch_bytes("https://example.com/start.mp4", 30.0, policy=policy)
+    # Hop 0 connected; hop 1's URL was rejected before any fetch for it ran.
+    assert client.hops == ["https://example.com/start.mp4"]
+
+
+async def test_fetch_redirect_to_allowed_domain_succeeds() -> None:
+    policy = UrlValidationPolicy(
+        allowed_domains=frozenset({"example.com", "cdn.example.org"})
+    )
+    client = _HopClient(
+        [(None, "https://cdn.example.org/final.mp4"), (b"video-bytes", None)]
+    )
+    with patch(
+        "dynamo.common.http.url_validator.socket.getaddrinfo",
+        side_effect=_fake_getaddrinfo(["93.184.216.34"]),
+    ):
+        body = await client.fetch_bytes(
+            "https://example.com/start.mp4", 30.0, policy=policy
+        )
+    assert body == b"video-bytes"
+    assert client.hops == [
+        "https://example.com/start.mp4",
+        "https://cdn.example.org/final.mp4",
+    ]
+
+
+# ---------------------------------------------------------------------------
+
+
+def test_normalize_allowed_domain_uts46_matches_yarl() -> None:
+    """Non-ASCII entries canonicalize the way aiohttp/yarl dial them."""
+    assert (
+        url_validator.normalize_allowed_domain("faß.de")
+        == "xn--fa-hia.de"
+        == yarl.URL("https://faß.de/v.mp4").raw_host
+    )
+    # Fullwidth dots count as separators under UTS #46.
+    assert url_validator.normalize_allowed_domain("faß.de。") == "xn--fa-hia.de"
+
+
+def test_normalize_allowed_domain_keeps_ascii_underscore_names() -> None:
+    assert (
+        url_validator.normalize_allowed_domain("my_svc.internal") == "my_svc.internal"
+    )
+
+
+async def test_validate_url_idn_host_matches_punycode_allowlist() -> None:
+    # The raw IDN form of fass.de is a different name: it stays rejected.
+    with pytest.raises(UrlValidationError):
+        await validate_url(
+            "https://faß.de/v.mp4",
+            UrlValidationPolicy(allowed_domains=frozenset({"fass.de"})),
+        )
+    with patch(
+        "dynamo.common.http.url_validator.socket.getaddrinfo",
+        side_effect=_fake_getaddrinfo(["93.184.216.34"]),
+    ) as resolver:
+        await validate_url(
+            "https://faß.de/v.mp4",
+            UrlValidationPolicy(allowed_domains=frozenset({"xn--fa-hia.de"})),
+        )
+    # DNS runs on the punycode name aiohttp actually dials.
+    assert resolver.call_args[0][0] == "xn--fa-hia.de"
+
+
+async def test_validate_url_fullwidth_localhost_stays_blocked() -> None:
+    """UTS #46 maps ｌｏｃａｌｈｏｓｔ to localhost, which _BLOCKED_HOSTS catches."""
+    with pytest.raises(UrlValidationError, match="blocked"):
+        await validate_url("https://ｌｏｃａｌｈｏｓｔ/v.mp4", UrlValidationPolicy())
