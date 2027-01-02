@@ -106,7 +106,7 @@ import threading
 import time
 import uuid
 from array import array
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterable, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
@@ -128,6 +128,7 @@ from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, Schedul
 from vllm.v1.core.single_type_kv_cache_manager import (
     CrossAttentionManager,
     FullAttentionManager,
+    SlidingWindowManager,
 )
 from vllm.v1.engine.core import EngineCore
 
@@ -712,6 +713,10 @@ def recurrent_shadow_range(
 # ---------------------------------------------------------------------------
 
 
+class _BenchPointScheduleMismatch(Exception):
+    """Every attention DP rank must skip the current prefill point."""
+
+
 class _BenchPowerUnavailable(Exception):
     """A power window cannot be measured; ``reason`` goes into the artifact."""
 
@@ -1041,6 +1046,10 @@ class BenchmarkPoint:
     # its rows from an inequality on every request and no shape parameter can
     # reproduce them.
     rows: list[list[int]] | None = None
+
+    @property
+    def can_skip_schedule_mismatch(self) -> bool:
+        return self.point_type == "prefill" and "explicit" not in self.sample_reasons
 
 
 def benchmark_content_point_key(point: dict) -> str:
@@ -1589,7 +1598,7 @@ class _BenchmarkSynchronizer:
             "validation_error": validation_error,
         }
         if self.dp_rank == 0:
-            return self._coordinate(ready)
+            return self._coordinate(ready, allow_skip=point.can_skip_schedule_mismatch)
 
         deadline = time.monotonic() + self.timeout_seconds
         self._socket.send_json(ready)
@@ -2088,6 +2097,12 @@ class _BenchmarkSynchronizer:
                 "attention-DP benchmark synchronization failed: "
                 f"{reply.get('error', reply)}"
             )
+        if (
+            reply.get("type") == "skip"
+            and expected_type == "prepare"
+            and reply.get("benchmark_id") == benchmark_id
+        ):
+            raise _BenchPointScheduleMismatch(reply["reason"])
         if reply.get("type") != expected_type:
             raise RuntimeError(
                 "attention-DP benchmark protocol mismatch: "
@@ -2100,12 +2115,13 @@ class _BenchmarkSynchronizer:
             )
         return reply
 
-    def _coordinate(self, local_ready: dict) -> str:
+    def _coordinate(self, local_ready: dict, *, allow_skip: bool) -> str:
         expected_id = local_ready["benchmark_id"]
         expected_digest = local_ready["point_digest"]
         expected_summary = local_ready["output_summary"]
         identities: dict[int, bytes] = {}
         validation_errors = []
+        protocol_errors = []
         if local_ready.get("validation_error"):
             validation_errors.append(f"rank 0: {local_ready['validation_error']}")
         deadline = time.monotonic() + self.timeout_seconds
@@ -2149,13 +2165,13 @@ class _BenchmarkSynchronizer:
                         f"attention-DP benchmark identity mismatch for rank {rank}"
                     )
                 if message.get("benchmark_id") != expected_id:
-                    validation_errors.append(
+                    protocol_errors.append(
                         "attention-DP benchmark id mismatch: "
                         f"rank0={expected_id} rank{rank}="
                         f"{message.get('benchmark_id')}"
                     )
                 if message.get("point_digest") != expected_digest:
-                    validation_errors.append(
+                    protocol_errors.append(
                         "attention-DP benchmark point mismatch for "
                         f"benchmark_id={expected_id} on rank {rank}"
                     )
@@ -2173,10 +2189,20 @@ class _BenchmarkSynchronizer:
             self._notify_error(self._all_follower_identities(), str(error))
             raise
 
-        if validation_errors:
-            validation_message = "; ".join(validation_errors)
-            self._notify_error(identities.values(), validation_message)
-            raise RuntimeError(validation_message)
+        if protocol_errors or validation_errors:
+            reason = "; ".join(protocol_errors + validation_errors)
+            if protocol_errors or not allow_skip:
+                self._notify_error(identities.values(), reason)
+                raise RuntimeError(reason)
+            try:
+                self._send_to_all(
+                    identities,
+                    {"type": "skip", "benchmark_id": expected_id, "reason": reason},
+                )
+            except Exception as error:
+                self._notify_error(self._all_follower_identities(), str(error))
+                raise
+            raise _BenchPointScheduleMismatch(reason)
 
         assert self._run_id is not None
         try:
@@ -2973,7 +2999,10 @@ class InstrumentedScheduler(AsyncScheduler):
         if not self._bench_active:
             return self._update_from_output(scheduler_output, model_runner_output)
         try:
-            return self._update_from_output(scheduler_output, model_runner_output)
+            result = self._update_from_output(scheduler_output, model_runner_output)
+            if scheduler_output is self._bench_rejected_prefill_output:
+                self._bench_rejected_prefill_output = None
+            return result
         except Exception as error:
             point = self._bench_current_point
             logger.exception(
@@ -3216,9 +3245,13 @@ class InstrumentedScheduler(AsyncScheduler):
         self, scheduled: ScheduledRequestMetrics
     ) -> bool:
         point = getattr(self, "_bench_current_point", None)
-        if point is None or self._bench_power_window is not None:
-            # Power-window iterations are never FPM samples: they stay out of
-            # the point's latency and of measured_iteration_seconds.
+        if (
+            point is None
+            or self._bench_power_window is not None
+            or self._bench_prefill_schedule_mismatch
+        ):
+            # Power repeats and rejected schedules stay out of the point's
+            # latency and measured_iteration_seconds.
             return False
         if point.point_type == "prefill":
             return scheduled.num_prefill_requests > 0
@@ -4325,7 +4358,10 @@ class InstrumentedScheduler(AsyncScheduler):
         total_kv_read_tokens: int,
         partition: dict | None = None,
         rows: list[list[int]] | None = None,
+        *,
+        optimistic: bool = False,
     ) -> bool:
+        """In optimistic mode, bound capacity without copies or chunk splits."""
         if (
             total_prefill_tokens < 1
             or total_prefill_tokens
@@ -4344,51 +4380,48 @@ class InstrumentedScheduler(AsyncScheduler):
         except ValueError:
             return False
 
+        # Balanced batches repeat the same shapes. Count each shape once so
+        # the exact search near the upper bound does not reprice every slot.
+        prompt_counts = Counter(
+            (new_tokens + kv_read_tokens, kv_read_tokens)
+            for new_tokens, kv_read_tokens in zip(
+                new_token_lengths, kv_read_lengths, strict=True
+            )
+        )
         proof_tokens = self._bench_prefix_proof_tokens()
         if self.num_spec_tokens > 0:
             # Cached single-token admissions are padded even without EAGLE hashes.
             proof_tokens = max(proof_tokens, 1)
         if proof_tokens and any(
-            kv_read_tokens > 0 and new_tokens <= proof_tokens
-            for new_tokens, kv_read_tokens in zip(
-                new_token_lengths, kv_read_lengths, strict=True
-            )
+            kv_read_tokens > 0 and prompt_len - kv_read_tokens <= proof_tokens
+            for prompt_len, kv_read_tokens in prompt_counts
         ):
             # Keep an independent measured tail after the shared tokens that
             # prove the last cache hit, for both EAGLE hashing regimes.
             return False
 
-        prompt_lengths = [
-            new_tokens + kv_read_tokens
-            for new_tokens, kv_read_tokens in zip(
-                new_token_lengths, kv_read_lengths, strict=True
-            )
-        ]
         max_model_len = self._bench_capacity_limit("max_model_len")
-        if any(prompt_len + 1 > max_model_len for prompt_len in prompt_lengths):
+        if any(prompt_len + 1 > max_model_len for prompt_len, _ in prompt_counts):
             return False
-        if any(
+        if not optimistic and any(
             self._bench_prefill_scheduled_tokens_per_req(prompt_len, kv_read_tokens)
-            != new_tokens
-            for prompt_len, kv_read_tokens, new_tokens in zip(
-                prompt_lengths, kv_read_lengths, new_token_lengths, strict=True
-            )
+            != prompt_len - kv_read_tokens
+            for prompt_len, kv_read_tokens in prompt_counts
         ):
             return False
 
         required_blocks = sum(
-            self._bench_prefill_blocks_per_req(prompt_len, kv_read_tokens)
-            for prompt_len, kv_read_tokens in zip(
-                prompt_lengths, kv_read_lengths, strict=True
-            )
+            self._bench_prefill_blocks_per_req(prompt_len, kv_read_tokens) * count
+            for (prompt_len, kv_read_tokens), count in prompt_counts.items()
         )
         if total_kv_read_tokens > 0:
-            seed_prompt_lengths = [
-                self._bench_seed_prompt_len(kv_read_tokens)
-                for kv_read_tokens in kv_read_lengths
+            seed_prompt_counts = [
+                (self._bench_seed_prompt_len(kv_read_tokens), count)
+                for (_, kv_read_tokens), count in prompt_counts.items()
+                if kv_read_tokens > 0
             ]
             if any(
-                prompt_len + 1 > max_model_len for prompt_len in seed_prompt_lengths
+                prompt_len + 1 > max_model_len for prompt_len, _ in seed_prompt_counts
             ):
                 return False
             seed_required_blocks = sum(
@@ -4397,17 +4430,45 @@ class InstrumentedScheduler(AsyncScheduler):
                     has_cache_hit=False,
                     apply_admission_cap=False,
                 )
-                for prompt_len in seed_prompt_lengths
+                * count
+                for prompt_len, count in seed_prompt_counts
             )
-            required_blocks = max(required_blocks, seed_required_blocks)
+            # Admitting one request can evict another request's seed. Keep
+            # space for the seeds, new blocks, and per-request allocator overhead.
+            new_blocks = sum(
+                self._bench_prefill_blocks_per_req(
+                    prompt_len,
+                    kv_read_tokens,
+                    count_new_blocks=True,
+                    count_partial_block_copy=not optimistic,
+                )
+                * count
+                for (prompt_len, kv_read_tokens), count in prompt_counts.items()
+            )
+            coordinator = getattr(self.kv_cache_manager, "coordinator", None)
+            group_count = len(getattr(coordinator, "single_type_managers", ())) or 1
+            # Allow one extra block per group and one for the request's tail.
+            reserve = batch_size * (group_count + 1)
+            required_blocks = max(
+                required_blocks, seed_required_blocks + new_blocks + reserve
+            )
         return required_blocks <= self._bench_grid_usable_blocks(batch_size)
 
-    def _bench_prefill_blocks_per_req(self, isl: int, kv_read_tokens: int) -> int:
+    def _bench_prefill_blocks_per_req(
+        self,
+        isl: int,
+        kv_read_tokens: int,
+        *,
+        count_new_blocks: bool = False,
+        count_partial_block_copy: bool = True,
+    ) -> int:
         tokens_with_lookahead = isl + getattr(self, "num_lookahead_tokens", 0)
         return self._bench_blocks_per_req(
             tokens_with_lookahead,
             has_cache_hit=kv_read_tokens > 0,
             apply_admission_cap=True,
+            cached_tokens=kv_read_tokens if count_new_blocks else 0,
+            count_partial_block_copy=count_partial_block_copy,
         )
 
     def _bench_blocks_per_req(
@@ -4417,8 +4478,15 @@ class InstrumentedScheduler(AsyncScheduler):
         has_cache_hit: bool = False,
         apply_admission_cap: bool = False,
         resident_chain: bool = False,
+        cached_tokens: int = 0,
+        count_partial_block_copy: bool = True,
     ) -> int:
         """Predict the shared-pool block footprint of one request.
+
+        When ``cached_tokens`` is set, count the blocks added beyond the hit.
+        Only whole cached blocks are shared. Keep the bound for non-cacheable
+        windows and recurrent state.
+        Omitting the partial-block copy gives a lower bound for grid search.
 
         ``resident_chain``: a prefilled kvwarm chain that stays resident and keeps
         growing across stages holds TWO Mamba 'align' state blocks per group (current +
@@ -4447,11 +4515,16 @@ class InstrumentedScheduler(AsyncScheduler):
             if admission_cap is None and self._kvwarm_circular_table_manager(manager):
                 # Newer vLLM's ring has no admission cap and holds one block.
                 admission_cap = self._kvwarm_ring_blocks(manager)
-            if (
-                apply_admission_cap
-                and isinstance(admission_cap, int)
-                and admission_cap > 0
+            admission_cap = admission_cap if apply_admission_cap else None
+            if cached_tokens and (
+                admission_cap is None or self._bench_window_reuses_prefix(manager)
             ):
+                if count_partial_block_copy:
+                    blocks -= cached_tokens // block_size
+                else:
+                    blocks = math.ceil((num_tokens - cached_tokens) / block_size)
+                blocks = max(0, blocks)
+            if admission_cap is not None:
                 # Sliding-window and chunked-local managers recycle old blocks
                 # and expose their peak per-request reservation through this
                 # same cap used by vLLM's full-sequence admission check.
@@ -4481,7 +4554,21 @@ class InstrumentedScheduler(AsyncScheduler):
             # Hybrid layouts allocate independently from one shared physical
             # block pool for every KV-cache group.
             return sum(manager_blocks)
-        return math.ceil(num_tokens / self.block_size)
+        if not count_partial_block_copy:
+            return max(0, math.ceil((num_tokens - cached_tokens) / self.block_size))
+        return max(
+            0,
+            math.ceil(num_tokens / self.block_size) - cached_tokens // self.block_size,
+        )
+
+    @staticmethod
+    def _bench_window_reuses_prefix(manager: Any) -> bool:
+        if not isinstance(manager, SlidingWindowManager):
+            return False
+        config = getattr(manager, "manager_config", None)
+        if config is not None:
+            return manager.prefix_cacheable(config)
+        return getattr(manager.kv_cache_spec, "participates_in_prefix_caching", True)
 
     def _bench_available_blocks(self) -> int:
         kv_cache_manager = getattr(self, "kv_cache_manager", None)
@@ -4553,18 +4640,25 @@ class InstrumentedScheduler(AsyncScheduler):
 
         low = batch_size
         high = max_blocks
-        best = 0
+        # Block copies disappear when a cache hit reaches a block boundary.
+        # Search a monotone lower bound on capacity, then check exact shapes
+        # down from that upper limit until one fits.
         while low <= high:
             mid = (low + high) // 2
-            total_kv_read_tokens = mid * hash_block_size
             if self._bench_prefill_point_feasible(
-                total_prefill_tokens, batch_size, total_kv_read_tokens
+                total_prefill_tokens, batch_size, mid * hash_block_size, optimistic=True
             ):
-                best = mid
                 low = mid + 1
             else:
                 high = mid - 1
-        return best * hash_block_size
+
+        for blocks in range(high, batch_size - 1, -1):
+            total_kv_read_tokens = blocks * hash_block_size
+            if self._bench_prefill_point_feasible(
+                total_prefill_tokens, batch_size, total_kv_read_tokens
+            ):
+                return total_kv_read_tokens
+        return 0
 
     def _bench_eagle_cache_drop_tokens(self) -> int:
         kv_cache_manager = getattr(self, "kv_cache_manager", None)
@@ -5506,14 +5600,23 @@ class InstrumentedScheduler(AsyncScheduler):
                 )
                 window.failure = "window_shape_mismatch"
             return
-        if self._bench_synchronizer is not None:
-            self._bench_run_id = self._bench_synchronizer.synchronize(
-                point,
-                output_summary,
-                validation_error,
-            )
-        elif validation_error is not None:
-            raise RuntimeError(validation_error)
+        try:
+            if self._bench_synchronizer is not None:
+                self._bench_run_id = self._bench_synchronizer.synchronize(
+                    point, output_summary, validation_error
+                )
+            elif validation_error is not None:
+                if not point.can_skip_schedule_mismatch:
+                    raise RuntimeError(validation_error)
+                raise _BenchPointScheduleMismatch(validation_error)
+        except _BenchPointScheduleMismatch as error:
+            # Return the output vLLM already scheduled. The next scheduler
+            # pass aborts its requests and waits for deferred block frees.
+            logger.warning("Skipping benchmark prefill point: %s", error)
+            self._bench_sync_pending = False
+            self._bench_prefill_schedule_mismatch = True
+            self._bench_rejected_prefill_output = output
+            return
         self._bench_sync_pending = False
         self._bench_point_deadline = (
             time.monotonic() + self._bench_point_result_timeout_seconds
@@ -5557,6 +5660,8 @@ class InstrumentedScheduler(AsyncScheduler):
         self._bench_active = False
         self._bench_phase = _BenchPhase.IDLE
         self._bench_sync_pending = False
+        self._bench_prefill_schedule_mismatch = False
+        self._bench_rejected_prefill_output = None
         self._bench_extra_steps_left = 0
         self._bench_expected_fpms = 1
         self._bench_power_window = None
@@ -6059,6 +6164,24 @@ class InstrumentedScheduler(AsyncScheduler):
         return True
 
     def _bench_step_prefill(self) -> SchedulerOutput | None:
+        if self._bench_prefill_schedule_mismatch:
+            point = self._bench_current_point
+            if point is not None:
+                self._bench_skip_point(point, "prefill_schedule_mismatch")
+                self._bench_current_point = None
+                self._bench_point_deadline = 0.0
+                self._bench_cleanup_requests()
+                self._bench_drain_pending = True
+                return None
+            # A rejected batch can still be in the engine queue even if vLLM
+            # has no deferred frees. Keep its metrics out of the next point.
+            if (
+                self._bench_rejected_prefill_output is not None
+                or self._bench_frees_pending()
+            ):
+                return None
+            self._bench_prefill_schedule_mismatch = False
+
         if self._bench_drain_if_pending():
             pass  # fall through to inject next point
 
@@ -6264,6 +6387,8 @@ class InstrumentedScheduler(AsyncScheduler):
     _bench_realseed_stage: str = "warm"
     _bench_realseed_staged: bool = False
     _bench_realseed_retried: bool = False
+    _bench_prefill_schedule_mismatch: bool = False
+    _bench_rejected_prefill_output: SchedulerOutput | None = None
 
     def _kvwarm_flag_on(self) -> bool:
         """KV warm-up master switch (``DYN_BENCH_KV_WARMUP``, default on)."""
