@@ -188,6 +188,36 @@ def test_profile_candidates_enable_trtllm_chunked_prefill():
 
 
 class TestPickThoroughBestConfig:
+    @pytest.mark.parametrize(
+        "mode, workload, expected_decode",
+        [
+            ("default", {}, "tp2"),
+            ("load_match", {"requestRate": 0.1}, "tp1"),
+            ("load_match", {"concurrency": 1}, "tp1"),
+        ],
+    )
+    def test_honors_feasible_ttft(self, mode, workload, expected_decode):
+        prefill, decode = _layout_dfs(1, 2)
+        dgdr = _make_dgdr(
+            workload=WorkloadSpec(**workload), sla=SLASpec(ttft=250.0, itl=50.0)
+        )
+        result = _pick_thorough_best_config(
+            prefill, decode, mode, 250.0, 50.0, None, 8, dgdr
+        )
+
+        best = result["best_config_df"].iloc[0]
+        assert (best["(p)parallel"], best["(d)parallel"]) == ("tp2", expected_decode)
+
+    def test_preserves_fallback_when_fast_prefill_exceeds_budget(self):
+        prefill, decode = _layout_dfs(1, 2)
+        # TP2 prefill meets TTFT but leaves no GPU for decode.
+        result = _pick_thorough_best_config(
+            prefill, decode, "default", 250.0, 50.0, None, 2, _make_dgdr()
+        )
+
+        best = result["best_config_df"].iloc[0]
+        assert (best["(p)parallel"], best["(d)parallel"]) == ("tp1", "tp1")
+
     @pytest.mark.pre_merge
     @pytest.mark.gpu_0
     def test_autoscale_calls_pick_autoscale(self):
