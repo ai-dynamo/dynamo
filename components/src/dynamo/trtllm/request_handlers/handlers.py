@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
@@ -11,6 +11,7 @@ from dynamo.common.memory.multimodal_embedding_cache_manager import (
 )
 from dynamo.common.multimodal.cache_uuid import reject_unsupported_multimodal_uuids
 from dynamo.common.utils.token_ids import normalize_request_token_ids
+from dynamo.llm.exceptions import DynamoException, RoutedEngineError
 from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.trtllm.encode_helper import EncodeHelper
 from dynamo.trtllm.multimodal.embedding_fetcher import fetch_embeddings_from_encoder
@@ -125,11 +126,16 @@ class PrefillHandler(HandlerBase):
         # The encode worker may sit behind a JSON codec, which would spell a packed
         # buffer out one byte per element; forward a list.
         forwarded = normalize_request_token_ids(dict(request))
-        async for res in await self.encode_client.round_robin(
-            forwarded, context=context
-        ):
-            encode_response = res.data()
-            break
+        try:
+            async for res in await self.encode_client.round_robin(
+                forwarded, context=context
+            ):
+                encode_response = res.data()
+                break
+        except (DynamoException, RoutedEngineError):
+            raise
+        except (ValueError, TypeError) as error:
+            raise RuntimeError(str(error)) from error
 
         if not encode_response:
             raise RuntimeError("Did not receive a response from the encode worker.")

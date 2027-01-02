@@ -18,10 +18,12 @@ if not torch.cuda.is_available():
     )
 from tensorrt_llm.llmapi import DisaggregatedParams
 
+from dynamo._core import _raise_routed_http_error
 from dynamo.common.memory.multimodal_embedding_cache_manager import (
     CachedEmbedding,
     MultimodalEmbeddingCacheManager,
 )
+from dynamo.llm.exceptions import DynamoException, InvalidArgument, RoutedEngineError
 from dynamo.trtllm.multimodal.embedding_fetcher import (
     _remote_encode_full_epd,
     fetch_embeddings_from_encoder,
@@ -238,3 +240,48 @@ async def test_encoder_parameter_decoding_reports_malformed_peer_data():
     with pytest.raises(RuntimeError) as error:
         await _remote_encode_full_epd({}, client)
     assert isinstance(error.value.__cause__, (ValueError, TypeError))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ValueError("encoder failed"),
+        TypeError("encoder failed"),
+        InvalidArgument("invalid image"),
+        413,
+        415,
+    ],
+)
+async def test_encoder_relay_preserves_client_errors_and_converts_stream_failures(
+    failure,
+):
+    failures = []
+
+    async def stream():
+        try:
+            if isinstance(failure, int):
+                _raise_routed_http_error(
+                    failure, "private media detail", routed_engine=False
+                )
+            raise failure
+        except (DynamoException, ValueError, TypeError) as error:
+            failures.append(error)
+            raise
+        yield
+
+    client = MagicMock()
+    client.round_robin = AsyncMock(return_value=stream())
+    expected = (
+        RoutedEngineError
+        if isinstance(failure, int)
+        else InvalidArgument
+        if isinstance(failure, InvalidArgument)
+        else RuntimeError
+    )
+    with pytest.raises(expected) as raised:
+        await _remote_encode_full_epd({}, client)
+    if expected is RuntimeError:
+        assert raised.value.__cause__ is failures[0]
+    else:
+        assert raised.value is failures[0]
