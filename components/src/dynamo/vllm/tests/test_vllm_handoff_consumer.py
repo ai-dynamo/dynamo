@@ -3,17 +3,19 @@
 
 """Tests for external encoder results consumed by stock vLLM."""
 
+from argparse import Namespace
 from collections.abc import Mapping
 from threading import get_ident
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import torch
 from vllm.inputs import EmbedsPrompt
 
 from dynamo.llm.exceptions import InvalidArgument
+from dynamo.vllm.args import Config
 from dynamo.vllm.constants import DisaggregationMode
 from dynamo.vllm.handlers import BYPASS_REMOTE_PREFILL_ANNOTATION, DecodeWorkerHandler
 from dynamo.vllm.multimodal_utils.custom_encoder import handoff as handoff_module
@@ -54,7 +56,11 @@ def _model_config(
 
 
 def _engine_args(*, enable_prompt_embeds: bool = True) -> SimpleNamespace:
-    return SimpleNamespace(enable_prompt_embeds=enable_prompt_embeds)
+    return SimpleNamespace(
+        enable_prompt_embeds=enable_prompt_embeds,
+        load_format="auto",
+        trust_remote_code=False,
+    )
 
 
 def _encoder_result(
@@ -74,15 +80,32 @@ def _encoder_result(
 def _handler(
     mode: DisaggregationMode = DisaggregationMode.AGGREGATED,
 ) -> DecodeWorkerHandler:
-    handler = object.__new__(DecodeWorkerHandler)
-    handler.config = SimpleNamespace(
-        disaggregation_mode=mode,
-        engine_args=_engine_args(),
+    config = Config.from_cli_args(
+        Namespace(
+            model="test-model",
+            disaggregation_mode=mode,
+            engine_args=_engine_args(),
+        )
     )
-    handler.model_config = _model_config()
-    handler._external_encoder_handoff_consumer = None
-    handler._custom_encoder = None
-    return handler
+    model_config = _model_config()
+    engine = MagicMock(
+        vllm_config=SimpleNamespace(
+            model_config=model_config,
+            parallel_config=SimpleNamespace(
+                data_parallel_external_lb=True,
+                data_parallel_rank=0,
+            ),
+        )
+    )
+    # Keep both constructors real without starting engine-monitor tasks.
+    with patch("dynamo.vllm.handlers.VllmEngineMonitor", autospec=True):
+        return DecodeWorkerHandler(
+            runtime=MagicMock(),
+            config=config,
+            engine=engine,
+            default_sampling_params={},
+            model_config=model_config,
+        )
 
 
 def test_consumer_builds_mixed_prompt_from_request_plane_features() -> None:
@@ -270,7 +293,6 @@ async def test_handler_assembles_external_prompt_through_handoff_consumer() -> N
 async def test_handler_rejects_external_result_in_text_mode() -> None:
     handler = _handler()
     handler.use_vllm_tokenizer = True
-    handler._first_token_source = None
     handler._multimodal_request_processor = SimpleNamespace(
         validate_multimodal_request=MagicMock()
     )

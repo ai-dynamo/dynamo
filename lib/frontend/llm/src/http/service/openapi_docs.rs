@@ -642,6 +642,20 @@ fn completion_response_types(
     }
 }
 
+fn decision_request_schema<T: utoipa::PartialSchema>() -> RefOr<utoipa::openapi::schema::Schema> {
+    let mut schema = T::schema();
+    if let RefOr::T(utoipa::openapi::schema::Schema::Object(object)) = &mut schema {
+        object.properties.insert(
+            "read_kwargs".into(),
+            utoipa::openapi::schema::ObjectBuilder::new()
+                .description(Some("Optional framework-native execution options, validated by the decision worker. Nonempty options require worker-owned execution."))
+                .additional_properties(Some(utoipa::openapi::schema::AdditionalProperties::FreeForm(true)))
+                .into(),
+        );
+    }
+    schema
+}
+
 /// Add a registered POST handler's request component, or a generic body for unknown handlers.
 fn add_request_body_for_route(
     operation: utoipa::openapi::path::OperationBuilder,
@@ -652,7 +666,7 @@ fn add_request_body_for_route(
 
     let (description, schema, example) = match kind {
         Some(OpenApiRouteKind::SystemOne) => {
-            let mut schema = <decisions_jev::Request as utoipa::PartialSchema>::schema();
+            let mut schema = decision_request_schema::<decisions_jev::Request>();
             if let RefOr::T(utoipa::openapi::schema::Schema::Object(object)) = &mut schema {
                 object.additional_properties = Some(Box::new(
                     utoipa::openapi::schema::AdditionalProperties::FreeForm(true),
@@ -671,7 +685,7 @@ fn add_request_body_for_route(
         }
         Some(OpenApiRouteKind::Decisions) => (
             "OpenAI Decisions text evaluation; unsupported fields and controls are rejected",
-            <decisions_oai::Request as utoipa::PartialSchema>::schema(),
+            decision_request_schema::<decisions_oai::Request>(),
             serde_json::json!({
                 "model":"Qwen/Qwen3.8-27B", "input":"The payment failed.",
                 "questions":[{"type":"choice", "name":"route", "instructions":"Choose a team", "choices":[
@@ -1380,6 +1394,11 @@ mod tests {
         let operation = &value["paths"]["/v1/decisions"]["post"];
         let request = &operation["requestBody"]["content"]["application/json"]["schema"];
         assert!(request["properties"].get("questions").is_some());
+        assert_eq!(request["properties"]["read_kwargs"]["type"], "object");
+        assert_eq!(
+            request["properties"]["read_kwargs"]["additionalProperties"],
+            true
+        );
         assert!(request["properties"].get("nvext").is_none());
         assert!(request.get("oneOf").is_none());
         assert!(operation["responses"]["200"]["content"]["application/json"]["schema"].is_object());

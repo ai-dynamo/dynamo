@@ -31,6 +31,9 @@ pub struct DecisionWorkerRequest {
     /// Use request-local cache isolation (or disable caching), and cancel and settle
     /// engine work on request-context cancellation before releasing worker capacity.
     pub max_input_tokens: usize,
+    /// Framework-native execution options; interpreted and validated by the worker.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub read_kwargs: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,6 +76,7 @@ mod tests {
             protocol: CanonicalDecisionProtocol::V1,
             request: Arc::new(canonical),
             max_input_tokens: 100,
+            read_kwargs: Default::default(),
         };
         let request = serde_json::to_value(request).unwrap();
         assert_eq!(request["type"], "worker_canonical_decision_v1");
@@ -94,6 +98,14 @@ mod tests {
             response["type"] = protocol;
             assert!(serde_json::from_value::<DecisionWorkerResponse>(response).is_err());
         }
+        let mut with_options = request.clone();
+        with_options["read_kwargs"] = json!({"framework_option":true});
+        let with_options: DecisionWorkerRequest = serde_json::from_value(with_options).unwrap();
+        assert_eq!(with_options.read_kwargs["framework_option"], true);
+        assert_eq!(
+            serde_json::to_value(with_options).unwrap()["read_kwargs"]["framework_option"],
+            true
+        );
         let mut additive = response;
         additive["future_metadata"] = json!({});
         assert!(serde_json::from_value::<DecisionWorkerResponse>(additive).is_ok());
