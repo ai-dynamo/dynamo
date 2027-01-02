@@ -31,7 +31,7 @@ _TIERS_EXAMPLE = (
     '"temperature":0.7,"top_p":0.8,"max_tokens":8192,"block_size":64},'
     '{"endpoint":"dynamo.expensive.generate","model":"Qwen/Qwen3-235B-A22B-Instruct-2507"}]'
 )
-# Where squeeze_evolve reads an AIS perf model; errors and the warning name it.
+# Where squeeze_evolve reads an AIS perf model; errors and help texts name it.
 _TIER_KEY = "ais_perf_model in each --tiers entry"
 
 
@@ -45,7 +45,7 @@ class SqueezeEvolveRunConfig(KvRouterConfigBase, AisPerfConfigBase):
     """Squeeze-Evolve config: the SE knobs + the shared per-tier KvRouter knobs.
 
     Inherits the KvRouter/AisPerf bases directly (NOT ``DynamoRouterConfig``) so we
-    reuse ``kv_router_kwargs()`` / ``ais_perf_kwargs()`` + the load-aware preset
+    reuse ``kv_router_kwargs()`` / the AIS perf model checks + the load-aware preset
     without ``DynamoRouterConfig``'s single-``--endpoint`` requirement — Squeeze-Evolve
     has N tier endpoints (in ``--tiers``).
 
@@ -78,9 +78,9 @@ class SqueezeEvolveRunConfig(KvRouterConfigBase, AisPerfConfigBase):
             tier_concurrency=self.tier_concurrency,
         )
 
-    def new_ais_perf_input(self) -> tuple[None, None]:
+    def ais_perf_input(self) -> None:
         """Return no value: ``--ais-perf-model`` and its variable are not read."""
-        return None, None
+        return None
 
     def _tiers_with_ais_perf_model(self) -> list[int]:
         """Return the index of each tier that writes ``ais_perf_model``."""
@@ -93,16 +93,12 @@ class SqueezeEvolveRunConfig(KvRouterConfigBase, AisPerfConfigBase):
     def ais_perf_kwargs_by_tier(self) -> list[Optional[dict]]:
         """Return the ``AisPerfConfig`` arguments of each tier, in ``--tiers`` order.
 
-        Every item is ``None`` when the load model is not ``ais``. Old AIS
-        inputs give one config that every tier shares. An error in the
-        ``ais_perf_model`` of tier ``i`` starts with ``--tiers[i]:``.
+        Every item is ``None`` when the load model is not ``ais``. An error
+        in the ``ais_perf_model`` of tier ``i`` starts with ``--tiers[i]:``.
         """
         tiers = self.tiers or []
         if self.router_prefill_load_model != "ais":
             return [None] * len(tiers)
-        if self.old_ais_perf_inputs():
-            # Read with no tiers too: the errors of old inputs come first.
-            return [self.ais_perf_kwargs()] * len(tiers)
         # Read before the tiers: its error is not about one tier's value.
         worker_type = self.router_worker_type()
         by_tier: list[Optional[dict]] = []
@@ -126,18 +122,12 @@ class SqueezeEvolveRunConfig(KvRouterConfigBase, AisPerfConfigBase):
             )
         tier_count = len(self.tiers or [])
         with_key = self._tiers_with_ais_perf_model()
-        old = self.old_ais_perf_inputs()
         if with_key and not ais:
             raise ValueError(
                 f"ais_perf_model in --tiers[{with_key[0]}] requires "
                 "--router-prefill-load-model=ais"
             )
-        if with_key and old:
-            raise ValueError(
-                f"ais_perf_model in --tiers[{with_key[0]}] cannot be combined "
-                f"with {join_names(old)}"
-            )
-        if ais and not old and len(with_key) < tier_count:
+        if ais and len(with_key) < tier_count:
             missing = [
                 f"--tiers[{index}]"
                 for index in range(tier_count)
@@ -148,7 +138,7 @@ class SqueezeEvolveRunConfig(KvRouterConfigBase, AisPerfConfigBase):
                 f"{join_names(missing)} {verb} no ais_perf_model; with "
                 "--router-prefill-load-model=ais every tier needs one"
             )
-        self.validate_ais_perf_inputs(replacement=_TIER_KEY)
+        self.validate_ais_perf_inputs()
         if ais:
             self.ais_perf_kwargs_by_tier()
         if not self.tiers:

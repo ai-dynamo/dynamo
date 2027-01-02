@@ -144,17 +144,6 @@ def test_mocker_engine_keeps_measured_prefill_time(input_tokens):
 
 
 @pytest.mark.unit
-def test_directory_with_an_old_ais_input_is_refused():
-    with pytest.warns(FutureWarning, match=r"use --ais-perf-model VALUE\.$"):
-        args = parse_args(
-            ["--model-path", MODEL, "--ais-system", "h200_sxm", *DIRECTORY]
-        )
-
-    with pytest.raises(ValueError, match="^choose one timing provider"):
-        use_planner_profile_data(args)
-
-
-@pytest.mark.unit
 def test_engine_args_file_keeps_its_own_timing(tmp_path):
     timing = {"type": "fixed", "prefill_ms": 1.0, "decode_ms": 2.0}
     file = tmp_path / "engine.json"

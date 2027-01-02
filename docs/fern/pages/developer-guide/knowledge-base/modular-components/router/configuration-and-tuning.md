@@ -129,7 +129,7 @@ python -m dynamo.frontend \
     --ais-perf-model perf-model.yaml
 ```
 
-The perf-model format and the deprecated `--ais-*` inputs are in [AIS Prefill Load Model](../../../../reference/components/frontend-configuration.mdx#ais-prefill-load-model). Background is in [Prefill Load Modeling](routing-concepts.md#prefill-load-modeling).
+The perf-model format and the `--ais-*` inputs that v1.9 removed are in [AIS Prefill Load Model](../../../../reference/components/frontend-configuration.mdx#ais-prefill-load-model). Background is in [Prefill Load Modeling](routing-concepts.md#prefill-load-modeling).
 
 ## Set Busy Thresholds and Queues
 

@@ -7,9 +7,7 @@ import functools
 import json
 import math
 import os
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, overload
 
@@ -22,13 +20,11 @@ from dynamo._core import (
 )
 from dynamo._core import run_mocker_trace_replay as _run_mocker_trace_replay
 from dynamo.common.ais_perf_model import (
-    AIS_OLD_INPUTS_REMOVE_IN,
     engine_perf_config,
     normalized_config,
     router_perf_config,
     set_timing_model,
 )
-from dynamo.common.configuration.utils import Deprecated
 from dynamo.replay.report import (
     PlannerReplayDetails,
     ReplayReport,
@@ -40,9 +36,6 @@ if TYPE_CHECKING:
     from dynamo.planner.core.types import RetuneInputs, TrafficObservation
 
 _AGENTIC_MODEL_PROJECTION_POLICY = "project_to_configured_target"
-# Set while a retune sweep replays its candidates: the replay or the Planner
-# that runs the sweep already warned about its deprecated inputs.
-_OLD_INPUTS_WARNED: ContextVar[bool] = ContextVar("old_inputs_warned", default=False)
 
 
 def _planner_replay_adapter():
@@ -77,7 +70,6 @@ class _CommonReplayOptions(TypedDict, total=False):
     prefill_engine_args: Any
     decode_engine_args: Any
     router_config: Any
-    ais_perf_config: Any
     router_ais_perf_model: Any
     ais_perf_model: Any
     num_workers: int
@@ -147,7 +139,6 @@ def _has_ais_load_model(router_config: KvRouterConfig) -> bool:
 
 def _perf_model_inputs(
     *,
-    ais_perf_config: Any,
     router_ais_perf_model: Any,
     ais_perf_model: Any,
     router_mode: str,
@@ -158,8 +149,7 @@ def _perf_model_inputs(
 ) -> tuple[Any, Any, Any, Any]:
     """Return the router perf config object and the three engine args to run with.
 
-    The caller's engine args are not changed. The warning for a deprecated
-    ``ais_perf_config`` names the line that called the caller.
+    The caller's engine args are not changed.
     """
     for keyword, value in (
         ("router_ais_perf_model", router_ais_perf_model),
@@ -172,12 +162,8 @@ def _perf_model_inputs(
                 f"{keyword}= takes a file path, inline JSON, a config or a list of "
                 f"configs, not {type(value).__name__}"
             )
-    if ais_perf_config is not None and router_ais_perf_model is not None:
-        raise ValueError(
-            "ais_perf_config= cannot be combined with router_ais_perf_model="
-        )
     disaggregated = prefill_engine_args is not None or decode_engine_args is not None
-    native_config = ais_perf_config
+    native_config = None
     # A router config of another type is left to the native replay to reject.
     ais_load_model = (
         router_mode == "kv_router"
@@ -203,7 +189,7 @@ def _perf_model_inputs(
             # which keyword it is about.
             raise ValueError(f"router_ais_perf_model: {error}") from error
         native_config = AisPerfConfig(config=router_perf_model)
-    elif ais_perf_config is None and ais_load_model:
+    elif ais_load_model:
         raise ValueError(
             "router_prefill_load_model='ais' requires router_ais_perf_model="
         )
@@ -237,10 +223,6 @@ def _perf_model_inputs(
         extra_engine_args = engine_args["extra_engine_args"]
         prefill_engine_args = engine_args["prefill_engine_args"]
         decode_engine_args = engine_args["decode_engine_args"]
-    if ais_perf_config is not None and not _OLD_INPUTS_WARNED.get():
-        Deprecated("router_ais_perf_model=", remove_in=AIS_OLD_INPUTS_REMOVE_IN).warn(
-            "ais_perf_config=", stacklevel=3
-        )
     return (
         native_config,
         extra_engine_args,
@@ -405,39 +387,6 @@ def _read_planner_config(planner_config) -> "PlannerConfig":
     return PlannerConfig.from_config_arg(planner_config)
 
 
-def _warn_old_planner_config(config: "PlannerConfig") -> None:
-    """Warn about a planner config with deprecated ``ais_perf_model`` keys.
-
-    Call it once the planner adapter is built, so no config error follows the
-    warning. The warning names the line that called the public replay function,
-    two frames above ``_run_with_planner``.
-    """
-    if _OLD_INPUTS_WARNED.get():
-        return
-    # Imported on first use: ``dynamo.mocker`` imports this module, and the
-    # Planner package needs AISimulate.
-    from dynamo.planner.config.planner_config import (
-        AIS_PERF_MODEL_NEW_FORM,
-        ais_perf_model_old_form_names,
-    )
-
-    old = ais_perf_model_old_form_names(config.ais_perf_model)
-    if old:
-        Deprecated(AIS_PERF_MODEL_NEW_FORM, remove_in=AIS_OLD_INPUTS_REMOVE_IN).warn(
-            old, stacklevel=4
-        )
-
-
-@contextmanager
-def _old_inputs_already_warned() -> Iterator[None]:
-    """Replay without the warnings for a deprecated planner config or keyword."""
-    token = _OLD_INPUTS_WARNED.set(True)
-    try:
-        yield
-    finally:
-        _OLD_INPUTS_WARNED.reset(token)
-
-
 def _materialize_offline_report(
     native,
     *,
@@ -495,7 +444,6 @@ def _run_with_planner(
         warmup_observations=warmup_observations,
     )
     with adapter_scope as adapter:
-        _warn_old_planner_config(parsed_planner_config)
         native = run(adapter)
         return _materialize_offline_report(
             native,
@@ -754,7 +702,6 @@ def run_trace_replay(
     prefill_engine_args=None,
     decode_engine_args=None,
     router_config=None,
-    ais_perf_config=None,
     router_ais_perf_model=None,
     ais_perf_model=None,
     num_workers=1,
@@ -846,10 +793,7 @@ def run_trace_replay(
     ``router_config`` with ``router_prefill_load_model="ais"``, and a KV
     router with that load model requires ``router_ais_perf_model``; it reads
     the ``prefill`` entry of a disaggregated replay and the ``aggregated``
-    entry otherwise. ``ais_perf_config`` is deprecated: use
-    ``router_ais_perf_model``. A ``planner_config`` that writes
-    ``ais_perf_model`` with ``roles`` or ``dataset_profiles`` is deprecated
-    too and warns once.
+    entry otherwise.
     """
     if isinstance(agentic_lanes, bool) or (
         agentic_lanes is not None and not isinstance(agentic_lanes, int)
@@ -878,7 +822,6 @@ def run_trace_replay(
         prefill_engine_args,
         decode_engine_args,
     ) = _perf_model_inputs(
-        ais_perf_config=ais_perf_config,
         router_ais_perf_model=router_ais_perf_model,
         ais_perf_model=ais_perf_model,
         router_mode=router_mode,
@@ -1053,7 +996,6 @@ def run_synthetic_trace_replay(
     prefill_engine_args=None,
     decode_engine_args=None,
     router_config=None,
-    ais_perf_config=None,
     router_ais_perf_model=None,
     ais_perf_model=None,
     num_workers=1,
@@ -1096,9 +1038,8 @@ def run_synthetic_trace_replay(
     does not guarantee identical routing, prefix reuse, or latency across runs,
     including offline replay.
 
-    ``ais_perf_model``, ``router_ais_perf_model``, the deprecated
-    ``ais_perf_config`` and the warning for a deprecated ``planner_config``
-    work as in :func:`run_trace_replay`.
+    ``ais_perf_model`` and ``router_ais_perf_model`` work as in
+    :func:`run_trace_replay`.
     """
     (
         ais_perf_config,
@@ -1106,7 +1047,6 @@ def run_synthetic_trace_replay(
         prefill_engine_args,
         decode_engine_args,
     ) = _perf_model_inputs(
-        ais_perf_config=ais_perf_config,
         router_ais_perf_model=router_ais_perf_model,
         ais_perf_model=ais_perf_model,
         router_mode=router_mode,

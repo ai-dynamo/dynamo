@@ -462,10 +462,9 @@ def test_mocker_kv_event_publisher_disabled_diagnostic(
             {"planner_profile_data": PLANNER_PROFILE_DATA_DIR},
             id="kv-planner",
         ),
-        # The old mocker switch without a value: it still works and warns.
         pytest.param(
             "kv",
-            {"ais_perf_model": True, "ais_system": "h200_sxm"},
+            {"ais_perf_model": ROUTER_AIS_CONFIG},
             id="kv-ais",
         ),
         pytest.param("round-robin", {}, id="roundrobin"),

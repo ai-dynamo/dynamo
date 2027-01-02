@@ -14,7 +14,10 @@ from dynamo.common.forward_pass_metrics import (
     ForwardPassMetrics,
     ScheduledRequestMetrics,
 )
-from dynamo.planner.config.planner_config import AISPerfModelSpec, PlannerConfig
+from dynamo.planner.config.planner_config import (
+    PlannerConfig,
+    ais_perf_model_role_config,
+)
 from dynamo.planner.core.perf_model.ais_adapter import PlannerEnginePerfModel
 from dynamo.planner.core.types import EngineCapabilities
 
@@ -40,7 +43,7 @@ def _planner(role_config, **overrides):
         namespace="test-ais-config",
         mode="decode",
         optimization_target="sla",
-        ais_perf_model={"roles": {"decode": role_config}},
+        ais_perf_model=role_config,
         **overrides,
     )
 
@@ -66,8 +69,11 @@ def test_canonical_defaults_and_complete_controls_roundtrip(tmp_path):
             "factor_bounds": {"min": 0.7, "max": None},
         },
     }
-    config = _planner(_role_config(systems_paths=roots, estimator_config=controls))
-    role = config.ais_perf_model.roles["decode"]
+    written = _role_config(systems_paths=roots, estimator_config=controls)
+    config = _planner(written)
+    # The value is stored as written; the defaults come with the role config.
+    assert config.ais_perf_model == written
+    role = ais_perf_model_role_config("decode", config.ais_perf_model)
     assert role["estimation_mode"] == "auto"
     assert role["fallback_policy"] == "deny"
     assert role["worker_type"] == "decode"
@@ -83,7 +89,7 @@ def test_canonical_defaults_and_complete_controls_roundtrip(tmp_path):
 @pytest.mark.parametrize("policy", ["off", "conservative", "balanced"])
 def test_sdk_presets_validate_without_persisting_machine_local_roots(policy):
     config = _planner(_role_config(transfer_policy=policy, systems_paths=["default"]))
-    role = config.ais_perf_model.roles["decode"]
+    role = ais_perf_model_role_config("decode", config.ais_perf_model)
     assert role["transfer_policy"] == policy
     assert role["systems_paths"] == ["default"]
     assert role["estimator_config"] == {}
@@ -150,12 +156,12 @@ def test_invalid_canonical_fields_rejected_at_config_boundary(changes):
 def test_retired_perf_model_field_is_rejected(canonical):
     values = {"aic_perf_model": None}
     if canonical:
-        values["ais_perf_model"] = {"roles": {"decode": _role_config()}}
+        values["ais_perf_model"] = _role_config()
     with pytest.raises(ValidationError, match="aic_perf_model is no longer supported"):
         PlannerConfig(mode="decode", **values)
 
 
-def test_runtime_options_preserve_explicit_controls_and_cache_identity():
+def test_runtime_options_preserve_explicit_controls_and_cache_identity(tmp_path):
     config = _planner(
         _role_config(
             estimation_mode="fpm_regression",
@@ -182,12 +188,11 @@ def test_runtime_options_preserve_explicit_controls_and_cache_identity():
     assert payload["estimator_config"]["correction"]["max_num_tokens"] == 4096
     assert config.ais_perf_model == original
     first_key = model._model_key()
-    config.ais_perf_model.roles["decode"]["systems_paths"] = ["/different"]
+    # The adapter reads the changed value again, so the folder has to exist.
+    config.ais_perf_model["systems_paths"] = [str(tmp_path)]
     assert model._model_key() != first_key
     config.ais_perf_model = original
-    config.ais_perf_model.roles["decode"]["estimator_config"]["features"] = {
-        "ffn_token_weight": 0.5
-    }
+    config.ais_perf_model["estimator_config"]["features"] = {"ffn_token_weight": 0.5}
     assert model._model_key() != first_key
 
 
@@ -215,21 +220,38 @@ def test_worker_capabilities_cannot_silently_override_canonical_identity():
         PlannerEnginePerfModel(worker_type="decode", config=config, capabilities=limits)
 
 
-def test_spec_rejects_unknown_role():
-    with pytest.raises(ValidationError):
-        AISPerfModelSpec(roles={"agg": _role_config()})
+def test_unknown_worker_type_is_rejected():
+    with pytest.raises(ValidationError, match='worker_type is "agg"'):
+        PlannerConfig(mode="agg", ais_perf_model=[_role_config(worker_type="agg")])
 
 
 def test_legacy_identity_shape_is_rejected():
     with pytest.raises(ValidationError, match="hf_id"):
-        AISPerfModelSpec.model_validate(
-            {
+        PlannerConfig(
+            mode="decode",
+            ais_perf_model={
                 "hf_id": "test",
                 "system": "h200_sxm",
                 "backend": "vllm",
                 "decode_pick": {"tp": 2, "dp": 2},
-            }
+            },
         )
+
+
+@pytest.mark.parametrize(
+    "value,key",
+    [
+        ({"roles": {"decode": _role_config()}}, "roles"),
+        (
+            {"dataset_profiles": {"decode": {"root": "/data", "manifest": "p.json"}}},
+            "dataset_profiles",
+        ),
+    ],
+    ids=["roles", "dataset-profiles"],
+)
+def test_removed_form_is_rejected_as_unknown_keys(value, key):
+    with pytest.raises(ValidationError, match=f"ais_perf_model: unknown keys: {key}"):
+        PlannerConfig(mode="decode", ais_perf_model=value)
 
 
 @pytest.mark.parametrize(
@@ -240,36 +262,33 @@ def test_dataset_sources_roundtrip_without_accessing_runtime_files(role, mode):
     config = PlannerConfig(
         namespace="external-data",
         mode=mode,
-        ais_perf_model={"dataset_profiles": {role: source}},
+        ais_perf_model=[{"worker_type": role, "from": {"dataset": source}}],
     )
-    assert PlannerConfig.model_validate_json(
-        config.model_dump_json()
-    ).ais_perf_model.model_dump(mode="json") == config.ais_perf_model.model_dump(
-        mode="json"
+    assert (
+        PlannerConfig.model_validate_json(config.model_dump_json()).ais_perf_model
+        == config.ais_perf_model
     )
 
 
 @pytest.mark.parametrize(
-    "sources",
+    "entries",
     [
-        {
-            "dataset_profiles": {
-                "unknown": {"root": "/data", "manifest": "profile.json"}
+        [
+            {
+                "worker_type": "unknown",
+                "from": {"dataset": {"root": "/data", "manifest": "profile.json"}},
             }
-        },
-        {
-            "dataset_profiles": {
-                "prefill": {"root": "relative", "manifest": "profile.json"}
-            }
-        },
-        {
-            "roles": {"decode": _role_config()},
-            "dataset_profiles": {
-                "decode": {"root": "/data", "manifest": "profile.json"}
+        ],
+        [
+            {**_role_config(), "worker_type": "decode"},
+            {
+                "worker_type": "decode",
+                "from": {"dataset": {"root": "/data", "manifest": "profile.json"}},
             },
-        },
+        ],
     ],
+    ids=["unknown-worker-type", "two-entries-for-one-worker-type"],
 )
-def test_dataset_source_configuration_rejects_ambiguous_or_invalid_roles(sources):
+def test_dataset_source_configuration_rejects_ambiguous_or_invalid_roles(entries):
     with pytest.raises(ValidationError):
-        AISPerfModelSpec.model_validate(sources)
+        PlannerConfig(mode="decode", ais_perf_model=entries)

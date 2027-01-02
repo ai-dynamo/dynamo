@@ -74,29 +74,17 @@ def test_operator_schemas_do_not_load_aisimulate_runtime() -> None:
         try:
             namespace['PlannerConfig'](
                 mode='decode',
-                ais_perf_model={'roles': {'decode': {
-                    'model': 'model', 'system': 'system', 'backend': 'vllm',
-                }}},
+                ais_perf_model=[{
+                    'worker_type': 'decode',
+                    'from': {'dataset': {
+                        'root': '/dataset', 'manifest': 'profile.json',
+                    }},
+                }],
             )
         except ModuleNotFoundError as error:
             assert error.name == 'aisim_core'
         else:
             raise AssertionError('Explicit AIS configuration requires its runtime')
-        try:
-            namespace['PlannerConfig'](
-                mode='decode',
-                ais_perf_model={
-                    'dataset_profiles': {'decode': {
-                        'root': '/dataset', 'manifest': 'profile.json',
-                    }},
-                    'model': 'model',
-                },
-            )
-        except namespace['pydantic'].ValidationError as error:
-            assert 'ais_perf_model.model' in str(error)
-            assert 'Extra inputs are not permitted' in str(error)
-        else:
-            raise AssertionError('A key next to dataset_profiles is rejected')
         try:
             namespace['PlannerConfig'](
                 mode='decode',

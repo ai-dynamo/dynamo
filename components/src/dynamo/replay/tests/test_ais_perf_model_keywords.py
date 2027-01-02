@@ -45,20 +45,6 @@ _WALL_CLOCK_FIELDS = (
     "processed_tokens_per_s",
     "processed_output_tokens_per_s",
 )
-_OLD_KEYWORD_WARNING = (
-    "ais_perf_config= is deprecated and will be removed in v1.9; use "
-    "router_ais_perf_model=."
-)
-# A planner config that writes ais_perf_model with the deprecated roles key.
-_OLD_PLANNER_CONFIG = {
-    "mode": "agg",
-    "ais_perf_model": {"roles": {"aggregated": IDENTITY}},
-}
-_OLD_PLANNER_CONFIG_WARNING = (
-    "ais_perf_model.roles is deprecated and will be removed in v1.9; use "
-    "ais_perf_model with one perf model config or a list of configs (one per "
-    "worker_type)."
-)
 _AIS_LOAD_MODEL_ERROR = (
     "router_prefill_load_model='ais' requires router_ais_perf_model="
 )
@@ -131,7 +117,7 @@ def replay(request, native_calls):
 
 
 # Each public function hands the keywords to the shared code and the results
-# to its native call, and the warnings name the line that called it.
+# to its native call.
 _BOTH_FUNCTIONS = pytest.mark.parametrize(
     "replay",
     [_trace_replay, _synthetic_replay],
@@ -156,21 +142,16 @@ def _disaggregated_engine_args():
 
 @pytest.mark.unit
 @_BOTH_FUNCTIONS
-def test_old_router_keyword_reaches_native_call(replay):
-    perf_config = AisPerfConfig(config=AGGREGATED_ENTRY)
+def test_router_keyword_reaches_native_call(replay):
     engine_args = {"engine": {"num_gpu_blocks": 1024}}
     router = _kv_router()
 
-    with pytest.warns(FutureWarning) as records:
-        call = replay(
-            extra_engine_args=engine_args, ais_perf_config=perf_config, **router
-        )
+    call = replay(
+        extra_engine_args=engine_args, router_ais_perf_model=IDENTITY, **router
+    )
 
-    # One warning, for the line that called the public function.
-    (record,) = records
-    assert str(record.message) == _OLD_KEYWORD_WARNING
-    assert record.filename == __file__
-    assert call["ais_perf_config"] is perf_config
+    assert isinstance(call["ais_perf_config"], AisPerfConfig)
+    assert call["ais_perf_config"].to_dict() == normalized(AGGREGATED_ENTRY)
     assert call["router_config"] is router["router_config"]
     assert call["extra_engine_args"] is engine_args
     assert engine_args == {"engine": {"num_gpu_blocks": 1024}}
@@ -267,39 +248,31 @@ def test_engine_keyword_reaches_planner_adapter(replay, planner_adapter_calls):
 
 @pytest.mark.unit
 def test_router_and_engine_keywords_reach_retune_inputs(replay, planner_adapter_calls):
-    perf_config = AisPerfConfig(config=AGGREGATED_ENTRY)
     engine = {"planner_config": {"mode": "agg"}, "ais_perf_model": IDENTITY}
 
-    new = replay(router_ais_perf_model=IDENTITY, **engine, **_kv_router())
-    # The old router keyword only excludes the new router keyword.
-    with pytest.warns(FutureWarning, match="ais_perf_config= is deprecated"):
-        old = replay(ais_perf_config=perf_config, **engine, **_kv_router())
+    call = replay(router_ais_perf_model=IDENTITY, **engine, **_kv_router())
 
-    assert new["ais_perf_config"].to_dict() == normalized(AGGREGATED_ENTRY)
-    assert old["ais_perf_config"] is perf_config
+    assert call["ais_perf_config"].to_dict() == normalized(AGGREGATED_ENTRY)
+    assert call["extra_engine_args"] == {
+        "engine": {"timing_model": timing_model(AGGREGATED_ENTRY)}
+    }
     # The retune inputs get the objects the native call gets.
-    for call, adapter_call in zip((new, old), planner_adapter_calls, strict=True):
-        assert call["extra_engine_args"] == {
-            "engine": {"timing_model": timing_model(AGGREGATED_ENTRY)}
-        }
-        retune_inputs = adapter_call["retune_inputs_factory"].keywords
-        assert retune_inputs["extra_engine_args"] is call["extra_engine_args"]
-        assert retune_inputs["ais_perf_config"] is call["ais_perf_config"]
+    (adapter_call,) = planner_adapter_calls
+    retune_inputs = adapter_call["retune_inputs_factory"].keywords
+    assert retune_inputs["extra_engine_args"] is call["extra_engine_args"]
+    assert retune_inputs["ais_perf_config"] is call["ais_perf_config"]
 
 
 @pytest.mark.unit
-def test_old_and_new_router_keywords_error(replay, native_calls):
+def test_removed_router_keyword_is_a_type_error(native_calls):
     perf_config = AisPerfConfig(config=AGGREGATED_ENTRY)
 
-    with pytest.raises(
-        ValueError,
-        match="^ais_perf_config= cannot be combined with router_ais_perf_model=$",
-    ):
-        replay(
-            ais_perf_config=perf_config,
-            router_ais_perf_model=IDENTITY,
-            **_kv_router(),
-        )
+    # ais_perf_config= was removed in v1.9: router_ais_perf_model= replaces it.
+    for function in (_trace_replay, _synthetic_replay):
+        with pytest.raises(
+            TypeError, match="unexpected keyword argument 'ais_perf_config'"
+        ):
+            function(ais_perf_config=perf_config, **_kv_router())
 
     assert native_calls == []
 
@@ -320,8 +293,8 @@ def test_engine_keyword_with_written_timing_model_error(replay, native_calls):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("keyword", ["router_ais_perf_model", "ais_perf_model"])
-def test_new_keywords_reject_other_objects(replay, keyword, native_calls):
-    # The object the old keyword takes is one of them.
+def test_keywords_reject_other_objects(replay, keyword, native_calls):
+    # The native config object is one of them.
     for value in (AisPerfConfig(config=AGGREGATED_ENTRY), 3):
         with pytest.raises(
             ValueError, match=f"^{keyword}= takes .*, not {type(value).__name__}$"
@@ -374,15 +347,8 @@ def test_ais_load_model_requires_router_keyword(replay, load_model, native_calls
 def test_load_model_checks_left_to_native_replay(replay, native_calls):
     # Round robin does not read the router config.
     replay(router_config=KvRouterConfig(router_prefill_load_model="ais"))
-    # The old keyword keeps the native errors, which name it.
-    with pytest.warns(FutureWarning, match="ais_perf_config= is deprecated"):
-        replay(
-            ais_perf_config=AisPerfConfig(config=AGGREGATED_ENTRY),
-            router_mode="kv_router",
-            router_config=KvRouterConfig(),
-        )
 
-    assert len(native_calls) == 2
+    assert len(native_calls) == 1
 
 
 @pytest.mark.unit
@@ -451,44 +417,6 @@ def test_same_list_for_engines_and_router(replay):
             timing_model(entry)
         )
     assert written == [PREFILL_ENTRY, _DECODE_ENTRY]
-
-
-@pytest.mark.unit
-@_BOTH_FUNCTIONS
-def test_old_planner_config_warns_once_and_names_caller(replay, planner_adapter_calls):
-    with pytest.warns(FutureWarning) as records:
-        replay(planner_config=_OLD_PLANNER_CONFIG)
-
-    (record,) = records
-    assert str(record.message) == _OLD_PLANNER_CONFIG_WARNING
-    assert record.filename == __file__
-    # The planner adapter gets the config that was read, with the old keys.
-    (adapter_call,) = planner_adapter_calls
-    assert set(adapter_call["planner_config_arg"].ais_perf_model.roles) == {
-        "aggregated"
-    }
-
-
-@pytest.mark.unit
-def test_old_inputs_already_warned_silences_both_old_input_warnings(
-    replay, planner_adapter_calls
-):
-    old_inputs = {
-        "planner_config": _OLD_PLANNER_CONFIG,
-        "ais_perf_config": AisPerfConfig(config=AGGREGATED_ENTRY),
-        **_kv_router(),
-    }
-
-    # The suite turns a warning into an error: inside the block there is none.
-    with pytest.raises(RuntimeError, match="inside"):
-        with api._old_inputs_already_warned():
-            replay(**old_inputs)
-            raise RuntimeError("inside")
-    # Outside, both warn again, also after an error inside.
-    with pytest.raises(FutureWarning, match="ais_perf_config= is deprecated"):
-        replay(**old_inputs)
-    with pytest.raises(FutureWarning, match="ais_perf_model.roles is deprecated"):
-        replay(planner_config=_OLD_PLANNER_CONFIG)
 
 
 @pytest.mark.integration

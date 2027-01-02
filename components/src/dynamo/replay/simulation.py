@@ -167,8 +167,8 @@ class DynamoReplayRunner:
             ais_perf_config = performance_config(self._engine_args(deployment, role))
             if ais_perf_config is None:
                 raise ValueError(
-                    "router.ais_perf_model: {use: engine} needs an AIS perf model "
-                    f"on the {role} engine; it has none"
+                    "router.ais_perf_model: {use: engine}, the default, needs an "
+                    f"AIS perf model on the {role} engine; it has none"
                 )
         planner_warmup = self._planner_warmup(spec.runtime_hooks)
         is_trace = self._is_trace(spec)
@@ -205,7 +205,6 @@ class DynamoReplayRunner:
         # The router's perf config, resolved as run_trace_replay resolves its
         # router_ais_perf_model keyword.
         router_ais_perf_config, *_ = _perf_model_inputs(
-            ais_perf_config=None,
             router_ais_perf_model=ais_perf_config,
             ais_perf_model=None,
             router_mode=router_mode,

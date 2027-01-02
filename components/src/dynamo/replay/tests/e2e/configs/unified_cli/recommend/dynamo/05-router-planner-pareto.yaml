@@ -25,8 +25,13 @@ engine:
       timing: {type: fixed, prefill_ms: 1, decode_ms: 1}
 router:
   policy: kv_router
-  # No ais_perf_model on purpose: this case keeps the old form, which warns.
   prefill_load_model: {type: ais}
+  # The engine has fixed timing and no perf model to share, so the router's is written here.
+  ais_perf_model:
+    model: components/src/dynamo/replay/tests/e2e/configs/unified_cli/fixtures/tiny-model
+    system: h200_sxm
+    backend: vllm
+    worker_type: aggregated
   overlap_score_credit: {choices: [0.5, 1.0]}
   prefill_load_scale: {choices: [0.5, 1.0, 2.0]}
   temperature: {choices: [0.0, 0.2]}

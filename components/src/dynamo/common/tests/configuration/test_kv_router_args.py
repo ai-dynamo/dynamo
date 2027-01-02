@@ -34,28 +34,18 @@ def _clear_rejection_threshold_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
+_MOE_PERF_MODEL = (
+    '{"backend": "vllm", "system": "h200_sxm", '
+    '"model": "moonshotai/Kimi-K2-Instruct", "worker_type": "aggregated", '
+    '"tp": 2, "moe_tp_size": 2, "moe_ep_size": 1, "attention_dp": 1}'
+)
+
+
 def test_ais_perf_moe_cli_flows_to_binding_kwargs() -> None:
     parser = argparse.ArgumentParser()
     AisPerfArgGroup().add_arguments(parser)
 
-    args = parser.parse_args(
-        [
-            "--aic-backend",
-            "vllm",
-            "--aic-system",
-            "h200_sxm",
-            "--aic-model-path",
-            "moonshotai/Kimi-K2-Instruct",
-            "--aic-tp-size",
-            "2",
-            "--aic-moe-tp-size",
-            "2",
-            "--aic-moe-ep-size",
-            "1",
-            "--aic-attention-dp-size",
-            "1",
-        ]
-    )
+    args = parser.parse_args(["--ais-perf-model", _MOE_PERF_MODEL])
 
     config = AisPerfConfigBase.from_cli_args(args)
 
@@ -69,13 +59,7 @@ def test_ais_perf_moe_cli_flows_to_binding_kwargs() -> None:
 
 
 def test_ais_perf_moe_env_flows_to_binding_kwargs(monkeypatch) -> None:
-    monkeypatch.setenv("DYN_AIS_BACKEND", "vllm")
-    monkeypatch.setenv("DYN_AIS_SYSTEM", "h200_sxm")
-    monkeypatch.setenv("DYN_AIS_MODEL_PATH", "moonshotai/Kimi-K2-Instruct")
-    monkeypatch.setenv("DYN_AIS_TP_SIZE", "2")
-    monkeypatch.setenv("DYN_AIS_MOE_TP_SIZE", "2")
-    monkeypatch.setenv("DYN_AIS_MOE_EP_SIZE", "1")
-    monkeypatch.setenv("DYN_AIS_ATTENTION_DP_SIZE", "1")
+    monkeypatch.setenv("DYN_AIS_PERF_MODEL", _MOE_PERF_MODEL)
 
     parser = argparse.ArgumentParser()
     AisPerfArgGroup().add_arguments(parser)
@@ -93,8 +77,6 @@ def test_ais_mtp_cli_documents_conditional_rates_and_seed() -> None:
     AisPerfArgGroup().add_arguments(parser)
     args = parser.parse_args(
         [
-            "--aic-nextn",
-            "3",
             "--aic-nextn-accept-rates",
             "1,0.5",
             "--aic-mtp-seed",
@@ -103,7 +85,6 @@ def test_ais_mtp_cli_documents_conditional_rates_and_seed() -> None:
     )
 
     config = AisPerfConfigBase.from_cli_args(args)
-    assert config.ais_nextn == 3
     assert config.ais_nextn_accept_rates == "1,0.5"
     assert config.ais_mtp_seed == 99
     assert "all earlier drafts were accepted" in " ".join(parser.format_help().split())

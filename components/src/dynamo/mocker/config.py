@@ -16,7 +16,6 @@ from dynamo.common.ais_perf_model import (
     engine_perf_config,
     set_timing_model,
 )
-from dynamo.common.configuration.groups.ais_perf_args import parse_ais_perf_config
 from dynamo.common.utils.topology import apply_topology_config
 from dynamo.llm import ModelRuntimeConfig
 
@@ -69,31 +68,6 @@ def _build_native_host_offload(args: argparse.Namespace) -> dict | None:
             raise ValueError("--host-offload-* flags require --num-host-blocks")
         return None
     return {"num_host_blocks": num_host_blocks, **controls}
-
-
-def old_ais_perf_inputs(args: argparse.Namespace) -> list[str]:
-    """Return the names of the old AIS perf model inputs ``args`` holds.
-
-    These are ``--ais-perf-model`` without a value, ``--ais-perf-config`` and
-    the flat identity flags, named with the ``--ais-`` spelling. An attribute
-    that ``args`` does not have counts as not given.
-    """
-    names = []
-    if getattr(args, "ais_perf_model_without_value", None):
-        names.append("--ais-perf-model without a value")
-    for attribute, name in (
-        ("ais_perf_config", "--ais-perf-config"),
-        ("ais_backend", "--ais-backend"),
-        ("ais_system", "--ais-system"),
-        ("ais_backend_version", "--ais-backend-version"),
-        ("ais_tp_size", "--ais-tp-size"),
-        ("ais_moe_tp_size", "--ais-moe-tp-size"),
-        ("ais_moe_ep_size", "--ais-moe-ep-size"),
-        ("ais_attention_dp_size", "--ais-attention-dp-size"),
-    ):
-        if getattr(args, attribute, None) is not None:
-            names.append(name)
-    return names
 
 
 def _ais_perf_model_source(args: argparse.Namespace) -> str:
@@ -157,42 +131,13 @@ def build_mocker_engine_args(args: argparse.Namespace) -> dict:
         if overrides:
             rank[backend] = overrides
 
-    canonical = getattr(args, "ais_perf_config", None)
-    flat = {
-        target: getattr(args, f"ais_{source}")
-        for source, target in (
-            ("backend", "backend"),
-            ("system", "system"),
-            ("backend_version", "backend_version"),
-            ("tp_size", "tp"),
-            ("moe_tp_size", "moe_tp_size"),
-            ("moe_ep_size", "moe_ep_size"),
-            ("attention_dp_size", "attention_dp"),
-            ("nextn", "nextn"),
-        )
-        if getattr(args, f"ais_{source}", None) is not None
-    }
+    canonical = None
     value = getattr(args, "ais_perf_model_value", None)
     if value is not None:
         nextn = getattr(args, "ais_nextn", None)
         canonical = engine_perf_config(
             value, worker_type, fill=None if nextn is None else {"nextn": nextn}
         )
-    elif canonical is not None:
-        if args.ais_perf_model_without_value or flat:
-            raise ValueError(
-                "--ais-perf-config cannot be combined with flat AIS/AIC identity flags"
-            )
-        canonical = parse_ais_perf_config(canonical)
-        canonical.setdefault("worker_type", worker_type)
-    elif args.ais_perf_model_without_value:
-        canonical = {
-            "model": args.model_path,
-            "backend": args.engine_type,
-            "system": "h200_sxm",
-            "worker_type": worker_type,
-            **flat,
-        }
     profile = getattr(args, "planner_profile_data", None)
     if canonical is not None:
         if profile is not None:

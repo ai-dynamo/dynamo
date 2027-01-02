@@ -13,7 +13,7 @@ from dynamo.common.forward_pass_metrics import (
     QueuedRequestMetrics,
     ScheduledRequestMetrics,
 )
-from dynamo.planner.config.planner_config import AISPerfModelSpec, PlannerConfig
+from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.core.perf_model.ais_adapter import PlannerEnginePerfModel
 from dynamo.planner.core.types import EngineCapabilities
 
@@ -34,18 +34,16 @@ def _offline_ais(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _config() -> PlannerConfig:
     return PlannerConfig.model_construct(
-        ais_perf_model=AISPerfModelSpec(
-            roles={
-                role: {
-                    "model": "Qwen/Qwen3-32B",
-                    "system": "h200_sxm",
-                    "backend": "vllm",
-                    "backend_version": "current",
-                    "worker_type": role,
-                }
-                for role in ("prefill", "decode")
+        ais_perf_model=[
+            {
+                "model": "Qwen/Qwen3-32B",
+                "system": "h200_sxm",
+                "backend": "vllm",
+                "backend_version": "current",
+                "worker_type": role,
             }
-        ),
+            for role in ("prefill", "decode")
+        ],
         max_num_fpm_samples=16,
         load_min_observations=5,
         fpm_sample_bucket_size=16,
@@ -172,7 +170,10 @@ def test_planner_uses_real_ais_regression_fallback_after_tuning() -> None:
 
 def test_ngram_worker_depth_preserves_native_speculation_identity() -> None:
     config = _config()
-    config.ais_perf_model.roles["decode"]["speculation"] = {
+    (decode,) = (
+        entry for entry in config.ais_perf_model if entry["worker_type"] == "decode"
+    )
+    decode["speculation"] = {
         "kind": "ngram",
         "params": {"num_speculative_tokens": 2},
     }
