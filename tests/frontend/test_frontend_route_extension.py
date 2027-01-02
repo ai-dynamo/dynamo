@@ -164,7 +164,7 @@ def test_frontend_route_extension_serves_custom_route(request, tmp_path, selecto
 
         payload = [{"ticket_id": "t1"}, {"ticket_id": "t2"}]
         echo_async = requests.post(
-            f"{base}{ECHO_ASYNC_PATH}",
+            f"{base}{ECHO_ASYNC_PATH}?model=org%2Fmodel&rank=1&rank=2",
             json=payload,
             headers={"Authorization": "Bearer test-token"},
             timeout=5,
@@ -172,6 +172,8 @@ def test_frontend_route_extension_serves_custom_route(request, tmp_path, selecto
         assert echo_async.status_code == 200, echo_async.text
         assert echo_async.json() == {
             "body": payload,
+            "query_string": "model=org%2Fmodel&rank=1&rank=2",
+            "namespaces": [],
             "authorization": "Bearer test-token",
             "runtime": "DistributedRuntime",
         }

@@ -58,6 +58,22 @@ def sglang_dp_layout(server_args: Any) -> tuple[int, bool]:
     return dp_size, getattr(server_args, "ep_join_mode", None) == "scale"
 
 
+def node_local_launch_shape(server_args: Any) -> tuple[int, int]:
+    """Return SGLang's own split of the pipeline and tensor dimensions per node."""
+    nnodes = getattr(server_args, "nnodes", 1) or 1
+    tp_size = getattr(server_args, "tp_size", 1) or 1
+    pp_size = getattr(server_args, "pp_size", 1) or 1
+
+    pp_size_per_node = max(pp_size // nnodes, 1)
+    nnodes_per_tp_group = max(nnodes // pp_size, 1)
+    tp_size_per_node = max(tp_size // nnodes_per_tp_group, 1)
+    if getattr(server_args, "is_ep_scale_joiner", False):
+        # A scale joiner enumerates its whole tensor-parallel span on one node.
+        tp_size_per_node = tp_size
+
+    return pp_size_per_node, tp_size_per_node
+
+
 def sglang_attention_tp_size(server_args: Any) -> int:
     """Return the TP width of one attention group.
 

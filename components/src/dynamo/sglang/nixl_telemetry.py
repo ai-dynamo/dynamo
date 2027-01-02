@@ -35,25 +35,9 @@ from dynamo.common.utils.nixl_telemetry import (
     derive_nixl_prometheus_port,
     nixl_prometheus_base_port,
 )
-from dynamo.sglang.capacity import sglang_dp_layout
+from dynamo.sglang.capacity import node_local_launch_shape, sglang_dp_layout
 
 logger = logging.getLogger(__name__)
-
-
-def _node_local_launch_shape(server_args: Any) -> tuple[int, int]:
-    """Return SGLang's own split of the pipeline and tensor dimensions per node."""
-    nnodes = getattr(server_args, "nnodes", 1) or 1
-    tp_size = getattr(server_args, "tp_size", 1) or 1
-    pp_size = getattr(server_args, "pp_size", 1) or 1
-
-    pp_size_per_node = max(pp_size // nnodes, 1)
-    nnodes_per_tp_group = max(nnodes // pp_size, 1)
-    tp_size_per_node = max(tp_size // nnodes_per_tp_group, 1)
-    if getattr(server_args, "is_ep_scale_joiner", False):
-        # A scale joiner enumerates its whole tensor-parallel span on one node.
-        tp_size_per_node = tp_size
-
-    return pp_size_per_node, tp_size_per_node
 
 
 def _node_local_rank_count(server_args: Any, *, dp_rank: int | None) -> int:
@@ -64,7 +48,7 @@ def _node_local_rank_count(server_args: Any, *, dp_rank: int | None) -> int:
     each node-local pipeline and tensor position, and one such group per
     data-parallel rank whenever ``dp_rank`` names a separate launch group.
     """
-    pp_size_per_node, tp_size_per_node = _node_local_launch_shape(server_args)
+    pp_size_per_node, tp_size_per_node = node_local_launch_shape(server_args)
     ranks = pp_size_per_node * tp_size_per_node
     dp_size, enable_dp_attention = sglang_dp_layout(server_args)
     if dp_rank is not None and not enable_dp_attention:
@@ -97,7 +81,7 @@ def _node_local_rank(
     derived from ``tp_rank``, so folding it in there would hand two schedulers
     the same number.
     """
-    pp_size_per_node, tp_size_per_node = _node_local_launch_shape(server_args)
+    pp_size_per_node, tp_size_per_node = node_local_launch_shape(server_args)
 
     rank = (pp_rank % pp_size_per_node) * tp_size_per_node + (
         tp_rank % tp_size_per_node

@@ -10,7 +10,7 @@ use dynamo_llm::http::service::axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, rejection::BytesRejection},
     handler::Handler,
-    http::{HeaderMap, Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
 use dynamo_llm::http::service::{
@@ -123,6 +123,9 @@ pub(crate) struct PyFrontendExtensionContext {
     /// Raw request body; empty when the request has none.
     #[pyo3(get)]
     body: Py<PyBytes>,
+    /// Raw query string without the leading '?', empty if absent.
+    #[pyo3(get)]
+    query_string: String,
     /// Request headers: lower-case names, repeated headers joined with ", ",
     /// values decoded as lossy UTF-8.
     #[pyo3(get)]
@@ -136,6 +139,7 @@ impl PyFrontendExtensionContext {
     fn new(
         py: Python<'_>,
         inner: RsFrontendExtensionContext,
+        uri: &Uri,
         headers: &HeaderMap,
         body: &[u8],
         runtime: &Py<PyAny>,
@@ -149,6 +153,7 @@ impl PyFrontendExtensionContext {
         Ok(Self {
             inner,
             body: PyBytes::new(py, body).unbind(),
+            query_string: uri.query().unwrap_or_default().to_owned(),
             headers: dict.unbind(),
             runtime: runtime.clone_ref(py),
         })
@@ -175,6 +180,10 @@ impl PyFrontendExtensionContext {
 
     pub fn model_display_names(&self) -> Vec<String> {
         sorted_strings(self.inner.model_display_names().into_iter())
+    }
+
+    pub fn model_namespaces(&self, model: &str) -> Vec<String> {
+        self.inner.model_namespaces(model)
     }
 
     pub fn serving_ready_display_names(&self) -> Vec<String> {
@@ -248,9 +257,10 @@ fn frontend_route_extension_from_routes(
             let (route, context) = (route.clone(), context.clone());
             let (method, path) = (route.spec.method.clone(), route.spec.path.clone());
             let body_limit = DefaultBodyLimit::max(route.spec.max_body_bytes);
-            let handler = move |headers: HeaderMap, body: Result<Bytes, BytesRejection>| {
-                call_python_frontend_route(route.clone(), context.clone(), headers, body)
-            };
+            let handler =
+                move |uri: Uri, headers: HeaderMap, body: Result<Bytes, BytesRejection>| {
+                    call_python_frontend_route(route.clone(), context.clone(), uri, headers, body)
+                };
             builder = builder.route(method, path, handler.layer(body_limit))?;
         }
         Ok(builder.build())
@@ -316,6 +326,7 @@ fn extension_error_response(status: StatusCode, message: &str) -> Response {
 async fn call_python_frontend_route(
     route: Arc<PyRouteHandler>,
     context: RsFrontendExtensionContext,
+    uri: Uri,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
@@ -353,7 +364,7 @@ async fn call_python_frontend_route(
     let job: ExtensionJob = Box::new(move || {
         // Caller already gave up (timed out/disconnected): skip before the GIL.
         if !reply.is_closed() {
-            Python::attach(|py| run_handler(py, context, &headers, &body, reply));
+            Python::attach(|py| run_handler(py, context, &uri, &headers, &body, reply));
         }
     });
     if extension_executor().try_send(job).is_err() {
@@ -394,6 +405,7 @@ async fn call_python_frontend_route(
 fn run_handler(
     py: Python<'_>,
     context: RsFrontendExtensionContext,
+    uri: &Uri,
     headers: &HeaderMap,
     body: &[u8],
     mut reply: Reply,
@@ -403,7 +415,7 @@ fn run_handler(
         return reply.finish(Err(RouteError::TimedOut));
     }
     let route = reply.route.clone();
-    let result = PyFrontendExtensionContext::new(py, context, headers, body, &route.runtime)
+    let result = PyFrontendExtensionContext::new(py, context, uri, headers, body, &route.runtime)
         .and_then(|ctx| route.spec.handler.call1(py, (ctx,)));
     let result = match result {
         Ok(result) => result.into_bound(py),

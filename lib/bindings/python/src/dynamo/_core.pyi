@@ -2578,6 +2578,11 @@ class FrontendExtensionContext:
         ...
 
     @property
+    def query_string(self) -> str:
+        """Raw URL query without the leading '?', empty if absent."""
+        ...
+
+    @property
     def headers(self) -> dict[str, str]:
         """Request headers as a dict: lower-case names, repeated headers
         joined with ``", "``."""
@@ -2610,6 +2615,10 @@ class FrontendExtensionContext:
 
     def model_display_names(self) -> list[str]:
         """Sorted display names of all registered models."""
+        ...
+
+    def model_namespaces(self, model: str) -> list[str]:
+        """Sorted namespaces of a visible model, or an empty list if unknown."""
         ...
 
     def serving_ready_display_names(self) -> list[str]:

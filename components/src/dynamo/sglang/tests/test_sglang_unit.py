@@ -65,6 +65,7 @@ from dynamo.sglang.args import (
 )
 from dynamo.sglang.backend_args import DynamoSGLangArgGroup, DynamoSGLangConfig
 from dynamo.sglang.gateway import validate_gateway_mode
+from dynamo.sglang.gpu_metrics_route import snapshot_endpoint
 from dynamo.sglang.health_check import (
     SglangDisaggHealthCheckPayload,
     SglangPrefillHealthCheckPayload,
@@ -3359,8 +3360,17 @@ def warmup_startup(monkeypatch):
     async def register(engine, *args, **kwargs):
         events.append(("register", engine))
 
-    async def serve(*args, **kwargs):
-        events.append(("serve",))
+    def endpoint(name):
+        async def serve(*args, **kwargs):
+            events.append(("serve", name))
+
+        return SimpleNamespace(
+            serve_endpoint=serve, first_token_source=AsyncMock(), client=AsyncMock()
+        )
+
+    async def non_leader(*args, diagnostics=None):
+        if diagnostics:
+            await asyncio.gather(*diagnostics())
 
     async def prefill(engine, port):
         events.append(("prefill", engine))
@@ -3388,7 +3398,7 @@ def warmup_startup(monkeypatch):
         monkeypatch.setattr(module, "finish_worker_teardown", AsyncMock())
         monkeypatch.setattr(module, "set_forward_pass_metrics_worker_id", Mock())
         monkeypatch.setattr(module, "register_model_with_readiness_gate", register)
-    monkeypatch.setattr(init_diffusion, "handle_non_leader_node", AsyncMock())
+    monkeypatch.setattr(init_diffusion, "handle_non_leader_node", non_leader)
     monkeypatch.setattr(init_diffusion, "DiffusionWorkerHandler", Mock())
     monkeypatch.setattr(init_diffusion, "SglangHealthCheckPayload", Mock())
     monkeypatch.setattr(init_pooling, "register_model_taint_route", Mock())
@@ -3415,7 +3425,14 @@ def warmup_startup(monkeypatch):
             monkeypatch.setattr(module, name, Mock())
 
     async def start(
-        mode, *, multimodal=False, attached=False, node_rank=0, joiner=None, worker=None
+        mode,
+        *,
+        multimodal=False,
+        attached=False,
+        node_rank=0,
+        joiner=None,
+        worker=None,
+        enable_worker_gpu_metrics=False,
     ):
         server_args = _decode_warmup_server_args(
             warmups="a,b",
@@ -3438,6 +3455,7 @@ def warmup_startup(monkeypatch):
                     component="worker",
                     endpoint="generate",
                     freeze_gc_after_init=False,
+                    enable_worker_gpu_metrics=enable_worker_gpu_metrics,
                     frontend_decoding=False,
                     use_sglang_tokenizer=False,
                     endpoint_types="chat",
@@ -3450,12 +3468,7 @@ def warmup_startup(monkeypatch):
             else DisaggregationMode(mode),
             use_resolved_server_args=lambda args: args,
         )
-        endpoint = SimpleNamespace(
-            serve_endpoint=serve,
-            first_token_source=AsyncMock(),
-            client=AsyncMock(),
-        )
-        runtime = SimpleNamespace(endpoint=lambda name: endpoint)
+        runtime = SimpleNamespace(endpoint=endpoint)
         monkeypatch.setattr(init_llm_mod.sgl, "Engine", lambda **kwargs: engine)
         if worker is not None:
             init = {
@@ -3546,6 +3559,18 @@ async def test_direct_engine_custom_warmups_before_registration(
         assert stages.index("metrics") < stages.index("register")
     else:
         assert "custom" not in stages
+
+
+@pytest.mark.parametrize("node_rank", [0, 1])
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_dllm_worker_gpu_metrics(warmup_startup, node_rank, enabled):
+    events, start = warmup_startup
+    await start(
+        "null", worker="dllm", node_rank=node_rank, enable_worker_gpu_metrics=enabled
+    )
+    assert events.count(("serve", snapshot_endpoint("test", "test"))) == int(enabled)
 
 
 @pytest.mark.parametrize("worker", ["embedding", "rerank", "dllm"])

@@ -762,6 +762,8 @@ async def handle_non_leader_node(
     engine: sgl.Engine,
     publisher: DynamoSglangPublisher,
     metrics_task: asyncio.Task,
+    *,
+    diagnostics: Callable[[], list[Awaitable]] | None = None,
 ) -> None:
     """
     Handle non-leader node (node_rank >= 1) in multi-node deployments.
@@ -799,7 +801,11 @@ async def handle_non_leader_node(
                 publisher.kv_worker_id = kv_worker_id
                 publisher.init_kv_event_publish()
 
-        await asyncio.Event().wait()
+        endpoints = diagnostics() if diagnostics else []
+        if endpoints:
+            await asyncio.gather(*endpoints)
+        else:
+            await asyncio.Event().wait()
     finally:
         try:
             await finish_worker_teardown(
