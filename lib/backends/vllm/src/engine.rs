@@ -1295,6 +1295,9 @@ impl LLMEngine for VllmEngine {
                 dp_rank,
                 image_token_id,
                 idempotent_stores: false,
+                // vLLM's gRPC API does not report the KV cache group layout,
+                // so recurrent checkpoints cannot be validated and stay off.
+                recurrent_groups: None,
             });
         }
         if ranks.len() != expected_dp_size as usize {

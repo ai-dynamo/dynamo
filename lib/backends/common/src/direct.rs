@@ -622,7 +622,8 @@ impl DirectEngineHost {
         let card = match engine {
             EngineKind::Frames(_) => {
                 // Frame engines own preprocessing and need no local model files.
-                let local_model = build_local_model(&config, engine_config, true, None).await?;
+                let local_model =
+                    build_local_model(&config, engine_config, true, None, None).await?;
                 let mut card = local_model.into_card();
                 card.model_type = ModelType::Actions;
                 card.model_input = ModelInput::Text;
@@ -644,7 +645,8 @@ impl DirectEngineHost {
                         &self.spec.url,
                     )?;
                 }
-                let local_model = build_local_model(&config, &engine_config, false, None).await?;
+                let local_model =
+                    build_local_model(&config, &engine_config, false, None, None).await?;
                 let mut card = local_model.into_card();
                 card.model_type = model_type;
                 card.model_input = config.model_input;
@@ -756,7 +758,9 @@ fn is_configuration_error(error: &DynamoError) -> bool {
 /// - does not rewrite multimodal events with `image_token_id`, so KV routing
 ///   of requests with images is not exact, as when the engine sets none;
 /// - does not watch `heartbeat_timeout`: a publisher that goes quiet keeps
-///   its blocks in the index until the engine is lost.
+///   its blocks in the index until the engine is lost;
+/// - cannot publish recurrent checkpoints, so a source that declares
+///   `recurrent_groups` is rejected rather than credited as dense.
 ///
 /// `engine_url` is where this frontend dials the engine; see
 /// [`kv_events_endpoint`].
@@ -776,7 +780,16 @@ fn record_kv_event_sources(
                 topic: _,
                 image_token_id: _,
                 heartbeat_timeout: _,
+                recurrent_groups,
             } => {
+                if recurrent_groups.is_some() {
+                    return Err(error(
+                        ErrorType::Backend(BackendError::InvalidArgument),
+                        format!(
+                            "DP rank {dp_rank} declares recurrent KV cache groups; a frontend cannot subscribe to recurrent checkpoints"
+                        ),
+                    ));
+                }
                 endpoints.insert(
                     dp_rank.to_string(),
                     kv_events_endpoint(endpoint, engine_url).into(),
@@ -1066,6 +1079,7 @@ mod tests {
                     image_token_id: None,
                     heartbeat_timeout: None,
                     idempotent_stores: false,
+                    recurrent_groups: None,
                 })
                 .collect())
         }
@@ -1464,6 +1478,7 @@ mod tests {
                         image_token_id: None,
                         heartbeat_timeout: None,
                         idempotent_stores: idempotent[dp_rank as usize],
+                        recurrent_groups: None,
                     })
                     .collect(),
                 A,
@@ -1492,6 +1507,22 @@ mod tests {
         };
         assert_eq!(
             record_kv_event_sources(&mut HashMap::new(), vec![push], A)
+                .err()
+                .map(|rejected| rejected.error_type()),
+            Some(ErrorType::Backend(BackendError::InvalidArgument))
+        );
+
+        let recurrent = KvEventSource::Zmq {
+            endpoint: "tcp://engine:5557".to_string(),
+            topic: String::new(),
+            dp_rank: 0,
+            image_token_id: None,
+            heartbeat_timeout: None,
+            idempotent_stores: false,
+            recurrent_groups: Some(vec![1, 2]),
+        };
+        assert_eq!(
+            record_kv_event_sources(&mut HashMap::new(), vec![recurrent], A)
                 .err()
                 .map(|rejected| rejected.error_type()),
             Some(ErrorType::Backend(BackendError::InvalidArgument))

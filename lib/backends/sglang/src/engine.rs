@@ -819,6 +819,7 @@ impl LLMEngine for SglangEngine {
                 dp_rank: source.dp_rank,
                 image_token_id: None,
                 idempotent_stores: true,
+                recurrent_groups: None,
             })
             .collect())
     }
