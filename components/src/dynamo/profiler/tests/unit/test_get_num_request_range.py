@@ -67,6 +67,19 @@ def test_moe_attn_dp_upper_bound_not_inflated():
     assert result == [4, 244, 484, 724, 964, 1208]
 
 
+def test_sweep_reaches_aligned_capacity():
+    assert get_num_request_range(4, 67, 12)[-1] == 64
+
+
+def test_sweep_keeps_exact_midpoint():
+    assert get_num_request_range(1, 31, 23)[11] == 16
+
+
+def test_single_sample_uses_aligned_capacity():
+    assert get_num_request_range(4, 67, 1) == [64]
+    assert get_num_request_range(4, 3, 1) == []
+
+
 def test_small_capacity_branch_unaffected():
     """conc_per_dp < granularity uses the range() branch, untouched by the fix."""
     # max_concurrency=12, attn_dp_size=4 -> conc_per_dp=3 < granularity=6
