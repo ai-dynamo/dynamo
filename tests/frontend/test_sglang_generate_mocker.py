@@ -84,7 +84,8 @@ def sglang_generate_mocker(
             yield frontend_port
 
 
-@pytest.mark.timeout(120)
+# A cold tokenizer download during setup can exceed the request test's time budget.
+@pytest.mark.timeout(120, func_only=True)
 def test_native_generate_replays_incremental_ids_and_keeps_openai_canonical(
     sglang_generate_mocker: int,
 ) -> None:
