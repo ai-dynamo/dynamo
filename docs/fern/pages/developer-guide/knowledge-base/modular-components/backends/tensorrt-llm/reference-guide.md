@@ -94,6 +94,16 @@ export DYN_TRTLLM_SERVER_DISABLE_GC=1
 
 This is most useful for high-concurrency benchmarks, where it boosts throughput and stabilizes TTFT/ITL measurements by removing GC-induced tail-latency spikes.
 
+## Decode-only (generation-only) benchmarking
+
+To measure decode throughput without prefill workers, as `trtllm-serve` does with `TRTLLM_DISAGG_BENCHMARK_GEN_ONLY=1`, set the same variable on the decode workers (`--disaggregation-mode decode`) and start no prefill workers:
+
+```bash
+export TRTLLM_DISAGG_BENCHMARK_GEN_ONLY=1
+```
+
+With no prefill workers registered, the frontend sends each request straight to a decode worker. The worker then sends TensorRT-LLM the same placeholder handoff that `trtllm-serve` sends, and TensorRT-LLM skips the KV cache transfer and decodes on unfilled KV blocks. The output text is meaningless, so use this mode for benchmarks only. Send `ignore_eos: true` from the benchmark client, so the frontend does not end a request early on an end-of-sequence token, and set `max_tokens` to the output length you want.
+
 
 ## Known Issues and Mitigations
 
