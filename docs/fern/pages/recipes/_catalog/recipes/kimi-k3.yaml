@@ -218,13 +218,13 @@ targets:
     asset: recipes/kimi-k3/perf/perf.yaml
   expected_performance:
     available: true
-    summary: 49.1 output tok/s/GPU, 62.5 user tok/s P50, TTFT P50 718 ms at concurrency 18 (1P1D, each role TP8 over two nodes, 15% agentic trace subset, real DSpark verification)
+    summary: 75.9 output tok/s/GPU, 99.52 user tok/s P50, TTFT P50 2270 ms at concurrency 18 (1P1D, each role TP8 over two nodes, 15% agentic trace subset, measured with synthetic acc_len=4.05)
   badge: nvidia-certified
   certification:
     source: nim-factory
-    ref: 01MA1JFZ6KAGTNB9B34HCPJ447
+    ref: 01MA5G7Q8NY74HCSN0VE4R1GQV
     image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
-    date: "2026-12-17"
+    date: "2026-12-19"
 - id: sglang-agg-gb200
   recommended: false
   hardware:

@@ -268,8 +268,6 @@ spec:
             value: /hf-cache/kimi-k3-serving
           - name: SERVED_MODEL_NAME
             value: moonshotai/Kimi-K3
-          - name: PYTHONPATH
-            value: /sgl-workspace/sglang/python
           - name: HF_TOKEN
             valueFrom:
               secretKeyRef:
@@ -308,6 +306,12 @@ spec:
             value: '1'
           - name: SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK
             value: '2048'
+          # Synthetic DSpark acceptance length for performance benchmarking only.
+          # Uncomment for throughput runs; keep commented for accuracy evaluation.
+          # - name: SGLANG_SIMULATE_ACC_LEN
+          #   value: '4.05'
+          # - name: SGLANG_SIMULATE_ACC_METHOD
+          #   value: match-expected
           - name: HOME
             value: /tmp/home
           - name: XDG_CACHE_HOME
@@ -500,8 +504,6 @@ spec:
             value: /hf-cache/kimi-k3-serving
           - name: SERVED_MODEL_NAME
             value: moonshotai/Kimi-K3
-          - name: PYTHONPATH
-            value: /sgl-workspace/sglang/python
           - name: HF_TOKEN
             valueFrom:
               secretKeyRef:
@@ -536,6 +538,12 @@ spec:
             value: static
           - name: SGLANG_K3_SP_COLLECTIVE
             value: '1'
+          # Synthetic DSpark acceptance length for performance benchmarking only.
+          # Uncomment for throughput runs; keep commented for accuracy evaluation.
+          # - name: SGLANG_SIMULATE_ACC_LEN
+          #   value: '4.05'
+          # - name: SGLANG_SIMULATE_ACC_METHOD
+          #   value: match-expected
           - name: HOME
             value: /tmp/home
           - name: XDG_CACHE_HOME

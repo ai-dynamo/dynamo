@@ -393,27 +393,27 @@ Benchmarking uses a synthetic acceptance length with the SpeedBench coding AL.
 
 <div data-recipe-framework="sglang" data-sku="gb300-certified" data-variant="disagg">
 
-The benchmark Job reads the trace from the `shared-model-cache` PVC, which the certified manifest does not create; create it from [model-cache.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/kimi-k3/model-cache/model-cache.yaml) and stage the trace first. Set `CONCURRENCY` to **18**. `perf.yaml` targets the aggregated deployment: change `INFERENCE_URL` to `http://kimi-k3-sglang-gb300-disagg-agentic-certified-frontend:8000/v1/chat/completions` and the frontend `podAffinity` value to `kimi-k3-sglang-gb300-disagg-agentic-certified`, or the Job stays Pending and targets the wrong Service.
+The benchmark Job reads the trace from the `shared-model-cache` PVC, which the certified manifest does not create; create it from [model-cache.yaml](https://github.com/ai-dynamo/dynamo/blob/main/recipes/kimi-k3/model-cache/model-cache.yaml) and stage the trace first. Set `CONCURRENCY` to **18**. `perf.yaml` targets the aggregated deployment: change `INFERENCE_URL` to `http://kimi-k3-sglang-gb300-disagg-agentic-certified-frontend:8000/v1/chat/completions` and the frontend `podAffinity` value to `kimi-k3-sglang-gb300-disagg-agentic-certified`, or the Job stays Pending and targets the wrong Service. To reproduce the Certified Performance row below, uncomment the `SGLANG_SIMULATE_ACC_*` variables on both the prefill and decode workers before you deploy; keep them commented for accuracy evaluation and production.
 
 ### Certified Performance
 
-NIM Factory measured the certified manifest with real DSpark verification, not synthetic acceptance, in release candidate `01MA1JFZ6KAGTNB9B34HCPJ447` on sglang-runtime-enterprise:1.8.0-rc.9; 2 of 3,541 requests failed. This run set the decode worker's `--mem-fraction-static` to 0.92; the manifest now sets 0.88 (see [Certified Target](#certified-target)).
+NIM Factory performance testing used synthetic acceptance length `4.05` in release candidate `01MA5G7Q8NY74HCSN0VE4R1GQV` on sglang-runtime-enterprise:1.8.0; 2 of 3,539 requests failed. The certified manifest defaults to real DSpark verification and carries these settings as a commented block on both workers.
 
 | Workload | Framework | Recipe | SKU | `CONCURRENCY` | System output tok/s/GPU | User output tok/s (P50) | TTFT P50 (ms) |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: |
-| Agentic (15% subset) | SGLang | Disaggregated (1P1D) | GB300 Certified | 18 | 49.1 | 62.5 | 718 |
+| Agentic (15% subset) | SGLang | Disaggregated (1P1D) | GB300 Certified | 18 | 75.9 | 99.52 | 2,270 |
 
 ### Certified Accuracy
 
-NIM Factory measured accuracy on sglang-runtime-enterprise:1.8.0-rc.9 with the decode worker at 0.88, release candidate `01MA3PK5YJMXAF4N5F4S2DBFJG`:
+NIM Factory measured accuracy on sglang-runtime-enterprise:1.8.0 with real DSpark verification, release candidate `01MA4B1KWPSY9PBPPWTWNWBRQH`:
 
 | Benchmark | GB300 Certified |
 | --- | ---: |
-| GPQA Diamond, pass@1 (8 runs) | 94.07 |
+| GPQA Diamond, pass@1 (8 runs) | 93.31 |
 | GPQA Diamond, majority@8 | 94.95 |
-| OCRBench v2, pass@1 | 67.76 |
-| OCRBench v2, English | 71.50 |
-| OCRBench v2, Chinese | 62.14 |
+| OCRBench v2, pass@1 | 67.91 |
+| OCRBench v2, English | 71.66 |
+| OCRBench v2, Chinese | 62.19 |
 
 Video was not certified; the certified target accepts text and image input only.
 
@@ -438,7 +438,7 @@ Video was not certified; the certified target accepts text and image input only.
 The GB300 Certified target differs from the open-source GB300 disaggregated target as follows:
 
 - Its decode worker sets `--mem-fraction-static` to 0.88 instead of 0.92, the value the GB200 targets use. At 0.92, the decode worker ran out of GPU memory in a DSpark softmax about 4 minutes into the OCRBench v2 run. All other engine settings match.
-- It uses the 1.8.0 enterprise images, which publish on NGC with the Dynamo 1.8.0 release. NIM Factory certified it on 1.8.0-rc.9.
+- It uses the 1.8.0 enterprise images, which publish on NGC with the Dynamo 1.8.0 release. NIM Factory certified it on 1.8.0.
 - It is a single manifest that declares its own ComputeDomain and pins the checkpoint and DSpark draft revisions. Its resource names end in `-certified`, so it can run beside the open-source target in one namespace.
 - Each worker Pod downloads both checkpoints into an `emptyDir` volume, in place of the `shared-model-cache` PVC, so offline mode is off. The `download-model` init container writes flat `kimi-k3-serving` and `kimi-k3-dspark-serving` directories, not the standard Hugging Face cache layout, so do not point all four init containers at one shared volume. To download once and reuse the weights across pods, create the `shared-model-cache` PVC from `recipes/kimi-k3/model-cache/model-cache.yaml`, populate `kimi-k3-serving` and `kimi-k3-dspark-serving` under its `hub` directory once with the init container's `snapshot_download` commands, then in every worker replace the `hf-cache` `emptyDir` with that PVC, mounted at `/hf-cache` with `subPath: hub`, and remove the `download-model` init container.
 - It accepts text and image input only; video is not supported.

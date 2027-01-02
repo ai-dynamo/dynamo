@@ -463,15 +463,17 @@ Set the `CONCURRENCY` environment variable in the benchmark Job to **56 for eith
 
 <div data-recipe-framework="sglang" data-sku="gb200-certified" data-variant="disagg">
 
-Use the [AIPerf benchmark guide](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/perf/README.md) and [benchmark manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/perf/perf.yaml). The Job reads the trace from the `shared-model-cache` PVC, which the certified manifest does not create. Set `storageClassName` in the [SGLang storage manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/sglang/model-cache/model-cache.yaml) to a ReadWriteMany storage class on your cluster (`kubectl get storageclass`), and apply it first. Set `CONCURRENCY` to **128**. `perf.yaml` targets the open-source deployment: change `INFERENCE_URL` to `http://glm53-flash-sglang-disagg-gb200-certified-frontend:8000/v1/chat/completions` and the frontend `podAffinity` value to `glm53-flash-sglang-disagg-gb200-certified`.
+Use the [AIPerf benchmark guide](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/perf/README.md) and [benchmark manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/perf/perf.yaml). The Job reads the trace from the `shared-model-cache` PVC, which the certified manifest does not create. Set `storageClassName` in the [SGLang storage manifest](https://github.com/ai-dynamo/dynamo/blob/main/recipes/glm-5.3-flash/sglang/model-cache/model-cache.yaml) to a ReadWriteMany storage class on your cluster (`kubectl get storageclass`), and apply it first. Set `CONCURRENCY` to **128**. `perf.yaml` targets the open-source deployment: change `INFERENCE_URL` to `http://glm53-flash-sglang-disagg-gb200-certified-frontend:8000/v1/chat/completions` and the frontend `podAffinity` value to `glm53-flash-sglang-disagg-gb200-certified`. To reproduce the Certified Performance row below, uncomment the `SGLANG_SIMULATE_ACC_*` variables on the decode worker before you deploy; keep them commented for accuracy evaluation and production.
 
 ### Certified Performance
 
-NIM Factory measured the certified manifest with real EAGLE verification, not synthetic acceptance, in release candidate `01MA429XVGPRGQ8MTPJ1B47YTN` on sglang-runtime-enterprise:1.8.0; 5 of 3,493 requests failed. Accuracy comes from the same release candidate.
+NIM Factory performance testing used synthetic acceptance length `2.5657` in release candidate `01MA2KS14CKV3C6PR2FJW4TKEN`; 0 of 3,493 requests failed. The certified manifest defaults to real EAGLE verification and carries these settings as a commented block on the decode worker.
 
 | Workload | Framework | Recipe | SKU | `CONCURRENCY` | System output tok/s/GPU | User output tok/s (P50) | TTFT P50 (ms) |
 | --- | --- | --- | --- | ---: | ---: | ---: | ---: |
-| Agentic (15% subset) | SGLang | Disaggregated (2P1D) | GB200 Certified | 128 | 814.1 | 87.12 | 459 |
+| Agentic (15% subset) | SGLang | Disaggregated (2P1D) | GB200 Certified | 128 | 894.2 | 93.74 | 777 |
+
+Accuracy below comes from release candidate `01MA429XVGPRGQ8MTPJ1B47YTN` on sglang-runtime-enterprise:1.8.0 with real EAGLE verification.
 
 ### Certified Accuracy
 

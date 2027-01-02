@@ -221,7 +221,7 @@ targets:
     asset: recipes/glm-5.3-flash/perf/perf.yaml
   expected_performance:
     available: true
-    summary: 814.1 output tok/s/GPU, 87.12 user output tok/s P50, TTFT P50 459.0 ms at concurrency 128 over 2 prefill + 1 decode TP4 workers, real EAGLE verification
+    summary: 894.2 output tok/s/GPU, 93.74 user output tok/s P50, TTFT P50 777.3 ms at concurrency 128 over 2 prefill + 1 decode TP4 workers, measured with synthetic acceptance length 2.5657
   badge: nvidia-certified
   certification:
     source: nim-factory
