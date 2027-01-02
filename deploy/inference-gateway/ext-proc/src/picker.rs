@@ -13,6 +13,7 @@ use bytes::Bytes;
 use dynamo_llm::http::service::metadata::MetadataHeaderError;
 
 use dynamo_frontend_protocols::nvext::{HEADER_TENANT_ID, last_non_empty_trimmed_value};
+use dynamo_router_host::OutputBlockTracker;
 
 /// A model server pod endpoint available for serving requests.
 #[derive(Debug, Clone)]
@@ -106,6 +107,10 @@ pub struct PickResult {
     /// so the picker can free the exact reservation for this stream without a
     /// shared, request-id-keyed lookup. `None` when the picker booked nothing.
     pub reservation_id: Option<String>,
+    /// Output-block tracker for this booking. When set, the server counts the
+    /// tokens of a streamed response and reports them through
+    /// [`EndpointPicker::on_output_tokens`]. `None` when tracking is off.
+    pub output_tracker: Option<OutputBlockTracker>,
     /// How long the pick spent in each step, for the per-request routing log.
     /// `None` from pickers that do not tokenize in this process.
     pub timings: Option<PickTimings>,
@@ -173,6 +178,18 @@ pub trait EndpointPicker: Send + Sync + 'static {
     /// [`PickResult::reservation_id`] this request returned, or its request id if
     /// the picker booked nothing.
     async fn on_prefill_complete(&self, _booking_id: &str) {}
+
+    /// Called as a streamed response generates tokens, if the pick returned a
+    /// [`PickResult::output_tracker`]. `output_tokens` is the running total and
+    /// never decreases. `booking_id` is as in [`Self::on_prefill_complete`].
+    /// Runs on the response stream's task, so it must not block.
+    fn on_output_tokens(
+        &self,
+        _booking_id: &str,
+        _tracker: &mut OutputBlockTracker,
+        _output_tokens: usize,
+    ) {
+    }
 
     /// Called when a request's response is fully complete (end-of-stream on the
     /// response body or trailers). Lets the picker free bookkeeping state.
