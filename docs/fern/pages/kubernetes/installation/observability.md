@@ -87,6 +87,43 @@ A frontend can move its own Prometheus endpoint by setting `DYN_HTTP_SVC_METRICS
 > [!WARNING]
 > A mismatch fails silently. Prometheus scrapes the old path, receives a 404, and every `dynamo_frontend_*` series disappears while the pods stay healthy and the targets still exist. The SLA planner reads TTFT and ITL from those series, so it reads zero and never scales up.
 
+### Add Pod labels to worker metrics
+
+To compare worker throughput across deployment profiles, give each DynamoGraphDeployment a label that describes its planned layout. For example, use `2p4d` for a deployment configured with two prefill and four decode replicas, and `4p8d` for another deployment. Add the label under `spec.labels` in the existing `v1beta1` DynamoGraphDeployment. The operator copies it to the generated Pods:
+
+```yaml
+spec:
+  labels:
+    serving_profile: "2p4d"
+```
+
+Set this Helm value to copy the label from each worker Pod onto the samples scraped by `dynamo-worker`:
+
+```yaml
+dynamo-operator:
+  dynamo:
+    metrics:
+      podMonitors:
+        workerPodTargetLabels:
+          - serving_profile
+```
+
+Use the value when installing or upgrading the platform chart. Verify that the generated worker Pods have the label. After Prometheus scrapes the vLLM generation counter, query output tokens per second for one model and namespace, grouped by profile:
+
+```promql
+sum by (serving_profile) (
+  rate(vllm:generation_tokens_total{
+    namespace="dynamo-cloud", model="Qwen/Qwen3-0.6B", serving_profile!=""
+  }[5m])
+)
+```
+
+Use the namespace and model from your deployment. The `serving_profile!=""` matcher selects only series with a profile. The profile describes the planned layout. Use Kubernetes replica status to check live replica counts during scaling, and consult the engine for its effective configuration. Samples scraped with the label retain it after the worker Pod is replaced, subject to Prometheus retention.
+
+The list is empty by default. Opting in adds the selected labels to all endpoints of `dynamo-worker`, including sidecars. Standalone frontend latency metrics use their own PodMonitor, and Grafana panels need explicit filters or grouping to use the new labels.
+
+Select a few stable labels with a small set of values. Use distinct names to avoid collisions with exported labels and scrape labels such as `namespace`, `pod`, and `container`. Additional labels increase per-series metadata and index costs. Changes to their values create new time series.
+
 ### DCGM exporter (GPU metrics)
 
 GPU-utilization panels are populated by [dcgm-exporter](https://docs.nvidia.com/datacenter/cloud-native/gpu-telemetry/latest/dcgm-exporter.html). Check whether it is already running (the NVIDIA GPU Operator installs it as part of its monitoring components):

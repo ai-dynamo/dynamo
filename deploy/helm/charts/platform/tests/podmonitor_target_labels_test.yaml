@@ -1,0 +1,50 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: PodMonitor worker target labels
+templates:
+  - charts/dynamo-operator/templates/prometheus.yaml
+tests:
+  - it: leaves worker PodMonitor target labels unset by default
+    set:
+      dynamo-operator.dynamo.metrics.podMonitors.enabled: true
+    asserts:
+      - notExists:
+          path: spec.podTargetLabels
+        documentIndex: 1
+
+  - it: transfers configured Pod labels to worker metrics
+    set:
+      dynamo-operator.dynamo.metrics.podMonitors.enabled: true
+      dynamo-operator.dynamo.metrics.podMonitors.workerPodTargetLabels:
+        - nvidia.com/dynamo-tensor-parallel-size
+        - nvidia.com/dynamo-pipeline-parallel-size
+    asserts:
+      - equal:
+          path: spec.podTargetLabels
+          value:
+            - nvidia.com/dynamo-tensor-parallel-size
+            - nvidia.com/dynamo-pipeline-parallel-size
+        documentIndex: 1
+      - notExists:
+          path: spec.podTargetLabels
+        documentIndex: 0
+      - notExists:
+          path: spec.podTargetLabels
+        documentIndex: 2
+
+  - it: keeps target labels on the worker monitor when engine metrics are disabled
+    set:
+      dynamo-operator.dynamo.metrics.podMonitors.enabled: true
+      dynamo-operator.dynamo.metrics.podMonitors.engineMetrics: false
+      dynamo-operator.dynamo.metrics.podMonitors.workerPodTargetLabels[0]: nvidia.com/dynamo-tensor-parallel-size
+    asserts:
+      - equal:
+          path: spec.podTargetLabels
+          value:
+            - nvidia.com/dynamo-tensor-parallel-size
+        documentIndex: 1
+      - lengthEqual:
+          path: spec.podMetricsEndpoints
+          count: 4
+        documentIndex: 1
