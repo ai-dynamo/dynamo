@@ -305,6 +305,44 @@ RUN --mount=type=bind,source=./container/deps/requirements.sglang.txt,target=/tm
     python3 -c "import importlib.metadata as m, re, sys; names={re.sub(r'[-_.]+', '-', n).lower() for d in m.distributions() if (n := (d.metadata or {}).get('Name'))}; sys.exit(1 if 'mooncake-transfer-engine-cuda13' in names else 0)"
 {% endif %}
 
+# OSRB: the upstream SGLang runtime ships three Python packages whose licenses
+# are outside the self-checkout list. Remove or replace them so every Python
+# package in the image is self-checkout:
+#   - termplotlib (GPL-3.0-or-later): nothing requires it. SGLang imports it
+#     only behind TERM_PLOTLIB_AVAILABLE, to draw one benchmark plot.
+#   - easydict (LGPL-3.0-only): SGLang 1.0.0 declares it but never imports it.
+#   - portalocker 1.7.1 (PSF-2.0): comes from azure-identity 1.4.1 through
+#     msal-extensions 0.2.2. The azure-identity line the vLLM and TensorRT-LLM
+#     images ship pulls msal-extensions 1.3+, where portalocker is an optional
+#     extra. It also meets ModelExpress's azure-identity>=1.25.3 requirement.
+#     msal 1.40 is the first release that allows the image's cryptography 51.
+# The enterprise image keeps SGLang in /opt/sglang behind the NIM venv, so both
+# loops visit every interpreter. Each change touches only the interpreter's own
+# site-packages, and the checks run after all removals so a shared path cannot
+# hide a leftover.
+RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+    set -eux; \
+    export PIP_CACHE_DIR=/root/.cache/pip; \
+    pythons="$(printf '%s\n' "$(command -v python3)" /opt/sglang/bin/python3 | awk '!seen[$0]++')"; \
+    for py in ${pythons}; do \
+        [ -x "${py}" ] || continue; \
+        site="$("${py}" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"; \
+        if ls -d "${site}"/azure_identity-*.dist-info >/dev/null 2>&1; then \
+            "${py}" -m pip install --break-system-packages --force-reinstall --no-deps \
+                "azure-identity>=1.27.1,<2" "msal>=1.40.0,<2" "msal-extensions>=1.3.1,<2"; \
+            "${py}" -c "import azure.identity, msal, msal_extensions"; \
+        fi; \
+        for pkg in easydict termplotlib portalocker; do \
+            if ls -d "${site}/${pkg}"-*.dist-info >/dev/null 2>&1; then \
+                "${py}" -m pip uninstall --yes "${pkg}"; \
+            fi; \
+        done; \
+    done; \
+    for py in ${pythons}; do \
+        [ -x "${py}" ] || continue; \
+        "${py}" -c "import importlib.util as u, sys; left = [n for n in ('easydict', 'termplotlib', 'portalocker') if u.find_spec(n)]; sys.exit('still importable: ' + ', '.join(left) if left else 0)"; \
+    done
+
 # Remove the codec-bearing video-DECODE components from the upstream SGLang image
 # (PyAV, decord, OpenCV, torchcodec + any base ffmpeg/libav*), then copy the
 # VP9-only in-tree ffmpeg from wheel_builder below for the video-generation
