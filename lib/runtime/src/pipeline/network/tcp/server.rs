@@ -1310,6 +1310,12 @@ async fn tcp_listener(
                     ))
                     .await?;
                 writer.close().await?;
+                // Linger is zero, so dropping the socket now would reset the connection,
+                // and the worker would treat the reset as a kill. Let it close first.
+                let _ = time::timeout(HANDSHAKE_CANCEL_CLEANUP_TIMEOUT, async {
+                    while let Some(Ok(_)) = reader.next().await {}
+                })
+                .await;
                 return Ok(());
             }
         };
@@ -2142,10 +2148,20 @@ mod tests {
     }
 
     /// Create a test server using the failing IP resolver (falls back to loopback).
+    ///
+    /// Tests dial it in plaintext, so the server variables are cleared while it
+    /// is built. It reads them only then.
     async fn test_server() -> Arc<TcpStreamServer> {
-        TcpStreamServer::new_with_resolver(
-            ServerOptions::builder().port(0).build().unwrap(),
-            StubResolver::not_found(),
+        temp_env::async_with_vars(
+            [
+                ("DYN_TCP_TLS_CERT_PATH", None::<&str>),
+                ("DYN_TCP_TLS_KEY_PATH", None),
+                ("DYN_TCP_TLS_CLIENT_CA_CERT_PATH", None),
+            ],
+            TcpStreamServer::new_with_resolver(
+                ServerOptions::builder().port(0).build().unwrap(),
+                StubResolver::not_found(),
+            ),
         )
         .await
         .unwrap()
@@ -2649,10 +2665,7 @@ mod tests {
     /// client, drive the handshake + prologue, and return the client-side
     /// framed reader/writer along with the receiver.
     async fn open_registered_response_stream() -> TestResponseStream {
-        let options = ServerOptions::builder().port(0).build().unwrap();
-        let server = TcpStreamServer::new_with_resolver(options, StubResolver::not_found())
-            .await
-            .unwrap();
+        let server = test_server().await;
         let context = Context::new(());
         let stream_options = StreamOptions::builder()
             .context(context.context())
@@ -2929,10 +2942,7 @@ mod tests {
     /// than panic the worker.
     #[tokio::test]
     async fn test_tcp_stream_server_returns_error_on_invalid_prologue() {
-        let options = ServerOptions::builder().port(0).build().unwrap();
-        let server = TcpStreamServer::new_with_resolver(options, StubResolver::not_found())
-            .await
-            .unwrap();
+        let server = test_server().await;
         let context = Context::new(());
         let stream_options = StreamOptions::builder()
             .context(context.context())
@@ -2986,10 +2996,7 @@ mod tests {
     /// not know; its legacy error must still reach the requester.
     #[tokio::test]
     async fn test_unknown_typed_error_preserves_the_legacy_prologue_error() {
-        let options = ServerOptions::builder().port(0).build().unwrap();
-        let server = TcpStreamServer::new_with_resolver(options, StubResolver::not_found())
-            .await
-            .unwrap();
+        let server = test_server().await;
         let context = Context::new(());
         let stream_options = StreamOptions::builder()
             .context(context.context())
@@ -3096,6 +3103,69 @@ mod tests {
             result.is_ok(),
             "concurrent response registration and call-home timed out"
         );
+    }
+
+    /// A reset would reach the worker as a read error and turn the Stop into a kill.
+    #[tokio::test]
+    async fn stop_before_prologue_closes_without_resetting_the_worker() {
+        let server = test_server().await;
+        let context = Context::new(()).context();
+        let options = StreamOptions::builder()
+            .context(context.clone())
+            .enable_request_stream(false)
+            .enable_response_stream(true)
+            .build()
+            .unwrap();
+        let pending = server.register(options).await;
+        let (conn_info, provider) = pending.recv_stream.unwrap().into_parts();
+        let tcp_info: TcpStreamConnectionInfo = conn_info.try_into().unwrap();
+
+        let mut worker = TcpStream::connect(&tcp_info.address).await.unwrap();
+        let handshake = CallHomeHandshake {
+            subject: tcp_info.subject,
+            stream_type: StreamType::Response,
+        };
+        let mut framed = FramedWrite::new(&mut worker, TwoPartCodec::default());
+        futures::SinkExt::send(
+            &mut framed,
+            TwoPartMessage::from_header(serde_json::to_vec(&handshake).unwrap().into()),
+        )
+        .await
+        .unwrap();
+
+        // Hold Tokio time still, so a slow runner cannot use up the server's
+        // cleanup deadline before the worker has read to the end.
+        time::pause();
+        context.stop_generating();
+        assert!(provider.await.unwrap().is_err());
+
+        // A paused clock does not advance while a blocking task is running.
+        let mut worker = worker.into_std().unwrap();
+        worker.set_nonblocking(false).unwrap();
+        worker
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let received = tokio::task::spawn_blocking(move || {
+            // Read late, as a busy worker would, so that a reset has time to arrive.
+            std::thread::sleep(Duration::from_millis(100));
+            let mut received = Vec::new();
+            std::io::Read::read_to_end(&mut worker, &mut received).map(|_| received)
+        })
+        .await
+        .unwrap()
+        .expect("no reset");
+
+        let mut frames = FramedRead::new(received.as_slice(), TwoPartCodec::default());
+        let stop = frames
+            .next()
+            .await
+            .expect("control frame")
+            .expect("valid frame");
+        assert_eq!(
+            serde_json::from_slice::<ControlMessage>(stop.header().unwrap()).unwrap(),
+            ControlMessage::Stop
+        );
+        assert!(frames.next().await.is_none(), "expected a single frame");
     }
 
     #[tokio::test]
