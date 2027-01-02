@@ -1028,7 +1028,7 @@ func TestLPXDeadlineEditsPreserveOnlyExpiredCycles(t *testing.T) {
 					req.Status = newTestPipelineRequest(child, pcs, req.Name, started, lpxv1alpha1.RequestPhaseBound).Status
 					require.NoError(t, r.Update(ctx, req))
 				}
-				r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/refresh"}}
+				r.modelRegistry = &fakeModelDownloadRegistry{distinct: true, ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/refresh"}}
 			}
 			target.Scheduling.AttemptDeadlineSeconds = new(int64(300))
 			updateTestDGD(t, r, child, dgd)
@@ -1964,7 +1964,7 @@ func TestLPXInvalidReplacementPreservesExistingWorkload(t *testing.T) {
 	agent := draft.ComponentRole(v1beta1.ComponentRoleLPXAgent)
 	mounts := agent.PodTemplate.Spec.Containers[0].VolumeMounts
 	agent.PodTemplate.Spec.Containers[0].VolumeMounts = nil
-	replacementWorkloads, failures := lpx.ResolveWorkloadGroups(ctx, fake.NewClientBuilder().Build(), dgd, dynamo.PCSNameForLPX(child), registry)
+	replacementWorkloads, _, failures := lpx.ResolveWorkloadGroups(ctx, fake.NewClientBuilder().Build(), dgd, dynamo.PCSNameForLPX(child), registry)
 	require.Empty(t, failures)
 	require.NotEqual(t, selected.workload.Digest(), replacementWorkloads[0].Digest())
 	updateTestDGD(t, r, child, dgd)
@@ -3915,11 +3915,11 @@ func TestLPXTargetPositionDuringDraftOutage(t *testing.T) {
 		require.NoError(t, r.Update(ctx, target))
 		dgd.GetComponentByName("draft").LPX.BuildID = "draft-weights"
 		updateTestDGD(t, r, child, dgd)
-		cold := &fakeModelDownloadRegistry{ModelRegistry: &snapshotFailureRegistry{ModelRegistry: registry, id: "draft-weights", err: errors.New("offline")}, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/draft"}}
+		cold := &fakeModelDownloadRegistry{distinct: true, ModelRegistry: &snapshotFailureRegistry{ModelRegistry: registry, id: "draft-weights", err: errors.New("offline")}, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/draft"}}
 		r.modelRegistry = cold
 		reconcileAndReload(t, r, child)
 		require.Contains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, "cannot support")
-		dgd.GetComponentByName("lpx").LPX.BuildID = "draft-weights"
+		dgd.GetComponentByName("lpx").LPX.BuildID = "./draft-weights"
 		updateTestDGD(t, r, child, dgd)
 		cold.order = nil
 		reconcileAndReload(t, r, child)
@@ -3960,7 +3960,7 @@ func TestLPXServingRoleChangesDuringDownload(t *testing.T) {
 	target := getTestPipelineRequest(t, ctx, r, child.Namespace, selected.requests[2].Name)
 	target.Status = newTestPipelineRequest(child, pcs, target.Name, time.Now(), lpxv1alpha1.RequestPhaseUnsupported).Status
 	require.NoError(t, r.Update(ctx, target))
-	cold := &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/build"}}
+	cold := &fakeModelDownloadRegistry{distinct: true, ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/build"}}
 	r.modelRegistry = cold
 	edited := dgd.DeepCopy()
 	edited.GetComponentByName("draft").Replicas = new(int32(1))
@@ -4055,7 +4055,12 @@ func TestLPXServingRoleChangesDuringDownload(t *testing.T) {
 	require.True(t, apierrors.IsNotFound(r.Get(ctx, client.ObjectKeyFromObject(released), released)))
 	updateTestDGD(t, r, child, split)
 	cold.ModelRegistry = registry
-	cold.ready = map[string]bool{cold.buildURL.String(): true}
+	cold.ready = map[string]bool{}
+	for _, component := range split.Spec.Components {
+		u, err := cold.BuildURL(component.LPX.BuildID)
+		require.NoError(t, err)
+		cold.ready[u.String()] = true
+	}
 	processDownloads(t, r.downloads)
 	reconcileAndReload(t, r, child)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
@@ -4080,7 +4085,7 @@ func TestLPXPromotedDraftReusesGroupName(t *testing.T) {
 	promoted.LPX.Experimental = &v1beta1.LPXExperimentalSpec{LocalPartitions: &v1beta1.LPXLocalPartitions{Mode: v1beta1.LPXLocalPartitionsModeAll}}
 	*dgd.GetComponentByName("lpx") = *promoted
 	dgd.GetComponentByName("a").LPX.BuildID = "unavailable"
-	r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: &snapshotFailureRegistry{ModelRegistry: builds, id: "unavailable", err: errors.New("unavailable")}, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/build"}}
+	r.modelRegistry = &fakeModelDownloadRegistry{distinct: true, ModelRegistry: &snapshotFailureRegistry{ModelRegistry: builds, id: "unavailable", err: errors.New("unavailable")}, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/build"}}
 	updateTestDGD(t, r, child, dgd)
 	reconcileAndReload(t, r, child)
 	require.Equal(t, v1beta1.ComponentKindPodClique, child.Status.Components["lpx"].ComponentKind)
@@ -4466,7 +4471,7 @@ func resolveLPXTestWorkload(t *testing.T, reconciler *graphReconciler, ctx conte
 	deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment,
 ) *lpxTestWorkload {
 	t.Helper()
-	workloads, failures := lpx.ResolveWorkloadGroups(ctx, fake.NewClientBuilder().Build(), dgd, dynamo.PCSNameForLPX(deployment), reconciler.modelRegistry)
+	workloads, _, failures := lpx.ResolveWorkloadGroups(ctx, fake.NewClientBuilder().Build(), dgd, dynamo.PCSNameForLPX(deployment), reconciler.modelRegistry)
 	require.Empty(t, failures)
 	require.Len(t, workloads, 1)
 	workload := workloads[0]

@@ -49,8 +49,8 @@ func (e *BuildSnapshotError) Error() string { return e.Err.Error() }
 func (e *BuildSnapshotError) Unwrap() error { return e.Err }
 
 // ResolveWorkloadGroups returns independent observations even if another group
-// fails. Only a complete result can be used to render the PodCliqueSet.
-func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynamov1beta1.DynamoGraphDeployment, pcsName string, registry ModelRegistry) ([]*Workload, []error) {
+// fails. Checkpoint pins survive later configuration errors. Only a complete result can be used to render the PodCliqueSet.
+func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynamov1beta1.DynamoGraphDeployment, pcsName string, registry ModelRegistry) ([]*Workload, map[string]*Checkpoint, []error) {
 	// A component that serves no endpoint is the draft of the one serving component. With no serving
 	// component, it owns its workload.
 	components := Components(dgd)
@@ -61,7 +61,7 @@ func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynam
 		}
 	}
 	if serving != 0 && serving != len(components) && (len(components) != 2 || serving != 1) {
-		return nil, []error{fmt.Errorf(
+		return nil, nil, []error{fmt.Errorf(
 			"%w: %d of %d LPX components serve an endpoint; a component with no conductor role and no agent %q sidecar requires exactly one serving component as its target, or none",
 			ErrUnsupportedRuntime, serving, len(components), commonconsts.RuntimeContainerName,
 		)}
@@ -73,18 +73,23 @@ func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynam
 	}
 	snapshots := make(map[string]snapshotResult)
 	acquire := func(id string) (*Build, error) {
-		result, ok := snapshots[id]
+		key := id
+		if u, err := registry.BuildURL(id); err == nil {
+			key = u.String()
+		}
+		result, ok := snapshots[key]
 		if !ok {
 			result.build, result.err = registry.AcquireBuild(ctx, id)
-			snapshots[id] = result
+			snapshots[key] = result
 		}
 		return result.build, result.err
 	}
 	var failures []error
+	checkpoints := make(map[string]*Checkpoint)
 	groups := ComponentGroups(dgd)
 	workloads := make([]*Workload, 0, len(groups))
 	for _, name := range slices.Sorted(maps.Keys(groups)) {
-		workload, errs := resolveWorkload(ctx, reader, dgd, groups[name], acquire, pcsName, len(groups) > 1)
+		workload, errs := resolveWorkload(ctx, reader, dgd, groups[name], acquire, checkpoints, pcsName, len(groups) > 1)
 		failures = append(failures, errs...)
 		if workload == nil {
 			continue
@@ -93,17 +98,17 @@ func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynam
 		// Finalized names must be unique among all workloads in the same PCS.
 		for _, previous := range workloads {
 			if previous.ScalingGroup() == workload.ScalingGroup() || previous.ResourcePrefix() == workload.ResourcePrefix() {
-				return nil, []error{fmt.Errorf("LPX components %q and %q resolve to conflicting resource names; rename one component", previous.ServingComponentName(), name)}
+				return nil, nil, []error{fmt.Errorf("LPX components %q and %q resolve to conflicting resource names; rename one component", previous.ServingComponentName(), name)}
 			}
 		}
 		workloads = append(workloads, workload)
 	}
-	return workloads, failures
+	return workloads, checkpoints, failures
 }
 
 // resolveWorkload projects one admitted component group against immutable builds
 // and names it in its PodCliqueSet.
-// reader, dgd and registry must be non-nil. componentNames must contain exactly the members
+// reader, dgd and acquire must be non-nil. componentNames must contain exactly the members
 // of one ComponentGroups entry from the admitted dgd, in any order.
 // shared reports that the dgd has other component groups in the same PCS.
 // Inputs are read without mutation.
@@ -113,6 +118,7 @@ func resolveWorkload(
 	dgd *dynamov1beta1.DynamoGraphDeployment,
 	componentNames []string,
 	acquire func(string) (*Build, error),
+	checkpoints map[string]*Checkpoint,
 	pcsName string,
 	shared bool,
 ) (*Workload, []error) {
@@ -161,6 +167,9 @@ func resolveWorkload(
 			}
 		}
 
+		if pipeline == PipelineHybrid && snapshot.checkpoint != nil {
+			checkpoints[configuredModel] = snapshot.checkpoint
+		}
 		if err := validateWorkloadConductor(ctx, reader, dgd.Namespace, stage, pipeline, snapshot.hasCUDAPartitions); err != nil {
 			failures = append(failures, err)
 			continue
@@ -185,7 +194,6 @@ func resolveWorkload(
 		// Component geometry fixes the Agent count independently of draft fanout.
 		if count := stage.ComponentRole(dynamov1beta1.ComponentRoleLPXAgent).Replicas; count != nil && int(*count) != projected[0].agentReplicas {
 			failures = append(failures, fmt.Errorf("component %q agent replicas %d must match the compiled count %d", configuredModel, *count, projected[0].agentReplicas))
-			continue
 		}
 		projections = append(projections, projected...)
 	}
@@ -207,7 +215,7 @@ func resolveWorkload(
 	if len(failures) > 0 {
 		// A readable target keeps its Agent position even when the draft manifest is unavailable.
 		workload.serving = serving.ComponentName
-		if projections[0].stage == workload.serving {
+		if len(projections) < len(components) && projections[0].stage == workload.serving {
 			workload.agentOffset = int(ptr.Deref(components[0].Replicas, 1))
 		}
 	}

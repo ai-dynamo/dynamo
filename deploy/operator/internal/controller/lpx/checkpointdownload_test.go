@@ -196,11 +196,20 @@ func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
 			dgd.Spec.Components[0].LPX.BuildID = filepath.Join(root, "second")
 			sibling := dgd.Spec.Components[0].DeepCopy()
 			sibling.ComponentName = "a"
-			sibling.LPX.BuildID = "relative-without-registry"
+			sibling.LPX.BuildID = modelDownloadTestBuildID
 			dgd.Spec.Components = append(dgd.Spec.Components, *sibling)
+			resolved, waiting, err := r.prepareWorkloads(t.Context(), child, dgd, false)
+			require.NoError(t, err)
+			require.Nil(t, resolved)
+			require.True(t, waiting.waiting)
+			require.Same(t, pin, r.downloads.jobs[checkpointTestKey])
+			dgd.Spec.Components[1].LPX.BuildID = "relative-without-registry"
+			dgd.Spec.Components[0].LPX.BuildID = filepath.Join(root, "first")
+			dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXAgent).Replicas = new(int32(50))
 			_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
 			require.Error(t, err)
 			require.Same(t, pin, r.downloads.jobs[checkpointTestKey])
+			dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXAgent).Replicas = nil
 			dgd.Spec.Components[1].LPX.BuildID = filepath.Join(root, "unreadable")
 			for _, name := range []string{"a", "z"} {
 				dgd.Spec.Components[1].ComponentName = name

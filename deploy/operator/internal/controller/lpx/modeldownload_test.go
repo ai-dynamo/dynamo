@@ -127,6 +127,7 @@ type fakeModelDownloadRegistry struct {
 
 	beforeAcquire func()
 	buildURL      *url.URL
+	distinct      bool
 	order         []string
 }
 
@@ -139,6 +140,9 @@ func (r *fakeModelDownloadRegistry) AcquireBuild(ctx context.Context, id string)
 }
 
 func (r *fakeModelDownloadRegistry) BuildURL(id string) (*url.URL, error) {
+	if r.buildURL != nil && r.distinct {
+		return r.buildURL.JoinPath(id), nil
+	}
 	if r.buildURL != nil {
 		return r.buildURL, nil
 	}

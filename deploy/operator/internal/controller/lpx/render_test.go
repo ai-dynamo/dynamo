@@ -541,7 +541,7 @@ func TestLPXRenderingChecksFinalPodCliqueSetSize(t *testing.T) {
 	dgd := &v1beta1.DynamoGraphDeployment{}
 	require.NoError(t, yaml.Unmarshal(payload, dgd))
 	dgd.Annotations = map[string]string{"kai.scheduler/padding": ""}
-	workloads, failures := lpx.ResolveWorkloadGroups(t.Context(), newLPXGPUClient(t), dgd, dynamo.PCSNameForLPX(newLPXRenderDeployment(t, dgd)), newTestDataModelRegistry(t, t.TempDir()))
+	workloads, _, failures := lpx.ResolveWorkloadGroups(t.Context(), newLPXGPUClient(t), dgd, dynamo.PCSNameForLPX(newLPXRenderDeployment(t, dgd)), newTestDataModelRegistry(t, t.TempDir()))
 	require.Empty(t, failures)
 	config := &configv1alpha1.OperatorConfiguration{}
 	runtimeConfig := &commoncontroller.RuntimeConfig{}
@@ -603,7 +603,7 @@ func TestLPXRenderingPreservesCyborgOverrides(t *testing.T) {
 	leader.Spec.Volumes = append(leader.Spec.Volumes, authoredConfig)
 
 	t.Log("Render the complete LPX workload with ordinary pod spec overrides")
-	workloads, failures := lpx.ResolveWorkloadGroups(t.Context(), newLPXGPUClient(t), dgd, dynamo.PCSNameForLPX(newLPXRenderDeployment(t, dgd)), newTestDataModelRegistry(t, t.TempDir()))
+	workloads, _, failures := lpx.ResolveWorkloadGroups(t.Context(), newLPXGPUClient(t), dgd, dynamo.PCSNameForLPX(newLPXRenderDeployment(t, dgd)), newTestDataModelRegistry(t, t.TempDir()))
 	require.Empty(t, failures)
 	require.Len(t, workloads, 1)
 	selected := workloads[0]
@@ -1419,6 +1419,6 @@ func TestLPXCyborgPlacementRejectsNamespaceRestrictedMode(t *testing.T) {
 }
 
 func (r *graphReconciler) resolveWorkloads(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment) ([]*lpx.Workload, error) {
-	workloads, failures := lpx.ResolveWorkloadGroups(ctx, r.Client, dgd, dynamo.PCSNameForLPX(deployment), r.workloadRegistry(deployment))
+	workloads, _, failures := lpx.ResolveWorkloadGroups(ctx, r.Client, dgd, dynamo.PCSNameForLPX(deployment), r.workloadRegistry(deployment))
 	return workloads, errors.Join(failures...)
 }

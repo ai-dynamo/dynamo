@@ -332,16 +332,18 @@ func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1al
 	for _, key := range byComponent {
 		progress.selected[key] = false
 	}
-	confirmed, _, oldest := checkDownloads(r.downloads, dgd, &progress, builds, func(build url.URL) string { return build.String() }, r.modelRegistry.EnsureDownloaded)
+	confirmed, pendingBuilds, oldest := checkDownloads(r.downloads, dgd, &progress, builds, func(build url.URL) string { return build.String() }, r.modelRegistry.EnsureDownloaded)
 
 	owner := client.ObjectKeyFromObject(dgd)
 	// A manifest read can block. Stop obsolete builds now, but keep pins until discovery ends.
+	hadPins := false
 	progress.checkpointSources = make(map[string][]string)
 	r.downloads.releaseExcept(owner, func(key string, ref downloadOwner) bool {
 		if ref.dgd.UID != dgd.UID {
 			return false
 		}
 		if len(ref.checkpointSources) > 0 {
+			hadPins = true
 			for _, source := range ref.checkpointSources {
 				if _, selected := progress.selected[source]; selected {
 					progress.checkpointSources[key] = append(progress.checkpointSources[key], source)
@@ -365,17 +367,31 @@ func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1al
 	if len(builds) > 0 {
 		deployment.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: confirmed, LastCheckedAt: oldest}
 	}
-	if err == nil && progress.waiting && !existing {
-		setReadyCondition(deployment, v1beta1.DGDStatePending, modelDownloadPendingMessage)
-		return nil, progress, nil
+	initialWait := !existing && (progress.waiting || err != nil)
+	if initialWait {
+		if err == nil {
+			setReadyCondition(deployment, v1beta1.DGDStatePending, modelDownloadPendingMessage)
+		}
+		if !hadPins {
+			return nil, progress, err
+		}
+		// A ready successor can share an old checkpoint while another build is cold.
+		dgd = dgd.DeepCopy()
+		dgd.Spec.Components = slices.DeleteFunc(dgd.Spec.Components, func(c v1beta1.DynamoComponentDeploymentSharedSpec) bool {
+			key := byComponent[c.ComponentName]
+			return key == "" || slices.Contains(pendingBuilds, key)
+		})
 	}
-	workloads, failures := lpx.ResolveWorkloadGroups(ctx, r.Client, dgd, dynamo.PCSNameForLPX(deployment), r.workloadRegistry(deployment))
-	progress.incomplete = err != nil || len(failures) > 0
+	workloads, pins, failures := lpx.ResolveWorkloadGroups(ctx, r.Client, dgd, dynamo.PCSNameForLPX(deployment), r.workloadRegistry(deployment))
+	progress.incomplete = initialWait || err != nil || len(failures) > 0
 	if !progress.incomplete {
 		clear(progress.checkpointSources)
 	}
-	checkpoints := workloadCheckpoints(byComponent, workloads, progress.checkpointSources)
+	checkpoints := workloadCheckpoints(byComponent, pins, progress.checkpointSources)
 	confirmed, pending, oldest := checkDownloads(r.downloads, dgd, &progress, checkpoints, (*lpx.Checkpoint).Key, r.modelRegistry.EnsureCheckpointDownloaded)
+	if initialWait {
+		return nil, progress, err
+	}
 	if progress.incomplete {
 		var unavailable error
 		invalid := err
