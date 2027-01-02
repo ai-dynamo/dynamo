@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+import functools
 import logging
 import os
 import time
@@ -29,7 +30,7 @@ from dynamo.common.multimodal.image_loader import (
     scope_image_cache_key,
 )
 from dynamo.common.multimodal.media_descriptor import decoded_content_hash_key
-from dynamo.common.multimodal.vllm_image import vllm_rgb
+from dynamo.common.multimodal.vllm_image import vllm_image_background, vllm_rgb
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.time_section import time_and_log_code_section
 from dynamo.runtime import DistributedRuntime
@@ -157,11 +158,20 @@ class EncodeWorkerHandler:
 
         self._enable_frontend_decoding = enable_frontend_decoding
         self._decoded_content_hash_warning_emitted = False
+        # Requests reach this worker without media_io_kwargs, so its own
+        # --media-io-kwargs image options set the colour for every image.
+        image_kwargs = (getattr(engine_args, "media_io_kwargs", None) or {}).get(
+            "image", {}
+        )
+        try:
+            background = vllm_image_background(image_kwargs)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"--media-io-kwargs['image']: {exc}") from exc
         # No cache_size: ImageLoader's default reads DYN_MM_IMAGE_CACHE_SIZE,
         # so passing one here would ignore the operator's setting.
         self.image_loader = ImageLoader(
             enable_frontend_decoding=enable_frontend_decoding,
-            to_rgb=vllm_rgb,
+            to_rgb=functools.partial(vllm_rgb, background=background),
         )
         self.image_processor = _load_image_processor(self.engine_args)
         self.vision_model = load_vision_model(
