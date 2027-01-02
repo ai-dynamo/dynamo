@@ -1,0 +1,93 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: lightning-gb300-download
+spec:
+  backoffLimit: 3
+  completions: 1
+  parallelism: 1
+  activeDeadlineSeconds: 3600
+  template:
+    metadata:
+      labels:
+        app: lightning-gb300-download
+    spec:
+      restartPolicy: Never
+      nodeSelector:
+        kubernetes.io/arch: arm64
+        nvidia.com/gpu.product: NVIDIA-GB300
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+        - key: kubernetes.io/arch
+          operator: Equal
+          value: arm64
+          effect: NoSchedule
+      containers:
+        - name: lightning-gb300-download
+          image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+          command: ["python3", "-c"]
+          env:
+            - name: HF_HOME
+              value: /model-cache
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token-secret
+                  key: HF_TOKEN
+                  optional: true
+          args:
+            - |
+              import fcntl
+              import os
+              from pathlib import Path
+
+              from huggingface_hub import snapshot_download
+
+              checkpoints = {
+                  "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16": "a9904d24bcc1d289a1950fa9d2b978c47cf903b9",
+                  "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4-DSpark": "6d127b50ecd98562cea85d0087680b7d86091fb0",
+              }
+              cache = Path(os.environ["HF_HOME"])
+              with (cache / ".lightning-download.lock").open("a") as lock:
+                  fcntl.flock(lock, fcntl.LOCK_EX)
+                  # Check both offline refs before reserving the cache for GB300.
+                  refs = {}
+                  for model, revision in checkpoints.items():
+                      ref = cache / "hub" / ("models--" + model.replace("/", "--")) / "refs" / "main"
+                      if ref.exists() and ref.read_text().strip() != revision:
+                          raise RuntimeError(f"{model} already uses another revision. Use a separate PVC.")
+                      refs[model] = ref
+
+                  (cache / ".lightning-gb300").touch(exist_ok=True)
+                  for model, revision in checkpoints.items():
+                      snapshot = Path(snapshot_download(repo_id=model, revision=revision))
+                      ref = refs[model]
+                      ref.parent.mkdir(exist_ok=True)
+                      if not ref.exists():
+                          ref.write_text(revision)
+                      assert Path(snapshot_download(repo_id=model, local_files_only=True)) == snapshot
+                      print(f"Cached {model} at {revision}", flush=True)
+          volumeMounts:
+            - name: shared-model-cache
+              mountPath: /model-cache
+      volumes:
+        - name: shared-model-cache
+          persistentVolumeClaim:
+            claimName: shared-model-cache

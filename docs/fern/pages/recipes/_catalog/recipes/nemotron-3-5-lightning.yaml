@@ -444,6 +444,52 @@ targets:
     available: true
     summary: 2289.75 output tok/s/GPU, 127.21 tok/s/user, TTFT p50 228.77ms @ concurrency 18
 
+- id: vllm-agg-gb300-dspark-bf16
+  recommended: true
+  precision: BF16
+  hardware:
+    gpu: GB300
+    count: 1
+  runtime:
+    framework: vLLM
+  topology: aggregated
+  techniques:
+  - speculative-decoding
+  - dspark
+  - bf16
+  workload:
+    type: agentic
+    traffic: 64K/400 Mooncake-format agentic trace, 90% KV reuse
+    sla: TTFT p50 < 5000ms and >= 50 tok/s/user
+  deploy:
+    asset: recipes/nemotron-3.5-lightning/vllm/agg-gb300-dspark-bf16/deploy.yaml
+  expected_performance:
+    available: true
+    summary: 9394.15 output tok/s/GPU, 51.64 tok/s/user p50, TTFT p50 160.06ms @ concurrency 152 (standard acceptance, 3411 valid, 130 errors)
+
+- id: vllm-agg-gb300-mtp-bf16
+  recommended: true
+  precision: BF16
+  hardware:
+    gpu: GB300
+    count: 1
+  runtime:
+    framework: vLLM
+  topology: aggregated
+  techniques:
+  - speculative-decoding
+  - mtp
+  - bf16
+  workload:
+    type: agentic
+    traffic: 64K/400 Mooncake-format agentic trace, 90% KV reuse
+    sla: TTFT p50 < 5000ms and >= 50 tok/s/user
+  deploy:
+    asset: recipes/nemotron-3.5-lightning/vllm/agg-gb300-mtp-bf16/deploy.yaml
+  expected_performance:
+    available: true
+    summary: 10460.65 output tok/s/GPU, 50.50 tok/s/user p50, TTFT p50 171.87ms @ concurrency 208 (standard acceptance, 3411 valid, 130 errors)
+
 - id: vllm-disagg-b200-dspark-bf16
   recommended: true
   precision: BF16
@@ -604,6 +650,52 @@ targets:
   expected_performance:
     available: true
     summary: 3556.40 output tok/s/GPU, 197.58 tok/s/user, TTFT p50 231.34ms @ concurrency 18; experimental trace result
+
+- id: trtllm-agg-gb300-bf16
+  recommended: true
+  precision: BF16
+  hardware:
+    gpu: GB300
+    count: 1
+  runtime:
+    framework: TensorRT-LLM
+  topology: aggregated
+  techniques:
+  - tensorrt-llm
+  - bf16
+  workload:
+    type: agentic
+    traffic: 64K/400 Mooncake-format agentic trace, 90% KV reuse
+    sla: TTFT p50 < 5000ms and >= 50 tok/s/user
+  deploy:
+    asset: recipes/nemotron-3.5-lightning/trtllm/agg-gb300-bf16/deploy.yaml
+  expected_performance:
+    available: true
+    summary: 3054.54 output tok/s/GPU, 50.44 tok/s/user p50, TTFT p50 222.00ms @ concurrency 64 (experimental, 3411 valid, 130 errors)
+
+- id: trtllm-agg-gb300-mtp-bf16
+  recommended: true
+  precision: BF16
+  hardware:
+    gpu: GB300
+    count: 1
+  runtime:
+    framework: TensorRT-LLM
+  topology: aggregated
+  techniques:
+  - tensorrt-llm
+  - speculative-decoding
+  - mtp
+  - bf16
+  workload:
+    type: agentic
+    traffic: 64K/400 Mooncake-format agentic trace, 90% KV reuse
+    sla: TTFT p50 < 5000ms and >= 50 tok/s/user
+  deploy:
+    asset: recipes/nemotron-3.5-lightning/trtllm/agg-gb300-mtp-bf16/deploy.yaml
+  expected_performance:
+    available: true
+    summary: 4782.67 output tok/s/GPU, 73.67 tok/s/user p50, TTFT p50 252.69ms @ concurrency 64 (experimental, 3411 valid, 130 errors)
 
 related_benchmarks: []
 maintainer: null
