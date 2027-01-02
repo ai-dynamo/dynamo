@@ -7,9 +7,11 @@ package lpx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"sort"
+	"strings"
 	"time"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
@@ -49,40 +51,29 @@ func newLPXModelRegistry(config *configv1alpha1.OperatorConfiguration) (lpx.Mode
 }
 
 type downloadProgress struct {
-	keys              map[string]bool
+	invalidGroups     map[string]bool
+	selected          map[string]bool // The value is true while the job can retry.
 	checkpointSources map[string][]string
-	cold              bool
+	incomplete        bool
+	expires           time.Time
 	waiting           bool
 	retry             bool
-}
-
-// A manifest outage leaves the checkpoint set incomplete. Each unchanged
-// immutable build still owns its previously discovered checkpoint.
-func (p downloadProgress) retains(key string, ref downloadOwner) bool {
-	if p.keys[key] {
-		return true
-	}
-	if p.checkpointSources == nil {
-		for _, source := range ref.checkpointSources {
-			if p.keys[source] {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func checkDownloads[T any](q *downloadQueue, owner *v1beta1.DynamoGraphDeployment, progress *downloadProgress, items []T, key func(T) string, run func(context.Context, T) (bool, error)) (confirmed, pending []string, oldest *metav1.Time) {
 	for _, item := range items {
 		k := key(item)
-		progress.keys[k] = true
+		progress.selected[k] = false
 		completed, exhausted := q.ensure(owner, k, func(ctx context.Context) (bool, error) { return run(ctx, item) }, progress.checkpointSources[k]...)
 		if time.Since(completed) >= modelDownloadRefreshInterval {
 			pending = append(pending, k)
-			progress.cold = progress.cold || completed.IsZero()
+			progress.selected[k] = !exhausted
 			progress.waiting = true
 			progress.retry = progress.retry || !exhausted
 			continue
+		}
+		if expires := completed.Add(modelDownloadRefreshInterval); progress.expires.IsZero() || expires.Before(progress.expires) {
+			progress.expires = expires
 		}
 		confirmed = append(confirmed, k)
 		if oldest == nil || completed.Before(oldest.Time) {
@@ -93,6 +84,7 @@ func checkDownloads[T any](q *downloadQueue, owner *v1beta1.DynamoGraphDeploymen
 }
 
 func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistry) ([]url.URL, map[string]string, error) {
+	var errs []error
 	byComponent := make(map[string]string)
 	buildsByKey := make(map[string]url.URL)
 
@@ -105,7 +97,8 @@ func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistr
 		// Each LPX component owns one build, including an agent-only draft.
 		buildURL, err := registry.BuildURL(config.BuildID)
 		if err != nil {
-			return nil, nil, fmt.Errorf("resolve LPX build URL %q: %w", config.BuildID, err)
+			errs = append(errs, fmt.Errorf("resolve LPX build URL %q: %w", config.BuildID, err))
+			continue
 		}
 
 		byComponent[component.ComponentName] = buildURL.String()
@@ -122,5 +115,18 @@ func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistr
 		return builds[i].String() < builds[j].String()
 	})
 
-	return builds, byComponent, nil
+	return builds, byComponent, errors.Join(errs...)
+}
+
+func (p *downloadProgress) checkExpiry() {
+	if !p.waiting && !p.expires.IsZero() && !time.Now().Before(p.expires) {
+		p.waiting, p.retry = true, true
+	}
+}
+
+func checkpointMessage(pending []string) string {
+	if len(pending) == 0 {
+		return ""
+	}
+	return checkpointDownloadPendingMessage + ": " + strings.Join(pending, ", ")
 }

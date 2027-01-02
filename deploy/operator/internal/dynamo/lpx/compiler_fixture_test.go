@@ -32,7 +32,7 @@ const (
 type staticModelRegistry map[string]*Build
 
 func (staticModelRegistry) BuildURL(id string) (*url.URL, error) {
-	return nil, fmt.Errorf("unexpected build URL lookup for %q", id)
+	return &url.URL{Scheme: BuildSchemeFile, Path: "/" + id}, nil
 }
 func (staticModelRegistry) EnsureDownloaded(_ context.Context, buildURL url.URL) (bool, error) {
 	return false, fmt.Errorf("unexpected build download for %q", buildURL.String())

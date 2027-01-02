@@ -42,6 +42,50 @@ func TestLPXGraphDeploymentPredicate(t *testing.T) {
 	statusOnly.Status.ObservedGeneration = 1
 	require.False(t, filter.Update(event.UpdateEvent{ObjectOld: deployment, ObjectNew: statusOnly}))
 
+	deployment.Status.Components = map[string]v1alpha1.LPXComponentStatus{"lpx": {}}
+	for _, count := range []int32{2, 1, 2} {
+		next := deployment.DeepCopy()
+		component := next.Status.Components["lpx"]
+		component.AvailableReplicas = new(count)
+		next.Status.Components["lpx"] = component
+		require.True(t, filter.Update(event.UpdateEvent{ObjectOld: deployment, ObjectNew: next}))
+		require.False(t, filter.Update(event.UpdateEvent{ObjectOld: next, ObjectNew: next.DeepCopy()}))
+		deployment = next
+	}
+	for _, component := range []bool{false, true} {
+		next := deployment.DeepCopy()
+		setReadyCondition(next, v1beta1.DGDStateFailed, "claim failure")
+		if component {
+			status := next.Status.Components["lpx"]
+			status.Conditions = next.Status.Conditions
+			next.Status.Components["lpx"] = status
+			next.Status.Conditions = nil
+		}
+		require.True(t, filter.Update(event.UpdateEvent{ObjectOld: deployment, ObjectNew: next}))
+		require.True(t, filter.Update(event.UpdateEvent{ObjectOld: next, ObjectNew: deployment}))
+	}
+	before := deployment.DeepCopy()
+	setReadyCondition(before, v1beta1.DGDStatePending, "waiting")
+	for _, state := range []v1beta1.DGDState{v1beta1.DGDStatePending, v1beta1.DGDStateFailed} {
+		after := before.DeepCopy()
+		setReadyCondition(after, state, "changed")
+		require.True(t, filter.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after}))
+		require.True(t, filter.Update(event.UpdateEvent{ObjectOld: after, ObjectNew: before}))
+		require.False(t, filter.Update(event.UpdateEvent{ObjectOld: after, ObjectNew: after.DeepCopy()}))
+	}
+	after := before.DeepCopy()
+	setScalingDeferredCondition(after, true)
+	require.True(t, filter.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after}))
+	before = deployment.DeepCopy()
+	setReadyCondition(before, v1beta1.DGDStateFailed, "graph failure")
+	row := before.Status.Components["lpx"]
+	row.Conditions = []metav1.Condition{readyCondition(before.Generation, v1beta1.DGDStatePending, "waiting")}
+	before.Status.Components["lpx"] = row
+	after = before.DeepCopy()
+	after.Status.Components["lpx"].Conditions[0].Message = "another wait"
+	require.True(t, filter.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after}))
+	require.True(t, filter.Update(event.UpdateEvent{ObjectOld: after, ObjectNew: before}))
+	require.False(t, filter.Update(event.UpdateEvent{ObjectOld: after, ObjectNew: after.DeepCopy()}))
 	t.Log("Wake when the controller owner identity changes without advancing generation")
 	ownerChanged := deployment.DeepCopy()
 	ownerChanged.OwnerReferences[0].UID = "replacement-source-uid"
@@ -220,6 +264,9 @@ func TestDGDPredicate(t *testing.T) {
 	selectedRestart := restart.DeepCopy()
 	restart.Generation++
 	selectedRestart.Status.Restart = &v1beta1.RestartStatus{ObservedID: "restart", Phase: v1beta1.RestartPhaseRestarting, InProgress: []string{"lpx"}}
+	reselected := selectedRestart.DeepCopy()
+	reselected.Status.Conditions = []metav1.Condition{{Type: "LPXRestartSelected", Status: metav1.ConditionTrue, ObservedGeneration: 9}}
+	require.True(t, filter.Update(event.UpdateEvent{ObjectOld: selectedRestart, ObjectNew: reselected}))
 	replacement := dgd.DeepCopy()
 	replacement.UID = "replacement"
 	labels := dgd.DeepCopy()

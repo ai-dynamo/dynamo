@@ -1678,6 +1678,22 @@ func (in *LPXGraphDeploymentStatus) DeepCopyInto(out *LPXGraphDeploymentStatus) 
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}
 	}
+	if in.FailedSchedulingStarts != nil {
+		in, out := &in.FailedSchedulingStarts, &out.FailedSchedulingStarts
+		*out = make(map[string][]int64, len(*in))
+		for key, val := range *in {
+			var outVal []int64
+			if val == nil {
+				(*out)[key] = nil
+			} else {
+				inVal := (*in)[key]
+				in, out := &inVal, &outVal
+				*out = make([]int64, len(*in))
+				copy(*out, *in)
+			}
+			(*out)[key] = outVal
+		}
+	}
 	if in.Components != nil {
 		in, out := &in.Components, &out.Components
 		*out = make(map[string]LPXComponentStatus, len(*in))

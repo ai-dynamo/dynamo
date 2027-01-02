@@ -6,6 +6,8 @@
 package lpx
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -260,6 +262,10 @@ func TestResolveWorkloadDerivesRuntimeShapeFromExecutionDevices(t *testing.T) {
 			if test.claimObject == "missing" && test.wantErr != "" {
 				t.Log("Preserve lookup failures for retries and resolve again after the missing object appears")
 				require.True(t, apierrors.IsNotFound(err))
+				partial, _, failures := ResolveWorkloadGroups(t.Context(), reader, candidate, "test-pcs", source)
+				require.NotEmpty(t, failures)
+				require.Len(t, partial, 1)
+				require.Len(t, partial[0].ModelProjections(), 1)
 				if test.template {
 					claimTemplate.ObjectMeta = metav1.ObjectMeta{Name: "missing", Namespace: dgd.Namespace}
 					require.NoError(t, reader.Create(t.Context(), claimTemplate))
@@ -609,6 +615,16 @@ func TestResolveWorkloadIsolatesComponentGroups(t *testing.T) {
 	dgd.GetComponentByName("second").ComponentName = "a-559aead0"
 	_, err = ResolveWorkloads(t.Context(), reader, dgd, "pcs", registry)
 	require.EqualError(t, err, `LPX components "A" and "a-559aead0" resolve to conflicting resource names; rename one component`)
+	third := dgd.GetComponentByName("A").DeepCopy()
+	third.ComponentName = "z"
+	dgd.Spec.Components = append(dgd.Spec.Components, *third)
+	for range 2 {
+		slices.Reverse(dgd.Spec.Components)
+		partial, _, failures := ResolveWorkloadGroups(t.Context(), reader, dgd, "pcs", registry)
+		require.Len(t, failures, 1)
+		require.Len(t, partial, 1)
+		require.Equal(t, "z", partial[0].ServingComponentName())
+	}
 }
 
 func TestResolveWorkloadsPairsADraftOnlyWithOneTarget(t *testing.T) {
@@ -709,4 +725,9 @@ func TestResolveUnitsFormatPerWorkload(t *testing.T) {
 	require.Equal(t, before, dgd)
 	require.NoError(t, err)
 	require.Len(t, got.ModelProjections(), 2)
+}
+
+func ResolveWorkloads(ctx context.Context, reader client.Reader, dgd *v1beta1.DynamoGraphDeployment, pcsName string, registry ModelRegistry) ([]*Workload, error) {
+	workloads, _, failures := ResolveWorkloadGroups(ctx, reader, dgd, pcsName, registry)
+	return workloads, errors.Join(failures...)
 }

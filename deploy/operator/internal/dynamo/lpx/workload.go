@@ -17,11 +17,16 @@ import (
 )
 
 const (
+	CyborgPlacementLabel        = "lpx.nvidia.com/cyborg-placement"
+	CyborgPlacementPerFabricPod = "per-fabric-pod"
+
 	lpxScalingGroupTemplateName = "lpx"
 	conductorTemplateName       = "cond"
-	maxWorkloadReplicas         = 2496
 	minGroupNameLength          = 6
 )
+
+// MaxWorkloadReplicas bounds the replica count and the ordinal used in Pod hostnames.
+const MaxWorkloadReplicas = 2496
 
 // MaxPodCliqueSetNameLength preserves the established PCS identity budget.
 const MaxPodCliqueSetNameLength = commonconsts.MaxCombinedGroveResourceNameLength -
@@ -32,6 +37,8 @@ const MaxPodCliqueSetNameLength = commonconsts.MaxCombinedGroveResourceNameLengt
 // Its methods require a successfully resolved, non-nil workload with projections.
 type Workload struct {
 	modelProjections []*ModelProjection
+	serving          string
+	agentOffset      int
 	digest           WorkloadDigest
 	// group and rolePrefix are empty for the sole workload in a PCS, which keeps unscoped names.
 	group                string
@@ -68,7 +75,7 @@ func newWorkload(
 		scalingGroupTemplate, resourcePrefix = lpxScalingGroupTemplateName, pcsName
 	} else {
 		// The group name scopes the scaling group and, a second time, its longest role.
-		roleLength := len(agentRole(len(projections)-1, len(projections)))
+		roleLength := len(agentRole(len(projections)-1, projections[0].pipeline))
 		if projections[0].pipeline == PipelineHybrid {
 			roleLength = max(roleLength, len(conductorTemplateName))
 		}
@@ -93,7 +100,7 @@ func newWorkload(
 		return nil, err
 	}
 	w := &Workload{
-		modelProjections: projections, digest: digest, conductorReplicas: conductorReplicas,
+		serving: projections[len(projections)-1].stage, modelProjections: projections, digest: digest, conductorReplicas: conductorReplicas,
 		group: group, scalingGroupTemplate: scalingGroupTemplate, resourcePrefix: resourcePrefix, rolePrefix: rolePrefix,
 		scalingGroup: grovecommon.GeneratePodCliqueScalingGroupName(
 			grovecommon.ResourceNameReplica{Name: pcsName, Replica: 0}, scalingGroupTemplate,
@@ -101,7 +108,7 @@ func newWorkload(
 	}
 
 	// Bound the authored capacity, then each role's longest Pod name at any supported capacity.
-	if err := w.ValidateReplicas(scalingGroupReplicas); err != nil {
+	if err := ValidateReplicas(scalingGroupReplicas); err != nil {
 		return nil, err
 	}
 	if w.Pipeline() == PipelineHybrid {
@@ -185,9 +192,9 @@ func (w *Workload) ComponentNames() []string {
 	return names
 }
 
-// ServingComponentName returns the component that serves the endpoint, placed last by ResolveWorkloads.
+// ServingComponentName returns the component that serves the endpoint.
 func (w *Workload) ServingComponentName() string {
-	return w.modelProjections[len(w.modelProjections)-1].stage
+	return w.serving
 }
 
 // ValidateConductorReplicas checks an observed conductor clique's width, by the Cyborg rule, and its longest Pod hostname.
@@ -201,9 +208,9 @@ func (w *Workload) ValidateConductorReplicas(replicas int32) error {
 
 // ValidateReplicas bounds a scaling-group replica count.
 // Resolution has checked the Pod hostnames for every count in this range.
-func (w *Workload) ValidateReplicas(replicas int32) error {
-	if replicas < 0 || replicas > maxWorkloadReplicas {
-		return fmt.Errorf("LPX replica count must be between 0 and %d", maxWorkloadReplicas)
+func ValidateReplicas(replicas int32) error {
+	if replicas < 0 || replicas > MaxWorkloadReplicas {
+		return fmt.Errorf("LPX replica count must be between 0 and %d", MaxWorkloadReplicas)
 	}
 	return nil
 }
@@ -262,7 +269,7 @@ func (w *Workload) RequestSpec(model int, replica int32) lpxv1alpha1.LPUPipeline
 
 // agentTemplate returns the Agent template of one model. model indexes ModelProjections.
 func (w *Workload) agentTemplate(model int) string {
-	return w.rolePrefix + agentRole(model, len(w.modelProjections))
+	return w.rolePrefix + agentRole(model+w.agentOffset, w.Pipeline())
 }
 
 // cliqueName returns the materialized template name in one workload replica.
@@ -273,7 +280,7 @@ func (w *Workload) cliqueName(template string, replica int32) string {
 // validatePodHostname checks a role's last Pod name in the highest workload replica.
 // No supported replica count or lower Pod index gives a longer name.
 func (w *Workload) validatePodHostname(role, template string, replicas int) error {
-	hostname := fmt.Sprintf("%s-%d", w.cliqueName(template, maxWorkloadReplicas-1), replicas-1)
+	hostname := fmt.Sprintf("%s-%d", w.cliqueName(template, MaxWorkloadReplicas-1), replicas-1)
 	if problems := validation.IsDNS1123Label(hostname); len(problems) != 0 {
 		return fmt.Errorf("materialized %s Pod hostname %q is invalid: %s", role, hostname, strings.Join(problems, "; "))
 	}
@@ -281,8 +288,8 @@ func (w *Workload) validatePodHostname(role, template string, replicas int) erro
 }
 
 // agentRole returns the Agent role of one model, numbered only in a multi-model workload.
-func agentRole(model, models int) string {
-	if models == 1 {
+func agentRole(model int, pipeline Pipeline) string {
+	if pipeline != PipelineSpecDecode {
 		return "agt"
 	}
 	return fmt.Sprintf("agt%d", model)

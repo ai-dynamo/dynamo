@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
@@ -23,6 +24,8 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/semanticenv"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/utils/ptr"
 )
 
@@ -102,9 +105,70 @@ func RenderLPXWorkloadTemplates(
 }
 
 const (
-	LPXRestartAnnotation = "lpx.nvidia.com/restart-id"
-	LPXServingLabel      = "lpx.nvidia.com/serving"
+	// Older children have no revision marker. Only a new selection rolls their templates.
+	LPXRestartTokenChanged       = "RestartTokenChanged"
+	LPXRestartSelected           = "LPXRestartSelected"
+	LPXRestartRevisionAnnotation = "lpx.nvidia.com/restart-revision"
+	LPXRestartAnnotation         = "lpx.nvidia.com/restart-id"
+	LPXServingLabel              = "lpx.nvidia.com/serving"
 )
+
+// NewLPXRestartRevision distinguishes repeated selections of the same restart ID.
+func NewLPXRestartRevision(token string) string {
+	return fmt.Sprintf("%x/%s", sha256.Sum256([]byte(token)), uuid.NewUUID())
+}
+
+// LPXRestartRevision ignores a marker left by a previous operator after a legacy handoff.
+func LPXRestartRevision(annotations map[string]string) string {
+	revision := annotations[LPXRestartRevisionAnnotation]
+	token := annotations[LPXRestartAnnotation]
+	if revision != "" && token != "" && strings.HasPrefix(revision, fmt.Sprintf("%x/", sha256.Sum256([]byte(token)))) {
+		return revision
+	}
+	return ""
+}
+
+// LPXRestartGeneration also handles legacy writes that dropped the spec field.
+func LPXRestartGeneration(child *v1alpha1.LPXGraphDeployment) int64 {
+	marker := child.Annotations[LPXRestartRevisionAnnotation]
+	generation, _ := strconv.ParseInt(marker[strings.LastIndexByte(marker, '/')+1:], 10, 64)
+	return max(child.Spec.RestartGeneration, generation)
+}
+
+// LPXLegacyRestart checks for a proven token transition or a completed restart.
+// A ready child alone cannot distinguish a repeated selection of the same ID.
+func LPXLegacyRestart(source *v1beta1.DynamoGraphDeployment, child *v1alpha1.LPXGraphDeployment, pcs *grovev1alpha1.PodCliqueSet) bool {
+	restart := source.Status.Restart
+	if restart == nil || restart.ObservedID != child.Annotations[LPXRestartAnnotation] || len(pcs.Spec.Template.Cliques) == 0 || !pcs.DeletionTimestamp.IsZero() {
+		return false
+	}
+	if restart.Phase != v1beta1.RestartPhaseCompleted {
+		selection := meta.FindStatusCondition(source.Status.Conditions, LPXRestartSelected)
+		if selection == nil || selection.Reason != LPXRestartTokenChanged || selection.ObservedGeneration < LPXRestartGeneration(child) {
+			return false
+		}
+	}
+	for _, template := range pcs.Spec.Template.Cliques {
+		if template.Annotations[commonconsts.RestartAnnotation] != restart.ObservedID || LPXRestartRevision(child.Annotations) != "" && template.Annotations[LPXRestartRevisionAnnotation] == child.Annotations[LPXRestartRevisionAnnotation] {
+			return false
+		}
+	}
+	return true
+}
+
+// LPXRestartPending compares the persisted selection independently of the
+// version-stable input hash. A legacy update can preserve only the annotation.
+func LPXRestartPending(source *v1beta1.DynamoGraphDeployment, child *v1alpha1.LPXGraphDeployment) int64 {
+	selection := meta.FindStatusCondition(source.Status.Conditions, LPXRestartSelected)
+	if selection == nil || source.Status.Restart == nil || source.Status.Restart.Phase != v1beta1.RestartPhaseRestarting || LPXRestartToken(source, "") == "" {
+		return 0
+	}
+	generation := selection.ObservedGeneration
+	if LPXRestartGeneration(child) == generation {
+		return 0
+	}
+	return generation
+}
 
 // LPXRestartToken advances only from the DGD's persisted restart selection.
 // Preserve the last delivered token while another component restarts.

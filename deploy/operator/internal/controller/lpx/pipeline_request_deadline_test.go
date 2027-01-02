@@ -191,15 +191,17 @@ func TestReconcileExpiredPipelineRequests(t *testing.T) {
 		replicas       int32
 		expired        []int
 		manageReplicas bool
+		minimum        *int32
 		wantReplicas   int32
 		removed        []int
 	}{
 		{name: "healthy lower engine", replicas: 2, expired: []int{1}, manageReplicas: true, wantReplicas: 1, removed: []int{1}},
 		{name: "interior hole", replicas: 3, expired: []int{1}, manageReplicas: true, wantReplicas: 3},
 		{name: "hole and suffix", replicas: 3, expired: []int{0, 2}, manageReplicas: true, wantReplicas: 3},
+		{name: "retain Grove minimum", replicas: 3, minimum: new(int32(2)), manageReplicas: true, expired: []int{1, 2}, wantReplicas: 2, removed: []int{2}},
 		{name: "maximal suffix", replicas: 4, expired: []int{2, 3}, manageReplicas: true, wantReplicas: 2, removed: []int{2, 3}},
 		{name: "all expired", replicas: 2, expired: []int{0, 1}, manageReplicas: true, removed: []int{0, 1}},
-		{name: "externally managed capacity", replicas: 1, expired: []int{0}, wantReplicas: 1, removed: []int{0}},
+		{name: "externally managed capacity", replicas: 2, expired: []int{1, 0}, wantReplicas: 2, removed: []int{0, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Observe independent workload requests with only the selected ordinals expired")
@@ -208,7 +210,7 @@ func TestReconcileExpiredPipelineRequests(t *testing.T) {
 			pcs := newTestPodCliqueSet(deployment)
 			pcsg := &grovev1alpha1.PodCliqueScalingGroup{
 				Name: "engines", Namespace: deployment.Namespace,
-				Spec: grovev1alpha1.PodCliqueScalingGroupSpec{Replicas: tc.replicas},
+				Spec: grovev1alpha1.PodCliqueScalingGroupSpec{Replicas: tc.replicas, MinAvailable: tc.minimum},
 			}
 			requests := make([]*lpxv1alpha1.LPUPipelineRequest, tc.replicas)
 			objects := []client.Object{pcs, pcsg}
@@ -233,6 +235,8 @@ func TestReconcileExpiredPipelineRequests(t *testing.T) {
 			}
 
 			t.Log("Apply suffix cleanup without deleting PodCliques or changing healthy requests")
+			interrupt := !tc.manageReplicas
+			conflict := errors.New("interrupted deletion")
 			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 				Delete: func(ctx context.Context, delegated client.WithWatch, object client.Object, opts ...client.DeleteOption) error {
 					_, ok := object.(*lpxv1alpha1.LPUPipelineRequest)
@@ -240,10 +244,20 @@ func TestReconcileExpiredPipelineRequests(t *testing.T) {
 					live := &grovev1alpha1.PodCliqueScalingGroup{}
 					require.NoError(t, delegated.Get(ctx, client.ObjectKeyFromObject(pcsg), live))
 					require.Equal(t, tc.wantReplicas, live.Spec.Replicas, "scale must precede deletion")
+					if interrupt && object.GetName() == requests[1].Name {
+						return conflict
+					}
 					return delegated.Delete(ctx, object, opts...)
 				},
 			})
+			slices.Reverse(expired)
 			err := r.reconcileExpiredPipelineRequests(t.Context(), pcsg, requests, expired, tc.manageReplicas)
+			if interrupt {
+				require.ErrorIs(t, err, conflict)
+				requirePipelineRequestNotFound(t, t.Context(), r, deployment.Namespace, requests[0].Name)
+				interrupt = false
+				err = r.reconcileExpiredPipelineRequests(t.Context(), pcsg, requests[1:], requests[1:], false)
+			}
 			require.NoError(t, err)
 			require.Equal(t, tc.replicas, pcsg.Spec.Replicas, "scale writes must preserve the observation")
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pcsg), pcsg))
@@ -274,8 +288,12 @@ func TestExpiredPipelineRequestSuffix(t *testing.T) {
 		{name: "no expiry", replicas: 2, ordinals: []int64{0, 1}, wantReplicas: 2},
 		{name: "siblings before expired model", replicas: 1, ordinals: []int64{0, 0}, expired: []int{0}, wantRemoved: []string{"request-1", "request-0"}},
 		{name: "independently ordered expired models", replicas: 2, ordinals: []int64{0, 0, 1, 1}, expired: []int{2, 0}, wantRemoved: []string{"request-1", "request-3", "request-0", "request-2"}},
+		{name: "expired ties", replicas: 1, ordinals: []int64{0, 0, 0, 0}, expired: []int{3, 0}, wantRemoved: []string{"request-1", "request-2", "request-0", "request-3"}},
 		{name: "scale already lowered", replicas: 0, ordinals: []int64{0, 0}, expired: []int{0}, wantRemoved: []string{"request-1", "request-0"}},
-		{name: "finish requests beyond live count", replicas: 1, ordinals: []int64{0, 1, 2}, expired: []int{1}, wantReplicas: 1, wantRemoved: []string{"request-2", "request-1"}},
+		{name: "retry after partial deletion above live capacity", replicas: 1, ordinals: []int64{0, 1, 3, 3}, expired: []int{1, 3}, wantReplicas: 1, wantRemoved: []string{"request-2", "request-1", "request-3"}},
+		{name: "unobserved live ordinal blocks cleanup", replicas: 4, ordinals: []int64{0, 1, 3}, expired: []int{1, 2}, wantReplicas: 4},
+		{name: "healthy restored ordinal above live", replicas: 1, ordinals: []int64{0, 1, 2}, expired: []int{1}, wantReplicas: 1},
+		{name: "restored higher requests block cleanup", replicas: 2, ordinals: []int64{0, 1, 2, 3}, expired: []int{1}, wantReplicas: 2},
 		{name: "hole still blocks cleanup beyond live count", replicas: 2, ordinals: []int64{0, 1, 2}, expired: []int{0, 2}, wantReplicas: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -289,15 +307,20 @@ func TestExpiredPipelineRequestSuffix(t *testing.T) {
 			for _, index := range tc.expired {
 				expired = append(expired, requests[index])
 			}
-			replicas, removed := expiredPipelineRequestSuffix(requests, expired, tc.replicas)
+			slices.Reverse(requests)
+			replicas, removed := expiredPipelineRequestSuffix(requests, expired, tc.replicas, nil)
 			require.Equal(t, tc.wantReplicas, replicas)
 			var names []string
 			for _, request := range removed {
 				names = append(names, request.Name)
 			}
-			require.ElementsMatch(t, tc.wantRemoved, names)
+			require.Equal(t, tc.wantRemoved, names)
 			if len(removed) > 0 {
-				require.ElementsMatch(t, expired, removed[len(removed)-len(expired):])
+				tail := removed[len(removed)-len(expired):]
+				require.ElementsMatch(t, expired, tail)
+				for i := 1; i < len(tail); i++ {
+					require.LessOrEqual(t, tail[i-1].Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex, tail[i].Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex)
+				}
 			}
 		})
 	}

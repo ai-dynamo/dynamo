@@ -21,6 +21,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
+	commoncapnpv1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/manifest/common/v1"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
 	grovecommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
@@ -199,13 +200,30 @@ func TestLPXCyborgPlacementReportsRefusedPlanOneTime(t *testing.T) {
 	require.NoError(t, err)
 	pcs, _, err := r.renderPodCliqueSet(ctx, child, dgd, workloads, nil)
 	require.NoError(t, err)
-	createLPXTestObjects(t, ctx, r.Client, materializeLPXTestPCS(t, child, pcs, map[string]int32{workloads[0].ScalingGroup(): 2})...)
+	objects := materializeLPXTestPCS(t, child, pcs, map[string]int32{workloads[0].ScalingGroup(): 1})
+	markLPXTestObjectsReady(objects)
+	createLPXTestObjects(t, ctx, r.Client, objects...)
 	key := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
 	for range 3 {
 		_, err = r.Reconcile(ctx, key)
 		require.NoError(t, err)
 	}
 
+	clique := getResource[*grovev1alpha1.PodClique](t, objects, workloads[0].ConductorCliqueName(0))
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(clique), clique))
+	clique.Status.ObservedGeneration = new(clique.Generation)
+	markLPXTestObjectsReady([]client.Object{clique})
+	require.NoError(t, r.Update(ctx, clique))
+	for index, fabric := range []string{"a", "b"} {
+		pod := newTestReleasedCyborgPod(clique, index)
+		pod.Spec.HostNetwork = true
+		pod.Spec.NodeName = "gpu-" + fabric
+		pod.Spec.SchedulingGates = nil
+		pod.Labels[cyborgFabricPodLabel] = fabric
+		pod.Labels[cyborgFabricPodRankLabel] = "0"
+		pod.Labels[cyborgReplicaIndexLabel] = strconv.Itoa(index)
+		createLPXTestObjects(t, ctx, r.Client, pod)
+	}
 	t.Log("The scheduler commits a plan with the one Cyborg partition of the build in two fabric pods")
 	placeTestPipelineRequests(t, ctx, r, pcs, workloads[0].ScalingGroup(), lpxv1alpha1.RequestPhaseBound, "a", "b")
 	result, err := r.Reconcile(ctx, key)
@@ -216,6 +234,8 @@ func TestLPXCyborgPlacementReportsRefusedPlanOneTime(t *testing.T) {
 	require.Equal(t, metav1.ConditionFalse, ready.Status, "the parent reads a failure only from a false Ready")
 	require.Equal(t, v1alpha1.LPXReadyReasonFailed, ready.Reason)
 	require.Contains(t, ready.Message, `gets no pipeline stages: Cyborg partition 0 is in fabric pods "a" and "b"`)
+	require.Equal(t, new(int32(1)), child.Status.Components["lpx"].AvailableReplicas)
+	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition).Reason)
 	require.Equal(t, child.Generation, child.Status.ObservedGeneration, "the refusal is the result for this generation")
 	require.Zero(t, result, "no retry for the refusal")
 
@@ -248,8 +268,8 @@ func TestLPXCyborgPlacementDoesNotWaitForDesiredState(t *testing.T) {
 	clique := &grovev1alpha1.PodClique{}
 	require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: pcs.Namespace, Name: workloads[0].ConductorCliqueName(0)}, clique))
 
-	t.Log("A build download for a new revision holds every pass before the desired workload is resolved")
-	r.modelRegistry = &downloadOrderedLPXRegistry{ModelRegistry: registry, buildURL: url.URL{Scheme: lpx.BuildSchemeGCS, Host: "bucket", Path: "/build"}}
+	t.Log("Hold publication while the build download waits")
+	r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: &snapshotFailureRegistry{ModelRegistry: registry, err: errors.New("manifest offline")}, buildURL: &url.URL{Scheme: lpx.BuildSchemeGCS, Host: "bucket", Path: "/build"}}
 
 	t.Log("Grove replaces a Cyborg Pod of the running workload, and the new Pod has the placement gate of its template")
 	createLPXTestObjects(t, ctx, r.Client, newTestReleasedCyborgPod(clique, 0))
@@ -355,7 +375,9 @@ func TestLPXCyborgPlacementOutlivesItsAnnotation(t *testing.T) {
 
 	t.Log("The user removes the annotation; Grove has not replaced this PodClique yet, so it keeps the placement label")
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dgd), dgd))
-	dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXConductor).PodTemplate.Annotations = nil
+	conductor = dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXConductor)
+	conductor.PodTemplate.Annotations = nil
+	conductor.Replicas = new(int32(2))
 	updateTestDGD(t, r, child, dgd)
 	_, err = r.Reconcile(ctx, key)
 	require.NoError(t, err)
@@ -385,7 +407,15 @@ func TestLPXCyborgPlacementOutlivesItsAnnotation(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.NoError(t, r.Get(ctx, cliqueKey, clique))
-	require.Equal(t, int32(1), clique.Spec.Replicas)
+	require.Equal(t, int32(2), clique.Spec.Replicas)
+	conductor.PodTemplate.Annotations = map[string]string{cyborgPlacementAnnotation: cyborgPlacementPerFabricPod}
+	conductor.Replicas = new(int32(1))
+	updateTestDGD(t, r, child, dgd)
+	for range 3 {
+		reconcileAndReload(t, r, child)
+	}
+	require.NoError(t, r.Get(ctx, cliqueKey, clique))
+	require.EqualValues(t, 2, clique.Spec.Replicas, "ordinary workers keep their total until Grove replaces them")
 }
 
 func TestLPXCyborgPlacementOfPods(t *testing.T) {
@@ -450,6 +480,10 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 		request.Annotations = map[string]string{lpx.WorkloadDigestAnnotation: "earlier"}
 		return request
 	}
+	withWidth := func(pod *corev1.Pod, width int) *corev1.Pod {
+		pod.Labels[cyborgPinWidth] = strconv.Itoa(width)
+		return pod
+	}
 	// A placed Pod with the pipeline shape that its containers read at their start.
 	staged := func(pod *corev1.Pod, stage, count, stages string) *corev1.Pod {
 		pod.Annotations[cyborgPipelineStageAnnotation], pod.Annotations[cyborgPipelineStageCountAnnotation] = stage, count
@@ -511,7 +545,8 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 		layout string
 		// wantStages is "<stage>/<stage count> <stages>" for each Pod that stays, in
 		// Grove index order, and "-" for a Pod without a pipeline shape. Nil is no shape on each Pod.
-		wantStages []string
+		wantStages  []string
+		wantPending *bool
 	}{
 		{
 			name:     "in a provision, a Pod takes the fabric pod, the rank and the replica index of its Grove index, also before the Pods with lower indexes exist",
@@ -584,6 +619,14 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			want:     []string{"1 b 0/1"}, wantCapacity: 3,
 		},
 		{
+			name:     "a new plan cannot change the width of the old template",
+			replicas: 3, capacity: 3, templateDigest: "later", requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "b")},
+			pods: []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), placed(2, "c", 0)}, want: []string{"1 b 0/1"}, wantCapacity: 3,
+		}, {
+			name:     "an old clique can pin a compatible position without an inferred width",
+			replicas: 2, capacity: 3, templateDigest: "later", nodes: nodes("a", "b"),
+			pods: []*corev1.Pod{gated(0, placement), gated(1, placement)}, want: []string{"0 a 0/0", "1 -"}, wantCapacity: 3,
+		}, {
 			name:     "a Degraded request that the scheduler releases keeps the provision in every fabric pod",
 			replicas: 1, capacity: 3, nodes: nodes("a", "b", "c"),
 			requests: []*lpxv1alpha1.LPUPipelineRequest{releasing},
@@ -591,6 +634,31 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			want:     []string{"0 a 0/0", "1 b 0/1", "2 c 0/2"}, wantCapacity: 3,
 		},
 		{
+			name:     "one survivor records a width of one",
+			replicas: 2, capacity: 2, templateDigest: "later", nodes: nodes("a", "b"),
+			pods: []*corev1.Pod{withWidth(placed(0, "a", 0), 1), gated(1, placement)},
+			want: []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 2,
+		}, {
+			name:     "a pruned clique keeps sparse indices",
+			replicas: 1, capacity: 3, templateDigest: "later", nodes: nodes("a", "c", "e"),
+			pods: []*corev1.Pod{placed(0, "a", 0), placed(2, "c", 0), gated(4, placement)},
+			want: []string{"0 a 0/0", "2 c 0/2", "4 e 0/4"}, wantCapacity: 3,
+		}, {
+			name:     "the surviving labels establish width two",
+			replicas: 2, capacity: 4, templateDigest: "later", nodes: nodes("a", "b"),
+			pods: []*corev1.Pod{placed(0, "a", 0), placed(1, "a", 1), placed(2, "b", 0), gated(3, placement)},
+			want: []string{"0 a 0/0", "1 a 1/1", "2 b 0/2", "3 b 1/3"}, wantCapacity: 4,
+		}, {
+			name:     "skip full rank zero for either possible width",
+			replicas: 2, capacity: 4, templateDigest: "later", nodes: nodes("c", "d"),
+			pods: []*corev1.Pod{placed(6, "c", 0), placed(8, "c", 2), placed(12, "d", 0), gated(1, placement)},
+			want: []string{"1 c 1/1", "6 c 0/6", "8 c 2/8", "12 d 0/12"}, wantCapacity: 4,
+		}, {
+			name:     "the old width must exceed the highest surviving rank",
+			replicas: 1, capacity: 4, templateDigest: "later", nodes: nodes("a", "b"),
+			pods: []*corev1.Pod{placed(0, "a", 0), gated(1, placement), placed(2, "b", 0), placed(3, "b", 1)},
+			want: []string{"0 a 0/0", "1 a 1/1", "2 b 0/2", "3 b 1/3"}, wantCapacity: 4,
+		}, {
 			name:     "a bound plan with a selected row that has no fabric pod keeps the provision in every fabric pod",
 			replicas: 1, capacity: 3, nodes: nodes("a", "b", "c"),
 			requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "b", "")},
@@ -730,9 +798,10 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 		{
 			name:     "a Pod gets no pipeline shape while a Pod with a stage and its rank has a deletion mark: the Service still has that Pod, and two Pods must not answer as one stage",
 			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,0,0",
-			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
-			pods:     []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), leaving(staged(placed(2, "a", 0), "0", "2", "1,3"))},
-			want:     []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 2,
+			requests:    []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")},
+			wantPending: new(true),
+			pods:        []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), leaving(staged(placed(2, "a", 0), "0", "2", "1,3"))},
+			want:        []string{"0 a 0/0", "1 b 0/1"}, wantCapacity: 2,
 		},
 		{
 			name:     "the hold is for one rank: the Pods of each other rank get their pipeline shape",
@@ -751,6 +820,18 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			want:     []string{"0 b 0/0", "1 a 0/1"}, wantStages: []string{"1/2 1,3", "-"}, wantCapacity: 2,
 		},
 		{
+			name:     "a staged prior UID holds an otherwise complete multistage plan",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,0,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")}, wantPending: new(true),
+			pods: []*corev1.Pod{staged(placed(0, "a", 0), "0", "2", "1,3"), staged(placed(1, "b", 0), "1", "2", "1,3"), earlierClique(staged(placed(2, "a", 0), "0", "2", "1,3"))},
+			want: []string{"0 a 0/0", "1 b 0/1", "2 a 0/2"}, wantStages: []string{"0/2 1,3", "1/2 1,3", "0/2 1,3"}, wantCapacity: 2,
+		}, {
+			name:     "a departing pod does not hold a completed single stage",
+			replicas: 1, capacity: 1, nodes: nodes("a"), layout: "0,1,1,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "a")}, wantPending: new(false),
+			pods: []*corev1.Pod{staged(placed(0, "a", 0), "0", "1", "4"), leaving(staged(placed(1, "a", 0), "0", "1", "4"))},
+			want: []string{"0 a 0/0"}, wantStages: []string{"0/1 4"}, wantCapacity: 1,
+		}, {
 			name:     "a plan with one stage has no hold: a standalone Cyborg looks for no peer and answers none",
 			replicas: 1, capacity: 1, nodes: nodes("a"), layout: "0,1,1,0",
 			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "a")},
@@ -864,7 +945,7 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 
 			t.Log("Given the observed PodCliqueSet, PodClique, Nodes, requests and Cyborg Pods of one workload replica")
 			pcs := &grovev1alpha1.PodCliqueSet{Name: "pcs", Namespace: "default", Generation: 1}
-			pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Spec: grovev1alpha1.PodCliqueSpec{Replicas: tc.replicas}}}
+			pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Labels: map[string]string{cyborgPlacementLabel: cyborgPlacementPerFabricPod}, Spec: grovev1alpha1.PodCliqueSpec{Replicas: tc.replicas}}}
 			pcs.Spec.Template.Cliques[0].Annotations = map[string]string{lpx.WorkloadDigestAnnotation: cmp.Or(tc.templateDigest, clique.Annotations[lpx.WorkloadDigestAnnotation])}
 			pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grovev1alpha1.PodCliqueScalingGroupConfig{{Name: "lpx", CliqueNames: []string{"cond"}}}
 			pcsg := &grovev1alpha1.PodCliqueScalingGroup{Name: "pcs-0-lpx", Namespace: "default"}
@@ -910,8 +991,11 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			})}
 
 			t.Log("When the controller reconciles the placement")
-			refused, err := r.reconcileCyborgPlacement(ctx,
+			pending, refused, err := r.reconcileCyborgPlacement(ctx,
 				pcs, map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg}, map[string]*grovev1alpha1.PodClique{observed.Name: observed}, requests)
+			if tc.wantPending != nil {
+				require.Equal(t, *tc.wantPending, pending[pcsg.Name])
+			}
 			if tc.wantRefused == "" {
 				require.NoError(t, refused)
 			} else {
@@ -1055,7 +1139,7 @@ func TestLPXCyborgPlacementContinuesPastOnePodClique(t *testing.T) {
 
 	t.Log("Two workload replicas have a placed PodClique: the first one selects no Node, the second one selects fabric pod a")
 	pcs := &grovev1alpha1.PodCliqueSet{Name: "pcs", Namespace: "default"}
-	pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Spec: grovev1alpha1.PodCliqueSpec{Replicas: 1}}}
+	pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Labels: map[string]string{cyborgPlacementLabel: cyborgPlacementPerFabricPod}, Spec: grovev1alpha1.PodCliqueSpec{Replicas: 1}}}
 	pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grovev1alpha1.PodCliqueScalingGroupConfig{{Name: "lpx", CliqueNames: []string{"cond"}}}
 	pcsg := &grovev1alpha1.PodCliqueScalingGroup{Name: "pcs-0-lpx", Namespace: "default"}
 	pcsg.Spec.Replicas = 2
@@ -1074,7 +1158,7 @@ func TestLPXCyborgPlacementContinuesPastOnePodClique(t *testing.T) {
 	}
 
 	t.Log("Name the PodClique without a Node, report its refused plan, and still pin the Pod of the other PodClique")
-	refused, err := r.reconcileCyborgPlacement(ctx, pcs,
+	_, refused, err := r.reconcileCyborgPlacement(ctx, pcs,
 		map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg},
 		map[string]*grovev1alpha1.PodClique{unselectable.Name: unselectable, selectable.Name: selectable}, unnamed)
 	require.ErrorContains(t, err, unselectable.Name)
@@ -1092,7 +1176,7 @@ func TestLPXCyborgPlacementContinuesPastOnePodClique(t *testing.T) {
 			return delegated.List(ctx, list, opts...)
 		},
 	})
-	refused, err = r.reconcileCyborgPlacement(ctx, pcs,
+	_, refused, err = r.reconcileCyborgPlacement(ctx, pcs,
 		map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg},
 		map[string]*grovev1alpha1.PodClique{unselectable.Name: unselectable, selectable.Name: selectable}, unnamed)
 	require.Equal(t, 1, strings.Count(refused.Error(), rowRefusal), "a failed Node list does not hide the refusal: %v", refused)
@@ -1105,7 +1189,7 @@ func TestLPXCyborgPlacementSelectsOnlyCyborgPodCliques(t *testing.T) {
 
 	t.Log("An operator before the placement let a user set the placement label on an Agent role, and on a Cyborg role with a different value")
 	pcs := &grovev1alpha1.PodCliqueSet{Name: "pcs", Namespace: "default"}
-	pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Spec: grovev1alpha1.PodCliqueSpec{Replicas: 1}}}
+	pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Labels: map[string]string{cyborgPlacementLabel: cyborgPlacementPerFabricPod}, Spec: grovev1alpha1.PodCliqueSpec{Replicas: 1}}}
 	pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grovev1alpha1.PodCliqueScalingGroupConfig{{Name: "lpx", CliqueNames: []string{"cond"}}}
 	pcsg := &grovev1alpha1.PodCliqueScalingGroup{Name: "pcs-0-lpx", Namespace: "default"}
 	pcsg.Spec.Replicas = 2
@@ -1126,7 +1210,7 @@ func TestLPXCyborgPlacementSelectsOnlyCyborgPodCliques(t *testing.T) {
 	}
 
 	t.Log("The placement changes no Pod and no capacity of these PodCliques")
-	refused, err := r.reconcileCyborgPlacement(ctx, pcs,
+	_, refused, err := r.reconcileCyborgPlacement(ctx, pcs,
 		map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg}, map[string]*grovev1alpha1.PodClique{agent.Name: agent, otherMode.Name: otherMode}, nil)
 	require.NoError(t, refused)
 	require.NoError(t, err)
@@ -1142,7 +1226,7 @@ func TestLPXCyborgPlacementDoesNotScaleFromAnOldObservation(t *testing.T) {
 
 	t.Log("The pass observes a placed PodClique with capacity for one of two fabric pods")
 	pcs := &grovev1alpha1.PodCliqueSet{Name: "pcs", Namespace: "default"}
-	pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Spec: grovev1alpha1.PodCliqueSpec{Replicas: 1}}}
+	pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Labels: map[string]string{cyborgPlacementLabel: cyborgPlacementPerFabricPod}, Spec: grovev1alpha1.PodCliqueSpec{Replicas: 1}}}
 	pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grovev1alpha1.PodCliqueScalingGroupConfig{{Name: "lpx", CliqueNames: []string{"cond"}}}
 	pcsg := &grovev1alpha1.PodCliqueScalingGroup{Name: "pcs-0-lpx", Namespace: "default"}
 	pcsg.Spec.Replicas = 1
@@ -1163,7 +1247,7 @@ func TestLPXCyborgPlacementDoesNotScaleFromAnOldObservation(t *testing.T) {
 	require.NoError(t, r.Update(ctx, current))
 
 	t.Log("The placement does not scale the PodClique that it no longer owns, and the conflict starts a new pass")
-	_, err := r.reconcileCyborgPlacement(ctx, pcs,
+	_, _, err := r.reconcileCyborgPlacement(ctx, pcs,
 		map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg}, map[string]*grovev1alpha1.PodClique{observed.Name: observed}, nil)
 	require.True(t, apierrors.IsConflict(err), "%v", err)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(current), current))
@@ -1363,4 +1447,77 @@ func testCyborgFabricPods(pods []*corev1.Pod) []string {
 		fabricPods = append(fabricPods, pod.Labels[cyborgFabricPodLabel])
 	}
 	return fabricPods
+}
+
+func TestLPXCyborgObservedFabricWidth(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	writeTestGraphBuild(t, root, "placed", testXTGraphManifestCapnp(t, testXTGraphManifestFixture{partitionCount: 3, devicesPerNode: 8, units: independentXTUnits(3), nonLPUDeviceTypes: []commoncapnpv1.DeviceType{commoncapnpv1.DeviceType_cuda}}))
+	registry, err := lpx.NewModelRegistry(root, nil)
+	require.NoError(t, err)
+	dgd := loadTestDGD(t, lpx.PipelineHybrid, "placed")
+	child := newLPXTestDeployment(t, dgd)
+	conductor := dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXConductor)
+	conductor.PodTemplate.Annotations = map[string]string{cyborgPlacementAnnotation: cyborgPlacementPerFabricPod}
+	conductor.Replicas = new(int32(2))
+	r := newLPXTestReconciler(t, registry, child, dgd, newTestFabricPodNode("gpu-a", "a"), newTestFabricPodNode("gpu-b", "b"))
+	selected := resolveLPXTestWorkload(t, r, ctx, child, dgd)
+	objects := lpxMaterializedObjects(t, r, child, dgd, selected)
+	clique := getResource[*grovev1alpha1.PodClique](t, objects, selected.workload.ConductorCliqueName(0))
+
+	clique.Spec.Replicas = 2
+	markLPXTestObjectsReady(objects)
+	createLPXTestObjects(t, ctx, r.Client, objects...)
+	publishSelectedLPXForTest(t, ctx, r, child, selected)
+	placeTestPipelineRequests(t, ctx, r, findLPXTestPodCliqueSet(t, objects), selected.workload.ScalingGroup(), lpxv1alpha1.RequestPhaseBound, "a", "b", "b")
+	reconcileAndReload(t, r, child)
+	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason, child.Status.Conditions)
+	require.EqualValues(t, 1, child.Status.Components["lpx"].UpdatedReplicas)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(clique), clique))
+	require.EqualValues(t, 4, clique.Spec.Replicas)
+	clique.Status.ObservedGeneration = new(clique.Generation)
+	markLPXTestObjectsReady([]client.Object{clique})
+	require.NoError(t, r.Update(ctx, clique))
+	replaceTestCyborgPods(t, ctx, r.Client, clique)
+	for range 2 {
+		reconcileAndReload(t, r, child)
+		require.True(t, meta.IsStatusConditionFalse(child.Status.Conditions, v1alpha1.LPXReadyCondition))
+	}
+	reconcileAndReload(t, r, child)
+	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, v1alpha1.LPXReadyCondition), child.Status.Conditions)
+
+	pods := listTestCyborgPods(t, ctx, r.Client, clique)
+	pods[0].Status.Phase = corev1.PodFailed
+	require.NoError(t, r.Status().Update(ctx, pods[0]))
+	reconcileAndReload(t, r, child)
+	require.True(t, meta.IsStatusConditionFalse(child.Status.Conditions, v1alpha1.LPXReadyCondition))
+	require.Len(t, listTestCyborgPods(t, ctx, r.Client, clique), 3)
+	replaceTestCyborgPods(t, ctx, r.Client, clique)
+	for range 3 {
+		reconcileAndReload(t, r, child)
+	}
+	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, v1alpha1.LPXReadyCondition))
+
+	conductor.Replicas = nil
+	updateTestDGD(t, r, child, dgd)
+	r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/cold"}}
+	reconcileAndReload(t, r, child)
+	require.EqualValues(t, 1, child.Status.Components["lpx"].UpdatedReplicas)
+	require.True(t, meta.IsStatusConditionFalse(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition))
+	r.modelRegistry = registry
+	for range 2 {
+		reconcileAndReload(t, r, child)
+	}
+	replaceTestCyborgPods(t, ctx, r.Client, clique)
+	reconcileAndReload(t, r, child)
+	require.EqualValues(t, 1, child.Status.Components["lpx"].UpdatedReplicas)
+	require.True(t, meta.IsStatusConditionFalse(child.Status.Conditions, v1alpha1.LPXReadyCondition))
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(clique), clique))
+	require.EqualValues(t, 2, clique.Spec.Replicas)
+	removeTestExcessCyborgPods(t, ctx, r.Client, clique)
+	clique.Status.ObservedGeneration = new(clique.Generation)
+	markLPXTestObjectsReady([]client.Object{clique})
+	require.NoError(t, r.Update(ctx, clique))
+	reconcileAndReload(t, r, child)
+	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, v1alpha1.LPXReadyCondition), child.Status.Conditions)
 }

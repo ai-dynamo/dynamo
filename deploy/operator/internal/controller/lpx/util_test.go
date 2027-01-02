@@ -388,29 +388,36 @@ func TestScalePodCliqueScalingGroup(t *testing.T) {
 func TestScalePodCliques(t *testing.T) {
 	conflict := errors.New("scale conflict")
 	for _, tc := range []struct {
-		name        string
-		replicas    int32
-		failOnWrite int
-		wantWrites  int
-		wantApplied int
+		name          string
+		replicas      int32
+		failOnWrite   int
+		wantWrites    int
+		wantApplied   int
+		scaleDownOnly bool
 	}{
 		{name: "converged", replicas: 1},
+		{name: "hold expansion during download", replicas: 3, scaleDownOnly: true},
 		{name: "scaled", replicas: 3, wantWrites: 2, wantApplied: 2},
 		{name: "scale failure", replicas: 3, failOnWrite: 1, wantWrites: 1},
 		{name: "partial scale failure", replicas: 3, failOnWrite: 2, wantWrites: 2, wantApplied: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Log("Supply already-owned cliques under a two-replica group")
+			t.Log("Supply already-owned cliques under a group with one old conductor")
 			pcsg := &grovev1alpha1.PodCliqueScalingGroup{
 				Name: "workload", Namespace: "test",
-				Spec: grovev1alpha1.PodCliqueScalingGroupSpec{Replicas: 2},
+				Spec: grovev1alpha1.PodCliqueScalingGroupSpec{Replicas: 3},
 			}
 			pclqs := make(map[string]*grovev1alpha1.PodClique)
 			want := make(map[string]*grovev1alpha1.PodClique)
-			for _, name := range []string{"workload-0-worker", "workload-1-worker"} {
+			for i, name := range []string{"workload-0-worker", "workload-1-worker", "workload-2-worker"} {
 				pclq := &grovev1alpha1.PodClique{
-					Name: name, Namespace: pcsg.Namespace, ResourceVersion: "7", Generation: 1,
+					Name: name, Namespace: pcsg.Namespace, ResourceVersion: []string{"7", "8", "9"}[i], Generation: 1,
 					Spec: grovev1alpha1.PodCliqueSpec{Replicas: 1},
+				}
+				pclq.Annotations = map[string]string{lpx.WorkloadDigestAnnotation: "current"}
+				if name == "workload-1-worker" {
+					pclq.Annotations[lpx.WorkloadDigestAnnotation] = "old"
+					pclq.Spec.Replicas = 8
 				}
 				pclqs[name] = pclq
 				want[name] = pclq.DeepCopy()
@@ -421,7 +428,8 @@ func TestScalePodCliques(t *testing.T) {
 					require.Equal(t, "scale", subresource)
 					scale := (&client.SubResourceUpdateOptions{}).ApplyOptions(opts).SubResourceBody.(*autoscalingv1.Scale)
 					require.Equal(t, object.GetName(), scale.Name)
-					require.Equal(t, "7", scale.ResourceVersion)
+					require.Equal(t, []string{"workload-0-worker", "workload-2-worker"}[writes], scale.Name)
+					require.Equal(t, []string{"7", "9"}[writes], scale.ResourceVersion)
 					require.Equal(t, int32(3), scale.Spec.Replicas)
 					writes++
 					if writes == tc.failOnWrite {
@@ -434,7 +442,7 @@ func TestScalePodCliques(t *testing.T) {
 			})
 
 			t.Log("Report successful writes, including partial progress, without mutating observations")
-			changed, err := scalePodCliques(t.Context(), cl, pcsg, pclqs, "worker", tc.replicas)
+			changed, err := scalePodCliques(t.Context(), cl, pcsg, pclqs, "worker", "current", tc.replicas, tc.scaleDownOnly)
 			if tc.failOnWrite > 0 {
 				require.ErrorIs(t, err, conflict)
 			} else {

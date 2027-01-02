@@ -5,6 +5,10 @@ package lpx
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -114,11 +118,22 @@ func (q *downloadQueue) process(ctx context.Context, key string) {
 }
 
 func (q *downloadQueue) warn(owner *v1beta1.DynamoGraphDeployment, key string, job *download) {
-	if job.failures == maxDownloadAttempts {
-		q.recorder.Eventf(owner, nil, corev1.EventTypeWarning, "ModelDownloadExhausted", "Download", "Download %q failed after %d attempts: %v. Restore access and restart the operator or remove all references before retrying.", key, job.failures, job.err)
-		return
+	cause := strings.ReplaceAll(job.err.Error(), key, "this download")
+	quoted := strconv.Quote(key)
+	if len(quoted) > 512 {
+		digest := sha256.Sum256([]byte(key))
+		quoted = fmt.Sprintf("%s#%x\"", truncateMessage(quoted, 494), digest[:8])
 	}
-	q.recorder.Eventf(owner, nil, corev1.EventTypeWarning, "ModelDownloadFailed", "Download", "Download %q failed on attempt %d/%d: %v", key, job.failures, maxDownloadAttempts, job.err)
+	reason := "ModelDownloadFailed"
+	var note, action string
+	if job.failures == maxDownloadAttempts {
+		reason = "ModelDownloadExhausted"
+		note = fmt.Sprintf("Download %s failed after %d attempts: %v", quoted, job.failures, cause)
+		action = " Restore access and restart the operator or remove all references before retrying."
+	} else {
+		note = fmt.Sprintf("Download %s failed on attempt %d/%d: %v", quoted, job.failures, maxDownloadAttempts, cause)
+	}
+	q.recorder.Eventf(owner, nil, corev1.EventTypeWarning, reason, "Download", "%s%s", truncateMessage(note, 1024-len(action)), action)
 }
 
 // ensure returns the last success, even after expiry, so an existing graph can

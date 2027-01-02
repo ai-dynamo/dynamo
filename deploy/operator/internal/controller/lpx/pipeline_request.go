@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
@@ -51,8 +53,8 @@ func (r *graphReconciler) getPipelineRequests(ctx context.Context, pcs *grovev1a
 	return requests, nil
 }
 
-// During a compatible roll the request name survives a change of build.
-// Without a manifest, use the applied Agent template to identify current receipts.
+// A restored request can match the applied Agent template above live capacity.
+// Grove readiness and scheduler status each select their own replica range.
 func appliedPipelineRequests(pcs *grovev1alpha1.PodCliqueSet, groups map[string]*grovev1alpha1.PodCliqueScalingGroup, requests map[string]*lpxv1alpha1.LPUPipelineRequest) map[string]*lpxv1alpha1.LPUPipelineRequest {
 	current := make(map[string]*lpxv1alpha1.LPUPipelineRequest)
 	for key, request := range requests {
@@ -61,7 +63,7 @@ func appliedPipelineRequests(pcs *grovev1alpha1.PodCliqueSet, groups map[string]
 			continue
 		}
 		group := groups[ref.Name]
-		if group == nil || ref.ReplicaIndex < 0 || ref.ReplicaIndex >= int64(group.Spec.Replicas) {
+		if group == nil || ref.ReplicaIndex < 0 || ref.ReplicaIndex >= lpx.MaxWorkloadReplicas {
 			continue
 		}
 		for _, template := range pcs.Spec.Template.Cliques {
@@ -79,7 +81,128 @@ func appliedPipelineRequests(pcs *grovev1alpha1.PodCliqueSet, groups map[string]
 	return current
 }
 
-// resolvePipelineRequests collects missing or changed intent in replica/model order.
+type workloadRequests struct {
+	workload *lpx.Workload
+	retained map[string]*lpxv1alpha1.LPUPipelineRequest
+	missing  []*lpxv1alpha1.LPUPipelineRequest
+}
+
+func (w workloadRequests) forStatus(appliedRequests map[string]*lpxv1alpha1.LPUPipelineRequest, group *grovev1alpha1.PodCliqueScalingGroup, pcs *grovev1alpha1.PodCliqueSet, dgd *v1beta1.DynamoGraphDeployment, name string, members int, applied bool) (requests map[string]*lpxv1alpha1.LPUPipelineRequest, matching, verified bool) {
+	if w.workload != nil && len(w.workload.ComponentNames()) == members {
+		return w.retained, w.matches(pcs, group), true
+	}
+	if !applied {
+		return w.retained, w.projectionsMatch(pcs, group), false
+	}
+	// Only an unresolved model can borrow a receipt from the applied template.
+	requests = make(map[string]*lpxv1alpha1.LPUPipelineRequest)
+	maps.Copy(requests, w.retained)
+	replicas := ptr.Deref(dgd.GetComponentByName(name).Replicas, group.Spec.Replicas)
+	for key, request := range appliedRequests {
+		ref := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef
+		if ref.Name != group.Name || ref.ReplicaIndex >= int64(replicas) {
+			continue
+		}
+		if w.workload != nil && slices.ContainsFunc(w.workload.ModelProjections(), func(p *lpx.ModelProjection) bool {
+			return p.Model() == request.Annotations[pipelineRequestModelAnnotation]
+		}) {
+			continue
+		}
+		requests[key] = request
+	}
+	return requests, w.projectionsMatch(pcs, group), true
+}
+
+func (w workloadRequests) projectionsMatch(pcs *grovev1alpha1.PodCliqueSet, group *grovev1alpha1.PodCliqueScalingGroup) bool {
+	if w.workload != nil {
+		for _, projection := range w.workload.ModelProjections() {
+			if !slices.ContainsFunc(pcs.Spec.Template.Cliques, func(template *grovev1alpha1.PodCliqueTemplateSpec) bool {
+				return slices.Contains(group.Spec.CliqueNames, template.Name) && template.Annotations[lpxv1alpha1.PodModelAnnotation] == projection.Model() && template.Annotations[lpx.WorkloadDigestAnnotation] == projection.Digest().String() && template.Annotations[lpxv1alpha1.CompilerSnapshotDigestAnnotation] == projection.CompilerSnapshotDigest()
+			}) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (w workloadRequests) matches(pcs *grovev1alpha1.PodCliqueSet, group *grovev1alpha1.PodCliqueScalingGroup) bool {
+	digest := w.workload.Digest().String()
+	if group.Annotations[lpx.WorkloadDigestAnnotation] != digest {
+		return false
+	}
+	for _, config := range pcs.Spec.Template.PodCliqueScalingGroupConfigs {
+		if grovecommon.GeneratePodCliqueScalingGroupName(grovecommon.ResourceNameReplica{Name: pcs.Name, Replica: 0}, config.Name) == group.Name {
+			return config.Annotations[lpx.WorkloadDigestAnnotation] == digest
+		}
+	}
+	return false
+}
+
+// A changed model can still have an owned sibling at the same ordinal.
+// It participates in cleanup but cannot supply a deadline or a receipt.
+func (w workloadRequests) observed(requests map[string]*lpxv1alpha1.LPUPipelineRequest, expired []*lpxv1alpha1.LPUPipelineRequest) []*lpxv1alpha1.LPUPipelineRequest {
+	ordinals := make(map[int64]bool, len(expired))
+	for _, request := range expired {
+		ordinals[request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex] = true
+	}
+	observed := slices.Collect(maps.Values(w.retained))
+	for _, desired := range w.missing {
+		current := requests[desired.Name]
+		if current == nil || !current.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if ref := current.Spec.MaterializationTarget.PodCliqueScalingGroupRef; ref != nil && ordinals[ref.ReplicaIndex] && *ref == *desired.Spec.MaterializationTarget.PodCliqueScalingGroupRef {
+			observed = append(observed, current)
+		}
+	}
+	return observed
+}
+
+// A replaced engine above live capacity can block recovery after an interrupted
+// scale-in. Leave expired ordinals to deadline cleanup and wait for all releases.
+func retireReplacedRequests(groups map[string]*grovev1alpha1.PodCliqueScalingGroup, requests, desired map[string]*lpxv1alpha1.LPUPipelineRequest, missing, expired []*lpxv1alpha1.LPUPipelineRequest) {
+	protected := make(map[lpxv1alpha1.PodCliqueScalingGroupReference]bool)
+	for _, request := range expired {
+		protected[*request.Spec.MaterializationTarget.PodCliqueScalingGroupRef] = true
+	}
+	for _, request := range missing {
+		if current := requests[request.Name]; current != nil && pipelineRequestCommitted(current) {
+			protected[*request.Spec.MaterializationTarget.PodCliqueScalingGroupRef] = true
+		}
+	}
+	for _, request := range missing {
+		ref := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef
+		current := requests[request.Name]
+		if current == nil || protected[*ref] || ref.ReplicaIndex < int64(groups[ref.Name].Spec.Replicas) {
+			continue
+		}
+		if old := current.Spec.MaterializationTarget.PodCliqueScalingGroupRef; old != nil && *old == *ref {
+			delete(desired, request.Name)
+		}
+	}
+}
+
+func requestsByGroup(deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup, requests map[string]*lpxv1alpha1.LPUPipelineRequest, workloads []*lpx.Workload) map[string]workloadRequests {
+	intent := make(map[string]workloadRequests, len(workloads))
+
+	for _, workload := range workloads {
+		group := pcsgs[workload.ScalingGroup()]
+		if group == nil {
+			continue
+		}
+		replicas := ptr.Deref(dgd.GetComponentByName(workload.ServingComponentName()).Replicas, group.Spec.Replicas)
+		if lpx.ValidateReplicas(replicas) != nil {
+			continue
+		}
+		retained, missing := resolvePipelineRequests(deployment, requests, workload, replicas)
+		intent[group.Name] = workloadRequests{workload: workload, retained: retained, missing: missing}
+	}
+	return intent
+}
+
+// resolvePipelineRequests returns matching live requests and the requests that
+// still need publication in replica/model order.
 // Pointer inputs are non-nil; deployment has a validated DGD controller owner.
 // currentRequests contains owned observations indexed by name and may be nil.
 // Inputs are not mutated; owner references are added only on publication.
@@ -115,19 +238,15 @@ func resolvePipelineRequests(
 				Spec: workload.RequestSpec(index, replica),
 			}
 
-			if currentRequest := currentRequests[request.Name]; currentRequest != nil && pipelineRequestMatches(currentRequest, request) {
-				requests[request.Name] = currentRequest
-				if !currentRequest.DeletionTimestamp.IsZero() {
-					missing = append(missing, request)
-				}
-			} else {
-				request.Labels = map[string]string{
-					consts.KubeLabelDynamoGraphDeploymentName: dgdOwner.Name,
-					deploymentUIDLabel:                        string(deployment.UID),
-				}
-				requests[request.Name] = request
-				missing = append(missing, request)
+			if current := currentRequests[request.Name]; current != nil && current.DeletionTimestamp.IsZero() && pipelineRequestMatches(current, request) {
+				requests[request.Name] = current
+				continue
 			}
+			request.Labels = map[string]string{
+				consts.KubeLabelDynamoGraphDeploymentName: dgdOwner.Name,
+				deploymentUIDLabel:                        string(deployment.UID),
+			}
+			missing = append(missing, request)
 		}
 	}
 
@@ -234,7 +353,7 @@ func (r *graphReconciler) reconcilePipelineRequests(
 			}
 		}
 	}
-	setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for Grove replicas and their LPX requests to reach the desired build")
+	setWorkloadPending(deployment, "Waiting for Grove replicas and their LPX requests to reach the desired build")
 	return nil
 }
 
@@ -265,7 +384,8 @@ func pipelineRequestsPendingDeletion(
 	desiredRequests map[string]*lpxv1alpha1.LPUPipelineRequest,
 ) []*lpxv1alpha1.LPUPipelineRequest {
 	var pending []*lpxv1alpha1.LPUPipelineRequest
-	for _, request := range requests {
+	for _, name := range slices.Sorted(maps.Keys(requests)) {
+		request := requests[name]
 		if _, desired := desiredRequests[request.Name]; !desired || !request.DeletionTimestamp.IsZero() {
 			pending = append(pending, request)
 		}
@@ -276,19 +396,13 @@ func pipelineRequestsPendingDeletion(
 // A stale digest cannot authorize deletion. Without a manifest, only
 // external scale-in can retire an excess request.
 func (r *graphReconciler) retireExternalRequests(
-	ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment,
-	pcs *grovev1alpha1.PodCliqueSet, groups map[string]*grovev1alpha1.PodCliqueScalingGroup,
+	ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, external map[string]bool,
+	groups map[string]*grovev1alpha1.PodCliqueScalingGroup,
 	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
 ) error {
-	byComponent := scalingGroupsByComponent(pcs, groups)
-	external := make(map[string]bool)
-	for name := range lpx.ComponentGroups(dgd) {
-		if group := byComponent[name]; group != nil && dgd.GetComponentByName(name).Replicas == nil {
-			external[group.Name] = true
-		}
-	}
 	var released []*lpxv1alpha1.LPUPipelineRequest
-	for _, request := range requests {
+	for _, name := range slices.Sorted(maps.Keys(requests)) {
+		request := requests[name]
 		if !request.DeletionTimestamp.IsZero() {
 			markRetiringRequests(deployment)
 			continue
@@ -318,7 +432,8 @@ func pipelineRequestCommitted(request *lpxv1alpha1.LPUPipelineRequest) bool {
 // derived desired requests. Both maps may be nil before initial PCS creation.
 func (r *graphReconciler) removeReleasedAgentPods(ctx context.Context, pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup, requests map[string]*lpxv1alpha1.LPUPipelineRequest) error {
 	var cleanupErr error
-	for _, request := range requests {
+	for _, name := range slices.Sorted(maps.Keys(requests)) {
+		request := requests[name]
 		status := request.Status
 		if !request.DeletionTimestamp.IsZero() || status == nil || status.Phase != lpxv1alpha1.RequestPhaseReleasing || status.Committed == nil {
 			continue
@@ -415,17 +530,24 @@ func (r *graphReconciler) removeReleasedAgentPod(ctx context.Context, pcsgs map[
 // deletePipelineRequests accepts already-validated LPRs. Terminating requests
 // remain pending; Grove and garbage collection own Pod cleanup.
 func (r *graphReconciler) deletePipelineRequests(ctx context.Context, requests []*lpxv1alpha1.LPUPipelineRequest) error {
+	var failures error
+	blocked := make(map[string]bool)
 	for _, request := range requests {
+		group := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name
+		if blocked[group] {
+			continue
+		}
 		if !request.DeletionTimestamp.IsZero() {
 			continue
 		}
 
 		if err := client.IgnoreNotFound(r.Delete(ctx, request, client.Preconditions{UID: &request.UID, ResourceVersion: &request.ResourceVersion})); err != nil {
-			return fmt.Errorf("delete LPUPipelineRequest %q: %w", request.Name, err)
+			blocked[group] = true
+			failures = errors.Join(failures, fmt.Errorf("delete LPUPipelineRequest %q: %w", request.Name, err))
 		}
 	}
 
-	return nil
+	return failures
 }
 
 // replicaCliquesMatch requires all roles at the desired revision, before Pods can schedule.

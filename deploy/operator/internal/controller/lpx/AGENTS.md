@@ -58,12 +58,21 @@ SPDX-License-Identifier: Apache-2.0
   `CompilerSnapshotDigestAnnotation` records compiler provenance and is part of
   immutable LPR intent. Neither input revision nor generation defines a batch.
 - Accept restart completion only when the child's input revision matches the
-  current DGD. A matching restart token and an old Ready condition are insufficient.
+  current DGD and the selected restart has reached the child. Check the persisted
+  restart generation separately. The marker suffix retains delivery evidence
+  across a legacy spec update. Install the LPX CRD before the operator so the
+  API retains restart generations and scheduling failure evidence.
 
 # Observation and Retries
 
 - Read workload dependencies through the cached client and validate them once
-  per reconciliation; do not add uncached reads or pre-write revalidation.
+  per reconciliation. On an identity Secret cache miss during download,
+  read the Secret directly before comparing templates. This also handles
+  delayed cache delivery when no download retries remain. Do not create the
+  Secret during this check or repeat the read before a write.
+- Before expansion or publication, check the live child UID, generation,
+  deletion state and scheduling failure. This read protects against a cache
+  entry that predates the failure. It is independent of the Secret fallback.
 - Cyborg GPU resolution is a validation-only exception to dependency watches.
   Do not add ResourceClaim, ResourceClaimTemplate, or DeviceClass watches for it:
   the resolved count does not affect the rendered workload. Lookup failures use
@@ -89,8 +98,9 @@ SPDX-License-Identifier: Apache-2.0
   "stop this pass" signal.
 - Reserve `RequeueAfter` for scheduling deadlines, bounded error retries while
   a deadline is active, and external download checks. The other deliberate use
-  is the follow-up after recording `SchedulingFailed`, because status-only
-  LPXGD updates are filtered. Ordinary errors use controller-runtime backoff.
+  is the follow-up after recording `SchedulingFailed`, to start cleanup
+  promptly. Child condition and component changes also wake reconciliation
+  so that late observations cannot hide a correction. Ordinary errors use controller-runtime backoff.
 - Synchronize the desired PCS before any replica write, including scale-down and
   deadline cleanup. After a PCS write, wait for its watched cache observation. Use
   the shared scaling predicate to defer Coherent replica writes until Grove's
@@ -270,16 +280,22 @@ SPDX-License-Identifier: Apache-2.0
   status and a committed execution accepted for that generation.
 - Exemption is not readiness: `NoFit` remains pending, and `Bound` still requires
   Grove runtime readiness.
-- The deadline is best effort: PCSG observation, download checks, compiler-registry
-  resolution and desired-state validation precede expiry evaluation. Their failures can delay
-  failure reporting and deadline cleanup indefinitely, including after expiry.
+- The deadline is best effort. PCSG observation, manifest resolution and
+  desired-state validation precede expiry evaluation. A pending download does
+  not block cleanup when the observed template matches the resolved workload.
 
 # Scheduling Failure and Cleanup
 
 - Persist `SchedulingFailed` and observe it in a later reconciliation before
   cleanup. Its timestamp must cover the expired scheduling cycles; a newer cycle
-  needs a renewed failure record.
-- Re-evaluate expiry from current request status on every pass. Do not delete
+  needs a renewed failure record. Match group, model, ordinal and scheduling
+  start in `failedSchedulingStarts`. A current Bound receipt ends that cycle. Keep covered cycles through policy edits
+  and renewal for another model. Clear them on retry after the cycles end.
+  Older status without this evidence requires a fresh failure before cleanup.
+  An edit made before that observation can require a second retry edit.
+- Evaluate deadlines only for selected ordinals. A Coherent update can
+  keep a removed ordinal alive while its deadline no longer applies.
+  Re-evaluate expiry from current request status on every pass. Do not delete
   a request solely because it expired in an earlier pass. The condition records
   failure, not a deletion queue; do not persist an expired-request UID list.
 - Evaluate deadline cleanup independently for each workload. One expired model
@@ -340,8 +356,12 @@ SPDX-License-Identifier: Apache-2.0
   minutes. Success or release by the last owner resets the attempt count.
 - Release removed build URLs when inputs change. During partial discovery,
   retain the checkpoints of immutable builds that the DGD still selects.
-- For an applied input, observe live Grove roles and matching LPRs during a
-  download or manifest outage. Preserve current scheduling failures. A draft
+- Read owned Grove roles and LPRs before manifest resolution. Evaluate
+  these observations even if a manifest read fails. A resolved build
+  excludes superseded scheduler receipts.
+  WorkloadApplied records the generation whose rendered layout and spec
+  match the observed PCS. It does not certify live capacity.
+  Preserve current scheduling failures. A draft
   can have ready Grove instances while a missing Agent request reduces joint
   availability.
 - Use observed external capacity to retire excess LPRs after scheduler release.

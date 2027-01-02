@@ -53,19 +53,12 @@ const (
 	identityMountPath = "/etc/lpx/identity"
 )
 
-// resolveWorkloads resolves and names each workload using the selected checkpoint policy.
-// deployment and dgd must be non-nil; dgd must have passed admission.
-// Inputs are not mutated.
-func (r *graphReconciler) resolveWorkloads(
-	ctx context.Context,
-	deployment *v1alpha1.LPXGraphDeployment,
-	dgd *v1beta1.DynamoGraphDeployment,
-) ([]*lpx.Workload, error) {
+func (r *graphReconciler) workloadRegistry(deployment *v1alpha1.LPXGraphDeployment) lpx.ModelRegistry {
 	registry := r.modelRegistry
 	if !adoptBuildCheckpoints(r.config.Infrastructure.ModelExpressURL, deployment) {
 		registry = lpx.WithoutBuildCheckpoints(registry)
 	}
-	return lpx.ResolveWorkloads(ctx, r.Client, dgd, dynamo.PCSNameForLPX(deployment), registry)
+	return registry
 }
 
 // renderPodCliqueSet composes resolved workloads into one Grove envelope with
@@ -118,6 +111,9 @@ func (r *graphReconciler) renderPodCliqueSet(
 		}
 
 		for _, clique := range rendered.Cliques {
+			if revision := dynamo.LPXRestartRevision(deployment.Annotations); revision != "" {
+				clique.Annotations[dynamo.LPXRestartRevisionAnnotation] = revision
+			}
 			if token := deployment.Annotations[dynamo.LPXRestartAnnotation]; token != "" {
 				clique.Annotations[consts.RestartAnnotation] = token
 			}
@@ -125,7 +121,7 @@ func (r *graphReconciler) renderPodCliqueSet(
 			// labels of a pin. An authored label would make a new Pod look placed, and no
 			// controller removes an authored gate. Kubernetes accepts a gate only at Pod
 			// creation, so the gate of a placed Cyborg is in its template.
-			for _, label := range []string{cyborgPlacementLabel, cyborgFabricPodLabel, cyborgFabricPodRankLabel, cyborgReplicaIndexLabel} {
+			for _, label := range []string{cyborgPlacementLabel, cyborgFabricPodLabel, cyborgFabricPodRankLabel, cyborgReplicaIndexLabel, cyborgPinWidth} {
 				delete(clique.Labels, label)
 			}
 			clique.Spec.PodSpec.SchedulingGates = slices.DeleteFunc(slices.Clone(clique.Spec.PodSpec.SchedulingGates), func(gate corev1.PodSchedulingGate) bool {
@@ -244,12 +240,18 @@ func (r *graphReconciler) renderDesiredPodCliqueSet(
 	dgd *v1beta1.DynamoGraphDeployment,
 	workloads []*lpx.Workload,
 	existingPCS *grovev1alpha1.PodCliqueSet,
+	createIdentity bool,
 ) (*grovev1alpha1.PodCliqueSet, []client.Object, error) {
 	pcs, resources, err := r.renderPodCliqueSet(ctx, deployment, dgd, workloads, existingPCS)
 	if err != nil {
 		return nil, nil, err
 	}
-	return pcs, resources, r.stampClientIdentity(ctx, dgd, pcs)
+	err = r.stampClientIdentity(ctx, dgd, pcs, createIdentity)
+	// A cache miss cannot authorize creation or a template comparison during a download.
+	if !createIdentity && apierrors.IsNotFound(err) {
+		return nil, nil, nil
+	}
+	return pcs, resources, err
 }
 
 // stampClientIdentity gives every LPX Pod its DGD's UID label, and mounts into each agent Pod's main
@@ -258,12 +260,15 @@ func (r *graphReconciler) renderDesiredPodCliqueSet(
 // also publish the certificate in an annotation, so node-side software can authenticate them.
 // Secret references to the cluster-wide MPI SSH Secret in LPX Pods get the DGD's own SSH key pair
 // instead, under the same key names, so one DGD's key no longer opens another DGD's Pods.
-func (r *graphReconciler) stampClientIdentity(ctx context.Context, dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet) error {
+func (r *graphReconciler) stampClientIdentity(ctx context.Context, dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet, create bool) error {
 	name := "lpx-id-" + string(dgd.UID)
 	key := client.ObjectKey{Namespace: dgd.Namespace, Name: name}
 	identity := &corev1.Secret{}
 	err := r.Get(ctx, key, identity)
-	if apierrors.IsNotFound(err) {
+	if !create && apierrors.IsNotFound(err) {
+		err = r.apiReader.Get(ctx, key, identity)
+	}
+	if create && apierrors.IsNotFound(err) {
 		if identity, err = newClientIdentitySecret(dgd.Namespace, name); err == nil {
 			if err = controllerutil.SetControllerReference(dgd, identity, r.Scheme()); err == nil {
 				// An earlier reconcile may have created it before the cache observed it.

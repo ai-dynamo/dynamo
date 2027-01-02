@@ -30,9 +30,18 @@ import (
 )
 
 func TestDGDPrimaryPredicateObservesMetadataWithoutGenerationChanges(t *testing.T) {
-	t.Log("The primary predicate combines metadata and generation/deletion changes, not status")
+	t.Log("Observe LPX replica changes and ignore unrelated status writes")
 	old := &v1beta1.DynamoGraphDeployment{Generation: 1}
+	old.Spec.Components = []v1beta1.DynamoComponentDeploymentSharedSpec{{ComponentName: "engine", ComponentType: v1beta1.ComponentTypeLPX}, {ComponentName: "other", ComponentType: v1beta1.ComponentTypeFrontend}}
+	old.Status.Components = map[string]v1beta1.ComponentReplicaStatus{"engine": {AvailableReplicas: new(int32(0))}}
+	old.Status.Conditions = []metav1.Condition{{Type: "Ready", Message: "first"}}
 	filter := dgdPrimaryPredicate()
+	ordinary := old.DeepCopy()
+	ordinary.Spec.Components = ordinary.Spec.Components[1:]
+	changed := ordinary.DeepCopy()
+	changed.Status.State = v1beta1.DGDStatePending
+	changed.Status.Conditions[0].Message = "next"
+	assert.False(t, filter.Update(event.UpdateEvent{ObjectOld: ordinary, ObjectNew: changed}))
 	for _, test := range []struct {
 		name   string
 		mutate func(*v1beta1.DynamoGraphDeployment)
@@ -47,8 +56,13 @@ func TestDGDPrimaryPredicateObservesMetadataWithoutGenerationChanges(t *testing.
 			now := metav1.Now()
 			o.DeletionTimestamp = &now
 		}, true},
+		{"LPX recovery", func(o *v1beta1.DynamoGraphDeployment) {
+			o.Status.Components = map[string]v1beta1.ComponentReplicaStatus{"engine": {AvailableReplicas: new(int32(1))}}
+		}, true},
+		{"diagnostic only", func(o *v1beta1.DynamoGraphDeployment) { o.Status.Conditions[0].Message = "next" }, true},
+		{"graph outcome", func(o *v1beta1.DynamoGraphDeployment) { o.Status.State = v1beta1.DGDStateFailed }, true},
 		{"status noise", func(o *v1beta1.DynamoGraphDeployment) {
-			o.Status.State = v1beta1.DGDStateSuccessful
+			o.Status.Components["other"] = v1beta1.ComponentReplicaStatus{Replicas: 1}
 			o.ResourceVersion = "2"
 		}, false},
 	} {
@@ -56,6 +70,10 @@ func TestDGDPrimaryPredicateObservesMetadataWithoutGenerationChanges(t *testing.
 			changed := old.DeepCopy()
 			test.mutate(changed)
 			assert.Equal(t, test.want, filter.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: changed}))
+			if test.name == "LPX recovery" {
+				assert.True(t, filter.Update(event.UpdateEvent{ObjectOld: changed, ObjectNew: old}))
+				assert.False(t, filter.Update(event.UpdateEvent{ObjectOld: changed, ObjectNew: changed.DeepCopy()}))
+			}
 		})
 	}
 }

@@ -6,7 +6,9 @@
 package lpx
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"time"
@@ -38,7 +40,7 @@ func pipelineRequestDeadlines(requests map[string]*lpxv1alpha1.LPUPipelineReques
 			continue
 		}
 
-		// Desired requests awaiting publication have neither timestamp yet.
+		// Wait for a scheduling start or creation timestamp.
 		started := pipelineRequestSchedulingStartedAt(request)
 		if started.IsZero() {
 			continue
@@ -123,45 +125,46 @@ func (r *graphReconciler) reconcileSchedulingFailure(
 	deployment *v1alpha1.LPXGraphDeployment,
 	pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup,
 	explicitReplicas map[string]*int32,
-	requests, desiredRequests map[string]*lpxv1alpha1.LPUPipelineRequest,
+	intent map[string]workloadRequests,
+	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
 	expired []*lpxv1alpha1.LPUPipelineRequest,
 	scalingBlocked bool,
 ) (ctrl.Result, error) {
 	// Persist evidence covering every expired cycle before deleting any expired request.
-	if len(expired) > 0 && !schedulingFailureCoversPipelineRequests(deployment, expired) {
+	if !schedulingFailureCoversPipelineRequests(deployment, expired) {
+		starts := make(map[string][]int64)
+		for _, request := range requests {
+			if request.DeletionTimestamp.IsZero() && coveredCycle(deployment, request) {
+				recordSchedulingStart(starts, request)
+			}
+		}
+		for _, request := range expired {
+			recordSchedulingStart(starts, request)
+		}
+		deployment.Status.FailedSchedulingStarts = starts
 		setSchedulingFailedCondition(deployment, true)
 		return ctrl.Result{RequeueAfter: time.Nanosecond}, nil
 	}
 	setSchedulingFailedCondition(deployment, false)
 
-	// Partition both collections by their actual target; ordinals belong to one workload.
+	// Ordinals belong to one workload.
 	expiredByGroup := make(map[string][]*lpxv1alpha1.LPUPipelineRequest)
 	for _, request := range expired {
 		name := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name
 		expiredByGroup[name] = append(expiredByGroup[name], request)
 	}
-	requestsByGroup := make(map[string][]*lpxv1alpha1.LPUPipelineRequest)
-	for _, request := range requests {
-		if _, desired := desiredRequests[request.Name]; !desired {
-			continue
-		}
-		name := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name
-		if len(expiredByGroup[name]) > 0 {
-			requestsByGroup[name] = append(requestsByGroup[name], request)
-		}
-	}
-
+	var cleanupErr error
 	// An interior failure in one workload does not prevent another workload's suffix cleanup.
 	for _, name := range slices.Sorted(maps.Keys(expiredByGroup)) {
 		// Preserve owned suffixes until their capacity can be reduced before deletion.
 		if scalingBlocked && explicitReplicas[name] != nil {
 			continue
 		}
-		if err := r.reconcileExpiredPipelineRequests(ctx, pcsgs[name], requestsByGroup[name], expiredByGroup[name], explicitReplicas[name] != nil); err != nil {
-			return ctrl.Result{}, err
+		if err := r.reconcileExpiredPipelineRequests(ctx, pcsgs[name], intent[name].observed(requests, expiredByGroup[name]), expiredByGroup[name], explicitReplicas[name] != nil); err != nil {
+			cleanupErr = errors.Join(cleanupErr, err)
 		}
 	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, cleanupErr
 }
 
 // reconcileExpiredPipelineRequests removes only complete expired trailing replicas.
@@ -176,7 +179,11 @@ func (r *graphReconciler) reconcileExpiredPipelineRequests(
 	manageReplicas bool,
 ) error {
 	// Use the observed capacity to decide which ordinals are safe to remove.
-	replicas, removed := expiredPipelineRequestSuffix(requests, expired, pcsg.Spec.Replicas)
+	var minimum *int32
+	if manageReplicas {
+		minimum = pcsg.Spec.MinAvailable
+	}
+	replicas, removed := expiredPipelineRequestSuffix(requests, expired, pcsg.Spec.Replicas, minimum)
 	if len(removed) == 0 {
 		return nil
 	}
@@ -191,59 +198,57 @@ func (r *graphReconciler) reconcileExpiredPipelineRequests(
 	return r.deletePipelineRequests(ctx, removed)
 }
 
-// expiredPipelineRequestSuffix returns complete workload replicas only when every
-// expired replica belongs to one contiguous trailing suffix. It orders the
-// expired requests last so transient sibling cleanup leaves durable expiry
-// evidence for the next reconciliation. An interior failure blocks all
-// scale-down so a healthy higher ordinal is never removed.
-// For four replicas, expiry at {2,3} removes that suffix; {0,3} removes nothing.
-// All requests must already be validated and target the same scaling group;
-// expired is a subset of requests.
+// Cleanup requires every live or still-published ordinal from the first
+// expiry onward to have expired. A prior pass may already have removed some
+// requests above live capacity. Delete siblings first to preserve evidence.
 func expiredPipelineRequestSuffix(
 	requests []*lpxv1alpha1.LPUPipelineRequest,
 	expired []*lpxv1alpha1.LPUPipelineRequest,
-	replicas int32,
+	replicas int32, minimum *int32,
 ) (int32, []*lpxv1alpha1.LPUPipelineRequest) {
 	if len(expired) == 0 {
 		return replicas, nil
 	}
-	failedReplicas := make(map[int64]struct{}, len(expired))
+	failedReplicas := make(map[int64]bool, len(expired))
+	expiredNames := make(map[string]bool, len(expired))
+	first := expired[0].Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex
 	for _, request := range expired {
-		replica := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex
-		failedReplicas[replica] = struct{}{}
+		ordinal := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex
+		first = min(first, ordinal)
+		failedReplicas[ordinal] = true
+		expiredNames[request.Name] = true
 	}
-
-	// Find the maximal expired suffix, not a cutoff at the minimum expired ordinal.
-	targetReplicas := int64(replicas)
-	for targetReplicas > 0 {
-		if _, failed := failedReplicas[targetReplicas-1]; !failed {
-			break
-		}
-		targetReplicas--
-	}
-
-	// Any hole blocks all cleanup, even a separate expired trailing suffix.
-	for replica := range failedReplicas {
-		if replica < targetReplicas {
+	for ordinal := first; ordinal < int64(replicas); ordinal++ {
+		if !failedReplicas[ordinal] {
 			return replicas, nil
 		}
-	}
-
-	expiredNames := make(map[string]struct{}, len(expired))
-	for _, request := range expired {
-		expiredNames[request.Name] = struct{}{}
 	}
 	siblings := make([]*lpxv1alpha1.LPUPipelineRequest, 0, len(requests))
 	for _, request := range requests {
 		replica := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex
 
-		// Include LPRs beyond the live count to finish cleanup after an earlier scale write.
-		if replica < targetReplicas {
+		if replica < first {
 			continue
 		}
-		if _, expired := expiredNames[request.Name]; !expired {
+		if !failedReplicas[replica] {
+			return replicas, nil
+		}
+		if !expiredNames[request.Name] {
 			siblings = append(siblings, request)
 		}
 	}
-	return int32(targetReplicas), append(siblings, expired...)
+	// A failed delete must leave a contiguous live suffix for the next pass.
+	slices.SortFunc(siblings, func(a, b *lpxv1alpha1.LPUPipelineRequest) int { return cmp.Compare(a.Name, b.Name) })
+	removed := append(siblings, expired...)
+	slices.SortFunc(removed[len(siblings):], func(a, b *lpxv1alpha1.LPUPipelineRequest) int {
+		return cmp.Or(cmp.Compare(a.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex, b.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex), cmp.Compare(a.Name, b.Name))
+	})
+	remaining := min(replicas, int32(first))
+	if minimum != nil && remaining > 0 && remaining < *minimum {
+		remaining = min(*minimum, replicas)
+		removed = slices.DeleteFunc(removed, func(req *lpxv1alpha1.LPUPipelineRequest) bool {
+			return req.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex < int64(remaining)
+		})
+	}
+	return remaining, removed
 }

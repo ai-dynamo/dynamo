@@ -7,10 +7,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
@@ -105,7 +107,11 @@ func TestSharedDownload(t *testing.T) {
 		require.Contains(t, recorder.warnings[4], "offline")
 		q.releaseExcept(client.ObjectKeyFromObject(first), nil)
 		q.releaseExcept(client.ObjectKeyFromObject(second), nil)
-		q.ensure(first, "build", run)
+		q.ensure(first, "build", func(ctx context.Context) (bool, error) {
+			calls.Add(1)
+			<-ctx.Done()
+			return false, errors.New("late failure")
+		})
 		synctest.Wait()
 		require.EqualValues(t, 4, calls.Load())
 		time.Sleep(29 * time.Second)
@@ -114,13 +120,29 @@ func TestSharedDownload(t *testing.T) {
 		q.ensure(replacement, "build", run)
 		synctest.Wait()
 		require.EqualValues(t, 5, calls.Load())
-		t.Log("The old retry timer must not shorten the replacement owner’s delay")
+		t.Log("The old result must not shorten the replacement owner’s delay")
 		time.Sleep(time.Second)
 		synctest.Wait()
 		require.EqualValues(t, 5, calls.Load())
 		time.Sleep(29 * time.Second)
 		synctest.Wait()
 		require.EqualValues(t, 6, calls.Load())
+		require.Len(t, recorder.warnings, 7)
+		require.Contains(t, recorder.warnings[5], "recreated Warning ModelDownloadFailed")
+		require.Contains(t, recorder.warnings[5], "attempt 1/3: offline")
+		require.Contains(t, recorder.warnings[6], "attempt 2/3: offline")
+		q.releaseExcept(client.ObjectKeyFromObject(replacement), nil)
+		q.ensure(first, "build", run)
+		synctest.Wait()
+		time.Sleep(29 * time.Second)
+		q.ensure(replacement, "build", run)
+		synctest.Wait()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 8, calls.Load())
+		time.Sleep(29 * time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 9, calls.Load())
 	})
 }
 
@@ -163,28 +185,52 @@ func TestSharedDownloadRefresh(t *testing.T) {
 }
 
 func TestEndpointChangeRequiresConfirmation(t *testing.T) {
+	buildID := modelDownloadTestBuildID + strings.Repeat("a", 1000)
 	child, dgd, _ := newLPXTestDGD(t, lpx.PipelineSingle)
-	dgd.Spec.Components[0].LPX.BuildID = modelDownloadTestBuildID
+	dgd.Spec.Components[0].LPX.BuildID = buildID
 	registry := newModelDownloadRegistry(t)
-	registry.err = map[string]error{modelDownloadTestBuildID: errors.New("unavailable")}
+	registry.err = map[string]error{buildID: fmt.Errorf("model express download failed for %q: unavailable%s", buildID, strings.Repeat("界", 1000))}
 	r := newLPXTestReconciler(t, registry, child, dgd)
-	child.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: []string{modelDownloadTestBuildID}, LastCheckedAt: new(metav1.Now())}
+	child.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: []string{buildID}, LastCheckedAt: new(metav1.Now())}
 	child.Status.ObservedGeneration = child.Generation
 	require.NoError(t, r.Status().Update(t.Context(), child))
 	r.config.Infrastructure.ModelExpressURL = checkpointTestModelExpressURL
 	recorder := r.recorder.(*events.FakeRecorder)
-	startTestDownloadQueue(t, r.downloads)
+
 	ctx := t.Context()
 	key := client.ObjectKeyFromObject(child)
 	result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
 	require.NoError(t, err)
 	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
-	select {
-	case event := <-recorder.Events:
-		require.Contains(t, event, "Warning ModelDownloadFailed")
-		require.Contains(t, event, "unavailable")
-	case <-time.After(5 * time.Second):
-		t.Fatal("missing download warning")
+	processDownloads(t, r.downloads)
+	exhaustDownload(t, r.downloads, buildID)
+	for _, reason := range []string{"ModelDownloadFailed", "ModelDownloadFailed", "ModelDownloadExhausted"} {
+		require.NotEmpty(t, recorder.Events)
+		event := <-recorder.Events
+		prefix := "Warning " + reason + " "
+		require.True(t, strings.HasPrefix(event, prefix))
+		note := strings.TrimSpace(strings.TrimPrefix(event, prefix))
+		require.Contains(t, note, "unavailable")
+		require.LessOrEqual(t, len(note), 1024)
+		require.True(t, utf8.ValidString(note))
+		if reason == "ModelDownloadExhausted" {
+			require.True(t, strings.HasSuffix(note, "... Restore access and restart the operator or remove all references before retrying."))
+		} else {
+			require.True(t, strings.HasSuffix(note, "..."))
+		}
+	}
+	for _, attempt := range []int{1, maxDownloadAttempts} {
+		var previous string
+		for _, suffix := range []string{"1", "2"} {
+			id := modelDownloadTestBuildID + "?key=" + strings.Repeat("\u00a0", 300) + suffix
+			r.downloads.warn(dgd, id, &download{failures: attempt, err: errors.New("unavailable")})
+			warning := <-recorder.Events
+			require.Contains(t, warning, "unavailable")
+			require.NotEqual(t, previous, warning)
+			require.True(t, utf8.ValidString(warning))
+			require.LessOrEqual(t, len(warning), 1024)
+			previous = warning
+		}
 	}
 	require.NoError(t, r.Get(ctx, key, child))
 	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
@@ -195,7 +241,11 @@ func TestDownloadCapacityAndRelease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		recorder := events.NewFakeRecorder(10)
 		q := newDownloadQueue(recorder)
-		t.Cleanup(func() { require.Empty(t, recorder.Events) })
+		var stopped atomic.Int32
+		t.Cleanup(func() {
+			require.Empty(t, recorder.Events)
+			require.EqualValues(t, 5, stopped.Load())
+		})
 		startTestDownloadQueue(t, q)
 		owner := newModelDownloadDGD()
 		started := make(chan string, 5)
@@ -203,6 +253,7 @@ func TestDownloadCapacityAndRelease(t *testing.T) {
 			completed, exhausted := q.ensure(owner, key, func(ctx context.Context) (bool, error) {
 				started <- key
 				<-ctx.Done()
+				stopped.Add(1)
 				return false, ctx.Err()
 			})
 			require.False(t, exhausted)

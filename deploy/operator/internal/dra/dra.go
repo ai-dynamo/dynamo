@@ -135,6 +135,18 @@ func ResolveGPUCount(
 	podSpec *corev1.PodSpec,
 	resources corev1.ResourceRequirements,
 ) (int, error) {
+	return resolveGPUCount(ctx, cl, namespace, podSpec, resources, classifyDeviceRequest)
+}
+
+// ResolveLPXGPUCount requires positive GPU evidence before the controller may
+// replace an LPX workload or reduce capacity during a download.
+func ResolveLPXGPUCount(ctx context.Context, cl client.Reader, namespace string, podSpec *corev1.PodSpec, resources corev1.ResourceRequirements) (int, error) {
+	return resolveGPUCount(ctx, cl, namespace, podSpec, resources, classifyLPXDeviceRequest)
+}
+
+type classifyRequest func(*resourcev1.DeviceClass, []resourcev1.DeviceSelector) (bool, bool, error)
+
+func resolveGPUCount(ctx context.Context, cl client.Reader, namespace string, podSpec *corev1.PodSpec, resources corev1.ResourceRequirements, classify classifyRequest) (int, error) {
 	scalarCount, err := ExtractGPUCountFromResourceRequirements(resources)
 	if err != nil || scalarCount > 0 || len(resources.Claims) == 0 {
 		return scalarCount, err
@@ -153,7 +165,7 @@ func ResolveGPUCount(
 
 	total := 0
 	seen := make(map[string]struct{}, len(resources.Claims))
-	deviceClasses := newDeviceClassResolver(cl)
+	deviceClasses := &deviceClassResolver{reader: cl, cache: map[string]*resourcev1.DeviceClass{}, classify: classify}
 	for _, containerClaim := range resources.Claims {
 		key := containerClaim.Name + "\x00" + containerClaim.Request
 		if _, ok := seen[key]; ok {
@@ -501,15 +513,9 @@ func looksLikeGPUIdentifier(name string) bool {
 }
 
 type deviceClassResolver struct {
-	reader client.Reader
-	cache  map[string]*resourcev1.DeviceClass
-}
-
-func newDeviceClassResolver(reader client.Reader) *deviceClassResolver {
-	return &deviceClassResolver{
-		reader: reader,
-		cache:  map[string]*resourcev1.DeviceClass{},
-	}
+	classify classifyRequest
+	reader   client.Reader
+	cache    map[string]*resourcev1.DeviceClass
 }
 
 func (r *deviceClassResolver) isGPU(ctx context.Context, name string, requestSelectors []resourcev1.DeviceSelector) (bool, error) {
@@ -522,7 +528,7 @@ func (r *deviceClassResolver) isGPU(ctx context.Context, name string, requestSel
 		r.cache[name] = deviceClass
 	}
 
-	isGPU, known, err := classifyDeviceRequest(deviceClass, requestSelectors)
+	isGPU, known, err := r.classify(deviceClass, requestSelectors)
 	if err != nil {
 		return false, err
 	}

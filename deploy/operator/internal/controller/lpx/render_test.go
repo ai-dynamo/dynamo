@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -540,21 +541,23 @@ func TestLPXRenderingChecksFinalPodCliqueSetSize(t *testing.T) {
 	dgd := &v1beta1.DynamoGraphDeployment{}
 	require.NoError(t, yaml.Unmarshal(payload, dgd))
 	dgd.Annotations = map[string]string{"kai.scheduler/padding": ""}
-	workloads, err := lpx.ResolveWorkloads(t.Context(), newLPXGPUClient(t), dgd, dynamo.PCSNameForLPX(newLPXRenderDeployment(t, dgd)), newTestDataModelRegistry(t, t.TempDir()))
-	require.NoError(t, err)
+	workloads, _, failures := lpx.ResolveWorkloadGroups(t.Context(), newLPXGPUClient(t), dgd, dynamo.PCSNameForLPX(newLPXRenderDeployment(t, dgd)), newTestDataModelRegistry(t, t.TempDir()))
+	require.Empty(t, failures)
 	config := &configv1alpha1.OperatorConfiguration{}
 	runtimeConfig := &commoncontroller.RuntimeConfig{}
-	r := &graphReconciler{Client: newLPXGPUClient(t), config: config, runtimeConfig: runtimeConfig}
+	cl := newLPXGPUClient(t)
+	require.NoError(t, v1beta1.AddToScheme(cl.Scheme()))
+	r := &graphReconciler{Client: cl, apiReader: cl, config: config, runtimeConfig: runtimeConfig}
 	require.Len(t, workloads, 1)
 	selected := workloads[0]
-	pcs, _, err := r.renderPodCliqueSet(t.Context(), newLPXRenderDeployment(t, dgd), dgd, []*lpx.Workload{selected}, nil)
+	pcs, _, err := r.renderDesiredPodCliqueSet(t.Context(), newLPXRenderDeployment(t, dgd), dgd, []*lpx.Workload{selected}, nil, true)
 	require.NoError(t, err)
 	serialized, err := json.Marshal(pcs)
 	require.NoError(t, err)
 
 	t.Log("Accept exactly one MiB including final identity, discovery and scheduler metadata")
 	dgd.Annotations["kai.scheduler/padding"] = strings.Repeat("x", lpx.MaxRenderedPodCliqueSetBytes-len(serialized))
-	pcs, _, err = r.renderPodCliqueSet(t.Context(), newLPXRenderDeployment(t, dgd), dgd, []*lpx.Workload{selected}, nil)
+	pcs, _, err = r.renderDesiredPodCliqueSet(t.Context(), newLPXRenderDeployment(t, dgd), dgd, []*lpx.Workload{selected}, nil, true)
 	require.NoError(t, err)
 	serialized, err = json.Marshal(pcs)
 	require.NoError(t, err)
@@ -565,10 +568,10 @@ func TestLPXRenderingChecksFinalPodCliqueSetSize(t *testing.T) {
 
 	t.Log("Reject one additional final-metadata byte as a selected-render failure before publication")
 	dgd.Annotations["kai.scheduler/padding"] += "x"
-	pcs, resources, err := r.renderPodCliqueSet(t.Context(), newLPXRenderDeployment(t, dgd), dgd, []*lpx.Workload{selected}, nil)
-	require.ErrorContains(t, err, "rendered LPX PodCliqueSet is 1048577 bytes; maximum is 1048576")
-	require.Nil(t, pcs)
-	require.Nil(t, resources)
+	for _, create := range []bool{false, true} {
+		_, _, err := r.renderDesiredPodCliqueSet(t.Context(), newLPXRenderDeployment(t, dgd), dgd, []*lpx.Workload{selected}, nil, create)
+		require.ErrorContains(t, err, "rendered LPX PodCliqueSet is 1048577 bytes; maximum is 1048576")
+	}
 }
 
 func TestLPXRenderingPreservesCyborgOverrides(t *testing.T) {
@@ -602,8 +605,8 @@ func TestLPXRenderingPreservesCyborgOverrides(t *testing.T) {
 	leader.Spec.Volumes = append(leader.Spec.Volumes, authoredConfig)
 
 	t.Log("Render the complete LPX workload with ordinary pod spec overrides")
-	workloads, err := lpx.ResolveWorkloads(t.Context(), newLPXGPUClient(t), dgd, dynamo.PCSNameForLPX(newLPXRenderDeployment(t, dgd)), newTestDataModelRegistry(t, t.TempDir()))
-	require.NoError(t, err)
+	workloads, _, failures := lpx.ResolveWorkloadGroups(t.Context(), newLPXGPUClient(t), dgd, dynamo.PCSNameForLPX(newLPXRenderDeployment(t, dgd)), newTestDataModelRegistry(t, t.TempDir()))
+	require.Empty(t, failures)
 	require.Len(t, workloads, 1)
 	selected := workloads[0]
 	r := &graphReconciler{Client: newLPXGPUClient(t), config: &configv1alpha1.OperatorConfiguration{}, runtimeConfig: &commoncontroller.RuntimeConfig{}}
@@ -937,7 +940,7 @@ func renderLPXTestPodCliqueSet(
 	t.Helper()
 	rendered, _, err := reconciler.renderPodCliqueSet(ctx, deployment, dgd, []*lpx.Workload{desired.workload}, nil)
 	require.NoError(t, err)
-	require.NoError(t, reconciler.stampClientIdentity(ctx, dgd, rendered))
+	require.NoError(t, reconciler.stampClientIdentity(ctx, dgd, rendered, true))
 	return rendered
 }
 
@@ -1046,7 +1049,7 @@ func TestStampClientIdentity(t *testing.T) {
 	spec.Volumes = append(spec.Volumes, corev1.Volume{Name: "ssh-projected",
 		Projected: &corev1.ProjectedVolumeSource{Sources: []corev1.VolumeProjection{{Secret: &corev1.SecretProjection{
 			Name: "ssh-secret", Items: custom}}}}})
-	require.NoError(t, r.stampClientIdentity(ctx, dgd, fresh))
+	require.NoError(t, r.stampClientIdentity(ctx, dgd, fresh, true))
 	plain := 0
 	for _, clique := range fresh.Spec.Template.Cliques {
 		for _, volume := range clique.Spec.PodSpec.Volumes {
@@ -1067,7 +1070,7 @@ func TestStampClientIdentity(t *testing.T) {
 	t.Log("A Secret the DGD does not control is never adopted")
 	secret.OwnerReferences = nil
 	require.NoError(t, r.Update(ctx, secret))
-	require.ErrorContains(t, r.stampClientIdentity(ctx, dgd, again), "is not controlled by this DGD")
+	require.ErrorContains(t, r.stampClientIdentity(ctx, dgd, again, true), "is not controlled by this DGD")
 }
 
 func TestRecreatedClientIdentityRollsEveryClique(t *testing.T) {
@@ -1105,7 +1108,7 @@ func TestClientIdentityRejectsAuthoredVolumeOrMount(t *testing.T) {
 			r, desired := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
 			pcs, _, err := r.renderPodCliqueSet(ctx, child, dgd, []*lpx.Workload{desired.workload}, nil)
 			require.NoError(t, err)
-			require.ErrorContains(t, r.stampClientIdentity(ctx, dgd, pcs), "LPX agent template")
+			require.ErrorContains(t, r.stampClientIdentity(ctx, dgd, pcs, true), "LPX agent template")
 		})
 	}
 }
@@ -1415,4 +1418,9 @@ func TestLPXCyborgPlacementRejectsNamespaceRestrictedMode(t *testing.T) {
 	sets := &grovev1alpha1.PodCliqueSetList{}
 	require.NoError(t, r.List(ctx, sets))
 	require.Empty(t, sets.Items)
+}
+
+func (r *graphReconciler) resolveWorkloads(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment) ([]*lpx.Workload, error) {
+	workloads, _, failures := lpx.ResolveWorkloadGroups(ctx, r.Client, dgd, dynamo.PCSNameForLPX(deployment), r.workloadRegistry(deployment))
+	return workloads, errors.Join(failures...)
 }

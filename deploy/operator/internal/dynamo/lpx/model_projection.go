@@ -67,10 +67,6 @@ type ModelProjection struct {
 	checkpoint *Checkpoint
 }
 
-func (p *ModelProjection) Checkpoint() *Checkpoint {
-	return p.checkpoint
-}
-
 // CyborgPartitions returns, for each Cyborg partition of the build in pipeline
 // order, the number of scheduler partitions that the request has for it. A
 // partition that runs on the Cyborg GPU has none. The caller must not change it.

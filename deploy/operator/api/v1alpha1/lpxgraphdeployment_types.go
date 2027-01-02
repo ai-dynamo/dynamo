@@ -42,6 +42,10 @@ type LPXGraphDeploymentSpec struct {
 	// +kubebuilder:validation:Pattern="^sha256:[a-f0-9]{64}$"
 	// +required
 	InputRevision string `json:"inputRevision"`
+	// restartGeneration identifies the persisted parent selection, including
+	// repeated restart IDs. Legacy operators use the same inputRevision hash.
+	// +optional
+	RestartGeneration int64 `json:"restartGeneration,omitempty"`
 }
 
 // LPXComponentStatus reports logical replicas and readiness for one LPX component.
@@ -72,6 +76,11 @@ type LPXGraphDeploymentStatus struct {
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+	// failedSchedulingStarts maps each scaling group and model to Unix start
+	// seconds by replica ordinal. Zero means no recorded failure.
+	// A deadline edit must not grant a retry to a model that had not expired.
+	// +optional
+	FailedSchedulingStarts map[string][]int64 `json:"failedSchedulingStarts,omitempty"`
 	// components reports logical replicas by authored component name, never Agent Pods.
 	// +optional
 	Components map[string]LPXComponentStatus `json:"components,omitempty"`

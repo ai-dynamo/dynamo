@@ -27,6 +27,7 @@ import (
 	podcontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/pods"
 
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -115,7 +116,7 @@ func (r *DynamoGraphDeploymentReconciler) newGroveProgram() *groveProgram {
 		scalingAdapters: newDGDScalingAdaptersReconciler(r.Client, r.Recorder),
 		topology:        newDGDGroveTopologyConditionReconciler(r.Client),
 		gate:            r.RuntimeConfig.Gate,
-		lpx:             &dgdLPXHandoff{client: r.Client},
+		lpx:             &dgdLPXHandoff{client: r.Client, reader: r.APIReader},
 	}
 }
 
@@ -194,6 +195,10 @@ func (p *groveProgram) Reconcile(
 	programResult.Status.Restart = restart.Status
 	restartChanged := !apiequality.Semantic.DeepEqual(req.DGD.Status.Restart, restart.Status)
 
+	if err := p.lpx.recordRestartSelection(ctx, req.DGD, &programResult.Status); err != nil {
+		return programResult, err
+	}
+
 	groveResult, err := p.workloads.Reconcile(
 		ctx,
 		req,
@@ -223,11 +228,13 @@ func (p *groveProgram) Reconcile(
 		result.Reason = "scaling_deferred"
 		result.Message = Message(condition.Message)
 	}
-	if groveResult.ScalingDeferred || meta.FindStatusCondition(programResult.Status.Conditions, "ScalingDeferred") != nil {
-		meta.SetStatusCondition(&programResult.Status.Conditions, condition)
-	}
-
+	defer func() {
+		if condition.Status == metav1.ConditionTrue || meta.FindStatusCondition(programResult.Status.Conditions, "ScalingDeferred") != nil {
+			meta.SetStatusCondition(&programResult.Status.Conditions, condition)
+		}
+	}()
 	if req.DGD.HasLPXComponent() && restartChanged {
+		programResult.Status.Components = maps.Clone(req.DGD.Status.Components)
 		// Persist the selected restart before delivering its token to the child.
 		programResult.RequeueAfter = time.Nanosecond
 		return programResult, nil
@@ -246,7 +253,6 @@ func (p *groveProgram) Reconcile(
 				condition.Status = metav1.ConditionTrue
 				condition.Reason = deferred.Reason
 				condition.Message = deferred.Message
-				meta.SetStatusCondition(&programResult.Status.Conditions, condition)
 			}
 		}
 	}
@@ -278,7 +284,7 @@ func (p *groveProgram) Reconcile(
 	programResult.applyReconcileResult(req.DGD.Generation, result)
 	programResult.applyRetuneStatus(req.DGD, true)
 
-	// A status-only DGD update does not pass the primary predicate, so advance restart progress by requeueing.
+	// Restart status changes alone do not wake the primary predicate.
 	if restartChanged {
 		programResult.RequeueAfter = time.Nanosecond
 	}

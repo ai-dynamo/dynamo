@@ -13,6 +13,7 @@ import (
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -87,7 +88,7 @@ func readyCondition(generation int64, state v1beta1.DGDState, message string) me
 }
 
 // setPipelineRequestReadyCondition reports the first current failure, otherwise the first
-// non-Bound request, and returns whether every desired request is Bound.
+// non-Bound request, and returns whether every observed request is Bound.
 // Absent receipts and stale receipts are still pending.
 func setPipelineRequestReadyCondition(conditions *[]metav1.Condition, generation int64, requests map[string]*lpxv1alpha1.LPUPipelineRequest) bool {
 	// Failures outrank pending receipts; stable name order keeps diagnostics consistent.
@@ -133,7 +134,7 @@ func setPipelineRequestReadyCondition(conditions *[]metav1.Condition, generation
 func setPipelineRequestPhaseCondition(conditions *[]metav1.Condition, generation int64, status *lpxv1alpha1.LPUPipelineRequestStatus) {
 	// A missing or stale receipt cannot establish scheduler progress.
 	if status == nil {
-		meta.SetStatusCondition(conditions, readyCondition(generation, v1beta1.DGDStatePending, "LPUPipelineRequest is published"))
+		meta.SetStatusCondition(conditions, readyCondition(generation, v1beta1.DGDStatePending, "Waiting for the scheduler to observe the LPUPipelineRequest"))
 		return
 	}
 
@@ -179,6 +180,36 @@ func isSchedulingFailedConditionCurrent(deployment *v1alpha1.LPXGraphDeployment)
 		failed.ObservedGeneration >= deployment.Generation
 }
 
+func schedulingSlot(request *lpxv1alpha1.LPUPipelineRequest) (string, int) {
+	ref := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef
+	if ref == nil || ref.ReplicaIndex < 0 || ref.ReplicaIndex >= lpx.MaxWorkloadReplicas {
+		return "", -1
+	}
+	return ref.Name + "/" + request.Annotations[pipelineRequestModelAnnotation], int(ref.ReplicaIndex)
+}
+
+func recordSchedulingStart(starts map[string][]int64, request *lpxv1alpha1.LPUPipelineRequest) {
+	key, i := schedulingSlot(request)
+	if i < 0 {
+		return
+	}
+	slots := starts[key]
+	if i >= len(slots) {
+		slots = append(slots, make([]int64, i+1-len(slots))...)
+	}
+	slots[i] = pipelineRequestSchedulingStartedAt(request).Unix()
+	starts[key] = slots
+}
+
+func coveredCycle(deployment *v1alpha1.LPXGraphDeployment, request *lpxv1alpha1.LPUPipelineRequest) bool {
+	if status := request.Status; status != nil && status.Phase == lpxv1alpha1.RequestPhaseBound && status.ObservedGeneration != nil && *status.ObservedGeneration == request.Generation {
+		return false
+	}
+	key, i := schedulingSlot(request)
+	slots := deployment.Status.FailedSchedulingStarts[key]
+	return i >= 0 && i < len(slots) && slots[i] != 0 && slots[i] == pipelineRequestSchedulingStartedAt(request).Unix()
+}
+
 // schedulingFailureCoversPipelineRequests reports whether every expired scheduling cycle
 // predates the recorded failure, even after an input edit. A later cycle needs
 // its own durable failure before cleanup; cleanup must not consume a retry edit.
@@ -195,6 +226,9 @@ func schedulingFailureCoversPipelineRequests(
 	}
 	for _, request := range requests {
 		startedAt := pipelineRequestSchedulingStartedAt(request)
+		if !coveredCycle(deployment, request) {
+			return false
+		}
 		if startedAt.IsZero() || !startedAt.Before(failed.LastTransitionTime.Time) {
 			return false
 		}
@@ -223,11 +257,17 @@ func setSchedulingFailedCondition(deployment *v1alpha1.LPXGraphDeployment, renew
 
 // acknowledgeSchedulingRetry marks an older failure superseded by a later generation.
 // deployment is non-nil; callers must not use this after observing a current expiry.
-func acknowledgeSchedulingRetry(deployment *v1alpha1.LPXGraphDeployment) {
+func acknowledgeSchedulingRetry(deployment *v1alpha1.LPXGraphDeployment, requests map[string]*lpxv1alpha1.LPUPipelineRequest) {
 	prior := meta.FindStatusCondition(deployment.Status.Conditions, schedulingFailedCondition)
 	if prior == nil || deployment.Generation <= prior.ObservedGeneration {
 		return
 	}
+	for _, request := range requests {
+		if coveredCycle(deployment, request) {
+			return
+		}
+	}
+	deployment.Status.FailedSchedulingStarts = nil
 	meta.SetStatusCondition(&deployment.Status.Conditions, metav1.Condition{
 		Type: schedulingFailedCondition, Status: metav1.ConditionFalse,
 		ObservedGeneration: deployment.Generation, Reason: "LPXSchedulingRetryAuthorized",
@@ -261,11 +301,15 @@ func pipelineRequestDiagnosticMessage(summary string, diagnostics []lpxv1alpha1.
 }
 
 func truncateConditionMessage(message string) string {
-	if len(message) <= maxConditionMessageSize {
+	return truncateMessage(message, maxConditionMessageSize)
+}
+
+func truncateMessage(message string, limit int) string {
+	if len(message) <= limit {
 		return message
 	}
 	const suffix = "..."
-	last := maxConditionMessageSize - len(suffix)
+	last := limit - len(suffix)
 	for last > 0 && !utf8.ValidString(message[:last]) {
 		last--
 	}
