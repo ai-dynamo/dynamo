@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Narrow Kubernetes capacity backend for serialized managed allocations.
@@ -16,13 +16,16 @@ import asyncio
 import copy
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import DecimalException
 from http.client import HTTPException
 from typing import TypeVar
 
 from kubernetes import client
 from kubernetes.config.config_exception import ConfigException
+from kubernetes.utils.quantity import parse_quantity
 from urllib3.exceptions import HTTPError
 
 from dynamo.global_planner.allocation_policy import (
@@ -32,6 +35,10 @@ from dynamo.global_planner.allocation_policy import (
 from dynamo.global_planner.managed_capacity import (
     ManagedCapacityError,
     ManagedPoolSnapshot,
+)
+from dynamo.global_planner.managed_config import (
+    AcceleratorResource,
+    ManagedAcceleratorConfig,
 )
 from dynamo.planner.connectors.clients.kubernetes_api import (
     DGD_PLURAL,
@@ -52,7 +59,6 @@ _CURRENT_HASHES = (
     "nvidia.com/current-worker-hash-v2",
 )
 _PROVIDER = "nvidia.com/workload-provider"
-_GPU_RESOURCE = "nvidia.com/gpu"
 _IDLE_PHASES = (None, "", "Completed")
 _Result = TypeVar("_Result")
 
@@ -69,8 +75,64 @@ def _text(value: object, label: str) -> str:
     return value
 
 
-def _gpu_cost(spec: dict) -> int:
-    """Conservative supported shape: scalar GPUs in application containers only."""
+def _is_accelerator_resource(name: str) -> bool:
+    # Match the operator's dra.isGPUResourceName and also reject unsupported
+    # NVIDIA and Ascend variants, including devices injected into live Pods.
+    normalized = name.lower()
+    return (
+        normalized.startswith(
+            ("nvidia.com/", "huawei.com/ascend", "gpu.", "amd.com/gpu-")
+        )
+        or re.fullmatch(r"amd\.com/[a-z]+px_nps[0-9]+", normalized) is not None
+        or normalized in ("gpu", "huawei.com/npu", "huawei.com/npu-core")
+        or normalized.endswith("/gpu")
+        or "/mig-" in normalized
+    )
+
+
+def _whole_quantity(raw: object) -> int:
+    """Match Kubernetes integer quantities, including 4000m and 4e0."""
+    error = "device quantities must be nonnegative whole numbers"
+    if isinstance(raw, bool):
+        raise ManagedCapacityError(error)
+    try:
+        value = parse_quantity(raw)
+    except (ValueError, DecimalException) as exc:
+        raise ManagedCapacityError(error) from exc
+    # Bound the exponent before converting a Decimal to an integer.
+    if (
+        not value.is_finite()
+        or not 0 <= value <= 2**63 - 1
+        or value != value.to_integral_value()
+    ):
+        raise ManagedCapacityError(error)
+    return int(value)
+
+
+def _check_ascend_sharing(labels: dict, annotations: dict) -> None:
+    # MindCluster uses scheduler labels and device-plugin annotations. HAMi
+    # template mode still needs a separate resource to request partial memory.
+    mode = annotations.get("huawei.com/vnpu-mode", "").strip()
+    if (
+        mode not in ("", "template")
+        or annotations.get("huawei.com/schedule_policy") == "chip1-softShareDev"
+        or "huawei.com/enpu-policy" in annotations
+        or any(
+            key.startswith("huawei.com/scheduler.softShareDev.")
+            for fields in (labels, annotations)
+            for key in fields
+        )
+    ):
+        raise ManagedCapacityError("shared Ascend devices are unsupported")
+
+
+def _gpu_cost(
+    spec: dict,
+    resource: AcceleratorResource,
+    *,
+    hami_memory_per_device: int | None = None,
+) -> int:
+    """Count the selected scalar accelerator in application containers only."""
     if spec.get("resourceClaims") or spec.get("resource_claims"):
         raise ManagedCapacityError("DRA resource claims are unsupported")
     total = 0
@@ -80,21 +142,33 @@ def _gpu_cost(spec: dict) -> int:
             raise ManagedCapacityError("DRA resource claims are unsupported")
         requests = resources.get("requests") or {}
         limits = resources.get("limits") or {}
-        for name in requests.keys() | limits.keys():
-            vendor, _, _ = name.partition("/")
-            if vendor == "nvidia.com" and name != _GPU_RESOURCE:
-                raise ManagedCapacityError("only scalar nvidia.com/gpu is supported")
-        raw = requests.get(_GPU_RESOURCE, limits.get(_GPU_RESOURCE, 0))
-        if isinstance(raw, bool) or not str(raw).isdigit():
-            raise ManagedCapacityError("GPU requests must be whole numbers")
-        count = int(raw)
-        if _GPU_RESOURCE in limits and str(limits[_GPU_RESOURCE]) != str(count):
+        count = _whole_quantity(requests.get(resource, limits.get(resource, 0)))
+        if resource in limits and _whole_quantity(limits[resource]) != count:
             raise ManagedCapacityError("GPU requests and limits must agree")
+        # HAMi admission adds the full per-device value to both maps on the
+        # requesting container, even when the container requests multiple NPUs.
+        allowed = {resource}
+        if count and hami_memory_per_device is not None:
+            memory = f"{resource}-memory"
+            if any(
+                memory not in fields
+                or _whole_quantity(fields[memory]) != hami_memory_per_device
+                for fields in (requests, limits)
+            ):
+                raise ManagedCapacityError(
+                    "expected full HAMi device memory in requests and limits"
+                )
+            allowed.add(memory)
+        for name in requests.keys() | limits.keys():
+            if name not in allowed and _is_accelerator_resource(name):
+                raise ManagedCapacityError(
+                    f"unexpected accelerator {name}, managed allocation requires {resource}"
+                )
         total += count
     # Reject GPU init containers (including native sidecars) instead of trying
     # to approximate Kubernetes' effective scheduling footprint here.
     for container in spec.get("initContainers", spec.get("init_containers")) or []:
-        if _gpu_cost({"containers": [container]}):
+        if _gpu_cost({"containers": [container]}, resource):
             raise ManagedCapacityError("GPU init containers are unsupported")
     if spec.get("ephemeralContainers") or spec.get("ephemeral_containers"):
         raise ManagedCapacityError("ephemeral containers are unsupported")
@@ -116,8 +190,14 @@ class ManagedKubernetesCapacity:
         namespace: str,
         *,
         kube_api: KubernetesAPI | None = None,
+        accelerator_resource: AcceleratorResource = "nvidia.com/gpu",
+        hami_memory_per_device: int | None = None,
     ) -> None:
         self._policy = policy
+        self._accelerator = ManagedAcceleratorConfig(
+            accelerator_resource=accelerator_resource,
+            hami_memory_per_device=hami_memory_per_device,
+        )
         self._namespace = _text(namespace, "namespace")
         self._api = kube_api
         self._pools = {pool.pool_id: pool for pool in policy.pools}
@@ -349,7 +429,13 @@ class ManagedKubernetesCapacity:
         if component.get("type") != pool.role:
             raise ManagedCapacityError("worker role does not match pool policy")
         for candidate in components:
-            _check_component_shape(pool, candidate, is_worker=candidate is component)
+            _check_component_shape(
+                pool,
+                candidate,
+                self._accelerator.accelerator_resource,
+                graph_spec=spec,
+                is_worker=candidate is component,
+            )
         if not isinstance(component.get("scalingAdapter"), dict):
             raise ManagedCapacityError("worker must declare scalingAdapter")
 
@@ -500,7 +586,14 @@ class ManagedKubernetesCapacity:
             pod_component = labels.get(DYNAMO_COMPONENT_LABEL)
             if pod_component not in graph.component_names:
                 raise ManagedCapacityError("Pod has unknown component ownership")
-            cost = _gpu_cost(pod["spec"])
+            resource = self._accelerator.accelerator_resource
+            cost = _gpu_cost(
+                pod["spec"],
+                resource,
+                hami_memory_per_device=self._accelerator.hami_memory_per_device,
+            )
+            if cost and resource.startswith("huawei.com/"):
+                _check_ascend_sharing(labels, metadata.get("annotations") or {})
             if pod_component != pool.component_name:
                 if cost:
                     raise ManagedCapacityError("unmanaged component has GPU holdings")
@@ -545,7 +638,12 @@ class _Graph:
 
 
 def _check_component_shape(
-    pool: PoolAllocationPolicy, component: dict, *, is_worker: bool
+    pool: PoolAllocationPolicy,
+    component: dict,
+    resource: AcceleratorResource,
+    *,
+    graph_spec: dict,
+    is_worker: bool,
 ) -> None:
     if not is_worker and component.get("type") not in ("frontend", "planner"):
         raise ManagedCapacityError("only one worker component per DGD is supported")
@@ -556,7 +654,15 @@ def _check_component_shape(
         raise ManagedCapacityError(
             "multinode, multi-role and experimental providers are unsupported"
         )
-    cost = _gpu_cost((component.get("podTemplate") or {}).get("spec") or {})
+    template = component.get("podTemplate") or {}
+    cost = _gpu_cost(template.get("spec") or {}, resource)
+    if cost and resource.startswith("huawei.com/"):
+        # The operator propagates graph metadata, with Pod template precedence.
+        metadata = template.get("metadata") or {}
+        _check_ascend_sharing(
+            (graph_spec.get("labels") or {}) | (metadata.get("labels") or {}),
+            (graph_spec.get("annotations") or {}) | (metadata.get("annotations") or {}),
+        )
     if cost != (pool.gpu_per_replica if is_worker else 0):
         raise ManagedCapacityError(
             "declared worker GPU cost does not match pool policy"

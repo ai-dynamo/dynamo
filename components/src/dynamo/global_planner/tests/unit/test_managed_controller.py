@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Transfers exercise actual target/observation skew, including uncertain writes."""
@@ -8,6 +8,7 @@ import os
 import signal
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -602,12 +603,14 @@ class Runtime:
         self.stopped.set()
 
 
-def start_entrypoint(monkeypatch, policy, capacity, controller, managed=True):
+def start_entrypoint(
+    monkeypatch, policy, capacity, controller, managed=True, **managed_settings
+):
     monkeypatch.setenv("DYN_NAMESPACE", "global-infra")
     monkeypatch.setenv("POD_NAMESPACE", "prod")
     if managed:
         monkeypatch.setattr(
-            gp_main, "ManagedKubernetesCapacity", lambda *args: capacity
+            gp_main, "ManagedKubernetesCapacity", Mock(return_value=capacity)
         )
         monkeypatch.setattr(
             gp_main, "ManagedAllocationController", lambda *args, **kwargs: controller
@@ -616,6 +619,7 @@ def start_entrypoint(monkeypatch, policy, capacity, controller, managed=True):
             managed_allocation=ManagedAllocationConfig(
                 policy=policy,
                 caller_namespaces={"interactive": "chat", "batch": "jobs"},
+                **managed_settings,
             )
         )
         runtime = Runtime()
@@ -633,15 +637,40 @@ def start_entrypoint(monkeypatch, policy, capacity, controller, managed=True):
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    "settings, expected_resource",
+    [
+        ({}, "nvidia.com/gpu"),
+        ({"accelerator_resource": "huawei.com/Ascend910"}, "huawei.com/Ascend910"),
+        ({"accelerator_resource": "huawei.com/Ascend310P"}, "huawei.com/Ascend310P"),
+        ({"accelerator_resource": "huawei.com/ascend-1980"}, "huawei.com/ascend-1980"),
+        ({"accelerator_resource": "huawei.com/Ascend950DT"}, "huawei.com/Ascend950DT"),
+        (
+            {
+                "accelerator_resource": "huawei.com/Ascend910B4-1",
+                "hami_memory_per_device": 65536,
+            },
+            "huawei.com/Ascend910B4-1",
+        ),
+    ],
+)
 async def test_managed_entrypoint_serves_status_while_controller_runs(
-    policy, capacity, monkeypatch
+    policy, capacity, monkeypatch, settings, expected_resource
 ):
     controller = ManagedAllocationController(
         policy, capacity, poll_interval_seconds=0.001
     )
-    runtime, task = start_entrypoint(monkeypatch, policy, capacity, controller)
+    runtime, task = start_entrypoint(
+        monkeypatch, policy, capacity, controller, **settings
+    )
     try:
         await asyncio.wait_for(runtime.registered.wait(), 2)
+        gp_main.ManagedKubernetesCapacity.assert_called_once_with(
+            policy,
+            "prod",
+            accelerator_resource=expected_resource,
+            hami_memory_per_device=settings.get("hami_memory_per_device"),
+        )
         assert set(runtime.endpoints) == {
             f"global-infra.GlobalPlanner.{name}"
             for name in ("scale_request", "allocation_status", "health")
@@ -818,3 +847,46 @@ async def test_managed_entrypoint_reports_error_when_both_tasks_finish(
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "resource",
+    [
+        "example.com/device",
+        "huawei.com/Ascend",
+        "huawei.com/Ascend*",
+        "huawei.com/Ascend910-4c",
+        "huawei.com/Ascend910B4-1-core",
+        "huawei.com/Ascend910B4-1-memory",
+        "huawei.com/Ascend310P.shared",
+        "huawei.com/ascend-1980-vnpu",
+        "huawei.com/npu-core",
+        "huawei.com/ascend910",
+        "huawei.com/Ascend910 ",
+    ],
+)
+def test_managed_budget_rejects_unknown_resource(policy, resource):
+    with pytest.raises(ValueError, match="accelerator_resource"):
+        ManagedAllocationConfig(
+            policy=policy,
+            caller_namespaces={"interactive": "chat", "batch": "jobs"},
+            accelerator_resource=resource,
+        )
+
+
+@pytest.mark.parametrize(
+    "resource, memory",
+    [
+        ("nvidia.com/gpu", 65536),
+        ("huawei.com/Ascend910", 0),
+        ("huawei.com/Ascend910", True),
+    ],
+)
+def test_hami_memory_requires_ascend_and_positive_integer(policy, resource, memory):
+    with pytest.raises(ValueError, match="hami_memory_per_device"):
+        ManagedAllocationConfig(
+            policy=policy,
+            caller_namespaces={"interactive": "chat", "batch": "jobs"},
+            accelerator_resource=resource,
+            hami_memory_per_device=memory,
+        )

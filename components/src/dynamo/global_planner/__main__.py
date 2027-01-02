@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """
@@ -88,7 +88,12 @@ async def main(runtime: DistributedRuntime, config: GlobalPlannerConfig):
     if managed is not None:
         controller = ManagedAllocationController(
             managed.policy,
-            ManagedKubernetesCapacity(managed.policy, k8s_namespace),
+            ManagedKubernetesCapacity(
+                managed.policy,
+                k8s_namespace,
+                accelerator_resource=managed.accelerator_resource,
+                hami_memory_per_device=managed.hami_memory_per_device,
+            ),
             poll_interval_seconds=managed.poll_interval_seconds,
             operation_timeout_seconds=managed.operation_timeout_seconds,
         )
