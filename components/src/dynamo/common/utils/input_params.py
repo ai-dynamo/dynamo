@@ -78,10 +78,8 @@ class InputParamManager:
                 # template so model-specific variables (e.g. enable_thinking)
                 # are available during rendering.
                 extra_kwargs = {}
-                if "chat_template_kwargs" in request:
-                    extra_kwargs.update(request["chat_template_kwargs"])
-                if "chat_template_args" in request:
-                    extra_kwargs.update(request["chat_template_args"])
+                extra_kwargs.update(request.get("chat_template_kwargs") or {})
+                extra_kwargs.update(request.get("chat_template_args") or {})
                 # Strip keys that are already set explicitly to avoid
                 # TypeError: got multiple values for keyword argument.
                 for reserved in ("tokenize", "add_generation_prompt"):
