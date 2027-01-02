@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use dynamo_discovery::engines::{StreamingEngineAdapter, make_echo_engine};
 use dynamo_global_common::{PoolId, PoolKey};
 use dynamo_global_frontend::{Failover, Metrics, PoolSnapshot};
@@ -219,8 +219,36 @@ async fn global_frontend_failing_over(
 ) -> GlobalFrontend {
     let (sender, receiver) = watch::channel(Arc::new(PoolSnapshot::new(pools)));
     let metrics = Metrics::new(Some(REGION.to_owned()), in_flight.clone());
-    let app =
-        dynamo_global_frontend::app(receiver, selector, in_flight, client(), metrics, failover);
+    let app = dynamo_global_frontend::app(
+        receiver,
+        selector,
+        in_flight,
+        client(),
+        metrics,
+        failover,
+        None,
+    );
+    serve_app(app, sender).await
+}
+
+async fn global_frontend_with_tenant_header(
+    pools: Vec<Pool>,
+    selector: Arc<dyn PoolSelector>,
+    header: &'static str,
+) -> GlobalFrontend {
+    let in_flight = Arc::new(InFlightTracker::new());
+    let (sender, receiver) = watch::channel(Arc::new(PoolSnapshot::new(pools)));
+    let metrics = Metrics::new(Some(REGION.to_owned()), in_flight.clone());
+    let header = Some(HeaderName::from_static(header));
+    let app = dynamo_global_frontend::app(
+        receiver,
+        selector,
+        in_flight,
+        client(),
+        metrics,
+        Failover::default(),
+        header,
+    );
     serve_app(app, sender).await
 }
 
@@ -245,6 +273,7 @@ async fn frontend_with_selection_core(pools: Vec<Pool>) -> GlobalFrontend {
         client(),
         metrics,
         Failover::default(),
+        None,
     );
     serve_app(app, sender).await
 }
@@ -726,6 +755,95 @@ async fn the_selector_sees_a_tenant_but_never_the_credential() {
 }
 
 #[tokio::test]
+async fn the_tenant_comes_from_the_configured_header() {
+    use dynamo_global_router::affinity::tenant_id;
+
+    let pool_frontend = echo_pool_frontend().await;
+    let recorder = Arc::new(SessionRecorder::default());
+    let blue = pool("blue", MODEL, &pool_frontend.url);
+    let global =
+        global_frontend_with_tenant_header(vec![blue], recorder.clone(), "x-gateway-tenant").await;
+
+    // A gateway in front sends every customer with one service credential.
+    for value in [
+        Some("customer-a"),
+        Some("customer-b"),
+        None,
+        Some(""),
+        Some("  "),
+    ] {
+        let mut request = client()
+            .post(global.server.url.join("v1/chat/completions").unwrap())
+            .header("authorization", "Bearer gateway")
+            .header("x-dynamo-session-id", "session-123")
+            .json(&chat(MODEL, "hi", false));
+        if let Some(value) = value {
+            request = request.header("x-gateway-tenant", value);
+        }
+        ok_json(request.send().await.unwrap()).await;
+    }
+    // A header that `connection` names is for this hop, so it still counts.
+    let request = client()
+        .post(global.server.url.join("v1/chat/completions").unwrap())
+        .header("authorization", "Bearer gateway")
+        .header("x-gateway-tenant", "customer-a")
+        .header("connection", "x-gateway-tenant")
+        .json(&chat(MODEL, "hi", false));
+    ok_json(request.send().await.unwrap()).await;
+    let tenants = recorder.tenants.lock().unwrap();
+    // Each customer gets its own namespace; a request with no value keeps
+    // the namespace of its credential, as without the option.
+    let gateway = tenant_id(Some("Bearer gateway"));
+    assert_eq!(
+        *tenants,
+        [
+            tenant_id(Some("customer-a")),
+            tenant_id(Some("customer-b")),
+            gateway.clone(),
+            gateway.clone(),
+            gateway,
+            tenant_id(Some("customer-a")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_tenant_header_with_more_than_one_value_is_refused() {
+    let pool_frontend = echo_pool_frontend().await;
+    let recorder = Arc::new(SessionRecorder::default());
+    let blue = pool("blue", MODEL, &pool_frontend.url);
+    let global =
+        global_frontend_with_tenant_header(vec![blue], recorder.clone(), "x-gateway-tenant").await;
+
+    // A proxy that appended its value to a client's copy, as two fields or
+    // as one joined field, a value that is not text, and one with a tab.
+    let cases: [&[&[u8]]; 4] = [
+        &[b"customer-a", b"customer-b"],
+        &[b"customer-a, customer-b"],
+        &[b"caf\xe9"],
+        &[b"customer\ta"],
+    ];
+    for (case, values) in cases.into_iter().enumerate() {
+        let mut request = client()
+            .post(global.server.url.join("v1/chat/completions").unwrap())
+            .header("authorization", "Bearer gateway")
+            .json(&chat(MODEL, "hi", false));
+        for value in values {
+            request = request.header("x-gateway-tenant", HeaderValue::from_bytes(value).unwrap());
+        }
+        let response = request.send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "case {case}");
+    }
+    assert!(
+        recorder.tenants.lock().unwrap().is_empty(),
+        "none is routed"
+    );
+    let metrics = metrics_now(&global).await;
+    let rejected = r#"dynamo_global_frontend_rejected_requests_total{error_type="validation"} 4"#;
+    assert!(metrics.contains(rejected), "{metrics}");
+}
+
+#[tokio::test]
 async fn independent_frontends_share_session_affinity() {
     use dynamo_global_router::affinity::{
         AffinityConfig, InMemoryAffinityStore, StoreBackedSessionAffinity,
@@ -893,6 +1011,7 @@ async fn shutdown_lets_an_open_stream_finish_then_returns() {
         client(),
         metrics,
         Failover::default(),
+        None,
     );
     let shutdown = CancellationToken::new();
     let serving = tokio::spawn(dynamo_global_frontend::serve(

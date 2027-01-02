@@ -50,6 +50,7 @@ struct Proxy {
     http: reqwest::Client,
     metrics: Metrics,
     failover: Failover,
+    tenant_header: Option<HeaderName>,
 }
 
 /// How many other pools a request may try, and which status besides 503
@@ -87,6 +88,8 @@ enum Selector {
 /// timeout, because a response streams for as long as the pool generates.
 /// `/metrics` serves `metrics`. A request whose pool cannot take it goes to
 /// other pools as `failover` says, as long as nothing has reached the client.
+/// A request's tenant comes from `tenant_header` when it is given, else from
+/// `authorization`.
 pub fn app(
     pools: watch::Receiver<Arc<PoolSnapshot>>,
     selector: Arc<dyn PoolSelector>,
@@ -94,6 +97,7 @@ pub fn app(
     http: reqwest::Client,
     metrics: Metrics,
     failover: Failover,
+    tenant_header: Option<HeaderName>,
 ) -> Router {
     build_router(Proxy {
         pools,
@@ -102,6 +106,7 @@ pub fn app(
         http,
         metrics,
         failover,
+        tenant_header,
     })
 }
 
@@ -114,6 +119,7 @@ pub fn app_with_selection_core(
     http: reqwest::Client,
     metrics: Metrics,
     failover: Failover,
+    tenant_header: Option<HeaderName>,
 ) -> Router {
     build_router(Proxy {
         pools,
@@ -122,6 +128,7 @@ pub fn app_with_selection_core(
         http,
         metrics,
         failover,
+        tenant_header,
     })
 }
 
@@ -237,6 +244,17 @@ async fn forward(
             format!("model {model} is not served"),
         );
     }
+    // Read before the hop-by-hop headers go: `connection` may name this one.
+    let header_tenant = match proxy.tenant_header.as_ref() {
+        None => None,
+        Some(name) => match header_tenant(name, &headers) {
+            Ok(tenant) => tenant,
+            Err(message) => {
+                metrics.rejected(error_type::VALIDATION);
+                return error(StatusCode::BAD_REQUEST, message);
+            }
+        },
+    };
     remove_hop_headers(&mut headers);
     headers.remove(header::HOST);
     headers.insert(header::CONTENT_LENGTH, body.len().into());
@@ -244,14 +262,17 @@ async fn forward(
     let session = headers.get(HEADER_DYNAMO_SESSION_ID).cloned();
     // Selection happens before the pool authorizes the request, so a session
     // binding is not an admission decision and the Global Frontend does not
-    // validate the credential. Keying on a digest of it is what keeps two
-    // tenants that reuse one session ID off each other's bindings; the pool
-    // still rejects a request whose `authorization` it does not accept.
-    let tenant = tenant_id(
-        headers
-            .get(header::AUTHORIZATION)
-            .and_then(|credential| credential.to_str().ok()),
-    );
+    // validate the credential. Keying on a digest of it, or of the tenant
+    // header, is what keeps two tenants that reuse one session ID off each
+    // other's bindings; the pool still rejects a request whose
+    // `authorization` it does not accept.
+    let tenant = header_tenant.unwrap_or_else(|| {
+        tenant_id(
+            headers
+                .get(header::AUTHORIZATION)
+                .and_then(|credential| credential.to_str().ok()),
+        )
+    });
     let request = RoutingRequest::new(&model)
         .with_session(session.as_ref().and_then(|session| session.to_str().ok()))
         .with_tenant(&tenant);
@@ -475,6 +496,28 @@ async fn health(State(proxy): State<Arc<Proxy>>) -> Response {
         let body = Json(json!({"status": "unhealthy", "message": "no pool has a frontend"}));
         (StatusCode::SERVICE_UNAVAILABLE, body).into_response()
     }
+}
+
+/// The tenant digest of the request's value for the header `name`, or `None`
+/// without a value: the tenant is then the digest of `authorization`.
+fn header_tenant(name: &HeaderName, headers: &HeaderMap) -> Result<Option<String>, String> {
+    let mut values = headers.get_all(name).iter();
+    // Two fields, or one comma list, mean a proxy appended its value to a
+    // client's copy: refuse rather than pick the client's.
+    let value = match (values.next(), values.next()) {
+        (None, _) => return Ok(None),
+        (Some(value), None) => value
+            .to_str()
+            .ok()
+            .filter(|value| !value.contains([',', '\t'])),
+        (Some(_), Some(_)) => None,
+    };
+    let Some(value) = value else {
+        return Err(format!(
+            "the {name} header must have one visible ASCII value"
+        ));
+    };
+    Ok((!value.trim().is_empty()).then(|| tenant_id(Some(value))))
 }
 
 /// An error in the OpenAI shape.
