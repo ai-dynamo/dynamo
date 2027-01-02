@@ -1532,26 +1532,52 @@ async fn sglang_stalled_server_info_does_not_hold_up_startup() {
 /// encoder handoff does.
 #[tokio::test]
 async fn sglang_route_to_encoder_refuses_an_engine_that_is_not_language_only() {
+    use std::time::Duration;
+
     bounded("route-to-encoder startup refusal", async {
-        let mut fixture =
-            sglang_fixture::Fixture::start_http(Controller::default(), FixtureConfig::default())
-                .await;
-        let endpoint =
-            dynamo_backend_common::transport::GrpcEndpoint::parse(&fixture.endpoint(), "test")
-                .unwrap();
-        let mut options = dynamo_sglang::SglangEngineOptions::new(endpoint);
-        options.worker.route_to_encoder = true;
-        let (engine, _) = dynamo_sglang::SglangEngine::connect(options).await.unwrap();
-        let error = engine.start(0).await.unwrap_err();
-        assert_eq!(
-            error.error_type(),
-            ErrorType::Backend(BackendError::InvalidArgument)
-        );
-        assert!(
-            error.to_string().contains("--route-to-encoder requires"),
-            "{error}"
-        );
-        finish(&mut fixture, &engine).await;
+        for (case, refusal) in [
+            (
+                "not language-only",
+                "--route-to-encoder requires an SGLang engine",
+            ),
+            ("no HTTP port", "this engine reports no HTTP port"),
+            (
+                "HTTP never ready",
+                "native HTTP server to check --language-only: ",
+            ),
+        ] {
+            let mut fixture = if case == "not language-only" {
+                sglang_fixture::Fixture::start_http(Controller::default(), FixtureConfig::default())
+                    .await
+            } else {
+                sglang_fixture::Fixture::start(Controller::default(), FixtureConfig::default())
+                    .await
+            };
+            let endpoint =
+                dynamo_backend_common::transport::GrpcEndpoint::parse(&fixture.endpoint(), "test")
+                    .unwrap();
+            let mut options = dynamo_sglang::SglangEngineOptions::new(endpoint);
+            options.worker.route_to_encoder = true;
+            let mut silent = None;
+            if case == "HTTP never ready" {
+                let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                fixture.set_http_port(closed.local_addr().unwrap().port());
+                silent = Some(closed);
+                options.transport.startup_deadline = Duration::from_secs(2);
+            }
+            let (engine, _) = dynamo_sglang::SglangEngine::connect(options).await.unwrap();
+            let error = engine.start(0).await.unwrap_err();
+            drop(silent);
+            assert!(error.to_string().contains(refusal), "{case}: {error}");
+            if case != "HTTP never ready" {
+                assert_eq!(
+                    error.error_type(),
+                    ErrorType::Backend(BackendError::InvalidArgument),
+                    "{case}"
+                );
+            }
+            finish(&mut fixture, &engine).await;
+        }
     })
     .await;
 }

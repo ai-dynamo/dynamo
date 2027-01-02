@@ -14,7 +14,10 @@ use crate::{
     pipeline::{
         ManyOut,
         error::PipelineError,
-        network::egress::route_span::{error_type_from_chain, record_route_error, wrap_route_span},
+        network::egress::{
+            has_missing_encoder_result_refusal,
+            route_span::{error_type_from_chain, record_route_error, wrap_route_span},
+        },
     },
     protocols::maybe_error::MaybeError,
 };
@@ -54,8 +57,8 @@ fn is_worker_overloaded(err: &(dyn std::error::Error + 'static)) -> bool {
 
 /// Check if an error chain indicates the worker should be reported as down.
 ///
-/// Never for a chain that carries a worker's overload, whatever wraps it: see
-/// [`is_worker_overloaded`].
+/// Never for a chain that carries a worker's overload or a request-scoped refusal, whatever
+/// wraps it: see [`is_worker_overloaded`] and [`has_missing_encoder_result_refusal`].
 pub(super) fn is_inhibited(err: &(dyn std::error::Error + 'static)) -> bool {
     const INHIBITED: &[ErrorType] = &[
         ErrorType::CannotConnect,
@@ -75,6 +78,7 @@ pub(super) fn is_inhibited(err: &(dyn std::error::Error + 'static)) -> bool {
     // A `Conflict` is a worker refusing a request id it is still serving.
     // `PayloadTooLarge` is a size limit the worker enforced on this request.
     !is_worker_overloaded(err)
+        && !has_missing_encoder_result_refusal(err)
         && match_error_chain(
             err,
             INHIBITED,
@@ -700,5 +704,14 @@ mod tests {
                 "unexpected route classification for {error_type:?}: {error}"
             );
         }
+
+        let refusal = DynamoError::encoder_result_missing("missing encoder result");
+        let error = pre_stream_failure_error(StreamPrologueError::new("Generate Error", refusal));
+        assert!(!is_inhibited(&error), "{error}");
+        assert_eq!(error.error_type(), ErrorType::Unavailable);
+        assert_eq!(
+            crate::pipeline::network::egress::route_span::error_type_from_chain(&error),
+            ErrorType::Unavailable
+        );
     }
 }

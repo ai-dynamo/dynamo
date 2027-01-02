@@ -45,6 +45,7 @@ pub fn queue_rejection_to_pyerr(rejection: dynamo_admission::host::QueueRejectio
 // gets the intended HTTP 503 instead of a generic 500.
 pyo3::create_exception!(dynamo._core, WorkerUnavailable, DynamoException);
 pyo3::create_exception!(dynamo._core, WorkerDraining, WorkerUnavailable);
+pyo3::create_exception!(dynamo._core, EncoderResultMissing, DynamoException);
 
 // Raised by `RoutedEngine.generate` and its response stream for any other
 // classified backend error. It subclasses `ValueError`, which the stream raised
@@ -263,6 +264,7 @@ macro_rules! define_dynamo_exceptions {
                 "SelectionServiceError",
                 m.py().get_type::<SelectionServiceError>(),
             )?;
+            m.add("EncoderResultMissing", m.py().get_type::<EncoderResultMissing>())?;
             m.add("WorkerUnavailable", m.py().get_type::<WorkerUnavailable>())?;
             m.add("WorkerDraining", m.py().get_type::<WorkerDraining>())?;
             m.add("RoutedEngineError", m.py().get_type::<RoutedEngineError>())?;

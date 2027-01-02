@@ -3549,6 +3549,11 @@ class WorkerOverloaded(DynamoException):
 
     ...
 
+class EncoderResultMissing(DynamoException):
+    """A worker received media without the required encoder result (HTTP 503)."""
+
+    ...
+
 class WorkerUnavailable(DynamoException):
     """No worker on the request's route can serve it yet (HTTP 503).
 

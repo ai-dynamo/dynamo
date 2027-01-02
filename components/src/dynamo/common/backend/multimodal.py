@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+from dynamo._core import EncoderResultMissing
 from dynamo.common.backend.engine import GenerateChunk, GenerateRequest
 from dynamo.common.constants import DisaggregationMode
 
@@ -66,13 +67,13 @@ def require_encoder_result(
     bypassed encoder routing (or the engine is misconfigured).
 
     Raises:
-        ValueError: when ``encoder_result`` is absent.
+        EncoderResultMissing: when ``encoder_result`` is absent.
         ValueError: when ``encoder_result`` is not a ``dict`` (the wire
             shape is object-only by contract).
     """
     encoder_result = request.get("encoder_result")
     if encoder_result is None:
-        raise ValueError(
+        raise EncoderResultMissing(
             f"{mode.value} worker received request with no encoder_result; "
             "expected the frontend to forward the encoder handoff payload "
             "from an Encode peer"

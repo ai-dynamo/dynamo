@@ -21,16 +21,19 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{
-    DynamoError, EngineConfig, FinishReason, GenerateContext, LLMEngineOutput, PreprocessedRequest,
+    BackendError, DynamoError, EngineConfig, ErrorType, FinishReason, GenerateContext,
+    LLMEngineOutput, PreprocessedRequest,
 };
 use dynamo_frontend_protocols::worker::preprocessor::{
     ENCODER_RESULT_RELEASE_SUPPORTED, REQUIRES_ENCODER_RESULT,
 };
+use dynamo_model_card::media_config::MediaFetcher;
+use dynamo_preprocessor::media::MediaFetcherPolicy;
 use futures::stream::BoxStream;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -238,11 +241,36 @@ pub(crate) fn validate_consumer(
         {
             protocol::media_source(source)?;
         }
-        return Err(client::cannot_connect(
+        // Unavailable lets migration retry through the encoder router; the reason
+        // keeps PushRouter from quarantining this healthy worker.
+        return Err(DynamoError::encoder_result_missing(
             "multimodal request requires a successful Dynamo encoder_result",
         ));
     }
     Ok(None)
+}
+
+/// Fixed client text for a media URL the policy refuses; the policy's own
+/// text, which can name the host, goes only to the log.
+pub(crate) const MEDIA_POLICY_REFUSAL: &str = "the media URL is not allowed by this deployment's media policy; send the media inline as a data: URL";
+
+/// The media policy from the environment (`DYN_MM_*`), read once, so that a
+/// malformed setting is logged once rather than on every encode.
+pub(crate) static MEDIA_POLICY: LazyLock<MediaFetcher> = LazyLock::new(MediaFetcher::from_env);
+
+pub(crate) fn check_media_source(source: &str, policy: &MediaFetcher) -> Result<(), DynamoError> {
+    if source.starts_with("data:") {
+        return Ok(());
+    }
+    let url = url::Url::parse(source).map_err(|_| client::invalid_request("invalid media URL"))?;
+    policy.check_if_url_allowed(&url).map_err(|error| {
+        tracing::warn!(%error, "media policy refused an SGLang source");
+        DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::InvalidArgument))
+            .message(MEDIA_POLICY_REFUSAL)
+            .public_message(MEDIA_POLICY_REFUSAL)
+            .build()
+    })
 }
 
 /// The native encoder's `/encode` body.
@@ -259,10 +287,12 @@ struct EncodeRequest {
 }
 
 /// One encode request per modality the request carries, numbered in
-/// [`Modality::ALL`] order under `rid`, and the parts they announce.
+/// [`Modality::ALL`] order under `rid`, and the parts they announce. The
+/// native encoder fetches remote URLs itself, so each must pass `policy`.
 fn encode_requests(
     request: PreprocessedRequest,
     rid: &str,
+    policy: &MediaFetcher,
 ) -> Result<(Vec<Part>, Vec<EncodeRequest>), DynamoError> {
     let counts = media_counts(&request)?;
     if counts == [0; 3] || request.encoder_result.is_some() {
@@ -290,8 +320,12 @@ fn encode_requests(
         }
         let mm_items = sources
             .into_iter()
-            .map(protocol::into_media_source)
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|item| {
+                let source = protocol::into_media_source(item)?;
+                check_media_source(&source, policy)?;
+                Ok(source)
+            })
+            .collect::<Result<Vec<_>, DynamoError>>()?;
         let part_idx = requests.len();
         parts.push(Part {
             modality,
@@ -513,7 +547,8 @@ impl Encoder {
         }
         let request_id = ctx.id().to_string();
         let token = rand::random::<u32>();
-        let (parts, requests) = encode_requests(request, &dispatch_rid(&request_id, token))?;
+        let (parts, requests) =
+            encode_requests(request, &dispatch_rid(&request_id, token), &MEDIA_POLICY)?;
         let descriptor = Descriptor {
             encoder_url: self.advertised.clone(),
             request_id: request_id.clone(),
@@ -805,7 +840,7 @@ mod tests {
             ("image_url", &[IMAGE, "https://example.test/b.png"]),
             ("video_url", &[clip]),
         ]);
-        let (parts, requests) = encode_requests(mixed, "req").unwrap();
+        let (parts, requests) = encode_requests(mixed, "req", &MediaFetcher::default()).unwrap();
         assert_eq!(
             serde_json::to_value(&parts).unwrap(),
             json!([
@@ -831,7 +866,7 @@ mod tests {
 
         // A modality the request lacks takes no part index.
         let audio = request(&[("image_url", &[]), ("audio_url", &[sound])]);
-        let (parts, requests) = encode_requests(audio, "req").unwrap();
+        let (parts, requests) = encode_requests(audio, "req", &MediaFetcher::default()).unwrap();
         assert_eq!(parts.len(), 1);
         assert_eq!((requests[0].num_parts, requests[0].part_idx), (1, 0));
         assert_eq!(requests[0].req_id, "req_local_part_0");
@@ -840,21 +875,85 @@ mod tests {
 
     #[test]
     fn encode_refuses_what_the_native_encoder_cannot_take() {
-        assert!(encode_requests(request(&[]), "req").is_err());
-        assert!(encode_requests(request(&[("image_url", &["file:///a.png"])]), "req").is_err());
-        assert!(encode_requests(request(&[("chemistry", &[IMAGE])]), "req").is_err());
+        let policy = MediaFetcher::default();
+        assert!(encode_requests(request(&[]), "req", &policy).is_err());
+        assert!(
+            encode_requests(
+                request(&[("image_url", &["file:///a.png"])]),
+                "req",
+                &policy
+            )
+            .is_err()
+        );
+        assert!(encode_requests(request(&[("chemistry", &[IMAGE])]), "req", &policy).is_err());
         let mut encoded = request(&[("image_url", &[IMAGE])]);
         encoded.encoder_result = Some(json!({}));
-        assert!(encode_requests(encoded, "req").is_err());
+        assert!(encode_requests(encoded, "req", &policy).is_err());
+
+        let remote = "https://example.test/b.png";
+        let local_only = MediaFetcher {
+            allow_remote_urls: false,
+            ..MediaFetcher::default()
+        };
+        let refused = encode_requests(
+            request(&[("image_url", &[IMAGE, remote])]),
+            "req",
+            &local_only,
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused.error_type(),
+            ErrorType::Backend(BackendError::InvalidArgument)
+        );
+        assert_eq!(refused.public_message(), Some(MEDIA_POLICY_REFUSAL));
+        assert_eq!(refused.message(), MEDIA_POLICY_REFUSAL);
+        use dynamo_generate_format::{ErrorPhase, GenerateFormat};
+        let format = crate::generate_format::SglangFormat::native();
+        for phase in [
+            ErrorPhase::Dispatch,
+            ErrorPhase::Stream { cancelled: false },
+        ] {
+            let rendered = format.worker_error(&refused, phase);
+            assert_eq!(rendered.status, StatusCode::BAD_REQUEST);
+            assert_eq!(rendered.message, MEDIA_POLICY_REFUSAL);
+        }
+        encode_requests(request(&[("image_url", &[IMAGE])]), "req", &local_only).unwrap();
+        for blocked in ["http://127.0.0.1/a.png", "http://localhost/a.png"] {
+            assert!(
+                encode_requests(request(&[("image_url", &[blocked])]), "req", &policy).is_err(),
+                "{blocked}"
+            );
+        }
     }
 
     #[test]
     fn consumer_checks_the_descriptor_against_its_own_request() {
         let mut req = request(&[("image_url", &[IMAGE, IMAGE]), ("audio_url", &[IMAGE])]);
 
-        // A media request that bypassed the encoder is unavailable, not invalid.
+        // A media request that bypassed the encoder is unavailable, not invalid,
+        // under a reason that keeps the worker in routing.
         let missing = validate_consumer(&req, "public", true).unwrap_err();
         assert_eq!(missing.class(), ErrorType::Unavailable);
+        assert_eq!(missing.reason().as_str(), "backend.unavailable");
+        assert_eq!(
+            std::error::Error::source(&missing)
+                .unwrap()
+                .downcast_ref::<DynamoError>()
+                .unwrap()
+                .reason()
+                .as_str(),
+            "backend.encoder_result_missing"
+        );
+        assert_eq!(
+            dynamo_error::http::http_action_for_error(&missing),
+            dynamo_error::http::ClientErrorAction::Respond {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                public_message: "Service temporarily unavailable",
+            }
+        );
+        let decoded: DynamoError =
+            serde_json::from_value(serde_json::to_value(&missing).unwrap()).unwrap();
+        assert_eq!(decoded.reason(), missing.reason());
         validate_consumer(&req, "public", false).unwrap();
 
         let parts = json!([{"modality": "image", "items": 2}, {"modality": "audio", "items": 1}]);

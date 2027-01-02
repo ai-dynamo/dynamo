@@ -5,8 +5,8 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use super::unified_client::RequestPlaneClient;
 use super::*;
+use super::{has_missing_encoder_result_refusal, unified_client::RequestPlaneClient};
 use crate::component::Instance;
 use crate::discovery::EndpointInstanceId;
 use crate::dynamo_nvtx_request_range;
@@ -88,6 +88,9 @@ fn is_migration_sensitive(err: &DynamoError) -> bool {
 /// a healthy worker and make migration resend a request every worker would
 /// refuse.
 ///
+/// A missing encoder result refusal also keeps its own typed error so route
+/// telemetry reports a reachable worker as unavailable.
+///
 /// Every other failure keeps the outer [`ErrorType::CannotConnect`], so retry
 /// classification of the outer error is unchanged. A typed error from the
 /// worker's prologue is attached as the cause, which consumers reach with the
@@ -106,7 +109,9 @@ pub fn pre_stream_failure_error(error: StreamPrologueError) -> DynamoError {
 
     match error.typed_error {
         Some(typed)
-            if !is_migration_sensitive(&typed) && is_worker_request_rejection(typed.class()) =>
+            if !is_migration_sensitive(&typed)
+                && (is_worker_request_rejection(typed.class())
+                    || has_missing_encoder_result_refusal(&typed)) =>
         {
             typed
         }
