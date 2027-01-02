@@ -74,6 +74,11 @@ def test_image_loader_uses_trtllm_configured_limit(monkeypatch) -> None:
     )
 
 
+@pytest.fixture(autouse=True)
+def _default_remote_url_policy(monkeypatch):
+    monkeypatch.delenv("DYN_MM_ALLOW_REMOTE_URLS", raising=False)
+
+
 @pytest.fixture
 def audio_registry(monkeypatch):
     monkeypatch.setattr(

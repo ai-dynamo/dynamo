@@ -345,7 +345,12 @@ trtllm_configs = {
         frontend_port=DefaultPort.FRONTEND.value,
         timeout=900,
         delayed_start=60,
-        env={"DYN_MM_ALLOW_INTERNAL": "1"},
+        env={
+            "DYN_MM_ALLOW_INTERNAL": "1",
+            "DYN_MM_ALLOW_REMOTE_URLS": "1",
+            "NO_PROXY": "localhost,127.0.0.1,::1",
+            "no_proxy": "localhost,127.0.0.1,::1",
+        },
         request_payloads=[
             make_image_payload_cached_tokens(
                 ["green"],
@@ -391,7 +396,12 @@ trtllm_configs = {
         timeout=900,
         delayed_start=60,
         # The clips are served from localhost by the image_server fixture.
-        env={"DYN_MM_ALLOW_INTERNAL": "1"},
+        env={
+            "DYN_MM_ALLOW_INTERNAL": "1",
+            "DYN_MM_ALLOW_REMOTE_URLS": "1",
+            "NO_PROXY": "localhost,127.0.0.1,::1",
+            "no_proxy": "localhost,127.0.0.1,::1",
+        },
         request_payloads=[
             chat_payload(
                 [

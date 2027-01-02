@@ -26,6 +26,11 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _default_remote_url_policy(monkeypatch):
+    monkeypatch.delenv("DYN_MM_ALLOW_REMOTE_URLS", raising=False)
+
+
 def test_extract_media_urls_supports_string_and_wire_items():
     mm_data = {
         "video_url": [
