@@ -488,24 +488,29 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
     @staticmethod
     def _grid_units(grid_item: Any, modality: str) -> int:
         if modality not in ("IMAGE", "VIDEO"):
-            raise ValueError(f"Unsupported modality for grid units: {modality}")
+            raise RuntimeError(f"Unsupported modality for grid units: {modality}")
         if not isinstance(grid_item, list) or len(grid_item) != 3:
-            raise ValueError(f"Invalid {modality.lower()} grid: {grid_item}")
-        return int(grid_item[0] * grid_item[1] * grid_item[2])
+            raise RuntimeError(f"Invalid {modality.lower()} grid: {grid_item}")
+        try:
+            return int(grid_item[0] * grid_item[1] * grid_item[2])
+        except (TypeError, ValueError) as error:
+            raise RuntimeError(
+                f"Invalid {modality.lower()} grid: {grid_item}"
+            ) from error
 
     def _split_token_counts(
         self, grid_list: list, total_tokens: int, modality: str
     ) -> list[int]:
         """Compute per-item token counts for a modality from encoder grid metadata."""
         if total_tokens <= 0:
-            raise ValueError("Invalid token count for embeddings")
+            raise RuntimeError("Invalid token count for embeddings")
 
         grid_sizes = [self._grid_units(item, modality) for item in grid_list]
         total_grid_tokens = sum(grid_sizes)
         if total_grid_tokens <= 0:
-            raise ValueError("Invalid grid statistics for embeddings")
+            raise RuntimeError("Invalid grid statistics for embeddings")
         if total_grid_tokens % total_tokens != 0:
-            raise ValueError(
+            raise RuntimeError(
                 "Cannot infer merge factor: grid token total is not divisible "
                 "by embedding token total"
             )
@@ -513,13 +518,13 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         token_counts = []
         for grid_count in grid_sizes:
             if grid_count % merge_factor != 0:
-                raise ValueError(
+                raise RuntimeError(
                     "Cannot split embeddings: per-item grid token count not "
                     "divisible by inferred merge factor"
                 )
             token_counts.append(grid_count // merge_factor)
         if sum(token_counts) != total_tokens:
-            raise ValueError(
+            raise RuntimeError(
                 "Cannot split embeddings: per-item token counts do not match "
                 "embedding token total"
             )
@@ -549,7 +554,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 return cls._jsonable_media_value(value[index])
             if item_count == 1:
                 return cls._jsonable_media_value(value)
-            raise ValueError(
+            raise RuntimeError(
                 "Auxiliary media metadata length mismatch: "
                 f"expected {item_count} items, got {len(value)}"
             )
@@ -818,6 +823,10 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
             grid_dim, new_embeddings, aux_data = await self._encode_media(
                 encode_inputs, modality
             )
+            if not isinstance(new_embeddings, torch.Tensor) or new_embeddings.ndim != 2:
+                raise RuntimeError(
+                    f"Unsupported embeddings type from encoder: {type(new_embeddings)}"
+                )
             # Verify SGLang output is on CPU as expected
             if new_embeddings.device != target_device:
                 logger.warning(
@@ -826,11 +835,12 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 )
                 new_embeddings = new_embeddings.to(target_device)
             grid_list = self._ensure_batched_grid(grid_dim, len(uncached_inputs))
-            if not (
-                isinstance(new_embeddings, torch.Tensor) and new_embeddings.ndim == 2
+            if not isinstance(grid_list, list) or len(grid_list) != len(
+                uncached_inputs
             ):
-                raise ValueError(
-                    f"Unsupported embeddings type from encoder: {type(new_embeddings)}"
+                raise RuntimeError(
+                    f"{modality_name.lower()} grid size mismatch: "
+                    f"expected {len(uncached_inputs)} items, got {grid_list}"
                 )
             token_counts = self._split_token_counts(
                 grid_list, new_embeddings.shape[0], modality_name
@@ -857,7 +867,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                             item_count,
                         )
                 else:
-                    raise ValueError(f"Unsupported multimodal modality: {modality}")
+                    raise RuntimeError(f"Unsupported multimodal modality: {modality}")
                 entry = CachedEmbedding(**entry_kwargs)
                 cache_key = cache_keys[orig_idx]
                 if cache_key is not None:
@@ -879,7 +889,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 else entry.video_grid_thw
             )
             if grid_thw is None:
-                raise ValueError(
+                raise RuntimeError(
                     f"{modality_name.lower()}_grid_thw is required for cached item"
                 )
             all_grid_thw.append(grid_thw)
@@ -1184,13 +1194,13 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 if not isinstance(grid_list, list) or len(grid_list) != len(
                     media_inputs
                 ):
-                    raise ValueError(
+                    raise RuntimeError(
                         f"{modality_name.lower()} grid size mismatch: "
                         f"expected {len(media_inputs)} items, got {grid_list}"
                     )
 
                 if not isinstance(embeddings, torch.Tensor) or embeddings.ndim != 2:
-                    raise ValueError(
+                    raise RuntimeError(
                         f"Unsupported embeddings type from encoder: {type(embeddings)}"
                     )
 
