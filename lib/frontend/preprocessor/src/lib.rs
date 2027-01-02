@@ -2940,7 +2940,7 @@ impl OpenAIPreprocessor {
 
         match reasoning_parser {
             // These SGLang reasoners are enabled unless the request opts out.
-            Some("qwen3" | "glm45" | "nemotron_nano" | "nemotron3" | "nemotron_v3") => {
+            Some("qwen3" | "glm45" | "glm47" | "nemotron_nano" | "nemotron3" | "nemotron_v3") => {
                 thinking_enabled != Some(false)
             }
             Some("kimi_k25" | "kimi_k3" | "kimi-k3") => thinking_enabled != Some(false),
@@ -4144,9 +4144,12 @@ impl OpenAIPreprocessor {
 
     fn delayed_harmony_json(&self, require_reasoning: bool) -> bool {
         let harmony = self.harmony_family();
+        // With an open thought and no timing contract, a native commentary
+        // call can precede the JSON answer. Keep its terminator visible.
         harmony
+            && require_reasoning
             && Self::grammar_is_immediate(&self.runtime_config, require_reasoning, harmony)
-                == Some(false)
+                != Some(true)
     }
 
     // Use the effective frontend parser even when discovery supplies a raw
@@ -6524,12 +6527,25 @@ impl OpenAIPreprocessor {
                 ))
             };
             let unified = self.parse_with_json_timing(Box::pin(stream), grammar_context, parse);
-            return Ok(Self::apply_unified_response_policies(
+            let parsed = Self::apply_unified_response_policies(
                 unified,
                 tool_call_parsing_enabled,
                 defer_reasoning_for_nonempty_content,
                 reasoning_disabled,
-            ));
+            );
+            // Native structural tags use the same parser mode for auto and
+            // named calls. Check the actual name before releasing any call.
+            if uses_tool_call_structural_tag
+                && let Some(ChatCompletionToolChoiceOption::Named(named)) =
+                    &request.inner.tool_choice
+            {
+                use dynamo_frontend_protocols::openai::chat_completions::allowed_tools::ToolAllowlist;
+                return Ok(Box::pin(
+                    ToolAllowlist::named(named.function.name.clone())
+                        .stream(parsed, request.inner.parallel_tool_calls == Some(false)),
+                ) as ChatDeltaStream);
+            }
+            return Ok(parsed);
         }
 
         // Force parsers opt in by capability; prompt-seeded parsers opt in per request.
@@ -7476,6 +7492,35 @@ impl OpenAIPreprocessor {
             }
         });
 
+        // The legacy aggregate parser reads {name, arguments} as a call
+        // envelope, even when those fields are the named function's data.
+        // Use the argument cursor for that schema. If incremental release is
+        // disabled, merge its fragments here and wait for the choice to end.
+        let buffer_named = !guided_streaming
+            && !uses_tool_call_structural_tag
+            && tool_choice.as_ref().is_some_and(|choice| {
+                let ChatCompletionToolChoiceOption::Named(named) = choice else {
+                    return false;
+                };
+                tool_definitions
+                    .iter()
+                    .flatten()
+                    .find(|tool| tool.name == named.function.name)
+                    .and_then(|tool| tool.parameters.as_ref()?.get("properties"))
+                    .is_some_and(|fields| {
+                        fields.get("name").is_some()
+                            && (fields.get("arguments").is_some()
+                                || fields.get("parameters").is_some())
+                    })
+            });
+        let mut buffered_calls = std::collections::BTreeMap::<
+            u32,
+            std::collections::BTreeMap<
+                u32,
+                dynamo_protocols::types::ChatCompletionMessageToolCallChunk,
+            >,
+        >::new();
+
         // jail `Annotated<Create>` -> dynamo `Annotated<Nv>` (re-attach Dynamo metadata)
         // The crate encodes the opt-in in WHICH entry point you call, so pick here and
         // box both arms to one type. `apply_tool_calling_jail` keeps the published
@@ -7488,7 +7533,7 @@ impl OpenAIPreprocessor {
                         >,
                     > + Send,
             >,
-        > = if guided_streaming {
+        > = if guided_streaming || buffer_named {
             Box::pin(apply_tool_calling_jail_with_guided_streaming(
                 tool_call_parser,
                 tool_choice,
@@ -7526,6 +7571,21 @@ impl OpenAIPreprocessor {
                 // next, so a queue holds only scores up to this output.
                 for choice in &mut data.choices {
                     choice.logprobs = p.logprobs.remove(&choice.index);
+                    if buffer_named {
+                        use dynamo_frontend_protocols::openai::chat_completions::tool_call_merge::merge_tool_call_chunk;
+                        for call in choice.delta.tool_calls.take().into_iter().flatten() {
+                            let pending = buffered_calls.entry(choice.index).or_default()
+                                .entry(call.index).or_insert_with(|| dynamo_protocols::types::ChatCompletionMessageToolCallChunk {
+                                    index: call.index, ..Default::default()
+                                });
+                            merge_tool_call_chunk(pending, call);
+                        }
+                        if choice.finish_reason.is_some()
+                            && let Some(calls) = buffered_calls.remove(&choice.index)
+                        {
+                            choice.delta.tool_calls = Some(calls.into_values().collect());
+                        }
+                    }
                 }
                 let chunk_tokens = p.chunk_tokens;
                 p.chunk_tokens = 0;
@@ -14747,7 +14807,7 @@ mod tests {
         };
         assert_eq!(visible(&request).contains(&HARMONY_CALL_TOKEN_ID), native);
         if native {
-            check_harmony_tool_stop(7, false, None).await;
+            check_harmony_tool_stop(7, false, None, false).await;
         }
         request.common.guided_json = Some(serde_json::json!({"type":"object"}));
         assert!(visible(&request).is_empty());
@@ -15066,7 +15126,7 @@ mod tests {
     async fn harmony_forced_json_trims_only_the_model_stop() {
         for id in [4, 5] {
             for format in [false, true] {
-                check_harmony_tool_stop(id, format, Some("harmony")).await;
+                check_harmony_tool_stop(id, format, Some("harmony"), false).await;
             }
         }
     }
@@ -15075,7 +15135,10 @@ mod tests {
     async fn harmony_delayed_json_keeps_a_commentary_call_terminator() {
         for format in [false, true] {
             for parser in ["harmony", "gpt_oss"] {
-                check_harmony_tool_stop(6, format, Some(parser)).await;
+                check_harmony_tool_stop(6, format, Some(parser), false).await;
+                if !format {
+                    check_harmony_tool_stop(6, false, Some(parser), true).await;
+                }
             }
         }
     }
@@ -15119,10 +15182,13 @@ mod tests {
         }
     }
 
-    async fn check_harmony_tool_stop(id: u32, format: bool, parser: Option<&str>) {
+    async fn check_harmony_tool_stop(id: u32, format: bool, parser: Option<&str>, unknown: bool) {
         use serde_json::json;
         let delayed = id == 6;
         let (mut preprocessor, mut request) = harmony_stop_test(delayed);
+        if unknown {
+            preprocessor.runtime_config.runtime_data.clear();
+        }
         preprocessor.tool_call_parser = parser.map(String::from);
         preprocessor.runtime_config.tool_call_parser = parser.map(String::from);
         let native = parser.is_none();
@@ -17829,6 +17895,10 @@ mod tests {
             preprocessor.runtime_config = glm_json_timing_config(None, Some(json!(conditional)));
             preprocessor.tool_call_parser = Some("glm47".into());
             for parser in ["glm45", "glm47"] {
+                assert!(OpenAIPreprocessor::sglang_effective_reasoning_enabled(
+                    Some(parser),
+                    None
+                ));
                 preprocessor.runtime_config.reasoning_parser = Some(parser.into());
                 for (tail, open) in [
                     ("<|assistant|><think>\n", true),
@@ -23905,22 +23975,205 @@ mod tests {
                 gpt_oss_stream_text(&chunks),
                 (String::new(), thought.into())
             );
-            let functions = chunks
-                .iter()
-                .filter_map(|chunk| chunk.data.as_ref())
-                .flat_map(|data| &data.inner.choices)
-                .flat_map(|choice| choice.delta.tool_calls.iter().flatten())
-                .filter_map(|call| call.function.as_ref());
-            let name: String = functions
-                .clone()
-                .filter_map(|f| f.name.as_deref())
-                .collect();
-            let arguments: String = functions.filter_map(|f| f.arguments.as_deref()).collect();
-            assert_eq!(name, "weather");
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&arguments).unwrap(),
-                json!({"city":city})
+            check_single_call(chunks, "weather", json!({"city":city})).await;
+        }
+    }
+
+    async fn check_single_call(
+        chunks: ChatChunks,
+        expected_name: &str,
+        expected: serde_json::Value,
+    ) {
+        use dynamo_frontend_protocols::openai::{
+            ParsingOptions, chat_completions::DeltaAggregator,
+        };
+
+        let mut id = None;
+        let mut name = String::new();
+        let mut args = String::new();
+        for chunk in &chunks {
+            assert!(!chunk.is_error(), "{chunk:?}");
+            for choice in chunk.data.iter().flat_map(|data| &data.inner.choices) {
+                for call in choice.delta.tool_calls.iter().flatten() {
+                    assert_eq!((choice.index, call.index), (0, 0));
+                    if let Some(opening) = &call.id {
+                        assert!(!opening.is_empty() && id.replace(opening.clone()).is_none());
+                    }
+                    assert!(id.is_some());
+                    if let Some(f) = &call.function {
+                        name.push_str(f.name.as_deref().unwrap_or_default());
+                        args.push_str(f.arguments.as_deref().unwrap_or_default());
+                    }
+                }
+            }
+        }
+        assert_eq!(name, expected_name);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&args).unwrap(),
+            expected
+        );
+        let batch = DeltaAggregator::apply(stream::iter(chunks), ParsingOptions::new(None, None))
+            .await
+            .unwrap();
+        let calls = batch.inner.choices[0].message.tool_calls.as_ref().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, id.unwrap());
+        assert_eq!(calls[0].function.name, expected_name);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[0].function.arguments).unwrap(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn grammar_policy_named_arguments_are_not_call_envelopes() {
+        use serde_json::json;
+        for field in ["arguments", "parameters"] {
+            let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+                "model":"test","messages":[{"role":"user","content":"test"}],
+                "tool_choice":{"type":"function","function":{"name":"f"}},
+                "tools":[{"type":"function","function":{"name":"f","strict":true,"parameters":{
+                    "type":"object","properties":{"name":{"type":"string"},(field):{
+                        "type":"object","properties":{"n":{"type":"integer"}},
+                        "required":["n"],"additionalProperties":false
+                    }},"required":["name",field],"additionalProperties":false
+                }}}]
+            }))
+            .unwrap();
+            for release in [false, true] {
+                for data_name in ["f", "other"] {
+                    let args = json!({"name":data_name,(field):{"n":1}});
+                    let text = args.to_string();
+                    let native = format!(
+                        "<tool_call>\n{}\n</tool_call>",
+                        json!({"name":"f","arguments":args})
+                    );
+                    for answer in [&text, &native] {
+                        let chunks = OpenAIPreprocessor::apply_tool_calling_jail(
+                            Some("hermes".into()),
+                            request.inner.tool_choice.clone(),
+                            Some(crate::tool_choice::effective_tool_definitions(&request).unwrap()),
+                            false,
+                            release,
+                            stream::iter([
+                                glm_json_chunk(&answer[..4], false),
+                                glm_json_chunk(&answer[4..], false),
+                                glm_json_chunk("", true),
+                            ]),
+                        )
+                        .collect::<Vec<_>>()
+                        .await;
+                        if !release {
+                            assert!(
+                                chunks
+                                    .iter()
+                                    .flat_map(|c| &c.data)
+                                    .flat_map(|d| &d.inner.choices)
+                                    .all(|c| c.delta.tool_calls.is_none()
+                                        || c.finish_reason.is_some())
+                            );
+                        }
+                        check_single_call(chunks, "f", args.clone()).await;
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn grammar_policy_native_tags_check_the_requested_name() {
+        use dynamo_frontend_protocols::openai::{
+            ParsingOptions, chat_completions::DeltaAggregator,
+        };
+        use serde_json::json;
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::grammar_policy_native_tags_check_the_requested_name"
+            ),
+            &[(env_llm::DYN_PARSER_VERSION, "auto")],
+        ) {
+            return;
+        }
+        let tool = |name: &str| {
+            json!({"type":"function","function":{"name":name,"parameters":{
+                "type":"object","properties":{"n":{"type":"integer"}},"required":["n"]
+            }}})
+        };
+        let request: NvCreateChatCompletionRequest = serde_json::from_value(json!({
+            "model":"test","messages":[{"role":"user","content":"forecast"}],"stream":true,
+            "tools":[tool("get_weather"),tool("get_forecast")],
+            "tool_choice":{"type":"function","function":{"name":"get_forecast"}}
+        }))
+        .unwrap();
+        let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
+        preprocessor.tool_call_parser = Some("hermes".into());
+        preprocessor.runtime_config.tool_call_parser = Some("hermes".into());
+        preprocessor.runtime_config.reasoning_parser = None;
+        preprocessor.runtime_config.structural_tag = Some(Default::default());
+        preprocessor.formatter = test_prompt_formatter("<|assistant|>");
+        let (mut common, _, _) = preprocessor
+            .preprocess_request(&request, None)
+            .await
+            .unwrap();
+        let constraint = preprocessor
+            .apply_tool_choice_guided_decoding(&request, &mut common, false)
+            .unwrap();
+        assert!(constraint.uses_structural_tag());
+        for actual in ["get_forecast", "get_weather"] {
+            let answer = format!(
+                "<tool_call>\n{}\n</tool_call>",
+                json!({"name":actual,"arguments":{"n":1}})
             );
+            let input = || {
+                stream::iter([
+                    glm_json_chunk(&answer[..13], false),
+                    glm_json_chunk(&answer[13..], false),
+                    glm_json_chunk("", true),
+                ])
+            };
+            let route = preprocessor
+                .tool_processing_route(&request, &constraint)
+                .unwrap();
+            assert!(matches!(route, ToolProcessingRoute::Unified(_)));
+            let chunks = preprocessor
+                .postprocessor_parsing_stream_with_constraint(
+                    input(),
+                    &request,
+                    false.into(),
+                    constraint.clone(),
+                    route,
+                    ResponseGrammarContext::from_request(&common, &constraint, None),
+                )
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            let mut options = ParsingOptions::new(Some("hermes".into()), None)
+                .with_guided_tool_constraint(constraint.clone());
+            options.tool_choice = request.inner.tool_choice.clone();
+            let batch = DeltaAggregator::apply(input(), options).await;
+            if actual == "get_forecast" {
+                check_single_call(chunks, actual, json!({"n":1})).await;
+                let calls = batch
+                    .unwrap()
+                    .inner
+                    .choices
+                    .remove(0)
+                    .message
+                    .tool_calls
+                    .unwrap();
+                assert_eq!(calls[0].function.name, actual);
+            } else {
+                assert!(chunks.last().unwrap().is_error());
+                assert!(
+                    chunks
+                        .iter()
+                        .flat_map(|c| &c.data)
+                        .flat_map(|d| &d.inner.choices)
+                        .all(|c| c.delta.tool_calls.is_none())
+                );
+                assert!(batch.is_err());
+            }
         }
     }
 
@@ -24116,6 +24369,15 @@ mod tests {
     // a JSON schema, a regex or a structural tag.
     #[tokio::test]
     async fn selected_json_tool_stream_preserves_calls_and_literal_answers() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::selected_json_tool_stream_preserves_calls_and_literal_answers"
+            ),
+            &[(env_llm::DYN_PARSER_VERSION, "auto")],
+        ) {
+            return;
+        }
         use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
         use serde_json::json;
         let schema = json!({"type":"object","properties":{"city":{"type":"string"}},
@@ -24158,6 +24420,10 @@ mod tests {
                     (true, Some(true)),
                     (true, None),
                 ] {
+                    if family == Some("hermes") && open {
+                        // Hermes alone has no reasoning parser.
+                        continue;
+                    }
                     let immediate = gate == Some(false);
                     let native_call = tags && guide.is_none();
                     let thought = open && (!immediate || native_call);
@@ -24165,15 +24431,26 @@ mod tests {
                         "{choice}, family {family:?}, open {open}, gate {gate:?}, tags {tags}"
                     );
 
-                    let mut preprocessor = Arc::try_unwrap(mock_llama_preprocessor()).ok().unwrap();
-                    preprocessor.runtime_config =
-                        glm_json_timing_config(Some(json!(immediate)), None);
+                    let mut card = ModelDeploymentCard::load_from_disk(
+                        "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+                        None,
+                    )
+                    .unwrap();
+                    card.runtime_config = glm_json_timing_config(Some(json!(immediate)), None);
                     if tags {
-                        preprocessor.runtime_config.structural_tag = Some(Default::default());
+                        card.runtime_config.structural_tag = Some(Default::default());
                     }
-                    preprocessor.runtime_config.reasoning_parser = Some("qwen3".into());
-                    preprocessor.tool_call_parser = Some("hermes".into());
-                    preprocessor.runtime_config.tool_call_parser = Some("hermes".into());
+                    card.runtime_config.reasoning_parser =
+                        (family != Some("hermes")).then(|| "qwen3".into());
+                    let parser = if family == Some("qwen3") {
+                        "qwen3_coder"
+                    } else {
+                        "hermes"
+                    };
+                    card.runtime_config.tool_call_parser = Some(parser.into());
+                    let mut preprocessor = Arc::try_unwrap(OpenAIPreprocessor::new(card).unwrap())
+                        .ok()
+                        .unwrap();
                     preprocessor.formatter = test_prompt_formatter("<|assistant|>");
                     let (mut common, _, _) = preprocessor
                         .preprocess_request(&request, None)
@@ -24182,6 +24459,13 @@ mod tests {
                     let constraint = preprocessor
                         .apply_tool_choice_guided_decoding(&request, &mut common, open)
                         .unwrap();
+                    if preprocessor.parser_requires_special_tokens {
+                        assert_eq!(
+                            common.output_options.skip_special_tokens,
+                            Some(false),
+                            "{details}"
+                        );
+                    }
                     let installed = common.sampling_options.guided_decoding.as_ref().unwrap();
                     assert_eq!(installed.json.is_some(), !native_call, "{details}");
                     assert_eq!(installed.structural_tag.is_some(), native_call, "{details}");
@@ -24220,12 +24504,14 @@ mod tests {
                         .chain(stream::iter(chunks).inspect(move |_| {
                             selected.record_worker(42, None, WORKER_TYPE_DECODE)
                         }));
-                    let route = match family {
-                        Some(family) => ToolProcessingRoute::Unified(family),
-                        None => preprocessor
-                            .tool_processing_route(&request, &constraint)
-                            .unwrap(),
-                    };
+                    let route = preprocessor
+                        .tool_processing_route(&request, &constraint)
+                        .unwrap();
+                    assert_eq!(
+                        matches!(route, ToolProcessingRoute::Unified(_)),
+                        family.is_some(),
+                        "{details}"
+                    );
                     let output = preprocessor
                         .postprocessor_parsing_stream_with_constraint(
                             stream,
@@ -24298,18 +24584,7 @@ mod tests {
                     if guide.is_some() {
                         assert!(functions.is_empty(), "{details}");
                     } else {
-                        let name: String =
-                            functions.iter().filter_map(|f| f.name.as_deref()).collect();
-                        let arguments: String = functions
-                            .iter()
-                            .filter_map(|f| f.arguments.as_deref())
-                            .collect();
-                        assert_eq!(name, "weather", "{details}");
-                        assert_eq!(
-                            serde_json::from_str::<serde_json::Value>(&arguments).unwrap(),
-                            json!({"city":"Rome"}),
-                            "{details}"
-                        );
+                        check_single_call(output, "weather", json!({"city":"Rome"})).await;
                     }
                 }
             }

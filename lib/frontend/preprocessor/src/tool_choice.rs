@@ -164,6 +164,30 @@ impl OpenAIPreprocessor {
 
         self.validate_structured_output_composition(request, tool_choice, tools)?;
 
+        // The tool parser expects a JSON object for each function's arguments.
+        // This restriction does not apply to an assistant's own JSON answer.
+        if is_forced_tool_choice {
+            for tool in tools {
+                if let ChatCompletionToolChoiceOption::Named(named) = tool_choice
+                    && named.function.name != tool.function.name
+                {
+                    continue;
+                }
+                let Some(schema) = &tool.function.parameters else {
+                    continue;
+                };
+                let excludes_object = match schema.get("type") {
+                    Some(Value::String(kind)) => kind != "object",
+                    Some(Value::Array(kinds)) => !kinds.iter().any(|kind| kind == "object"),
+                    _ => schema == &Value::Bool(false),
+                };
+                if excludes_object {
+                    const MESSAGE: &str = "Forced tool arguments must allow a JSON object. Put arrays and scalars in object properties.";
+                    return Err(invalid_argument(MESSAGE, Some(MESSAGE)));
+                }
+            }
+        }
+
         if is_forced_tool_choice && has_explicit_guided_decoding {
             return Err(invalid_argument(
                 concat!(
@@ -2910,6 +2934,48 @@ mod tests {
                 .as_ref()
                 .and_then(|guided| guided.structural_tag.as_ref())
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn forced_tool_arguments_must_allow_an_object() {
+        let preprocessor = preprocessor("hermes", StructuralTagMode::Off);
+        let apply = |fields| {
+            preprocessor.apply_tool_choice_guided_decoding(
+                &request(fields),
+                &mut preprocessed_request(),
+                false,
+            )
+        };
+        let named = json!({"type":"function","function":{"name":"f"}});
+        let array = json!({"type":"array","items":{"type":"integer"}});
+        let wrapper = json!({"type":"object","properties":{"xs":array},"required":["xs"]});
+        for choice in [json!("required"), named.clone()] {
+            for schema in [array.clone(), json!({"type":["integer","string"]})] {
+                let error = apply(json!({"tools":[{"type":"function",
+                    "function":{"name":"f","parameters":schema}}],"tool_choice":choice}))
+                .unwrap_err();
+                assert!(
+                    error.to_string().contains("must allow a JSON object"),
+                    "{error}"
+                );
+            }
+            assert!(
+                apply(json!({"tools":[{"type":"function",
+                "function":{"name":"f","parameters":wrapper}}],"tool_choice":choice}))
+                .is_ok()
+            );
+        }
+        assert!(
+            apply(json!({"tools":[
+            {"type":"function","function":{"name":"other","parameters":array}},
+            {"type":"function","function":{"name":"f","parameters":wrapper}}
+        ],"tool_choice":named}))
+            .is_ok()
+        );
+        assert_eq!(
+            apply(json!({"guided_json":array})).unwrap(),
+            GuidedToolConstraint::None
         );
     }
 

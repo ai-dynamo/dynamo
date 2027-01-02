@@ -972,6 +972,25 @@ impl DeltaAggregator {
             }
         }
 
+        // Whole-response recovery can create a new native call after the
+        // stream policy ran. A structural tag still binds the requested name.
+        if parsing_options.guided_tool_constraint.uses_structural_tag()
+            && let Some(dynamo_protocols::types::ChatCompletionToolChoiceOption::Named(named)) =
+                parsing_options.tool_choice.as_ref()
+            && aggregator.choices.values().any(|choice| {
+                choice
+                    .tool_calls
+                    .iter()
+                    .flatten()
+                    .any(|call| call.function.name != named.function.name)
+            })
+        {
+            return Err(DynamoError::builder()
+                .class(dynamo_error::ErrorClass::Internal)
+                .diagnostic("The model returned a different tool than the named choice".to_string())
+                .build());
+        }
+
         // Enforce parallel_tool_calls == false as a universal post-parse fallback,
         // similar to vLLM's maybe_filter_parallel_tool_calls
         if parsing_options.parallel_tool_calls == Some(false) {
