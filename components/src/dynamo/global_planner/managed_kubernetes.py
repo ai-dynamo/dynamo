@@ -23,6 +23,7 @@ from typing import TypeVar
 
 from kubernetes import client
 from kubernetes.config.config_exception import ConfigException
+from pydantic import TypeAdapter
 from urllib3.exceptions import HTTPError
 
 from dynamo.global_planner.allocation_policy import (
@@ -75,13 +76,15 @@ def _is_accelerator_resource(name: str) -> bool:
     normalized = name.lower()
     return (
         normalized.startswith(("nvidia.com/", "huawei.com/ascend", "gpu."))
-        or normalized == "gpu"
+        or normalized in ("gpu", "huawei.com/npu", "huawei.com/npu-core")
         or normalized.endswith("/gpu")
         or "/mig-" in normalized
     )
 
 
-def _gpu_cost(spec: dict, resource: AcceleratorResource) -> int:
+def _gpu_cost(
+    spec: dict, resource: AcceleratorResource, *, labels: dict | None = None
+) -> int:
     """Count the selected scalar accelerator in application containers only."""
     if spec.get("resourceClaims") or spec.get("resource_claims"):
         raise ManagedCapacityError("DRA resource claims are unsupported")
@@ -104,6 +107,15 @@ def _gpu_cost(spec: dict, resource: AcceleratorResource) -> int:
         if resource in limits and str(limits[resource]) != str(count):
             raise ManagedCapacityError("GPU requests and limits must agree")
         total += count
+    # MindCluster can grant a software partition under the whole-device key.
+    if (
+        total
+        and resource.startswith("huawei.com/")
+        and any(
+            key.startswith("huawei.com/scheduler.softShareDev.") for key in labels or {}
+        )
+    ):
+        raise ManagedCapacityError("shared Ascend devices are unsupported")
     # Reject GPU init containers (including native sidecars) instead of trying
     # to approximate Kubernetes' effective scheduling footprint here.
     for container in spec.get("initContainers", spec.get("init_containers")) or []:
@@ -132,7 +144,9 @@ class ManagedKubernetesCapacity:
         accelerator_resource: AcceleratorResource = "nvidia.com/gpu",
     ) -> None:
         self._policy = policy
-        self._accelerator_resource = accelerator_resource
+        self._accelerator_resource = TypeAdapter(AcceleratorResource).validate_python(
+            accelerator_resource
+        )
         self._namespace = _text(namespace, "namespace")
         self._api = kube_api
         self._pools = {pool.pool_id: pool for pool in policy.pools}
@@ -520,7 +534,7 @@ class ManagedKubernetesCapacity:
             pod_component = labels.get(DYNAMO_COMPONENT_LABEL)
             if pod_component not in graph.component_names:
                 raise ManagedCapacityError("Pod has unknown component ownership")
-            cost = _gpu_cost(pod["spec"], self._accelerator_resource)
+            cost = _gpu_cost(pod["spec"], self._accelerator_resource, labels=labels)
             if pod_component != pool.component_name:
                 if cost:
                     raise ManagedCapacityError("unmanaged component has GPU holdings")
@@ -580,7 +594,12 @@ def _check_component_shape(
         raise ManagedCapacityError(
             "multinode, multi-role and experimental providers are unsupported"
         )
-    cost = _gpu_cost((component.get("podTemplate") or {}).get("spec") or {}, resource)
+    template = component.get("podTemplate") or {}
+    cost = _gpu_cost(
+        template.get("spec") or {},
+        resource,
+        labels=(template.get("metadata") or {}).get("labels"),
+    )
     if cost != (pool.gpu_per_replica if is_worker else 0):
         raise ManagedCapacityError(
             "declared worker GPU cost does not match pool policy"

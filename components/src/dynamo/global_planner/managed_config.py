@@ -3,13 +3,23 @@
 
 """Opt-in deployment contract for live managed allocation."""
 
-from typing import Literal
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, model_validator
 
 from dynamo.global_planner.allocation_policy import AllocationPolicy
 
-AcceleratorResource = Literal["nvidia.com/gpu", "huawei.com/Ascend910"]
+# Match the operator's scalarAscendResource. Suffixes such as "-4c" denote
+# partitions and cannot be charged as whole devices.
+AcceleratorResource = Annotated[
+    StrictStr,
+    Field(
+        pattern=(
+            r"^(nvidia\.com/gpu|huawei\.com/("
+            r"Ascend[0-9]{3,4}([A-Z]([0-9](-[0-9])?)?|DT)?|ascend-[0-9]{3,4}))$"
+        )
+    ),
+]
 
 
 class ManagedAllocationConfig(BaseModel):
@@ -18,7 +28,7 @@ class ManagedAllocationConfig(BaseModel):
     policy: AllocationPolicy
     accelerator_resource: AcceleratorResource = Field(
         default="nvidia.com/gpu",
-        description="Single scalar device resource charged across all managed pools.",
+        description="Exact whole-device resource name shared by all managed pools.",
     )
     caller_namespaces: dict[StrictStr, StrictStr] = Field(
         description="Exact pool ID to authorized Local Planner Dynamo namespace."

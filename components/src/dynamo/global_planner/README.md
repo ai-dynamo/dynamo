@@ -326,12 +326,17 @@ budget and pairing behavior above is unchanged.
   single-node Deployments, and `scalingAdapter: {}`.
 - **Fixed accelerator shape.** Every replica requests the pool's scalar
   `gpu_per_replica` cost. The default resource is `nvidia.com/gpu`. For an
-  Ascend-only budget set `managed_allocation.accelerator_resource` to
-  `huawei.com/Ascend910`. The operator must report the corresponding NPU
-  count in `gpusPerReplica`. The existing GPU budget fields then count NPUs
-  across all pools. The planner rejects mixed GPU and NPU requests in DGD
-  templates and live Pods, including injected containers. It recognizes
-  the operator's scalar GPU names, NVIDIA resources and Ascend variants.
+  Ascend budget, set `managed_allocation.accelerator_resource` to the exact
+  whole-device key advertised by the device plugin. Examples include
+  `huawei.com/Ascend310P` and `huawei.com/Ascend910` on MindCluster,
+  `huawei.com/ascend-310` and `huawei.com/ascend-1980` on CCE, and
+  `huawei.com/Ascend910B4-1` and `huawei.com/Ascend950DT` on HAMi. The operator
+  must report the corresponding NPU count in `gpusPerReplica`. The existing
+  GPU budget fields then count NPUs across all pools. Every pool must use
+  the same key, even when different keys represent the same number of devices.
+  The planner checks DGD templates and live Pods, including injected containers.
+  Prefixes, wildcards, virtual devices and shared or partitioned units are
+  unsupported. Verify that the plugin allocates one whole device per unit.
   Aggregated/composite workers, Grove, multinode, DRA, GPU-free mockers and
   changing shapes are unsupported.
 - **Positive minimum.** Every pool keeps at least one replica: existing
@@ -353,6 +358,8 @@ priority or GPU-cost settings, or `no_operation`.
 ```yaml
 # Start with two ready replicas in each pool: 8 + 8 GPUs.
 managed_allocation:
+  # For a pool of Ascend 310P workers, uncomment the following setting.
+  # accelerator_resource: huawei.com/Ascend310P
   poll_interval_seconds: 2
   operation_timeout_seconds: 1800
   caller_namespaces:          # pool ID -> Local Planner Dynamo namespace

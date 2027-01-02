@@ -269,7 +269,21 @@ def ascend_backend():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("resource", ["nvidia.com/gpu", "huawei.com/Ascend910"])
+@pytest.mark.parametrize(
+    "resource",
+    [
+        "nvidia.com/gpu",
+        "huawei.com/Ascend310",
+        "huawei.com/Ascend310P",
+        "huawei.com/Ascend910",
+        "huawei.com/Ascend910A5",
+        "huawei.com/Ascend910B4-1",
+        "huawei.com/Ascend950DT",
+        "huawei.com/Ascend960",
+        "huawei.com/ascend-310",
+        "huawei.com/ascend-1980",
+    ],
+)
 async def test_release_is_not_inferred_from_a_lower_target_or_ready_count(resource):
     capacity, api = _backend(resource)
     await capacity.acquire("writer")
@@ -691,9 +705,20 @@ async def test_managed_ascend_allows_limits_only_and_rdma(ascend_backend):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("resource", ["gpu.intel.com/xe", "amd.com/gpu"])
+@pytest.mark.parametrize(
+    "resource",
+    [
+        "gpu.intel.com/xe",
+        "amd.com/gpu",
+        "huawei.com/Ascend310P",
+        "huawei.com/ascend-1980",
+        "huawei.com/Ascend910-4c",
+        "huawei.com/npu",
+        "huawei.com/npu-core",
+    ],
+)
 @pytest.mark.parametrize("init", [False, True], ids=["app", "init"])
-async def test_injected_gpu_blocks_ascend_scale(ascend_backend, resource, init):
+async def test_injected_device_blocks_ascend_scale(ascend_backend, resource, init):
     capacity, api = ascend_backend
     await capacity.acquire("writer")
     batch = (await capacity.observe())["batch"]
@@ -710,6 +735,49 @@ async def test_injected_gpu_blocks_ascend_scale(ascend_backend, resource, init):
             "batch", 1, expected_identity=batch.identity, expected_target=2
         )
     api.custom_api.patch_namespaced_custom_object_scale.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("location", ["template", "pod"])
+async def test_ascend_soft_sharing_blocks_whole_device_budget(ascend_backend, location):
+    capacity, api = ascend_backend
+    labels = {"huawei.com/scheduler.softShareDev.policy": "fixed-share"}
+    if location == "template":
+        template = api.deployments["batch"]["spec"]["components"][0]["podTemplate"]
+        template["metadata"] = {"labels": labels}
+    else:
+        api.pods["batch"][0].metadata.labels.update(labels)
+    with pytest.raises(ManagedCapacityError, match="shared Ascend"):
+        await capacity.acquire("writer")
+    api.custom_api.patch_namespaced_custom_object.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("suffix", ["memory", "core"])
+async def test_ascend_partition_with_whole_device_key_is_rejected(suffix):
+    resource = "huawei.com/Ascend910B4-1"
+    capacity, api = _backend(resource)
+    pod = api.pods["batch"][0]
+    pod.spec.containers[0].resources.limits[f"{resource}-{suffix}"] = "1"
+    with pytest.raises(ManagedCapacityError, match="unexpected accelerator"):
+        await capacity.acquire("writer")
+    api.custom_api.patch_namespaced_custom_object.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ascend_pools_require_identical_resource_names(ascend_backend):
+    capacity, api = ascend_backend
+    other = FakeKubernetes("huawei.com/Ascend310P")
+    api.deployments["batch"] = other.deployments["batch"]
+    api.pods["batch"] = other.pods["batch"]
+    with pytest.raises(ManagedCapacityError, match="unexpected accelerator"):
+        await capacity.acquire("writer")
+    api.custom_api.patch_namespaced_custom_object.assert_not_called()
+
+
+def test_backend_rejects_partition_budget():
+    with pytest.raises(ValueError):
+        _backend("huawei.com/Ascend910-4c")
 
 
 @pytest.mark.asyncio

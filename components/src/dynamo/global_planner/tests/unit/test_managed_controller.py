@@ -642,6 +642,9 @@ def start_entrypoint(
     [
         ({}, "nvidia.com/gpu"),
         ({"accelerator_resource": "huawei.com/Ascend910"}, "huawei.com/Ascend910"),
+        ({"accelerator_resource": "huawei.com/Ascend310P"}, "huawei.com/Ascend310P"),
+        ({"accelerator_resource": "huawei.com/ascend-1980"}, "huawei.com/ascend-1980"),
+        ({"accelerator_resource": "huawei.com/Ascend950DT"}, "huawei.com/Ascend950DT"),
     ],
 )
 async def test_managed_entrypoint_serves_status_while_controller_runs(
@@ -836,10 +839,26 @@ async def test_managed_entrypoint_reports_error_when_both_tasks_finish(
         await asyncio.gather(task, return_exceptions=True)
 
 
-def test_managed_budget_rejects_unknown_resource(policy):
+@pytest.mark.parametrize(
+    "resource",
+    [
+        "example.com/device",
+        "huawei.com/Ascend",
+        "huawei.com/Ascend*",
+        "huawei.com/Ascend910-4c",
+        "huawei.com/Ascend910B4-1-core",
+        "huawei.com/Ascend910B4-1-memory",
+        "huawei.com/Ascend310P.shared",
+        "huawei.com/ascend-1980-vnpu",
+        "huawei.com/npu-core",
+        "huawei.com/ascend910",
+        "huawei.com/Ascend910 ",
+    ],
+)
+def test_managed_budget_rejects_unknown_resource(policy, resource):
     with pytest.raises(ValueError, match="accelerator_resource"):
         ManagedAllocationConfig(
             policy=policy,
             caller_namespaces={"interactive": "chat", "batch": "jobs"},
-            accelerator_resource="example.com/device",
+            accelerator_resource=resource,
         )
