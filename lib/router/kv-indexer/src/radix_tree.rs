@@ -566,6 +566,7 @@ impl RadixTree {
             let suffix_edge = node_ref.state.edge.split_off(pos);
             let suffix_first_local = suffix_edge[0].0;
             let state = &mut node_ref.state;
+            crate::compressed_radix::shrink_split_prefix(&mut state.edge);
             state.edge_index.truncate(&state.edge);
 
             let mut suffix_full = FxHashSet::with_capacity_and_hasher(
@@ -573,10 +574,7 @@ impl RadixTree {
                 FxBuildHasher,
             );
             suffix_full.extend(node_ref.state.full_edge_workers.iter().copied());
-            let mut suffix_cutoffs = FxHashMap::with_capacity_and_hasher(
-                node_ref.state.worker_cutoffs.len(),
-                FxBuildHasher,
-            );
+            let mut suffix_cutoffs = FxHashMap::default();
             let mut promote_prefix = Vec::new();
             for (&worker, &cutoff) in &node_ref.state.worker_cutoffs {
                 if cutoff < pos {
@@ -591,6 +589,11 @@ impl RadixTree {
             for worker in promote_prefix {
                 node_ref.state.worker_cutoffs.remove(&worker);
                 node_ref.state.full_edge_workers.insert(worker);
+            }
+            if node_ref.state.worker_cutoffs.is_empty()
+                && node_ref.state.worker_cutoffs.capacity() > 0
+            {
+                node_ref.state.worker_cutoffs = FxHashMap::default();
             }
 
             let suffix = Rc::new(RefCell::new(RadixBlock {
