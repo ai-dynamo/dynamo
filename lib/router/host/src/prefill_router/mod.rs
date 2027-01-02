@@ -526,7 +526,6 @@ impl
             .get_optional::<SessionAffinityId>(SESSION_AFFINITY_CONTEXT_KEY)
             .map_err(|message| anyhow::anyhow!("invalid session affinity context: {message}"))?;
 
-        let passthrough_phase = req.phase();
         if self.conditional_disagg_policy.is_enabled()
             && handoff != EncoderHandoff::MustConsume
             && !requires_prefill
@@ -608,7 +607,6 @@ impl
             next,
             handoff,
             session_affinity,
-            passthrough_phase,
             requires_prefill,
         )
         .await
@@ -986,6 +984,10 @@ impl PrefillRouter {
 
     /// Sends `request` to decode with no prefill hop: there is no prefill target.
     ///
+    /// One worker runs the whole request, so it is routed as `Aggregated`. A retry would
+    /// otherwise keep the phase its failed attempt left, and its worker would be picked and
+    /// recorded as a prefill worker. The caller must not hold a phase permit.
+    ///
     /// Nothing classifies the request here. A retry of a request that an earlier attempt
     /// classified still carries that attempt's lifecycle, and this router drives it from the
     /// response stream as on the prefill path, so decode never resumes it. The attempt
@@ -996,6 +998,11 @@ impl PrefillRouter {
         next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
         request: SingleIn<PreprocessedRequest>,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
+        if let Some(tracker) = &request.tracker
+            && tracker.phase() != RequestPhase::Aggregated
+        {
+            drop(tracker.set_phase(RequestPhase::Aggregated).await);
+        }
         let Some(mut lifecycle) = self.take_parked_lifecycle(&request) else {
             return next.generate(request).await;
         };
@@ -1021,7 +1028,6 @@ impl PrefillRouter {
         next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
         handoff: EncoderHandoff,
         session_affinity: Option<Arc<SessionAffinityId>>,
-        passthrough_phase: RequestPhase,
         requires_prefill: bool,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
         let (mut req, mut context) = request.into_parts();
@@ -1046,9 +1052,6 @@ impl PrefillRouter {
         let Some(binding) = self.binding_for_request(&req)? else {
             self.validate_passthrough(&req, requires_prefill)?;
             drop(prefill_phase_barrier);
-            {
-                let _permit = tracker.set_phase(passthrough_phase).await;
-            }
             return self.pass_through(next, context.map(|_| req)).await;
         };
         if binding.prefill_router_mode.is_direct_routing()
@@ -1587,12 +1590,19 @@ mod tests {
             ActivationSnapshot::Untargeted
         ));
 
+        // A retry whose failed attempt left the tracker in `Prefill` runs as aggregated.
+        let tracker = Arc::new(RequestTracker::new());
+        drop(tracker.set_phase(RequestPhase::Prefill).await);
+        let mut request = inference_request();
+        request.tracker = Some(tracker.clone());
+
         let host = Arc::new(CountingDecodeHost::default());
         router
-            .generate(SingleIn::new(inference_request()), host.clone())
+            .generate(SingleIn::new(request), host.clone())
             .await
             .expect("no target means plain passthrough");
         assert_eq!(host.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(tracker.phase(), RequestPhase::Aggregated);
     }
 
     #[tokio::test]
@@ -1632,6 +1642,36 @@ mod tests {
     async fn target_replaced_mid_flight_fails_closed_at_binding_load() {
         let router = fresh_decode_router();
         assert_target_change_blocks_decode(router, inference_request(), mark_target_pending).await;
+    }
+
+    #[tokio::test]
+    async fn target_cleared_mid_flight_routes_as_aggregated() {
+        // The retry passes the lifecycle gate, then the last prefill worker leaves while
+        // it waits to enter `Prefill`, so it passes through at the binding load.
+        let router = fresh_decode_router();
+        let binding = epd::local_prefill_binding("phase-cleared").await;
+        *router.target.lock() = Some(binding.target_id.clone());
+        router.set_test_binding(Some(binding));
+        tokio::time::pause();
+        let tracker = Arc::new(RequestTracker::new());
+        let barrier = tracker.set_phase(RequestPhase::Prefill).await;
+        let mut request = inference_request();
+        request.tracker = Some(tracker.clone());
+
+        let host = Arc::new(CountingDecodeHost::default());
+        let in_flight = tokio::spawn({
+            let router = router.clone();
+            let host = host.clone();
+            async move { router.generate(SingleIn::new(request), host).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        router.set_target(None);
+        drop(barrier);
+        in_flight.await.unwrap().unwrap();
+
+        assert_eq!(host.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(tracker.phase(), RequestPhase::Aggregated);
     }
 
     #[tokio::test]

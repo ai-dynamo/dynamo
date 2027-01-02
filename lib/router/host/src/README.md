@@ -327,7 +327,8 @@ newer booking that reused the same request id and worker.
 - **Pending**: a target is set but its binding is still being built. Fail closed with a
   retryable error; a decode-only worker cannot run the request without the hop.
 - **Untargeted**: no prefill target. Return retryable `WorkerUnavailable` when an encoder
-  handoff or the conditional `media_requires_prefill` rule requires Prefill. Otherwise pass through.
+  handoff or the conditional `media_requires_prefill` rule requires Prefill. Otherwise pass through
+  and run the request as `Aggregated`.
 
 While it builds the binding, and for each prefill dispatch, the hop asks its
 `PrefillEndpointProvider` (the model manager) for the endpoint's runtime-config watch, for the
