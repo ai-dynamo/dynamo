@@ -54,6 +54,7 @@ mod admission;
 mod cancellation;
 mod conditional_bypass;
 mod handoff;
+mod media_coverage;
 mod provider;
 mod query;
 use activation::ActivationSnapshot;
@@ -532,13 +533,12 @@ impl
             && !requires_prefill
             && !(req.encoder_result.is_some() && engine_ctx.is_stopped())
         {
-            let conditional_request = context.map(|_| req);
+            let mut conditional_request = context.map(|_| req);
             match self
-                .plan_conditional_disagg_decode(&conditional_request, &request_id)
+                .plan_conditional_disagg_decode(&mut conditional_request, &request_id)
                 .await
             {
                 Ok(Some(decision)) => {
-                    let mut conditional_request = conditional_request;
                     conditional_request.ensure_tracker();
                     if let Some(ref tracker) = conditional_request.tracker {
                         let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
@@ -1383,9 +1383,11 @@ pub(crate) use tests::epd::reject_stale_media_plan;
 mod tests {
     pub(super) mod classifier;
     pub(super) mod epd;
+    mod media_coverage;
 
     use super::*;
     use dynamo_kv_router::config::KvRouterConfig;
+    use dynamo_router_protocol::worker::WorkerWithDpRank;
     use dynamo_runtime::{engine::AsyncEngine, pipeline::Error};
     use dynamo_scheduler::host::RouterConfigOverride;
     use futures::StreamExt;
@@ -1953,6 +1955,7 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingDecodeDispatch {
+        targets: Mutex<Vec<WorkerWithDpRank>>,
         annotations: Mutex<Vec<Vec<String>>>,
     }
 
@@ -1966,7 +1969,15 @@ mod tests {
             request: SingleIn<dynamo_runtime::pipeline::AddressedRequest<PreprocessedRequest>>,
         ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
             let (addressed, context) = request.transfer(());
-            let (request, _, _) = addressed.into_parts();
+            let (request, _, instance) = addressed.into_parts();
+            self.targets.lock().push(WorkerWithDpRank::new(
+                instance.unwrap().id(),
+                request
+                    .routing
+                    .as_ref()
+                    .and_then(|r| r.dp_rank)
+                    .unwrap_or_default(),
+            ));
             self.annotations.lock().push(request.annotations.clone());
             let output = Annotated::from_data(LLMEngineOutput {
                 token_ids: vec![7],
@@ -1989,7 +2000,10 @@ mod tests {
         }
     }
 
-    async fn conditional_test_host() -> (
+    async fn conditional_test_host(
+        use_kv_events: bool,
+        predicted_ttl_secs: Option<f64>,
+    ) -> (
         dynamo_runtime::Runtime,
         Arc<RoutingHost>,
         Arc<RecordingDecodeDispatch>,
@@ -2013,15 +2027,25 @@ mod tests {
         let client = endpoint.client().await.unwrap();
         endpoint.register_endpoint_instance().await.unwrap();
         let worker_id = client.wait_for_instances().await.unwrap()[0].id();
-        let (_workers_tx, workers) =
-            watch::channel(HashMap::from([(worker_id, ModelRuntimeConfig::default())]));
+        let (_workers_tx, workers) = watch::channel(HashMap::from([(
+            worker_id,
+            ModelRuntimeConfig {
+                data_parallel_size: if use_kv_events { 2 } else { 1 },
+                ..Default::default()
+            },
+        )]));
         let config = KvRouterConfig {
             skip_initial_worker_wait: true,
-            use_kv_events: false,
+            use_kv_events,
+            conditional_disagg_enabled: true,
+            conditional_disagg_media_requires_prefill: use_kv_events,
+            router_predicted_ttl_secs: predicted_ttl_secs,
+            router_event_threads: 1,
             router_track_active_blocks: false,
             ..Default::default()
         };
-        let chooser = KvRouter::new(
+        let parent = distributed.child_token();
+        let chooser = KvRouter::new_with_worker_role_and_scheduler_load(
             endpoint,
             client.clone(),
             workers,
@@ -2030,11 +2054,15 @@ mod tests {
             SelectionPolicySource::Registry,
             Some(config),
             None,
+            Some(crate::WorkerType::Decode),
             "decode",
             None,
             0,
             None,
             None,
+            dynamo_state_sync::load::SchedulerLoadSender::disabled(parent.child_token()),
+            parent,
+            use_kv_events,
         )
         .await
         .unwrap();
@@ -2086,7 +2114,7 @@ mod tests {
 
     #[tokio::test]
     async fn media_requires_prefill_controls_conditional_bypass() {
-        let (runtime, host, _dispatch) = conditional_test_host().await;
+        let (runtime, host, _dispatch) = conditional_test_host(false, None).await;
         let binding = epd::local_prefill_binding("media-conditional-bypass").await;
         let mut with_blocks = image_request();
         with_blocks.mm_routing_info = Some(MmRoutingInfo {
@@ -2106,25 +2134,25 @@ mod tests {
         let mut no_tokens = image_request();
         no_tokens.mm_routing_info = Some(MmRoutingInfo::default());
 
-        for (case, enabled, request, expect_bypass) in [
-            ("opted out", false, image_request(), true),
-            ("missing metadata", true, image_request(), false),
-            ("empty routing tokens", true, no_tokens, false),
-            ("text", true, inference_request(), true),
-            ("block metadata", true, with_blocks, true),
-            ("expanded image tokens", true, expanded, true),
-            ("already encoded", true, encoded, true),
+        for (case, enabled, request, passthrough, expect_bypass) in [
+            ("opted out", false, image_request(), true, true),
+            ("missing metadata", true, image_request(), false, false),
+            ("empty routing tokens", true, no_tokens, false, false),
+            ("text", true, inference_request(), true, true),
+            ("block metadata", true, with_blocks, true, false),
+            ("expanded image tokens", true, expanded, true, false),
+            ("already encoded", true, encoded, true, true),
         ] {
             let router = media_router(enabled);
             assert_eq!(
                 router.validate_passthrough(&request, false).is_ok(),
-                expect_bypass,
+                passthrough,
                 "untargeted: {case}"
             );
             router.set_test_binding(Some(binding.clone()));
             assert!(router.decode_routing_host.set(host.clone()).is_ok());
             let decision = router
-                .plan_conditional_disagg_decode(&SingleIn::new(request), "media-routing")
+                .plan_conditional_disagg_decode(&mut SingleIn::new(request), "media-routing")
                 .await
                 .unwrap();
             assert_eq!(decision.is_some(), expect_bypass, "{case}");
@@ -2135,7 +2163,7 @@ mod tests {
 
     #[tokio::test]
     async fn generate_forwards_bypass_marker_only_to_opted_in_clients() {
-        let (runtime, host, dispatch) = conditional_test_host().await;
+        let (runtime, host, dispatch) = conditional_test_host(false, None).await;
         // No KV events in this test, so nothing is cached and the net-new ratio is
         // 1.0; a ratio threshold above 1.0 makes the ISL policy bypass every request.
         let router = active_conditional_router_with(KvRouterConfig {

@@ -619,7 +619,7 @@ pub struct KvRouterConfig {
     #[serde(default)]
     pub conditional_disagg_enabled: bool,
 
-    /// Keep media on remote prefill when block-level media routing metadata is absent.
+    /// Keep unencoded media on remote prefill unless the selected decode rank caches every media block.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub conditional_disagg_media_requires_prefill: bool,
 

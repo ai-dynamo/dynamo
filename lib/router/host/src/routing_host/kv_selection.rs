@@ -31,6 +31,7 @@ use dynamo_lora::LoraFilter;
 use dynamo_lora::runtime::constrain_runtime_lora_workers;
 
 pub(super) struct WorkerSelection {
+    pub(super) cache_prefix: Option<crate::CachePrefix>,
     pub(super) worker: WorkerWithDpRank,
     /// The booking's handle until the request's cleanup takes it over.
     pub(super) booking: Option<AdmittedBooking>,
@@ -188,6 +189,7 @@ impl RoutingHost {
                 kv_hint,
             } => Ok(SelectionOutcome::Routed(WorkerSelection {
                 worker,
+                cache_prefix: admitted.cache_prefix,
                 booking: admitted.booking,
                 overlap_amount: overlap_blocks,
                 effective_overlap_blocks,

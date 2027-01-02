@@ -118,6 +118,7 @@ type MockResponseFn = Box<
 
 struct ScriptedDispatch {
     calls: AtomicUsize,
+    targets: Mutex<Vec<WorkerWithDpRank>>,
     priorities: Mutex<Vec<Option<i32>>>,
     /// The `policy-class` metadata of each dispatched request's context.
     policy_classes: Mutex<Vec<Option<String>>>,
@@ -128,6 +129,7 @@ impl ScriptedDispatch {
     fn new(responses: Vec<MockResponseFn>) -> Arc<Self> {
         Arc::new(Self {
             calls: AtomicUsize::new(0),
+            targets: Mutex::new(Vec::new()),
             priorities: Mutex::new(Vec::new()),
             policy_classes: Mutex::new(Vec::new()),
             responses: Mutex::new(responses.into()),
@@ -146,7 +148,16 @@ impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for Scri
         request: SingleIn<AddressedRequest<PreprocessedRequest>>,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
         let (addressed, context) = request.transfer(());
-        let (req, _, _) = addressed.into_parts();
+        let (req, _, instance) = addressed.into_parts();
+        if let Some(instance) = instance {
+            self.targets.lock().push(WorkerWithDpRank::new(
+                instance.id(),
+                req.routing
+                    .as_ref()
+                    .and_then(|r| r.dp_rank)
+                    .unwrap_or_default(),
+            ));
+        }
         self.calls.fetch_add(1, Ordering::AcqRel);
         self.priorities
             .lock()
@@ -281,6 +292,7 @@ struct PrefillWiring {
     prefill_mode: Option<RouterMode>,
     /// The policy file of a KV-routed prefill binding's router.
     policy_file: Option<String>,
+    conditional_decode: bool,
 }
 
 impl DisaggFixture {
@@ -431,17 +443,29 @@ impl DisaggFixture {
             let (tx, workers) = watch::channel(
                 decode_instances
                     .iter()
-                    .map(|inst| (inst.id(), ModelRuntimeConfig::default()))
+                    .map(|inst| {
+                        (
+                            inst.id(),
+                            ModelRuntimeConfig {
+                                data_parallel_size: if wiring.conditional_decode { 2 } else { 1 },
+                                ..Default::default()
+                            },
+                        )
+                    })
                     .collect(),
             );
             let decode_config = KvRouterConfig {
                 skip_initial_worker_wait: true,
-                use_kv_events: false,
+                use_kv_events: wiring.conditional_decode,
+                conditional_disagg_enabled: wiring.conditional_decode,
+                conditional_disagg_media_requires_prefill: wiring.conditional_decode,
+                router_event_threads: 1,
                 router_queue_threshold: Some(0.0),
                 disable_queueing: true,
                 ..Default::default()
             };
-            let decode_chooser = KvRouter::new(
+            let parent = distributed.child_token();
+            let decode_chooser = KvRouter::new_with_worker_role_and_scheduler_load(
                 decode_ep,
                 decode_client.clone(),
                 workers,
@@ -450,11 +474,17 @@ impl DisaggFixture {
                 SelectionPolicySource::Registry,
                 Some(decode_config),
                 None,
+                wiring
+                    .conditional_decode
+                    .then_some(crate::WorkerType::Decode),
                 "decode",
                 None,
                 0,
                 None,
                 None,
+                dynamo_state_sync::load::SchedulerLoadSender::disabled(parent.child_token()),
+                parent,
+                wiring.conditional_decode,
             )
             .await
             .unwrap();
@@ -1398,6 +1428,224 @@ fn park_sent_lifecycle(
     let state = MigrationState::default();
     state.store_request_lifecycle(lifecycle);
     state
+}
+
+#[tokio::test]
+async fn admission_rechecks_media_after_the_previewed_prefix_is_evicted() {
+    use super::media_coverage::{Media, request_with_media};
+    use dynamo_kv_events::residency::StorageTier;
+    use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
+    use dynamo_kv_indexer::testing::{flush, make_clear_event_with_dp_rank, store_event};
+    use dynamo_worker_selection::host::{ConditionalDisaggDecisionInput, ConditionalDisaggPolicy};
+
+    struct EvictDuringPolicy {
+        host: Arc<RoutingHost>,
+        worker: WorkerWithDpRank,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl ConditionalDisaggPolicy for EvictDuringPolicy {
+        fn is_enabled(&self) -> bool {
+            true
+        }
+
+        async fn should_bypass_remote_prefill(
+            &self,
+            input: ConditionalDisaggDecisionInput,
+        ) -> bool {
+            assert_eq!(input.decode_chosen_cached_tokens, 16);
+            let indexer = self.host.kv_router().indexer();
+            indexer
+                .try_apply_event(make_clear_event_with_dp_rank(
+                    self.worker.worker_id,
+                    self.worker.dp_rank,
+                ))
+                .await
+                .unwrap();
+            flush(indexer).await;
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    }
+
+    async fn active_requests(host: &RoutingHost) -> usize {
+        host.kv_router()
+            .get_potential_loads(&[], None, None, None, None)
+            .await
+            .unwrap()
+            .iter()
+            .map(|load| load.active_requests)
+            .sum()
+    }
+
+    let (events, mut rx) = mpsc::unbounded_channel();
+    let release = Arc::new(Notify::new());
+    let gated = release.clone();
+    let prefill = ScriptedDispatch::new(vec![Box::new(move |req, ctx| {
+        assert_eq!(req.phase(), RequestPhase::Prefill);
+        assert_eq!(req.stop_conditions.max_tokens, Some(1));
+        let stream = prefill_handoff_response()(req, ctx.clone())?;
+        let gate = gated.clone();
+        Ok(ResponseStream::new(
+            Box::pin(
+                stream::once(async move {
+                    gate.notified().await;
+                    stream
+                })
+                .flatten(),
+            ),
+            ctx,
+        ))
+    })]);
+    let dispatched_prefill = prefill.clone();
+    let decode = ScriptedDispatch::new(vec![Box::new(move |req, ctx| {
+        assert_eq!(req.phase(), RequestPhase::Decode);
+        let handoff = req
+            .prefill_result
+            .as_ref()
+            .expect("eviction must route through Prefill before Decode");
+        assert_eq!(handoff.disaggregated_params["ctx_request_id"], 42);
+        assert_eq!(
+            req.routing.as_ref().unwrap().prefill_worker_id,
+            dispatched_prefill
+                .targets
+                .lock()
+                .first()
+                .map(|target| target.worker_id)
+        );
+        assert!(req.staged_kv_cleanup);
+        assert!(
+            !req.annotations
+                .iter()
+                .any(|a| a == BYPASS_REMOTE_PREFILL_ANNOTATION)
+        );
+        decode_immediate_response(vec![7])(req, ctx)
+    })]);
+    let fixture = DisaggFixture::with_wiring(
+        "media-eviction",
+        RouterMode::KV,
+        PrefillWiring {
+            classifier: Some(Box::new(RecordingClassifier {
+                events,
+                backend_priority: None,
+                reject_with: None,
+            })),
+            conditional_decode: true,
+            ..Default::default()
+        },
+        prefill.clone(),
+        decode.clone(),
+    )
+    .await;
+    let host = &fixture.decode_host;
+    let worker = WorkerWithDpRank::new(*host.available_worker_ids().iter().next().unwrap(), 1);
+    let prefill_worker = WorkerWithDpRank::new(fixture.prefill_worker_id, 0);
+    let binding = fixture.prefill_router.binding().unwrap();
+    let mut router = PrefillRouter::disabled_with_session_affinity_mode(
+        Arc::new(TestEndpointProvider::default()),
+        RouterMode::KV,
+        None,
+        SessionAffinityMode::Hard,
+    );
+    let setup = Arc::get_mut(&mut router).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    setup.conditional_disagg_media_requires_prefill = true;
+    setup.conditional_disagg_policy = Box::new(EvictDuringPolicy {
+        host: host.clone(),
+        worker,
+        calls: calls.clone(),
+    });
+    setup.classifier_runtime = fixture.prefill_router.classifier_runtime.clone();
+    setup.set_test_binding(Some(binding.clone()));
+    assert!(setup.decode_routing_host.set(host.clone()).is_ok());
+
+    let id = "media-evicted";
+    let mut req = request_with_media(Media::Pads(&[(0, 3)]), 25);
+    req.routing_mut().decode_worker_id = Some(worker.worker_id);
+    req.routing_mut().dp_rank = Some(worker.dp_rank);
+    let hashes = compute_block_hash_for_seq(
+        req.block_mm_routing_info().0,
+        16,
+        BlockHashOptions::default(),
+    );
+    let indexer = host.kv_router().indexer();
+    indexer
+        .try_apply_event(store_event(
+            worker.worker_id,
+            worker.dp_rank,
+            1,
+            &[],
+            &[hashes[0].0],
+            StorageTier::Device,
+        ))
+        .await
+        .unwrap();
+    flush(indexer).await;
+
+    // Admission takes a parked lifecycle. Abandoning the booking must not abort it.
+    let (_, runtime) = router.classifier_runtime.get().unwrap();
+    req.migration_state = Some(park_sent_lifecycle(runtime, id, prefill_worker));
+    assert!(matches!(
+        next_event(&mut rx).await,
+        ObservedEvent::Sent { .. }
+    ));
+    let request = Context::with_id_and_metadata(req, id.into(), Default::default());
+    let preview = host
+        .preview_kv_route(&request, RequestPhase::Decode)
+        .await
+        .unwrap();
+    assert_eq!(preview.signals.worker, worker);
+    assert_eq!(preview.signals.cache_prefix.unwrap().primary_blocks, 1);
+    let run = async {
+        let stream = router.generate(request, host.clone()).await.unwrap();
+        stream.collect::<Vec<_>>().await
+    };
+    let check = async {
+        assert_eq!(
+            next_event(&mut rx).await,
+            ObservedEvent::Classify {
+                request_id: id.into()
+            }
+        );
+        assert_eq!(
+            next_event(&mut rx).await,
+            ObservedEvent::Sent {
+                request_id: id.into(),
+                worker: prefill_worker
+            }
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(*prefill.targets.lock(), [prefill_worker]);
+        assert_eq!(decode.calls(), 0);
+        assert_eq!(
+            active_requests(host).await,
+            0,
+            "release Decode before Prefill handoff"
+        );
+        release.notify_one();
+    };
+    let (output, ()) =
+        tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run, check) })
+            .await
+            .unwrap();
+    assert_eq!(output.len(), 1);
+    assert!(output[0].error.is_none());
+    assert_eq!(output[0].data.as_ref().unwrap().token_ids, [7]);
+    assert_eq!(*decode.targets.lock(), [worker]);
+    assert_eq!(
+        next_event(&mut rx).await,
+        ObservedEvent::Responding {
+            request_id: id.into(),
+            worker: prefill_worker
+        }
+    );
+    assert!(
+        matches!(next_event(&mut rx).await, ObservedEvent::Completed { request_id, worker, .. } if request_id == id && worker == prefill_worker)
+    );
+    assert!(rx.try_recv().is_err());
+    assert_eq!(active_requests(host).await, 0);
+    assert_eq!(active_requests(&binding.router).await, 0);
 }
 
 #[tokio::test]
