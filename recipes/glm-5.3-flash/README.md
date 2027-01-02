@@ -222,31 +222,43 @@ its throughput directly with real-verification runs.
 
 ## vLLM
 
-This recipe references an upstream third-party vLLM container image. NVIDIA does not publish or distribute this image. Users should review the upstream image’s open-source license and codec terms before use or redistribution.
+The GB200 and H200 profiles reference an upstream third-party vLLM container image. NVIDIA does not publish or distribute this image. Users should review the upstream image’s open-source license and codec terms before use or redistribution.
 
-Dynamo + vLLM deployment profiles for the GB200 and H200 agentic workload:
+Dynamo and vLLM support the following agentic profiles on GB200, GB300 and H200.
 
-|                          | GB200 Aggregated              | GB200 Disaggregated                         | H200 Aggregated             | H200 Disaggregated                      |
-| ------------------------ | ----------------------------- | ------------------------------------------- | --------------------------- | --------------------------------------- |
-| **GPU**                  | 4x GB200                      | 4x GB200 prefill + 4x GB200 decode          | 8x H200                     | 8x H200 prefill + 8x H200 decode        |
-| **Nodes**                | 1                             | 2                                           | 1                           | 2                                       |
-| **Mode**                 | Aggregated                    | Prefill/decode disaggregated                | Aggregated                  | Prefill/decode disaggregated            |
-| **Framework**            | vLLM                          | vLLM                                        | vLLM                        | vLLM                                    |
-| **Precision**            | FP8-quantized checkpoint + BF16 KV cache | FP8-quantized checkpoint + BF16 KV cache | FP8-quantized checkpoint + BF16 KV cache | FP8-quantized checkpoint + BF16 KV cache |
-| **Parallelism**          | TP4                           | TP4 prefill / TP4 decode                    | TP8                         | TP8 prefill / TP8 decode                |
-| **Routing**              | KV-aware                      | KV-aware                                    | Round-robin                 | KV-aware                                |
-| **Speculative decoding** | None                          | None                                        | MTP7                        | MTP7 on prefill and decode              |
-| **Context length**       | Up to 1,048,576               | Up to 1,048,576                             | Up to 1,048,576             | Up to 1,048,576                         |
-| **KV transfer**          | N/A                           | NIXL/UCX over TCP (MNNVL upgrade: see below) | N/A                         | NIXL with GPU buffers and RDMA resources |
+|                          | GB200 Aggregated              | GB200 Disaggregated                         | H200 Aggregated             | H200 Disaggregated                      | GB300 Disaggregated |
+| ------------------------ | ----------------------------- | ------------------------------------------- | --------------------------- | --------------------------------------- | --- |
+| **GPU**                  | 4x GB200                      | 4x GB200 prefill + 4x GB200 decode          | 8x H200                     | 8x H200 prefill + 8x H200 decode        | 4x GB300 prefill + 4x GB300 decode |
+| **Nodes**                | 1                             | 2                                           | 1                           | 2                                       | 2 |
+| **Mode**                 | Aggregated                    | Prefill/decode disaggregated                | Aggregated                  | Prefill/decode disaggregated            | Prefill/decode disaggregated |
+| **Framework**            | vLLM                          | vLLM                                        | vLLM                        | vLLM                                    | vLLM 0.35.0 |
+| **Precision**            | FP8-quantized checkpoint + BF16 KV cache | FP8-quantized checkpoint + BF16 KV cache | FP8-quantized checkpoint + BF16 KV cache | FP8-quantized checkpoint + BF16 KV cache | FP8 checkpoint + FP8 KV |
+| **Parallelism**          | TP4                           | TP4 prefill / TP4 decode                    | TP8                         | TP8 prefill / TP8 decode                | TP4 prefill / TP4 decode |
+| **Routing**              | KV-aware                      | KV-aware                                    | Round-robin                 | KV-aware                                | KV-aware with prefill events |
+| **Speculative decoding** | None                          | None                                        | MTP7                        | MTP7 on prefill and decode              | None |
+| **Context length**       | Up to 1,048,576               | Up to 1,048,576                             | Up to 1,048,576             | Up to 1,048,576                         | Up to 1,048,576 |
+| **Maximum sequences** | 256 | 32 prefill / 256 decode | 32 | 16 prefill / 128 decode | 32 prefill / 256 decode |
+| **Maximum batched tokens** | 8,192 | 16,384 prefill / 8,192 decode | 8,192 | 8,192 prefill / 2,048 decode | 16,384 prefill / 8,192 decode |
+| **GPU memory utilization** | 0.92 | 0.92 prefill / 0.92 decode | 0.80 | 0.80 prefill / 0.85 decode | 0.92 prefill / 0.92 decode |
+| **KV transfer**          | N/A                           | NIXL/UCX over TCP (MNNVL upgrade: see below) | N/A                         | NIXL with GPU buffers and RDMA resources | NIXL/UCX with MNNVL CUDA IPC |
 
+
+### GB300 vLLM Disaggregated
+
+Run [the 2-node profile](vllm/disagg-gb300-agentic/README.md) with
+one TP4 prefill worker and one TP4 decode worker. It uses Dynamo 1.8.0 and vLLM 0.35.0 with FP8 weights, FP8 KV cache and no speculation. The workers use NIXL with CUDA IPC enabled for multi-node NVLink transfer.
+Use the [GB300 agentic replay](perf/README.md#gb300-vllm-disaggregated) for this target.
+The following setup steps cover the GB200 and H200 vLLM targets.
 
 ### Supported features
 
-- Modalities: Text; Image (up to 1 image per request, both agg and disagg)
+- Text on all GPUs and up to one image per request on GB200 and H200.
 - Reasoning
 - Tool calling
 
 ### vLLM Prerequisites
+
+For GB300, use the [GB300 profile](vllm/disagg-gb300-agentic/README.md). GB200 and H200 require the following.
 
 1. **Dynamo Platform installed** — see [Kubernetes Deployment Guide](https://github.com/ai-dynamo/dynamo/blob/main/docs/fern/pages/kubernetes/getting-started/quickstart.mdx).
 2. **GLM-5.3-Flash image**: `vllm/vllm-openai:glm53-flash` — a GLM-specific vLLM build with
@@ -298,16 +310,17 @@ kubectl apply -f recipes/glm-5.3-flash/vllm/${MODE}-${SKU}-agentic/deploy.yaml -
   `uct_cuda_ipc_ep_get_zcopy`. To enable MNNVL NVLink KV transfer, rebuild the image on the
   `nvcr.io/nvidia/ai-dynamo/vllm-runtime` base and set `UCX_TLS: cuda_copy,cuda_ipc,tcp` and
   `UCX_CUDA_IPC_ENABLE_MNNVL: "y"`.
-- **All targets:** A cuDNN workaround (`torch.backends.cudnn.enabled = False` via `sitecustomize.py`)
+- **GB200 and H200:** A cuDNN workaround (`torch.backends.cudnn.enabled = False` via `sitecustomize.py`)
   prevents a segfault in GLM `_kpool_*` kernels during multimodal encoder profiling. This workaround
   does not affect image inference.
-- **Both disaggregated targets:** `VLLM_SSM_CONV_STATE_LAYOUT=DS` and
-  `VLLM_KV_CACHE_LAYOUT=HND` must match on both prefill and
-  decode workers; mismatching these produces silent garbage output.
-- **Both disaggregated targets:** `n>1` requests are not supported.
+- **Disaggregated targets:** Prefill and decode workers must use matching
+  layouts. Set `VLLM_SSM_CONV_STATE_LAYOUT=DS` on all three targets.
+  Set `VLLM_KV_CACHE_LAYOUT=BLHNC` on GB300 and `VLLM_KV_CACHE_LAYOUT=HND`
+  on GB200 and H200. Mismatched layouts can silently corrupt output.
+- **Disaggregated targets:** `n>1` requests are not supported.
 
 ## Benchmarking
 
 Use the [AIPerf benchmark recipe](perf/README.md) for agentic text trace replay against
-the SGLang B200 and GB200 deployments. It includes trace staging, target selection,
+the SGLang B200 and GB200 deployments and the [GB300 vLLM disaggregated profile](perf/README.md#gb300-vllm-disaggregated). It includes trace staging, target selection,
 concurrency settings, and artifact retrieval.

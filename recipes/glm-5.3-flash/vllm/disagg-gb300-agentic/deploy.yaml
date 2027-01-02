@@ -1,0 +1,356 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+---
+apiVersion: resource.nvidia.com/v1beta1
+kind: ComputeDomain
+metadata:
+  name: glm53-flash-vllm-disagg-gb300
+spec:
+  channel:
+    allocationMode: Single
+    resourceClaimTemplate:
+      name: glm53-flash-vllm-disagg-gb300-channel
+  numNodes: 0
+---
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: glm53-flash-vllm-disagg-gb300
+spec:
+  backendFramework: vllm
+  components:
+    - name: Frontend
+      podTemplate:
+        spec:
+          containers:
+            - args:
+                - -m
+                - dynamo.frontend
+                - --http-host
+                - 0.0.0.0
+                - --http-port
+                - '8000'
+                - --trust-remote-code
+                - --router-mode
+                - kv
+                - --router-kv-events
+                - --reject-media
+              command:
+                - python3
+              env:
+                - name: HF_HUB_OFFLINE
+                  value: '1'
+                - name: TRANSFORMERS_OFFLINE
+                  value: '1'
+                - name: DYN_HTTP_BODY_LIMIT_MB
+                  value: '200'
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+              imagePullPolicy: IfNotPresent
+              name: main
+              ports:
+                - containerPort: 8000
+                  name: http
+              resources:
+                requests:
+                  cpu: '8'
+                  memory: 32Gi
+      replicas: 1
+      type: frontend
+    - name: PrefillWorker
+      podTemplate:
+        spec:
+          containers:
+            - args:
+                - -m
+                - dynamo.vllm
+                - --model
+                - $(MODEL_NAME)
+                - --revision
+                - 46a050bec13002ad29ee795c16e61cf4fa3c4a9c
+                - --served-model-name
+                - $(SERVED_MODEL_NAME)
+                - --trust-remote-code
+                - --disable-custom-all-reduce
+                - --tensor-parallel-size
+                - '4'
+                - --max-model-len
+                - '1048576'
+                - --max-num-seqs
+                - '32'
+                - --max-num-batched-tokens
+                - '16384'
+                - --gpu-memory-utilization
+                - '0.92'
+                - --kv-cache-dtype
+                - fp8
+                - --kernel-config
+                - '{"enable_flashinfer_autotune":false}'
+                - --async-scheduling
+                - --additional-config
+                - '{"decode_backend":"latency_specialized"}'
+                - --enable-prefix-caching
+                - --dyn-tool-call-parser
+                - glm47
+                - --dyn-reasoning-parser
+                - glm45
+                - --reasoning-parser
+                - glm45
+                - --language-model-only
+                - --no-disable-hybrid-kv-cache-manager
+                - --enable-cumem-allocator
+                - --disaggregation-mode
+                - prefill
+                - --kv-transfer-config
+                - $(KV_TRANSFER_CONFIG)
+                - --kv-events-config
+                - '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:5557","topic":"kv-events"}'
+              command:
+                - python3
+              env:
+                - name: KV_TRANSFER_CONFIG
+                  value: '{"kv_connector":"NixlConnector","kv_role":"kv_producer"}'
+                - name: MODEL_NAME
+                  value: zai-org/GLM-5.3-Flash
+                - name: SERVED_MODEL_NAME
+                  value: $(MODEL_NAME)
+                - name: HF_HOME
+                  value: /shared-model-cache
+                - name: HF_HUB_OFFLINE
+                  value: '1'
+                - name: TRANSFORMERS_OFFLINE
+                  value: '1'
+                - name: HF_MODULES_CACHE
+                  value: /tmp/hf_modules
+                - name: VLLM_WORKER_MULTIPROC_METHOD
+                  value: spawn
+                - name: VLLM_ENGINE_READY_TIMEOUT_S
+                  value: '5400'
+                - name: DYN_HEALTH_CHECK_REQUEST_TIMEOUT
+                  value: '300'
+                - name: NCCL_MNNVL_ENABLE
+                  value: '1'
+                - name: NCCL_CUMEM_ENABLE
+                  value: '1'
+                - name: NCCL_P2P_LEVEL
+                  value: NVL
+                - name: NCCL_DEBUG
+                  value: WARN
+                - name: UCX_TLS
+                  value: cuda_copy,cuda_ipc,tcp
+                - name: UCX_CUDA_IPC_ENABLE_MNNVL
+                  value: 'y'
+                - name: UCX_MEMTYPE_CACHE
+                  value: 'n'
+                - name: UCX_PROTO_INFO
+                  value: 'y'
+                - name: UCX_RCACHE_MAX_UNRELEASED
+                  value: '1024'
+                - name: UCX_LOG_LEVEL
+                  value: info
+                - name: NIXL_TELEMETRY_ENABLE
+                  value: 'y'
+                - name: DYN_REQUEST_PLANE
+                  value: tcp
+                - name: VLLM_SSM_CONV_STATE_LAYOUT
+                  value: DS
+                - name: VLLM_KV_CACHE_LAYOUT
+                  value: BLHNC
+                - name: VLLM_NIXL_SIDE_CHANNEL_PORT
+                  value: '5560'
+                - name: VLLM_HOST_IP
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: status.podIP
+                - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: status.podIP
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+              imagePullPolicy: IfNotPresent
+              name: main
+              resources:
+                claims:
+                  - name: compute-domain-channel
+                limits:
+                  nvidia.com/gpu: '4'
+                requests:
+                  cpu: '32'
+                  memory: 384Gi
+                  nvidia.com/gpu: '4'
+              securityContext:
+                capabilities:
+                  add:
+                    - IPC_LOCK
+                    - SYS_PTRACE
+                    - SYS_RESOURCE
+                runAsGroup: 0
+                runAsUser: 0
+              volumeMounts:
+                - mountPath: /shared-model-cache
+                  name: shared-model-cache
+                  readOnly: true
+          resourceClaims:
+            - name: compute-domain-channel
+              resourceClaimTemplateName: glm53-flash-vllm-disagg-gb300-channel
+          volumes:
+            - name: shared-model-cache
+              persistentVolumeClaim:
+                claimName: shared-model-cache
+                readOnly: true
+      replicas: 1
+      sharedMemorySize: 64Gi
+      type: prefill
+    - name: DecodeWorker
+      podTemplate:
+        spec:
+          containers:
+            - args:
+                - -m
+                - dynamo.vllm
+                - --model
+                - $(MODEL_NAME)
+                - --revision
+                - 46a050bec13002ad29ee795c16e61cf4fa3c4a9c
+                - --served-model-name
+                - $(SERVED_MODEL_NAME)
+                - --trust-remote-code
+                - --disable-custom-all-reduce
+                - --tensor-parallel-size
+                - '4'
+                - --max-model-len
+                - '1048576'
+                - --max-num-seqs
+                - '256'
+                - --max-num-batched-tokens
+                - '8192'
+                - --gpu-memory-utilization
+                - '0.92'
+                - --kv-cache-dtype
+                - fp8
+                - --kernel-config
+                - '{"enable_flashinfer_autotune":false}'
+                - --async-scheduling
+                - --additional-config
+                - '{"decode_backend":"latency_specialized"}'
+                - --enable-prefix-caching
+                - --dyn-tool-call-parser
+                - glm47
+                - --dyn-reasoning-parser
+                - glm45
+                - --reasoning-parser
+                - glm45
+                - --language-model-only
+                - --no-disable-hybrid-kv-cache-manager
+                - --enable-cumem-allocator
+                - --disaggregation-mode
+                - decode
+                - --kv-transfer-config
+                - $(KV_TRANSFER_CONFIG)
+              command:
+                - python3
+              env:
+                - name: KV_TRANSFER_CONFIG
+                  value: '{"kv_connector":"NixlConnector","kv_role":"kv_consumer"}'
+                - name: MODEL_NAME
+                  value: zai-org/GLM-5.3-Flash
+                - name: SERVED_MODEL_NAME
+                  value: $(MODEL_NAME)
+                - name: HF_HOME
+                  value: /shared-model-cache
+                - name: HF_HUB_OFFLINE
+                  value: '1'
+                - name: TRANSFORMERS_OFFLINE
+                  value: '1'
+                - name: HF_MODULES_CACHE
+                  value: /tmp/hf_modules
+                - name: VLLM_WORKER_MULTIPROC_METHOD
+                  value: spawn
+                - name: VLLM_ENGINE_READY_TIMEOUT_S
+                  value: '5400'
+                - name: DYN_HEALTH_CHECK_REQUEST_TIMEOUT
+                  value: '300'
+                - name: NCCL_MNNVL_ENABLE
+                  value: '1'
+                - name: NCCL_CUMEM_ENABLE
+                  value: '1'
+                - name: NCCL_P2P_LEVEL
+                  value: NVL
+                - name: NCCL_DEBUG
+                  value: WARN
+                - name: UCX_TLS
+                  value: cuda_copy,cuda_ipc,tcp
+                - name: UCX_CUDA_IPC_ENABLE_MNNVL
+                  value: 'y'
+                - name: UCX_MEMTYPE_CACHE
+                  value: 'n'
+                - name: UCX_PROTO_INFO
+                  value: 'y'
+                - name: UCX_RCACHE_MAX_UNRELEASED
+                  value: '1024'
+                - name: UCX_LOG_LEVEL
+                  value: info
+                - name: NIXL_TELEMETRY_ENABLE
+                  value: 'y'
+                - name: DYN_REQUEST_PLANE
+                  value: tcp
+                - name: VLLM_SSM_CONV_STATE_LAYOUT
+                  value: DS
+                - name: VLLM_KV_CACHE_LAYOUT
+                  value: BLHNC
+                - name: VLLM_NIXL_SIDE_CHANNEL_PORT
+                  value: '5558'
+                - name: VLLM_HOST_IP
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: status.podIP
+                - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: status.podIP
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+              imagePullPolicy: IfNotPresent
+              name: main
+              resources:
+                claims:
+                  - name: compute-domain-channel
+                limits:
+                  nvidia.com/gpu: '4'
+                requests:
+                  cpu: '32'
+                  memory: 384Gi
+                  nvidia.com/gpu: '4'
+              securityContext:
+                capabilities:
+                  add:
+                    - IPC_LOCK
+                    - SYS_PTRACE
+                    - SYS_RESOURCE
+                runAsGroup: 0
+                runAsUser: 0
+              volumeMounts:
+                - mountPath: /shared-model-cache
+                  name: shared-model-cache
+                  readOnly: true
+          resourceClaims:
+            - name: compute-domain-channel
+              resourceClaimTemplateName: glm53-flash-vllm-disagg-gb300-channel
+          volumes:
+            - name: shared-model-cache
+              persistentVolumeClaim:
+                claimName: shared-model-cache
+                readOnly: true
+      replicas: 1
+      sharedMemorySize: 64Gi
+      type: decode
