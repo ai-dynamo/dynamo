@@ -53,9 +53,8 @@ impl RoutingHost {
                         &self.inner,
                         picker,
                         request.content(),
-                        target_constraint
-                            .map(|target| target.worker_id)
-                            .or(preferred_worker),
+                        target_constraint.map(|target| target.worker_id),
+                        preferred_worker,
                     )?;
                     Ok(HostedSelection {
                         initial_worker: selection.worker_id,
@@ -67,11 +66,13 @@ impl RoutingHost {
                 } else {
                     let worker_id = match target_constraint {
                         Some(target) => {
-                            self.inner.ensure_routable(target.worker_id)?;
+                            self.inner.ensure_discovered(target.worker_id)?;
                             target.worker_id
                         }
                         None => self.inner.with_selectable_worker_ids(|ids| {
-                            if let Some(worker_id) = preferred_worker {
+                            if let Some(worker_id) =
+                                preferred_worker.filter(|id| ids.binary_search(id).is_ok())
+                            {
                                 Ok(worker_id)
                             } else {
                                 let device_type = self.inner.device_type_lookup();

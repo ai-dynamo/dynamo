@@ -215,18 +215,34 @@ where
         )
     }
 
+    /// Reject an exact target that is not in the discovery snapshot.
+    ///
+    /// Local inhibition only filters workers this router selects itself. An
+    /// explicit pin or hard-affinity target stays selectable while the worker
+    /// remains discovered; transport resolution still fails if it leaves discovery.
+    pub fn ensure_discovered(&self, instance_id: u64) -> anyhow::Result<()> {
+        if self.client.is_instance_discovered(instance_id) {
+            return Ok(());
+        }
+        Err(self.instance_not_found(instance_id))
+    }
+
     pub(super) fn ensure_discovered_for_dispatch(&self, instance_id: u64) -> anyhow::Result<()> {
         if self.client.is_instance_live(instance_id) {
             return Ok(());
         }
-        Err(DynamoError::builder()
+        Err(self.instance_not_found(instance_id))
+    }
+
+    fn instance_not_found(&self, instance_id: u64) -> anyhow::Error {
+        DynamoError::builder()
             .error_type(ErrorType::CannotConnect)
             .message(format!(
                 "instance_id={instance_id} not found for endpoint {}",
                 self.client.endpoint.id()
             ))
             .build()
-            .into())
+            .into()
     }
 
     /// Peek the next worker according to the routing mode without incrementing the counter.

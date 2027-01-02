@@ -66,8 +66,13 @@ the client process, such as the Frontend or another component that dispatches re
 
 Set the value to `0` to disable local inhibition. The runtime reads it once when the first client is
 initialized, so restart the process after changing it. Discovery updates can restore or remove a
-worker before the window expires. Direct dispatch bypasses local inhibition and continues to honor an
-upstream-selected worker while that worker remains in service discovery.
+worker before the window expires. Direct dispatch bypasses local inhibition. In built-in router
+modes (`round-robin`, `random`, `least-loaded`, and `device-aware-weighted`), explicit worker targets
+such as `x-dynamo-prefill-instance-id` and hard session-affinity targets also bypass it, continuing to
+honor the selected worker without falling back while that worker remains in service discovery. With
+`--router-mode kv`, a locally inhibited explicit worker target is still rejected. Requests routed
+through LoRA candidate selection also do not get this bypass, because LoRA routing chooses only from
+workers that are not locally inhibited.
 
 See [Runtime Configuration](../../reference/components/runtime-configuration.mdx#fault-tolerance) for the field
 reference and [Distributed Runtime](../../developer-guide/knowledge-base/concepts/system-architecture/architecture.md#local-worker-inhibition) for
