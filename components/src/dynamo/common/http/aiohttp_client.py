@@ -159,13 +159,8 @@ class AiohttpClient(HttpClient):
         # the connect budget instead of burning the full ``total`` before any
         # byte arrives. ``sock_read`` fails a server that stops sending, and
         # the override does not change it.
-        total = (
-            self._config.per_call_timeout_override
-            if self._config.per_call_timeout_override is not None
-            else timeout
-        )
         return aiohttp.ClientTimeout(
-            total=total,
+            total=self.total_timeout(timeout),
             sock_connect=self._config.connect_timeout,
             sock_read=read_timeout,
         )

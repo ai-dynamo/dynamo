@@ -115,6 +115,16 @@ class HttpClient(abc.ABC):
         self._config: HttpConfigBase = config if config is not None else from_env()
         self._lock = asyncio.Lock()
 
+    def total_timeout(self, timeout: float) -> float:
+        """Return the time limit of one request that asks for ``timeout``.
+
+        ``DYN_HTTP_TIMEOUT`` replaces the caller's value when it is set. A
+        caller that spreads one time limit over several requests reads it
+        here, because each request would otherwise get the whole limit again.
+        """
+        override = self._config.per_call_timeout_override
+        return timeout if override is None else override
+
     async def fetch_bytes(
         self,
         url: str,
