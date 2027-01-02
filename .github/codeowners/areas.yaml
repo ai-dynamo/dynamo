@@ -52,6 +52,7 @@ areas:
 - label: agents
   github_team: '@ai-dynamo/dynamo-agents-codeowners'
   path_globs:
+  - components/src/dynamo/cpu_scheduler/
   - examples/agents/
 - label: router
   github_team: '@ai-dynamo/dynamo-router-codeowners'

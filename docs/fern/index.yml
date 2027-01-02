@@ -1843,6 +1843,8 @@ navigation:
             path: pages/reference/components/gateway-api-routing.mdx
           - page: ThunderAgent Scheduler
             path: pages/reference/components/thunderagent-scheduler.mdx
+          - page: CPU Scheduler Driver Interface
+            path: pages/reference/components/cpu-scheduler-driver-interface.mdx
 
       - section: Backends
         icon: server
