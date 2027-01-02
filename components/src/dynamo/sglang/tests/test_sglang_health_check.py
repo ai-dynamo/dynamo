@@ -6,7 +6,7 @@
 import asyncio
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
@@ -180,7 +180,11 @@ async def test_encoder_health_follows_registration_and_shutdown(monkeypatch, fai
     monkeypatch.setattr(
         init_multimodal, "MultimodalEncodeWorkerHandler", lambda *a: handler
     )
-    monkeypatch.setattr(init_multimodal, "publish_server_args", Mock())
+    startup = Mock()
+    monkeypatch.setattr(init_multimodal, "load_plugins", startup.load_plugins)
+    monkeypatch.setattr(
+        init_multimodal, "publish_server_args", startup.publish_server_args
+    )
     monkeypatch.setattr(init_multimodal, "register_model_taint_route", Mock())
     monkeypatch.setattr(init_multimodal, "register_model_with_readiness_gate", register)
 
@@ -194,6 +198,11 @@ async def test_encoder_health_follows_registration_and_shutdown(monkeypatch, fai
     )
     try:
         await registration_started.wait()
+        # Publishing resolves the arguments, which needs the plugins loaded.
+        assert startup.mock_calls == [
+            call.load_plugins(),
+            call.publish_server_args(server_args, role="encoder"),
+        ]
         assert health == []
         if failure == "endpoint":
             # Endpoint failure must cancel pending registration, preventing a

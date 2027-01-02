@@ -105,6 +105,7 @@ def main(argv=None) -> int:
 
     import sglang as sgl
     from gpu_memory_service.integrations.sglang import setup_gms
+    from sglang.srt.plugins import load_plugins
     from sglang.srt.server_args import ServerArgs
 
     extra: dict = {}
@@ -143,8 +144,12 @@ def main(argv=None) -> int:
     )
 
     # Flips enable_memory_saver and returns the loader class. Must run before
-    # the engine is constructed, while the config is still unpublished.
+    # resolution, which reads the memory saver to size the KV cache.
     loader_cls = setup_gms(server_args)
+    load_plugins()
+    server_args.resolve_once()
+    # Declare after resolution, which may infer a loader from the model URI
+    # (runai_streamer for object storage), and before the engine publishes it.
     declare(server_args, "gms.smoke.loader", load_format=loader_cls)
 
     # With the default RW_OR_RO lock the server itself decides: the first
