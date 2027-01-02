@@ -7,6 +7,7 @@ import asyncio
 import logging
 import time
 import zlib
+from pathlib import Path
 from random import Random, randint
 from unittest.mock import AsyncMock, MagicMock
 
@@ -88,12 +89,49 @@ async def correctness(sender, receiver, tensors=None):
     requests = await asyncio.gather(*sender_tasks)
     for idx, request in enumerate(requests):
         tensor_id, received_tensor = await receiver.receive_embeddings(request[0])
-        assert torch.equal(received_tensor, tensors[idx])
+        assert received_tensor.dtype == tensors[idx].dtype
+        assert torch.equal(received_tensor, tensors[idx].cpu())
         receiver.release_tensor(tensor_id)
         await request[1]
 
 
 class TestLocalEmbeddingTransfer:
+    @pytest.mark.asyncio
+    @pytest.mark.gpu_0
+    async def test_strided_local_save(self):
+        source = torch.arange(128, dtype=torch.bfloat16).reshape(8, 16).T
+        assert not source.is_contiguous()
+        await correctness(LocalEmbeddingSender(), LocalEmbeddingReceiver(), [source])
+
+    @pytest.mark.asyncio
+    @pytest.mark.none
+    @pytest.mark.gpu_1
+    async def test_local_save_on_producer_stream(self):
+        sender = LocalEmbeddingSender()
+        receiver = LocalEmbeddingReceiver()
+        source = torch.zeros((8, 16), device="cuda", dtype=torch.bfloat16).T
+        # Warm up the worker and complete the initial zero fill before the race.
+        await correctness(sender, receiver, [source])
+
+        with torch.cuda.stream(torch.cuda.Stream()):
+            # Queue device work so an unordered copy can pick up the old zeros.
+            torch.cuda._sleep(50_000_000)
+            source.fill_(42)
+            await correctness(sender, receiver, [source])
+
+    @pytest.mark.asyncio
+    @pytest.mark.gpu_0
+    async def test_local_save_failure_removes_temp_file(self, monkeypatch):
+        error = OSError("serialization failed")
+        save_file = MagicMock(side_effect=error)
+        monkeypatch.setattr("safetensors.torch.save_file", save_file)
+
+        with pytest.raises(OSError) as exc:
+            await LocalEmbeddingSender().send_embeddings(torch.zeros(1))
+
+        assert exc.value is error
+        assert not Path(save_file.call_args.args[1]).exists()
+
     @pytest.mark.asyncio
     @pytest.mark.gpu_0  # Echo tensor worker is CPU-only (no GPU required)
     async def test_correctness(self):
