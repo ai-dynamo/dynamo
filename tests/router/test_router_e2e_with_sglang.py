@@ -645,9 +645,9 @@ def test_router_decisions_sglang_disagg_eagle(
         #      emits its first token.
         #   5. The prefill worker's response stream ends. Only now does the
         #      router record prefill completion.
-        # The latency is (decode first token time - prefill completion time),
-        # clamped at 0. Steps 4 and 5 race, and when the first token arrives
-        # first the latency is exactly 0, so the > 0 check fails intermittently.
+        # The latency is (decode first token time - prefill completion time).
+        # Steps 4 and 5 race, and when the first token arrives first the
+        # estimate is omitted, so the > 0 check fails intermittently.
         test_kwargs={"enable_bootstrap": True, "require_kv_hit": True},
         post_check=_assert_decode_workers_speculated,
     )

@@ -280,6 +280,9 @@ struct RequestObservability {
     first_token_recorded: bool,
     dispatch_guard: Option<StageGuard>,
     dispatched: bool,
+    /// The tracker's phase when this leg was routed. The tracker moves on to Decode while a
+    /// disaggregated prefill leg can still be running.
+    phase: Option<RequestPhase>,
 }
 
 impl RequestObservability {
@@ -287,6 +290,7 @@ impl RequestObservability {
         tracker: Option<Arc<RequestTracker>>,
         request_metrics: Arc<RouterRequestMetrics>,
     ) -> Self {
+        let phase = tracker.as_deref().map(RequestTracker::phase);
         Self {
             tracker,
             request_metrics,
@@ -295,7 +299,17 @@ impl RequestObservability {
             first_token_recorded: false,
             dispatch_guard: None,
             dispatched: false,
+            phase,
         }
+    }
+
+    /// Whether this is a disaggregated prefill leg whose decode leg reached its worker.
+    /// Decode, and the frontend's final usage after it, then own the request's output count
+    /// and finish time: prefill's reply can end after the response did, and its count
+    /// (0 for a bootstrap handoff) must not replace theirs. A request that ends during
+    /// prefill still records them here.
+    fn decode_owns_output(&self, tracker: &RequestTracker) -> bool {
+        self.phase == Some(RequestPhase::Prefill) && tracker.decode_dispatched()
     }
 
     fn request_metrics(&self) -> &RouterRequestMetrics {
@@ -328,6 +342,11 @@ impl RequestObservability {
 
     fn mark_dispatched(&mut self) {
         self.dispatched = true;
+        if self.phase == Some(RequestPhase::Decode)
+            && let Some(tracker) = &self.tracker
+        {
+            tracker.record_decode_dispatched();
+        }
     }
 
     fn observe_response(&mut self) {
@@ -362,6 +381,9 @@ impl RequestObservability {
         let Some(tracker) = &self.tracker else {
             return;
         };
+        if self.decode_owns_output(tracker) {
+            return;
+        }
 
         // Refresh finish time at block boundaries so the streaming ITL sample stays current.
         tracker.record_osl(self.cumulative_osl);
@@ -381,12 +403,14 @@ impl RequestObservability {
         self.metrics_recorded = true;
 
         if let Some(tracker) = &self.tracker {
-            tracker.record_finish();
-            tracker.record_osl(self.cumulative_osl);
-            if record_itl_at_completion && let Some(avg_itl) = tracker.avg_itl_ms() {
-                self.request_metrics
-                    .inter_token_latency_seconds
-                    .observe(avg_itl / 1000.0);
+            if !self.decode_owns_output(tracker) {
+                tracker.record_finish();
+                tracker.record_osl(self.cumulative_osl);
+                if record_itl_at_completion && let Some(avg_itl) = tracker.avg_itl_ms() {
+                    self.request_metrics
+                        .inter_token_latency_seconds
+                        .observe(avg_itl / 1000.0);
+                }
             }
             if let Some(latency) = tracker.kv_transfer_estimated_latency_secs() {
                 self.request_metrics
@@ -1431,6 +1455,111 @@ mod prefill_start_tests {
         let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
         RequestObservability::new(Some(tracker.clone()), metrics).record_prefill_start(&request);
         assert_eq!(tracker.prefill_wait_time_ms(), recorded_by_prefill);
+    }
+}
+
+#[cfg(test)]
+mod output_ownership_tests {
+    use super::*;
+
+    fn test_metrics() -> Arc<RouterRequestMetrics> {
+        RouterRequestMetrics::for_test(&dynamo_runtime::MetricsRegistry::new())
+    }
+
+    /// A dispatched leg routed in `phase`, as its routing host creates it.
+    async fn dispatched_leg(
+        tracker: &Arc<RequestTracker>,
+        phase: RequestPhase,
+    ) -> RequestObservability {
+        let _permit = tracker.set_phase(phase).await;
+        let mut leg = RequestObservability::new(Some(tracker.clone()), test_metrics());
+        leg.mark_dispatched();
+        leg
+    }
+
+    /// Let the clock move so a later finish time differs from an earlier one.
+    fn tick() {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    /// A bootstrap prefill leg can end after decode, and after the frontend recorded the
+    /// final usage from the response. Its cleanup must not replace that output count, with
+    /// prefill's own 0, nor move the finish time to its late reply.
+    #[tokio::test]
+    async fn late_prefill_cleanup_keeps_the_final_usage() {
+        let tracker = Arc::new(RequestTracker::new());
+        let mut prefill = dispatched_leg(&tracker, RequestPhase::Prefill).await;
+        let mut decode = dispatched_leg(&tracker, RequestPhase::Decode).await;
+        decode.observe_tokens(1);
+        decode.observe_tokens(6);
+        decode.observe_output_block_boundary();
+        decode.record_metrics(true);
+        // The frontend's final usage write after decode EOF.
+        tracker.record_osl(7);
+        let finished = tracker.total_time_ms();
+        assert!(finished.is_some());
+
+        tick();
+        prefill.observe_output_block_boundary();
+        prefill.record_metrics(true);
+
+        assert_eq!(tracker.osl_tokens(), 7);
+        assert_eq!(tracker.total_time_ms(), finished);
+    }
+
+    /// A request that ends during prefill, as on EOS at its one-token prefill step, has
+    /// only the prefill leg to record its output count and finish time. That holds when
+    /// the tracker already moved on to Decode but decode never reached its worker.
+    #[tokio::test]
+    async fn prefill_leg_records_output_when_the_request_ends_during_prefill() {
+        for decode_routed in [false, true] {
+            let tracker = Arc::new(RequestTracker::new());
+            let mut prefill = dispatched_leg(&tracker, RequestPhase::Prefill).await;
+            if decode_routed {
+                let _permit = tracker.set_phase(RequestPhase::Decode).await;
+                // Routed but never dispatched: its routing host records nothing.
+                let mut decode = RequestObservability::new(Some(tracker.clone()), test_metrics());
+                decode.record_metrics(true);
+            }
+            prefill.observe_tokens(1);
+            prefill.record_metrics(true);
+            assert_eq!(tracker.osl_tokens(), 1, "decode routed: {decode_routed}");
+            assert!(
+                tracker.total_time_ms().is_some(),
+                "decode routed: {decode_routed}"
+            );
+        }
+    }
+
+    /// A migration retry starts without a decode leg, so its prefill leg records again
+    /// until the retry's own decode leg reaches its worker.
+    #[tokio::test]
+    async fn retry_returns_output_to_its_prefill_leg() {
+        let tracker = Arc::new(RequestTracker::new());
+        let mut decode = dispatched_leg(&tracker, RequestPhase::Decode).await;
+        decode.observe_tokens(3);
+        decode.record_metrics(true);
+        assert!(tracker.decode_dispatched());
+
+        tracker.begin_retry();
+        assert!(!tracker.decode_dispatched());
+        let mut prefill = dispatched_leg(&tracker, RequestPhase::Prefill).await;
+        prefill.observe_tokens(1);
+        prefill.record_metrics(true);
+        assert_eq!(tracker.osl_tokens(), 1);
+    }
+
+    /// Aggregated and decode legs record their own output count and finish time.
+    #[tokio::test]
+    async fn aggregated_and_decode_legs_record_output() {
+        for phase in [RequestPhase::Aggregated, RequestPhase::Decode] {
+            let tracker = Arc::new(RequestTracker::new());
+            let mut leg = dispatched_leg(&tracker, phase).await;
+            leg.observe_tokens(3);
+            leg.record_metrics(true);
+            assert_eq!(tracker.osl_tokens(), 3, "{phase}");
+            assert!(tracker.total_time_ms().is_some(), "{phase}");
+        }
     }
 }
 
