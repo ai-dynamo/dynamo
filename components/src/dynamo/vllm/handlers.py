@@ -665,19 +665,24 @@ def build_sampling_params(
     keep generation_config defaults for Gateway/backward-compatible traffic.
     Stop-token defaults from the model config are still applied later.
     """
-    if enable_rl and _is_token_in_request(request):
-        # Use vLLM defaults without model generation_config overlays.
-        sampling_params = SamplingParams()
-    else:
-        sampling_params = SamplingParams(**default_sampling_params)
-
-    # Handle guided_decoding - convert to StructuredOutputsParams
     sampling_options = dict(request.get("sampling_options") or {})
     extra_args = request.get("extra_args") or {}
     if isinstance(extra_args, dict):
         passthrough_sampling_options = extra_args.get("sampling_options")
         if isinstance(passthrough_sampling_options, dict):
             sampling_options.update(passthrough_sampling_options)
+
+    if enable_rl and _is_token_in_request(request):
+        # Use vLLM defaults without model generation_config overlays.
+        sampling_params = SamplingParams()
+    else:
+        defaults = dict(default_sampling_params)
+        # A greedy default temperature makes SamplingParams reset the default
+        # top_p, top_k and min_p, so the client's temperature has to be in first.
+        if sampling_options.get("temperature") is not None:
+            defaults["temperature"] = sampling_options["temperature"]
+        sampling_params = SamplingParams(**defaults)
+
     # `vllm_xargs` becomes SamplingParams.extra_args, as in vLLM's OpenAI server.
     # Connector inputs stay excluded: only the router hint below may set them.
     vllm_xargs = sampling_options.pop("vllm_xargs", None)
@@ -690,6 +695,7 @@ def build_sampling_params(
                 if key not in _RESERVED_VLLM_XARGS_KEYS
             },
         }
+    # Handle guided_decoding - convert to StructuredOutputsParams
     guided_decoding = sampling_options.get("guided_decoding")
     if guided_decoding is not None and isinstance(guided_decoding, dict):
         json_schema = guided_decoding.get("json")

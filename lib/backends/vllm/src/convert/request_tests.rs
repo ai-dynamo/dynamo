@@ -252,7 +252,7 @@ fn absent_and_explicit_zero_controls_preserve_native_sentinels() {
                 ids: vec![11, 22, 33]
             }))
         );
-        assert_eq!(wire.temperature, Some(if explicit { 0.0 } else { 1.0 }));
+        assert_eq!(wire.temperature, explicit.then_some(0.0));
         assert_eq!(
             wire.sampling,
             Some(pb::RandomSampling {
@@ -944,8 +944,8 @@ fn native_generate_preserves_explicitly_disabled_sampling_controls() {
         "defaults".to_string(),
         DisaggregationMode::Aggregated,
     )
-    .expect("omitted rendered temperature resolves to the vLLM default");
-    assert_eq!(wire.temperature, Some(1.0));
+    .expect("an omitted temperature is left to vLLM");
+    assert_eq!(wire.temperature, None);
 
     for top_k in [-1, 0] {
         let mut disabled = request();
