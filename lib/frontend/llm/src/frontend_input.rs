@@ -6,7 +6,7 @@
 //! A [`FrontendInput`] owns only the transport loop (receiving requests and
 //! sending responses). The host ([`run_frontend_input`]) owns everything shared
 //! across transports: router-plugin and TLS validation, the model catalog
-//! ([`ModelManager`]) and [`ModelWatcher`], Prometheus metric registration,
+//! ([`dynamo_discovery::ModelManager`]) and [`ModelWatcher`], Prometheus metric registration,
 //! frontend load publishing, host-owned system/admin/RL listeners, two-phase
 //! graceful drain, trace sink lifecycle, and runtime shutdown.
 //!
@@ -28,10 +28,10 @@ pub(crate) mod worker_metrics;
 pub use self::engine_config::EngineConfig;
 pub(crate) use self::extension::FrontendRouteExtension;
 pub(crate) use self::frontend_core::{
-    FrontendCore, FrontendCoreConfig, FrontendHandle, InputLifecycle, SystemRoutes,
-    admin_api_enabled_from_env, admit_inference, default_admin_host, default_admin_port,
-    default_rl_port, log_http_response, rl_routes, spawn_admin_listener, spawn_admin_on_listener,
-    spawn_rl_listener, system_trace_layer,
+    FrontendCore, FrontendCoreConfig, FrontendHandle, SystemRoutes, admin_api_enabled_from_env,
+    admit_inference, default_admin_host, default_admin_port, default_rl_port, log_http_response,
+    rl_routes, spawn_admin_listener, spawn_admin_on_listener, spawn_rl_listener,
+    system_trace_layer,
 };
 pub(crate) use self::route_doc::RouteDoc;
 
@@ -42,10 +42,9 @@ use async_trait::async_trait;
 use axum::Router;
 use dynamo_discovery::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
-    OpenAIChatCompletionsStreamingEngine,
 };
 use dynamo_discovery::{
-    CommittedCatalog, EngineKind, EngineRequirements, ModelManager, ModelUpdate, ModelWatcher,
+    CommittedCatalog, EngineKind, EngineRequirements, ModelUpdate, ModelWatcher,
     engines::StreamingEngineAdapter,
 };
 use dynamo_http_server::lifecycle::echo_request_id_header;
@@ -103,6 +102,15 @@ pub(crate) enum InProcessModelName {
     Display,
     /// The slug of the model's name (used by gRPC and text).
     Service,
+}
+
+impl InProcessModelName {
+    fn resolve(&self, model: &LocalModel) -> String {
+        match self {
+            Self::Display => model.display_name().to_owned(),
+            Self::Service => model.service_name().to_owned(),
+        }
+    }
 }
 
 /// What a [`FrontendInput`] declares to the host during [`FrontendInput::configure`].
@@ -187,10 +195,10 @@ impl InputSetup {
 pub(crate) struct InputHost {
     frontend: Arc<FrontendHandle>,
     engine_requirements: EngineRequirements,
-    config: Box<LocalModel>,
+    request_template: Option<dynamo_model_card::request_template::RequestTemplate>,
+    in_process_model_name: Option<String>,
     tls: Option<Arc<ServerConfig>>,
     embedded_system_routes: Option<SystemRoutes>,
-    models_are_discovered: bool,
 }
 
 impl InputHost {
@@ -202,11 +210,13 @@ impl InputHost {
         &self.engine_requirements
     }
 
-    pub(crate) fn catalog(&self) -> &Arc<ModelManager> {
+    #[cfg(test)]
+    pub(crate) fn catalog(&self) -> &Arc<dynamo_discovery::ModelManager> {
         self.frontend.catalog()
     }
 
-    pub(crate) fn lifecycle(&self) -> &InputLifecycle {
+    #[cfg(test)]
+    pub(crate) fn lifecycle(&self) -> &frontend_core::InputLifecycle {
         self.frontend.lifecycle()
     }
 
@@ -218,66 +228,14 @@ impl InputHost {
         self.embedded_system_routes.take()
     }
 
-    pub(crate) fn config(&self) -> &LocalModel {
-        &self.config
+    pub(crate) fn request_template(
+        &mut self,
+    ) -> Option<dynamo_model_card::request_template::RequestTemplate> {
+        self.request_template.take()
     }
 
-    pub(crate) fn models_are_discovered(&self) -> bool {
-        self.models_are_discovered
-    }
-
-    /// Wait until a chat model has a servable engine, and return its name and
-    /// that engine. Host drain or shutdown cancels the wait.
-    ///
-    /// There is no limit on how long the first matching model takes to appear: a
-    /// worker can take many minutes to load. `servable_timeout` bounds only the
-    /// time a model is listed but not yet servable.
-    pub(crate) async fn wait_for_chat_model(
-        &self,
-        servable_timeout: Duration,
-    ) -> anyhow::Result<(String, OpenAIChatCompletionsStreamingEngine)> {
-        let mut model_changes = self.frontend.model_changes();
-        let drain = self.lifecycle().drain_token();
-        // In a disaggregated deployment a model is listed before its prefill router
-        // is active, and that activation changes no catalog entry, so no change is
-        // signalled for it. Poll while waiting.
-        let poll_interval = Duration::from_millis(250);
-        let mut listed_since: Option<tokio::time::Instant> = None;
-
-        loop {
-            let catalog = self.catalog();
-            let listed = catalog.list_chat_completions_models();
-            // Return the engine from this lookup: the model can leave the catalog
-            // before the caller looks it up again.
-            if let Some(found) = listed.iter().find_map(|name| {
-                let engine = catalog.get_chat_completions_engine(name).ok()?;
-                Some((name.clone(), engine))
-            }) {
-                return Ok(found);
-            }
-            let now = tokio::time::Instant::now();
-            if !listed.is_empty() {
-                let since = *listed_since.get_or_insert(now);
-                if now.duration_since(since) >= servable_timeout {
-                    anyhow::bail!(
-                        "a model is listed but did not become servable within {servable_timeout:?}"
-                    );
-                }
-            } else {
-                listed_since = None;
-            }
-            tokio::select! {
-                changed = model_changes.changed() => {
-                    if changed.is_err() {
-                        anyhow::bail!("model catalog closed before a ready model appeared");
-                    }
-                }
-                _ = tokio::time::sleep(poll_interval) => {}
-                _ = drain.cancelled() => {
-                    anyhow::bail!("shut down before a ready model appeared");
-                }
-            }
-        }
+    pub(crate) fn in_process_model_name(&mut self) -> Option<String> {
+        self.in_process_model_name.take()
     }
 }
 
@@ -290,10 +248,6 @@ async fn start_models(
     model_cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let catalog = core.catalog();
-    let in_process_name = |model: &LocalModel| match setup.in_process_model_name {
-        InProcessModelName::Display => model.display_name().to_string(),
-        InProcessModelName::Service => model.service_name().to_string(),
-    };
     match engine_config {
         EngineConfig::Dynamic {
             model,
@@ -373,7 +327,7 @@ async fn start_models(
         }
         EngineConfig::InProcessText { engine, model } => {
             let engine = Arc::new(StreamingEngineAdapter::new(engine.clone()));
-            let name = in_process_name(model);
+            let name = setup.in_process_model_name.resolve(model);
             let checksum = model.card().mdcsum();
             if setup.engine_requirements.contains(EngineKind::Completions) {
                 catalog.add_completions_model(&name, checksum, engine.clone())?;
@@ -383,7 +337,7 @@ async fn start_models(
             }
         }
         EngineConfig::InProcessTokens { engine, model, .. } => {
-            let name = in_process_name(model);
+            let name = setup.in_process_model_name.resolve(model);
             let checksum = model.card().mdcsum();
             let chat = setup.engine_requirements.contains(EngineKind::Chat);
             let completions = setup.engine_requirements.contains(EngineKind::Completions);
@@ -673,10 +627,11 @@ async fn host_and_run(
     let host = InputHost {
         frontend: frontend.clone(),
         engine_requirements: setup.engine_requirements,
-        config: Box::new(model.clone()),
+        request_template: model.request_template(),
+        in_process_model_name: (!models_are_discovered)
+            .then(|| setup.in_process_model_name.resolve(model)),
         tls,
         embedded_system_routes,
-        models_are_discovered,
     };
 
     let finish_ctrl = core.lifecycle_controller().clone();
@@ -725,6 +680,7 @@ pub(crate) async fn initialize_trace_sinks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dynamo_discovery::ModelManager;
     use dynamo_discovery::engines::make_echo_engine;
     use dynamo_model_card::local_model::LocalModelBuilder;
     use dynamo_runtime::{Runtime, distributed::DistributedConfig};
@@ -754,7 +710,7 @@ mod tests {
         }
 
         async fn run(self: Box<Self>, host: InputHost) -> anyhow::Result<()> {
-            assert!(!host.models_are_discovered());
+            assert!(host.in_process_model_name.is_some());
             let _ = self.seen.send(host.catalog().model_display_names());
             Ok(())
         }
@@ -843,7 +799,10 @@ mod tests {
             let _ = self.port.send(port);
             setup
                 .host_system_routes("127.0.0.1", port, |catalog| {
-                    crate::grpc::service::kserve::has_kserve_ready_model(catalog, None)
+                    crate::grpc::service::kserve::has_ready_model(
+                        crate::entrypoint::ingress::IngressReadiness::new(catalog),
+                        None,
+                    )
                 })
                 .disable_frontend_load_publishing()
                 .disable_rl_worker_discovery();

@@ -37,11 +37,9 @@ pub(super) fn upgrade(
     + Send
     + 'static,
 ) -> Response {
-    // Count admission before checking readiness so shutdown waits for this socket.
-    let permit = state.acquire_inflight();
-    if !state.is_ready() {
+    let Ok(permit) = state.admit() else {
         return ErrorMessage::_service_unavailable().into_response();
-    }
+    };
 
     // The upgraded connection runs in a task of its own, which does not inherit this span.
     let span = tracing::Span::current();

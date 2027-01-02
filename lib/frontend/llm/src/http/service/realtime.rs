@@ -66,8 +66,7 @@ use super::websocket::{
     self, CLOSE_DRAIN_TIMEOUT, SOCKET_WRITE_TIMEOUT, StopGeneration, close_message,
 };
 use super::{RouteDoc, service_v2};
-use dynamo_discovery::ModelManagerError;
-use dynamo_discovery::types::RealtimeBidirectionalEngine;
+use crate::entrypoint::ingress::{IngressLookupError, IngressRealtime};
 use dynamo_error::http::SanitizedError;
 use dynamo_protocols::types::realtime::{
     DynamoRealtimeClientEvent, EventType, RealtimeAPIError, RealtimeClientEvent,
@@ -168,7 +167,7 @@ async fn wait_for_deadline(deadline: Option<Instant>) {
 }
 
 struct RealtimeSession {
-    engine: RealtimeBidirectionalEngine,
+    engine: IngressRealtime,
     recovery: RealtimeRecovery,
     incoming: Option<DynamoRealtimeClientEvent>,
     close_reason: Option<Message>,
@@ -177,7 +176,7 @@ struct RealtimeSession {
 
 impl RealtimeSession {
     fn new(
-        engine: RealtimeBidirectionalEngine,
+        engine: IngressRealtime,
         session: &RealtimeClientEventSessionUpdate,
         migration_limit: u32,
         cancel: CancellationToken,
@@ -393,10 +392,7 @@ async fn select_engine<S, T>(
     ws_rx: &mut S,
     ws_tx: &mut T,
     state: &service_v2::State,
-) -> Option<(
-    RealtimeBidirectionalEngine,
-    RealtimeClientEventSessionUpdate,
-)>
+) -> Option<(IngressRealtime, RealtimeClientEventSessionUpdate)>
 where
     S: futures::Stream<Item = Result<Message, axum::Error>> + Unpin,
     T: futures::Sink<Message, Error = axum::Error> + Unpin,
@@ -482,9 +478,9 @@ where
             .await;
             continue;
         };
-        match state.manager().get_realtime_engine(model_name) {
+        match state.inference().realtime(model_name) {
             Ok(engine) => return Some((engine, session_update)),
-            Err(ModelManagerError::ModelNotFound(_)) => {
+            Err(IngressLookupError::NotFound(_)) => {
                 send_error_event(
                     ws_tx,
                     "model_not_found",
@@ -494,7 +490,7 @@ where
                 .await;
                 continue;
             }
-            Err(ModelManagerError::ModelUnavailable(_)) => {
+            Err(IngressLookupError::Unavailable(_)) => {
                 send_error_event(
                     ws_tx,
                     "model_unavailable",

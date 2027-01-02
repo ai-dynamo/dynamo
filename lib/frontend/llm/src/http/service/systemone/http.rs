@@ -96,14 +96,13 @@ async fn handle_http(
     let requested_model = request.model.as_str();
     let endpoint = metric_endpoint(request.dialect);
     let metric_model = state
-        .manager()
-        .metric_model_for(requested_model)
+        .inference()
+        .metric_model_name(requested_model)
         .to_string();
-    let mut guard =
-        state
-            .metrics_clone()
-            .create_inflight_guard(&metric_model, endpoint, false, &request_id);
-    guard.mark_error(ErrorType::Cancelled);
+    let mut guard = state
+        .inference()
+        .begin_request(&metric_model, endpoint, false, &request_id);
+    guard.fail(ErrorType::Cancelled);
     let mut response = handle_request(state.clone(), request_id.clone(), request).await;
     attach_request_ids(&mut response, &request_id);
     match response.status().as_u16() {
@@ -112,15 +111,15 @@ async fn handle_http(
             .get::<super::DecisionCapacityRejection>()
             .is_some() =>
         {
-            state.metrics_clone().inc_rejection(&metric_model, endpoint);
-            guard.mark_error(ErrorType::Overload);
+            state.inference().record_rejection(&metric_model, endpoint);
+            guard.fail(ErrorType::Overload);
         }
-        200..=299 => guard.mark_ok(),
-        400 | 413 | 415 | 422 => guard.mark_error(ErrorType::Validation),
-        404 => guard.mark_error(ErrorType::NotFound),
-        499 => guard.mark_error(ErrorType::Cancelled),
-        503 | 504 => guard.mark_error(ErrorType::Unavailable),
-        _ => guard.mark_error(ErrorType::Internal),
+        200..=299 => guard.succeed(),
+        400 | 413 | 415 | 422 => guard.fail(ErrorType::Validation),
+        404 => guard.fail(ErrorType::NotFound),
+        499 => guard.fail(ErrorType::Cancelled),
+        503 | 504 => guard.fail(ErrorType::Unavailable),
+        _ => guard.fail(ErrorType::Internal),
     }
     response
 }

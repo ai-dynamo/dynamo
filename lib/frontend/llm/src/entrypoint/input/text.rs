@@ -4,22 +4,17 @@
 use std::io::{ErrorKind, Write};
 use std::time::Duration;
 
-use async_trait::async_trait;
-use dynamo_discovery::EngineRequirements;
-use dynamo_discovery::types::openai::chat_completions::{
-    NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
-};
 use dynamo_kv_router::plugins::host::RouterPlugins;
-use dynamo_model_card::local_model::LocalModel;
-use dynamo_model_card::request_template::RequestTemplate;
 use dynamo_protocols::types::ChatCompletionMessageContent;
-use dynamo_runtime::pipeline::Context;
-use dynamo_runtime::{CancellationToken, DistributedRuntime};
+use dynamo_runtime::DistributedRuntime;
 use futures::StreamExt;
 
 use crate::entrypoint::EngineConfig;
-use crate::frontend_input::{
-    FrontendInput, InProcessModelName, InputHost, InputSetup, run_frontend_input,
+use crate::entrypoint::ingress::{
+    CancellationToken, EngineRequirements, IngressContext, IngressEngine, IngressModelName,
+    IngressRequirements, IngressTransport, NvCreateChatCompletionRequest,
+    NvCreateChatCompletionStreamResponse, RequestContext, RequestTemplate,
+    run_ingress_with_plugins,
 };
 
 /// Max response tokens for each single query. Must be less than model context size.
@@ -50,13 +45,13 @@ pub(crate) async fn run_with_plugins(
     engine_config: EngineConfig,
     plugins: RouterPlugins,
 ) -> anyhow::Result<()> {
-    run_frontend_input(
+    run_ingress_with_plugins(
         TextInput { single_prompt },
         distributed_runtime,
         engine_config,
+        None,
         plugins,
         Vec::new(),
-        Default::default(),
     )
     .await
 }
@@ -66,54 +61,45 @@ struct TextInput {
     single_prompt: Option<String>,
 }
 
-#[async_trait]
-impl FrontendInput for TextInput {
+impl IngressTransport for TextInput {
     fn name(&self) -> &'static str {
         "text"
     }
 
-    fn configure(&self, _config: &LocalModel, setup: &mut InputSetup) -> anyhow::Result<()> {
-        setup
-            .require_engines(EngineRequirements::standard())
-            .in_process_model_name(InProcessModelName::Service)
-            .disable_graceful_shutdown()
-            .disable_frontend_load_publishing()
-            .disable_rl_worker_discovery();
-        Ok(())
+    fn requirements(&self) -> anyhow::Result<IngressRequirements> {
+        let mut requirements = IngressRequirements::new(EngineRequirements::standard());
+        requirements.model_name = IngressModelName::Service;
+        requirements.enable_graceful_shutdown = false;
+        requirements.enable_frontend_load_publishing = false;
+        requirements.enable_rl_worker_discovery = false;
+        requirements.enable_chat_engine_factory = false;
+        Ok(requirements)
     }
 
-    async fn run(self: Box<Self>, host: InputHost) -> anyhow::Result<()> {
-        let (service_name, engine) = chat_engine(&host).await?;
+    async fn run(self, context: IngressContext) -> anyhow::Result<()> {
+        let (service_name, engine) = if let Some(name) = context.in_process_model_name() {
+            (name.to_owned(), context.client().chat_engine(name)?)
+        } else {
+            tracing::info!("Waiting for remote model..");
+            let (name, engine) = context.wait_for_chat_model(ENGINE_READY_TIMEOUT).await?;
+            tracing::info!("Connected to {name}");
+            (name, engine)
+        };
         main_loop(
-            host.lifecycle().shutdown_token(),
+            context.stop_signal(),
             &service_name,
             engine,
             self.single_prompt,
-            host.config().request_template(),
+            context.request_template().cloned(),
         )
         .await
     }
 }
 
-async fn chat_engine(
-    host: &InputHost,
-) -> anyhow::Result<(String, OpenAIChatCompletionsStreamingEngine)> {
-    if !host.models_are_discovered() {
-        let service_name = host.config().service_name().to_string();
-        let engine = host.catalog().get_chat_completions_engine(&service_name)?;
-        return Ok((service_name, engine));
-    }
-
-    tracing::info!("Waiting for remote model..");
-    let (service_name, engine) = host.wait_for_chat_model(ENGINE_READY_TIMEOUT).await?;
-    tracing::info!("Connected to {service_name}");
-    Ok((service_name, engine))
-}
-
 async fn main_loop(
     cancel_token: CancellationToken,
     service_name: &str,
-    engine: OpenAIChatCompletionsStreamingEngine,
+    engine: IngressEngine<NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse>,
     mut initial_prompt: Option<String>,
     template: Option<RequestTemplate>,
 ) -> anyhow::Result<()> {
@@ -197,7 +183,7 @@ async fn main_loop(
         };
 
         // Call the model
-        let mut stream = match engine.generate(Context::new(req)).await {
+        let mut stream = match engine.generate(RequestContext::new(req)).await {
             Ok(stream) => stream,
             Err(err) => {
                 tracing::error!(%err, "Request failed.");

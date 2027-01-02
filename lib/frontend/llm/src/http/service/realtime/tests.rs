@@ -88,8 +88,16 @@ fn configuration() -> RealtimeClientEventSessionUpdate {
     .unwrap()
 }
 
-fn session(engine: RealtimeBidirectionalEngine, limit: u32) -> RealtimeSession {
-    RealtimeSession::new(engine, &configuration(), limit, CancellationToken::new())
+fn session(
+    engine: dynamo_discovery::types::RealtimeBidirectionalEngine,
+    limit: u32,
+) -> RealtimeSession {
+    RealtimeSession::new(
+        IngressRealtime::from_test_engine(engine),
+        &configuration(),
+        limit,
+        CancellationToken::new(),
+    )
 }
 
 #[tokio::test]

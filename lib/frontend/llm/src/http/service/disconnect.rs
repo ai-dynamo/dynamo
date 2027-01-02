@@ -5,7 +5,7 @@
 //!
 //! [`dynamo_http_server::disconnect`] has the connection monitor and its [`ConnectionHandle`], and
 //! describes the two phases of a request in which the client can disconnect. This module is the
-//! streaming phase: the `monitor_for_disconnects*` functions own the stream's [`ConnectionHandle`],
+//! streaming phase: the `monitor_for_disconnects*` functions own the stream's [`IngressDisconnect`],
 //! arm it, and disarm it when the stream ends gracefully. A producer reports an application error
 //! to its monitor through a `StreamErrorSignal`.
 //!
@@ -23,16 +23,18 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+use crate::entrypoint::ingress::{IngressDisconnect, IngressRequestOutcome};
 use dynamo_error::http::{ClientErrorAction, SanitizedError, http_action_for_error};
 use dynamo_error::http::{Protocol, public_message_for};
+#[cfg(test)]
 use dynamo_http_server::disconnect::ConnectionHandle;
 #[cfg(test)]
 use dynamo_http_server::disconnect::{
     ConnectionStatus, connection_monitor, create_connection_monitor,
 };
+use dynamo_metrics::request::ErrorType;
 #[cfg(test)]
 use dynamo_metrics::request::{CancellationLabels, Metrics};
-use dynamo_metrics::request::{ErrorType, InflightGuard};
 use dynamo_runtime::error::{DynamoError, ErrorClass};
 
 use dynamo_runtime::config::environment_names::llm::DYN_HTTP_BACKEND_STREAM_TIMEOUT_SECS as BACKEND_STREAM_TIMEOUT_ENV;
@@ -145,12 +147,12 @@ impl StreamErrorSignal {
 }
 
 struct SignaledInflightGuard {
-    guard: InflightGuard,
+    guard: IngressRequestOutcome,
     error_signal: Option<StreamErrorSignal>,
 }
 
 impl SignaledInflightGuard {
-    fn new(guard: InflightGuard, error_signal: Option<StreamErrorSignal>) -> Self {
+    fn new(guard: IngressRequestOutcome, error_signal: Option<StreamErrorSignal>) -> Self {
         Self {
             guard,
             error_signal,
@@ -166,7 +168,7 @@ impl SignaledInflightGuard {
 }
 
 impl Deref for SignaledInflightGuard {
-    type Target = InflightGuard;
+    type Target = IngressRequestOutcome;
 
     fn deref(&self) -> &Self::Target {
         &self.guard
@@ -188,7 +190,7 @@ impl Drop for SignaledInflightGuard {
             if self.guard.error_type() == &ErrorType::Cancelled
                 && let Some(error_type) = self.signaled_error_type()
             {
-                self.guard.mark_error(error_type);
+                self.guard.fail(error_type);
             }
         }
     }
@@ -197,12 +199,12 @@ impl Drop for SignaledInflightGuard {
 /// Disarms a stream handle on drop only after its terminal error event was
 /// handed to the disconnect monitor.
 struct SignaledConnectionHandle {
-    handle: ConnectionHandle,
+    handle: IngressDisconnect,
     error_signal: Option<StreamErrorSignal>,
 }
 
 impl SignaledConnectionHandle {
-    fn new(handle: ConnectionHandle, error_signal: Option<StreamErrorSignal>) -> Self {
+    fn new(handle: IngressDisconnect, error_signal: Option<StreamErrorSignal>) -> Self {
         Self {
             handle,
             error_signal,
@@ -317,8 +319,8 @@ fn openai_semantic_stream_error(error: &DynamoError) -> (ErrorType, String) {
 pub fn monitor_for_disconnects(
     stream: impl Stream<Item = Result<Event, axum::Error>>,
     context: Arc<dyn AsyncEngineContext>,
-    inflight_guard: InflightGuard,
-    stream_handle: ConnectionHandle,
+    inflight_guard: IngressRequestOutcome,
+    stream_handle: IngressDisconnect,
 ) -> impl Stream<Item = Result<Event, axum::Error>> {
     monitor_for_disconnects_with_timeout_error_and_keep_alive(
         stream,
@@ -334,8 +336,8 @@ pub fn monitor_for_disconnects(
 pub(crate) fn monitor_for_disconnects_with_error(
     stream: impl Stream<Item = Result<Event, axum::Error>>,
     context: Arc<dyn AsyncEngineContext>,
-    inflight_guard: InflightGuard,
-    stream_handle: ConnectionHandle,
+    inflight_guard: IngressRequestOutcome,
+    stream_handle: IngressDisconnect,
     error_formatter: impl Fn(&(dyn std::error::Error + 'static)) -> (ErrorType, String),
 ) -> impl Stream<Item = Result<Event, axum::Error>> {
     monitor_for_disconnects_with_timeout_error_and_keep_alive(
@@ -352,8 +354,8 @@ pub(crate) fn monitor_for_disconnects_with_error(
 pub(super) fn monitor_for_disconnects_with_error_signal(
     stream: impl Stream<Item = Result<Event, axum::Error>>,
     context: Arc<dyn AsyncEngineContext>,
-    inflight_guard: InflightGuard,
-    stream_handle: ConnectionHandle,
+    inflight_guard: IngressRequestOutcome,
+    stream_handle: IngressDisconnect,
     error_signal: StreamErrorSignal,
 ) -> impl Stream<Item = Result<Event, axum::Error>> {
     monitor_for_disconnects_with_timeout_error_and_keep_alive(
@@ -375,8 +377,8 @@ pub(super) fn monitor_for_disconnects_with_error_signal(
 pub(super) fn monitor_for_responses_disconnects(
     stream: impl Stream<Item = Result<Event, axum::Error>>,
     context: Arc<dyn AsyncEngineContext>,
-    inflight_guard: InflightGuard,
-    stream_handle: ConnectionHandle,
+    inflight_guard: IngressRequestOutcome,
+    stream_handle: IngressDisconnect,
     error_signal: StreamErrorSignal,
 ) -> impl Stream<Item = Result<Event, axum::Error>> {
     monitor_for_disconnects_with_timeout_error_and_keep_alive(
@@ -397,8 +399,8 @@ pub(super) fn monitor_for_responses_disconnects(
 pub fn monitor_for_disconnects_with_activity(
     stream: impl Stream<Item = Result<Event, axum::Error>>,
     context: Arc<dyn AsyncEngineContext>,
-    inflight_guard: InflightGuard,
-    stream_handle: ConnectionHandle,
+    inflight_guard: IngressRequestOutcome,
+    stream_handle: IngressDisconnect,
     activity_rx: mpsc::UnboundedReceiver<()>,
 ) -> impl Stream<Item = Result<Event, axum::Error>> {
     monitor_for_disconnects_with_timeout_error_and_keep_alive(
@@ -418,8 +420,8 @@ pub fn monitor_for_disconnects_with_activity(
 pub(super) fn monitor_for_disconnects_with_activity_and_error_signal(
     stream: impl Stream<Item = Result<Event, axum::Error>>,
     context: Arc<dyn AsyncEngineContext>,
-    inflight_guard: InflightGuard,
-    stream_handle: ConnectionHandle,
+    inflight_guard: IngressRequestOutcome,
+    stream_handle: IngressDisconnect,
     activity_rx: mpsc::UnboundedReceiver<()>,
     error_signal: StreamErrorSignal,
     emit_done_sentinel: bool,
@@ -443,8 +445,8 @@ pub(super) fn monitor_for_disconnects_with_activity_and_error_signal(
 fn monitor_for_disconnects_with_timeout(
     stream: impl Stream<Item = Result<Event, axum::Error>>,
     context: Arc<dyn AsyncEngineContext>,
-    inflight_guard: InflightGuard,
-    stream_handle: ConnectionHandle,
+    inflight_guard: IngressRequestOutcome,
+    stream_handle: IngressDisconnect,
     inactivity_timeout: Option<Duration>,
 ) -> impl Stream<Item = Result<Event, axum::Error>> {
     monitor_for_disconnects_with_timeout_error_and_keep_alive(
@@ -461,8 +463,8 @@ fn monitor_for_disconnects_with_timeout(
 fn monitor_for_disconnects_with_timeout_error_and_keep_alive(
     stream: impl Stream<Item = Result<Event, axum::Error>>,
     context: Arc<dyn AsyncEngineContext>,
-    mut inflight_guard: InflightGuard,
-    mut stream_handle: ConnectionHandle,
+    mut inflight_guard: IngressRequestOutcome,
+    mut stream_handle: IngressDisconnect,
     inactivity_timeout: Option<Duration>,
     error_formatter: impl Fn(&(dyn std::error::Error + 'static)) -> (ErrorType, String),
     options: StreamMonitorOptions,
@@ -478,7 +480,7 @@ fn monitor_for_disconnects_with_timeout_error_and_keep_alive(
     // Default to Cancelled: if the stream is dropped unexpectedly (e.g. client
     // disconnect causing a broken-pipe on the SSE write), the guard will report
     // "cancelled" instead of "internal". The happy path overrides this via mark_ok().
-    inflight_guard.mark_error(ErrorType::Cancelled);
+    inflight_guard.fail(ErrorType::Cancelled);
     let mut stream_handle = SignaledConnectionHandle::new(stream_handle, error_signal.clone());
     let mut inflight_guard = SignaledInflightGuard::new(inflight_guard, error_signal.clone());
 
@@ -521,7 +523,7 @@ fn monitor_for_disconnects_with_timeout_error_and_keep_alive(
                                 .and_then(StreamErrorSignal::get)
                                 .cloned()
                                 .unwrap_or(error_type);
-                            inflight_guard.mark_error(error_type.clone());
+                            inflight_guard.fail(error_type.clone());
                             if let Some(error_signal) = &error_signal {
                                 error_signal.set(error_type.clone());
                             }
@@ -566,9 +568,9 @@ fn monitor_for_disconnects_with_timeout_error_and_keep_alive(
                         }
                         None => {
                             if let Some(error_type) = inflight_guard.signaled_error_type() {
-                                inflight_guard.mark_error(error_type);
+                                inflight_guard.fail(error_type);
                             } else {
-                                inflight_guard.mark_ok();
+                                inflight_guard.succeed();
                             }
                             stream_handle.disarm();
 
@@ -583,7 +585,7 @@ fn monitor_for_disconnects_with_timeout_error_and_keep_alive(
                 }
                 _ = &mut killed => {
                     // Client disconnects kill the context; graceful stops keep draining.
-                    inflight_guard.mark_error(ErrorType::Cancelled);
+                    inflight_guard.fail(ErrorType::Cancelled);
                     // Token counts (input_tokens, output_tokens) are recorded on
                     // the enclosing span by ResponseMetricCollector::Drop.
                     tracing::warn!(
@@ -612,7 +614,7 @@ fn monitor_for_disconnects_with_timeout_error_and_keep_alive(
                 }
                 // Circuit breaker for zombie backend workers: if the backend holds a live TCP
                 // connection but produces no output for `inactivity_timeout`, kill the engine
-                // context so that InflightGuard::drop() fires and dec() corrects the gauge.
+                // context so that IngressRequestOutcome::drop() fires and dec() corrects the gauge.
                 // Only real stream activity resets this deadline. Client heartbeats must not
                 // keep a dead backend alive indefinitely.
                 _ = async {
@@ -621,7 +623,7 @@ fn monitor_for_disconnects_with_timeout_error_and_keep_alive(
                         None => std::future::pending::<()>().await,
                     }
                 } => {
-                    inflight_guard.mark_error(ErrorType::ResponseTimeout);
+                    inflight_guard.fail(ErrorType::ResponseTimeout);
                     if let Some(error_signal) = &error_signal {
                         error_signal.set(ErrorType::ResponseTimeout);
                     }
@@ -725,18 +727,20 @@ mod tests {
         req_id: &str,
     ) -> (
         Arc<Metrics>,
-        InflightGuard,
+        IngressRequestOutcome,
         Arc<dyn AsyncEngineContext>,
-        ConnectionHandle,
+        IngressDisconnect,
     ) {
         let metrics = Arc::new(Metrics::new());
-        let guard =
-            metrics
-                .clone()
-                .create_inflight_guard(model, Endpoint::ChatCompletions, true, req_id);
+        let guard = IngressRequestOutcome::from_test_guard(metrics.clone().create_inflight_guard(
+            model,
+            Endpoint::ChatCompletions,
+            true,
+            req_id,
+        ));
         let context: Arc<dyn AsyncEngineContext> = Arc::new(MockContext::new());
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        let handle = ConnectionHandle::create_disabled(tx);
+        let handle = IngressDisconnect::from_test_handle(ConnectionHandle::create_disabled(tx));
         (metrics, guard, context, handle)
     }
 
@@ -750,10 +754,11 @@ mod tests {
         ] {
             let model = "responses-terminal";
             let (metrics, _, context, handle) = setup_test(model, terminal);
-            let guard =
+            let guard = IngressRequestOutcome::from_test_guard(
                 metrics
                     .clone()
-                    .create_inflight_guard(model, Endpoint::Responses, true, terminal);
+                    .create_inflight_guard(model, Endpoint::Responses, true, terminal),
+            );
             let signal = StreamErrorSignal::default();
             if terminal == "response.failed" {
                 signal.set(ErrorType::Internal);
@@ -791,12 +796,12 @@ mod tests {
     async fn test_responses_stream_error_has_no_done_sentinel() {
         let model = "responses-stream-error";
         let (metrics, _, context, handle) = setup_test(model, "req-stream-error");
-        let guard = metrics.clone().create_inflight_guard(
+        let guard = IngressRequestOutcome::from_test_guard(metrics.clone().create_inflight_guard(
             model,
             Endpoint::Responses,
             true,
             "req-stream-error",
-        );
+        ));
         let stream = futures::stream::iter([Err(axum::Error::new(std::io::Error::other(
             "private backend diagnostic",
         )))]);
@@ -834,10 +839,11 @@ mod tests {
         for endpoint in [Endpoint::ChatCompletions, Endpoint::Completions] {
             let model = "sentinel-compatibility";
             let (metrics, _, context, handle) = setup_test(model, "req-sentinel");
-            let guard =
+            let guard = IngressRequestOutcome::from_test_guard(
                 metrics
                     .clone()
-                    .create_inflight_guard(model, endpoint, true, "req-sentinel");
+                    .create_inflight_guard(model, endpoint, true, "req-sentinel"),
+            );
             let stream = futures::stream::iter([Ok(Event::default().data(r#"{"choices":[]}"#))]);
             let body = if matches!(endpoint, Endpoint::ChatCompletions) {
                 let (_tx, rx) = mpsc::unbounded_channel();
@@ -997,16 +1003,16 @@ mod tests {
     async fn test_monitor_reuses_killed_future_across_events() {
         let model = "reuse-killed-future";
         let metrics = Arc::new(Metrics::new());
-        let guard = metrics.clone().create_inflight_guard(
+        let guard = IngressRequestOutcome::from_test_guard(metrics.clone().create_inflight_guard(
             model,
             Endpoint::ChatCompletions,
             true,
             "req-reuse",
-        );
+        ));
         let context = Arc::new(MockContext::new());
         let engine_context: Arc<dyn AsyncEngineContext> = context.clone();
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        let handle = ConnectionHandle::create_disabled(tx);
+        let handle = IngressDisconnect::from_test_handle(ConnectionHandle::create_disabled(tx));
         let stream = futures::stream::unfold(0, |index| async move {
             tokio::task::yield_now().await;
             (index < 4).then(|| {
@@ -1034,12 +1040,12 @@ mod tests {
     async fn signaled_error_drop_after_terminal_event_is_not_a_cancellation() {
         let model = "drop-after-response-failed";
         let metrics = Arc::new(Metrics::new());
-        let guard = metrics.clone().create_inflight_guard(
+        let guard = IngressRequestOutcome::from_test_guard(metrics.clone().create_inflight_guard(
             model,
             Endpoint::Responses,
             true,
             "req-drop-after-response-failed",
-        );
+        ));
         let context = Arc::new(MockContext::with_kill_tracking());
         let engine_context: Arc<dyn AsyncEngineContext> = context.clone();
         let (connection_tx, connection_rx) = tokio::sync::oneshot::channel();
@@ -1056,8 +1062,10 @@ mod tests {
             Some(metrics.clone()),
             cancellation_labels,
         ));
-        let mut connection_handle = ConnectionHandle::create_armed(connection_tx);
-        let stream_handle = ConnectionHandle::create_disabled(stream_tx);
+        let mut connection_handle =
+            IngressDisconnect::from_test_handle(ConnectionHandle::create_armed(connection_tx));
+        let stream_handle =
+            IngressDisconnect::from_test_handle(ConnectionHandle::create_disabled(stream_tx));
         connection_handle.disarm();
         drop(connection_handle);
         let error_signal = StreamErrorSignal::default();
@@ -1125,15 +1133,16 @@ mod tests {
     async fn signaled_semantic_err_is_classified_when_terminal_frame_is_emitted() {
         let model = "delivered-semantic-error";
         let metrics = Arc::new(Metrics::new());
-        let guard = metrics.clone().create_inflight_guard(
+        let guard = IngressRequestOutcome::from_test_guard(metrics.clone().create_inflight_guard(
             model,
             Endpoint::ChatCompletions,
             true,
             "req-delivered-semantic-error",
-        );
+        ));
         let context: Arc<dyn AsyncEngineContext> = Arc::new(MockContext::with_kill_tracking());
         let (stream_tx, _stream_rx) = tokio::sync::oneshot::channel();
-        let stream_handle = ConnectionHandle::create_disabled(stream_tx);
+        let stream_handle =
+            IngressDisconnect::from_test_handle(ConnectionHandle::create_disabled(stream_tx));
         let error_signal = StreamErrorSignal::default();
         let producer_error_signal = error_signal.clone();
         let stream = futures::stream::once(async move {
@@ -1373,8 +1382,10 @@ mod tests {
         let error_signal = StreamErrorSignal::default();
         error_signal.set(ErrorType::Internal);
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let handle =
-            SignaledConnectionHandle::new(ConnectionHandle::create_armed(tx), Some(error_signal));
+        let handle = SignaledConnectionHandle::new(
+            IngressDisconnect::from_test_handle(ConnectionHandle::create_armed(tx)),
+            Some(error_signal),
+        );
 
         drop(handle);
 
@@ -1388,13 +1399,14 @@ mod tests {
     fn undelivered_signaled_error_preserves_cancellation_classification() {
         let model = "undelivered-terminal-error";
         let metrics = Arc::new(Metrics::new());
-        let mut guard = metrics.clone().create_inflight_guard(
-            model,
-            Endpoint::Responses,
-            true,
-            "req-undelivered-terminal-error",
-        );
-        guard.mark_error(ErrorType::Cancelled);
+        let mut guard =
+            IngressRequestOutcome::from_test_guard(metrics.clone().create_inflight_guard(
+                model,
+                Endpoint::Responses,
+                true,
+                "req-undelivered-terminal-error",
+            ));
+        guard.fail(ErrorType::Cancelled);
         let error_signal = StreamErrorSignal::default();
         error_signal.set(ErrorType::Internal);
 
@@ -1445,6 +1457,7 @@ mod tests {
         let engine_context: Arc<dyn AsyncEngineContext> = context.clone();
         let (connection_handle, stream_handle) =
             create_connection_monitor(engine_context, None, generate_cancellation_labels()).await;
+        let stream_handle = IngressDisconnect::from_test_handle(stream_handle);
 
         drop(connection_handle);
         drop(stream_handle);
@@ -1459,6 +1472,7 @@ mod tests {
         let engine_context: Arc<dyn AsyncEngineContext> = context.clone();
         let (mut connection_handle, stream_handle) =
             create_connection_monitor(engine_context, None, generate_cancellation_labels()).await;
+        let stream_handle = IngressDisconnect::from_test_handle(stream_handle);
 
         connection_handle.disarm();
         drop(connection_handle);
@@ -1507,15 +1521,16 @@ mod tests {
         assert_eq!(metrics.get_inflight_count(model), 0);
 
         // Phase 2: hanging stream — timeout DOES fire.
-        let guard_2 =
+        let guard_2 = IngressRequestOutcome::from_test_guard(
             metrics
                 .clone()
-                .create_inflight_guard(model, Endpoint::ChatCompletions, true, "phase2");
+                .create_inflight_guard(model, Endpoint::ChatCompletions, true, "phase2"),
+        );
         assert_eq!(metrics.get_inflight_count(model), 1);
 
         let ctx_2: Arc<dyn AsyncEngineContext> = Arc::new(MockContext::new());
         let (tx_2, _rx_2) = tokio::sync::oneshot::channel();
-        let handle_2 = ConnectionHandle::create_disabled(tx_2);
+        let handle_2 = IngressDisconnect::from_test_handle(ConnectionHandle::create_disabled(tx_2));
 
         let monitored_2 = monitor_for_disconnects_with_timeout(
             hanging_stream(),

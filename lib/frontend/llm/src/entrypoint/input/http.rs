@@ -1,19 +1,17 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_discovery::{EngineKind, EngineRequirements};
 use dynamo_kv_router::plugins::host::RouterPlugins;
 use dynamo_kv_router::plugins::request_classifier::RequestClassifierFactory;
-use dynamo_model_card::model_type::ModelType;
 use dynamo_runtime::DistributedRuntime;
-use tokio_rustls::TlsAcceptor;
 
 use crate::{
     entrypoint::{
         EngineConfig,
         ingress::{
-            FrontendRouteExtension, IngressContext, IngressRequirements, IngressSystemRoutes,
-            IngressTransport, run_ingress_with_plugins,
+            EngineKind, EngineRequirements, FrontendRouteExtension, IngressContext,
+            IngressRequirements, IngressSystemRoutes, IngressTransport, ModelType,
+            run_ingress_with_plugins,
         },
     },
     http::service::service_v2::{self, HttpServiceConfigBuilder},
@@ -88,7 +86,7 @@ struct HttpInput {
 impl HttpInput {
     fn new(engine: &EngineConfig) -> Self {
         let model = engine.local_model();
-        let mut builder = service_v2::HttpService::builder().port(model.http_port());
+        let mut builder = HttpServiceConfigBuilder::default().port(model.http_port());
         if let Some(http_host) = model.http_host() {
             builder = builder.host(http_host);
         }
@@ -123,20 +121,15 @@ impl IngressTransport for HttpInput {
         Ok(requirements)
     }
 
-    async fn run(self, mut context: IngressContext) -> anyhow::Result<()> {
+    async fn run(self, context: IngressContext) -> anyhow::Result<()> {
         let system_routes = context
-            .take_embedded_system_routes()
+            .embedded_system_routes()
             .ok_or_else(|| anyhow::anyhow!("HTTP input requires embedded system routes"))?;
-        let frontend = context.frontend();
-        let http_service = self.builder.build_hosted(
-            frontend.clone(),
-            context.tls_config().map(TlsAcceptor::from),
-            system_routes,
-        )?;
+        let http_service = self.builder.build_hosted(&context, system_routes)?;
         if self.models_are_discovered {
             // Enable and disable routes as models come and go. Subscribe before the
             // first look at the catalog, so no change between the two is missed.
-            let mut model_changes = frontend.model_changes();
+            let mut model_changes = context.model_changes();
             let service = http_service.clone();
             let _endpoint_enabler_task = tokio::spawn(async move {
                 let mut served = ModelType::empty();
@@ -144,7 +137,7 @@ impl IngressTransport for HttpInput {
                     if let Err(error) = service.sync_model_endpoints(&mut served) {
                         tracing::error!(%error, "failed to update HTTP endpoints");
                     }
-                    if model_changes.changed().await.is_err() {
+                    if !model_changes.changed().await {
                         break;
                     }
                 }
@@ -161,9 +154,7 @@ impl IngressTransport for HttpInput {
                 .collect::<Vec<String>>()
         );
 
-        http_service
-            .run(frontend.lifecycle().wait_for_drain_complete())
-            .await
+        http_service.run(context.connection_close_grace()).await
     }
 }
 
@@ -383,6 +374,15 @@ mod tests {
             metrics.contains("dynamo_frontend_requests_total"),
             "the host's registry is served on the input's listener"
         );
+        assert!(metrics.lines().any(|line| {
+            line.starts_with("dynamo_frontend_requests_total{")
+                && line.contains("model=\"in-process-model\"")
+                && line.contains("endpoint=\"chat_completions\"")
+                && line.contains("request_type=\"unary\"")
+                && line.contains("status=\"success\"")
+                && line.contains("error_type=\"\"")
+                && line.ends_with(" 1")
+        }));
 
         drt.shutdown();
         tokio::time::timeout(Duration::from_secs(10), frontend)

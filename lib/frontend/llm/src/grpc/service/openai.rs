@@ -1,30 +1,22 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use dynamo_runtime::{
-    pipeline::{AsyncEngineContextProvider, Context},
-    protocols::annotated::AnnotationsProvider,
-};
+use dynamo_runtime::protocols::annotated::AnnotationsProvider;
 use futures::{Stream, StreamExt, stream};
-use std::sync::Arc;
 
+use crate::entrypoint::ingress::{
+    Annotated, Endpoint, EngineContextProvider, IngressClient, IngressLookupError,
+    NvCreateCompletionRequest, NvCreateCompletionResponse, ParsingOptions, monitor_response,
+    new_request_context,
+};
 use crate::grpc::service::dispatch_error_status;
 // Re-exported so the old per-module path keeps resolving for outside users.
 pub use crate::grpc::service::grpc_monitor_for_disconnects;
 use crate::http::service::metadata::extract_metadata_from_grpc;
-use dynamo_discovery::types::Annotated;
-use dynamo_frontend_protocols::openai::ParsingOptions;
-use dynamo_frontend_protocols::openai::completions::{
-    NvCreateCompletionRequest, NvCreateCompletionResponse,
-};
 
-use super::kserve;
 use super::kserve::inference;
+pub use super::kserve::legacy_standalone::completion_response_stream;
 
-// [gluo NOTE] These are common utilities that should be shared between frontends
-use crate::http::service::metrics::process_response_and_observe_metrics;
-use dynamo_http_server::disconnect::create_connection_monitor;
-use dynamo_metrics::request::{CancellationLabels, Endpoint};
 use dynamo_protocols::types::{CompletionFinishReason, CreateCompletionRequest, Prompt};
 
 use tonic::{Status, metadata::MetadataMap};
@@ -35,46 +27,30 @@ pub const ANNOTATION_REQUEST_ID: &str = "request_id";
 // [gluo NOTE] strip down version of lib/frontend/llm/src/http/service/openai.rs
 // dupliating it here as the original file has coupling with HTTP objects.
 
-/// OpenAI Completions Request Handler
-///
-/// This method will handle the incoming request for the `/v1/completions endpoint`. The endpoint is a "source"
-/// for an `OpenAICompletionsStreamingEngine` and will return a stream of
-/// responses which will be forward to the client.
-///
-/// Note: For all requests, streaming or non-streaming, we always call the engine with streaming enabled. For
-/// non-streaming requests, we will fold the stream into a single response as part of this handler.
-pub async fn completion_response_stream(
-    state: Arc<kserve::State>,
+pub(super) async fn completion_ingress_stream(
+    ingress: &IngressClient,
     request: NvCreateCompletionRequest,
     metadata: &MetadataMap,
 ) -> Result<
     (
-        impl Stream<Item = Annotated<NvCreateCompletionResponse>>,
+        impl Stream<Item = Annotated<NvCreateCompletionResponse>> + use<>,
         ParsingOptions,
     ),
     Status,
 > {
     // Client ids remain in the payload; only a server-minted id may key in-flight state.
-    let request_id = uuid::Uuid::new_v4().to_string();
     let streaming = request.inner.stream.unwrap_or(false);
     let model_name = request.inner.model.clone();
-    let cancellation_labels = CancellationLabels {
-        model: model_name.clone(),
-        endpoint: "grpc_completions".to_string(),
-        request_type: if streaming { "stream" } else { "unary" }.to_string(),
-    };
     let metadata = extract_metadata_from_grpc(metadata)
         .map_err(|err| Status::invalid_argument(err.to_string()))?;
-    let request = Context::with_id_and_metadata(request, request_id.clone(), metadata);
+    let request = new_request_context(request, metadata);
+    let request_id = request.id().to_owned();
     let context = request.context();
 
     // create the connection handles
-    let (mut connection_handle, stream_handle) = create_connection_monitor(
-        context.clone(),
-        Some(state.metrics_clone()),
-        cancellation_labels,
-    )
-    .await;
+    let (mut connection_handle, stream_handle) = ingress
+        .watch_disconnect(context, &model_name, "grpc_completions", streaming)
+        .await;
     // update the request to always stream
     let mut request = request.map(|mut req| {
         req.inner.stream = Some(true);
@@ -86,27 +62,14 @@ pub async fn completion_response_stream(
     let model = &request.inner.model;
 
     // todo - error handling should be more robust
-    let (engine, parsing_options) = state
-        .manager()
-        .get_completions_engine_with_parsing(model)
-        .map_err(|e| match e {
-            dynamo_discovery::ModelManagerError::ModelUnavailable(_) => {
-                Status::unavailable("model temporarily unavailable")
-            }
-            _ => Status::not_found("model not found"),
-        })?;
+    let (engine, parsing_options) = ingress.completions(model).map_err(|e| match e {
+        IngressLookupError::Unavailable(_) => Status::unavailable("model temporarily unavailable"),
+        _ => Status::not_found("model not found"),
+    })?;
 
-    let http_queue_guard = state.metrics_clone().create_http_queue_guard(model);
-
-    let inflight_guard = state.metrics_clone().create_inflight_guard(
-        model,
-        Endpoint::Completions,
-        streaming,
-        &request_id,
-    );
-
-    let mut response_collector = inflight_guard.response_collector();
-    dynamo_preprocessor::request_metrics::attach(inflight_guard.request_metrics(), &mut request);
+    let metrics = ingress.track_request(model, Endpoint::Completions, streaming, &request_id);
+    metrics.attach(&mut request);
+    let (outcome, mut observations) = metrics.into_parts();
 
     // prepare to process any annotations
     let annotations = request.annotations();
@@ -121,9 +84,7 @@ pub async fn completion_response_stream(
             return Status::resource_exhausted(dynamo_error::REQUEST_DEADLINE_EXCEEDED_MESSAGE);
         }
         if dynamo_error::request_was_rejected(e.as_ref()) {
-            state
-                .metrics_clone()
-                .inc_rejection(&model_name, dynamo_metrics::request::Endpoint::Completions);
+            ingress.record_rejection(&model_name, Endpoint::Completions);
             return Status::resource_exhausted(e.to_string());
         }
         dispatch_error_status(e.as_ref(), "Failed to generate completions")
@@ -154,21 +115,9 @@ pub async fn completion_response_stream(
     let stream = stream::iter(annotations).chain(stream);
 
     // Tap on the stream to collect response metrics and handle http_queue_guard
-    let mut http_queue_guard = Some(http_queue_guard);
-    let stream = stream.inspect(move |response| {
-        crate::http::service::metrics::observe_completion_finish_reason(
-            response,
-            &mut response_collector,
-        );
-        // Calls observe_response() on each token - drops http_queue_guard on first token
-        process_response_and_observe_metrics(
-            response,
-            &mut response_collector,
-            &mut http_queue_guard,
-        );
-    });
+    let stream = stream.inspect(move |response| observations.observe_completion(response));
 
-    let stream = grpc_monitor_for_disconnects(stream, ctx, inflight_guard, stream_handle);
+    let stream = monitor_response(stream, ctx, outcome, stream_handle);
 
     // if we got here, then we will return a response and the potentially long running task has completed successfully
     // without need to be cancelled.

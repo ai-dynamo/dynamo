@@ -9,7 +9,7 @@ fn model_aliases_are_deduplicated_before_implicit_selection() {
     assert!(manager.register_alias("alias", "primary"));
     let models = ["primary", "alias", "other"].map(String::from).to_vec();
     assert_eq!(
-        canonical_generate_models(&manager, models),
+        canonical_generate_models(|model| manager.resolve_canonical_name(model), models),
         ["other", "primary"]
     );
 }
@@ -21,7 +21,7 @@ fn forwarded_router_metadata_reaches_the_tracker_and_leaves_the_payload() {
         .unwrap()
         .state_clone();
     let tracker = Arc::new(RequestTracker::new());
-    let inflight = state.metrics_clone().create_inflight_guard(
+    let inflight = state.inference().begin_request(
         "model",
         dynamo_metrics::request::Endpoint::Generate,
         false,
@@ -29,7 +29,7 @@ fn forwarded_router_metadata_reaches_the_tracker_and_leaves_the_payload() {
     );
     let mut collector = GenerateMetricCollector::new(
         inflight.response_collector(),
-        state.metrics_clone().create_http_queue_guard("model"),
+        state.inference().begin_queue("model"),
         tracker.clone(),
         1,
     );

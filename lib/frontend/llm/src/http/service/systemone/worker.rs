@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use dynamo_discovery::DecisionEngine;
 use dynamo_frontend_protocols::worker::decision::{
     CanonicalDecisionProtocol, DecisionWorkerRequest,
 };
@@ -19,7 +18,7 @@ pub(super) fn prepare(
 }
 
 pub(super) async fn execute(
-    selection: &SystemOneExecutionSelection,
+    selection: &IngressDecision,
     worker_request: DecisionWorkerRequest,
     request_id: &str,
     parent: Arc<dyn AsyncEngineContext>,
@@ -27,7 +26,7 @@ pub(super) async fn execute(
     selection.validate_dispatch(None).map_err(|_| {
         DispatchError::unavailable("selected worker revision is no longer available")
     })?;
-    let DecisionEngine::WorkerCanonicalV1(engine) = &selection.engine else {
+    let Some(engine) = selection.worker_engine() else {
         return Err(DispatchError::malformed("incorrect worker execution mode"));
     };
     let request = worker_request.request.clone();
@@ -91,7 +90,7 @@ pub(super) async fn execute(
             .cached_tokens
             .is_some_and(|cached| cached > result.usage.input_tokens)
         || result.usage.reasoning_tokens > result.usage.output_tokens
-        || (selection.capabilities.measured_cache_reads && result.usage.cached_tokens.is_none())
+        || (selection.capabilities().measured_cache_reads && result.usage.cached_tokens.is_none())
     {
         return Err(DispatchError::malformed(
             "invalid canonical worker outcome count or usage",
@@ -620,7 +619,7 @@ mod tests {
                 .manager()
                 .get_systemone_execution_selection("public-model", |caps| caps.max_candidates
                     >= 40),
-            Err(SystemOneSelectionError::Unavailable)
+            Err(IngressDecisionError::Unavailable)
         ));
     }
 
@@ -729,7 +728,7 @@ mod tests {
                     .get_systemone_execution_selection(&request.model, |caps| request
                         .validate_capabilities(caps)
                         .is_ok(),),
-                Err(SystemOneSelectionError::Unavailable)
+                Err(IngressDecisionError::Unavailable)
             ));
         }
     }
@@ -754,7 +753,7 @@ mod tests {
                 .unwrap();
             let request = canonical_request();
             let result = execute(
-                &selection,
+                &IngressDecision::for_test(selection),
                 prepare(Arc::new(request), 100),
                 "test",
                 Context::new(()).context(),
@@ -787,12 +786,12 @@ mod tests {
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             super::super::dispatch(
-                selection,
+                IngressDecision::for_test(selection),
                 PreparedDecision::WorkerCanonicalV1(prepare(request.clone(), 100)),
                 "cancel-ready-metadata".into(),
                 parent,
                 permit,
-                state.metrics_clone(),
+                state.inference().decision_metrics(),
                 request,
             ),
         )
@@ -826,7 +825,12 @@ mod tests {
         let request = canonical_request();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            execute(&selection, prepare(Arc::new(request), 100), "test", parent),
+            execute(
+                &IngressDecision::for_test(selection),
+                prepare(Arc::new(request), 100),
+                "test",
+                parent,
+            ),
         )
         .await
         .unwrap();

@@ -4,25 +4,18 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::frontend_input::{FrontendHandle, InputLifecycle, admit_inference};
+use crate::entrypoint::ingress::{
+    EngineKind, IngressAdmission, IngressClient, IngressContext, IngressReadiness,
+    NvCreateTensorRequest, RequestTemplate, TensorModelConfig, resolve_request_model,
+};
 use crate::grpc::service::kserve::inference::DataType;
 use crate::grpc::service::kserve::inference::ModelInput;
 use crate::grpc::service::kserve::inference::ModelOutput;
-use crate::http::service::service_v2 as http_service;
-use dynamo_http_server::lifecycle::ServiceObserver;
-use dynamo_metrics::request::Metrics;
 
 use anyhow::Result;
-use derive_builder::Builder;
-use dynamo_discovery::{
-    CommittedCatalog, Model, ModelManager, ModelReadiness, WorkerSet, WorkerSetReadiness,
-};
-use dynamo_frontend_protocols::tensor::NvCreateTensorRequest;
-use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
-use dynamo_model_card::tensor_model::TensorModelConfig;
-use dynamo_runtime::config::environment_names::llm::metrics as env_metrics;
+#[cfg(test)]
+use dynamo_discovery::WorkerSet;
 use futures::pin_mut;
-use tokio::task::JoinHandle;
 use tokio_stream::{Stream, StreamExt};
 use tokio_util::sync::CancellationToken;
 
@@ -70,10 +63,9 @@ impl GrpcTuningConfig {
 }
 
 use crate::grpc::service::dispatch_error_status;
-use crate::grpc::service::openai::completion_response_stream;
 use crate::grpc::service::tensor::{
     ExtendedNvCreateTensorResponse, data_type_to_kserve, kserve_metadata_shape,
-    tensor_response_stream, tensor_unary_response,
+    tensor_unary_response,
 };
 use std::convert::{TryFrom, TryInto};
 use tonic::{Request, Response, Status, transport::Server};
@@ -94,77 +86,18 @@ use inference::{
 
 use prost::Message;
 
-/// gRPC service state - shares metrics with HTTP service for unified metrics collection
-pub struct State {
-    metrics: Arc<Metrics>,
-    manager: Arc<ModelManager>,
-}
-
-#[derive(Default, Builder)]
-#[builder(
-    pattern = "owned",
-    build_fn(private, name = "build_internal"),
-    name = "StateBuilder",
-    vis = "pub"
-)]
-pub(crate) struct StateConfig {
-    #[builder(default, setter(strip_option))]
-    metrics: Option<Arc<Metrics>>,
-    #[builder(default, setter(strip_option))]
-    manager: Option<Arc<ModelManager>>,
-}
-
-impl State {
-    pub fn builder() -> StateBuilder {
-        StateBuilder::default()
-    }
-
-    /// Get the Prometheus [`Metrics`] object which tracks request counts and inflight requests
-    pub fn metrics_clone(&self) -> Arc<Metrics> {
-        self.metrics.clone()
-    }
-
-    pub fn manager(&self) -> &ModelManager {
-        Arc::as_ref(&self.manager)
-    }
-
-    pub fn manager_clone(&self) -> Arc<ModelManager> {
-        self.manager.clone()
-    }
-
-    fn is_tensor_model(&self, model: &String) -> bool {
-        self.manager.list_tensor_models().contains(model)
-    }
-
-    fn is_completions_model(&self, model: &String) -> bool {
-        self.manager.list_completions_models().contains(model)
-    }
-}
-
-impl StateBuilder {
-    pub fn build(self) -> Result<State, anyhow::Error> {
-        let config = self.build_internal()?;
-        // A state built through this public builder may have no frontend core,
-        // which is what installs the hook for every other path.
-        crate::frontend_input::metrics_reg::install_nvtx_first_token_hook();
-
-        Ok(State {
-            manager: config
-                .manager
-                .unwrap_or_else(|| Arc::new(ModelManager::new())),
-            metrics: config
-                .metrics
-                .unwrap_or_else(|| Arc::new(Metrics::default())),
-        })
-    }
-}
+#[path = "legacy_standalone.rs"]
+pub(super) mod legacy_standalone;
+pub use legacy_standalone::{
+    KserveService, KserveServiceConfig, KserveServiceConfigBuilder, State, StateBuilder,
+};
 
 /// Where a transport's stage and in-flight permits come from.
 #[derive(Clone)]
 enum TransportLifecycle {
     /// A frontend host runs the transport and drives its two-phase drain.
     Hosted {
-        lifecycle: InputLifecycle,
+        admission: IngressAdmission,
         /// Fires when the host starts draining.
         drain: CancellationToken,
         /// Fires when the drain is over: in-flight RPCs are done, or the graceful
@@ -174,27 +107,26 @@ enum TransportLifecycle {
     /// The standalone [`KserveService`]. Its stage follows the embedded HTTP
     /// service. It has no drain or stop token: an idle stream stays open, and a
     /// stream ends only at its next message once that service drains.
-    Standalone(Arc<ServiceObserver>),
+    Standalone(IngressAdmission),
 }
 
 impl TransportLifecycle {
-    fn hosted(lifecycle: &InputLifecycle) -> Self {
+    fn hosted(context: &IngressContext) -> Self {
         Self::Hosted {
-            lifecycle: lifecycle.clone(),
-            drain: lifecycle.drain_token(),
-            stop: lifecycle.shutdown_token(),
+            admission: context.admission(),
+            drain: context.drain_signal(),
+            stop: context.stop_signal(),
         }
     }
 
-    fn observer(&self) -> &Arc<ServiceObserver> {
+    fn admission(&self) -> &IngressAdmission {
         match self {
-            Self::Hosted { lifecycle, .. } => lifecycle.observer(),
-            Self::Standalone(observer) => observer,
+            Self::Hosted { admission, .. } | Self::Standalone(admission) => admission,
         }
     }
 
     fn is_ready(&self) -> bool {
-        self.observer().is_ready()
+        self.admission().is_accepting()
     }
 
     /// A token for one RPC that fires when the host starts draining. It is a child
@@ -244,7 +176,7 @@ async fn fired(token: Option<CancellationToken>) {
 /// and two-phase lifecycle (no embedded HTTP service).
 #[derive(Clone)]
 pub(crate) struct KserveTransport {
-    state: Arc<State>,
+    inference: Arc<IngressClient>,
     lifecycle: TransportLifecycle,
     port: u16,
     host: String,
@@ -254,19 +186,15 @@ pub(crate) struct KserveTransport {
 
 impl KserveTransport {
     pub(crate) fn new(
-        frontend: &FrontendHandle,
+        context: IngressContext,
         host: String,
         port: u16,
         request_template: Option<RequestTemplate>,
         grpc_tuning: GrpcTuningConfig,
     ) -> Self {
-        let state = Arc::new(State {
-            manager: frontend.catalog().clone(),
-            metrics: frontend.request_metrics().clone(),
-        });
         Self {
-            state,
-            lifecycle: TransportLifecycle::hosted(frontend.lifecycle()),
+            inference: Arc::new(context.client()),
+            lifecycle: TransportLifecycle::hosted(&context),
             port,
             host,
             request_template,
@@ -321,147 +249,6 @@ impl KserveTransport {
     }
 }
 
-#[derive(Clone)]
-pub struct KserveService {
-    transport: KserveTransport,
-
-    // HTTP service for metrics endpoint
-    http_service: http_service::HttpService,
-}
-
-#[derive(Clone, Builder)]
-#[builder(pattern = "owned", build_fn(private, name = "build_internal"))]
-pub struct KserveServiceConfig {
-    #[builder(default = "8787")]
-    port: u16,
-
-    #[builder(setter(into), default = "String::from(\"0.0.0.0\")")]
-    host: String,
-
-    #[builder(default = "None")]
-    request_template: Option<RequestTemplate>,
-
-    #[builder(default = "8788")]
-    http_metrics_port: u16,
-
-    #[builder(default = "std::env::var(env_metrics::DYN_METRICS_PREFIX).ok()")]
-    metrics_prefix: Option<String>,
-
-    #[builder(setter(into), default = "String::from(\"0.0.0.0\")")]
-    http_metrics_host: String,
-
-    #[builder(default = "None")]
-    http_cancel_token: Option<CancellationToken>,
-
-    /// Distributed runtime. Used to publish frontend load to the Pool Relay,
-    /// and to attach the metrics HTTP service's registry to the DRT tree, so
-    /// `/metrics` serves the whole tree and OTLP exports the frontend families.
-    #[builder(default = "None")]
-    runtime: Option<dynamo_runtime::DistributedRuntime>,
-
-    /// Exact Dynamo namespace the frontend was configured with (`--namespace`).
-    #[builder(default = "None")]
-    namespace: Option<String>,
-
-    /// gRPC server tuning configuration.
-    /// Default: GrpcTuningConfig::from_env() - reads from environment variables with fallback to defaults.
-    #[builder(default = "GrpcTuningConfig::from_env()")]
-    grpc_tuning: GrpcTuningConfig,
-}
-
-impl KserveService {
-    pub fn builder() -> KserveServiceConfigBuilder {
-        KserveServiceConfigBuilder::default()
-    }
-
-    pub fn state_clone(&self) -> Arc<State> {
-        self.transport.state.clone()
-    }
-
-    pub fn state(&self) -> &State {
-        Arc::as_ref(&self.transport.state)
-    }
-
-    pub fn model_manager(&self) -> &ModelManager {
-        self.state().manager()
-    }
-
-    pub fn http_service(&self) -> &http_service::HttpService {
-        &self.http_service
-    }
-
-    pub async fn spawn(&self, cancel_token: CancellationToken) -> JoinHandle<Result<()>> {
-        let this = self.clone();
-        tokio::spawn(async move { this.run(cancel_token).await })
-    }
-
-    pub async fn run(&self, cancel_token: CancellationToken) -> Result<()> {
-        self.transport.run(cancel_token).await
-    }
-}
-
-impl KserveServiceConfigBuilder {
-    pub fn build(self) -> Result<KserveService, anyhow::Error> {
-        let config: KserveServiceConfig = self.build_internal()?;
-        anyhow::ensure!(
-            !dynamo_runtime::config::env_is_truthy("DYN_ENABLE_RL"),
-            "RL worker discovery is not supported by the KServe gRPC frontend"
-        );
-
-        // Create HTTP service with only non-inference endpoints (metrics, health, models list)
-        // This provides the metrics endpoint, the shared metrics object, and the
-        // frontend load publisher.
-        // With a runtime, attach the HTTP service's registry to the DRT tree,
-        // as the HTTP frontend does, so OTLP exports the frontend families
-        // that /metrics serves.
-        let drt_metrics = config.runtime.as_ref().map(|drt| {
-            dynamo_runtime::metrics::MetricsHierarchy::get_metrics_registry(drt).clone()
-        });
-        let http_service = http_service::HttpService::builder()
-            .port(config.http_metrics_port)
-            .host(config.http_metrics_host.clone())
-            .metrics_prefix(config.metrics_prefix)
-            .cancel_token(config.http_cancel_token)
-            .drt_metrics(drt_metrics)
-            .runtime(config.runtime)
-            .namespace(config.namespace)
-            // Disable all inference endpoints - only use for metrics/health
-            .enable_chat_endpoints(false)
-            .enable_cmpl_endpoints(false)
-            .enable_embeddings_endpoints(false)
-            .enable_responses_endpoints(false)
-            .enable_anthropic_endpoints(false)
-            .kserve_model_readiness(config.request_template.clone())
-            .build()?;
-
-        // Share the HTTP service's model manager, metrics, and lifecycle observer with gRPC state
-        let state = Arc::new(
-            State::builder()
-                .manager(http_service.state().manager_clone())
-                .metrics(http_service.state().metrics_clone())
-                .build()?,
-        );
-        let transport = KserveTransport {
-            state,
-            lifecycle: TransportLifecycle::Standalone(http_service.state().service_observer()),
-            port: config.port,
-            host: config.host,
-            request_template: config.request_template,
-            grpc_tuning: config.grpc_tuning,
-        };
-
-        Ok(KserveService {
-            transport,
-            http_service,
-        })
-    }
-
-    pub fn with_request_template(mut self, request_template: Option<RequestTemplate>) -> Self {
-        self.request_template = Some(request_template);
-        self
-    }
-}
-
 #[allow(clippy::large_enum_variant)]
 enum Config {
     Dynamo(TensorModelConfig),
@@ -510,106 +297,65 @@ fn apply_request_template(
     }
 }
 
-struct KserveReadinessTarget<'a> {
-    workers: WorkerSetReadiness<'a>,
-    uses_tensor: bool,
-}
-
-impl<'a> KserveReadinessTarget<'a> {
-    fn named(model: &'a Model) -> Self {
-        let workers = model.worker_set_readiness();
-        let uses_tensor = workers.has_registered_engine(WorkerSet::has_tensor_engine);
-        Self {
-            workers,
-            uses_tensor,
-        }
-    }
-
-    fn engine(&self) -> fn(&WorkerSet) -> bool {
-        if self.uses_tensor {
-            WorkerSet::has_tensor_engine
-        } else {
-            WorkerSet::has_completions_engine
-        }
-    }
-
-    fn is_ready(&self) -> bool {
-        self.workers.is_ready(self.engine())
-    }
-}
-
-fn kserve_readiness_target<'catalog, 'name>(
-    catalog: &'catalog CommittedCatalog,
-    name: &'name str,
-    template: Option<&'name RequestTemplate>,
-) -> Option<(&'name str, KserveReadinessTarget<'catalog>)> {
-    let exact = catalog
-        .get_model_exact(name)
-        .map(KserveReadinessTarget::named);
-    let target = resolve_request_model(name, template);
-    // An empty-name tensor registration takes precedence over the template even
-    // when all of its tensor workers are unavailable.
-    if target == name || exact.as_ref().is_some_and(|route| route.uses_tensor) {
-        return exact.map(|route| (name, route));
-    }
-
-    // Template redirection dispatches directly to completions.
-    let workers = catalog.get_model_exact(target)?.worker_set_readiness();
-    Some((
-        target,
-        KserveReadinessTarget {
-            workers,
-            uses_tensor: false,
-        },
-    ))
-}
-
-pub(crate) fn is_named_kserve_model_ready(model: &Model) -> bool {
-    KserveReadinessTarget::named(model).is_ready()
-}
-
-/// Return the actual model reached by this request name if its dispatch path is ready.
-pub(crate) fn kserve_ready_model_name<'a>(
-    catalog: &CommittedCatalog,
-    name: &'a str,
-    template: Option<&'a RequestTemplate>,
-) -> Option<&'a str> {
-    let (target, route) = kserve_readiness_target(catalog, name, template)?;
-    route.is_ready().then_some(target)
-}
-
-pub(crate) fn kserve_model_readiness(
-    catalog: &CommittedCatalog,
-    model: &Model,
+pub(crate) fn has_ready_model(
+    view: IngressReadiness<'_>,
     template: Option<&RequestTemplate>,
-) -> ModelReadiness {
-    const REASON: &str = "model KServe inference routes are not ready";
-    let Some((target, route)) = kserve_readiness_target(catalog, model.name(), template) else {
-        return model.readiness(|_| false, REASON);
-    };
-    let mut readiness = route.workers.describe(route.engine(), REASON);
-    if target != model.name() {
-        readiness.model = model.name().to_owned();
-    }
-    readiness
+) -> bool {
+    view.names()
+        .any(|name| !name.is_empty() && request_model_ready(&view, name, None))
+        || request_model_ready(&view, "", template)
 }
 
-pub(crate) fn is_kserve_model_ready(
-    catalog: &CommittedCatalog,
+pub(crate) fn request_model_ready(
+    view: &IngressReadiness<'_>,
     name: &str,
     template: Option<&RequestTemplate>,
 ) -> bool {
-    kserve_ready_model_name(catalog, name, template).is_some()
+    let exact = view.model(name);
+    let tensor = exact
+        .as_ref()
+        .is_some_and(|model| model.has_engine(EngineKind::Tensor));
+    let target = resolve_request_model(name, template);
+    if target == name || tensor {
+        exact.is_some_and(|model| {
+            model.is_ready(if tensor {
+                EngineKind::Tensor
+            } else {
+                EngineKind::Completions
+            })
+        })
+    } else {
+        view.model(target)
+            .is_some_and(|model| model.is_ready(EngineKind::Completions))
+    }
 }
 
-pub(crate) fn has_kserve_ready_model(
-    catalog: &CommittedCatalog,
+pub(crate) fn describe_request_model(
+    view: &IngressReadiness<'_>,
+    name: &str,
     template: Option<&RequestTemplate>,
-) -> bool {
-    catalog
-        .request_models()
-        .any(|(name, model)| !name.is_empty() && is_named_kserve_model_ready(model))
-        || is_kserve_model_ready(catalog, "", template)
+    exact: crate::entrypoint::ingress::IngressModelReadiness<'_>,
+) -> crate::entrypoint::ingress::IngressReadinessReport {
+    const REASON: &str = "model KServe inference routes are not ready";
+    let target = resolve_request_model(name, template);
+    let tensor = exact.has_engine(EngineKind::Tensor);
+    if target == name || tensor {
+        let kind = if tensor {
+            EngineKind::Tensor
+        } else {
+            EngineKind::Completions
+        };
+        return exact.describe(|workers| workers.has_engine(kind), REASON);
+    }
+    let Some(target) = view.model(target) else {
+        return exact.describe(|_| false, REASON);
+    };
+    let mut report = target.describe(
+        |workers| workers.has_engine(EngineKind::Completions),
+        REASON,
+    );
+    report.model = name.to_owned();
+    report
 }
 
 /// A `ModelInferRequest` resolved to the concrete inference flavor it targets.
@@ -642,13 +388,16 @@ impl InferRequest {
     /// masking a missing model behind a misleading parse error.
     #[allow(clippy::result_large_err)]
     fn from_model_infer(
-        state: &State,
+        inference: &IngressClient,
         request: ModelInferRequest,
         template: Option<&RequestTemplate>,
     ) -> Result<Self, Status> {
         let model = request.model_name.clone();
 
-        if state.is_tensor_model(&model) {
+        if inference.inspect_models(|view| {
+            view.model(&model)
+                .is_some_and(|model| model.has_engine(EngineKind::Tensor))
+        }) {
             let set_raw_output_contents = !request.raw_input_contents.is_empty();
             let request = NvCreateTensorRequest::try_from(request)
                 .map_err(|e| Status::invalid_argument(format!("Failed to parse request: {}", e)))?;
@@ -663,7 +412,10 @@ impl InferRequest {
         // try_into parse below, otherwise a missing model is masked by a
         // misleading "Failed to parse request" error.
         let resolved_model = resolve_request_model(&model, template);
-        if !state.is_completions_model(&resolved_model.to_string()) {
+        if !inference.inspect_models(|view| {
+            view.model(resolved_model)
+                .is_some_and(|model| model.has_engine(EngineKind::Completions))
+        }) {
             return Err(Status::not_found(format!(
                 "Model '{}' not found",
                 resolved_model
@@ -682,7 +434,7 @@ impl InferRequest {
     /// matching the unary endpoint's contract.
     async fn unary_response(
         self,
-        state: Arc<State>,
+        inference: &IngressClient,
         metadata: &tonic::metadata::MetadataMap,
         request_id: String,
     ) -> Result<ModelInferResponse, Status> {
@@ -690,15 +442,21 @@ impl InferRequest {
             InferRequest::Tensor {
                 request,
                 set_raw_output_contents,
-            } => tensor_unary_response(state, request, set_raw_output_contents, metadata).await?,
+            } => {
+                tensor_unary_response(inference, request, set_raw_output_contents, metadata).await?
+            }
             InferRequest::Completions(completion_request) => {
                 if completion_request.inner.stream.unwrap_or(false) {
                     return Err(Status::invalid_argument(
                         "Streaming is not supported for this endpoint",
                     ));
                 }
-                let (stream, parsing_options) =
-                    completion_response_stream(state, completion_request, metadata).await?;
+                let (stream, parsing_options) = super::openai::completion_ingress_stream(
+                    inference,
+                    completion_request,
+                    metadata,
+                )
+                .await?;
                 let completion_response =
                     NvCreateCompletionResponse::from_annotated_stream(stream, parsing_options)
                         .await
@@ -720,7 +478,7 @@ impl InferRequest {
     /// response; streaming ones are forwarded delta-by-delta.
     async fn stream_response<'a>(
         self,
-        state: Arc<State>,
+        inference: &IngressClient,
         metadata: &'a tonic::metadata::MetadataMap,
         request_id: String,
     ) -> Result<
@@ -732,7 +490,9 @@ impl InferRequest {
                 request,
                 set_raw_output_contents,
             } => {
-                let stream = tensor_response_stream(state, request, true, metadata).await?;
+                let stream =
+                    super::tensor::tensor_ingress_stream(inference, request, true, metadata)
+                        .await?;
                 let output = async_stream::try_stream! {
                     pin_mut!(stream);
                     while let Some(delta) = stream.next().await {
@@ -770,8 +530,12 @@ impl InferRequest {
             }
             InferRequest::Completions(completion_request) => {
                 let streaming = completion_request.inner.stream.unwrap_or(false);
-                let (stream, parsing_options) =
-                    completion_response_stream(state, completion_request, metadata).await?;
+                let (stream, parsing_options) = super::openai::completion_ingress_stream(
+                    inference,
+                    completion_request,
+                    metadata,
+                )
+                .await?;
                 let output = async_stream::try_stream! {
                     if streaming {
                         pin_mut!(stream);
@@ -833,7 +597,7 @@ impl GrpcInferenceService for KserveTransport {
         &self,
         request: Request<ModelInferRequest>,
     ) -> Result<Response<ModelInferResponse>, Status> {
-        let Some(_permit) = admit_inference(self.lifecycle.observer()) else {
+        let Ok(_permit) = self.lifecycle.admission().admit() else {
             return Err(Status::unavailable("Service is not ready"));
         };
 
@@ -841,12 +605,12 @@ impl GrpcInferenceService for KserveTransport {
         let request_id = request.id.clone();
 
         let infer_request = InferRequest::from_model_infer(
-            Arc::as_ref(&self.state),
+            &self.inference,
             request,
             self.request_template.as_ref(),
         )?;
         let reply = until_stopped(
-            infer_request.unary_response(self.state.clone(), &metadata, request_id),
+            infer_request.unary_response(&self.inference, &metadata, request_id),
             fired(self.lifecycle.drain_ended()),
         )
         .await??;
@@ -861,13 +625,13 @@ impl GrpcInferenceService for KserveTransport {
         &self,
         request: Request<tonic::Streaming<ModelInferRequest>>,
     ) -> Result<Response<Self::ModelStreamInferStream>, Status> {
-        let Some(permit) = admit_inference(self.lifecycle.observer()) else {
+        let Ok(permit) = self.lifecycle.admission().admit() else {
             return Err(Status::unavailable("Service is not ready"));
         };
 
         let (metadata, _extensions, request_stream) = request.into_parts();
         let mut request_stream = request_stream;
-        let state = self.state.clone();
+        let inference = self.inference.clone();
         let template = self.request_template.clone();
         let drain = self.lifecycle.drain_started();
         let stop = self.lifecycle.drain_ended();
@@ -902,7 +666,7 @@ impl GrpcInferenceService for KserveTransport {
                 // Each message is a new inference. A draining frontend takes none:
                 // the stream holds an in-flight permit, so serving on would keep
                 // the drain waiting until its timeout.
-                if !permit.is_ready() {
+                if !permit.is_accepting() {
                     Err::<(), Status>(Status::unavailable("Service is not ready"))?;
                 }
 
@@ -910,13 +674,13 @@ impl GrpcInferenceService for KserveTransport {
                 let request_id = request.id.clone();
 
                 let infer_request = InferRequest::from_model_infer(
-                    state.as_ref(),
+                    &inference,
                     request,
                     template.as_ref(),
                 )?;
 
                 let response_stream = until_stopped(
-                    infer_request.stream_response(state.clone(), &metadata, request_id),
+                    infer_request.stream_response(&inference, &metadata, request_id),
                     stopped.as_mut(),
                 )
                 .await??;
@@ -938,14 +702,10 @@ impl GrpcInferenceService for KserveTransport {
         &self,
         request: Request<ModelMetadataRequest>,
     ) -> Result<Response<ModelMetadataResponse>, Status> {
-        let cards = self.state.manager().get_model_cards();
         let request_model_name = &request.into_inner().name;
-        if let Some(card) = cards
-            .into_iter()
-            .find(|card| request_model_name == &card.display_name)
-        {
-            if card.model_type.supports_tensor() {
-                let config = Config::from_tensor_model_config(card.tensor_model_config.as_ref())
+        if let Some(card) = self.inference.deployment(request_model_name) {
+            if card.serves_tensor {
+                let config = Config::from_tensor_model_config(card.tensor_config.as_ref())
                     .map_err(|e| {
                         Status::invalid_argument(format!(
                             "Model '{}' has type Tensor but: {}",
@@ -1022,9 +782,9 @@ impl GrpcInferenceService for KserveTransport {
                         }));
                     }
                 }
-            } else if card.model_type.supports_completions() {
+            } else if card.serves_completions {
                 return Ok(Response::new(ModelMetadataResponse {
-                    name: card.display_name,
+                    name: card.name,
                     versions: vec!["1".to_string()],
                     platform: "dynamo".to_string(),
                     inputs: vec![
@@ -1073,14 +833,10 @@ impl GrpcInferenceService for KserveTransport {
         &self,
         request: Request<ModelConfigRequest>,
     ) -> Result<Response<ModelConfigResponse>, Status> {
-        let cards = self.state.manager().get_model_cards();
         let request_model_name = &request.into_inner().name;
-        if let Some(card) = cards
-            .into_iter()
-            .find(|card| request_model_name == &card.display_name)
-        {
-            if card.model_type.supports_tensor() {
-                let config = Config::from_tensor_model_config(card.tensor_model_config.as_ref())
+        if let Some(card) = self.inference.deployment(request_model_name) {
+            if card.serves_tensor {
+                let config = Config::from_tensor_model_config(card.tensor_config.as_ref())
                     .map_err(|e| {
                         Status::invalid_argument(format!(
                             "Model '{}' has type Tensor but: {}",
@@ -1125,9 +881,9 @@ impl GrpcInferenceService for KserveTransport {
                         }));
                     }
                 }
-            } else if card.model_type.supports_completions() {
+            } else if card.serves_completions {
                 let config = ModelConfig {
-                    name: card.display_name,
+                    name: card.name,
                     platform: "dynamo".to_string(),
                     backend: "dynamo".to_string(),
                     input: vec![
@@ -1188,10 +944,9 @@ impl GrpcInferenceService for KserveTransport {
         // one model has a WorkerSet that can actually serve an inference request.
         Ok(Response::new(inference::ServerReadyResponse {
             ready: self.lifecycle.is_ready()
-                && has_kserve_ready_model(
-                    &self.state.manager().catalog_snapshot(),
-                    self.request_template.as_ref(),
-                ),
+                && self
+                    .inference
+                    .inspect_models(|view| has_ready_model(view, self.request_template.as_ref())),
         }))
     }
 
@@ -1203,76 +958,10 @@ impl GrpcInferenceService for KserveTransport {
         // A draining frontend admits no inference, so no model on it is ready.
         Ok(Response::new(inference::ModelReadyResponse {
             ready: self.lifecycle.is_ready()
-                && is_kserve_model_ready(
-                    &self.state.manager().catalog_snapshot(),
-                    request_model_name,
-                    self.request_template.as_ref(),
-                ),
+                && self.inference.inspect_models(|view| {
+                    request_model_ready(&view, request_model_name, self.request_template.as_ref())
+                }),
         }))
-    }
-}
-
-// Kept for callers that invoke a handler on `KserveService` directly. The server
-// registers the `KserveTransport`, so nothing added here runs for a served RPC.
-#[tonic::async_trait]
-impl GrpcInferenceService for KserveService {
-    async fn model_infer(
-        &self,
-        request: Request<ModelInferRequest>,
-    ) -> Result<Response<ModelInferResponse>, Status> {
-        self.transport.model_infer(request).await
-    }
-
-    type ModelStreamInferStream =
-        Pin<Box<dyn Stream<Item = Result<ModelStreamInferResponse, Status>> + Send + 'static>>;
-
-    async fn model_stream_infer(
-        &self,
-        request: Request<tonic::Streaming<ModelInferRequest>>,
-    ) -> Result<Response<Self::ModelStreamInferStream>, Status> {
-        self.transport.model_stream_infer(request).await
-    }
-
-    async fn model_metadata(
-        &self,
-        request: Request<ModelMetadataRequest>,
-    ) -> Result<Response<ModelMetadataResponse>, Status> {
-        self.transport.model_metadata(request).await
-    }
-
-    async fn repository_index(
-        &self,
-        request: Request<RepositoryIndexRequest>,
-    ) -> Result<Response<RepositoryIndexResponse>, Status> {
-        self.transport.repository_index(request).await
-    }
-
-    async fn model_config(
-        &self,
-        request: Request<ModelConfigRequest>,
-    ) -> Result<Response<ModelConfigResponse>, Status> {
-        self.transport.model_config(request).await
-    }
-
-    async fn server_live(
-        &self,
-        request: Request<inference::ServerLiveRequest>,
-    ) -> Result<Response<inference::ServerLiveResponse>, Status> {
-        self.transport.server_live(request).await
-    }
-
-    async fn server_ready(
-        &self,
-        request: Request<inference::ServerReadyRequest>,
-    ) -> Result<Response<inference::ServerReadyResponse>, Status> {
-        self.transport.server_ready(request).await
-    }
-
-    async fn model_ready(
-        &self,
-        request: Request<inference::ModelReadyRequest>,
-    ) -> Result<Response<inference::ModelReadyResponse>, Status> {
-        self.transport.model_ready(request).await
     }
 }
 
@@ -1283,6 +972,7 @@ mod readiness_gate_tests {
     use super::*;
     use dynamo_model_card::model_card::ModelDeploymentCard;
     use dynamo_router_protocol::worker_type::WorkerType;
+    use std::sync::Arc;
     use tonic::Request;
 
     /// A WorkerSet with an explicit role/needs, a live worker, and a completions engine
@@ -1317,7 +1007,7 @@ mod readiness_gate_tests {
     async fn hosted_transport_rejects_inference_and_reports_not_ready_while_draining() {
         let core = crate::frontend_input::FrontendCore::new(Default::default()).unwrap();
         let transport = KserveTransport::new(
-            core.handle(),
+            IngressContext::for_test(&core),
             "127.0.0.1".to_string(),
             0,
             None,
@@ -1440,7 +1130,8 @@ mod readiness_gate_tests {
 
 #[cfg(test)]
 mod unary_tensor_metrics_tests {
-    use super::{KserveService, has_kserve_ready_model, inference};
+    use super::{KserveService, has_ready_model, inference};
+    use crate::entrypoint::ingress::IngressReadiness;
     use dynamo_discovery::engines::{StreamingEngineAdapter, make_echo_engine};
     use dynamo_discovery::{ModelManager, WorkerSet};
     use dynamo_frontend_protocols::{
@@ -1522,7 +1213,7 @@ mod unary_tensor_metrics_tests {
 
         // A probe starts when only the template can reach completions.
         let before = manager.catalog_snapshot();
-        assert!(!has_kserve_ready_model(&before, None));
+        assert!(!has_ready_model(IngressReadiness::new(&before), None));
 
         // A completions-only alias remains routable while the primary name dispatches to tensor.
         let completions_workers = manager
@@ -1536,15 +1227,24 @@ mod unary_tensor_metrics_tests {
             "completions",
             completions_workers
         ));
-        assert!(has_kserve_ready_model(&manager.catalog_snapshot(), None));
+        assert!(has_ready_model(
+            IngressReadiness::new(&manager.catalog_snapshot()),
+            None
+        ));
 
         manager
             .add_completions_model("replacement", "replacement-card", completions)
             .unwrap();
         manager.remove_completions_model("mixed").unwrap();
 
-        assert!(has_kserve_ready_model(&before, Some(&template)));
-        assert!(has_kserve_ready_model(&manager.catalog_snapshot(), None));
+        assert!(has_ready_model(
+            IngressReadiness::new(&before),
+            Some(&template)
+        ));
+        assert!(has_ready_model(
+            IngressReadiness::new(&manager.catalog_snapshot()),
+            None
+        ));
     }
 
     #[tokio::test]
@@ -1682,9 +1382,11 @@ mod drain_tests {
         AsyncEngine, AsyncEngineContextProvider, Error, ManyOut, ResponseStream, SingleIn,
     };
     use dynamo_runtime::protocols::annotated::Annotated;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     use tokio::sync::Semaphore;
+    use tokio::task::JoinHandle;
     use tonic::transport::Channel;
 
     const MODEL: &str = "gated";
@@ -1767,7 +1469,7 @@ mod drain_tests {
 
     fn transport(core: &FrontendCore, port: u16) -> KserveTransport {
         KserveTransport::new(
-            core.handle(),
+            IngressContext::for_test(core),
             "127.0.0.1".to_string(),
             port,
             None,
@@ -2109,6 +1811,7 @@ mod infer_dispatch_tests {
     use dynamo_frontend_protocols::openai::completions::NvCreateCompletionRequest;
     use inference::ModelInferRequest;
     use inference::model_infer_request::InferInputTensor;
+    use std::sync::Arc;
 
     fn template(model: &str, temperature: f32, max_completion_tokens: u32) -> RequestTemplate {
         RequestTemplate {
@@ -2204,7 +1907,7 @@ mod infer_dispatch_tests {
         let svc = KserveService::builder().build().unwrap();
         let request = completion_infer_request("missing-model");
 
-        let err = InferRequest::from_model_infer(svc.state(), request, None)
+        let err = InferRequest::from_model_infer(&svc.state().inference(), request, None)
             .err()
             .expect("expected not_found error");
         assert_eq!(err.code(), tonic::Code::NotFound);
@@ -2227,7 +1930,7 @@ mod infer_dispatch_tests {
         register_completions_model(svc.state(), "template-model");
         let t = template("template-model", 0.0, 0);
         let request = completion_infer_request("");
-        let infer = InferRequest::from_model_infer(svc.state(), request, Some(&t))
+        let infer = InferRequest::from_model_infer(&svc.state().inference(), request, Some(&t))
             .expect("template-resolved model should dispatch");
         assert!(matches!(infer, InferRequest::Completions(_)));
 
@@ -2235,7 +1938,7 @@ mod infer_dispatch_tests {
         // the resolved template model, not the empty request model.
         let t = template("template-missing", 0.0, 0);
         let request = completion_infer_request("");
-        let err = InferRequest::from_model_infer(svc.state(), request, Some(&t))
+        let err = InferRequest::from_model_infer(&svc.state().inference(), request, Some(&t))
             .err()
             .expect("expected not_found error");
         assert_eq!(err.code(), tonic::Code::NotFound);
