@@ -33,13 +33,13 @@ Below is a summary of the general file structure for the framework Dockerfile st
 |  /usr/local/rustup/ | Installed via rustup-init (→ wheel_builder, dev) |
 |  /usr/local/cargo/ | Installed via rustup-init (→ wheel_builder, dev) |
 |  /usr/local/cuda/ | Inherited from BASE_IMAGE (→ wheel_builder, runtime) |
-| **STAGE: wheel_builder** | **FROM quay.io/pypa/manylinux_2_28_${ARCH_ALT}** |
+| **STAGE: wheel_builder** | **FROM quay.io/pypa/manylinux_2_28_${ARCH_ALT}** (ROCm: the upstream ROCm image) |
 |  /opt/dynamo/dist/*.whl | Built wheels (→ runtime)
-| **STAGE: nixl_builder** (XPU and CPU only) | **FROM wheel_builder_base** |
+| **STAGE: nixl_builder** (XPU, CPU and ROCm) | **FROM wheel_builder_base** |
 |  /usr/local/ucx/ | Built from source (→ runtime)
-|  /opt/intel/intel_nixl/ (XPU), /opt/nvidia/nvda_nixl/ (CPU) | Built from source (→ runtime)
+|  /opt/intel/intel_nixl/ (XPU), /opt/nvidia/nvda_nixl/ (CPU), /opt/amd/amd_nixl/ (ROCm) | Built from source (→ runtime)
 |  /opt/dynamo/dist/nixl/ | Built nixl wheels (→ runtime)
-| **STAGE: runtime** | **FROM ${RUNTIME_IMAGE} (multi-arch upstream runtime image)** |
+| **STAGE: runtime** | **FROM ${RUNTIME_IMAGE} (upstream runtime image; multi-arch, ROCm amd64 only)** |
 |  /usr/bin/nats-server | COPY from dynamo_base |
 |  /usr/local/bin/etcd/ | COPY from dynamo_base |
 |  /opt/dynamo/wheelhouse/ | COPY from wheel_builder |
@@ -130,6 +130,13 @@ Intel XPU variant (SGLang only) — pass `--device=xpu` to both `render.py` and 
 container/render.py --framework=sglang --device=xpu --target=runtime
 docker build -t dynamo:latest-sglang-xpu-runtime -f container/sglang-runtime-xpu-amd64-rendered.Dockerfile .
 container/run.sh --image dynamo:latest-sglang-xpu-runtime --device=xpu -it
+```
+
+AMD ROCm variant (vLLM and SGLang) — pass `--device=rocm` to both `render.py` and `run.sh`:
+```bash
+container/render.py --framework=vllm --device=rocm --target=runtime
+docker build -t dynamo:latest-vllm-rocm-runtime -f container/vllm-runtime-rocm-amd64-rendered.Dockerfile .
+container/run.sh --image dynamo:latest-vllm-rocm-runtime --device=rocm -it
 ```
 
 ### 2. test image (layers test deps on top of runtime):
@@ -263,7 +270,8 @@ docker build --network=host --build-arg RUNTIME_IMAGE_TAG=26.11-py3 -t dynamo:la
 ```
 
 The `--device` flag selects the accelerator backend. It defaults to `cuda`; pass `--device=xpu`
-to produce an Intel XPU image (currently supported for `--framework=sglang`).
+to produce an Intel XPU image (currently supported for `--framework=sglang`), or `--device=rocm`
+to produce an AMD ROCm image (`--framework=vllm` or `--framework=sglang`).
 
 After building, use `run.sh` to launch the container (see [run.sh - Container Runtime Manager](#runsh---container-runtime-manager) below for full options):
 ```bash

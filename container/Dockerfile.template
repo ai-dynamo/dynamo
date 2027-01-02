@@ -8,7 +8,7 @@
 {% if framework != "dynamo" %}
     {% include "templates/dynamo_base.Dockerfile" %}
     {% include "templates/wheel_builder.Dockerfile" %}
-    {% if device in ("xpu", "cpu") %}
+    {% if device in ("xpu", "cpu", "rocm") %}
         {% include "templates/nixl_source.Dockerfile" %}
     {% endif %}
 {% elif framework == "dynamo" %}

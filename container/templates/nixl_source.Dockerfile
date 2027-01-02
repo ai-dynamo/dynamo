@@ -65,7 +65,7 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
         --enable-optimizations      \
         --enable-cma                \
         --enable-devel-headers      \
-        --with-verbs {{ "--with-ze --with-dm --with-efa " if device == "xpu" else "" }}\
+        --with-verbs {{ "--with-ze --with-dm --with-efa " if device == "xpu" else "--with-rocm=\"${ROCM_PATH:-/opt/rocm}\" --with-dm " if device == "rocm" else "" }}\
         --without-cuda              \
         --enable-mt &&              \
     make -j &&                      \
@@ -77,10 +77,12 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
 
 {% if device == "xpu" %}
 ENV NIXL_PREFIX=/opt/intel/intel_nixl
+{% elif device == "rocm" %}
+ENV NIXL_PREFIX=/opt/amd/amd_nixl
 {% else %}
 ENV NIXL_PREFIX=/opt/nvidia/nvda_nixl
 {% endif %}
-{# XPU and CPU only support x86_64 #}
+{# XPU, CPU and ROCm only support x86_64 #}
 ENV NIXL_LIB_DIR=${NIXL_PREFIX}/lib/x86_64-linux-gnu
 ENV NIXL_PLUGIN_DIR=${NIXL_LIB_DIR}/plugins
 
@@ -101,7 +103,9 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
     ./contrib/tomlutil.py --wheel-name "nixl-${DEVICE}" pyproject.toml && \
     mkdir build && \
     meson setup build/ --prefix="${NIXL_PREFIX}" --buildtype=release \
-        -Ducx_path="/usr/local/ucx" && \
+        -Ducx_path="/usr/local/ucx"{% if device == "rocm" %} \
+        -Dwheel_variant=rocm \
+        -Denable_plugins="UCX,POSIX"{% endif %} && \
     cd build && \
     ninja && \
     ninja install && \
@@ -124,4 +128,10 @@ RUN --mount=type=secret,id=aws-web-identity-token,target=/run/secrets/aws-token 
         eval $(/tmp/use-sccache.sh setup-env); \
     fi && \
     cd /workspace/nixl && \
-    uv build . --wheel --out-dir /opt/dynamo/dist/nixl --python $PYTHON_VERSION
+{#- On rocm the meson-python build would otherwise re-autodetect the variant from
+   the CUDA major and emit a module named nixl_cu12, so `import nixl_rocm` fails
+   even though the build is ROCm. Must match the meson setup above. #}
+    uv build . --wheel --out-dir /opt/dynamo/dist/nixl --python $PYTHON_VERSION{% if device == "rocm" %} \
+        --config-setting=setup-args=-Dwheel_variant=rocm \
+        --config-setting=setup-args=-Denable_plugins=UCX,POSIX \
+        --config-setting=setup-args=-Ducx_path=/usr/local/ucx{% endif %}

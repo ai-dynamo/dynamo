@@ -331,6 +331,9 @@ get_options() {
             RUNTIME=""
     fi
 
+    # The device branches set GPUS="none" to drop the NVIDIA runtime; keep the caller's value.
+    GPUS_REQUESTED="$GPUS"
+
     # --device selects accelerator backend. cuda (default) keeps existing behaviour.
     # xpu wires Intel GPU access (/dev/dri + host render group) and disables the NVIDIA runtime.
     DEVICE_FLAGS=""
@@ -347,8 +350,23 @@ get_options() {
                 DEVICE_FLAGS+=" --group-add ${RENDER_GID}"
             fi
             ;;
+        rocm)
+            GPUS="none"
+            GPU_STRING=""
+            RUNTIME=""
+            # `--gpus none` maps no AMD devices.
+            if [[ "${GPUS_REQUESTED,,}" != "none" ]]; then
+                DEVICE_FLAGS="--device /dev/kfd --device /dev/dri"
+                for GPU_GROUP in video render; do
+                    GPU_GID="$(getent group "${GPU_GROUP}" 2>/dev/null | awk -F: '{print $3}')"
+                    if [ -n "${GPU_GID}" ]; then
+                        DEVICE_FLAGS+=" --group-add ${GPU_GID}"
+                    fi
+                done
+            fi
+            ;;
         *)
-            error 'ERROR: Unknown --device value (expected cuda|xpu): ' "$DEVICE"
+            error 'ERROR: Unknown --device value (expected cuda|xpu|rocm): ' "$DEVICE"
             ;;
     esac
 
@@ -382,7 +400,7 @@ show_help() {
     echo "  [--dry-run print docker commands without running]"
     echo "  [--hf-home|--hf-cache directory to volume mount as the hf home, default is NONE unless mounting workspace]"
     echo "  [--gpus gpus to enable, default is 'all', 'none' disables gpu support]"
-    echo "  [--device accelerator backend: 'cuda' (default) or 'xpu' (Intel GPU via /dev/dri + render group)]"
+    echo "  [--device accelerator backend: 'cuda' (default), 'xpu' (Intel GPU via /dev/dri + render group) or 'rocm' (AMD GPU via /dev/kfd, /dev/dri + video and render groups)]"
     echo "  [--use-nixl-gds add volume mounts and capabilities needed for NVIDIA GPUDirect Storage]"
     echo "  [--network network mode for container, default is 'host']"
     echo "           Options: 'host' (default), 'bridge', 'none', 'container:name'"

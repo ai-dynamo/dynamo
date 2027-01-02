@@ -210,6 +210,11 @@ ENV NIXL_LIB_DIR=/opt/intel/intel_nixl/lib/x86_64-linux-gnu  \
 ENV NIXL_PREFIX=/opt/nvidia/nvda_nixl \
     NIXL_LIB_DIR=/opt/nvidia/nvda_nixl/lib/x86_64-linux-gnu \
     NIXL_PLUGIN_DIR=/opt/nvidia/nvda_nixl/lib/x86_64-linux-gnu/plugins
+{% elif device == "rocm" %}
+# ROCm builds NIXL from source in nixl_builder (matching runtime stage)
+ENV NIXL_PREFIX=/opt/amd/amd_nixl \
+    NIXL_LIB_DIR=/opt/amd/amd_nixl/lib/x86_64-linux-gnu \
+    NIXL_PLUGIN_DIR=/opt/amd/amd_nixl/lib/x86_64-linux-gnu/plugins
 {% elif framework == "trtllm" %}
 # Reuse TRT-LLM's native SDK for source builds as well as runtime transfers.
 ENV NIXL_PREFIX=/opt/nvidia/nvda_nixl
@@ -245,7 +250,7 @@ ENV CUDA_HOME=/usr/local/cuda \
 # Framework-specific paths are conditionally added in /etc/profile.d/50-framework-paths.sh
 ARG PYTHON_VERSION
 ENV LD_LIBRARY_PATH=\
-{% if device in ("xpu", "cpu") or framework == "vllm" %}
+{% if device in ("xpu", "cpu", "rocm") or framework == "vllm" %}
 ${NIXL_LIB_DIR}:\
 ${NIXL_PLUGIN_DIR}:\
 {% endif %}
@@ -279,7 +284,8 @@ ARG WORKSPACE_DIR=/workspace
 
 # Dev environment variables (aligned with framework dev stages)
 # Framework-specific PATH additions are handled in /etc/profile.d/50-framework-paths.sh
-{% if device == "cuda" or framework not in ("vllm", "sglang") %}
+{# ROCm vLLM runs on the base's system Python like CUDA; ROCm SGLang ships /opt/venv like XPU. -#}
+{% if device == "cuda" or framework not in ("vllm", "sglang") or (device == "rocm" and framework == "vllm") %}
 ENV WORKSPACE_DIR=${WORKSPACE_DIR} \
     DYNAMO_HOME=${WORKSPACE_DIR} \
     RUSTUP_HOME=/home/dynamo/.rustup \
@@ -307,7 +313,7 @@ COPY --from=wheel_builder --chown=dynamo:0 --chmod=775 /usr/local/cargo /usr/loc
 COPY --from=wheel_builder --chown=dynamo:0 --chmod=775 /workspace/.venv/bin/maturin /usr/local/bin/maturin
 
 {% if framework == "sglang" %}
-{% if device == "xpu" %}
+{% if device in ("xpu", "rocm") %}
 # SGLang XPU: reuse the upstream /opt/venv rather than a --system-site-packages
 # /opt/dynamo/venv, which would miss its sglang/torch/nixl. The python wrapper
 # (not a symlink) preserves the venv context; uv must match every other stage.
@@ -342,7 +348,7 @@ RUN mkdir -p /opt/dynamo/venv && \
 {% elif framework == "vllm" or framework == "trtllm" %}
 # vllm/trtllm inherit upstream's system Python solve; keep dev installs in our venv.
 
-{% if device == "cuda" %}
+{% if device in ("cuda", "rocm") %}
 # CUDA: Runtime uses system Python, so --system-site-packages correctly inherits packages.
 RUN mkdir -p /opt/dynamo/venv && \
     python3 -m venv --system-site-packages /opt/dynamo/venv && \
@@ -395,6 +401,14 @@ RUN --mount=type=bind,source=./container/deps/requirements.dev.txt,target=/tmp/r
         --requirement /tmp/requirements.dev.txt \
         --requirement /tmp/requirements.test.txt && \
     uv pip install --python ${VIRTUAL_ENV}/bin/python --force-reinstall --no-deps pytest
+{% elif device == "rocm" %}
+    uv pip install ${CONSTRAINT_ARGS} \
+        --python ${VIRTUAL_ENV}/bin/python \
+        --requirement /tmp/requirements.dev.txt \
+        --requirement /tmp/requirements.test.txt && \
+    if [ "${FRAMEWORK}" = "sglang" ]; then \
+        uv pip install --python ${VIRTUAL_ENV}/bin/python --force-reinstall --no-deps pytest; \
+    fi
 {% else %}
     uv pip install ${CONSTRAINT_ARGS} \
         --index-strategy unsafe-best-match \
@@ -457,7 +471,7 @@ RUN --mount=type=bind,source=./container/launch_message/dev.txt,target=/opt/dyna
 ARG DYNAMO_COMMIT_SHA
 ENV DYNAMO_COMMIT_SHA=$DYNAMO_COMMIT_SHA
 
-{% if device == "xpu" or device == "cpu" %}
+{% if device in ("xpu", "cpu") or (device == "rocm" and framework == "sglang") %}
 SHELL ["bash", "-c"]
 CMD ["bash", "-c", "source /root/.bashrc && exec bash"]
 {% elif framework == "vllm" %}
