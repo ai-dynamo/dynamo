@@ -25,6 +25,7 @@ from dynamo.sglang.engine_generate import (
     native_generate_payload,
     native_generate_stream,
     new_sglang_request_id,
+    unary_engine_request,
 )
 from dynamo.sglang.kv_hints import kv_hint_kwargs
 from dynamo.sglang.publisher import DynamoSglangPublisher
@@ -255,6 +256,10 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                     native_request.sampling_params,
                     supported=getattr(self, "_supports_ordered_cancellation", False),
                     batched=native_payload_is_batched,
+                )
+                native_request.stream = (
+                    submitted_request_id is None
+                    or not unary_engine_request(native_payload)
                 )
                 # The engine stream is lazy: SGLang submits the request when it is
                 # first consumed, after the bootstrap info below has been yielded.

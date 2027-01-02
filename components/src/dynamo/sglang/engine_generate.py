@@ -22,6 +22,12 @@ DISAGG_PREFILL_CANCEL_ANYTIME_V1 = "disagg_prefill_cancel_anytime_v1"
 _PAYLOAD_KEY = "sglang_tito"
 _GENERATE_REQUEST_ADAPTER = TypeAdapter(GenerateReqInput)
 _MEDIA_FIELDS = ("image_data", "audio_data", "video_data")
+# SGLang sets these only on the finished response and rejects them with
+# stream=True (GenerateReqInput._validate_inputs).
+_FINISHED_ONLY_FLAGS = (
+    "return_flat_raw_output_top_logprobs",
+    "return_flat_raw_sampling_mask",
+)
 
 
 def new_sglang_request_id() -> str:
@@ -38,6 +44,19 @@ def native_generate_payload(
         return None
     payload = extra_args.get(_PAYLOAD_KEY)
     return payload if isinstance(payload, dict) else None
+
+
+def unary_engine_request(native_payload: Mapping[str, Any]) -> bool:
+    """Whether SGLang can serve this request only unary.
+
+    The frontend joins streamed chunks for unary clients, so the engine
+    streams unless a unary request asks for a finished-only field. A unary
+    engine request returns nothing before it finishes, so dispatch it unary
+    only when the caller can abort it before its first response.
+    """
+    return native_payload.get("stream") is False and any(
+        native_payload.get(flag) for flag in _FINISHED_ONLY_FLAGS
+    )
 
 
 def _media_urls(value: Any) -> Iterator[str]:
