@@ -254,6 +254,7 @@ impl Frontend {
             .host("127.0.0.1")
             .port(address.port())
             .enable_cmpl_endpoints(true)
+            .enable_chat_endpoints(true)
             .build()
             .unwrap();
         let watcher = Arc::new(ModelWatcher::new(

@@ -8,7 +8,8 @@
 //! generated types, so the Mocker serves generation unchanged. The wrapper
 //! owns what differs: the engine's identity and role, and the decode-role KV
 //! session, which it records and then strips because the aggregated Mocker
-//! refuses sessions.
+//! refuses sessions. The registration test also records structural tags
+//! before it removes them. The Mocker cannot enforce a guide.
 
 use tonic_v14 as tonic;
 
@@ -232,6 +233,19 @@ impl Inference for ControlledService {
         // the aggregated Mocker would refuse it, so it stops here.
         if let Some(kv) = request.get_mut().kv.as_mut() {
             kv.session = None;
+        }
+        // Capture the exact guide above. Only the registration fixture opts in.
+        if self.state.lock().unwrap().structural_tags
+            && matches!(
+                request
+                    .get_ref()
+                    .guided
+                    .as_ref()
+                    .and_then(|g| g.guide.as_ref()),
+                Some(pb::guided_decoding::Guide::StructuralTag(_))
+            )
+        {
+            request.get_mut().guided = None;
         }
         let response = self.inner.generate(request).await?;
         Ok(Response::new(opened.wrap(response.into_inner())))
