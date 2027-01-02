@@ -111,6 +111,7 @@ fn load_test_data(file_path: &str) -> TestData {
             .expect("Failed to parse choices");
 
             let response = NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                     id: id.clone(),
@@ -1425,6 +1426,7 @@ mod tests {
         Annotated {
             id: Some("test-kimi".to_string()),
             data: Some(NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                     id: "test-kimi".to_string(),
@@ -2201,6 +2203,7 @@ fn make_glm47_chunk(
     Annotated {
         id: Some("id".to_string()),
         data: Some(NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "id".to_string(),
@@ -2409,6 +2412,7 @@ fn deepseek_v4_partial_invoke_chunk() -> Annotated<NvCreateChatCompletionStreamR
     Annotated {
         id: Some("probe".to_string()),
         data: Some(NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: dynamo_protocols::types::CreateChatCompletionStreamResponse {
                 id: "probe".to_string(),

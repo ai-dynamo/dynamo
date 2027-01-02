@@ -32,6 +32,10 @@ struct DeltaChoice {
     text: String,
     finish_reason: Option<FinishReason>,
     logprobs: Option<dynamo_protocols::types::Logprobs>,
+    /// vLLM's per-choice `token_ids`, concatenated across chunk deltas.
+    token_ids: Option<Vec<crate::types::TokenIdType>>,
+    /// vLLM's per-choice `prompt_token_ids`; emitted once, so first wins.
+    prompt_token_ids: Option<Vec<crate::types::TokenIdType>>,
     /// The echoed prompt (`echo: true`), prepended once the stream has ended.
     echo: Option<CompletionEcho>,
 }
@@ -43,6 +47,8 @@ impl DeltaChoice {
             text: String::new(),
             finish_reason: None,
             logprobs: None,
+            token_ids: None,
+            prompt_token_ids: None,
             echo: None,
         }
     }
@@ -110,6 +116,18 @@ impl DeltaAggregator {
                             .or_insert_with(|| DeltaChoice::empty(choice.index));
 
                         state_choice.text.push_str(&choice.text);
+
+                        if let Some(chunk_token_ids) = &choice.token_ids {
+                            state_choice
+                                .token_ids
+                                .get_or_insert_with(Vec::new)
+                                .extend_from_slice(chunk_token_ids);
+                        }
+                        if state_choice.prompt_token_ids.is_none()
+                            && let Some(prompt_token_ids) = &choice.prompt_token_ids
+                        {
+                            state_choice.prompt_token_ids = Some(prompt_token_ids.clone());
+                        }
 
                         // TODO - handle logprobs
 
@@ -184,8 +202,8 @@ impl From<DeltaChoice> for dynamo_protocols::types::Choice {
         let finish_reason = delta.finish_reason.map(Into::into);
 
         let mut choice = dynamo_protocols::types::Choice {
-            prompt_token_ids: None,
-            token_ids: None,
+            token_ids: delta.token_ids,
+            prompt_token_ids: delta.prompt_token_ids,
             index: delta.index,
             text: delta.text,
             finish_reason,

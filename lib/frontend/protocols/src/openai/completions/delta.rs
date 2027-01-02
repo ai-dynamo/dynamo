@@ -31,6 +31,7 @@ impl NvCreateCompletionRequest {
         let options = DeltaGeneratorOptions::new(
             self.inner.stream_options.as_ref(),
             self.return_tokens_as_token_ids,
+            self.common.return_token_ids,
             self.inner.logprobs.is_some(),
             self.nvext(),
         );
@@ -41,6 +42,16 @@ impl NvCreateCompletionRequest {
 pub struct DeltaGenerator {
     state: DeltaGeneratorState,
     echo: Option<EchoState>,
+    /// Choice indices that have already carried `prompt_token_ids`.
+    ///
+    /// For /v1/completions the prompt ids are a PER-CHOICE field and vLLM gates
+    /// them on `has_echoed[i]`, indexed by choice.
+    emitted_prompt_token_ids: HashSet<u32>,
+    /// The prompt the ENGINE reports, when the frontend's own capture is not
+    /// the sequence that ran and the worker was asked for its own. The worker
+    /// sends it once, on the first chunk, but with `n > 1` every choice's first
+    /// chunk needs it, so it is cached here.
+    engine_prompt_token_ids: Option<Vec<TokenIdType>>,
 }
 
 /// What `echo: true` needs to rebuild the prompt side of a choice: the prompt the
@@ -168,6 +179,8 @@ impl DeltaGenerator {
                 options,
             ),
             echo: None,
+            emitted_prompt_token_ids: HashSet::new(),
+            engine_prompt_token_ids: None,
         }
     }
 
@@ -380,6 +393,38 @@ impl crate::openai::DeltaGeneratorExt<NvCreateCompletionResponse> for DeltaGener
             } else {
                 None
             };
+        // vLLM's `return_token_ids`. /v1/completions differs from chat: BOTH the
+        // generated ids and the prompt ids go on EACH choice. Clone before
+        // create_logprobs takes ownership of delta.token_ids.
+        let return_token_ids = self.state.options().return_token_ids;
+        let chunk_token_ids: Option<Vec<crate::types::TokenIdType>> =
+            return_token_ids.then(|| delta.token_ids.clone());
+        let choice_index = delta.index.unwrap_or(0);
+        // This endpoint has no messages, so it cannot carry media -- but media is
+        // not the only prompt the frontend cannot prove. A backend that owns
+        // prompt overflow cuts the prompt in the engine, and the preprocessor
+        // marks the capture non-exact and asks the worker for what it ran, for
+        // completions exactly as for chat. So read the exact capture first and
+        // fall back to the engine's report, the same order chat uses; when
+        // neither exists the field is omitted rather than filled with a prompt
+        // that was not run.
+        if return_token_ids && self.engine_prompt_token_ids.is_none() {
+            self.engine_prompt_token_ids =
+                worker::llm_backend::engine_prompt_token_ids_from_engine_data(
+                    delta.engine_data.as_deref(),
+                );
+        }
+        let choice_prompt_token_ids: Option<Vec<crate::types::TokenIdType>> =
+            if return_token_ids && !self.emitted_prompt_token_ids.contains(&choice_index) {
+                self.state
+                    .tracker_ref()
+                    .engine_exact_prompt_token_ids()
+                    .map(<[crate::types::TokenIdType]>::to_vec)
+                    .or_else(|| self.engine_prompt_token_ids.clone())
+            } else {
+                None
+            };
+
         let logprobs = self.create_logprobs(
             delta.tokens,
             delta.token_ids,
@@ -402,6 +447,20 @@ impl crate::openai::DeltaGeneratorExt<NvCreateCompletionResponse> for DeltaGener
         // create choice
         let index = delta.index.unwrap_or(0);
         let mut response = self.create_choice(index, delta.text.clone(), finish_reason, logprobs);
+
+        if chunk_token_ids.is_some() || choice_prompt_token_ids.is_some() {
+            for choice in response.inner.choices.iter_mut() {
+                if let Some(ref ids) = chunk_token_ids {
+                    choice.token_ids = Some(ids.clone());
+                }
+                if let Some(ref ids) = choice_prompt_token_ids {
+                    choice.prompt_token_ids = Some(ids.clone());
+                }
+            }
+            if choice_prompt_token_ids.is_some() {
+                self.emitted_prompt_token_ids.insert(choice_index);
+            }
+        }
 
         // Record finish for timing/ITL accounting even when timing is not returned to the client.
         // Kept at call site because it's a side effect on the tracker — not a gating decision.
@@ -712,6 +771,172 @@ mod tests {
             routing_data: None,
             jailed_text: None,
         }
+    }
+
+    /// `/v1/completions` puts BOTH sequences on each choice, unlike chat: the
+    /// generated ids as a per-chunk delta, and the prompt once per choice
+    /// index. Covers the stream the client reads and the aggregate a non-stream
+    /// request gets, since the second rebuilds the first.
+    #[tokio::test]
+    async fn test_return_token_ids_rides_each_choice_and_the_prompt_once() {
+        use crate::openai::ParsingOptions;
+        use crate::openai::completions::aggregator::DeltaAggregator;
+        use futures::stream;
+
+        let chunk = |token_id: u32, finished: bool| BackendOutput {
+            token_ids: vec![token_id],
+            tokens: vec![Some("hello".to_string())],
+            text: Some("hello".to_string()),
+            cum_log_probs: None,
+            log_probs: None,
+            top_logprobs: None,
+            finish_reason: finished.then_some(worker::FinishReason::Stop),
+            stop_reason: None,
+            index: Some(0),
+            completion_usage: None,
+            disaggregated_params: None,
+            worker_trace_link: None,
+            engine_data: None,
+            encoder_result: None,
+            routing_data: None,
+            jailed_text: None,
+        };
+
+        let mut request = create_test_request();
+        request.common.return_token_ids = Some(true);
+        let mut generator = request.response_generator("req-cmpl-ids".to_string());
+        generator
+            .tracker()
+            .set_prompt_token_ids(vec![1, 2, 3], true);
+
+        let first = generator
+            .choice_from_postprocessor(chunk(11, false))
+            .expect("first chunk");
+        let second = generator
+            .choice_from_postprocessor(chunk(12, true))
+            .expect("second chunk");
+
+        assert_eq!(first.inner.choices[0].token_ids, Some(vec![11]));
+        assert_eq!(
+            first.inner.choices[0].prompt_token_ids,
+            Some(vec![1, 2, 3]),
+            "the prompt rides the choice's first chunk"
+        );
+        assert_eq!(
+            second.inner.choices[0].token_ids,
+            Some(vec![12]),
+            "generated ids are a per-chunk delta, never a running total"
+        );
+        assert_eq!(
+            second.inner.choices[0].prompt_token_ids, None,
+            "the prompt is emitted once per choice index"
+        );
+
+        let aggregated = DeltaAggregator::apply(
+            Box::pin(stream::iter(vec![
+                crate::Annotated::from_data(first),
+                crate::Annotated::from_data(second),
+            ])),
+            ParsingOptions::default(),
+        )
+        .await
+        .expect("aggregate");
+
+        assert_eq!(aggregated.inner.choices[0].token_ids, Some(vec![11, 12]));
+        assert_eq!(
+            aggregated.inner.choices[0].prompt_token_ids,
+            Some(vec![1, 2, 3])
+        );
+    }
+
+    /// A backend that owns prompt overflow cuts the prompt in the engine, so
+    /// the preprocessor leaves the exact capture empty and asks the worker for
+    /// what it ran. Without the fallback the field is simply dropped, which is
+    /// the one case this endpoint has where the frontend cannot answer: it
+    /// carries no media, so engine reporting was previously chat's alone.
+    #[tokio::test]
+    async fn test_a_truncated_prompt_comes_from_the_engine() {
+        let chunk = |token_id: u32, engine_data: Option<serde_json::Value>| BackendOutput {
+            token_ids: vec![token_id],
+            tokens: vec![Some("hello".to_string())],
+            text: Some("hello".to_string()),
+            cum_log_probs: None,
+            log_probs: None,
+            top_logprobs: None,
+            finish_reason: None,
+            stop_reason: None,
+            index: Some(0),
+            completion_usage: None,
+            disaggregated_params: None,
+            worker_trace_link: None,
+            engine_data: engine_data.map(Box::new),
+            encoder_result: None,
+            routing_data: None,
+            jailed_text: None,
+        };
+
+        let mut request = create_test_request();
+        request.common.return_token_ids = Some(true);
+        let mut generator = request.response_generator("req-cmpl-cut".to_string());
+        // What a truncating backend leaves: the rendered prompt is recorded for
+        // the nvext spelling, but it is NOT marked engine-exact.
+        generator
+            .tracker()
+            .set_prompt_token_ids(vec![1, 2, 3, 4, 5], false);
+
+        let first = generator
+            .choice_from_postprocessor(chunk(
+                11,
+                Some(serde_json::json!({"engine_prompt_token_ids": [1, 2, 3]})),
+            ))
+            .expect("first chunk");
+        assert_eq!(
+            first.inner.choices[0].prompt_token_ids,
+            Some(vec![1, 2, 3]),
+            "the engine's own prompt is served, not the longer one this stage rendered"
+        );
+
+        // The worker sends it once; a later chunk repeats nothing.
+        let second = generator
+            .choice_from_postprocessor(chunk(12, None))
+            .expect("second chunk");
+        assert_eq!(second.inner.choices[0].prompt_token_ids, None);
+    }
+
+    /// No exact capture and no engine report: the field is omitted rather than
+    /// filled with a prompt that may not be the one that ran.
+    #[tokio::test]
+    async fn test_a_prompt_nobody_can_prove_is_omitted() {
+        let mut request = create_test_request();
+        request.common.return_token_ids = Some(true);
+        let mut generator = request.response_generator("req-cmpl-none".to_string());
+        generator
+            .tracker()
+            .set_prompt_token_ids(vec![1, 2, 3, 4, 5], false);
+
+        let chunk = BackendOutput {
+            token_ids: vec![11],
+            tokens: vec![Some("hello".to_string())],
+            text: Some("hello".to_string()),
+            cum_log_probs: None,
+            log_probs: None,
+            top_logprobs: None,
+            finish_reason: None,
+            stop_reason: None,
+            index: Some(0),
+            completion_usage: None,
+            disaggregated_params: None,
+            worker_trace_link: None,
+            engine_data: None,
+            encoder_result: None,
+            routing_data: None,
+            jailed_text: None,
+        };
+        let response = generator
+            .choice_from_postprocessor(chunk)
+            .expect("first chunk");
+        assert_eq!(response.inner.choices[0].token_ids, Some(vec![11]));
+        assert_eq!(response.inner.choices[0].prompt_token_ids, None);
     }
 
     #[test]

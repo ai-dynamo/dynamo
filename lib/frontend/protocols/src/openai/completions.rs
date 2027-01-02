@@ -246,6 +246,13 @@ impl NvExtProvider for NvCreateCompletionRequest {
         self.nvext.as_ref()
     }
 
+    /// `return_token_ids` returns the prompt ids, so the processed prompt must
+    /// be retained on the tracker. Deliberately separate from
+    /// `nvext.extra_fields`, which would also emit `nvext.prompt_token_ids`.
+    fn wants_prompt_token_ids(&self) -> bool {
+        self.common.return_token_ids == Some(true)
+    }
+
     fn raw_prompt(&self) -> Option<String> {
         if let Some(nvext) = self.nvext.as_ref()
             && let Some(use_raw_prompt) = nvext.use_raw_prompt

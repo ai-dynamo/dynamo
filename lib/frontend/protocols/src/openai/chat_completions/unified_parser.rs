@@ -2501,6 +2501,15 @@ pub struct ChoiceState {
     /// The parser errored. Later chunks pass through as plain text instead of failing
     /// the request — a parser bug must not turn a served answer into a 500.
     failed: bool,
+    /// `return_token_ids` ids from inputs that produced no output yet.
+    ///
+    /// The parser is not 1:1 with its input: a marker-only chunk emits nothing,
+    /// and one input can fan out into several choices. Buffering here lets the
+    /// ids reach the next emitted choice exactly once instead of being dropped
+    /// with the swallowed chunk or duplicated across the fan-out. A state
+    /// discarded mid-stream hands on whatever it still holds, see
+    /// [`carry_stranded_token_ids`].
+    pending_token_ids: Option<Vec<crate::types::TokenIdType>>,
     parse_error: Option<anyhow::Error>,
     /// Leading JSON document of a structured response, while open.
     structured_json: Option<StructuredJsonDocument>,
@@ -2696,6 +2705,7 @@ impl ChoiceState {
             pending_kimi_native_tool_calls: HashMap::new(),
             tool_emitted: false,
             failed: false,
+            pending_token_ids: None,
             parse_error: None,
             structured_json: None,
         })
@@ -3258,8 +3268,24 @@ impl ChoiceState {
         let count = deltas.len();
         let mut choices = Vec::with_capacity(count.max(1));
 
+        // Accumulate this input's ids with anything a previous swallowed input
+        // left behind; they are drained onto one emitted choice below.
+        if let Some(incoming) = original.token_ids.as_ref() {
+            self.pending_token_ids
+                .get_or_insert_with(Vec::new)
+                .extend_from_slice(incoming);
+        }
+        // The ids ride the same child that carries role/refusal/tool_calls, so a
+        // token-level consumer sees them on the chunk whose envelope opens the
+        // choice. When no child qualifies as the envelope the first one still
+        // takes them, rather than stranding them until the next input.
+        let token_ids_position = envelope_position.unwrap_or(0);
+
         for (position, delta) in deltas.into_iter().enumerate() {
             let mut choice = self.delta_to_choice(index, delta);
+            if position == token_ids_position {
+                choice.token_ids = self.pending_token_ids.take();
+            }
             if Some(position) == envelope_position {
                 choice.delta.role = original.delta.role;
                 choice.delta.refusal = original.delta.refusal.clone();
@@ -3313,6 +3339,7 @@ impl ChoiceState {
                 || finish_reason.is_some())
         {
             let mut choice = empty_choice(index);
+            choice.token_ids = self.pending_token_ids.take();
             choice.delta.role = original.delta.role;
             choice.delta.refusal = original.delta.refusal.clone();
             choice.delta.reasoning_content = original.delta.reasoning_content.clone();
@@ -4280,6 +4307,17 @@ fn finish_unterminated_choices(
                 // Native completion evidence remains authoritative; backend-only calls
                 // use the family policy so default-on parsers retain their EOF contract.
                 let mut flushed = state.choices_for(&base, deltas, true, None);
+                // A choice whose trailing chunks were all swallowed reaches EOF with
+                // ids still buffered: `choices_for` drains them onto a choice it
+                // emits, and here it may emit none. They are generated tokens the
+                // client asked for, so give them a carrier instead of dropping them
+                // with the state.
+                if state.pending_token_ids.is_some() {
+                    if flushed.is_empty() {
+                        flushed.push(empty_choice(index));
+                    }
+                    carry_stranded_token_ids(state, &mut flushed[0]);
+                }
                 state.resolve_complete_parsed_tool_calls_at_eof();
                 if let Some(reason) = state.unterminated_finish_reason() {
                     if let Some(last_position) = flushed.len().checked_sub(1) {
@@ -4487,10 +4525,26 @@ fn attach_call_completion(
     }
 }
 
+/// Move ids a discarded [`ChoiceState`] still holds onto the chunk that follows.
+///
+/// `choices_for` drains the buffer onto a choice it emits, but a flush that emits
+/// none leaves it full, and an already-parsed terminal drops the state right
+/// after. The ids are a delta run for that choice, so they go in front of the
+/// next chunk's own rather than out with the state.
+fn carry_stranded_token_ids(state: &mut ChoiceState, choice: &mut ChatChoiceStream) {
+    let Some(mut stranded) = state.pending_token_ids.take() else {
+        return;
+    };
+    stranded.extend(choice.token_ids.take().into_iter().flatten());
+    choice.token_ids = Some(stranded);
+}
+
 /// Wrap one rewritten choice in a response built from `template`.
 ///
-/// Usage, nvext and metrics are cleared: they belong to the chunk that carried them,
-/// and repeating them on a synthesized chunk would double-count.
+/// Usage, nvext, metrics and the root prompt token ids are cleared: they belong to
+/// the chunk that carried them, and repeating them on a synthesized chunk would
+/// double-count. `prompt_token_ids` is emitted once per choice on the first chunk,
+/// so a synthetic terminal replaying it would deliver the prompt twice.
 fn response_with_choice(
     template: &NvCreateChatCompletionStreamResponse,
     choice: ChatChoiceStream,
@@ -4871,6 +4925,10 @@ where
                             }
                         }
                         record.remember_state(&state);
+                        // This detour discards the state too, so its buffered ids need
+                        // the same rescue the already-parsed-terminal detour below
+                        // gives them.
+                        carry_stranded_token_ids(&mut state, &mut original);
                     }
                     if let Some(state) = states.get(&original.index) {
                         record.remember_state(state);
@@ -4977,6 +5035,7 @@ where
                                 source_data.inner.usage = None;
                                 source_data.nvext = None;
                                 source_data.llm_metrics = None;
+                                source_data.prompt_token_ids = None;
                             }
                             record.deferred_qwen_xml_reasoning_responses.push_back(
                                 DeferredQwenXmlReasoningResponse {
@@ -5083,6 +5142,7 @@ where
                             }
                         }
                         record.remember_state(&state);
+                        carry_stranded_token_ids(&mut state, &mut original);
                     }
                     original.finish_reason = record.normalize_finish_reason(original.finish_reason);
                     if original.finish_reason.is_some() {
@@ -5148,6 +5208,7 @@ where
                             }
                         }
                         record.remember_state(&state);
+                        carry_stranded_token_ids(&mut state, &mut original);
                 }
 
                 let mut detected_prefill = prefill;
@@ -5440,6 +5501,10 @@ where
                 chat.inner.usage = None;
                 chat.nvext = None;
                 chat.llm_metrics = None;
+                // The deferred source response kept this chunk's metadata,
+                // including the root prompt ids; leaving them here too would
+                // hand the same choice its prompt twice.
+                chat.prompt_token_ids = None;
                 response.id = None;
                 response.event = None;
                 response.comment = None;
@@ -5453,7 +5518,11 @@ where
             // One upstream chunk can fan out into several. Usage, nvext and annotation
             // fields stay on the last child. Token metrics stay on one reasoning child
             // when present so the downstream reasoning-usage estimator preserves the
-            // source chunk's classification without counting it twice.
+            // source chunk's classification without counting it twice. The root
+            // `prompt_token_ids` stays on the FIRST child, because vLLM emits it on a
+            // choice's first chunk; cloning the whole envelope repeated it on every
+            // child, so a first chunk that split into reasoning plus content handed the
+            // same choice its prompt twice.
             let last = emitted.len().checked_sub(1);
             let llm_metrics_position = fanout_llm_metrics_position(&emitted);
             let mut deferred_qwen_responses = deferred_qwen_responses.into_iter().peekable();
@@ -5472,6 +5541,9 @@ where
                 };
                 let is_last = Some(position) == last;
                 let mut data = chat.clone();
+                if position != 0 {
+                    data.prompt_token_ids = None;
+                }
                 data.message_boundary = phase_boundaries.get(&position).cloned();
                 if !is_last {
                     data.tool_call_completion.clear();
@@ -5677,6 +5749,7 @@ pub(crate) mod tests {
     fn chunk(text: &str, finish: bool) -> Annotated<NvCreateChatCompletionStreamResponse> {
         #[allow(deprecated)]
         let response = NvCreateChatCompletionStreamResponse {
+            prompt_token_ids: None,
             message_boundary: None,
             inner: CreateChatCompletionStreamResponse {
                 id: "test".to_string(),
@@ -10107,6 +10180,157 @@ pub(crate) mod tests {
         );
     }
 
+    /// An already-parsed terminal discards the parser state for its choice. Ids
+    /// the state was still holding for a swallowed chunk have to move onto the
+    /// chunk that follows, or the client's id sequence silently loses a run.
+    #[tokio::test]
+    async fn swallowed_ids_survive_an_already_parsed_detour() {
+        let swallowed = {
+            // A partial native call: buffered, so this chunk emits no choice, and
+            // nothing else on it forces an empty carrier.
+            let mut value = chunk("<tool_call>\n<function=get_weather>\n", false);
+            let choice = &mut value.data.as_mut().unwrap().inner.choices[0];
+            choice.delta.role = None;
+            choice.token_ids = Some(vec![11, 12]);
+            value
+        };
+        let terminal = {
+            let mut value = chunk("", true);
+            let choice = &mut value.data.as_mut().unwrap().inner.choices[0];
+            choice.delta.role = None;
+            choice.delta.content = None;
+            choice.delta.reasoning_content = Some("parsed elsewhere".to_string());
+            choice.token_ids = Some(vec![13]);
+            value
+        };
+
+        let responses = apply_stream(
+            stream::iter([swallowed, terminal]),
+            Some(weather_tools()),
+            None,
+            false,
+            UnifiedParserStartingState::None,
+            QWEN3_UNIFIED_FAMILY,
+        )
+        .collect::<Vec<_>>()
+        .await;
+
+        let ids: Vec<_> = collect_choices(&responses)
+            .iter()
+            .filter_map(|choice| choice.token_ids.clone())
+            .flatten()
+            .collect();
+        assert_eq!(
+            ids,
+            vec![11, 12, 13],
+            "a discarded state must hand on the ids it was holding"
+        );
+    }
+
+    /// The same buffer, emptied by the other exit: a stream that just stops.
+    /// The last chunk is swallowed whole, so no choice carries its ids, and EOF
+    /// recovery has no text or tool output of its own to flush. Without a
+    /// carrier of its own the run is lost, and the client's ids end short of
+    /// the text it was shown.
+    #[tokio::test]
+    async fn swallowed_ids_survive_a_stream_that_ends_without_a_finish_chunk() {
+        let swallowed = {
+            // A reasoning terminator produces no content of its own, so this
+            // chunk emits no choice and leaves its ids buffered.
+            let mut value = chunk("</think>", false);
+            let choice = &mut value.data.as_mut().unwrap().inner.choices[0];
+            choice.delta.role = None;
+            choice.token_ids = Some(vec![21, 22]);
+            value
+        };
+
+        let responses = apply_stream(
+            stream::iter([swallowed]),
+            None,
+            None,
+            false,
+            UnifiedParserStartingState::Reasoning,
+            QWEN3_UNIFIED_FAMILY,
+        )
+        .collect::<Vec<_>>()
+        .await;
+
+        let ids: Vec<_> = collect_choices(&responses)
+            .iter()
+            .filter_map(|choice| choice.token_ids.clone())
+            .flatten()
+            .collect();
+        assert_eq!(
+            ids,
+            vec![21, 22],
+            "ids buffered at EOF must reach the client, not go out with the state"
+        );
+    }
+
+    /// The third exit from the same buffer. A buffered Kimi native call is
+    /// flushed early when an already-parsed chunk arrives carrying tool calls of
+    /// its own, and that detour discards the state as well.
+    #[tokio::test]
+    async fn swallowed_ids_survive_a_buffered_kimi_call_flushed_by_a_parsed_chunk() {
+        let buffering = {
+            // Opens a native call but never closes it, so it stays buffered and
+            // this chunk emits nothing.
+            let mut value = chunk(
+                concat!(
+                    "<|open|>tools<|sep|>",
+                    "<|open|>call tool=\"bash\" index=\"0\"<|sep|>",
+                    "<|open|>argument key=\"command\" type=\"string\"<|sep|>echo first",
+                ),
+                false,
+            );
+            let choice = &mut value.data.as_mut().unwrap().inner.choices[0];
+            choice.delta.role = None;
+            choice.token_ids = Some(vec![31, 32]);
+            value
+        };
+        let already_parsed = {
+            let mut value = chunk("", false);
+            let choice = &mut value.data.as_mut().unwrap().inner.choices[0];
+            choice.delta.role = None;
+            choice.delta.content = None;
+            choice.delta.tool_calls = Some(vec![ChatCompletionMessageToolCallChunk {
+                custom: None,
+                index: 0,
+                id: Some("upstream-call".to_string()),
+                r#type: Some(FunctionType::Function),
+                function: Some(FunctionCallStream {
+                    name: Some("upstream".to_string()),
+                    arguments: Some("{}".to_string()),
+                }),
+            }]);
+            choice.token_ids = Some(vec![33]);
+            value
+        };
+
+        let responses = apply_stream_with_kimi_native_tool_call_streaming(
+            stream::iter([buffering, already_parsed]),
+            None,
+            GuidedToolConstraint::None,
+            UnifiedParserStartingState::None,
+            KIMI_K3_UNIFIED_FAMILY,
+            true,
+            false,
+        )
+        .collect::<Vec<_>>()
+        .await;
+
+        let ids: Vec<_> = collect_choices(&responses)
+            .iter()
+            .filter_map(|choice| choice.token_ids.clone())
+            .flatten()
+            .collect();
+        assert_eq!(
+            ids,
+            vec![31, 32, 33],
+            "the Kimi flush detour must hand on the ids its state was holding"
+        );
+    }
+
     #[tokio::test]
     async fn resumed_raw_tool_call_gets_a_new_index_after_an_already_parsed_detour() {
         let first_partial = concat!(
@@ -10844,6 +11068,7 @@ pub(crate) mod tests {
             };
             #[allow(deprecated)]
             let response = NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "test".to_string(),
@@ -12443,6 +12668,7 @@ pub(crate) mod tests {
         ) -> Annotated<NvCreateChatCompletionStreamResponse> {
             #[allow(deprecated)]
             let response = NvCreateChatCompletionStreamResponse {
+                prompt_token_ids: None,
                 message_boundary: None,
                 inner: CreateChatCompletionStreamResponse {
                     id: "test".to_string(),
@@ -12805,6 +13031,7 @@ pub(crate) mod tests {
             pending_kimi_native_tool_calls: HashMap::new(),
             tool_emitted: false,
             failed: false,
+            pending_token_ids: None,
             parse_error: None,
             structured_json: None,
         };
