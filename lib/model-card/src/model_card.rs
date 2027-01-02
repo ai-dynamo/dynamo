@@ -1565,6 +1565,7 @@ impl ModelDeploymentCard {
                         TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
                     };
                     if config.structural_tag.is_some()
+                        || !config.exclude_tools_when_tool_choice_none
                         || config.tool_call_parser.is_some()
                         || config.reasoning_parser.is_some()
                     {
@@ -4571,6 +4572,8 @@ mod ownership_tests {
                 config.exclude_tools_when_tool_choice_none = false;
             });
             assert_eq!(enabled != keep_tools, separate);
+            let bare = checksum(|config| config.exclude_tools_when_tool_choice_none = false);
+            assert_eq!(disabled != bare, separate);
         }
     }
 
@@ -4583,6 +4586,7 @@ mod ownership_tests {
 
         for (input, model, parser, tags, separate) in [
             (ModelInput::Tokens, ModelType::Chat, None, true, true),
+            (ModelInput::Tokens, ModelType::Chat, None, false, true),
             (
                 ModelInput::Tokens,
                 ModelType::Chat,

@@ -407,10 +407,11 @@ the engine supports, drain the route first. Use separate namespaces to
 serve both configurations at the same time.
 
 The Rust frontend records the decoder's grammar timing for each request
-attempt. With a standalone router, it first learns the decoder ID from
-the routing metadata. If the frontend loses its configuration watch or
-has no timing for the selected decoder, it uses
-the configured parser. At the token limit, a literal reasoning marker in
+attempt. Discovery publishes each decoder's settings before admission.
+A standalone router can report the decoder ID in routing metadata. The
+report fills an empty record. It cannot replace an earlier record for a
+forwarding endpoint. If the frontend loses its configuration watch or
+has no timing for the recorded worker, it uses the configured parser. At the token limit, a literal reasoning marker in
 an unfinished JSON string can then split the answer. Check the finish
 reason and discard partial JSON.
 

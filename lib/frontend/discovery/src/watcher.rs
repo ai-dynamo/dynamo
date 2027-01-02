@@ -146,6 +146,16 @@ fn worker_set_key(
 
 /// Refresh committed capability records without changing controller admission.
 fn update_member_capabilities(worker_set: &WorkerSet, members: &[DesiredInstance]) {
+    // Commit and replace run before the controller admits new worker IDs.
+    // An independent endpoint watch can miss a newly selectable decoder.
+    if let Some(configs) = &worker_set.chat_configs {
+        configs.send_replace(
+            members
+                .iter()
+                .map(|member| (member.mcid.instance_id, member.card.runtime_config.clone()))
+                .collect(),
+        );
+    }
     worker_set.update_max_logprobs(members.iter().map(|member| &member.card));
     if let Some(admission) = &worker_set.image_edit_admission {
         admission.replace(members.iter().map(|member| {
@@ -712,16 +722,13 @@ impl ModelWatcher {
                 None
             };
 
-            let chat_runtime_configs = if tokenizer.is_some() && needs_local_chat_pipeline {
-                Some(chat_runtime_configs_or_unknown(
-                    self.manager
-                        .get_or_create_runtime_config_watcher(&endpoint)
-                        .await,
-                    card.name(),
-                ))
-            } else {
-                None
-            };
+            let chat_runtime_configs = (tokenizer.is_some()
+                && (needs_local_chat_pipeline || needs_systemone_preprocessor))
+                .then(|| {
+                    let (tx, rx) = watch::channel(HashMap::new());
+                    worker_set.chat_configs = Some(tx);
+                    rx
+                });
 
             // Routing is required whenever any pipeline (factory chat or local) will exist.
             // tokenizer.is_some() implies a local chat or completions pipeline will be built.
@@ -875,24 +882,14 @@ impl ModelWatcher {
             if needs_systemone_preprocessor {
                 worker_set.systemone_preprocessor = match tokenizer.clone() {
                     Some(tokenizer) => {
-                        let preprocessor = async {
-                            let runtime_configs = match chat_runtime_configs.clone() {
-                                Some(runtime_configs) => runtime_configs,
-                                None => chat_runtime_configs_or_unknown(
-                                    self.manager
-                                        .get_or_create_runtime_config_watcher(&endpoint)
-                                        .await,
-                                    card.name(),
-                                ),
-                            };
-                            worker_set_chat_preprocessor(
-                                card,
-                                tokenizer,
-                                &cancellation,
-                                runtime_configs,
-                            )
-                        }
-                        .await;
+                        let preprocessor = worker_set_chat_preprocessor(
+                            card,
+                            tokenizer,
+                            &cancellation,
+                            chat_runtime_configs
+                                .clone()
+                                .expect("System One chat configurations"),
+                        );
                         match preprocessor {
                             Ok(preprocessor) => Some(preprocessor),
                             Err(error) => {
@@ -1867,28 +1864,6 @@ pub(super) fn qwen_video_contract_digest(card: &ModelDeploymentCard) -> Option<S
     Some(blake3::hash(contracts.to_string().as_bytes()).to_string())
 }
 
-/// Keep response-grammar metadata optional without trusting a representative card.
-///
-/// A failed subscription returns a closed, empty watch, keeping this WorkerSet
-/// conservative until rebuilt. `None` would enable the static-card fast path.
-fn chat_runtime_configs_or_unknown(
-    result: anyhow::Result<RuntimeConfigWatch>,
-    model_name: &str,
-) -> RuntimeConfigWatch {
-    match result {
-        Ok(configs) => configs,
-        Err(error) => {
-            tracing::warn!(
-                model = model_name,
-                error = %format!("{error:#}"),
-                "Runtime configuration watch is unavailable; response parsing stays conservative for this WorkerSet"
-            );
-            let (_, configs) = tokio::sync::watch::channel(HashMap::new());
-            configs
-        }
-    }
-}
-
 fn worker_set_chat_preprocessor(
     card: &ModelDeploymentCard,
     tokenizer: dynamo_tokenizers::Tokenizer,
@@ -2112,6 +2087,29 @@ mod tests {
             _store: store,
             _template: template,
         }
+    }
+
+    #[tokio::test]
+    async fn decoder_timing_follows_admission_without_a_second_discovery_watch() {
+        let fixture = unavailable_chat_runtime_config_fixture(WorkerType::Aggregated).await;
+        let mut a = fixture.spec.representative.clone();
+        a.card.runtime_config.runtime_data.clear();
+        let mut b = fixture.spec.representative.clone();
+        b.mcid.instance_id = a.mcid.instance_id.wrapping_add(1);
+        let mut workers = WorkerSet::new("join".into(), "checksum".into(), a.card.clone());
+        let (tx, configs) = watch::channel(HashMap::new());
+        workers.chat_configs = Some(tx);
+        update_member_capabilities(&workers, std::slice::from_ref(&a));
+        assert!(!configs.borrow().contains_key(&b.mcid.instance_id));
+        update_member_capabilities(&workers, &[a.clone(), b.clone()]);
+        let worker = b.mcid.instance_id;
+        let dispatched = configs.borrow()[&worker].runtime_data.clone();
+        assert!(!dispatched.is_empty());
+        update_member_capabilities(&workers, std::slice::from_ref(&a));
+        assert!(!configs.borrow().contains_key(&worker));
+        b.card.runtime_config.runtime_data.clear();
+        update_member_capabilities(&workers, &[a, b]);
+        assert_ne!(configs.borrow()[&worker].runtime_data, dispatched);
     }
 
     fn canonical_worker_request(model: &str, input: &str) -> DecisionWorkerRequest {
