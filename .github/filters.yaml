@@ -76,6 +76,8 @@ api_docs:
   - 'docs/fern/docs.yml'
   - 'docs/fern/pages/reference/kubernetes-api/full-api-reference.mdx'
   - 'docs/fern/pages/reference/kubernetes-api/additional-resources/api-reference-k8s.md'
+  - 'docs/fern/pages/reference/environment-variables.mdx'
+  - 'lib/env-names/src/lib.rs'
   - 'deploy/operator/docs/footer.md'
   - 'lib/bindings/python/src/**'
   - 'components/src/dynamo/**'
