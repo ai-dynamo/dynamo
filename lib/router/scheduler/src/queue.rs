@@ -250,13 +250,31 @@ struct QueueEligibility {
 }
 
 impl QueueEligibility {
+    /// The available workers, narrowed by the request's eligibility refresh when it has one.
+    fn available_workers(
+        &self,
+        refresh: Option<&crate::types::RequestEligibilityRefresh>,
+    ) -> Option<Arc<WorkerIdSet>> {
+        match (refresh, self.available.as_ref()) {
+            (None, provider) => provider.and_then(|ids| ids.get()),
+            (Some(refresh), Some(provider)) => provider.refreshed(refresh),
+            (Some(refresh), None) => crate::types::narrow_available_workers(None, refresh),
+        }
+    }
+
+    fn overloaded_workers(&self) -> Option<Arc<HashSet<WorkerId>>> {
+        self.overloaded.as_ref().and_then(|provider| provider())
+    }
+
     /// `affinity_target` is the one `request` selects under: its own, or for a queued head
-    /// the dispatch gate's.
+    /// the dispatch gate's. `exclusive` narrows eligibility to it while it is eligible: the
+    /// selector's own setting, or for a dispatch check a target the gate named.
     #[allow(clippy::too_many_arguments)]
     fn with_refresh<C: WorkerConfigLike, R>(
         &self,
         request: &SchedulingRequest,
         affinity_target: Option<WorkerAffinityTarget>,
+        exclusive: bool,
         workers: &watch::Receiver<HashMap<WorkerId, C>>,
         full_ranks: &FullRankCounts,
         selection: bool,
@@ -269,14 +287,10 @@ impl QueueEligibility {
             Option<&Arc<HashSet<WorkerId>>>,
         ) -> R,
     ) -> R {
-        let available = match (refresh, self.available.as_ref()) {
-            (None, provider) => provider.and_then(|ids| ids.get()),
-            (Some(refresh), Some(provider)) => provider.refreshed(refresh),
-            (Some(refresh), None) => crate::types::narrow_available_workers(None, refresh),
-        };
-        let exclusive = self.exclusive && affinity_target.is_some();
-        let overloaded = if selection || exclusive {
-            self.overloaded.as_ref().and_then(|provider| provider())
+        let available = self.available_workers(refresh);
+        let narrows = exclusive && affinity_target.is_some();
+        let overloaded = if selection || narrows {
+            self.overloaded_workers()
         } else {
             None
         };
@@ -287,10 +301,10 @@ impl QueueEligibility {
         let mut eligibility = request
             .eligibility_with_overloaded(overloaded.as_deref())
             .with_available_workers(available.as_deref());
-        if selection || exclusive {
+        if selection || narrows {
             eligibility = eligibility.with_full_worker_ranks(full_ranks);
         }
-        if self.exclusive
+        if exclusive
             && let Some(target) = affinity_target
             && eligibility.affinity_target_is_eligible(&workers, target)
         {
@@ -1072,6 +1086,7 @@ impl<
         self.eligibility.with_refresh(
             request,
             request.affinity_target,
+            self.eligibility.exclusive,
             &self.workers_with_configs,
             &full_ranks,
             false,
@@ -3444,6 +3459,82 @@ mod tests {
         }
     }
 
+    /// Names `self.0` for every head and records which of workers 0 and 1 the head may use,
+    /// whether the host refuses worker 1 for load, and whether the head is restricted.
+    struct EligibilityGate(
+        WorkerWithDpRank,
+        parking_lot::Mutex<Vec<(bool, bool, bool, bool)>>,
+    );
+
+    impl DispatchGate for EligibilityGate {
+        fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision {
+            self.1.lock().push((
+                head.is_eligible(WorkerWithDpRank::new(0, 0)),
+                head.is_eligible(WorkerWithDpRank::new(1, 0)),
+                head.is_overloaded(WorkerWithDpRank::new(1, 0)),
+                head.is_restricted(),
+            ));
+            DispatchDecision::go(Some(self.0))
+        }
+    }
+
+    #[tokio::test]
+    async fn gate_target_is_judged_alone_on_the_ranks_the_head_may_use() {
+        let b = WorkerWithDpRank::new(1, 0);
+        // A non-exclusive least-loaded selector, without class queueing.
+        let prepared_queue = make_prepared_queue();
+        let gate = Arc::new(EligibilityGate(b, Default::default()));
+        assert!(
+            prepared_queue
+                .queue
+                .install_dispatch_gate(Arc::clone(&gate) as Arc<dyn DispatchGate>)
+                .is_some()
+        );
+
+        // The gate sees the head's allow-list.
+        let (mut request, rx) = make_request("allowed", 16);
+        request.allowed_worker_ids = Some(HashSet::from([1]));
+        prepared_queue.queue.enqueue(request).await;
+        assert_eq!(rx.await.unwrap().unwrap().response.best_worker, b);
+        assert_eq!(gate.1.lock().last(), Some(&(false, true, false, true)));
+
+        // Hard routing constraints alone restrict the head.
+        prepared_queue.cfg_tx.send_modify(|configs| {
+            configs.get_mut(&1).unwrap().taints = HashSet::from(["t".to_string()]);
+        });
+        let (mut request, rx) = make_request("tainted", 16);
+        request.routing_constraints.required_taints = HashSet::from(["t".to_string()]);
+        prepared_queue.queue.enqueue(request).await;
+        assert_eq!(rx.await.unwrap().unwrap().response.best_worker, b);
+        assert_eq!(gate.1.lock().last(), Some(&(false, true, false, true)));
+
+        // A pin restricts the head to the pinned rank.
+        let (mut request, rx) = make_request("pinned", 16);
+        request.pinned_worker = Some(b);
+        prepared_queue.queue.enqueue(request).await;
+        assert_eq!(rx.await.unwrap().unwrap().response.best_worker, b);
+        assert_eq!(gate.1.lock().last(), Some(&(false, true, false, true)));
+
+        // A head without limits of its own is restricted while a configured worker is unavailable.
+        *prepared_queue.available.lock().unwrap() = Some(Arc::new(HashSet::from([1])));
+        let (request, rx) = make_request("narrowed", 16);
+        prepared_queue.queue.enqueue(request).await;
+        assert_eq!(rx.await.unwrap().unwrap().response.best_worker, b);
+        assert_eq!(gate.1.lock().last(), Some(&(false, true, false, true)));
+        *prepared_queue.available.lock().unwrap() = None;
+
+        // The gate's overloaded target makes the head wait rather than go to unchecked worker 0.
+        *prepared_queue.overloaded.lock().unwrap() = Some(Arc::new(HashSet::from([1])));
+        let (request, mut rx) = make_request("waits", 16);
+        prepared_queue.queue.enqueue(request).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert_eq!(prepared_queue.queue.pending_count(), 1);
+        assert_eq!(gate.1.lock().last(), Some(&(true, true, true, false)));
+    }
+
     /// A gate that holds every head without a deadline and counts how often it is asked.
     struct CountingHoldGate {
         checks: AtomicUsize,
@@ -3511,6 +3602,8 @@ mod tests {
             fn prepare(
                 &self,
                 _is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
+                _is_eligible: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
+                _is_overloaded: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
                 can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
             ) {
                 let fits = self.open.load(Ordering::Relaxed)
@@ -3572,6 +3665,8 @@ mod tests {
             fn prepare(
                 &self,
                 is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
+                _is_eligible: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
+                _is_overloaded: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
                 _can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
             ) {
                 let lane = LaneKey::new("session");

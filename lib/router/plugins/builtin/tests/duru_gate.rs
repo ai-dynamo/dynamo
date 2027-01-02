@@ -479,6 +479,58 @@ async fn duru_selector_follows_the_gate_target_when_allowed() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn ledger_room_is_checked_on_a_worker_the_allow_list_permits() {
+    for alpha in [" null", " 1.0"] {
+        let (scheduler, cancel, _configs) = scheduler_with_duru_workers(
+            2,
+            10,
+            &format!("\n    alpha:{alpha}\n    thunderagent:\n      buffer_per_program: 0"),
+        );
+        let mut harness = Harness {
+            scheduler,
+            lifecycles: HashMap::new(),
+        };
+        let full = WorkerWithDpRank::new(1, 0);
+        // Worker 1 keeps 140 of its 640 tokens free. Worker 0 is empty.
+        let mut blocker = harness
+            .submit(ScheduleRequest {
+                pinned_worker: Some(full),
+                ..turn("blocker", "blocker", None, 500, false)
+            })
+            .await;
+        assert_eq!(poll_once(&mut blocker), Poll::Ready(Some(full)));
+
+        // Only worker 0 has room for 400 tokens, but this turn may run only on worker 1.
+        let mut restricted = harness
+            .submit(ScheduleRequest {
+                allowed_worker_ids: Some([1].into()),
+                ..turn("restricted", "restricted", None, 400, false)
+            })
+            .await;
+        assert!(poll_once(&mut restricted).is_pending());
+
+        // A turn allowed on worker 0 goes there.
+        let mut allowed = harness
+            .submit(ScheduleRequest {
+                allowed_worker_ids: Some([0].into()),
+                ..turn("allowed", "allowed", None, 400, false)
+            })
+            .await;
+        assert_eq!(poll_once(&mut allowed), Poll::Ready(Some(worker())));
+
+        let forced = tokio::time::timeout(Duration::from_secs(5), &mut restricted).await;
+        if alpha == " null" {
+            // Without the alpha exception, nothing admits the turn past the ledger.
+            assert!(forced.is_err());
+        } else {
+            // The alpha exception still admits the underserved turn, on the worker it may use.
+            assert_eq!(forced.unwrap().unwrap().response.best_worker, full);
+        }
+        cancel.cancel();
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn default_alpha_wakes_continuations_pinned_to_each_others_workers() {
     let (scheduler, cancel, _configs) = scheduler_with_duru_workers(2, 10, " {}");
     let mut harness = Harness {

@@ -36,21 +36,33 @@ const CAPACITY_SNAPSHOT_TTL: Duration = Duration::from_millis(100);
 pub(crate) fn capacity_provider(
     context: RequestClassifierContext,
 ) -> Arc<dyn WorkerCapacityProvider> {
-    Arc::new(move || {
-        // The host changes the block size when it rebuilds the worker pool.
-        let block_size = u64::from(context.block_size());
-        let workers = context.workers();
-        let live_workers = workers.iter().map(|worker| worker.worker());
-        let capacities = workers.iter().filter_map(|worker| {
-            let total_kv_blocks = worker.total_kv_blocks()?;
-            let capacity = total_kv_blocks.saturating_mul(block_size);
-            Some((
-                worker.worker(),
-                usize::try_from(capacity).unwrap_or(usize::MAX),
-            ))
-        });
-        Arc::new(WorkerCapacitySnapshot::new(capacities).with_live_workers(live_workers))
-    })
+    struct ContextCapacityProvider(RequestClassifierContext);
+    impl WorkerCapacityProvider for ContextCapacityProvider {
+        fn snapshot(&self) -> Arc<WorkerCapacitySnapshot> {
+            let context = &self.0;
+            // The host changes the block size when it rebuilds the worker pool.
+            let block_size = u64::from(context.block_size());
+            let workers = context.workers();
+            let live_workers = workers.iter().map(|worker| worker.worker());
+            let capacities = workers.iter().filter_map(|worker| {
+                let total_kv_blocks = worker.total_kv_blocks()?;
+                let capacity = total_kv_blocks.saturating_mul(block_size);
+                Some((
+                    worker.worker(),
+                    usize::try_from(capacity).unwrap_or(usize::MAX),
+                ))
+            });
+            Arc::new(
+                WorkerCapacitySnapshot::new(capacities)
+                    .with_live_workers(live_workers)
+                    .with_decode_pool(context.decode_pool()),
+            )
+        }
+        fn on_change(&self, recheck: DispatchRecheck) {
+            self.0.on_decode_pool_change(recheck);
+        }
+    }
+    Arc::new(ContextCapacityProvider(context))
 }
 
 fn classifier_provider(
@@ -91,17 +103,31 @@ pub(crate) enum ThunderAgentError {
     RequestLimitExceeded { limit: usize },
 }
 
+type CachedCapacitySnapshot = Option<(Instant, Arc<WorkerCapacitySnapshot>)>;
+
 pub(crate) struct WorkerCapacityCache {
     provider: Arc<dyn WorkerCapacityProvider>,
-    cached: Mutex<Option<(Instant, Arc<WorkerCapacitySnapshot>)>>,
+    // The host keeps only a weak reference through its capacity-change callback.
+    cached: Arc<Mutex<CachedCapacitySnapshot>>,
 }
 
 impl WorkerCapacityCache {
     pub(crate) fn new(provider: Arc<dyn WorkerCapacityProvider>) -> Self {
         Self {
             provider,
-            cached: Mutex::new(None),
+            cached: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(crate) fn watch_changes(&self, recheck: DispatchRecheck) {
+        let cached = Arc::downgrade(&self.cached);
+        self.provider
+            .on_change(DispatchRecheck::new(Arc::new(move || {
+                if let Some(cached) = cached.upgrade() {
+                    *cached.lock() = None;
+                    recheck.notify();
+                }
+            })));
     }
 
     pub(crate) fn snapshot(&self) -> Arc<WorkerCapacitySnapshot> {
@@ -259,7 +285,7 @@ impl DispatchGate for ThunderAgentGate {
         self.inner
             .state
             .lock()
-            .check(request_id, &capacities, Instant::now())
+            .check(request_id, &capacities, Instant::now(), head)
     }
 
     fn dispatched(&self, head: &DispatchHead<'_>, target: Option<WorkerWithDpRank>) {
@@ -279,7 +305,9 @@ impl DispatchGate for ThunderAgentGate {
     }
 
     fn attach(&self, recheck: DispatchRecheck) {
-        let _ = self.inner.recheck.set(recheck);
+        if self.inner.recheck.set(recheck.clone()).is_ok() {
+            self.inner.capacity_cache.watch_changes(recheck);
+        }
     }
 }
 
@@ -366,6 +394,46 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &cache.snapshot()));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn decode_pool_growth_wakes_a_held_head_and_bypasses_the_snapshot_cache() {
+        struct Provider {
+            tokens: AtomicUsize,
+            recheck: OnceLock<DispatchRecheck>,
+        }
+        impl WorkerCapacityProvider for Provider {
+            fn snapshot(&self) -> Arc<WorkerCapacitySnapshot> {
+                Arc::new(
+                    WorkerCapacitySnapshot::new([(WorkerWithDpRank::new(1, 0), 1000)])
+                        .with_decode_pool(Some(DecodePoolCapacity::new(
+                            1,
+                            self.tokens.load(Ordering::Relaxed) as u64,
+                        ))),
+                )
+            }
+            fn on_change(&self, recheck: DispatchRecheck) {
+                self.recheck.set(recheck).unwrap();
+            }
+        }
+        let provider = Arc::new(Provider {
+            tokens: AtomicUsize::new(200),
+            recheck: OnceLock::new(),
+        });
+        let mut classifier = ThunderAgentClassifier::new(config(), provider.clone()).unwrap();
+        classify(&mut classifier, session_request("r", "s", 400)).unwrap();
+        let gate = classifier.dispatch_gate().unwrap();
+        let wakes = attach_counter(gate.as_ref());
+        let session = SessionContext::new("s".into(), None, None, None);
+        let head = head("r", &session, 400);
+        assert!(matches!(gate.check(&head), DispatchDecision::Hold { .. }));
+        provider.tokens.store(700, Ordering::Relaxed);
+        provider.recheck.get().unwrap().notify();
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            gate.check(&head),
+            DispatchDecision::go(Some(WorkerWithDpRank::new(1, 0)))
+        );
+    }
+
     #[test]
     fn derives_capacity_and_liveness_from_the_host_context() {
         let context = RequestClassifierContext::new(16, move || {
@@ -381,6 +449,17 @@ mod tests {
         assert_eq!(snapshot.capacity(WorkerWithDpRank::new(1, 0)), Some(160));
         assert!(snapshot.is_live(WorkerWithDpRank::new(2, 0)));
         assert!(!snapshot.is_live(WorkerWithDpRank::new(3, 0)));
+        assert_eq!(snapshot.decode_pool(), None);
+
+        // A prefill hop also reports the decode pool its requests go on to.
+        let decode_pool = DecodePoolCapacity::new(3, 9_000);
+        let context = dynamo_kv_router::plugins::testing::prefill_request_classifier_context(
+            Arc::new(std::sync::atomic::AtomicU32::new(16)),
+            Vec::new,
+            move || Some(decode_pool),
+        );
+        let snapshot = capacity_provider(context).snapshot();
+        assert_eq!(snapshot.decode_pool(), Some(decode_pool));
     }
 
     #[test]

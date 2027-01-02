@@ -7,7 +7,7 @@ mod inputs;
 mod progress;
 mod runtime;
 
-pub use inputs::RequestClassifierContext;
+pub use inputs::{DecodePoolCapacity, RequestClassifierContext};
 pub use progress::{RequestProgress, RequestProgressUpdater};
 pub use runtime::{ClassificationError, RequestClassifierRuntime, RequestLifecycle};
 
@@ -395,12 +395,26 @@ pub trait RequestClassifier: Send + 'static {
 
 /// One queue head the dispatch gate is asked about. Experimental, with [`DispatchGate`]; read
 /// it through its accessors, which may grow.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 #[non_exhaustive]
 pub struct DispatchHead<'a> {
     info: RequestInfo<'a>,
     policy_class: &'a str,
     queued_at: Instant,
+    eligible: Option<&'a (dyn Fn(WorkerWithDpRank) -> bool + 'a)>,
+    overloaded: Option<&'a (dyn Fn(WorkerWithDpRank) -> bool + 'a)>,
+    restricted: bool,
+}
+
+impl std::fmt::Debug for DispatchHead<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DispatchHead")
+            .field("info", &self.info)
+            .field("policy_class", &self.policy_class)
+            .field("queued_at", &self.queued_at)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> DispatchHead<'a> {
@@ -426,6 +440,28 @@ impl<'a> DispatchHead<'a> {
             ),
             policy_class,
             queued_at,
+            eligible: None,
+            overloaded: None,
+            restricted: false,
+        }
+    }
+
+    /// The same head, eligible only on the ranks `is_eligible` accepts, and refused for load
+    /// on the ranks `is_overloaded` accepts. The router sets both from the request's
+    /// pin, allow-list, routing constraints, the available workers and the host's load view; a
+    /// plugin's tests set them to stand in for those. `restricted` is
+    /// [`Self::is_restricted`].
+    pub fn with_eligibility(
+        self,
+        is_eligible: &'a (dyn Fn(WorkerWithDpRank) -> bool + 'a),
+        is_overloaded: &'a (dyn Fn(WorkerWithDpRank) -> bool + 'a),
+        restricted: bool,
+    ) -> Self {
+        Self {
+            eligible: Some(is_eligible),
+            overloaded: Some(is_overloaded),
+            restricted,
+            ..self
         }
     }
 
@@ -438,6 +474,9 @@ impl<'a> DispatchHead<'a> {
             info,
             policy_class,
             queued_at,
+            eligible: None,
+            overloaded: None,
+            restricted: false,
         }
     }
 
@@ -457,6 +496,33 @@ impl<'a> DispatchHead<'a> {
     /// When the head entered the router queue, after classification.
     pub fn queued_at(&self) -> Instant {
         self.queued_at
+    }
+
+    /// Whether worker selection may place this head on `worker`: its pin, allow-list, routing
+    /// constraints and the available workers permit the rank, which has a configuration. A
+    /// rank's load does not count; the router's own capacity check judges that after a `Go`.
+    /// A `Go` target the head may not use is not dispatched.
+    pub fn is_eligible(&self, worker: WorkerWithDpRank) -> bool {
+        self.eligible.is_none_or(|is_eligible| is_eligible(worker))
+    }
+
+    /// Whether the head may use fewer ranks than the configured workers offer: the request
+    /// has a pinned worker, an allow-list, hard routing constraints or an available set
+    /// narrowed for it, or the router's available workers leave out a configured worker. When
+    /// false, [`Self::is_eligible`] accepts every configured rank, so a gate may answer a
+    /// question about the whole pool without asking it rank by rank.
+    pub fn is_restricted(&self) -> bool {
+        self.restricted
+    }
+
+    /// Whether the router refuses `worker` as this head's `Go` target for load right now: the
+    /// worker is overloaded or past the reject thresholds. The head then waits for that rank.
+    /// A gate that dispatches without a room check, such as a forced dispatch, should name a
+    /// rank that is not refused when the head has one. Meaningful only for a rank
+    /// [`Self::is_eligible`] accepts.
+    pub fn is_overloaded(&self, worker: WorkerWithDpRank) -> bool {
+        self.overloaded
+            .is_some_and(|is_overloaded| is_overloaded(worker))
     }
 }
 
@@ -541,9 +607,16 @@ pub trait DispatchGate: Send + Sync + 'static {
     /// orders each lane, so only its head can dispatch; a request behind it waits even when it
     /// would fit. Ask it before letting a queued request shape a decision, such as holding
     /// room for it. The answer can change between passes, so do not cache it.
+    ///
+    /// `is_eligible(key, request_id, worker)` answers [`DispatchHead::is_eligible`] for the
+    /// lane head `request_id`, and is `false` for a request that does not head that lane.
+    /// The host does not accept a target the head may not use. `is_overloaded(key,
+    /// request_id, worker)` answers [`DispatchHead::is_overloaded`] the same way.
     fn prepare(
         &self,
         _is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
+        _is_eligible: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
+        _is_overloaded: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
         _can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
     ) {
     }

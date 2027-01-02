@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use dynamo_kv_router::plugins::request_classifier::DecodePoolCapacity;
 use dynamo_kv_router::plugins::*;
 
 /// Cached per-worker program-retention capacity derived from model deployment cards.
@@ -15,6 +16,8 @@ pub struct WorkerCapacitySnapshot {
     id: u64,
     capacities: HashMap<WorkerWithDpRank, usize>,
     live_workers: Option<HashSet<WorkerWithDpRank>>,
+    /// The decode pool behind a disaggregated prefill hop, when it is known.
+    decode_pool: Option<DecodePoolCapacity>,
 }
 
 impl WorkerCapacitySnapshot {
@@ -27,6 +30,7 @@ impl WorkerCapacitySnapshot {
             id: NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
             capacities: capacities.into_iter().collect(),
             live_workers: None,
+            decode_pool: None,
         }
     }
 
@@ -37,6 +41,17 @@ impl WorkerCapacitySnapshot {
     ) -> Self {
         self.live_workers = Some(workers.into_iter().collect());
         self
+    }
+
+    /// Attach the decode pool a prefill hop's requests go on to, so admission and fairness
+    /// account for the decode work each request also takes.
+    pub fn with_decode_pool(mut self, decode_pool: Option<DecodePoolCapacity>) -> Self {
+        self.decode_pool = decode_pool;
+        self
+    }
+
+    pub(crate) fn decode_pool(&self) -> Option<DecodePoolCapacity> {
+        self.decode_pool
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -87,6 +102,9 @@ impl Default for WorkerCapacitySnapshot {
 /// Supplies a non-blocking cached MDC capacity and discovery snapshot.
 pub trait WorkerCapacityProvider: Send + Sync + 'static {
     fn snapshot(&self) -> Arc<WorkerCapacitySnapshot>;
+
+    /// Subscribe to changes that require a fresh snapshot and a gate recheck.
+    fn on_change(&self, _recheck: super::DispatchRecheck) {}
 }
 
 impl<F> WorkerCapacityProvider for F

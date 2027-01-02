@@ -26,6 +26,9 @@ struct SessionEntry {
 
 /// Plugin-local record of KV block hashes materialized by each session's own prior turns.
 pub struct SessionBlockHistory {
+    max_tokens_per_session: usize,
+    /// The KV block size every recorded hash was chunked at.
+    block_size: usize,
     max_blocks_per_session: usize,
     sessions: HashMap<String, SessionEntry>,
     idle: BTreeSet<(Instant, String)>,
@@ -35,10 +38,38 @@ pub struct SessionBlockHistory {
 impl SessionBlockHistory {
     pub fn new(max_tokens_per_session: usize, block_size: usize) -> Self {
         Self {
+            max_tokens_per_session,
+            block_size,
             max_blocks_per_session: max_tokens_per_session.checked_div(block_size).unwrap_or(0),
             sessions: HashMap::new(),
             idle: BTreeSet::new(),
             last_blocks_version: 0,
+        }
+    }
+
+    pub fn block_size(&self) -> usize {
+        self.block_size
+    }
+
+    /// Start recording at `block_size`. Blocks recorded at another size describe caches of a
+    /// worker pool that is gone and can never match a prompt chunked at the new size, so
+    /// every session forgets them, and its version changes so cached credit is recomputed.
+    /// Sessions, their roots and their active turns are kept.
+    pub fn reset_block_size(&mut self, block_size: usize) {
+        if block_size == self.block_size {
+            return;
+        }
+        self.block_size = block_size;
+        self.max_blocks_per_session = self
+            .max_tokens_per_session
+            .checked_div(block_size)
+            .unwrap_or(0);
+        for entry in self.sessions.values_mut() {
+            if !entry.blocks.is_empty() {
+                entry.blocks = HashSet::new();
+                self.last_blocks_version += 1;
+                entry.blocks_version = self.last_blocks_version;
+            }
         }
     }
 
@@ -290,7 +321,20 @@ mod tests {
         assert_eq!(history.blocks_version("t"), 0);
         history.begin_turn("t", &[7], 16, 16, later);
         history.finish_turn("t", &[7], &[], true, false, later);
-        assert!(history.blocks_version("t") > before_prune);
+        let recorded_again = history.blocks_version("t");
+        assert!(recorded_again > before_prune);
+
+        // A new block size forgets the blocks, which changes the version, and budgets the
+        // history in blocks of the new size. The same size changes nothing.
+        history.reset_block_size(16);
+        assert_eq!(history.blocks_version("t"), recorded_again);
+        history.reset_block_size(32);
+        assert_ne!(history.blocks_version("t"), recorded_again);
+        assert!(history.sessions["t"].blocks.is_empty());
+        assert_eq!(history.cached_tokens("t", &[7], 32, 32), 0);
+        history.begin_turn("t", &[8, 9], 64, 32, later);
+        history.finish_turn("t", &[8, 9], &[], true, false, later);
+        assert_eq!(history.cached_tokens("t", &[8, 9], 65, 32), 32);
     }
 
     #[test]

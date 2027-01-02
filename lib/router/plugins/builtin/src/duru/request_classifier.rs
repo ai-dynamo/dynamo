@@ -22,7 +22,7 @@ use thiserror::Error;
 use tokio::time::Instant;
 
 use crate::thunderagent::request_classifier::scheduler::{
-    AdmissionOptions, RequestRegistration, ResumePolicy, State as ThunderAgentState,
+    AdmissionOptions, HeadRanks, RequestRegistration, ResumePolicy, State as ThunderAgentState,
 };
 use crate::thunderagent::request_classifier::{
     WorkerCapacityCache, WorkerCapacityProvider, WorkerCapacitySnapshot, capacity_provider,
@@ -44,6 +44,8 @@ enum DuruClassifierError {
 #[derive(Debug)]
 struct RequestMeta {
     root_id: String,
+    /// The KV block size the turn's hashes were chunked at, read once when it was classified.
+    block_size: usize,
     prompt_tokens: usize,
     routing_tokens: usize,
     prompt_hashes: Vec<u64>,
@@ -58,19 +60,20 @@ struct RequestMeta {
 impl RequestMeta {
     /// Tokens of this prompt the session's own history covers. Walking the prompt's blocks
     /// costs one lookup per block, so the answer is kept until the session's history changes.
-    fn prefix_credit(
-        &self,
-        session: &str,
-        history: &SessionBlockHistory,
-        block_size: usize,
-    ) -> usize {
+    fn prefix_credit(&self, session: &str, history: &SessionBlockHistory) -> usize {
+        if self.block_size != history.block_size() {
+            // Classified before the worker pool changed block size: its hashes match nothing,
+            // and the first output is priced from the credit kept here.
+            self.standalone_cached_tokens.set(0);
+            return 0;
+        }
         let version = history.blocks_version(session);
         if version != self.credit_version.get() {
             self.standalone_cached_tokens.set(history.cached_tokens(
                 session,
                 &self.prompt_hashes,
                 self.prompt_tokens,
-                block_size,
+                self.block_size,
             ));
             self.credit_version.set(version);
         }
@@ -141,11 +144,11 @@ impl DuruInnerState {
         self.winner = None;
     }
 
-    fn refresh_cache_credit(&self, request_id: &str, block_size: usize) {
+    fn refresh_cache_credit(&self, request_id: &str) {
         if let Some(request) = self.ta.requests.get(request_id) {
             request
                 .meta
-                .prefix_credit(&request.session_id, &self.history, block_size);
+                .prefix_credit(&request.session_id, &self.history);
         }
     }
 
@@ -161,10 +164,9 @@ impl DuruInnerState {
         let Some(request) = self.ta.requests.get(id) else {
             return (None, None);
         };
-        let cached =
-            request
-                .meta
-                .prefix_credit(&request.session_id, &self.history, shared.block_size);
+        let cached = request
+            .meta
+            .prefix_credit(&request.session_id, &self.history);
         let meta = &request.meta;
         if self.ta.in_flight_requests().len() > 0
             && !settled
@@ -221,7 +223,9 @@ impl DuruInnerState {
 struct SharedState {
     config: DuruConfig,
     cost_model: CostModel,
-    block_size: usize,
+    /// The host's current KV block size. A host that keeps the classifier while it rebuilds
+    /// the worker pool changes it, so each turn reads it when it is classified.
+    block_size: Box<dyn Fn() -> usize + Send + Sync>,
     hash_builder: RandomState,
     state: Mutex<DuruInnerState>,
     capacity_cache: WorkerCapacityCache,
@@ -232,14 +236,14 @@ impl SharedState {
     fn new(
         mut config: DuruConfig,
         cost_model: CostModel,
-        block_size: usize,
+        block_size: Box<dyn Fn() -> usize + Send + Sync>,
         capacity_provider: Arc<dyn WorkerCapacityProvider>,
     ) -> Self {
         if let Some(header) = &mut config.root_header {
             header.make_ascii_lowercase();
         }
         let initial_capacity = config.capacity_override.unwrap_or(1.0);
-        let history = SessionBlockHistory::new(config.max_history_tokens_per_session, block_size);
+        let history = SessionBlockHistory::new(config.max_history_tokens_per_session, block_size());
         let ta = ThunderAgentState::new(config.thunderagent.clone(), ResumePolicy::Ranked);
         Self {
             config,
@@ -268,17 +272,23 @@ impl SharedState {
         }
     }
 
-    fn block_hashes(&self, tokens: &[u32], prefix: &[u64], progress: &RequestProgress) -> Vec<u64> {
+    fn block_hashes(
+        &self,
+        tokens: &[u32],
+        prefix: &[u64],
+        progress: &RequestProgress,
+        block_size: usize,
+    ) -> Vec<u64> {
         let Some(limit) = self
             .config
             .max_history_tokens_per_session
-            .checked_div(self.block_size)
+            .checked_div(block_size)
         else {
             return Vec::new();
         };
         let mut parent = prefix.last().copied();
         tokens
-            .chunks_exact(self.block_size)
+            .chunks_exact(block_size)
             .take(limit.saturating_sub(prefix.len()))
             .enumerate()
             .map(|(index, block)| {
@@ -298,22 +308,24 @@ impl SharedState {
         let Some(prompt) = Self::reusable_prompt(progress, meta.routing_tokens) else {
             return Vec::new();
         };
-        let covered = meta.prompt_hashes.len() * self.block_size;
-        if self.block_size == 0
-            || self.config.max_history_tokens_per_session - covered < self.block_size
-        {
+        let block_size = meta.block_size;
+        let covered = meta.prompt_hashes.len() * block_size;
+        if block_size == 0 || self.config.max_history_tokens_per_session - covered < block_size {
             return Vec::new();
         }
         // Take one snapshot after retry reconciliation. Output may finish the prompt's last block.
         let mut output = progress.output_tokens();
         output.splice(..0, prompt[covered..].iter().copied());
-        self.block_hashes(&output, &meta.prompt_hashes, progress)
+        self.block_hashes(&output, &meta.prompt_hashes, progress, block_size)
     }
 
+    /// Workers that serve the work `W` charges. On a prefill hop `W` includes the decode steps,
+    /// so the decode pool counts as well.
     fn capacity(&self, snapshot: &WorkerCapacitySnapshot) -> f64 {
-        self.config
-            .capacity_override
-            .unwrap_or_else(|| snapshot.live_worker_count().max(1) as f64)
+        self.config.capacity_override.unwrap_or_else(|| {
+            let decode_workers = snapshot.decode_pool().map_or(0, |pool| pool.live_workers());
+            (snapshot.live_worker_count() + decode_workers).max(1) as f64
+        })
     }
 
     fn notify_recheck(&self) {
@@ -340,10 +352,40 @@ pub struct DuruClassifier {
 }
 
 impl DuruClassifier {
-    pub fn with_capacity_provider(
+    #[cfg(test)]
+    fn with_capacity_provider(
         config: DuruConfig,
         cost_model: CostModel,
         block_size: usize,
+        capacity_provider: Arc<dyn WorkerCapacityProvider>,
+    ) -> Self {
+        Self::with_block_size(
+            config,
+            cost_model,
+            Box::new(move || block_size),
+            capacity_provider,
+        )
+    }
+
+    /// A classifier over the host's context, reading its block size as each turn is classified.
+    fn from_context(
+        config: DuruConfig,
+        cost_model: CostModel,
+        context: RequestClassifierContext,
+    ) -> Self {
+        let capacity_provider = capacity_provider(context.clone());
+        Self::with_block_size(
+            config,
+            cost_model,
+            Box::new(move || context.block_size() as usize),
+            capacity_provider,
+        )
+    }
+
+    fn with_block_size(
+        config: DuruConfig,
+        cost_model: CostModel,
+        block_size: Box<dyn Fn() -> usize + Send + Sync>,
         capacity_provider: Arc<dyn WorkerCapacityProvider>,
     ) -> Self {
         Self {
@@ -385,12 +427,14 @@ impl RequestClassifier for DuruClassifier {
         let session_id = session.session_id().to_owned();
         let session_final = session.session_final() == Some(true);
         let progress = request.progress();
+        let block_size = (self.inner.block_size)();
         let prompt = SharedState::reusable_prompt(progress, info.isl_tokens());
         let prompt_tokens = prompt
             .or_else(|| progress.prompt_tokens())
             .map_or_else(|| progress.context_tokens(), <[u32]>::len);
-        let prompt_hashes =
-            prompt.map_or_else(Vec::new, |ids| self.inner.block_hashes(ids, &[], progress));
+        let prompt_hashes = prompt.map_or_else(Vec::new, |ids| {
+            self.inner.block_hashes(ids, &[], progress, block_size)
+        });
         let registration = RequestRegistration::new(
             request_id.to_owned(),
             session_id.clone(),
@@ -405,6 +449,11 @@ impl RequestClassifier for DuruClassifier {
         let ingress_score = {
             let mut inner = self.inner.state.lock();
             inner.sync_expired_programs(now);
+            if inner.history.block_size() != block_size {
+                inner.history.reset_block_size(block_size);
+                // Waiting turns' credit came from the forgotten blocks.
+                inner.invalidate_gate_cache();
+            }
             let DuruInnerState {
                 ta,
                 history,
@@ -417,13 +466,14 @@ impl RequestClassifier for DuruClassifier {
                         &session_id,
                         &prompt_hashes,
                         prompt_tokens,
-                        self.inner.block_size,
+                        block_size,
                         now,
                     );
                     let root_id =
                         history.resolve_root_id(session, self.inner.explicit_root(session));
                     RequestMeta {
                         root_id,
+                        block_size,
                         prompt_hashes,
                         prompt_tokens,
                         routing_tokens: info.isl_tokens(),
@@ -474,7 +524,7 @@ impl RequestClassifier for DuruClassifier {
                 .live_u
                 .set_capacity(self.inner.capacity(&capacities), now);
             if let ClassifyEvent::Sent { request_id, .. } = &event {
-                inner.refresh_cache_credit(request_id, self.inner.block_size);
+                inner.refresh_cache_credit(request_id);
             }
             let inner = &mut *inner;
             let terminal = match &event {
@@ -491,7 +541,9 @@ impl RequestClassifier for DuruClassifier {
                 if remaining != 0.0 {
                     inner.live_u.record_work(&meta.root_id, remaining, now);
                 }
-                let record_hashes = completed || counts.1 > 0;
+                // A turn chunked at a block size the history no longer uses records nothing.
+                let record_hashes =
+                    (completed || counts.1 > 0) && meta.block_size == inner.history.block_size();
                 let output_hashes = if record_hashes && !request.session_final {
                     self.inner.output_hashes(meta, &request.progress)
                 } else {
@@ -533,14 +585,36 @@ struct DuruGate {
     inner: Arc<SharedState>,
 }
 
+/// The ranks of one lane head in `prepare`, as the router reports them.
+struct LaneHead<'a> {
+    lane: LaneKey,
+    id: &'a str,
+    is_eligible: &'a dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
+    is_overloaded: &'a dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
+}
+
+impl HeadRanks for LaneHead<'_> {
+    fn is_eligible(&self, worker: WorkerWithDpRank) -> bool {
+        (self.is_eligible)(self.lane, self.id, worker)
+    }
+
+    fn is_overloaded(&self, worker: WorkerWithDpRank) -> bool {
+        (self.is_overloaded)(self.lane, self.id, worker)
+    }
+}
+
 impl DispatchGate for DuruGate {
     fn attach(&self, recheck: DispatchRecheck) {
-        let _ = self.inner.recheck.set(recheck);
+        if self.inner.recheck.set(recheck.clone()).is_ok() {
+            self.inner.capacity_cache.watch_changes(recheck);
+        }
     }
 
     fn prepare(
         &self,
         is_lane_head: &dyn Fn(LaneKey, &str) -> bool,
+        is_eligible: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
+        is_overloaded: &dyn Fn(LaneKey, &str, WorkerWithDpRank) -> bool,
         can_dispatch: &mut dyn FnMut(LaneKey, &str, Option<WorkerWithDpRank>) -> bool,
     ) {
         let capacities = self.inner.capacity_cache.snapshot();
@@ -572,8 +646,7 @@ impl DispatchGate for DuruGate {
                     .map(|(id, request, arrival, can_resume)| {
                         let session = request.session_id.as_str();
                         let meta = &request.meta;
-                        let cached =
-                            meta.prefix_credit(session, &inner.history, self.inner.block_size);
+                        let cached = meta.prefix_credit(session, &inner.history);
                         let (score, wake) = inner.live_u.score_and_alpha_wake(
                             &meta.root_id,
                             meta.prompt_tokens,
@@ -655,6 +728,12 @@ impl DispatchGate for DuruGate {
                     allow_alpha_exception: DuruPolicy::may_force_admit(config.alpha, score),
                     allow_timeout_force: false,
                 },
+                &LaneHead {
+                    lane,
+                    id,
+                    is_eligible,
+                    is_overloaded,
+                },
             );
             match decision {
                 DispatchDecision::Go { target, .. } => {
@@ -705,6 +784,7 @@ impl DispatchGate for DuruGate {
                     allow_alpha_exception: force,
                     allow_timeout_force: false,
                 },
+                head,
             ) {
                 DispatchDecision::Go { target, .. } => DispatchDecision::Go {
                     target,
@@ -743,7 +823,7 @@ impl DispatchGate for DuruGate {
         let capacities = self.inner.capacity_cache.snapshot();
         let needs_recheck = {
             let mut inner = self.inner.state.lock();
-            inner.refresh_cache_credit(request_id, self.inner.block_size);
+            inner.refresh_cache_credit(request_id);
             let changed = inner
                 .ta
                 .dispatched(request_id, target, &capacities, Instant::now());
@@ -795,11 +875,10 @@ pub(crate) fn request_classifier_provider(
         },
     };
     Ok(Arc::new(move |context| {
-        Box::new(DuruClassifier::with_capacity_provider(
+        Box::new(DuruClassifier::from_context(
             config.clone(),
             cost_model.clone(),
-            context.block_size() as usize,
-            capacity_provider(context),
+            context,
         ))
     }))
 }
@@ -863,6 +942,25 @@ mod tests {
         assert!(classifier.tracked_requests.is_empty());
         assert!(classifier.inner.state.lock().ta.requests.is_empty());
         classify(&mut classifier, request("other")).unwrap();
+    }
+
+    #[test]
+    fn prefill_hop_entitlement_counts_the_decode_pool() {
+        let worker = WorkerWithDpRank::new(1, 0);
+        let prefill = || {
+            WorkerCapacitySnapshot::new([(worker, 10_000)])
+                .with_live_workers([worker, WorkerWithDpRank::new(2, 0)])
+        };
+        let classifier = test_classifier(DuruConfig::default());
+        assert_eq!(classifier.inner.capacity(&prefill()), 2.0);
+        // W charges decode steps too, so the decode ranks that run them count.
+        let disaggregated = prefill().with_decode_pool(Some(DecodePoolCapacity::new(3, 0)));
+        assert_eq!(classifier.inner.capacity(&disaggregated), 5.0);
+        let pinned = test_classifier(DuruConfig {
+            capacity_override: Some(4.0),
+            ..DuruConfig::default()
+        });
+        assert_eq!(pinned.inner.capacity(&disaggregated), 4.0);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1102,6 +1200,133 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn history_follows_the_hosts_block_size_across_a_pool_replacement() {
+        // At 64-token blocks a 32-token budget keeps nothing; at 32 it keeps one block.
+        assert_eq!(block_size_replacement(32).await, (32, 0));
+        // A turn chunked at 64 that ends after the switch records nothing into the history.
+        assert_eq!(block_size_replacement(128).await, (63, 0));
+    }
+
+    #[test]
+    fn a_turn_chunked_at_a_replaced_block_size_keeps_no_prefix_credit() {
+        let meta = RequestMeta {
+            root_id: "s".into(),
+            block_size: 64,
+            prompt_tokens: 64,
+            routing_tokens: 64,
+            prompt_hashes: vec![1],
+            standalone_cached_tokens: Cell::new(63),
+            credit_version: Cell::new(0),
+            accounted_tokens: Cell::new((0, 0)),
+        };
+        let history = SessionBlockHistory::new(1024, 32);
+        assert_eq!(meta.prefix_credit("s", &history), 0);
+        // First-output pricing reads the kept credit.
+        assert_eq!(meta.standalone_cached_tokens.get(), 0);
+    }
+
+    /// Runs turns of one session across a prefill pool replacement from 64-token blocks to
+    /// 32 under a `budget`-token history, while a turn of another session classified at 64
+    /// is still running. Returns the session's prefix credit on its second turn after the
+    /// replacement, and the history version of the other session once its turn ends.
+    async fn block_size_replacement(budget: usize) -> (usize, u64) {
+        use dynamo_kv_router::scheduling::config::RouterQueuePolicy;
+        use dynamo_kv_router::scheduling::{PolicyProfile, ScheduleMode};
+        use dynamo_kv_router::test_utils::{local_test_scheduler, test_schedule_request};
+        use dynamo_scheduler::ScheduleRequest;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use tokio_util::sync::CancellationToken;
+
+        let block_size = Arc::new(AtomicU32::new(64));
+        let context = dynamo_kv_router::plugins::testing::request_classifier_context(
+            Arc::clone(&block_size),
+            || {
+                vec![WorkerInfo::new(
+                    WorkerWithDpRank::new(1, 0),
+                    WorkerCapacity::new(None, Some(10_000)),
+                )]
+            },
+        );
+        let config = DuruConfig {
+            max_history_tokens_per_session: budget,
+            ..Default::default()
+        };
+        let cost_model = CostModel::LinearFallback {
+            prefill_ms_per_token: config.fallback_prefill_ms_per_token,
+            decode_ms_per_step: config.fallback_decode_ms_per_step,
+        };
+        let classifier = DuruClassifier::from_context(config, cost_model, context);
+        let shared = Arc::clone(&classifier.inner);
+        let cancel = CancellationToken::new();
+        let (scheduler, _configs) = local_test_scheduler(
+            HashMap::from([(1, Default::default())]),
+            PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs),
+            16,
+            cancel.clone(),
+        );
+        assert!(scheduler.install_request_classifier(Box::new(classifier), cancel.clone()));
+        let prompt = Arc::new((0..64).collect::<Vec<u32>>());
+        // Admits one 64-token turn of `session` and returns its lifecycle and prefix credit.
+        let start = |id: &'static str, session: &'static str| {
+            let scheduler = Arc::clone(&scheduler);
+            let shared = Arc::clone(&shared);
+            let prompt = Arc::clone(&prompt);
+            async move {
+                let mut turn = scheduler.begin_request_lifecycle(id).unwrap().unwrap();
+                turn.observe_prompt_tokens(&prompt);
+                scheduler
+                    .schedule_request_admitted(ScheduleRequest {
+                        session_context: Some(SessionContext::new(
+                            session.into(),
+                            None,
+                            None,
+                            None,
+                        )),
+                        token_seq: None,
+                        ..test_schedule_request(
+                            ScheduleMode::TrackedWithLifecycle {
+                                request_id: id.into(),
+                            },
+                            64,
+                        )
+                    })
+                    .await
+                    .unwrap();
+                turn.sent(WorkerWithDpRank::new(1, 0));
+                let credit = shared.state.lock().ta.requests[id]
+                    .meta
+                    .standalone_cached_tokens
+                    .get();
+                (turn, credit)
+            }
+        };
+        let finish = |mut turn: RequestLifecycle, id: &'static str| {
+            let shared = Arc::clone(&shared);
+            async move {
+                turn.complete();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while shared.state.lock().ta.requests.contains_key(id) {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        };
+
+        let (stale, _) = start("stale", "other").await;
+        block_size.store(32, Ordering::Release);
+        let (turn, _) = start("r1", "s").await;
+        finish(turn, "r1").await;
+        let (turn, credit) = start("r2", "s").await;
+        finish(turn, "r2").await;
+        finish(stale, "stale").await;
+        let stale_version = shared.state.lock().history.blocks_version("other");
+        cancel.cancel();
+        (credit, stale_version)
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn multimodal_history_preserves_text_and_stops_at_changed_media() {
         // The last block spans the original prompt and its generated output.
         check_streamed_turn(false, 48, Some((2, 42))).await;
@@ -1328,23 +1553,38 @@ mod tests {
         let head = DispatchHead::new(Some("b"), Some(&b), 64, None, "default", Instant::now());
         // The score exceeds alpha, but the host cannot dispatch yet.
         let mut tried = false;
-        gate.prepare(&|_, _| true, &mut |_, _, _| {
-            tried = true;
-            false
-        });
+        gate.prepare(
+            &|_, _| true,
+            &|_, _, _| true,
+            &|_, _, _| false,
+            &mut |_, _, _| {
+                tried = true;
+                false
+            },
+        );
         assert!(tried);
         assert!(matches!(gate.check(&head), DispatchDecision::Hold { .. }));
 
         tokio::time::advance(Duration::from_millis(10)).await;
         reply.observe_output_token_ids(&[0]);
-        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        gate.prepare(
+            &|_, _| true,
+            &|_, _, _| true,
+            &|_, _, _| false,
+            &mut |_, _, _| true,
+        );
         // The cached order is still valid, but U is now 80 / 102.4.
         let DispatchDecision::Hold { until: Some(wake) } = gate.check(&head) else {
             panic!("sibling work must prevent forced admission and schedule a recheck");
         };
         assert!(wake > Instant::now() && wake < Instant::now() + Duration::from_millis(90));
         tokio::time::advance(wake - Instant::now()).await;
-        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        gate.prepare(
+            &|_, _| true,
+            &|_, _, _| true,
+            &|_, _, _| false,
+            &mut |_, _, _| true,
+        );
         assert!(matches!(gate.check(&head), DispatchDecision::Go { .. }));
     }
 
@@ -1366,7 +1606,12 @@ mod tests {
         )
         .unwrap();
         let head = DispatchHead::new(Some("b"), Some(&b), 64, None, "default", Instant::now());
-        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        gate.prepare(
+            &|_, _| true,
+            &|_, _, _| true,
+            &|_, _, _| false,
+            &mut |_, _, _| true,
+        );
         let DispatchDecision::Hold { until: Some(wake) } = gate.check(&head) else {
             panic!("B is far below alpha and must wait with a wake");
         };
@@ -1376,7 +1621,12 @@ mod tests {
         tokio::time::advance(Duration::from_millis(10)).await;
         reply.prepare_retry();
         reply.observe_prompt_tokens(&Arc::new(vec![0; 64]));
-        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        gate.prepare(
+            &|_, _| true,
+            &|_, _, _| true,
+            &|_, _, _| false,
+            &mut |_, _, _| true,
+        );
         // B's score falls back to its 63.2 ms lookahead: U = 30 / 63.2. The wake must follow,
         // at 63.2 ms of entitlement, rather than the crossing computed from A's old work.
         let DispatchDecision::Hold { until: Some(wake) } = gate.check(&head) else {
@@ -1388,7 +1638,12 @@ mod tests {
             "{after:?}"
         );
         tokio::time::advance(after).await;
-        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        gate.prepare(
+            &|_, _| true,
+            &|_, _, _| true,
+            &|_, _, _| false,
+            &mut |_, _, _| true,
+        );
         assert!(matches!(gate.check(&head), DispatchDecision::Go { .. }));
     }
 
@@ -1412,7 +1667,12 @@ mod tests {
         let b = child("b");
         let head = DispatchHead::new(Some("b"), Some(&b), 64, None, "default", Instant::now());
         // The initial lookahead gives U = 10 / 63.2, too low to force admission.
-        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        gate.prepare(
+            &|_, _| true,
+            &|_, _, _| true,
+            &|_, _, _| false,
+            &mut |_, _, _| true,
+        );
         assert!(matches!(gate.check(&head), DispatchDecision::Hold { .. }));
 
         tokio::time::advance(Duration::from_millis(10)).await;
@@ -1420,18 +1680,26 @@ mod tests {
         // A's first token gives U = 20 / 3.2. Even if A generates more tokens
         // between the checks for B and C, both should qualify in this pass.
         let mut tried = 0;
-        gate.prepare(&|_, _| true, &mut |_, _, _| {
-            tried += 1;
-            if tried == 1 {
-                reply.observe_output_token_ids(&[0; 35]);
-            }
-            false
-        });
+        gate.prepare(
+            &|_, _| true,
+            &|_, _, _| true,
+            &|_, _, _| false,
+            &mut |_, _, _| {
+                tried += 1;
+                if tried == 1 {
+                    reply.observe_output_token_ids(&[0; 35]);
+                }
+                false
+            },
+        );
         assert_eq!(tried, 2);
         // The next pass must see the additional work, even with the same cached order.
-        gate.prepare(&|_, _| true, &mut |_, _, _| {
-            panic!("the root no longer qualifies")
-        });
+        gate.prepare(
+            &|_, _| true,
+            &|_, _, _| true,
+            &|_, _, _| false,
+            &mut |_, _, _| panic!("the root no longer qualifies"),
+        );
         assert!(matches!(gate.check(&head), DispatchDecision::Hold { .. }));
     }
 
@@ -1461,7 +1729,12 @@ mod tests {
             Some((1000.0 * expected(100, 0.2)).round() as i32)
         );
         let check = |outputs, elapsed| {
-            gate.prepare(&|_, _| true, &mut |_, _, _| true);
+            gate.prepare(
+                &|_, _| true,
+                &|_, _, _| true,
+                &|_, _, _| false,
+                &mut |_, _, _| true,
+            );
             let head =
                 DispatchHead::new(Some("b"), Some(&b), 9800, None, "default", Instant::now());
             assert!(matches!(gate.check(&head), DispatchDecision::Hold { .. }));
@@ -1485,7 +1758,12 @@ mod tests {
                 context_tokens: Some(171),
             })
             .await;
-        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        gate.prepare(
+            &|_, _| true,
+            &|_, _, _| true,
+            &|_, _, _| false,
+            &mut |_, _, _| true,
+        );
         let score = classifier
             .inner
             .state
@@ -1630,7 +1908,12 @@ mod tests {
             "default",
             Instant::now(),
         );
-        gate.prepare(&|_, _| true, &mut |_, _, _| false);
+        gate.prepare(
+            &|_, _| true,
+            &|_, _, _| true,
+            &|_, _, _| false,
+            &mut |_, _, _| false,
+        );
         let DispatchDecision::Hold { until: Some(at) } = gate.check(&head) else {
             panic!("busy worker must yield a timed hold");
         };
@@ -1660,10 +1943,15 @@ mod tests {
         let a_head = DispatchHead::new(Some("a"), Some(&a), 32, None, "default", t);
         let b_head = DispatchHead::new(Some("b"), Some(&b), 32, None, "default", t);
         let mut probes = Vec::new();
-        gate.prepare(&|_, _| true, &mut |_, id, _| {
-            probes.push(id.to_owned());
-            id == "b"
-        });
+        gate.prepare(
+            &|_, _| true,
+            &|_, _, _| true,
+            &|_, _, _| false,
+            &mut |_, id, _| {
+                probes.push(id.to_owned());
+                id == "b"
+            },
+        );
         assert_eq!(probes, ["a", "b"]);
         assert!(matches!(gate.check(&a_head), DispatchDecision::Hold { .. }));
         assert!(matches!(gate.check(&b_head), DispatchDecision::Go { .. }));
@@ -1671,7 +1959,12 @@ mod tests {
             panic!("an ordinary dispatch should not request a full recheck")
         })));
         gate.dispatched(&b_head, Some(WorkerWithDpRank::new(1, 0)));
-        gate.prepare(&|_, _| true, &mut |_, _, _| true);
+        gate.prepare(
+            &|_, _| true,
+            &|_, _, _| true,
+            &|_, _, _| false,
+            &mut |_, _, _| true,
+        );
         assert!(matches!(gate.check(&a_head), DispatchDecision::Go { .. }));
     }
 

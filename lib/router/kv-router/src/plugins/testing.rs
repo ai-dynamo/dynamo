@@ -593,6 +593,19 @@ pub fn request_classifier_context(
     dynamo_admission::host::request_classifier_context(block_size, workers)
 }
 
+/// A prefill hop's classifier context, as the host builds one: role `Prefill`, with
+/// `decode_pool` reading the decode pool its requests go on to.
+pub fn prefill_request_classifier_context(
+    block_size: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    workers: impl Fn() -> Vec<crate::plugins::WorkerInfo> + Send + Sync + 'static,
+    decode_pool: impl Fn() -> Option<crate::plugins::request_classifier::DecodePoolCapacity>
+    + Send
+    + Sync
+    + 'static,
+) -> RequestClassifierContext {
+    dynamo_admission::host::prefill_request_classifier_context(block_size, workers, decode_pool)
+}
+
 /// A progress reading paired with its host-side updater, for tests that advance a request's
 /// observed context tokens while it is in flight.
 pub fn request_progress_pair(context_tokens: usize) -> (RequestProgress, RequestProgressUpdater) {

@@ -264,6 +264,37 @@ type SharedClassifierRuntime = Arc<
     )>,
 >;
 
+/// The decode pool the prefill classifier reads: the KV-routed decode host's worker
+/// configurations and block size, set once the frontend installs that host.
+type ClassifierDecodePool = Arc<DecodePoolState>;
+
+#[derive(Default)]
+struct DecodePoolState {
+    configs: OnceLock<(dynamo_state_sync::runtime_configs::RuntimeConfigWatch, u32)>,
+    rechecks: parking_lot::Mutex<Vec<dynamo_admission::DispatchRecheck>>,
+}
+
+/// The decode pool's live ranks and total KV capacity in tokens, or `None` before the decode
+/// host is installed, when it is not KV-routed, or while it reports no rank.
+fn decode_pool_capacity(
+    pool: &ClassifierDecodePool,
+) -> Option<dynamo_admission::DecodePoolCapacity> {
+    let (configs, block_size) = pool.configs.get()?;
+    let workers = crate::KvRouter::worker_infos_from_configs(&configs.borrow());
+    if workers.is_empty() {
+        return None;
+    }
+    let tokens = workers
+        .iter()
+        .filter_map(|worker| worker.total_kv_blocks())
+        .map(|blocks| blocks.saturating_mul(u64::from(*block_size)))
+        .fold(0u64, u64::saturating_add);
+    Some(dynamo_admission::DecodePoolCapacity::new(
+        workers.len(),
+        tokens,
+    ))
+}
+
 /// PrefillRouter is a forward-only operator that sits between Migration and the decode router.
 /// It optionally calls a prefill worker before routing to decode, extracting disaggregated_params
 /// from the prefill response and injecting them into the decode request.
@@ -304,6 +335,7 @@ pub struct PrefillRouter {
     classifier_runtime: SharedClassifierRuntime,
     classifier_workers:
         Arc<parking_lot::RwLock<Option<dynamo_state_sync::runtime_configs::RuntimeConfigWatch>>>,
+    classifier_decode_pool: ClassifierDecodePool,
     /// Owner of the prefill endpoint's shared state: the model manager, in production.
     provider: Arc<dyn PrefillEndpointProvider>,
     cancel_token: CancellationToken,
@@ -360,6 +392,7 @@ struct PrefillBuildContext {
     classifier_runtime: SharedClassifierRuntime,
     classifier_workers:
         Arc<parking_lot::RwLock<Option<dynamo_state_sync::runtime_configs::RuntimeConfigWatch>>>,
+    classifier_decode_pool: ClassifierDecodePool,
     prefill_load_estimator: Option<Arc<dyn PrefillLoadEstimator>>,
     session_affinity_ttl: Option<std::time::Duration>,
     session_affinity_mode: SessionAffinityMode,
@@ -673,6 +706,43 @@ impl PrefillRouter {
 
     pub fn conditional_disagg_enabled(&self) -> bool {
         self.conditional_disagg_policy.is_enabled()
+    }
+
+    /// Lets the prefill request classifier read the decode pool `routing_host` routes to,
+    /// when it is KV-routed. The first host set stays.
+    pub fn set_classifier_decode_pool(&self, routing_host: &RoutingHost) {
+        if let Some(router) = routing_host.kv_router_if_enabled() {
+            let pool = Arc::clone(&self.classifier_decode_pool);
+            if pool
+                .configs
+                .set((router.workers_with_configs.clone(), router.block_size()))
+                .is_err()
+            {
+                return;
+            }
+            let mut configs = router.workers_with_configs.clone();
+            let cancel = self.cancel_token.clone();
+            tokio::spawn(async move {
+                let mut previous = decode_pool_capacity(&pool);
+                for recheck in pool.rechecks.lock().iter() {
+                    recheck.notify();
+                }
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        result = configs.changed() => {
+                            if result.is_err() { break; }
+                            let capacity = decode_pool_capacity(&pool);
+                            if capacity != previous {
+                                previous = capacity;
+                                for recheck in pool.rechecks.lock().iter() { recheck.notify(); }
+                            }
+                        }
+                    }
+                }
+            });
+        }
     }
 
     pub fn set_decode_routing_host(&self, routing_host: Arc<RoutingHost>) -> Result<()> {
@@ -1895,6 +1965,108 @@ mod tests {
             &[]
         ));
         assert_eq!(downstream.requests.load(Ordering::Relaxed), 0);
+        drop(router);
+        runtime.shutdown();
+    }
+
+    #[tokio::test]
+    async fn prefill_classifier_reads_the_kv_decode_pool_once_its_host_is_set() {
+        use crate::KvRouter;
+        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
+        use dynamo_runtime::{DistributedRuntime, Runtime, distributed::DistributedConfig};
+
+        let runtime = Runtime::from_current().unwrap();
+        let distributed =
+            DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+                .await
+                .unwrap();
+        let endpoint = distributed
+            .namespace("prefill-classifier-decode-pool")
+            .unwrap()
+            .component("decode")
+            .unwrap()
+            .endpoint("generate");
+        let client = endpoint.client().await.unwrap();
+        // Two decode workers: one with two DP ranks of 100 blocks each, one without a card.
+        let configs = HashMap::from([
+            (
+                1,
+                ModelRuntimeConfig {
+                    total_kv_blocks: Some(100),
+                    data_parallel_size: 2,
+                    ..Default::default()
+                },
+            ),
+            (2, ModelRuntimeConfig::default()),
+        ]);
+        let (workers_tx, workers) = watch::channel(configs);
+        let config = KvRouterConfig {
+            skip_initial_worker_wait: true,
+            use_kv_events: false,
+            router_track_active_blocks: false,
+            ..Default::default()
+        };
+        let chooser = KvRouter::new(
+            endpoint,
+            client.clone(),
+            workers,
+            None,
+            16,
+            SelectionPolicySource::Registry,
+            Some(config),
+            None,
+            "decode",
+            None,
+            0,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let host = Arc::new(
+            RoutingHost::builder(client, RouterMode::KV)
+                .kv_router(Arc::new(chooser))
+                .build()
+                .await
+                .unwrap(),
+        );
+        let router = active_conditional_router();
+        assert_eq!(decode_pool_capacity(&router.classifier_decode_pool), None);
+        let (wake_tx, mut wakes) = tokio::sync::mpsc::unbounded_channel();
+        let context = dynamo_admission::host::prefill_request_classifier_context(
+            Arc::new(std::sync::atomic::AtomicU32::new(64)),
+            Vec::new,
+            || None,
+        );
+        let pool = Arc::clone(&router.classifier_decode_pool);
+        let context = dynamo_admission::host::with_decode_pool_changes(context, move |recheck| {
+            pool.rechecks.lock().push(recheck);
+        });
+        context.on_decode_pool_change(dynamo_admission::DispatchRecheck::new(Arc::new(
+            move || {
+                let _ = wake_tx.send(());
+            },
+        )));
+        router.set_classifier_decode_pool(&host);
+        tokio::time::timeout(std::time::Duration::from_secs(2), wakes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode_pool_capacity(&router.classifier_decode_pool),
+            Some(dynamo_admission::DecodePoolCapacity::new(3, 2 * 100 * 16))
+        );
+        workers_tx.send_modify(|configs| {
+            configs.get_mut(&1).unwrap().total_kv_blocks = Some(200);
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), wakes.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            decode_pool_capacity(&router.classifier_decode_pool),
+            Some(dynamo_admission::DecodePoolCapacity::new(3, 2 * 200 * 16))
+        );
         drop(router);
         runtime.shutdown();
     }

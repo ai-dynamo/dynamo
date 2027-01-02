@@ -51,7 +51,7 @@ fn scheduler_with_threshold(
     busy_threshold: Option<f64>,
 ) -> (Arc<Scheduler>, CancellationToken) {
     scheduler_with_policy(
-        kv_blocks,
+        &[kv_blocks],
         busy_threshold,
         r#"
     buffer_per_program: 100
@@ -59,19 +59,23 @@ fn scheduler_with_threshold(
     )
 }
 
+/// One worker per entry of `kv_blocks`, with that many KV blocks, numbered from 0.
 fn scheduler_with_policy(
-    kv_blocks: u64,
+    kv_blocks: &[u64],
     busy_threshold: Option<f64>,
     parameters_yaml: &str,
 ) -> (Arc<Scheduler>, CancellationToken) {
-    let config = SimpleWorkerConfig {
+    let kv_blocks = kv_blocks.to_vec();
+    let config = |blocks| SimpleWorkerConfig {
         max_num_batched_tokens: Some(10_000),
-        total_kv_blocks: Some(kv_blocks),
+        total_kv_blocks: Some(blocks),
         ..Default::default()
     };
     let cancel = CancellationToken::new();
     let (scheduler, configs) = local_test_scheduler(
-        HashMap::from([(0, config)]),
+        (0..)
+            .zip(kv_blocks.iter().map(|&blocks| config(blocks)))
+            .collect(),
         PolicyProfile::synthetic(busy_threshold, RouterQueuePolicy::Fcfs),
         BLOCK_SIZE,
         cancel.clone(),
@@ -105,10 +109,15 @@ worker_selection:
         })
         .unwrap();
     let context = RequestClassifierContext::new(BLOCK_SIZE, move || {
-        vec![WorkerInfo::new(
-            worker(),
-            WorkerCapacity::new(Some(10_000), Some(kv_blocks)),
-        )]
+        (0..)
+            .zip(&kv_blocks)
+            .map(|(id, &blocks)| {
+                WorkerInfo::new(
+                    WorkerWithDpRank::new(id, 0),
+                    WorkerCapacity::new(Some(10_000), Some(blocks)),
+                )
+            })
+            .collect()
     });
     let classifier = plugins.request_classifier().unwrap()(context);
     assert!(scheduler.install_request_classifier(classifier, cancel.clone()));
@@ -313,7 +322,7 @@ async fn retention_timer_releases_a_held_turn_early_only_after_single_choice_sto
         if configured {
             parameters.push_str("\n    non_tool_retention_seconds: 5");
         }
-        let (scheduler, cancel) = scheduler_with_policy(8, None, &parameters);
+        let (scheduler, cancel) = scheduler_with_policy(&[8], None, &parameters);
         let mut harness = Harness {
             scheduler,
             lifecycles: HashMap::new(),
@@ -353,7 +362,7 @@ async fn output_token_growth_pauses_smaller_program_until_final_turn() {
     // 32 blocks * 64 = 2048 tokens -> pause threshold 1228 (0.6), pause target & resume
     // ceiling 1024 (0.5), buffer 0.
     let (scheduler, cancel) = scheduler_with_policy(
-        32,
+        &[32],
         None,
         r#"
     pause_threshold: 0.6
@@ -390,5 +399,50 @@ async fn output_token_growth_pauses_smaller_program_until_final_turn() {
     assert_eq!(harness.scheduler.pending_count(), 0);
 
     harness.finish("a2");
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn ledger_room_is_checked_on_a_worker_the_allow_list_permits() {
+    // Two workers of 10 blocks of 64 tokens, 640 tokens each.
+    let (scheduler, cancel) = scheduler_with_policy(
+        &[10, 10],
+        None,
+        r#"
+    buffer_per_program: 0
+    resume_timeout_seconds: 600"#,
+    );
+    let mut harness = Harness {
+        scheduler,
+        lifecycles: HashMap::new(),
+    };
+    let full = WorkerWithDpRank::new(1, 0);
+    // Worker 1 keeps 140 tokens free. Worker 0 is empty.
+    let mut blocker = harness
+        .submit(ScheduleRequest {
+            pinned_worker: Some(full),
+            ..turn("blocker", "blocker", 500, false)
+        })
+        .await;
+    assert_eq!(harness.admitted(&mut blocker, 1).await, full);
+
+    // Only worker 0 has room for 400 tokens, but this turn may run only on worker 1.
+    let mut restricted = harness
+        .submit(ScheduleRequest {
+            allowed_worker_ids: Some([1].into()),
+            ..turn("restricted", "restricted", 400, false)
+        })
+        .await;
+    assert!(harness.still_held(&mut restricted).await);
+
+    // A turn allowed on worker 0 goes there.
+    let mut allowed = harness
+        .submit(ScheduleRequest {
+            allowed_worker_ids: Some([0].into()),
+            ..turn("allowed", "allowed", 400, false)
+        })
+        .await;
+    assert_eq!(harness.admitted(&mut allowed, 1).await, worker());
+    assert!(harness.still_held(&mut restricted).await);
     cancel.cancel();
 }

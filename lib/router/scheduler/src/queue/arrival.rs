@@ -81,6 +81,7 @@ impl<
                     self.eligibility.with_refresh(
                         &request,
                         request.affinity_target,
+                        self.eligibility.exclusive,
                         &self.workers_with_configs,
                         &self.gate_full_ranks,
                         false,

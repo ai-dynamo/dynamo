@@ -181,6 +181,7 @@ impl PrefillRouter {
             queueing_configured: false,
             classifier_runtime: Arc::new(std::sync::OnceLock::new()),
             classifier_workers: Arc::new(parking_lot::RwLock::new(None)),
+            classifier_decode_pool: Arc::new(super::DecodePoolState::default()),
             provider,
             cancel_token: tokio_util::sync::CancellationToken::new(),
             decode_router_mode,
@@ -330,6 +331,7 @@ impl PrefillRouter {
             queueing_configured,
             classifier_runtime: Arc::new(std::sync::OnceLock::new()),
             classifier_workers: Arc::new(parking_lot::RwLock::new(None)),
+            classifier_decode_pool: Arc::new(super::DecodePoolState::default()),
             provider: provider.clone(),
             cancel_token: cancel_token.clone(),
             decode_router_mode,
@@ -543,15 +545,23 @@ impl PrefillRouter {
                     } else {
                         let cell = Arc::new(std::sync::atomic::AtomicU32::new(block_size));
                         let workers_slot = Arc::clone(&context.classifier_workers);
-                        let classifier_ctx = dynamo_admission::host::request_classifier_context(
-                            Arc::clone(&cell),
-                            move || {
-                                let guard = workers_slot.read();
-                                let Some(watch) = guard.as_ref() else {
-                                    return Vec::new();
-                                };
-                                crate::KvRouter::worker_infos_from_configs(&watch.borrow())
-                            },
+                        let decode_pool = Arc::clone(&context.classifier_decode_pool);
+                        let classifier_ctx =
+                            dynamo_admission::host::prefill_request_classifier_context(
+                                Arc::clone(&cell),
+                                move || {
+                                    let guard = workers_slot.read();
+                                    let Some(watch) = guard.as_ref() else {
+                                        return Vec::new();
+                                    };
+                                    crate::KvRouter::worker_infos_from_configs(&watch.borrow())
+                                },
+                                move || super::decode_pool_capacity(&decode_pool),
+                            );
+                        let decode_pool = Arc::clone(&context.classifier_decode_pool);
+                        let classifier_ctx = dynamo_admission::host::with_decode_pool_changes(
+                            classifier_ctx,
+                            move |recheck| decode_pool.rechecks.lock().push(recheck),
                         );
                         let runtime = plugins
                             .build_request_classifier_runtime(
@@ -737,6 +747,7 @@ impl PrefillRouter {
                 queueing_configured: router_ref.queueing_configured,
                 classifier_runtime: router_ref.classifier_runtime.clone(),
                 classifier_workers: router_ref.classifier_workers.clone(),
+                classifier_decode_pool: router_ref.classifier_decode_pool.clone(),
                 prefill_load_estimator: router_ref.prefill_load_estimator.clone(),
                 session_affinity_ttl: router_ref.session_affinity_ttl,
                 session_affinity_mode: router_ref.session_affinity_mode,
@@ -1435,6 +1446,14 @@ mod tests {
         };
         let retired_classifier = classifier_runtime(&router.binding().unwrap());
         assert_eq!(classifier_block_size(), Some(64));
+        {
+            let context = classifier_context.lock();
+            let context = context.as_ref().unwrap();
+            assert_eq!(
+                context.serving_role(),
+                dynamo_router_protocol::worker_type::WorkerType::Prefill
+            );
+        }
         assert_eq!(
             router.available_worker_ids_for(&group_id, &endpoint.id()),
             Some(HashSet::from([ids[0]]))
