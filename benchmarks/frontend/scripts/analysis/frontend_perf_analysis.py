@@ -47,6 +47,9 @@ class AiperfResult:
     itl_p99_ms: float = 0.0
     throughput_tok_s: float = 0.0
     request_throughput_rps: float = 0.0
+    # Reports use numeric defaults, but compare must distinguish missing from zero.
+    _has_ttft: bool = field(default=False, init=False, repr=False)
+    _has_itl: bool = field(default=False, init=False, repr=False)
 
 
 @dataclass
@@ -126,14 +129,18 @@ def _extract_aiperf_metrics(data: dict) -> AiperfResult:
     # TTFT — aiperf v0.6 key: time_to_first_token (unit: ms)
     ttft = data.get("time_to_first_token", data.get("ttft", {}))
     if isinstance(ttft, dict):
-        result.ttft_p50_ms = float(ttft.get("p50", ttft.get("avg", 0)) or 0)
+        ttft_p50 = ttft.get("p50", ttft.get("avg"))
+        result._has_ttft = ttft_p50 is not None
+        result.ttft_p50_ms = float(ttft_p50 or 0)
         result.ttft_p95_ms = float(ttft.get("p95", 0) or 0)
         result.ttft_p99_ms = float(ttft.get("p99", 0) or 0)
 
     # ITL — aiperf v0.6 key: inter_token_latency (unit: ms)
     itl = data.get("inter_token_latency", data.get("itl", {}))
     if isinstance(itl, dict):
-        result.itl_p50_ms = float(itl.get("p50", itl.get("avg", 0)) or 0)
+        itl_p50 = itl.get("p50", itl.get("avg"))
+        result._has_itl = itl_p50 is not None
+        result.itl_p50_ms = float(itl_p50 or 0)
         result.itl_p95_ms = float(itl.get("p95", 0) or 0)
         result.itl_p99_ms = float(itl.get("p99", 0) or 0)
 
@@ -316,8 +323,20 @@ def print_tokio_health(points: list[TestPoint]) -> None:
         )
 
 
-def _ms_cell(result: Optional[AiperfResult], attr: str) -> str:
-    return f"{getattr(result, attr):>12.2f}" if result else f"{'-':>12}"
+def _ms_cell(value: Optional[float]) -> str:
+    return f"{value:>12.2f}" if value is not None else f"{'-':>12}"
+
+
+def _delta_pct(
+    baseline: Optional[float], candidate: Optional[float]
+) -> Optional[float]:
+    if baseline is None or candidate is None:
+        return None
+    return (candidate - baseline) / baseline * 100 if baseline > 0 else 0.0
+
+
+def _format_delta(delta: Optional[float]) -> str:
+    return f"{delta:+.1f}%" if delta is not None else "-"
 
 
 def compare_runs(
@@ -356,50 +375,32 @@ def compare_runs(
     regressions = []
 
     for key in common_keys:
-        bp = baseline_map[key]
-        cp = candidate_map[key]
+        bp = baseline_map[key].aiperf
+        cp = candidate_map[key].aiperf
         label = f"c{key[0]}_isl{key[1]}"
 
-        if not bp.aiperf or not cp.aiperf:
-            print(
-                f"{label:>20} "
-                f"{_ms_cell(bp.aiperf, 'ttft_p50_ms')} "
-                f"{_ms_cell(cp.aiperf, 'ttft_p50_ms')} {'-':>8} "
-                f"{_ms_cell(bp.aiperf, 'itl_p50_ms')} "
-                f"{_ms_cell(cp.aiperf, 'itl_p50_ms')} {'-':>8} "
-                f"{'MISSING':>12}"
-            )
-            continue
+        b_ttft = bp.ttft_p50_ms if bp and bp._has_ttft else None
+        c_ttft = cp.ttft_p50_ms if cp and cp._has_ttft else None
+        b_itl = bp.itl_p50_ms if bp and bp._has_itl else None
+        c_itl = cp.itl_p50_ms if cp and cp._has_itl else None
+        ttft_delta = _delta_pct(b_ttft, c_ttft)
+        itl_delta = _delta_pct(b_itl, c_itl)
+        deltas = [d for d in (ttft_delta, itl_delta) if d is not None]
 
-        ttft_delta = 0
-        if bp.aiperf.ttft_p50_ms > 0:
-            ttft_delta = (
-                (cp.aiperf.ttft_p50_ms - bp.aiperf.ttft_p50_ms)
-                / bp.aiperf.ttft_p50_ms
-                * 100
-            )
-
-        itl_delta = 0
-        if bp.aiperf.itl_p50_ms > 0:
-            itl_delta = (
-                (cp.aiperf.itl_p50_ms - bp.aiperf.itl_p50_ms)
-                / bp.aiperf.itl_p50_ms
-                * 100
-            )
-
-        status = "OK"
-        if ttft_delta > threshold_pct or itl_delta > threshold_pct:
+        if not deltas:
+            status = "MISSING"
+        elif any(d > threshold_pct for d in deltas):
             status = "REGRESSION"
             regressions.append((label, ttft_delta, itl_delta))
-        elif ttft_delta < -threshold_pct or itl_delta < -threshold_pct:
+        elif any(d < -threshold_pct for d in deltas):
             status = "IMPROVED"
+        else:
+            status = "OK"
 
         print(
             f"{label:>20} "
-            f"{bp.aiperf.ttft_p50_ms:>12.2f} {cp.aiperf.ttft_p50_ms:>12.2f} "
-            f"{ttft_delta:>+7.1f}% "
-            f"{bp.aiperf.itl_p50_ms:>12.2f} {cp.aiperf.itl_p50_ms:>12.2f} "
-            f"{itl_delta:>+7.1f}% "
+            f"{_ms_cell(b_ttft)} {_ms_cell(c_ttft)} {_format_delta(ttft_delta):>8} "
+            f"{_ms_cell(b_itl)} {_ms_cell(c_itl)} {_format_delta(itl_delta):>8} "
             f"{status:>12}"
         )
 
@@ -411,7 +412,7 @@ def compare_runs(
     if regressions:
         print(f"\nWARNING: {len(regressions)} regression(s) detected:")
         for key, ttft_d, itl_d in regressions:
-            print(f"  {key}: TTFT {ttft_d:+.1f}%, ITL {itl_d:+.1f}%")
+            print(f"  {key}: TTFT {_format_delta(ttft_d)}, ITL {_format_delta(itl_d)}")
 
 
 def print_heatmap(points: list[TestPoint]) -> None:
