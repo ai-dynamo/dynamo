@@ -1049,6 +1049,7 @@ func TestLPXInterruptedScaleIn(t *testing.T) {
 	objects := lpxMaterializedObjects(t, r, child, dgd, selected)
 	pcs := findLPXTestPodCliqueSet(t, objects)
 	group := getResource[*grovev1alpha1.PodCliqueScalingGroup](t, objects, selected.workload.ScalingGroup())
+	markLPXTestObjectsReady(objects)
 	createLPXTestObjects(t, ctx, r.Client, objects...)
 	publishSelectedLPXForTest(t, ctx, r, child, selected)
 	for _, seed := range selected.requests {
@@ -1062,6 +1063,8 @@ func TestLPXInterruptedScaleIn(t *testing.T) {
 	reconcileAndReload(t, r, child)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(group), group))
 	require.EqualValues(t, 2, group.Spec.Replicas)
+	group.Status.ObservedGeneration = new(group.Generation)
+	require.NoError(t, r.Update(ctx, group))
 	tail := getTestPipelineRequest(t, ctx, r, child.Namespace, selected.requests[3].Name)
 	tail.Status = newTestPipelineRequest(child, pcs, tail.Name, time.Now(), lpxv1alpha1.RequestPhaseUnsupported).Status
 	require.NoError(t, r.Update(ctx, tail))
@@ -1069,6 +1072,24 @@ func TestLPXInterruptedScaleIn(t *testing.T) {
 	updateTestDGD(t, r, child, dgd)
 	reconcileAndReload(t, r, child)
 	require.Contains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, "cannot support")
+	t.Log("Keep the restored rejection when the manifest becomes unavailable")
+	readable := r.modelRegistry
+	r.modelRegistry = &snapshotFailureRegistry{ModelRegistry: readable, err: errors.New("manifest offline")}
+	reconcileAndReload(t, r, child)
+	component := child.Status.Components["lpx"]
+	for _, conditions := range [][]metav1.Condition{child.Status.Conditions, component.Conditions} {
+		ready := meta.FindStatusCondition(conditions, v1alpha1.LPXReadyCondition)
+		require.Equal(t, v1alpha1.LPXReadyReasonFailed, ready.Reason)
+		require.Contains(t, ready.Message, "cannot support")
+	}
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(group), group))
+	require.EqualValues(t, 2, group.Spec.Replicas)
+	require.Equal(t, new(int32(2)), component.AvailableReplicas)
+	requests, err := r.getPipelineRequests(ctx, pcs)
+	require.NoError(t, err)
+	require.Len(t, requests, 4)
+	r.modelRegistry = readable
+
 	interior := getTestPipelineRequest(t, ctx, r, child.Namespace, selected.requests[1].Name)
 	interior.Status = newTestPipelineRequest(child, pcs, interior.Name, time.Now().Add(-time.Minute), lpxv1alpha1.RequestPhasePending).Status
 	require.NoError(t, r.Update(ctx, interior))
@@ -1079,7 +1100,7 @@ func TestLPXInterruptedScaleIn(t *testing.T) {
 	reconcileAndReload(t, r, child)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(group), group))
 	require.EqualValues(t, 2, group.Spec.Replicas)
-	requests, err := r.getPipelineRequests(ctx, pcs)
+	requests, err = r.getPipelineRequests(ctx, pcs)
 	require.NoError(t, err)
 	require.Len(t, requests, 4)
 }

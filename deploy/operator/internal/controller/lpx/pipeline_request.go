@@ -52,8 +52,8 @@ func (r *graphReconciler) getPipelineRequests(ctx context.Context, pcs *grovev1a
 	return requests, nil
 }
 
-// During a compatible roll the request name survives a change of build.
-// Only a receipt for the observed Agent and digest proves live availability.
+// A restored request can match the applied Agent template above live capacity.
+// Grove readiness and scheduler status each select their own replica range.
 func appliedPipelineRequests(pcs *grovev1alpha1.PodCliqueSet, groups map[string]*grovev1alpha1.PodCliqueScalingGroup, requests map[string]*lpxv1alpha1.LPUPipelineRequest) map[string]*lpxv1alpha1.LPUPipelineRequest {
 	current := make(map[string]*lpxv1alpha1.LPUPipelineRequest)
 	for key, request := range requests {
@@ -62,7 +62,7 @@ func appliedPipelineRequests(pcs *grovev1alpha1.PodCliqueSet, groups map[string]
 			continue
 		}
 		group := groups[ref.Name]
-		if group == nil || ref.ReplicaIndex < 0 || ref.ReplicaIndex >= int64(group.Spec.Replicas) {
+		if group == nil || ref.ReplicaIndex < 0 || ref.ReplicaIndex >= lpx.MaxWorkloadReplicas {
 			continue
 		}
 		for _, template := range pcs.Spec.Template.Cliques {

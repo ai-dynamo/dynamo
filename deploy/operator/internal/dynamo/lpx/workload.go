@@ -22,9 +22,11 @@ const (
 
 	lpxScalingGroupTemplateName = "lpx"
 	conductorTemplateName       = "cond"
-	maxWorkloadReplicas         = 2496
 	minGroupNameLength          = 6
 )
+
+// MaxWorkloadReplicas bounds the replica count and the ordinal used in Pod hostnames.
+const MaxWorkloadReplicas = 2496
 
 // MaxPodCliqueSetNameLength preserves the established PCS identity budget.
 const MaxPodCliqueSetNameLength = commonconsts.MaxCombinedGroveResourceNameLength -
@@ -205,8 +207,8 @@ func (w *Workload) ValidateConductorReplicas(replicas int32) error {
 // ValidateReplicas bounds a scaling-group replica count.
 // Resolution has checked the Pod hostnames for every count in this range.
 func ValidateReplicas(replicas int32) error {
-	if replicas < 0 || replicas > maxWorkloadReplicas {
-		return fmt.Errorf("LPX replica count must be between 0 and %d", maxWorkloadReplicas)
+	if replicas < 0 || replicas > MaxWorkloadReplicas {
+		return fmt.Errorf("LPX replica count must be between 0 and %d", MaxWorkloadReplicas)
 	}
 	return nil
 }
@@ -276,7 +278,7 @@ func (w *Workload) cliqueName(template string, replica int32) string {
 // validatePodHostname checks a role's last Pod name in the highest workload replica.
 // No supported replica count or lower Pod index gives a longer name.
 func (w *Workload) validatePodHostname(role, template string, replicas int) error {
-	hostname := fmt.Sprintf("%s-%d", w.cliqueName(template, maxWorkloadReplicas-1), replicas-1)
+	hostname := fmt.Sprintf("%s-%d", w.cliqueName(template, MaxWorkloadReplicas-1), replicas-1)
 	if problems := validation.IsDNS1123Label(hostname); len(problems) != 0 {
 		return fmt.Errorf("materialized %s Pod hostname %q is invalid: %s", role, hostname, strings.Join(problems, "; "))
 	}

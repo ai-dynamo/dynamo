@@ -265,8 +265,8 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 	byComponent := scalingGroupsByComponent(pcs, pcsgs, dgd)
 	intent := requestsByGroup(deployment, dgd, pcsgs, requests, workloads)
 	if pcs != nil {
-		live := appliedPipelineRequests(pcs, pcsgs, requests)
-		r.reconcileReadiness(ctx, deployment, dgd, pcs, byComponent, pclqs, live, intent, applied)
+		appliedRequests := appliedPipelineRequests(pcs, pcsgs, requests)
+		r.reconcileReadiness(ctx, deployment, dgd, pcs, byComponent, pclqs, appliedRequests, intent, applied)
 	}
 	if capacityErr != nil {
 		return ctrl.Result{}, errors.Join(capacityErr, err)
@@ -779,7 +779,7 @@ func (r *graphReconciler) reconcileReadiness(
 	pcs *grovev1alpha1.PodCliqueSet,
 	byComponent map[string]*grovev1alpha1.PodCliqueScalingGroup,
 	pclqs map[string]*grovev1alpha1.PodClique,
-	live map[string]*lpxv1alpha1.LPUPipelineRequest,
+	appliedRequests map[string]*lpxv1alpha1.LPUPipelineRequest,
 	intent map[string]workloadRequests,
 	applied bool,
 ) {
@@ -812,14 +812,14 @@ func (r *graphReconciler) reconcileReadiness(
 		if groupRequests == nil && applied {
 			groupRequests = make(map[string]*lpxv1alpha1.LPUPipelineRequest)
 			replicas := ptr.Deref(dgd.GetComponentByName(name).Replicas, pcsg.Spec.Replicas)
-			for key, request := range live {
+			for key, request := range appliedRequests {
 				if ref := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef; ref.Name == pcsg.Name && ref.ReplicaIndex < int64(replicas) {
 					groupRequests[key] = request
 				}
 			}
 		}
 		maps.Copy(applicable, groupRequests)
-		observed := dynamo.EvaluateLPXGroveReadiness(ctx, dgd, name, members, pcs, pcsg, pclqs, live)
+		observed := dynamo.EvaluateLPXGroveReadiness(ctx, dgd, name, members, pcs, pcsg, pclqs, appliedRequests)
 		if observed.Ready && (groupRequests == nil || len(intent[pcsg.Name].missing) > 0) {
 			observed.Ready = false
 			observed.Message = "Waiting for matching LPX requests for " + name
