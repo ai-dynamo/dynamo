@@ -505,6 +505,11 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 && existing.video_contract == instance.video_contract
                 && EncoderPolicy::from_card(&existing.card)
                     == EncoderPolicy::from_card(&instance.card)
+                && super::worker_set::published_backend_structural_tag_support(
+                    &existing.card.runtime_config,
+                ) == super::worker_set::published_backend_structural_tag_support(
+                    &instance.card.runtime_config,
+                )
                 && existing.excludes_images == instance.excludes_images
                 && super::image_edits::advertised_limit(&existing.card)
                     == super::image_edits::advertised_limit(&instance.card)
@@ -2568,6 +2573,55 @@ mod tests {
         controller.apply_removed(&peer.key);
         assert_eq!(*admitted.borrow(), vec![1]);
         assert!(controller.apply_added(legacy));
+    }
+
+    #[tokio::test]
+    async fn structural_tag_support_updates_refresh_without_rebuilding() {
+        use dynamo_model_card::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY;
+
+        let (host, mut starts) = FakeHost::new();
+        let mut controller = ModelDiscoveryController::new(host.clone());
+        let legacy = instance(1, "same");
+        controller.apply_added(legacy.clone());
+        controller.start_queued_builds();
+        starts.recv().await.unwrap();
+        host.release.add_permits(1);
+        finish_build(&mut controller).await;
+        let admitted = host.admissions.lock().unwrap()[0].clone();
+
+        let mut explicit_support = legacy.clone();
+        explicit_support.card.runtime_config.runtime_data.insert(
+            TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY.into(),
+            true.into(),
+        );
+        assert!(!controller.apply_added(explicit_support));
+
+        for supported in [false, true, false] {
+            let mut updated = legacy.clone();
+            updated.card.runtime_config.runtime_data.insert(
+                TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY.into(),
+                supported.into(),
+            );
+            assert!(controller.apply_added(updated.clone()));
+            assert!(!controller.apply_added(updated));
+            let observation = host.inventory.snapshot().pop().unwrap().1;
+            assert_eq!(observation.committed, HashSet::from([1]));
+            assert_eq!(
+                observation.workers[&1].runtime_data
+                    [TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY],
+                serde_json::Value::Bool(supported),
+            );
+            assert_eq!(*admitted.borrow(), vec![1]);
+            assert_eq!(host.starts.load(Ordering::SeqCst), 1);
+            assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
+        }
+        assert!(controller.apply_added(legacy));
+        let observation = host.inventory.snapshot().pop().unwrap().1;
+        assert!(
+            !observation.workers[&1]
+                .runtime_data
+                .contains_key(TOOL_CALL_STRUCTURAL_TAG_SUPPORTED_RUNTIME_KEY)
+        );
     }
 
     #[tokio::test]
