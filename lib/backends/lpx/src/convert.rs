@@ -14,8 +14,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use dynamo_backend_common::{
-    BackendError, CompletionUsage, DynamoError, ErrorType, FinishReason, GuidedDecodingOptions,
-    LLMEngineOutput, PrefillResult, PreprocessedRequest, PromptTokensDetails, StopReason, usage,
+    BackendError, DynamoError, ErrorType, FinishReason, GuidedDecodingOptions, LLMEngineOutput,
+    PrefillResult, PreprocessedRequest, PromptTokensDetails, StopReason, usage,
 };
 
 use crate::client::{
@@ -599,7 +599,7 @@ impl ResponseState {
         // The final usage is authoritative over the streamed counts, but never
         // counts fewer tokens than the output carries: the hybrid engine counts
         // the stop token it withholds and the LPU-only engine does not.
-        if let Some(reported) = reported {
+        if let Some(reported) = &reported {
             if reported.prompt_tokens != 0 {
                 self.prompt_tokens = reported.prompt_tokens;
             }
@@ -609,6 +609,23 @@ impl ResponseState {
             if self.handoff_cached_tokens.is_none() {
                 cached_tokens = reported.cached_prompt_tokens;
             }
+        }
+        let mut completion_usage = usage(self.prompt_tokens, self.completion_tokens);
+        completion_usage.prompt_tokens_details = cached_tokens.map(|cached| PromptTokensDetails {
+            cached_tokens: Some(cached.min(self.prompt_tokens)),
+            ..Default::default()
+        });
+        // Reasoning tokens are part of completion usage. Leave a missing or
+        // zero count to the frontend estimator.
+        let reasoning_tokens = reported
+            .and_then(|usage| usage.reasoning_tokens)
+            .unwrap_or_default()
+            .min(self.completion_tokens);
+        if reasoning_tokens > 0 {
+            completion_usage
+                .completion_tokens_details
+                .get_or_insert_default()
+                .reasoning_tokens = Some(reasoning_tokens);
         }
         Ok(LLMEngineOutput {
             token_ids,
@@ -621,13 +638,7 @@ impl ResponseState {
                 }
                 pb::stop_match::Match::StopText(text) => StopReason::String(text),
             }),
-            completion_usage: Some(CompletionUsage {
-                prompt_tokens_details: cached_tokens.map(|cached| PromptTokensDetails {
-                    cached_tokens: Some(cached.min(self.prompt_tokens)),
-                    ..Default::default()
-                }),
-                ..usage(self.prompt_tokens, self.completion_tokens)
-            }),
+            completion_usage: Some(completion_usage),
             ..Default::default()
         })
     }

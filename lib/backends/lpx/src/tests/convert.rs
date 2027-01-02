@@ -678,6 +678,38 @@ fn tokens_stream_and_the_terminal_carries_authoritative_usage() {
 }
 
 #[test]
+fn reported_reasoning_tokens_are_a_subset_of_the_completion() {
+    for (reported, expected) in [
+        (None, None),
+        (Some(0), None),
+        (Some(2), Some(2)),
+        (Some(9), Some(8)),
+    ] {
+        let mut state = ResponseState::new(&request(), &discovered(AGG));
+        let usage = state
+            .convert(finished(
+                pb::FinishReason::Stop,
+                None,
+                Some(pb::Usage {
+                    reasoning_tokens: reported,
+                    ..engine_usage(5, 8, None)
+                }),
+            ))
+            .expect("finished")
+            .expect("terminal")
+            .completion_usage
+            .expect("usage");
+        assert_eq!((usage.completion_tokens, usage.total_tokens), (8, 13));
+        assert_eq!(
+            usage
+                .completion_tokens_details
+                .and_then(|details| details.reasoning_tokens),
+            expected
+        );
+    }
+}
+
+#[test]
 fn finish_reasons_map_and_unspecified_fails_closed() {
     use pb::stop_match::Match;
 
