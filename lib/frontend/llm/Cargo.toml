@@ -73,6 +73,7 @@ derive_builder = { workspace = true }
 futures = { workspace = true }
 half = { version = "2", features = ["serde", "num-traits"] }
 http-body-util = "0.1"
+moka = { workspace = true, features = ["sync"] }
 oneshot = { workspace = true }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }
