@@ -30,8 +30,10 @@ import (
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -468,6 +470,118 @@ func TestShouldTriggerRollingUpdate_IgnoresReplicaChanges(t *testing.T) {
 	trigger, err := r.shouldTriggerRollingUpdate(dgd)
 	require.NoError(t, err)
 	assert.False(t, trigger)
+}
+
+func TestShouldTriggerRollingUpdate_DeploymentLocalChanges(t *testing.T) {
+	for _, role := range []string{"decode", "prefill"} {
+		t.Run(role, func(t *testing.T) {
+			ctx := context.Background()
+			t.Log("Reconcile the active prefill and decode DCDs and their Deployments")
+			dgd := createTestDGD("pd", map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec{
+				"prefill": {ComponentType: consts.ComponentTypePrefill, Replicas: new(int32(2))},
+				"decode":  {ComponentType: consts.ComponentTypeDecode, Replicas: new(int32(2))},
+			})
+			dgd.UID = "pd-owner"
+			dgd.Spec.BackendFramework = string(dynamo.BackendFrameworkVLLM)
+			dgd.Annotations = map[string]string{
+				consts.KubeAnnotationDynamoOperatorOriginVersion: "1.9.0",
+				consts.KubeAnnotationWorkloadProvider:            consts.WorkloadProviderComponent,
+			}
+			for i := range dgd.Spec.Components {
+				dgd.Spec.Components[i].PodTemplate = &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: consts.MainContainerName, Image: "worker:1.8.0"}},
+				}}
+			}
+			r := createTestReconcilerWithStatus(dgd)
+			require.NoError(t, r.initializeWorkerHashIfNeeded(ctx, dgd))
+			active := currentWorkerHashV2(dgd)
+			workloads := newTestComponentWorkloadsReconciler(r)
+			_, err := workloads.Reconcile(ctx, dgd, nil, nil)
+			require.NoError(t, err)
+
+			// Use the same child names and clients on both passes to detect replacements.
+			before := map[string]*corev1.PodTemplateSpec{}
+			controllers := map[string]*DynamoComponentDeploymentReconciler{}
+			for _, name := range []string{"prefill", "decode"} {
+				dcd := &nvidiacomv1beta1.DynamoComponentDeployment{}
+				key := types.NamespacedName{Namespace: dgd.Namespace, Name: dynamo.GetDCDResourceName(dgd, name, active)}
+				require.NoError(t, r.Get(ctx, key, dcd))
+				child := newUpgradeDCDReconciler(t, dcd)
+				child.Recorder = events.NewFakeRecorder(10)
+				controllers[name] = child
+				_, deployment, err := child.createOrUpdateOrDeleteDeployments(ctx, generateResourceOption{dynamoComponentDeployment: dcd})
+				require.NoError(t, err)
+				// Compare persisted templates after the API has normalized empty maps.
+				stored := &appsv1.Deployment{}
+				require.NoError(t, child.Get(ctx, client.ObjectKeyFromObject(deployment), stored))
+				before[name] = stored.Spec.Template.DeepCopy()
+			}
+
+			t.Log("Adjust only one role and check the shared generation before syncing")
+			pod := &dgd.GetComponentByName(role).PodTemplate.Spec
+			pod.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}
+			pod.Containers[0].Resources.Limits = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("16Gi")}
+			probe := &corev1.Probe{PeriodSeconds: 5}
+			probe.Exec = &corev1.ExecAction{Command: []string{"true"}}
+			pod.Containers[0].ReadinessProbe = probe
+			pod.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: "example.com/ready"}}
+			trigger, err := r.shouldTriggerRollingUpdate(dgd)
+			require.NoError(t, err)
+			require.False(t, trigger)
+			_, err = workloads.Reconcile(ctx, dgd, nil, nil)
+			require.NoError(t, err)
+
+			t.Log("Verify the edited Deployment receives the changes and its peer stays untouched")
+			for name, child := range controllers {
+				dcd := &nvidiacomv1beta1.DynamoComponentDeployment{}
+				key := types.NamespacedName{Namespace: dgd.Namespace, Name: dynamo.GetDCDResourceName(dgd, name, active)}
+				require.NoError(t, r.Get(ctx, key, dcd))
+				require.Equal(t, active, dynamo.GetDCDEffectiveWorkerHash(dcd))
+				modified, deployment, err := child.createOrUpdateOrDeleteDeployments(ctx, generateResourceOption{dynamoComponentDeployment: dcd})
+				require.NoError(t, err)
+				if name != role {
+					require.False(t, modified)
+					require.Equal(t, *before[name], deployment.Spec.Template)
+					continue
+				}
+				require.True(t, modified)
+				require.NoError(t, child.Get(ctx, client.ObjectKeyFromObject(deployment), deployment))
+				main := deployment.Spec.Template.Spec.Containers[0]
+				require.Equal(t, "4", main.Resources.Requests.Cpu().String())
+				require.Equal(t, "16Gi", main.Resources.Limits.Memory().String())
+				require.Equal(t, pod.Containers[0].ReadinessProbe, main.ReadinessProbe)
+				require.Equal(t, pod.ReadinessGates, deployment.Spec.Template.Spec.ReadinessGates)
+			}
+		})
+	}
+}
+
+func TestShouldTriggerRollingUpdate_DefaultSharedMemory(t *testing.T) {
+	t.Log("Initialize the active generation of a disaggregated DGD")
+	dgd := createTestDGD("pd", map[string]*nvidiacomv1alpha1.DynamoComponentDeploymentSharedSpec{
+		"prefill": {ComponentType: consts.ComponentTypePrefill},
+		"decode":  {ComponentType: consts.ComponentTypeDecode},
+	})
+	dgd.Annotations = map[string]string{consts.KubeAnnotationDynamoOperatorOriginVersion: "1.9.0"}
+	r := createTestReconcilerWithStatus(dgd)
+	ctx := context.Background()
+	require.NoError(t, r.initializeWorkerHashIfNeeded(ctx, dgd))
+	active := currentWorkerHashV2(dgd)
+
+	t.Log("Set the default on decode and verify both workers retain the active generation")
+	dgd.GetComponentByName("decode").SharedMemorySize = new(resource.MustParse("8Gi"))
+	trigger, err := r.shouldTriggerRollingUpdate(dgd)
+	require.NoError(t, err)
+	assert.False(t, trigger)
+	plan, err := r.buildRollingUpdateContext(ctx, dgd)
+	require.NoError(t, err)
+	assert.Equal(t, active, plan.NewWorkerHash)
+
+	t.Log("A real shared memory change must still trigger a rollout")
+	dgd.GetComponentByName("decode").SharedMemorySize = new(resource.MustParse("16Gi"))
+	trigger, err = r.shouldTriggerRollingUpdate(dgd)
+	require.NoError(t, err)
+	assert.True(t, trigger)
 }
 
 func TestShouldTriggerRollingUpdate_UsesResolvedRuntimeVersion(t *testing.T) {

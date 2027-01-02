@@ -160,6 +160,7 @@ func LPXInputRevision(dgd *v1beta1.DynamoGraphDeployment, restart string) (strin
 	canonical := make([]v1beta1.DynamoComponentDeploymentSharedSpec, len(components))
 	for index, component := range components {
 		canonical[index] = *component
+		normalizeSharedMemoryForHash(&canonical[index], dgd.Annotations)
 		canonical[index].Roles = slices.Clone(component.Roles)
 		slices.SortFunc(canonical[index].Roles, func(a, b v1beta1.ComponentRoleSpec) int {
 			return strings.Compare(a.Name, b.Name)

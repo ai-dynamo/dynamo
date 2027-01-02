@@ -294,6 +294,8 @@ These fields are shared between a standalone DCD and each entry of a DGD `spec.c
 <ParamField path="sharedMemorySize" type="resource.Quantity">
   Size of the tmpfs mounted at `/dev/shm`. Omit to use the operator default (`8Gi`); set a positive quantity for a custom size; set `"0"` to disable the shared-memory volume entirely.
 
+  For workers in DGDs created by operator 1.9.0 or later, setting the default size explicitly or omitting it produces the same worker hash. Both forms also produce the same LPX input revision. Earlier DGDs retain their original hashing behavior across operator upgrades.
+
   <a href="https://pkg.go.dev/k8s.io/apimachinery/pkg/api/resource#Quantity" target="_blank">resource.Quantity</a>
 </ParamField>
 

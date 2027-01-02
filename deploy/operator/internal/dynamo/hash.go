@@ -25,12 +25,14 @@ import (
 	"sort"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	dynamolpx "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/provideroverride"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/runtimeversion"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/utils/ptr"
 )
 
@@ -79,6 +81,17 @@ func ComputeDGDWorkersSpecHash(dgd *v1beta1.DynamoGraphDeployment) (string, erro
 
 			// Keep all source layers on the child, but hash only consumed defaults.
 			spec := workerHashSpec(dcd)
+
+			// Normalize only the hash projection. The DCD retains the complete pod spec.
+			normalizeSharedMemoryForHash(&spec.DynamoComponentDeploymentSharedSpec, dgd.Annotations)
+			if !spec.IsLPX() && !spec.IsMultinode() &&
+				dgd.Annotations[consts.KubeAnnotationWorkloadProvider] == consts.WorkloadProviderComponent &&
+				compatibility.WorkerHashNormalization.Enabled(dgd.Annotations) {
+				for _, template := range ComponentPodTemplates(&spec.DynamoComponentDeploymentSharedSpec) {
+					stripDeploymentLocalSettings(&template.Spec)
+				}
+			}
+
 			if compatibility.OrderedEnvironmentVariables.Enabled(dgd.Annotations) && !spec.IsLPX() {
 				spec.Env = workerHashGeneralEnvironment(&spec)
 			}
@@ -174,6 +187,52 @@ func workerHashSpec(dcd *v1beta1.DynamoComponentDeployment) v1beta1.DynamoCompon
 	}
 
 	return *spec
+}
+
+// normalizeSharedMemoryForHash treats the explicit /dev/shm default as omission.
+// component must be an owned copy. Its quantity may still be shared with the source.
+func normalizeSharedMemoryForHash(component *v1beta1.DynamoComponentDeploymentSharedSpec, annotations map[string]string) {
+	if component.SharedMemorySize == nil || !compatibility.WorkerHashNormalization.Enabled(annotations) {
+		return
+	}
+
+	// Quantity.Cmp can change the representation of its receiver.
+	size := component.SharedMemorySize.DeepCopy()
+	if size.Cmp(resource.MustParse(consts.DefaultSharedMemorySize)) == 0 {
+		component.SharedMemorySize = nil
+	}
+}
+
+// stripDeploymentLocalSettings keeps a single-node Deployment's resource and
+// health settings out of the shared generation. pod must be an owned copy.
+func stripDeploymentLocalSettings(pod *corev1.PodSpec) {
+	// Kubernetes applies the readiness gates and pod-level budget to this Deployment.
+	pod.ReadinessGates = nil
+	if pod.Resources != nil {
+		stripLocalResources(pod.Resources)
+		if len(pod.Resources.Requests) == 0 && len(pod.Resources.Limits) == 0 && len(pod.Resources.Claims) == 0 {
+			pod.Resources = nil
+		}
+	}
+
+	// Include restartable init containers as well as ordinary containers.
+	for _, containers := range [][]corev1.Container{pod.Containers, pod.InitContainers} {
+		for i := range containers {
+			container := &containers[i]
+			stripLocalResources(&container.Resources)
+			container.ReadinessProbe = nil
+			container.LivenessProbe = nil
+			container.StartupProbe = nil
+		}
+	}
+}
+
+// stripLocalResources preserves device allocations and claims. resources must be non-nil.
+func stripLocalResources(resources *corev1.ResourceRequirements) {
+	for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage} {
+		delete(resources.Requests, name)
+		delete(resources.Limits, name)
+	}
 }
 
 // workerHashGeneralEnvironment omits general definitions shadowed in every

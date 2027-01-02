@@ -650,6 +650,98 @@ func TestComputeBetaDGDWorkersSpecHash_CanonicalizesDisabledCheckpoint(t *testin
 	assert.NotEqual(t, mustComputeBetaDGDWorkersSpecHash(t, base), mustComputeBetaDGDWorkersSpecHash(t, enabled))
 }
 
+func TestComputeBetaDGDWorkersSpecHash_DeploymentLocalChanges(t *testing.T) {
+	t.Log("Prepare a worker with a GPU allocation and an init container")
+	dgd := betaDGDWithRuntimeVersion(t, "worker:1.8.0", "")
+	dgd.Annotations = map[string]string{
+		commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.9.0",
+		commonconsts.KubeAnnotationWorkloadProvider:            commonconsts.WorkloadProviderComponent,
+	}
+	pod := &dgd.Spec.Components[0].PodTemplate.Spec
+	pod.Containers[0].Resources.Limits = corev1.ResourceList{
+		commonconsts.KubeResourceGPUNvidia: resource.MustParse("1"),
+	}
+	pod.InitContainers = []corev1.Container{{Name: "helper", Image: "helper:1"}}
+	baseline := mustComputeBetaDGDWorkersSpecHash(t, dgd)
+
+	t.Log("Keep the generation when only local resources and health checks change")
+	edited := dgd.DeepCopy()
+	pod = &edited.Spec.Components[0].PodTemplate.Spec
+	pod.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}
+	pod.Containers[0].Resources.Limits[corev1.ResourceMemory] = resource.MustParse("16Gi")
+	pod.InitContainers[0].Resources.Limits = corev1.ResourceList{corev1.ResourceEphemeralStorage: resource.MustParse("1Gi")}
+	pod.Resources = &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("8Gi")}}
+	pod.ReadinessGates = []corev1.PodReadinessGate{{ConditionType: "example.com/ready"}}
+	pod.Containers[0].ReadinessProbe = &corev1.Probe{PeriodSeconds: 5}
+	pod.Containers[0].LivenessProbe = &corev1.Probe{PeriodSeconds: 10}
+	pod.InitContainers[0].StartupProbe = &corev1.Probe{PeriodSeconds: 1}
+	original := edited.DeepCopy()
+	assert.Equal(t, baseline, mustComputeBetaDGDWorkersSpecHash(t, edited))
+	assert.Equal(t, original, edited)
+
+	t.Log("Keep the original rollout behavior for Grove and DisaggregatedSet workloads")
+	for _, provider := range []string{commonconsts.WorkloadProviderGrove, commonconsts.WorkloadProviderDisaggregatedSet} {
+		other := dgd.DeepCopy()
+		other.Annotations[commonconsts.KubeAnnotationWorkloadProvider] = provider
+		changed := other.DeepCopy()
+		changed.Spec.Components[0].PodTemplate.Spec.Containers[0].Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}
+		assert.NotEqual(t, mustComputeBetaDGDWorkersSpecHash(t, other), mustComputeBetaDGDWorkersSpecHash(t, changed), provider)
+	}
+
+	t.Log("Keep device allocations and claims in the generation hash")
+	pod.Containers[0].Resources.Limits[commonconsts.KubeResourceGPUNvidia] = resource.MustParse("2")
+	assert.NotEqual(t, baseline, mustComputeBetaDGDWorkersSpecHash(t, edited))
+	pod.Containers[0].Resources.Limits[commonconsts.KubeResourceGPUNvidia] = resource.MustParse("1")
+	pod.Containers[0].Resources.Claims = []corev1.ResourceClaim{{Name: "gpu"}}
+	assert.NotEqual(t, baseline, mustComputeBetaDGDWorkersSpecHash(t, edited))
+}
+
+func TestComputeBetaDGDWorkersSpecHash_LegacyDeploymentResources(t *testing.T) {
+	t.Log("Preserve the stored hash of an existing deployment with explicit resources")
+	dgd := betaDGDWithRuntimeVersion(t, "worker:1.8.0", "")
+	dgd.Annotations = map[string]string{
+		commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.8.0",
+		commonconsts.KubeAnnotationWorkloadProvider:            commonconsts.WorkloadProviderComponent,
+	}
+	main := &dgd.Spec.Components[0].PodTemplate.Spec.Containers[0]
+	main.Resources.Limits = corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("16Gi")}
+	main.ReadinessProbe = &corev1.Probe{PeriodSeconds: 5}
+	assert.Equal(t, "569edcc3", mustComputeBetaDGDWorkersSpecHash(t, dgd))
+}
+
+func TestComputeBetaDGDWorkersSpecHash_DefaultSharedMemory(t *testing.T) {
+	t.Log("Compare explicit and implicit shared memory defaults on a new worker")
+	dgd := betaDGDWithRuntimeVersion(t, "worker:1.8.0", "")
+	dgd.Annotations = map[string]string{commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.9.0"}
+	omitted := mustComputeBetaDGDWorkersSpecHash(t, dgd)
+	for _, size := range []string{"8Gi", "8192Mi"} {
+		explicit := dgd.DeepCopy()
+		explicit.Spec.Components[0].SharedMemorySize = new(resource.MustParse(size))
+		original := explicit.DeepCopy()
+		assert.Equal(t, omitted, mustComputeBetaDGDWorkersSpecHash(t, explicit), size)
+		assert.Equal(t, original, explicit)
+	}
+
+	t.Log("Keep disabled and custom shared memory sizes distinct from the default")
+	for _, size := range []string{"0", "16Gi"} {
+		changed := dgd.DeepCopy()
+		changed.Spec.Components[0].SharedMemorySize = new(resource.MustParse(size))
+		assert.NotEqual(t, omitted, mustComputeBetaDGDWorkersSpecHash(t, changed), size)
+	}
+
+	t.Log("Preserve hashes computed on 06a718fb48 for existing workers with an explicit default")
+	for origin, before := range map[string]string{"1.8.0": "a4ddae6e", "": "69d2b9e3"} {
+		legacy := dgd.DeepCopy()
+		if origin == "" {
+			delete(legacy.Annotations, commonconsts.KubeAnnotationDynamoOperatorOriginVersion)
+		} else {
+			legacy.Annotations[commonconsts.KubeAnnotationDynamoOperatorOriginVersion] = origin
+		}
+		legacy.Spec.Components[0].SharedMemorySize = new(resource.MustParse("8Gi"))
+		assert.Equal(t, before, mustComputeBetaDGDWorkersSpecHash(t, legacy), "origin %q", origin)
+	}
+}
+
 func TestComputeBetaDGDWorkersSpecHash_CanonicalizesCompilationCacheMountPath(t *testing.T) {
 	t.Log("Build equivalent omitted and explicit default cache paths")
 	omitted := betaDGDWithRuntimeVersion(t, "nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.5.0", "")
