@@ -201,6 +201,45 @@ class TestMultimodalEmbeddingLoader:
         assert torch.equal(cached.tensor, tensor)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("fits", [False, True], ids=["oversized", "exact-fit"])
+    async def test_cache_admission_before_embedding_copy(self, fits):
+        embedding = torch.arange(8, dtype=DTYPE).view(2, 4).T
+        cache = MultimodalEmbeddingCacheManager(
+            capacity_bytes=embedding.nbytes if fits else embedding.nbytes - 1
+        )
+        cache.set("resident", CachedEmbedding(torch.zeros(1, dtype=DTYPE)))
+        url = "http://img1.png"
+        group = MultiModalGroup(loaded_embedding=embedding)
+        pending = mod._PendingRelease(Mock())
+        clone = embedding.clone
+
+        def clone_after_eviction(**kwargs):
+            assert cache.keys() == []
+            return clone(**kwargs)
+
+        with (
+            patch.object(embedding, "clone", side_effect=clone_after_eviction) as copy,
+            patch.object(
+                mod, "_fetch_from_encode_workers", return_value=([group], pending)
+            ),
+        ):
+            groups, release = await mod._fetch_embeddings(
+                AsyncMock(), [url], "req-1", Mock(), cache=cache
+            )
+
+        assert groups[0].loaded_embedding is embedding
+        assert release is pending
+        if fits:
+            copy.assert_called_once()
+            cached = cache.get(mod.get_embedding_hash(url))
+            assert cached is not None and cached.tensor.is_contiguous()
+            assert cached.tensor.data_ptr() != embedding.data_ptr()
+            assert torch.equal(cached.tensor, embedding)
+        else:
+            copy.assert_not_called()
+            assert cache.keys() == ["resident"]
+
+    @pytest.mark.asyncio
     async def test_session_scope_partitions_embedding_cache(self):
         """The same URL in separate sessions must not share an embedding."""
         cache = MultimodalEmbeddingCacheManager(capacity_bytes=1024 * 1024)
