@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterator, Mapping
-from typing import Any
+from typing import Any, get_type_hints
 from uuid import uuid4
 
+import msgspec
 from pydantic import TypeAdapter
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.sampling.sampling_params import SamplingParams
 
 from dynamo.common.http.url_validator import (
     UrlValidationPolicy,
@@ -22,6 +24,19 @@ DISAGG_PREFILL_CANCEL_ANYTIME_V1 = "disagg_prefill_cancel_anytime_v1"
 _PAYLOAD_KEY = "sglang_tito"
 _GENERATE_REQUEST_ADAPTER = TypeAdapter(GenerateReqInput)
 _MEDIA_FIELDS = ("image_data", "audio_data", "video_data")
+
+
+def _declared_sampling_param_types() -> dict[str, Any]:
+    # SamplingParams is a msgspec.Struct with annotated fields; older engines
+    # declare the fields only as __init__ parameters.
+    types = get_type_hints(SamplingParams)
+    if not types:
+        types = get_type_hints(SamplingParams.__init__)
+        types.pop("return", None)
+    return types
+
+
+_SAMPLING_PARAM_TYPES = _declared_sampling_param_types()
 
 
 def new_sglang_request_id() -> str:
@@ -57,6 +72,33 @@ def _media_urls(value: Any) -> Iterator[str]:
             yield from _media_urls(item)
 
 
+def _check_sampling_param_types(sampling_params: Any) -> None:
+    """Raise ``ValueError`` for a sampling parameter of the wrong type.
+
+    ``GenerateReqInput`` types ``sampling_params`` as ``Dict[str, Any]`` and
+    ``SamplingParams`` does not check its arguments, so a wrongly typed value
+    would otherwise reach the engine. Each value is checked against the type
+    the installed SGLang declares. ``None`` means "use the default" and keys
+    SGLang does not declare are left to SGLang.
+    """
+    if isinstance(sampling_params, list):
+        batch = [(f"sampling_params[{i}]", p) for i, p in enumerate(sampling_params)]
+    else:
+        batch = [("sampling_params", sampling_params)]
+    for label, params in batch:
+        if not isinstance(params, dict):
+            continue
+        for name, value in params.items():
+            declared = _SAMPLING_PARAM_TYPES.get(name)
+            # SGLang converts stop_token_ids with int(); _validate_stop_token_ids checks them.
+            if declared is None or value is None or name == "stop_token_ids":
+                continue
+            try:
+                msgspec.convert(value, declared)
+            except msgspec.ValidationError as error:
+                raise ValueError(f"{label}.{name}: {error}") from error
+
+
 def build_native_generate_request(
     native_payload: Mapping[str, Any],
     *,
@@ -79,8 +121,8 @@ def build_native_generate_request(
     The Rust frontend preserves the public request opaquely under
     ``extra_args.sglang_tito``. Dynamo replaces only canonical input,
     routing state, and fields supplied by the selected worker. Media URLs are
-    checked against ``DYN_MM_ALLOW_REMOTE_URLS``; SGLang owns all remaining
-    validation.
+    checked against ``DYN_MM_ALLOW_REMOTE_URLS`` and sampling parameter values
+    against the types SGLang declares; SGLang owns all remaining validation.
 
     ``request_id`` is router-owned and always replaces a caller-supplied
     ``rid`` so cancellation cannot target another request.
@@ -131,6 +173,7 @@ def build_native_generate_request(
             **sampling_params,
             **sampling_overrides,
         }
+    _check_sampling_param_types(payload.get("sampling_params"))
 
     for name, value in (
         ("bootstrap_host", bootstrap_host),
