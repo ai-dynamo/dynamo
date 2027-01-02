@@ -228,6 +228,43 @@ targets:
     ref: 01MA429XVGPRGQ8MTPJ1B47YTN
     image: nvcr.io/nvidia/ai-dynamo/sglang-runtime-enterprise:1.8.0
     date: "2026-12-18"
+- id: sglang-disagg-gb300
+  badge: community
+  maintainer: '@hrittikhere'
+  recommended: false
+  hardware:
+    gpu: GB300
+    count: 12
+  runtime:
+    framework: sglang
+    image: nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.6.0-glm-5.3-flash-dev.1
+  model:
+    hf_id: RadixArk/GLM-5.3-Flash-NVFP4
+    revision: f46cf340d35a22d0d83d0c1dac8957cf2b1bcd35
+    precision: NVFP4
+  topology: disaggregated
+  techniques:
+  - disaggregated-prefill-decode
+  - kv-aware-routing
+  - nvfp4
+  - fp8-kv-cache
+  - eagle-speculative-decode
+  - replayssm
+  - hicache
+  - mooncake
+  - mnnvl
+  workload:
+    type: agentic
+    traffic: 64K/400 Mooncake agentic trace with 90% KV reuse, 3,493 requests at concurrency 128
+    sla: TTFT p50 < 5000ms and Gen TPS/user p50 >= 50
+  deploy:
+    asset: recipes/glm-5.3-flash/sglang/disagg-gb300-agentic/deploy.yaml
+  benchmark:
+    tool: AIPerf
+    asset: recipes/glm-5.3-flash/sglang/disagg-gb300-agentic/perf/kustomization.yaml
+  expected_performance:
+    available: true
+    summary: At concurrency 128, SGLang met both targets on 12 GB300 GPUs with 571.79 ms TTFT p50, 55.44 Gen tok/s/user p50 and 565.54 output tok/s/GPU. All 3,493 measured requests succeeded with no context rejections or other errors. The server classified all completion tokens as reasoning in 2,556 successful responses. This replay measures serving performance only.
 related_benchmarks: []
 maintainer: null
 gaps:
