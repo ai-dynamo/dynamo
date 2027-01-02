@@ -820,13 +820,22 @@ impl SelectionService {
     /// The registry in the HTTP dump format the peer-recovery endpoint serves.
     #[cfg(all(feature = "http", feature = "ingest-zmq"))]
     pub async fn indexer_snapshot(&self) -> serde_json::Value {
+        self.indexer_snapshot_with_encoding(dynamo_kv_events::zmq_wire::SnapshotByteEncoding::Bytes)
+            .await
+    }
+
+    #[cfg(all(feature = "http", feature = "ingest-zmq"))]
+    pub(crate) async fn indexer_snapshot_with_encoding(
+        &self,
+        encoding: dynamo_kv_events::zmq_wire::SnapshotByteEncoding,
+    ) -> serde_json::Value {
         if let Some(listeners) = self
             .zmq_ingress
             .as_ref()
             .and_then(|ingress| ingress.listeners())
         {
             return listeners
-                .dump_with_normalization()
+                .dump_with_normalization_encoding(encoding)
                 .await
                 .unwrap_or_else(|error| serde_json::json!({"error": error.to_string()}));
         }
