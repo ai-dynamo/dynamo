@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::env;
@@ -15,7 +15,6 @@ use dynamo_runtime::config::environment_names::model as env_model;
 
 const NGC_URI_PREFIX: &str = "ngc://";
 
-/// Upper bound on how long a cache hit may wait for the Model Express server.
 const CACHE_HIT_REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn provider_for(model_name: &str) -> MxModelProvider {
@@ -192,9 +191,9 @@ async fn report_cache_hit(model_name: &str, provider: MxModelProvider, ignore_we
     match tokio::time::timeout(CACHE_HIT_REPORT_TIMEOUT, report).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
-            tracing::warn!("Could not report use of '{model_name}' to ModelExpress: {e}")
+            tracing::warn!(model_name, error = %e, "Could not report model use to ModelExpress")
         }
-        Err(_) => tracing::warn!("Timed out reporting use of '{model_name}' to ModelExpress"),
+        Err(_) => tracing::warn!(model_name, "Timed out reporting model use to ModelExpress"),
     }
 }
 

@@ -1,5 +1,5 @@
 ---
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Verify and Monitor Model Express
 subtitle: Confirm which path delivered the model to each Dynamo component, and watch the server and loader metrics
@@ -34,7 +34,7 @@ kubectl logs -n ${NAMESPACE} <pod> -c main | grep -E "ModelExpress|Server downlo
 
 | Log line | Meaning |
 |---|---|
-| `Found cached model '<model>' at <path>, skipping download` | The model was already in the component's cache from an earlier direct hub download. No server request. Models the server delivered do not match this check; the component asks the server again, and the server answers from its cache |
+| `Found cached model '<model>' at <path>, skipping download` | The model was already in the component's cache from an earlier direct hub download. Nothing is downloaded. With `MODEL_EXPRESS_URL` set, shared storage, and `HF_HUB_OFFLINE` unset, the component still sends the server a best-effort request so that it records the use; otherwise there is no server request. Models the server delivered do not match this check; the component asks the server again, and the server answers from its cache |
 | `Successfully connected to ModelExpress server` then `Server download succeeded for model: <model>` | The server delivered the model |
 | `Cannot connect to ModelExpress server: ... Using direct download.` | No server reachable at `MODEL_EXPRESS_URL` (or `localhost:8001` when it is unset). The component downloaded from the hub |
 | `Server download failed for model '<model>': ... Falling back to direct download.` | The server could not download the model. Check the server log |
