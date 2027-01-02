@@ -43,9 +43,8 @@ logger = logging.getLogger(__name__)
 
 _T = TypeVar("_T")
 
-# describe_media_source now lives beside the validators, which have to bound a
-# client-supplied source in their own messages and cannot import this package
-# (it pulls in torch). Re-exported here because callers import it from here.
+# Keep the re-export for callers that imported describe_media_source here
+# before it moved alongside the URL validators.
 __all__ = [
     "LOCAL_MEDIA_SCHEMES",
     "SOURCE_LABEL_LIMIT",

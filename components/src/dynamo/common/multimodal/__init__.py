@@ -3,42 +3,10 @@
 
 """Multimodal utilities for Dynamo components."""
 
-from collections.abc import Callable
+from importlib import import_module
+from typing import TYPE_CHECKING
 
-from dynamo.common.constants import EmbeddingTransferMode
-from dynamo.common.multimodal.async_encoder_cache import AsyncEncoderCache
-from dynamo.common.multimodal.audio_loader import AudioLoader
-from dynamo.common.multimodal.embedding_transfer import (
-    AbstractEmbeddingReceiver,
-    AbstractEmbeddingSender,
-    LocalEmbeddingReceiver,
-    LocalEmbeddingSender,
-    NixlReadEmbeddingReceiver,
-    NixlReadEmbeddingSender,
-    NixlWriteEmbeddingReceiver,
-    NixlWriteEmbeddingSender,
-    TransferRequest,
-)
-from dynamo.common.multimodal.image_loader import ImageLoader
-from dynamo.common.multimodal.video_loader import VideoLoader
-
-EMBEDDING_SENDER_FACTORIES: dict[
-    EmbeddingTransferMode, Callable[[], AbstractEmbeddingSender]
-] = {
-    EmbeddingTransferMode.LOCAL: LocalEmbeddingSender,
-    EmbeddingTransferMode.NIXL_WRITE: NixlWriteEmbeddingSender,
-    EmbeddingTransferMode.NIXL_READ: NixlReadEmbeddingSender,
-}
-
-EMBEDDING_RECEIVER_FACTORIES: dict[
-    EmbeddingTransferMode, Callable[[], AbstractEmbeddingReceiver]
-] = {
-    EmbeddingTransferMode.LOCAL: LocalEmbeddingReceiver,
-    EmbeddingTransferMode.NIXL_WRITE: NixlWriteEmbeddingReceiver,
-    # [gluo FIXME] can't use pre-registered tensor as NIXL requires descriptors
-    # to be at matching size, need to overwrite nixl connect library
-    EmbeddingTransferMode.NIXL_READ: lambda: NixlReadEmbeddingReceiver(max_items=0),
-}
+from dynamo.common.constants import EmbeddingTransferMode as EmbeddingTransferMode
 
 __all__ = [
     "AsyncEncoderCache",
@@ -55,3 +23,58 @@ __all__ = [
     "LocalEmbeddingReceiver",
     "LocalEmbeddingSender",
 ]
+
+if TYPE_CHECKING:
+    from .async_encoder_cache import AsyncEncoderCache
+    from .audio_loader import AudioLoader
+    from .embedding_transfer import (
+        EMBEDDING_RECEIVER_FACTORIES,
+        EMBEDDING_SENDER_FACTORIES,
+    )
+    from .embedding_transfer import (
+        AbstractEmbeddingReceiver as AbstractEmbeddingReceiver,
+    )
+    from .embedding_transfer import AbstractEmbeddingSender as AbstractEmbeddingSender
+    from .embedding_transfer import (
+        LocalEmbeddingReceiver,
+        LocalEmbeddingSender,
+        NixlReadEmbeddingReceiver,
+        NixlReadEmbeddingSender,
+        NixlWriteEmbeddingReceiver,
+        NixlWriteEmbeddingSender,
+        TransferRequest,
+    )
+    from .image_loader import ImageLoader
+    from .video_loader import VideoLoader
+else:
+    # Keep the cache, transfer classes and optional backends off the ImageLoader path.
+    _EXPORTS = {
+        "AsyncEncoderCache": "async_encoder_cache",
+        "AudioLoader": "audio_loader",
+        "ImageLoader": "image_loader",
+        "VideoLoader": "video_loader",
+        "EMBEDDING_RECEIVER_FACTORIES": "embedding_transfer",
+        "EMBEDDING_SENDER_FACTORIES": "embedding_transfer",
+        "AbstractEmbeddingReceiver": "embedding_transfer",
+        "AbstractEmbeddingSender": "embedding_transfer",
+        "LocalEmbeddingReceiver": "embedding_transfer",
+        "LocalEmbeddingSender": "embedding_transfer",
+        "NixlReadEmbeddingReceiver": "embedding_transfer",
+        "NixlReadEmbeddingSender": "embedding_transfer",
+        "NixlWriteEmbeddingReceiver": "embedding_transfer",
+        "NixlWriteEmbeddingSender": "embedding_transfer",
+        "TransferRequest": "embedding_transfer",
+    }
+
+    def __getattr__(name: str) -> object:
+        if name in _EXPORTS.values():
+            return import_module(f".{name}", __name__)
+        if name not in _EXPORTS:
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+        module = import_module(f".{_EXPORTS[name]}", __name__)
+        value = getattr(module, name)
+        globals()[name] = value
+        return value
+
+    def __dir__() -> list[str]:
+        return sorted(set(globals()).union(_EXPORTS, _EXPORTS.values()))

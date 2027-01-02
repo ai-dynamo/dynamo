@@ -31,7 +31,7 @@ _pil_importable: bool | None = None
 
 
 def _can_import_torch() -> bool:
-    """Import torch once and cache the result (multimodal eagerly imports it)."""
+    """Import torch once for tests that exercise tensor operations."""
     global _torch_importable
     if _torch_importable is None:
         try:
@@ -58,7 +58,14 @@ def _can_import_pil() -> bool:
     return _pil_importable
 
 
-def can_import_deps() -> bool:
+def can_import_deps(filename: str) -> bool:
+    # Image loading only needs torch for the optional NIXL path.
+    if filename in {
+        "test_image_loader.py",
+        "test_image_loader_metrics.py",
+        "test_lazy_imports.py",
+    }:
+        return _can_import_pil()
     return _can_import_torch() and _can_import_pil()
 
 
@@ -70,7 +77,7 @@ def pytest_ignore_collect(collection_path, config) -> bool | None:
     ``norecursedirs`` handling. Return ``None`` when this hook has no opinion.
     """
     filename = collection_path.name
-    if filename.startswith("test_") and not can_import_deps():
+    if filename.startswith("test_") and not can_import_deps(filename):
         return True
     return None
 
@@ -78,8 +85,6 @@ def pytest_ignore_collect(collection_path, config) -> bool | None:
 @pytest.fixture
 def carrier_imports(monkeypatch):
     """Mock media-carrier imports while leaving unrelated imports intact."""
-    # Import after collection's optional-dependency guard: the multimodal
-    # package imports torch, which CPU-only runtime images may not ship.
     from dynamo.common.multimodal import codec_errors
 
     def _set(
