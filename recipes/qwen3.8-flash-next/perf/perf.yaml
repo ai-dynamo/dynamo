@@ -3,7 +3,8 @@
 #
 # AIPerf trace-replay benchmark for Qwen3.8-Flash-Next DGDs.
 #
-# One Job covers every variant (agg/disagg × chat/agent traces) — the
+# For GB300 use gb300.yaml with ../gb300.sh instead.
+# This Job covers the B200 variants (agg/disagg × chat/agent traces) — the
 # benchmark itself is identical regardless of topology. To target a specific
 # DGD, edit the env values below (and `metadata.name` / `labels.app` if you
 # run multiple jobs in the same namespace).

@@ -133,11 +133,39 @@ targets:
     expected_performance:
       available: true
       summary: 227.9 output tok/s/GPU, 133.4 user tok/s P50, TTFT P50 407 ms, ITL P50 7.5 ms at concurrency 24 (15% agentic trace subset)
+  - id: vllm-agg-gb300-agentic-8gpu
+    recommended: false
+    badge: community
+    maintainer: "@hrittikhere"
+    hardware:
+      gpu: GB300
+      count: 8
+    runtime:
+      framework: vllm
+    topology: aggregated
+    techniques:
+      - kv-aware-routing
+      - mtp-speculative-decode
+      - expert-parallel
+      - ngram-embedding-offload
+    workload:
+      type: agentic
+      traffic: Mooncake 64K ISL / 400 OSL, constructed for ~90% prefix reuse (measured 75.01%)
+      sla: TTFT p50 below 5 s and Gen TPS/user p50 at least 50 tok/s/user
+    deploy:
+      asset: recipes/qwen3.8-flash-next/vllm/agg-gb300-agentic-8gpu/deploy.yaml
+    benchmark:
+      tool: aiperf
+      asset: recipes/qwen3.8-flash-next/perf/gb300.yaml
+    expected_performance:
+      available: true
+      summary: 473.03 output tok/s/GPU, 50.97 Gen TPS/user p50 and TTFT p50 714.12 ms at concurrency 98 (15% agentic trace subset)
 related_benchmarks: []
 maintainer: null
 gaps:
-  - All containers use upstream vllm/vllm-openai:qwen38-flash-next (model-specific GDN/QSA
-    kernels, not a dynamo-built image); ai-dynamo==1.4.2 is pip-installed at pod startup.
-    Worker image is pinned by digest for reproducibility.
+  - Serving containers use upstream vLLM images with GDN/QSA kernels and install ai-dynamo==1.4.2
+    at startup. B200 uses qwen38-flash-next and GB300 uses the ARM64 build. Both images are pinned
+    by digest.
+  - GB300 validation covers aggregated text requests only.
   - Disaggregated recipe uses reduced prefill --max-num-seqs 32 (OOM avoidance
     on 260K-token prompts with 4 GPUs); async scheduling is enabled

@@ -1,0 +1,94 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: qwen38fn-gb300-download-
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 7200
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+        - key: kubernetes.io/arch
+          operator: Exists
+          effect: NoSchedule
+      volumes:
+        - name: shared-model-cache
+          persistentVolumeClaim:
+            claimName: shared-model-cache
+      containers:
+        - name: download
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -ec
+          args:
+            - |
+              mkdir -p "$HF_HOME/perf"
+              python -m pip install --no-cache-dir huggingface_hub==1.16.4
+              python - <<'PY'
+              import hashlib
+              from pathlib import Path
+
+              from huggingface_hub import HfApi, snapshot_download
+
+              repo = "Inferact/Qwen3.8-Flash-Next-NVFP4"
+              revision = "103a7608316173ca6edd49929544244de7ffda70"
+              snapshot = Path(snapshot_download(repo, revision=revision, max_workers=5))
+              manifest = HfApi().model_info(repo, revision=revision, files_metadata=True)
+              for entry in manifest.siblings:
+                  path = snapshot / entry.rfilename
+                  if path.stat().st_size != entry.size:
+                      raise ValueError(f"Unexpected size for {path}")
+                  if entry.lfs:
+                      with path.open("rb") as f:
+                          if hashlib.file_digest(f, "sha256").hexdigest() != entry.lfs.sha256:
+                              raise ValueError(f"Checksum mismatch for {path}")
+              # A revision-pinned download skips refs/main, which offline repo-ID lookups use.
+              refs = snapshot.parent.parent / "refs"
+              refs.mkdir(exist_ok=True)
+              (refs / "main").write_text(revision)
+              if Path(snapshot_download(repo, local_files_only=True)) != snapshot:
+                  raise RuntimeError(f"Offline resolution failed for {repo}")
+              print(f"Verified {repo}@{revision}")
+              PY
+          env:
+            - name: HF_HOME
+              value: /shared-model-cache
+            - name: HF_XET_CHUNK_CACHE_SIZE_BYTES
+              value: "0"
+            - name: HF_XET_CACHE
+              value: /tmp/xet
+            - name: HF_HUB_DOWNLOAD_TIMEOUT
+              value: "120"
+          resources:
+            requests:
+              cpu: "4"
+              memory: 8Gi
+          volumeMounts:
+            - name: shared-model-cache
+              mountPath: /shared-model-cache
+              subPath: qwen38fn-gb300

@@ -25,13 +25,16 @@ The checkpoint natively supports 262,144 tokens (extensible to 1M with YaRN). We
 
 ## Configurations
 
+For two ARM64 nodes, use the [GB300 agentic deployment](#gb300-agentic-deployment).
+For B200, choose a profile below and follow the [quick start](#quick-start).
+
 Dynamo + vLLM deployment profiles for the B200 agentic workload (Mooncake trace: 64K median ISL / 400 median OSL, constructed for ~90% prefix reuse):
 
 |                          | B200 Aggregated (4-GPU)                      | B200 Aggregated (8-GPU)                         | B200 Aggregated (12-GPU)                        | B200 Disaggregated (1P1D)                       | B200 Disaggregated (2P1D)                       |
 | ------------------------ | -------------------------------------------- | ------------------------------------------------ | ------------------------------------------------ | ------------------------------------------------ | ------------------------------------------------ |
 | **GPU** (per worker)     | 4x B200                                      | 4x B200 (×2 workers)                             | 4x B200 (×3 workers)                             | 4x B200 prefill + 4x B200 decode                | 8x B200 prefill + 4x B200 decode                |
 | **Total GPUs**           | 4                                            | 8                                                | 12                                               | 8 (1P1D)                                        | 12 (2P1D)                                        |
-| **Nodes**                | 1                                            | 1                                                | 1                                                | 1 (colocated via podAffinity)                    | 1-3 (preferred affinity)                          |
+| **Nodes**                | 1                                            | 1                                                | 1                                                | 1 (colocation preferred)                         | 1–3 (preferred affinity)                          |
 | **Mode**                 | Aggregated                                   | Aggregated (2 replicas)                           | Aggregated (3 replicas)                           | Prefill/decode disaggregated                    | Prefill/decode disaggregated                    |
 | **Framework**            | vLLM                                         | vLLM                                            | vLLM                                            | vLLM                                            | vLLM                                            |
 | **Precision**            | NVFP4 weights                               | NVFP4 weights                                  | NVFP4 weights                                  | NVFP4 weights                                  | NVFP4 weights                                  |
@@ -58,6 +61,9 @@ Dynamo + vLLM deployment profiles for the B200 agentic workload (Mooncake trace:
 - PD disaggregation
 
 ## Prerequisites
+
+The following prerequisites and quick start apply to B200. For GB300, use the
+[separate prerequisites](#gb300-prerequisites) and pinned download Job.
 
 1. **Dynamo Platform installed** — see [Kubernetes Deployment Guide](../../docs/fern/pages/kubernetes/getting-started/quickstart.mdx).
 2. **vLLM image**: `vllm/vllm-openai:qwen38-flash-next` — a model-specific vLLM build with GDN/QSA
@@ -225,15 +231,90 @@ print(response.choices[0].message.content)
 
 A correct response should describe the visual content of the video frames.
 
+## GB300 Agentic Deployment
+
+The [eight-GPU deployment](vllm/agg-gb300-agentic-8gpu/deploy.yaml) runs two independent workers.
+Each worker keeps tensor parallelism within one node. The frontend routes text requests using KV events
+from both workers. This target covers aggregated text serving only.
+
+| Setting | GB300 agentic |
+| --- | --- |
+| Nodes and GPUs | 2 ARM64 nodes, each with 4 NVLink-connected GB300 GPUs |
+| Runtime | Dynamo 1.4.2, model-specific vLLM `0.1.dev20073+g8e685d198` |
+| Checkpoint | [Inferact NVFP4 at `103a7608`](https://huggingface.co/Inferact/Qwen3.8-Flash-Next-NVFP4/tree/103a7608316173ca6edd49929544244de7ffda70), host N-gram offload |
+| Parallelism | 2 × TP4 with expert parallelism |
+| Speculative decoding | Built-in MTP, 3 draft tokens, normal acceptance |
+| KV cache | Prefix caching, hybrid cache manager, ZMQ publication and event-driven routing |
+| Context | 262,144 tokens per request |
+| Per-worker limits | 128 sequences, 8,192 batched tokens, GPU memory utilization 0.74 |
+
+The lower memory and batch limits leave room for long prefill activations. The B200 settings ran
+out of memory on GB300 during the initial replay.
+
+### GB300 Prerequisites
+
+- Install the [Dynamo platform](../../docs/fern/pages/kubernetes/getting-started/quickstart.mdx) with the `nvidia.com/v1beta1` operator.
+  Use nodes labeled `kubernetes.io/arch=arm64` and `nvidia.com/gpu.product=NVIDIA-GB300`.
+  The pods tolerate the `nvidia.com/gpu` and `kubernetes.io/arch` NoSchedule taints.
+- Reserve 32 CPU cores, 750 GiB of host memory and 20 GiB of ephemeral storage per worker.
+  Allow for the operator's 64 GiB shared memory volume and up to 48 GiB of memory-backed `/tmp`
+  within each worker's memory budget. The frontend needs 12 cores and 48 GiB. Reserve another
+  12 cores and 24 GiB on its node for AIPerf. The download Job requests 4 cores and 8 GiB.
+- Allow access to the public checkpoint, Docker Hub, PyPI and Debian package repositories.
+  The pinned ARM64 image includes the Qwen kernels. Each serving container installs `ai-dynamo==1.4.2`
+  at startup and reads the checkpoint offline. No Hugging Face secret is required.
+- Use Bash, Python 3, `kubectl`, Git LFS and gzip. Allow the client to reach the frontend on port 8000
+  and both worker metrics endpoints on port 9090.
+
+### Deploy and check prefix reuse
+
+Run from `recipes/qwen3.8-flash-next`. Set `storageClassName` in [model-cache-gb300.yaml](model-cache/model-cache-gb300.yaml)
+to a writable ReadWriteMany storage class. Skip namespace or claim creation if they already exist.
+An existing `shared-model-cache` claim needs at least 225 GiB free for a new snapshot and results.
+
+```bash
+export NAMESPACE=qwen38fn-gb300
+kubectl create namespace "$NAMESPACE"
+kubectl apply -n "$NAMESPACE" -f model-cache/model-cache-gb300.yaml
+bash gb300.sh download
+```
+
+The [GB300 download Job](model-cache/model-download-gb300.yaml) checks file sizes and LFS hashes
+and verifies offline lookup under `qwen38fn-gb300/hub` on the PVC. Reuse this directory on subsequent
+deployments. The B200 Job uses a different claim. The frontend mounts the verified snapshot read-only for offline tokenizer lookup with Dynamo 1.4.2.
+
+```bash
+kubectl apply -n "$NAMESPACE" -f vllm/agg-gb300-agentic-8gpu/deploy.yaml
+kubectl wait -n "$NAMESPACE" --for=condition=Ready dgd/qwen38fn-gb300-agg --timeout=90m
+bash gb300.sh smoke
+```
+
+The smoke test waits for the model ID and streams two long prompts concurrently.
+It repeats each prompt until it reuses at least one cached token. The test allows up to six
+repeats per prompt and waits two seconds between attempts.
+Each response must contain generated text or reasoning and report four completion tokens.
+The measured repeats reused 49,600 of 51,262 prompt tokens each.
+
+Continue with the [GB300 replay and KV event checks](perf/README.md#gb300-agentic-replay).
+To release the serving GPUs after collecting results, delete only this deployment and its two Services.
+The PVC retains the weights and results.
+
+```bash
+kubectl delete -n "$NAMESPACE" -f vllm/agg-gb300-agentic-8gpu/deploy.yaml
+```
+
 ## Optimization targets
 
-| Workload | Median ISL | Median OSL | KV cache hit rate | User output tok/s |
+| Workload | Median ISL | Median OSL | Trace prefix reuse | User output tok/s |
 | -------- | ---------- | ---------- | ----------------- | ----------------- |
 | Agentic  | 64k        | 400        | 90%               | 50              |
 
 ## Performance results
 
-Benchmarked on B200, AIPerf trace-replay with Mooncake agentic trace (15% subset, 3,541 requests). The trace is constructed for ~90% prefix reuse (shared ~57.6K-token system prompt); measured prefix-cache hit at C=24 is 68–77%. MTP3 is organic (built-in `method: mtp`, not synthetic acceptance-length). C=24 is the only concurrency measured. All numbers below are from AIPerf's official `profile_export_aiperf.json` summary.
+All profiles use the 3,541-request Mooncake agentic trace (15% subset) and three-token MTP with
+normal acceptance. The trace targets 90% prefix reuse. The table shows measured cache hits.
+B200 was measured at concurrency 24. GB300 used a different concurrency and node layout, so these
+results compare serving configurations rather than isolated GPU performance.
 
 | Recipe               | SKU  | Workers | GPUs | Concurrency | System output tok/s | Per-GPU tok/s | User output tok/s (P50) | TTFT P50 (ms) | TTFT P90 (ms) | ITL P50 (ms) | ITL P90 (ms) | Prefix cache hit |
 |----------------------|------|---------|------|-------------|---------------------|---------------|-------------------------|---------------|---------------|--------------|--------------|-----------------|
@@ -242,8 +323,12 @@ Benchmarked on B200, AIPerf trace-replay with Mooncake agentic trace (15% subset
 | Aggregated (15% subset) | B200 | 3 (TP4×3) | 12 | 24 | 2,857  | 238.1 | 144.5 | 325 | 1,110 | 6.9 | 11.3 | 74.5% |
 | Disaggregated (15% subset) | B200 | 1P+1D (TP4×2) | 8  | 24 | 2,641  | 330.2 | 132.8 | 452 | 3,467 | 7.5 | 9.1 | 73.4% |
 | Disaggregated 2P1D (15% subset) | B200 | 2P+1D (TP4×3) | 12 | 24 | 2,735  | 227.9 | 133.4 | 407 | 1,165 | 7.5 | 8.9 | 77.2% |
+| Aggregated (15% subset) | GB300 | 2 (TP4×2) | 8 | 98 | 3,784.22 | 473.03 | 50.97 | 714.12 | 3,291.03 | 19.62 | 49.08 | 75.01% |
 
-> **Note:** The 8-GPU aggregated recipe uses 2 workers (2×TP4) on a single node. Per-GPU throughput is lower (309 vs 458 tok/s/GPU) because the ultra-sparse model (6B active) is already compute-light — adding more workers improves aggregate throughput (+35%) and prefix cache hit rate (+5pp) but doesn't scale linearly due to shared memory bandwidth. ITL improves from 9.7 to 7.8 ms with more GPU resources per request.
+At concurrency 98, 3,411 requests succeeded and 130 exceeded the context limit. There were no other errors.
+See the [GB300 performance and request breakdown](perf/README.md#measured-gb300-performance).
+
+> **Note:** The 8-GPU B200 aggregated recipe uses 2 workers (2×TP4) on a single node. Per-GPU throughput is lower (309 vs 458 tok/s/GPU) because the ultra-sparse model (6B active) is already compute-light — adding more workers improves aggregate throughput (+35%) and prefix cache hit rate (+5pp) but doesn't scale linearly due to shared memory bandwidth. ITL improves from 9.7 to 7.8 ms with more GPU resources per request.
 >
 > **Disaggregated** uses 1 prefill (TP4) + 1 decode (TP4) on a single node with InfiniBand RDMA for KV transfer (~18 GB/s avg). Prefill `--max-num-seqs` is reduced to 32 (from 256) to avoid OOM on large 260K-token prompts with only 4 GPUs. Disagg 1P1D throughput (2,641 tok/s) is 7% faster than 8-GPU agg (2,474 tok/s) for this short-output agentic workload.
 >
@@ -274,7 +359,7 @@ Non-obvious knobs, all already set in the manifest:
   frontend uses `--router-mode kv --router-kv-events` for prefix-cache-aware routing.
 - **Image.** `vllm/vllm-openai:qwen38-flash-next` is a model-specific vLLM build with GDN/QSA kernels.
   `ai-dynamo==1.4.2` is pip-installed at pod startup because the upstream image does not ship dynamo.
-  The worker image is pinned by digest (`@sha256:0aea30240f3e...`) for reproducibility.
+  The B200 image digest starts with `0aea30240f3e` and the ARM64 GB300 digest starts with `3b0e188ffceb`.
 - **Runtime version override.** `runtimeVersionOverride: "1.4.2"` is required on each component
   when using a non-semver image tag (e.g. `qwen38-flash-next`). The DGD operator uses this to
   determine API compatibility.
@@ -297,7 +382,7 @@ Non-obvious knobs, all already set in the manifest:
   observed with `--max-num-seqs 32` on prefill. If 500 errors appear, add
   `--no-async-scheduling` to both workers as a workaround. See the Qwen3.5-122B recipe for
   details on the race condition.
-- **Prefill `--max-num-seqs 32` (disagg only).** Reduced from 256 (used in aggregated mode) to
+- **Prefill `--max-num-seqs 32` (disagg only).** Reduced from 256 (B200 aggregated mode) to
   avoid OOM on the prefill worker. In disagg mode, the prefill worker has only 4 GPUs (vs 4 GPUs
   per worker in agg, but agg can use multiple workers for a total of 8 or 12) and must hold large prefill activations for 260K-token prompts. With `--gpu-memory-utilization
   0.90` and ~133 GB KV cache, there is limited headroom for large GDN prefill activations.
@@ -325,22 +410,24 @@ Alternative checkpoints (not covered by this recipe):
 | FP8 | `Qwen/Qwen3.8-Flash-Next-FP8` | 250 GB | Official dynamic FP8, blockwise weight quantization |
 | BF16 | `Qwen/Qwen3.8-Flash-Next` | 423 GB | Official BF16 checkpoint |
 
-To switch to FP8, change `--model` and `model-download.yaml` to `Qwen/Qwen3.8-Flash-Next-FP8`.
+To switch the B200 deployment to FP8, change `--model` and `model-download.yaml` to `Qwen/Qwen3.8-Flash-Next-FP8`.
 No `--quantization` flag is needed — vLLM auto-detects from the checkpoint config.
 
 ## Limitations
 
-- **Disaggregated throughput** — the disagg recipe (2,641 tok/s) is ~7% faster than 8-GPU
+- **B200 disaggregated throughput** — the disagg recipe (2,641 tok/s) is ~7% faster than 8-GPU
   agg (2,474 tok/s) for this short-output agentic workload (400 OSL, 90% cache reuse). Disagg
   wins more on decode-heavy workloads with longer outputs and lower cache reuse.
-- **Single-node only** — all recipes use a single B200 node. Multi-node TP is not validated
-  for this model on B200.
+- **Node layout.** The B200 aggregated profiles target one node. B200 disaggregated profiles use
+  preferred pod affinity. The 2P1D profile can place its two prefill workers and one decode worker
+  on one to three nodes. GB300 runs one TP4 worker on each of two nodes.
 - **N-gram offload on NVIDIA only** — the asynchronous host-memory offload currently runs on
   NVIDIA devices only.
-- **vLLM version** — the `qwen38-flash-next` image is built from a vLLM 0.29.0+ development
+- **B200 vLLM version** — the `qwen38-flash-next` image is built from a vLLM 0.29.0+ development
   branch; it is not aligned with the vLLM release shipped in dynamo's standard container build.
-- **Upstream image** — `ai-dynamo` is pip-installed at pod startup rather than baked into the
-  image, which adds ~30s to cold start. Switching to a dynamo-built image will eliminate this.
-- **No compile cache** — vLLM compilation and CUDA graph capture are ephemeral (emptyDir). Each
-  cold start pays ~5 minutes for torch.compile + CUDA graph capture. A persistent compile cache
-  (PVC) can reduce restart time to ~30 seconds but was not included due to stability issues.
+- **Upstream images.** Both B200 and GB300 serving containers install `ai-dynamo==1.4.2` with pip
+  at startup. On B200, this adds about 30 seconds to a cold start.
+- **No persistent compile cache.** Both deployments store the vLLM compile cache in `emptyDir`.
+  Replacing a worker pod discards its cache. On B200, compilation and CUDA graph capture take
+  about five minutes on a cold start. A persistent cache can reduce B200 restart time to about
+  30 seconds, but the B200 recipe omits it because of stability issues.

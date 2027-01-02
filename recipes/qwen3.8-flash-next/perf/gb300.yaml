@@ -1,0 +1,219 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: batch/v1
+kind: Job
+metadata:
+  generateName: qwen38fn-gb300-agg-
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 12600
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+        - key: kubernetes.io/arch
+          operator: Exists
+          effect: NoSchedule
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  nvidia.com/dynamo-component-type: frontend
+                  nvidia.com/dynamo-graph-deployment-name: qwen38fn-gb300-agg
+      volumes:
+        - name: shared-model-cache
+          persistentVolumeClaim:
+            claimName: shared-model-cache
+        - name: trace
+          configMap:
+            name: qwen38fn-gb300-trace
+      containers:
+        - name: perf
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          workingDir: /tmp
+          command:
+            - /bin/bash
+            - -ec
+          args:
+            - |
+              set -euo pipefail
+              export COLUMNS=200
+              ulimit -n 600000 || true
+              gzip -dc /trace/trace.jsonl.gz > /tmp/trace.jsonl
+              echo "f20d3f2bc83dd1306cda659fbe34e7c4d85ca5497626c98bc0b1c4d2211379d0  /tmp/trace.jsonl" | sha256sum -c -
+              test "$(wc -l < /tmp/trace.jsonl)" -eq 3541
+              apt-get update -qq
+              apt-get install -y --no-install-recommends build-essential procps
+              python -m pip install --no-cache-dir aiperf==0.12.0 protobuf==7.35.0 transformers==4.57.3 tiktoken==0.13.0
+              python - <<'PY'
+              import json
+              import os
+              import urllib.request
+
+              from aiperf.transports.http_defaults import AioHttpDefaults
+
+              limit = AioHttpDefaults.get_default_kwargs()["limit"]
+              if limit != 1024:
+                  raise RuntimeError(f"Unexpected HTTP connection limit {limit}")
+              print(f"HTTP connection limit per pool = {limit}")
+              with urllib.request.urlopen(f"http://{os.environ['ENDPOINT']}/v1/models", timeout=30) as response:
+                  if os.environ["TARGET_MODEL"] not in [m["id"] for m in json.load(response)["data"]]:
+                      raise RuntimeError("Wait for both workers to register before benchmarking")
+              PY
+              export root="$HF_HOME/perf/$JOB_NAME"
+              mkdir "$root"
+              echo "Saving replay artifacts under $root"
+              cat > /tmp/verify.py <<'PY'
+              import json
+              import os
+              import socket
+              import sys
+              import urllib.request
+              from pathlib import Path
+
+              root = Path(os.environ["root"])
+              stage = sys.argv[1]
+              frontend = os.environ["ENDPOINT"]
+              workers = sorted(set(socket.gethostbyname_ex("qwen38fn-gb300-agg-metrics")[2]))
+              if len(workers) != 2:
+                  raise RuntimeError(f"Expected two ready TP4 workers, found {workers}")
+
+
+              def metrics(endpoint):
+                  with urllib.request.urlopen(f"http://{endpoint}/metrics", timeout=15) as response:
+                      return response.read().decode().splitlines()
+
+
+              def counter(lines, name, *labels):
+                  values = [float(line.split("}", 1)[1].split()[0]) for line in lines
+                            if line.startswith(name + "{") and all(label in line for label in labels)]
+                  if not values:
+                      raise RuntimeError(f"Missing metric {name} {labels}")
+                  return int(sum(values))
+
+
+              router = metrics(frontend)
+              if counter(router, "dynamo_component_router_kv_event_source_mismatch_workers"):
+                  raise RuntimeError("The router reported mismatched KV event sources")
+              events = {"router": counter(router, "dynamo_component_kv_cache_events_applied",
+                                          'event_type="stored"', 'status="ok"')}
+              for worker in workers:
+                  events[worker] = counter(metrics(worker + ":9090"), "dynamo_component_kv_publisher_zmq_events_total",
+                                           'event_type="stored"', 'stage="accepted"')
+              (root / f"{stage}-events.json").write_text(json.dumps(events))
+              report = json.loads((root / stage / "profile_export_aiperf.json").read_text())
+              success = int(report["request_count"]["avg"])
+              failed = int((report.get("error_request_count") or {}).get("avg", 0))
+              rejected = sum(e["count"] for e in report.get("error_summary") or []
+                             if e["error_details"].get("code") == 400
+                             and "maximum context length" in (e["error_details"].get("message") or ""))
+              print(f"{stage} successes: {success}, context rejections: {rejected}, other errors: {failed - rejected}")
+              expected = 32 if stage == "warmup" else 3541
+              if report.get("was_cancelled") or not success or success + failed != expected:
+                  raise RuntimeError(f"Incomplete {stage} replay")
+              if report["output_sequence_length"]["min"] <= 0:
+                  raise RuntimeError(f"Empty {stage} completion")
+              if stage == "warmup":
+                  if failed != rejected or min(events.values()) <= 0:
+                      raise RuntimeError("Warm-up had unexpected errors or missing worker or router store events")
+                  sys.exit(0)
+
+              before = json.loads((root / "warmup-events.json").read_text())
+              if events.keys() != before.keys():
+                  raise RuntimeError("Worker addresses changed during replay")
+              delta = {k: events[k] - before[k] for k in events}
+              print("KV stores during replay:", delta)
+              if min(delta.values()) <= 0:
+                  raise RuntimeError("Expected new stores on both workers and the router")
+
+              ttft = report["time_to_first_token"]["p50"]
+              generation = report["output_token_throughput_per_user"]["p50"]
+              per_gpu = report["output_token_throughput"]["avg"] / 8
+              print(f"TTFT p50 {ttft:.2f} ms, Gen TPS/user p50 {generation:.3f}, output tok/s/GPU {per_gpu:.2f}")
+              print("Both targets met:", ttft < 5000 and generation >= 50)
+              if failed != rejected:
+                  raise RuntimeError("Unexpected replay errors. Inspect the AIPerf export.")
+              PY
+              options=(-m "$TARGET_MODEL" --tokenizer "$TARGET_MODEL" --tokenizer-revision "$TOKENIZER_REVISION"
+                       --tokenizer-trust-remote-code --url "http://$ENDPOINT" --streaming --ui simple
+                       --input-file /tmp/trace.jsonl --custom-dataset-type mooncake_trace --random-seed 42)
+              aiperf profile "${options[@]}" --num-requests 32 --concurrency 24 --artifact-dir "$root/warmup"
+              python /tmp/verify.py warmup
+              aiperf profile "${options[@]}" --num-requests 3541 \
+                  --prompt-input-tokens-block-size 512 --use-server-token-count --extra-inputs ignore_eos:true \
+                  --concurrency "$CONCURRENCY" --artifact-dir "$root/full" \
+                  --request-timeout-seconds 1200 --workers-max "$CONCURRENCY" --export-http-trace
+              python /tmp/verify.py full
+          env:
+            - name: ENDPOINT
+              value: qwen38fn-gb300-agg-bench:8000
+            - name: CONCURRENCY
+              value: "98"
+            - name: TARGET_MODEL
+              value: Inferact/Qwen3.8-Flash-Next-NVFP4
+            - name: AIPERF_HTTP_CONNECTION_LIMIT
+              value: "1024"
+            - name: AIPERF_HTTP_SO_RCVTIMEO
+              value: "120"
+            - name: AIPERF_SERVICE_PROFILE_CONFIGURE_TIMEOUT
+              value: "3600"
+            - name: AIPERF_DATASET_CONFIGURATION_TIMEOUT
+              value: "3600"
+            - name: JOB_NAME
+              valueFrom:
+                fieldRef:
+                  apiVersion: v1
+                  fieldPath: metadata.labels['job-name']
+            - name: HF_HOME
+              value: /shared-model-cache
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: TRANSFORMERS_OFFLINE
+              value: "1"
+            - name: TOKENIZER_REVISION
+              value: 103a7608316173ca6edd49929544244de7ffda70
+            - name: HF_MODULES_CACHE
+              value: /tmp/hf_modules
+          resources:
+            requests:
+              cpu: "12"
+              memory: 24Gi
+            limits:
+              cpu: "32"
+              memory: 96Gi
+          volumeMounts:
+            - name: shared-model-cache
+              mountPath: /shared-model-cache/hub
+              subPath: qwen38fn-gb300/hub
+              readOnly: true
+            - name: shared-model-cache
+              mountPath: /shared-model-cache/perf
+              subPath: qwen38fn-gb300/perf
+            - name: trace
+              mountPath: /trace
+              readOnly: true
