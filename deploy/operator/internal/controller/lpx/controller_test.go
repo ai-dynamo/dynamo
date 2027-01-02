@@ -47,6 +47,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/yaml"
 )
 
@@ -1330,8 +1331,10 @@ func TestLPXPublicationChecksLiveChild(t *testing.T) {
 	dgd.Annotations[consts.KubeAnnotationGroveUpdateStrategy] = "Coherent"
 	r, selected := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
 	objects := lpxMaterializedObjects(t, r, child, dgd, selected)
-	createLPXTestObjects(t, ctx, r.Client, objects...)
 	pcs := findLPXTestPodCliqueSet(t, objects)
+	pcs.Spec.UpdateStrategy = &grovev1alpha1.PodCliqueSetUpdateStrategy{Type: grovev1alpha1.CoherentStrategy}
+	pcs.Status.UpdateProgress = &grovev1alpha1.PodCliqueSetUpdateProgress{UpdateStartedAt: metav1.Now()}
+	createLPXTestObjects(t, ctx, r.Client, objects...)
 	base := r.apiReader.(client.WithWatch)
 	for _, change := range []string{"failed", "replaced", "edited", "deleting", "current"} {
 		r.apiReader = interceptor.NewClient(base, interceptor.Funcs{Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -3130,6 +3133,8 @@ func TestLPXReconcileWaitsForMatchingDGDRevision(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Log("Observe the source and child at different handoff revisions")
 			child, dgd, registry := newLPXTestDGD(t, lpx.PipelineSingle)
+			child.Status.ObservedGeneration = child.Generation
+			child.Status.Components = map[string]v1alpha1.LPXComponentStatus{"lpx": {ComponentReplicaStatus: v1beta1.ComponentReplicaStatus{Replicas: 1, UpdatedReplicas: 1, AvailableReplicas: new(int32(1))}}}
 			r := newLPXTestReconciler(t, registry, child, dgd)
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(dgd), dgd))
 			dgd.GetComponentByName("lpx").Replicas = new(int32(2))
@@ -3150,6 +3155,10 @@ func TestLPXReconcileWaitsForMatchingDGDRevision(t *testing.T) {
 			require.NoError(t, err)
 			require.Zero(t, result, "source and child watches resume the handoff")
 			require.NoError(t, r.Get(t.Context(), request.NamespacedName, child))
+			row := child.Status.Components["lpx"]
+			require.EqualValues(t, 1, row.Replicas)
+			require.Equal(t, new(int32(1)), row.AvailableReplicas)
+			require.Equal(t, dgdAhead, row.UpdatedReplicas == 1)
 			require.Len(t, child.Status.Conditions, 1)
 			observed := meta.FindStatusCondition(child.Status.Conditions, "Ready")
 			require.NotNil(t, observed)
@@ -3168,6 +3177,8 @@ func TestLPXReconcileWaitsForMatchingDGDRevision(t *testing.T) {
 				require.NoError(t, err)
 				child.Generation++
 				require.NoError(t, r.Update(t.Context(), child))
+				reconcileAndReload(t, r, child)
+				require.Zero(t, child.Status.Components["lpx"].UpdatedReplicas)
 			} else {
 				require.NoError(t, r.Update(t.Context(), dgd))
 			}
@@ -3925,6 +3936,18 @@ func TestLPXTemplateChangeDuringDownload(t *testing.T) {
 				require.EqualValues(t, 1, child.Status.Components["lpx"].UpdatedReplicas)
 				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
 				require.Equal(t, rv, pcs.ResourceVersion)
+				legacy := pcs.DeepCopy()
+				for _, template := range legacy.Spec.Template.Cliques {
+					template.Annotations[dynamo.LPXRestartRevisionAnnotation] = "tenant"
+				}
+				dgd.Status.Restart = &v1beta1.RestartStatus{ObservedID: "manual", Phase: v1beta1.RestartPhaseCompleted}
+				copy := child.DeepCopy()
+				adoptCompletedRestart(copy, dgd, legacy)
+				require.Empty(t, dynamo.LPXRestartRevision(copy.Annotations))
+				dgd.Status.Restart.Phase = v1beta1.RestartPhaseRestarting
+				child.Generation++
+				adoptCompletedRestart(child, dgd, legacy)
+				require.NotEmpty(t, dynamo.LPXRestartRevision(child.Annotations))
 			}
 		})
 	}
@@ -3944,6 +3967,21 @@ func TestLPXPartialRegistryChange(t *testing.T) {
 			publishBoundLPXForTest(t, r, child, selected, pcs)
 			reconcileAndReload(t, r, child)
 			require.True(t, workloadApplied(child))
+			if missing == "draft-build" {
+				invalid := t.TempDir()
+				writeLPXTestBuild(t, invalid, "target-build", []int{9, 10}, lpx.PipelineSingle)
+				writeLPXTestBuild(t, invalid, "draft-build", []int{7, 8}, lpx.PipelineHybrid)
+				replacement, err := lpx.NewModelRegistry(invalid, nil)
+				require.NoError(t, err)
+				r.modelRegistry = replacement
+				_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
+				require.ErrorContains(t, err, "LPU-only")
+				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(child), child))
+				for _, name := range []string{"draft", "lpx"} {
+					require.Zero(t, child.Status.Components[name].UpdatedReplicas)
+				}
+				require.Equal(t, new(int32(1)), child.Status.Components["lpx"].AvailableReplicas)
+			}
 			root := t.TempDir()
 			readable, index := "target-build", 2
 			if missing == "target-build" {
@@ -5105,10 +5143,13 @@ func TestLPXUnobservedDraftReplicas(t *testing.T) {
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
 	pcs.Finalizers = nil
 	require.NoError(t, r.Update(ctx, pcs))
-	result := reconcileAndReload(t, r, child)
-	require.Positive(t, result.RequeueAfter)
+	before := child.DeepCopy()
+	reconcileAndReload(t, r, child)
+	require.True(t, lpxGraphDeploymentPredicate().Update(event.UpdateEvent{ObjectOld: before, ObjectNew: child}))
 	require.Zero(t, child.Status.Components["draft"].UpdatedReplicas)
 	require.True(t, apierrors.IsNotFound(r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs)))
+	reconcileAndReload(t, r, child)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
 }
 
 func TestLPXWaitsForAllScalingGroups(t *testing.T) {
@@ -5421,6 +5462,7 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 	}{
 		{name: "interior failure leaves the other engine's suffix removable", firstExpired: 0, secondDeadline: new(int64(60)), wantFirst: 3, wantSecond: 1, wantRequests: 4},
 		{name: "healthy neighbor survives failure cleanup", firstExpired: 2, secondHealthy: true, secondDeadline: new(int64(60)), wantFirst: 2, wantSecond: 2, wantRequests: 4},
+		{name: "independent explicit reductions", reduce: true, firstExpired: 2, failWrite: "scale", wantFirst: 3, wantSecond: 1, wantRequests: 4},
 		{name: "scale conflict during reduction", reduce: true, failWrite: "scale", firstExpired: 2, secondDeadline: new(int64(60)), wantFirst: 3, wantSecond: 1, wantRequests: 4},
 		{name: "scale conflict after external reduction", reduce: true, failWrite: "scale", secondExternal: true, firstExpired: 2, secondDeadline: new(int64(60)), wantFirst: 3, wantSecond: 1, wantRequests: 4},
 		{name: "delete conflict after external reduction", reduce: true, failWrite: "delete", secondExternal: true, firstExpired: 2, secondDeadline: new(int64(60)), wantFirst: 2, wantSecond: 1, wantRequests: 4},
@@ -5533,6 +5575,9 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 			if tc.reduce {
 				require.NoError(t, r.Get(t.Context(), key.NamespacedName, child))
 				dgd.Spec.Components[0].Replicas = new(int32(2))
+				if tc.secondDeadline == nil {
+					dgd.Spec.Components[1].Replicas = new(int32(1))
+				}
 				updateTestDGD(t, r, child, dgd)
 				if tc.secondExternal {
 					group := &grovev1alpha1.PodCliqueScalingGroup{}
@@ -5558,14 +5603,7 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, requests, tc.wantRequests)
 			if tc.failWrite != "" {
-				for _, req := range requests {
-					require.Equal(t, original[req.Name].UID, req.UID)
-					require.True(t, req.DeletionTimestamp.IsZero())
-					ref := req.Spec.MaterializationTarget.PodCliqueScalingGroupRef
-					if ref.Name == secondWorkload.ScalingGroup() {
-						require.Zero(t, ref.ReplicaIndex)
-					}
-				}
+				checkLPXConflictSurvivors(t, requests, original, secondWorkload.ScalingGroup())
 			}
 			if tc.coherent {
 				t.Log("Retain owned expiry evidence and resume scale-down after rollout completion")
@@ -5631,7 +5669,31 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 			again, err := r.getPipelineRequests(t.Context(), pcs)
 			require.NoError(t, err)
 			require.Equal(t, requests, again)
+			if tc.reduce {
+				verifyLPXRegrowth(t, r, child, dgd, pcs, requests, original)
+			}
 		})
+	}
+}
+
+func verifyLPXRegrowth(t *testing.T, r *graphReconciler, child *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet, requests, original map[string]*lpxv1alpha1.LPUPipelineRequest) {
+	t.Helper()
+	dgd.Spec.Components[0].Replicas = new(int32(3))
+	updateTestDGD(t, r, child, dgd)
+	for range 3 {
+		reconcileAndReload(t, r, child)
+	}
+	restored, err := r.getPipelineRequests(t.Context(), pcs)
+	require.NoError(t, err)
+	expected := 3 + int(ptr.Deref(dgd.Spec.Components[1].Replicas, 1))
+	require.Len(t, restored, expected)
+	for name, request := range requests {
+		require.Equal(t, request.UID, restored[name].UID)
+	}
+	for name, request := range restored {
+		if requests[name] == nil {
+			require.NotEqual(t, original[name].UID, request.UID)
+		}
 	}
 }
 
@@ -6332,4 +6394,16 @@ func failLPXGroupWrite(t *testing.T, base client.WithWatch, group, write string,
 			return cl.Delete(ctx, obj, opts...)
 		},
 	})
+}
+
+func checkLPXConflictSurvivors(t *testing.T, requests, original map[string]*lpxv1alpha1.LPUPipelineRequest, second string) {
+	t.Helper()
+	for _, req := range requests {
+		require.Equal(t, original[req.Name].UID, req.UID)
+		require.True(t, req.DeletionTimestamp.IsZero())
+		ref := req.Spec.MaterializationTarget.PodCliqueScalingGroupRef
+		if ref.Name == second {
+			require.Zero(t, ref.ReplicaIndex)
+		}
+	}
 }

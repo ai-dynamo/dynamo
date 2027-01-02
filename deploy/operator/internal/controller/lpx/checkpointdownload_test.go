@@ -215,6 +215,9 @@ func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dgd := loadTestDGD(t, lpx.PipelineHybrid, filepath.Join(root, "first"))
+			sibling := dgd.Spec.Components[0].DeepCopy()
+			sibling.ComponentName = "a"
+			dgd.Spec.Components = append(dgd.Spec.Components, *sibling)
 			child := newLPXTestDeployment(t, dgd)
 			registry := newModelDownloadRegistry(t)
 			registry.ready = map[string]bool{checkpointTestKey: true}
@@ -230,10 +233,7 @@ func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
 			}
 			pin := r.downloads.jobs[checkpointTestKey]
 			dgd.Spec.Components[0].LPX.BuildID = filepath.Join(root, "second")
-			sibling := dgd.Spec.Components[0].DeepCopy()
-			sibling.ComponentName = "a"
-			sibling.LPX.BuildID = modelDownloadTestBuildID
-			dgd.Spec.Components = append(dgd.Spec.Components, *sibling)
+			dgd.Spec.Components[1].LPX.BuildID = modelDownloadTestBuildID
 			registry.acquired = nil
 			resolved, waiting, err := r.prepareWorkloads(t.Context(), child, dgd, false)
 			require.Equal(t, []string{filepath.Join(root, "second")}, registry.acquired)
@@ -243,6 +243,17 @@ func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
 			require.Same(t, pin, r.downloads.jobs[checkpointTestKey])
 			dgd.Spec.Components[1].LPX.BuildID = "relative-without-registry"
 			dgd.Spec.Components[0].LPX.BuildID = filepath.Join(root, "first")
+			conductor := dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXConductor)
+			prior := conductor.PodTemplate.DeepCopy()
+			pod := &conductor.PodTemplate.Spec
+			pod.ResourceClaims = []corev1.PodResourceClaim{{Name: "gpu", ResourceClaimName: new("missing")}}
+			pod.Containers[0].Resources = corev1.ResourceRequirements{Claims: []corev1.ResourceClaim{{Name: "gpu"}}}
+			attempts := pin.failures
+			_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
+			require.ErrorContains(t, err, "failed to get ResourceClaim")
+			require.Same(t, pin, r.downloads.jobs[checkpointTestKey])
+			require.Equal(t, attempts, pin.failures)
+			conductor.PodTemplate = prior
 			dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXAgent).Replicas = new(int32(50))
 			_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
 			require.Error(t, err)
@@ -256,7 +267,7 @@ func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
 				require.Len(t, resolved, 1)
 				require.Same(t, pin, r.downloads.jobs[checkpointTestKey])
 			}
-			dgd.Spec.Components = dgd.Spec.Components[:1]
+			dgd.Spec.Components[1].LPX.BuildID = filepath.Join(root, "first")
 			_, progress, err := r.prepareWorkloads(t.Context(), child, dgd, true)
 			require.NoError(t, err)
 			require.Equal(t, tc.exhausted, progress.waiting)

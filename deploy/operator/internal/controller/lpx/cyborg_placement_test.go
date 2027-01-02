@@ -200,13 +200,30 @@ func TestLPXCyborgPlacementReportsRefusedPlanOneTime(t *testing.T) {
 	require.NoError(t, err)
 	pcs, _, err := r.renderPodCliqueSet(ctx, child, dgd, workloads, nil)
 	require.NoError(t, err)
-	createLPXTestObjects(t, ctx, r.Client, materializeLPXTestPCS(t, child, pcs, map[string]int32{workloads[0].ScalingGroup(): 2})...)
+	objects := materializeLPXTestPCS(t, child, pcs, map[string]int32{workloads[0].ScalingGroup(): 1})
+	markLPXTestObjectsReady(objects)
+	createLPXTestObjects(t, ctx, r.Client, objects...)
 	key := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
 	for range 3 {
 		_, err = r.Reconcile(ctx, key)
 		require.NoError(t, err)
 	}
 
+	clique := getResource[*grovev1alpha1.PodClique](t, objects, workloads[0].ConductorCliqueName(0))
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(clique), clique))
+	clique.Status.ObservedGeneration = new(clique.Generation)
+	markLPXTestObjectsReady([]client.Object{clique})
+	require.NoError(t, r.Update(ctx, clique))
+	for index, fabric := range []string{"a", "b"} {
+		pod := newTestReleasedCyborgPod(clique, index)
+		pod.Spec.HostNetwork = true
+		pod.Spec.NodeName = "gpu-" + fabric
+		pod.Spec.SchedulingGates = nil
+		pod.Labels[cyborgFabricPodLabel] = fabric
+		pod.Labels[cyborgFabricPodRankLabel] = "0"
+		pod.Labels[cyborgReplicaIndexLabel] = strconv.Itoa(index)
+		createLPXTestObjects(t, ctx, r.Client, pod)
+	}
 	t.Log("The scheduler commits a plan with the one Cyborg partition of the build in two fabric pods")
 	placeTestPipelineRequests(t, ctx, r, pcs, workloads[0].ScalingGroup(), lpxv1alpha1.RequestPhaseBound, "a", "b")
 	result, err := r.Reconcile(ctx, key)
@@ -217,7 +234,8 @@ func TestLPXCyborgPlacementReportsRefusedPlanOneTime(t *testing.T) {
 	require.Equal(t, metav1.ConditionFalse, ready.Status, "the parent reads a failure only from a false Ready")
 	require.Equal(t, v1alpha1.LPXReadyReasonFailed, ready.Reason)
 	require.Contains(t, ready.Message, `gets no pipeline stages: Cyborg partition 0 is in fabric pods "a" and "b"`)
-	require.False(t, meta.IsStatusConditionTrue(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition))
+	require.Equal(t, new(int32(1)), child.Status.Components["lpx"].AvailableReplicas)
+	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition).Reason)
 	require.Equal(t, child.Generation, child.Status.ObservedGeneration, "the refusal is the result for this generation")
 	require.Zero(t, result, "no retry for the refusal")
 
@@ -793,6 +811,12 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			want:     []string{"0 b 0/0", "1 a 0/1"}, wantStages: []string{"1/2 1,3", "-"}, wantCapacity: 2,
 		},
 		{
+			name:     "a staged prior UID holds an otherwise complete multistage plan",
+			replicas: 1, capacity: 2, nodes: nodes("a", "b"), layout: "1,1,0,0",
+			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "b")}, wantPending: new(true),
+			pods: []*corev1.Pod{staged(placed(0, "a", 0), "0", "2", "1,3"), staged(placed(1, "b", 0), "1", "2", "1,3"), earlierClique(staged(placed(2, "a", 0), "0", "2", "1,3"))},
+			want: []string{"0 a 0/0", "1 b 0/1", "2 a 0/2"}, wantStages: []string{"0/2 1,3", "1/2 1,3", "0/2 1,3"}, wantCapacity: 2,
+		}, {
 			name:     "a departing pod does not hold a completed single stage",
 			replicas: 1, capacity: 1, nodes: nodes("a"), layout: "0,1,1,0",
 			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "a")}, wantPending: new(false),
@@ -802,9 +826,8 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			name:     "a plan with one stage has no hold: a standalone Cyborg looks for no peer and answers none",
 			replicas: 1, capacity: 1, nodes: nodes("a"), layout: "0,1,1,0",
 			requests: []*lpxv1alpha1.LPUPipelineRequest{planned("a", "a")},
-
-			pods: []*corev1.Pod{placed(0, "a", 0), leaving(staged(placed(1, "a", 0), "0", "1", "4"))},
-			want: []string{"0 a 0/0"}, wantStages: []string{"0/1 4"}, wantCapacity: 1,
+			pods:     []*corev1.Pod{placed(0, "a", 0), leaving(staged(placed(1, "a", 0), "0", "1", "4"))},
+			want:     []string{"0 a 0/0"}, wantStages: []string{"0/1 4"}, wantCapacity: 1,
 		},
 		{
 			name:     "a Pod with a stage and a deletion mark in a terminal phase holds no rank: its Cyborg does not run",

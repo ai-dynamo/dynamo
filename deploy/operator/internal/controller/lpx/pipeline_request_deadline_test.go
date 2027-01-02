@@ -307,6 +307,7 @@ func TestExpiredPipelineRequestSuffix(t *testing.T) {
 			for _, index := range tc.expired {
 				expired = append(expired, requests[index])
 			}
+			slices.Reverse(requests)
 			replicas, removed := expiredPipelineRequestSuffix(requests, expired, tc.replicas, nil)
 			require.Equal(t, tc.wantReplicas, replicas)
 			var names []string

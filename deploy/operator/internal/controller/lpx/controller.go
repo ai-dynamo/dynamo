@@ -222,12 +222,7 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 	var capacityErr error
 	var pendingPlacement map[string]bool
 	var applied bool
-	if pcs == nil {
-		if clearUpdatedReplicas(deployment) {
-			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for PodCliqueSet recreation")
-			return ctrl.Result{RequeueAfter: time.Nanosecond}, nil
-		}
-	} else {
+	if pcs != nil {
 		adoptCompletedRestart(deployment, dgd, pcs)
 		if !pcs.DeletionTimestamp.IsZero() {
 			invalidateChangedReplicas(deployment, dgd, pcs)
@@ -276,7 +271,12 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 	var external map[string]bool
 	var byComponent map[string]*grovev1alpha1.PodCliqueScalingGroup
 	intent := requestsByGroup(deployment, dgd, pcsgs, requests, workloads)
-	if pcs != nil {
+	if pcs == nil {
+		if clearUpdatedReplicas(deployment) {
+			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for PodCliqueSet recreation")
+			return progress.nextCheck(ctrl.Result{}), err
+		}
+	} else {
 		appliedRequests := appliedPipelineRequests(pcs, pcsgs, requests)
 		byComponent, external = r.reconcileReadiness(ctx, deployment, dgd, pcs, pcsgs, pclqs, appliedRequests, intent, pendingPlacement, progress.invalidGroups, applied)
 	}
@@ -326,7 +326,7 @@ func (r *graphReconciler) matchingDGD(ctx context.Context, deployment *v1alpha1.
 	restartToken := dynamo.LPXRestartToken(dgd, deployment.Annotations[dynamo.LPXRestartAnnotation])
 	if revision, err := dynamo.LPXInputRevision(dgd, restartToken); err != nil {
 		return nil, fmt.Errorf("compute DynamoGraphDeployment input revision: %w", err)
-	} else if deployment.Spec.InputRevision != revision {
+	} else if deployment.Spec.InputRevision != revision || dynamo.LPXRestartPending(dgd, deployment) != 0 {
 		if deployment.Status.ObservedGeneration != deployment.Generation {
 			clearUpdatedReplicas(deployment)
 		}
@@ -1041,11 +1041,11 @@ func placementWidthPending(pcs *grovev1alpha1.PodCliqueSet, w *lpx.Workload) boo
 // the newer child annotation intact. Use that template for this observation.
 func adoptCompletedRestart(child *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet) {
 	restart := dgd.Status.Restart
-	if restart == nil || restart.Phase != v1beta1.RestartPhaseCompleted || restart.ObservedID != child.Annotations[dynamo.LPXRestartAnnotation] || dynamo.LPXRestartRevision(child.Annotations) == "" {
+	if restart == nil || restart.Phase != v1beta1.RestartPhaseCompleted && (child.Status.ObservedGeneration != child.Generation || !meta.IsStatusConditionTrue(child.Status.Conditions, v1alpha1.LPXReadyCondition)) || restart.ObservedID != child.Annotations[dynamo.LPXRestartAnnotation] || dynamo.LPXRestartRevision(child.Annotations) == "" {
 		return
 	}
 	for _, template := range pcs.Spec.Template.Cliques {
-		if template.Annotations[consts.RestartAnnotation] != restart.ObservedID || template.Annotations[dynamo.LPXRestartRevisionAnnotation] != "" {
+		if template.Annotations[consts.RestartAnnotation] != restart.ObservedID || template.Annotations[dynamo.LPXRestartRevisionAnnotation] == child.Annotations[dynamo.LPXRestartRevisionAnnotation] {
 			return
 		}
 	}
@@ -1097,15 +1097,16 @@ func availableCheckpointSources(dgd *v1beta1.DynamoGraphDeployment, byComponent 
 	dgd = dgd.DeepCopy()
 	dgd.Spec.Components = slices.DeleteFunc(dgd.Spec.Components, func(c v1beta1.DynamoComponentDeploymentSharedSpec) bool {
 		key := byComponent[c.ComponentName]
-		return len(groups[c.ComponentName]) != 1 || key == "" || slices.Contains(pendingBuilds, key)
+		return len(groups[c.ComponentName]) != 1 || !lpx.CanUseCheckpoint(&c) || key == "" || slices.Contains(pendingBuilds, key)
 	})
 	return dgd
 }
 
 func (q *downloadQueue) retainCheckpointSources(dgd *v1beta1.DynamoGraphDeployment, byComponent map[string]string, progress *downloadProgress) map[string]bool {
+	groups := lpx.ComponentGroups(dgd)
 	consumers := map[string]bool{}
 	for name, key := range byComponent {
-		if lpx.CanUseCheckpoint(dgd.GetComponentByName(name)) {
+		if len(groups[name]) == 1 && lpx.CanUseCheckpoint(dgd.GetComponentByName(name)) {
 			consumers[key] = true
 		}
 	}
@@ -1116,6 +1117,9 @@ func (q *downloadQueue) retainCheckpointSources(dgd *v1beta1.DynamoGraphDeployme
 			return false
 		}
 		if len(ref.checkpointSources) > 0 {
+			if len(consumers) == 0 {
+				return false
+			}
 			oldPins[key] = true
 			for _, source := range ref.checkpointSources {
 				if consumers[source] {
