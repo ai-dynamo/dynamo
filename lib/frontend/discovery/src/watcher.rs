@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{HashMap, HashSet};
@@ -5820,13 +5820,16 @@ request_classifier:
             Arc::new(Metrics::new()),
         );
 
-        let card = serde_json::to_value(ModelDeploymentCard::with_name_only("model")).unwrap();
+        let mut model = ModelDeploymentCard::with_name_only("model");
+        model.model_type = ModelType::Chat;
+        model.model_input = ModelInput::Tokens;
+        let card = serde_json::to_value(model).unwrap();
         let mut legacy_card = card.clone();
         let legacy_runtime = legacy_card["runtime_config"].as_object_mut().unwrap();
         legacy_runtime.insert("structural_tag_mode".into(), serde_json::json!("on"));
         legacy_runtime.insert("structural_tag_scope".into(), serde_json::json!("always"));
 
-        let mut future_card = card;
+        let mut future_card = card.clone();
         future_card["runtime_config"]["structural_tag"] = serde_json::json!({
             "scope": "always",
             "future_option": true
@@ -5857,5 +5860,7 @@ request_classifier:
 
         assert_eq!(legacy.card.runtime_config.structural_tag, expected);
         assert_eq!(future.card.runtime_config.structural_tag, expected);
+        assert_eq!(legacy.mdc_checksum, future.mdc_checksum);
+        assert_ne!(legacy.mdc_checksum, normalize(3, card).mdc_checksum);
     }
 }

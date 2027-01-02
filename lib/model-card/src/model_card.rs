@@ -1555,15 +1555,28 @@ impl ModelDeploymentCard {
                     crate::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY,
                 );
 
-                // The frontend can override a parser after discovery. Isolate
-                // active grammar gates before the route builds a prompt or
-                // chooses visible stops. Missing and false keep the old checksum.
+                // A token chat route builds one preprocessor from the first card.
+                // Discovery normalizes legacy tag settings before this check. A
+                // parser can also require tags without an explicit tag policy.
                 if self.requires_preprocessing() && self.model_type.supports_chat() {
                     let config = &self.runtime_config;
                     use crate::local_model::runtime_config::{
                         TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
                         TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
                     };
+                    if config.structural_tag.is_some()
+                        || config.tool_call_parser.is_some()
+                        || config.reasoning_parser.is_some()
+                    {
+                        append_contract_checksum(&mut bytes_to_hash, "structural_tag", &serde_json::json!({
+                            "config": config.structural_tag,
+                            "tool_call_parser": config.tool_call_parser,
+                            "reasoning_parser": config.reasoning_parser,
+                            "exclude_tools_when_tool_choice_none": config.exclude_tools_when_tool_choice_none,
+                        }));
+                    }
+                    // Parser overrides apply later, so isolate active grammar
+                    // gates even on cards without parsers. Missing equals false.
                     for key in [
                         TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
                         TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
@@ -4521,6 +4534,44 @@ mod ownership_tests {
             nemotron.mdcsum(),
             "88381ff5b5f10389bacc63e1e2bac947a76ffc5b32c4864b7499f0d10928a96e"
         );
+    }
+
+    #[test]
+    fn token_chat_workers_isolate_structural_tag_policy() {
+        for (input, model, separate) in [
+            (ModelInput::Tokens, ModelType::Chat, true),
+            (ModelInput::Text, ModelType::Chat, false),
+            (ModelInput::Tokens, ModelType::Completions, false),
+        ] {
+            let checksum = |configure: fn(&mut ModelRuntimeConfig)| {
+                let mut card = ModelDeploymentCard::with_name_only("model");
+                card.model_input = input;
+                card.model_type = model;
+                configure(&mut card.runtime_config);
+                card.mdcsum().to_owned()
+            };
+            let disabled = checksum(|_| {});
+            let enabled = checksum(|config| config.structural_tag = Some(Default::default()));
+            let strict = checksum(|config| {
+                config.structural_tag = Some(StructuralTagConfig {
+                    schema: StructuralTagSchemaMode::Strict,
+                    ..Default::default()
+                });
+            });
+            assert_eq!(disabled != enabled, separate);
+            assert_eq!(enabled != strict, separate);
+
+            // Some parser families require tags even without operator opt-in.
+            let intrinsic = checksum(|config| config.tool_call_parser = Some("kimi_k2".into()));
+            assert_eq!(disabled != intrinsic, separate);
+            let reasoning = checksum(|config| config.reasoning_parser = Some("qwen3".into()));
+            assert_eq!(disabled != reasoning, separate);
+            let keep_tools = checksum(|config| {
+                config.structural_tag = Some(Default::default());
+                config.exclude_tools_when_tool_choice_none = false;
+            });
+            assert_eq!(enabled != keep_tools, separate);
+        }
     }
 
     #[test]

@@ -2620,6 +2620,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hermes_tag_policy_changes_rebuild_the_route_after_the_last_lease() {
+        use dynamo_model_card::local_model::runtime_config::{
+            StructuralTagConfig,
+            StructuralTagScope::{self, Always, Auto},
+        };
+        use dynamo_model_card::model_type::{ModelInput, ModelType};
+
+        fn worker(id: u64, scope: Option<StructuralTagScope>) -> DesiredInstance {
+            let mut card = ModelDeploymentCard::with_name_only("model");
+            card.model_type = ModelType::Chat;
+            card.model_input = ModelInput::Tokens;
+            card.runtime_config.tool_call_parser = Some("hermes".into());
+            card.runtime_config.structural_tag = scope.map(|scope| StructuralTagConfig {
+                scope,
+                ..Default::default()
+            });
+            // FakeHost reads the checksum from source_path for list snapshots.
+            let mut desired = instance(id, card.mdcsum());
+            card.source_path = desired.card.source_path.take();
+            desired.card = card;
+            desired
+        }
+
+        for (before, after) in [
+            (Some(Always), None),
+            (None, Some(Always)),
+            (Some(Always), Some(Auto)),
+            (Some(Auto), Some(Always)),
+        ] {
+            for overlap in [false, true] {
+                let (host, mut starts) = FakeHost::new();
+                let mut controller = ModelDiscoveryController::new(host.clone());
+                let old = worker(1, before);
+                let new = worker(2, after);
+                controller.apply_added(old.clone());
+                controller.start_queued_builds();
+                host.release.add_permits(1);
+                finish_build(&mut controller).await;
+                starts.try_recv().unwrap();
+                let admitted = host.admissions.lock().unwrap()[0].clone();
+
+                if overlap {
+                    // The old process has exited but its lease is still live.
+                    controller.apply_added(new.clone());
+                    assert_eq!(*admitted.borrow(), vec![1]);
+                    controller.apply_removed(&old.key);
+                } else {
+                    // A new-only list overtakes the watch and adds before removing.
+                    controller.apply_reconciliation(
+                        ReconciliationResult {
+                            revision: controller.revision,
+                            instances: Ok(vec![discovery_instance(&new)]),
+                        },
+                        &NamespaceFilter::Global,
+                    );
+                }
+                assert!(admitted.borrow().is_empty());
+                assert!(admitted.has_changed().is_err());
+                controller.start_queued_builds();
+                host.release.add_permits(1);
+                finish_build(&mut controller).await;
+                let successor = starts.try_recv().unwrap().representative;
+                assert_eq!(
+                    successor.card.runtime_config.structural_tag,
+                    new.card.runtime_config.structural_tag
+                );
+                assert_eq!(*host.admissions.lock().unwrap()[1].borrow(), vec![2]);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn hermes_timing_stays_with_the_admitted_generation() {
         use dynamo_model_card::local_model::runtime_config::{
             TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY as NATIVE,
@@ -2644,8 +2716,8 @@ mod tests {
                 card.runtime_config.tool_call_parser = Some("hermes".into());
             }
             // Discovery computes the checksum before the frontend override.
-            // Also cover a delayed worker that did not opt in to tags.
-            if override_parser || !delayed {
+            // Keep the tag policy equal so only timing separates these workers.
+            if override_parser {
                 card.runtime_config.structural_tag = Some(Default::default());
             }
             card.runtime_config.context_length = Some(context);
