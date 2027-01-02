@@ -23,7 +23,7 @@ from sglang.srt.parser.conversation import chat_templates
 from transformers import AutoTokenizer
 
 from dynamo._core import Client, Context
-from dynamo.common.http import fetch_bytes
+from dynamo.common.http import HttpStatusError, fetch_bytes
 from dynamo.common.http.media_reference import max_media_bytes
 from dynamo.common.http.url_validator import UrlValidationPolicy, validate_media_url
 from dynamo.common.memory.multimodal_embedding_cache_manager import (
@@ -45,6 +45,7 @@ from dynamo.common.multimodal.image_loader import (
 )
 from dynamo.common.multimodal.media_descriptor import decoded_content_hash_key
 from dynamo.common.multimodal.media_source import (
+    describe_media_source,
     is_local_media_url,
     read_local_media_bytes,
 )
@@ -54,7 +55,11 @@ from dynamo.common.multimodal.nvdec_decoder import (
     probe_video_codec,
     should_use_nvdec,
 )
-from dynamo.common.multimodal.video_loader import VideoLoader
+from dynamo.common.multimodal.video_loader import (
+    VideoLoader,
+    is_non_video,
+    unsupported_video_input,
+)
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.env import env_bool
 from dynamo.llm import MultimodalEmbeddingCachePublisher
@@ -655,18 +660,27 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 # Success is cached in sys.modules, so the cost is first
                 # request only.
                 if not _software_video_decoder_imports():
-                    raise video_decoder_missing("sglang", "decord2", "decord", codec)
+                    missing = video_decoder_missing(
+                        "sglang", "decord2", "decord", codec
+                    )
+                    # Non-video bytes are client input; install guidance would
+                    # mislead.
+                    if is_non_video(content, codec):
+                        raise unsupported_video_input(
+                            describe_media_source(url), missing
+                        )
+                    raise missing
                 # A software decoder exists; the bytes are already here and
                 # were fetched under policy. Hand them over instead of the URL.
                 return content
             # Constructing the decoder opens the container and reads its frame
             # index, so keep it off the event loop.
             return await asyncio.to_thread(NvdecVideoDecoder, content)
-        except MissingMediaDecoderError:
-            # The preflight above is the actionable error this path exists to
-            # raise. Letting the broad handler below catch it would return the
-            # bytes anyway and reproduce exactly the deep-SGLang failure it
-            # replaces.
+        except (MissingMediaDecoderError, HttpStatusError):
+            # The preflight above raises the actionable error this path exists
+            # for, or a 415 for non-video bytes. Letting the broad handler below
+            # catch it would return the bytes anyway and reproduce exactly the
+            # deep-SGLang failure it replaces.
             raise
         except Exception as exc:  # noqa: BLE001 - decoder fallback is intentional
             # The decoder failed but the validated bytes are here, so hand
@@ -720,14 +734,30 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
             ]
             # Without this preflight these deployments -- the ones MOST likely
             # to lack a decoder entirely -- still get the deep
-            # "No module named 'decord'" with the payload repr embedded. No
-            # bytes were fetched here, so the codec cannot be named. Only str
-            # items count: pre-decoded frontend variants need no decoder.
-            if (
-                any(isinstance(media_input, str) for media_input in media_inputs)
-                and not _software_video_decoder_imports()
-            ):
-                raise video_decoder_missing("sglang", "decord2", "decord", None)
+            # "No module named 'decord'" with the payload repr embedded. Only
+            # str items count: pre-decoded frontend variants need no decoder.
+            # The first one fails the request, so read only that one to tell
+            # non-video input from a missing decoder.
+            video_url = next(
+                (item for item in validated if isinstance(item, str)), None
+            )
+            if video_url is not None and not _software_video_decoder_imports():
+                if urlparse(video_url).scheme in ("http", "https"):
+                    content = await fetch_bytes(
+                        video_url,
+                        30.0,
+                        policy=self._url_policy,
+                        max_bytes=max_media_bytes(),
+                    )
+                else:
+                    content = await read_local_media_bytes(video_url, self._url_policy)
+                codec = probe_video_codec(content)
+                missing = video_decoder_missing("sglang", "decord2", "decord", codec)
+                if is_non_video(content, codec):
+                    raise unsupported_video_input(
+                        describe_media_source(video_url), missing
+                    )
+                raise missing
             fetched_inputs: list[Any] = []
             for media_input in validated:
                 if isinstance(media_input, str) and urlparse(media_input).scheme in (

@@ -607,6 +607,98 @@ async def test_disabled_nvdec_without_software_decoder_is_actionable(
     assert "install_media_decoders sglang" in str(exc_info.value)
 
 
+@pytest.fixture
+def no_video_decoder(monkeypatch) -> None:
+    """Neither NVDEC nor a software decoder."""
+    monkeypatch.setenv("DYN_DISABLE_NVDEC", "1")
+    monkeypatch.setattr(
+        f"{_HANDLER_MOD}._software_video_decoder_imports", lambda: False
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com/page.html",
+        # base64 of "<html>not a video</html>"
+        "data:video/mp4;base64,PGh0bWw+bm90IGEgdmlkZW88L2h0bWw+",
+    ],
+    ids=["http", "data-uri"],
+)
+async def test_disabled_nvdec_without_decoder_rejects_non_video_as_415(
+    nvdec_handler, no_video_decoder, monkeypatch, url
+) -> None:
+    """Non-video bytes are the client's problem, not a missing decoder."""
+    monkeypatch.setenv(DYN_MM_MAX_FILE_SIZE_MB, "1")
+    fetch = AsyncMock(return_value=b"<html>not a video</html>")
+    monkeypatch.setattr(f"{_HANDLER_MOD}.fetch_bytes", fetch)
+
+    with pytest.raises(HttpStatusError) as exc_info:
+        await nvdec_handler._build_encode_inputs([url], "VIDEO")
+
+    assert exc_info.value.status == 415
+    assert exc_info.value.message == "Unsupported video media"
+    assert "base64," not in exc_info.value.url
+    if url.startswith("https:"):
+        fetch.assert_awaited_once_with(
+            url, 30.0, policy=nvdec_handler._url_policy, max_bytes=1024 * 1024
+        )
+    else:
+        fetch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "codec"),
+    [
+        (b"\x00\x00\x00\x18ftypisom" + b"\x00" * 16, None),
+        (b"\x1a\x45\xdf\xa3" + b"\x00" * 8 + b"V_VP9", "vp9"),
+    ],
+    ids=["container-only", "vp9"],
+)
+async def test_disabled_nvdec_without_decoder_keeps_guidance_for_real_video(
+    nvdec_handler, no_video_decoder, monkeypatch, content, codec
+) -> None:
+    from dynamo.common.multimodal.codec_errors import MissingMediaDecoderError
+
+    monkeypatch.setattr(f"{_HANDLER_MOD}.fetch_bytes", AsyncMock(return_value=content))
+
+    with pytest.raises(MissingMediaDecoderError) as exc_info:
+        await nvdec_handler._build_encode_inputs(["https://example.com/clip"], "VIDEO")
+
+    assert "install_media_decoders sglang" in str(exc_info.value)
+    if codec is not None:
+        assert f"'{codec}'" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_generate_raises_non_video_415_before_calling_pd_worker(
+    nvdec_handler, no_video_decoder, monkeypatch
+) -> None:
+    """The encode worker answers the frontend directly, so the 415 reaches it
+    as raised, without passing through the prefill or decode worker."""
+    nvdec_handler._embedding_cache = None  # the default
+    monkeypatch.setattr(
+        f"{_HANDLER_MOD}.fetch_bytes", AsyncMock(return_value=b"<html></html>")
+    )
+    nvdec_handler.pd_worker_client = SimpleNamespace(round_robin=AsyncMock())
+    raw_request = {
+        "token_ids": [101, nvdec_handler.video_token_id, 102],
+        "stop_conditions": {"max_tokens": 8},
+        "sampling_options": {"temperature": 0.0},
+        "multi_modal_data": {"video_url": [{"Url": "https://example.com/page"}]},
+    }
+
+    with pytest.raises(HttpStatusError) as exc_info:
+        async for _ in nvdec_handler.generate(raw_request, context=None):
+            pass
+
+    assert exc_info.value.status == 415
+    assert exc_info.value.message == "Unsupported video media"
+    nvdec_handler.pd_worker_client.round_robin.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_disabled_nvdec_with_software_decoder_passes_urls(
     nvdec_handler, monkeypatch
