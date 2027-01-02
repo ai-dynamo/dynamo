@@ -95,6 +95,7 @@ fi
 
     def test_other_transport_errors_recover(self):
         for error in [
+            "ERROR: failed to build: failed to receive status: rpc error: code = Unavailable desc = error reading from server: EOF",
             "ERROR: failed to solve: connection reset by peer",
             "ERROR: failed to solve: rpc error: transport is closing",
             "ERROR: failed to solve: unexpected status from HEAD request: 503 Service Unavailable",
