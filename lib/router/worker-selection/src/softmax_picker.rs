@@ -269,10 +269,22 @@ fn pick_unseeded(candidates: &[ScoredWorkerCandidate], temperature: f64) -> usiz
 }
 
 fn pick_greedy_unseeded(candidates: &[ScoredWorkerCandidate]) -> usize {
-    let mut best_row = 0;
-    let mut best_cost = f64::INFINITY;
-    let mut ties = 0;
-    for (row, candidate) in candidates.iter().enumerate() {
+    // Sample the initial tie in one draw. An idle pool can tie across every rank.
+    // Subsequent ties use reservoir sampling with the prefix included in the count.
+    // A leading NaN must leave the prefix empty so later valid costs can win.
+    let mut best_cost = candidates[0].cost().min(f64::INFINITY);
+    let mut prefix = 0;
+    while prefix < candidates.len() && candidates[prefix].cost() == best_cost {
+        prefix += 1;
+    }
+    let mut ties = prefix;
+    let mut best_row = if prefix <= 1 {
+        0
+    } else {
+        fastrand::usize(..prefix)
+    };
+    for (i, candidate) in candidates[prefix..].iter().enumerate() {
+        let row = prefix + i;
         let cost = candidate.cost();
         if cost < best_cost {
             best_row = row;
@@ -353,6 +365,12 @@ mod tests {
             cost,
             preferred_taint_multiplier: None,
         }
+    }
+
+    #[test]
+    fn greedy_picker_skips_a_leading_nan() {
+        let candidates = [candidate(1, f64::NAN), candidate(2, 1.0), candidate(3, 0.0)];
+        assert_eq!(SoftmaxPicker::pick_index(&candidates, 0.0), Some(2));
     }
 
     #[test]
