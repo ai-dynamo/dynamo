@@ -575,17 +575,18 @@ mod tests {
 
     #[test]
     fn data_parallel_size_above_one_fails() {
-        assert!(
-            parse_cfg(&[
-                ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
-                ("POD_NAMESPACE", "inference"),
-                ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
-                ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
-                ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
-                ("DYN_EPP_DATA_PARALLEL_SIZE", "2"),
-            ])
-            .is_err()
-        );
+        let error = parse_cfg(&[
+            ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
+            ("POD_NAMESPACE", "inference"),
+            ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
+            ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
+            ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
+            ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
+            ("DYN_EPP_DATA_PARALLEL_SIZE", "2"),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("DYN_EPP_DATA_PARALLEL_SIZE"), "{error}");
     }
 
     #[test]

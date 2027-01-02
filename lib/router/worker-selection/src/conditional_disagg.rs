@@ -390,6 +390,8 @@ mod tests {
                 .should_bypass_remote_prefill(input_from_blocks(100_000, 1000, 64))
                 .await
         );
+        // Weighted cached tokens do not round up to a full block.
+        assert!(!policy.should_bypass_remote_prefill(input(2100, 48)).await);
     }
 
     #[tokio::test]
@@ -432,12 +434,6 @@ mod tests {
                 .should_bypass_remote_prefill(input_from_blocks(500, 10, 64))
                 .await
         );
-    }
-
-    #[tokio::test]
-    async fn weighted_cached_tokens_do_not_round_up_to_full_block() {
-        let policy = IslBoundingPolicy::new(true, 2048, 0.99);
-        assert!(!policy.should_bypass_remote_prefill(input(2100, 48)).await);
     }
 
     fn input_with_busy(

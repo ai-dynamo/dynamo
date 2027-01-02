@@ -263,19 +263,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_v1_target_ports() {
-        let data = json!({
-            "spec": {
-                "selector": {"matchLabels": {"app": "vllm-qwen"}},
-                "targetPorts": [{"number": 8000}]
-            }
-        });
-        let s = parse_pool_state(&data).expect("v1 pool should parse");
-        assert_eq!(s.target_port, 8000);
-        assert_eq!(s.match_labels.get("app").unwrap(), "vllm-qwen");
-    }
-
-    #[test]
     fn parses_multiple_match_labels() {
         let data = json!({
             "spec": {

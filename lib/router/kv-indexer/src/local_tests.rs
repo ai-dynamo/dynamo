@@ -609,7 +609,7 @@ mod local_indexer_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_local_indexer_reuses_cached_tree_dump_without_time_expiry() {
+    async fn test_local_indexer_rebuilds_when_cumulative_append_budget_exceeded() {
         let indexer = LocalKvIndexer::new(
             CancellationToken::new(),
             4,
@@ -625,27 +625,8 @@ mod local_indexer_tests {
         let first = indexer.get_events_in_id_range(None, None).await;
         time::advance(Duration::from_secs(60)).await;
         let second = indexer.get_events_in_id_range(None, None).await;
-
         assert!(matches!(first, WorkerKvQueryResponse::TreeDump { .. }));
         assert!(matches!(second, WorkerKvQueryResponse::TreeDump { .. }));
-        assert_eq!(indexer.dump_build_count(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_local_indexer_rebuilds_when_cumulative_append_budget_exceeded() {
-        let indexer = LocalKvIndexer::new(
-            CancellationToken::new(),
-            4,
-            Arc::new(KvIndexerMetrics::new_unregistered()),
-            5,
-        );
-        indexer
-            .apply_event_with_buffer(make_local_store_event(1, 101))
-            .await
-            .unwrap();
-        indexer.flush().await;
-
-        let _ = indexer.get_events_in_id_range(None, None).await;
         assert_eq!(indexer.dump_build_count(), 1);
 
         indexer

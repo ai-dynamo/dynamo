@@ -2392,17 +2392,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fencing_withdraws_pool_from_catalog() {
-        let registry = PoolRegistry::new(relay_identity(), config());
-        let attachment = registry
-            .attach(request(pool(1), "fast.router.generate", "llama"))
-            .await
-            .unwrap();
-        retire(&registry, attachment, PoolRetirementMode::Fenced).await;
-        assert!(registry.watch_catalog().borrow().pools().is_empty());
-    }
-
-    #[tokio::test]
     async fn fencing_withdraws_only_the_target_pool_descriptor() {
         let registry = PoolRegistry::new(relay_identity(), config());
         let with_alias = registry

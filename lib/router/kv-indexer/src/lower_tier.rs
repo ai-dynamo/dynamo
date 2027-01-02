@@ -2919,8 +2919,14 @@ mod tests {
         index
             .apply_event(store_event(37, 0, 1, Some(1400), &[121], &[1202]))
             .unwrap();
+        index
+            .apply_event(store_event(37, 0, 2, Some(1201), &[122], &[1203]))
+            .unwrap();
+        index
+            .apply_event(store_event(37, 0, 3, Some(1202), &[123], &[1204]))
+            .unwrap();
 
-        let query = local_hashes(&[121]);
+        let query = local_hashes(&[121, 122]);
         let mut continuations = FxHashMap::default();
         continuations.insert(
             WorkerWithDpRank::new(37, 0),
@@ -2928,7 +2934,9 @@ mod tests {
         );
 
         let hits = index.query_contiguous_hits(&query, &continuations);
-        assert_eq!(hits.get(&WorkerWithDpRank::new(37, 0)), Some(&1));
+        assert_eq!(hits.get(&WorkerWithDpRank::new(37, 0)), Some(&2));
+        let rejected = index.query_contiguous_hits(&local_hashes(&[121, 123]), &continuations);
+        assert_eq!(rejected.get(&WorkerWithDpRank::new(37, 0)), Some(&1));
     }
 
     #[test]
