@@ -177,6 +177,7 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 						}
 					}
 					if err != nil && clique.Annotations[lpx.WorkloadDigestAnnotation] == template.Annotations[lpx.WorkloadDigestAnnotation] {
+						pending[pcsg.Name] = true
 						refusals = append(refusals, fmt.Errorf("Cyborg PodClique %q gets no pipeline stages: %w", clique.Name, err))
 					}
 				}
@@ -207,12 +208,8 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 				}
 				width := template.Spec.Replicas
 				if template.Labels[cyborgPlacementLabel] != cyborgPlacementPerFabricPod || template.Annotations[lpx.WorkloadDigestAnnotation] != clique.Annotations[lpx.WorkloadDigestAnnotation] {
-					// Preserve the old clique's total while Grove replaces its template.
-					pending[pcsg.Name] = true
-					if len(fabricPods) == 0 || clique.Spec.Replicas%int32(len(fabricPods)) != 0 || clique.Spec.Replicas == 0 {
-						continue
-					}
-					width = clique.Spec.Replicas / int32(len(fabricPods))
+					// The replacement template cannot supply the old clique's width.
+					width = 0
 				}
 				settling, err := r.placeCyborgPods(ctx, clique, fabricPods, width, pipeline)
 				if settling {
@@ -459,7 +456,7 @@ func eligibleFabricPods(nodes []metav1.PartialObjectMetadata, clique *grovev1alp
 // placeCyborgPods converges one owned Cyborg PodClique on replicas Pods in each of
 // the sorted fabricPods: it pins each new Pod to a fabric pod with an open
 // position, after it removes the Pods that have no position, and then sets the capacity.
-// A step that fails for one Pod does not stop the steps for the other Pods.
+// A zero width identifies a retiring clique. Keep its live positions and capacity.
 //
 // pipeline has the stage of the Pods in each fabric pod. It is nil while no
 // final plan gives a decision about the stages: each Pod with a stage then
@@ -480,6 +477,7 @@ func (r *graphReconciler) placeCyborgPods(
 	pipeline *cyborgPipeline,
 ) (bool, error) {
 	logger := log.FromContext(ctx).WithValues("podClique", clique.Name)
+	retiring := replicas == 0
 	capacity := replicas * int32(len(fabricPods))
 
 	list := &corev1.PodList{}
@@ -533,6 +531,12 @@ func (r *graphReconciler) placeCyborgPods(
 
 	// Each fabric pod has replicas positions. A rank is used one time in a fabric
 	// pod, and a replica index one time in the PodClique.
+	if retiring {
+		if clique.Spec.Replicas == 0 {
+			return true, nil
+		}
+		replicas = clique.Spec.Replicas
+	}
 	open := make(map[string]int32, len(fabricPods))
 	for _, fabricPod := range fabricPods {
 		open[fabricPod] = replicas
@@ -565,7 +569,7 @@ func (r *graphReconciler) placeCyborgPods(
 		fabricPod := pod.Labels[cyborgFabricPodLabel]
 		rank, rankErr := strconv.Atoi(pod.Labels[cyborgFabricPodRankLabel])
 		index, indexErr := strconv.Atoi(pod.Labels[cyborgReplicaIndexLabel])
-		valid := rankErr == nil && indexErr == nil && rank >= 0 && rank < int(replicas) && index >= 0 && index%int(replicas) == rank
+		valid := rankErr == nil && indexErr == nil && rank >= 0 && index >= 0 && (retiring || rank < int(replicas) && index%int(replicas) == rank)
 		staged := pod.Annotations[cyborgPipelineStageAnnotation] != ""
 		stage, planned := pipelineStage{}, false
 		if pipeline != nil {
@@ -580,7 +584,7 @@ func (r *graphReconciler) placeCyborgPods(
 		running := pod.Status.Phase != corev1.PodSucceeded && pod.Status.Phase != corev1.PodFailed
 
 		// A surplus Pod with a stage runs with that stage until it is gone.
-		if !valid || !running || open[fabricPod] == 0 || ranks[fabricPod][rank] || indexes[index] {
+		if !valid || !running || open[fabricPod] <= 0 || ranks[fabricPod][rank] || indexes[index] {
 			surplus = append(surplus, pod)
 			if staged && running {
 				leaving[pod.Labels[cyborgFabricPodRankLabel]] = pod.Name
@@ -696,7 +700,7 @@ func (r *graphReconciler) placeCyborgPods(
 		if block := podIndex / max(int(replicas), 1); block < len(fabricPods) {
 			candidates = append([]string{fabricPods[block]}, fabricPods...)
 		}
-		candidate := slices.IndexFunc(candidates, func(fabricPod string) bool { return open[fabricPod] > 0 })
+		candidate := slices.IndexFunc(candidates, func(fabricPod string) bool { return open[fabricPod] > 0 && (!retiring || !ranks[fabricPod][0]) })
 		if candidate < 0 {
 			continue
 		}
@@ -705,6 +709,13 @@ func (r *graphReconciler) placeCyborgPods(
 		// The Pod takes the rank and the replica index of its Grove index when they
 		// are free, and otherwise the lowest free rank and the lowest free replica
 		// index of that rank. A replacement Pod thus takes the rank that was lost.
+		// Rank zero at index zero is valid for every positive width.
+		if retiring {
+			if indexes[0] || ranks[fabricPod][0] {
+				continue
+			}
+			podIndex = 0
+		}
 		rank := podIndex % int(replicas)
 		for candidate := 0; ranks[fabricPod][rank]; candidate++ {
 			rank = candidate
@@ -742,8 +753,11 @@ func (r *graphReconciler) placeCyborgPods(
 	// lower capacity can remove a Pod that the next pass places, and a higher capacity
 	// for a Grove that does not keep the placement gate makes more Pods that nothing
 	// can place.
+	if retiring {
+		return true, errors.Join(errs...)
+	}
 	if len(errs) > 0 || unknown || clique.Spec.Replicas == capacity || (clique.Spec.Replicas > capacity && (len(surplus) > 0 || live != clique.Spec.Replicas)) {
-		pending := unknown || len(errs) > 0 || clique.Spec.Replicas != capacity || len(indexes) != int(capacity) || len(surplus)+len(unplaced)+len(unstaged)+len(leaving) > 0
+		pending := unknown || len(errs) > 0 || clique.Spec.Replicas != capacity || len(indexes) != int(capacity) || len(surplus)+len(unplaced)+len(unstaged) > 0 || len(leaving) > 0 && pipeline != nil && len(pipeline.stages) > 1
 		return pending, errors.Join(errs...)
 	}
 

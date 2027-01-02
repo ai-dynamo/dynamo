@@ -5295,6 +5295,7 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 		name           string
 		firstExpired   int64
 		failWrite      string
+		reduce         bool
 		secondDeadline *int64
 		secondExternal bool
 		secondHealthy  bool
@@ -5307,6 +5308,9 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 	}{
 		{name: "interior failure leaves the other engine's suffix removable", firstExpired: 0, secondDeadline: new(int64(60)), wantFirst: 3, wantSecond: 1, wantRequests: 4},
 		{name: "healthy neighbor survives failure cleanup", firstExpired: 2, secondHealthy: true, secondDeadline: new(int64(60)), wantFirst: 2, wantSecond: 2, wantRequests: 4},
+		{name: "scale conflict during reduction", reduce: true, failWrite: "scale", firstExpired: 2, secondDeadline: new(int64(60)), wantFirst: 3, wantSecond: 1, wantRequests: 4},
+		{name: "scale conflict after external reduction", reduce: true, failWrite: "scale", secondExternal: true, firstExpired: 2, secondDeadline: new(int64(60)), wantFirst: 3, wantSecond: 1, wantRequests: 4},
+		{name: "delete conflict after external reduction", reduce: true, failWrite: "delete", secondExternal: true, firstExpired: 2, secondDeadline: new(int64(60)), wantFirst: 2, wantSecond: 1, wantRequests: 4},
 		{name: "scale conflict", failWrite: "scale", firstExpired: 2, secondDeadline: new(int64(60)), wantFirst: 3, wantSecond: 1, wantRequests: 4},
 		{name: "delete conflict", failWrite: "delete", firstExpired: 2, secondDeadline: new(int64(60)), wantFirst: 2, wantSecond: 1, wantRequests: 4},
 		{name: "independent expired suffixes", firstExpired: 2, secondDeadline: new(int64(60)), wantFirst: 2, wantSecond: 1, wantRequests: 3},
@@ -5412,6 +5416,18 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 
 			t.Log("Apply each workload's suffix rule and capacity ownership independently")
 			base := r.Client
+			original := requests
+			if tc.reduce {
+				require.NoError(t, r.Get(t.Context(), key.NamespacedName, child))
+				dgd.Spec.Components[0].Replicas = new(int32(2))
+				updateTestDGD(t, r, child, dgd)
+				if tc.secondExternal {
+					group := &grovev1alpha1.PodCliqueScalingGroup{}
+					require.NoError(t, r.Get(t.Context(), client.ObjectKey{Namespace: pcs.Namespace, Name: secondWorkload.ScalingGroup()}, group))
+					group.Spec.Replicas = 1
+					require.NoError(t, r.Update(t.Context(), group))
+				}
+			}
 			if tc.failWrite != "" {
 				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 					SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
@@ -5431,7 +5447,7 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 			}
 			_, err = r.Reconcile(t.Context(), key)
 			if tc.failWrite != "" {
-				require.ErrorContains(t, err, tc.name)
+				require.ErrorContains(t, err, tc.failWrite+" conflict")
 			} else {
 				require.NoError(t, err)
 			}
@@ -5444,6 +5460,8 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 			require.Len(t, requests, tc.wantRequests)
 			if tc.failWrite != "" {
 				for _, req := range requests {
+					require.Equal(t, original[req.Name].UID, req.UID)
+					require.True(t, req.DeletionTimestamp.IsZero())
 					ref := req.Spec.MaterializationTarget.PodCliqueScalingGroupRef
 					if ref.Name == secondWorkload.ScalingGroup() {
 						require.Zero(t, ref.ReplicaIndex)
@@ -5496,6 +5514,9 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 
 			if tc.failWrite != "" {
 				r.Client = base
+				if tc.reduce {
+					return
+				}
 				reconcileAndReload(t, r, child)
 				requests, err = r.getPipelineRequests(t.Context(), pcs)
 				require.NoError(t, err)

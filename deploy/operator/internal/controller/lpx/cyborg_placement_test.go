@@ -595,6 +595,14 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			want:     []string{"1 b 0/1"}, wantCapacity: 3,
 		},
 		{
+			name:     "a new plan cannot change the width of the old template",
+			replicas: 3, capacity: 3, templateDigest: "later", requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "b")},
+			pods: []*corev1.Pod{placed(0, "a", 0), placed(1, "b", 0), placed(2, "c", 0)}, want: []string{"1 b 0/1"}, wantCapacity: 3,
+		}, {
+			name:     "an old clique can pin a compatible position without an inferred width",
+			replicas: 2, capacity: 3, templateDigest: "later", nodes: nodes("a", "b"),
+			pods: []*corev1.Pod{gated(0, placement), gated(1, placement)}, want: []string{"0 a 0/0", "1 -"}, wantCapacity: 3,
+		}, {
 			name:     "a Degraded request that the scheduler releases keeps the provision in every fabric pod",
 			replicas: 1, capacity: 3, nodes: nodes("a", "b", "c"),
 			requests: []*lpxv1alpha1.LPUPipelineRequest{releasing},
