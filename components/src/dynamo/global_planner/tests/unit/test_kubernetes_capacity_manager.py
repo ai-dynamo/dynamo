@@ -19,8 +19,11 @@ import dynamo.global_planner.kubernetes_capacity_manager as kcm_module
 from dynamo.global_planner.capacity_manager import PoolSpec
 from dynamo.global_planner.gpu_cost import GpuCostConfig, GpuCostResolver
 from dynamo.global_planner.kubernetes_capacity_manager import KubernetesCapacityManager
+from dynamo.global_planner.orchestrator import Orchestrator, ScaleStatus
 from dynamo.planner import SubComponentType, TargetReplica
+from dynamo.planner.connectors.clients.kubernetes_api import KubernetesAPI
 from dynamo.planner.errors import GPUShapeUnavailableError
+from dynamo.planner.tests.scaling_adapter_stubs import owned_scaling_adapter
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -232,7 +235,9 @@ async def test_scale_calls_connector():
         TargetReplica(sub_component_type=SubComponentType.PREFILL, desired_replicas=3)
     ]
     await cm.scale("default/my-dgd", targets, blocking=True)
-    connector.set_component_replicas.assert_awaited_once_with(targets, blocking=True)
+    connector.set_component_replicas.assert_awaited_once_with(
+        targets, blocking=True, expected_replicas=None
+    )
 
 
 # ---------------------------------------------------------------------------- #
@@ -260,6 +265,83 @@ def test_observe_parses_typed_components():
         gpu_per_replica=2,
         component_name="decode-svc",
     )
+
+
+def _install_adapter_connector(cm, adapter_result):
+    spec = _dgd_spec(prefill_replicas=8, decode_replicas=2)
+    spec["metadata"].update(name="my-dgd", uid="dgd-uid")
+    spec["spec"]["components"][0]["scalingAdapter"] = {}
+    # Not a budgeted pool, so its adapter must not be read.
+    spec["spec"]["components"].append(
+        {"name": "Frontend", "type": "frontend", "replicas": 1, "scalingAdapter": {}}
+    )
+
+    def read(plural, name, **_):
+        if plural == "dynamographdeployments":
+            return spec
+        assert name == "my-dgd-prefill-svc"
+        if isinstance(adapter_result, Exception):
+            raise adapter_result
+        return adapter_result
+
+    connector = _install_connector(cm, "default/my-dgd", spec)
+    with patch("dynamo.planner.connectors.clients.kubernetes_api.config"):
+        connector.kube_api = KubernetesAPI("default")
+    connector.kube_api.custom_api = MagicMock()
+    connector.kube_api.custom_api.get_namespaced_custom_object.side_effect = read
+    return connector
+
+
+@pytest.mark.asyncio
+async def test_budget_uses_scaling_adapter_target():
+    """The DGD replicas of a component with an adapter can be out of date."""
+    cm = KubernetesCapacityManager("default")
+    connector = _install_adapter_connector(
+        cm, owned_scaling_adapter("prefill-svc", replicas=4, dgd_name="my-dgd")
+    )
+    pools = cm.observe(require_complete=True)["default/my-dgd"]
+    assert pools["prefill"].current_replicas == 4
+    assert pools["decode"].current_replicas == 2
+
+    # 6 -> 8 GPUs. Against the DGD replicas it would look like a scale-down.
+    orch = Orchestrator(cm, managed_deployments=None, max_total_gpus=5)
+    cm.wait_for_capacity_release = AsyncMock(
+        side_effect=AssertionError("the budget check must reject the request")
+    )
+    outcome = await orch.submit(
+        "default/my-dgd",
+        [
+            TargetReplica(
+                sub_component_type=SubComponentType.PREFILL, desired_replicas=6
+            )
+        ],
+        blocking=False,
+        deployment_name="my-dgd",
+        caller_name="default-my-dgd",
+    )
+    assert outcome.status is ScaleStatus.REJECTED
+    connector.set_component_replicas.assert_not_called()
+
+
+def test_observe_missing_scaling_adapter_uses_dgd_replicas():
+    cm = KubernetesCapacityManager("default")
+    _install_adapter_connector(cm, ApiException(status=404))
+    pools = cm.observe(require_complete=True)["default/my-dgd"]
+    assert pools["prefill"].current_replicas == 8
+
+
+@pytest.mark.parametrize(
+    "adapter_result",
+    [
+        ApiException(status=403),
+        owned_scaling_adapter("prefill-svc", replicas=4, dgd_name="other-dgd"),
+    ],
+)
+def test_observe_untrusted_scaling_adapter_fails_closed(adapter_result):
+    cm = KubernetesCapacityManager("default")
+    _install_adapter_connector(cm, adapter_result)
+    with pytest.raises(RuntimeError, match="Failed to read deployment"):
+        cm.observe(require_complete=True)
 
 
 def test_observe_multinode_scales_gpu_count():
@@ -316,6 +398,122 @@ def test_observe_generic_worker_keyed_by_name_then_role_hint():
     pools = cm.observe()["default/w"]
     assert "worker-svc" not in pools
     assert pools["decode"].component_name == "worker-svc"
+
+
+async def _submit_decode(cm, max_total_gpus, desired, component_name=None):
+    orch = Orchestrator(cm, managed_deployments=None, max_total_gpus=max_total_gpus)
+    return await orch.submit(
+        "default/w",
+        [
+            TargetReplica(
+                sub_component_type=SubComponentType.DECODE,
+                component_name=component_name,
+                desired_replicas=desired,
+            )
+        ],
+        blocking=False,
+        deployment_name="w",
+        caller_name="default-w",
+    )
+
+
+@pytest.mark.asyncio
+async def test_unnamed_decode_request_resolves_to_sole_generic_worker():
+    cm = KubernetesCapacityManager("default")
+    connector = _install_connector(cm, "default/w", _worker_dgd_spec(replicas=8))
+    _install_connector(cm, "default/other", _dgd_spec(4, 4))
+
+    # 16 -> 14 GPUs, above the ceiling before and after.
+    outcome = await _submit_decode(cm, max_total_gpus=12, desired=6)
+    assert outcome.status is ScaleStatus.SUCCESS
+    assert outcome.current_replicas == {"decode": 8}
+    connector.set_component_replicas.assert_awaited_once()
+    assert connector.set_component_replicas.await_args.kwargs["expected_replicas"] == {
+        "worker-svc": 8
+    }
+
+
+@pytest.mark.asyncio
+async def test_budget_uses_the_component_that_the_connector_scales():
+    cm = KubernetesCapacityManager("default")
+    spec = _with_operator_gpu_status(
+        [
+            _component("untyped-svc", 8, gpu=1, ctype=None),
+            _component("worker-svc", 2, gpu=1, ctype="worker"),
+        ]
+    )
+    connector = _install_connector(cm, "default/w", spec)
+    cm.wait_for_capacity_release = AsyncMock(
+        side_effect=AssertionError("the budget check must reject the request")
+    )
+
+    # The connector ignores the name and scales worker-svc: 10 -> 14 GPUs.
+    outcome = await _submit_decode(
+        cm, max_total_gpus=5, desired=6, component_name="untyped-svc"
+    )
+    assert outcome.status is ScaleStatus.REJECTED
+    connector.set_component_replicas.assert_not_called()
+
+
+def test_component_named_like_a_role_does_not_collide_with_that_role():
+    cm = KubernetesCapacityManager("default")
+    spec = _with_operator_gpu_status(
+        [
+            _component("decode", 8, gpu=1, ctype=None),
+            _component("worker-svc", 2, gpu=1, ctype="worker"),
+        ]
+    )
+    _install_connector(cm, "default/w", spec)
+    cm.remember_roles(
+        "default/w",
+        [TargetReplica(sub_component_type=SubComponentType.DECODE, desired_replicas=1)],
+    )
+    pools = cm.observe(require_complete=True)["default/w"]
+    assert pools["decode"].component_name == "worker-svc"
+    assert sorted(p.current_replicas for p in pools.values()) == [2, 8]
+
+
+def test_latest_requested_role_wins_for_the_same_component():
+    cm = KubernetesCapacityManager("default")
+    _install_connector(cm, "default/w", _worker_dgd_spec(replicas=2))
+    for role in (
+        SubComponentType.DECODE,
+        SubComponentType.PREFILL,
+        SubComponentType.DECODE,
+    ):
+        cm.remember_roles(
+            "default/w",
+            [
+                TargetReplica(
+                    sub_component_type=role,
+                    component_name="worker-svc",
+                    desired_replicas=2,
+                )
+            ],
+        )
+        assert list(cm.observe(require_complete=True)["default/w"]) == [role.value]
+
+
+def test_latest_requested_component_replaces_the_previous_one():
+    cm = KubernetesCapacityManager("default")
+    spec = _with_operator_gpu_status(
+        [_component(name, 1, gpu=1, ctype="worker") for name in ("a-svc", "b-svc")]
+    )
+    _install_connector(cm, "default/w", spec)
+    for name in ("a-svc", "b-svc"):
+        cm.remember_roles(
+            "default/w",
+            [
+                TargetReplica(
+                    sub_component_type=SubComponentType.DECODE,
+                    component_name=name,
+                    desired_replicas=1,
+                )
+            ],
+        )
+        pools = cm.observe(require_complete=True)["default/w"]
+        assert pools["decode"].component_name == name
+        assert len(pools) == 2
 
 
 def test_generic_worker_cost_uses_component_identity_before_and_after_role_hint():

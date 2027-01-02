@@ -217,7 +217,7 @@ The values passed to `managed_namespaces` are the pool planners' **Dynamo namesp
 
 **Management modes**: When `managed_namespaces` is set (explicit mode), only the listed Dynamo namespaces are authorized to send scale requests, and only their corresponding DGDs count toward the GPU budget. DGD names are derived from the Dynamo namespace using the operator convention `DYN_NAMESPACE = {k8s_namespace}-{dgd_name}`. When omitted (implicit mode), any caller is accepted and all DGDs in the Kubernetes namespace count toward the GPU budget.
 
-If you want the central executor to reject scale requests that exceed a total GPU budget, set `max_total_gpus` in the config. See [examples/global_planner/global-planner-gpu-budget.yaml](https://github.com/ai-dynamo/dynamo/blob/main/examples/global_planner/global-planner-gpu-budget.yaml).
+If you want the central executor to reject scale requests that exceed a total GPU budget, set `max_total_gpus` in the config. A request that only scales down is accepted even if the total after it is still above a positive budget. See [examples/global_planner/global-planner-gpu-budget.yaml](https://github.com/ai-dynamo/dynamo/blob/main/examples/global_planner/global-planner-gpu-budget.yaml).
 
 ## Step 3: Create One DGD Per Pool
 

@@ -10,8 +10,8 @@ in the control loop that touches Kubernetes. A ``participant_id`` is
 
 Pool state is read from the v1beta1 DGD component model (``spec.components[]``):
 a component's planner pool is its explicit ``prefill``/``decode`` type, or — for
-a generic ``worker`` — the role hinted by its Planner's
-``TargetReplica.component_name`` (remembered via :meth:`remember_roles`).
+a generic or untyped worker — the role its Planner last requested (remembered via
+:meth:`remember_roles`), resolved with the same rules the connector scales by.
 """
 
 from __future__ import annotations
@@ -30,12 +30,17 @@ from dynamo.global_planner.capacity_manager import (
     PoolSpec,
 )
 from dynamo.global_planner.gpu_cost import GpuCostResolver
-from dynamo.planner import KubernetesConnector, TargetReplica
+from dynamo.planner import KubernetesConnector, SubComponentType, TargetReplica
 from dynamo.planner.connectors.clients.kubernetes_api import KubernetesAPI
-from dynamo.planner.errors import DynamoGraphDeploymentNotFoundError
+from dynamo.planner.errors import (
+    DuplicateSubComponentError,
+    DynamoGraphDeploymentNotFoundError,
+    SubComponentNotFoundError,
+)
 from dynamo.planner.monitoring.dgd_services import (
     V1BETA1_GENERIC_WORKER_COMPONENT_TYPE,
     Service,
+    get_component_from_type_or_name,
     get_component_type,
     get_components_by_name,
     get_planner_component_role,
@@ -78,10 +83,10 @@ class KubernetesCapacityManager(CapacityManager):
         self._gpu_cost = gpu_cost or GpuCostResolver()
         # participant_id -> KubernetesConnector
         self.connectors: dict[str, KubernetesConnector] = {}
-        # participant_id -> {component_name: planner_role}. Generic ``worker``
-        # components need the role supplied by their Planner's TargetReplica;
-        # specialized prefill/decode components do not need a hint.
-        self._component_roles: dict[str, dict[str, str]] = {}
+        # participant_id -> {requested role: component_name or None}, oldest
+        # request first. Generic and untyped workers need the role supplied by
+        # their Planner; specialized prefill/decode components do not.
+        self._requested_roles: dict[str, dict[SubComponentType, Optional[str]]] = {}
         # Participants whose Pod list returned 403; warn once until it succeeds.
         self._pod_list_forbidden: set[str] = set()
 
@@ -178,13 +183,15 @@ class KubernetesCapacityManager(CapacityManager):
         return participant_id in self.connectors
 
     def remember_roles(self, participant_id: str, targets: list[TargetReplica]) -> None:
-        """Remember each target's ``component_name -> planner role`` hint so a
-        later ``observe`` can map generic ``worker`` components to prefill/decode.
+        """Remember the component name requested for each role, if any, so a later
+        ``observe`` can map generic ``worker`` components to prefill/decode.
         """
-        role_hints = self._component_roles.setdefault(participant_id, {})
+        # Copied because ``observe`` can read the old dict on a worker thread.
+        roles = dict(self._requested_roles.get(participant_id, {}))
         for target in targets:
-            if target.component_name:
-                role_hints[target.component_name] = target.sub_component_type.value
+            roles.pop(target.sub_component_type, None)
+            roles[target.sub_component_type] = target.component_name
+        self._requested_roles[participant_id] = roles
 
     # ------------------------------------------------------------------ #
     # Observe                                                            #
@@ -224,7 +231,7 @@ class KubernetesCapacityManager(CapacityManager):
         for key, connector in list(self.connectors.items()):
             try:
                 all_pools[key] = self._read_pools(
-                    key, connector, self._component_roles.get(key)
+                    key, connector, self._requested_roles.get(key)
                 )
             except Exception as e:
                 if require_complete:
@@ -239,12 +246,12 @@ class KubernetesCapacityManager(CapacityManager):
         self,
         component_name: str,
         component: dict,
-        role_hints: dict[str, str],
+        resolved_roles: dict[str, str],
     ) -> str:
         """Resolve a component's planner pool role.
 
         An explicit ``prefill``/``decode`` type wins; otherwise a generic or
-        untyped worker takes the remembered role hint (if any); else ``""``.
+        untyped worker takes its role in ``resolved_roles`` (if any); else ``""``.
         """
         explicit_role = get_planner_component_role(component)
         if explicit_role:
@@ -253,13 +260,62 @@ class KubernetesCapacityManager(CapacityManager):
             "",
             V1BETA1_GENERIC_WORKER_COMPONENT_TYPE,
         ):
-            return role_hints.get(component_name, "")
+            return resolved_roles.get(component_name, "")
         return ""
+
+    @staticmethod
+    def _resolve_requested_roles(
+        deployment: dict,
+        requested_roles: Optional[dict[SubComponentType, Optional[str]]],
+    ) -> dict[str, str]:
+        """Map the component that ``scale`` writes for each requested role to it.
+
+        A role that does not resolve is left out: ``scale`` fails for it, too.
+        """
+        resolved: dict[str, str] = {}
+        for role, component_name in (requested_roles or {}).items():
+            try:
+                service = get_component_from_type_or_name(
+                    deployment, role, component_name=component_name
+                )
+            except (DuplicateSubComponentError, SubComponentNotFoundError):
+                continue
+            resolved[service.name] = role.value
+        return resolved
+
+    @staticmethod
+    def _unmapped_pool_key(component_name: str) -> str:
+        """Key a component without a role so that it cannot be taken for a role."""
+        if component_name in {role.value for role in SubComponentType}:
+            return f"component:{component_name}"
+        return component_name
 
     @staticmethod
     def _gpu_per_replica(deployment: dict, service: Service) -> int:
         """Return the operator-projected unique GPU cost of one replica."""
         return service.get_gpu_shape(deployment).gpus_per_replica
+
+    @staticmethod
+    def _target_replicas(
+        connector: KubernetesConnector, deployment: dict, service: Service
+    ) -> int:
+        """Return the replica target that ``scale`` writes for a component.
+
+        With a scaling adapter this is the adapter's target; the operator copies
+        it to the DGD later. A missing adapter falls back to the DGD replicas,
+        from which the operator creates it, so one new deployment does not block
+        scaling for all others.
+        """
+        if "scalingAdapter" not in service.service:
+            return service.number_replicas()
+        try:
+            return connector.kube_api.fetch_scaling_adapter_target(
+                deployment, service.name
+            )
+        except ApiException as exc:
+            if exc.status != 404:
+                raise
+            return service.number_replicas()
 
     @staticmethod
     def _record_pool_component(
@@ -281,20 +337,20 @@ class KubernetesCapacityManager(CapacityManager):
         self,
         participant_id: str,
         connector: KubernetesConnector,
-        role_hints: Optional[dict[str, str]] = None,
+        requested_roles: Optional[dict[SubComponentType, Optional[str]]] = None,
     ) -> dict[str, PoolSpec]:
         """Read the current pool state for one deployment (v1beta1 components).
 
-        An unmapped generic worker is keyed by component name so it still
-        contributes to the total; once its Planner sends a request, the
-        component-name hint replaces that key with its prefill/decode role.
+        An unmapped generic worker gets a key from its component name so it still
+        contributes to the total; once its Planner sends a request that resolves
+        to it, that key is replaced with its prefill/decode role.
         """
         deployment = connector.kube_api.get_graph_deployment(connector.parent_dgd_name)
         pools: dict[str, PoolSpec] = {}
         components_by_pool: dict[str, str] = {}
-        role_hints = role_hints or {}
+        resolved_roles = self._resolve_requested_roles(deployment, requested_roles)
         for component_name, component in get_components_by_name(deployment).items():
-            pool_key = self._component_role(component_name, component, role_hints)
+            pool_key = self._component_role(component_name, component, resolved_roles)
             component_type = get_component_type(component)
             service = Service(name=component_name, service=component)
             gpu_per_replica = None
@@ -302,11 +358,11 @@ class KubernetesCapacityManager(CapacityManager):
                 gpu_per_replica = self._gpu_per_replica(deployment, service)
                 if gpu_per_replica == 0:
                     continue
-                pool_key = component_name
+                pool_key = self._unmapped_pool_key(component_name)
             elif (
                 not pool_key and component_type == V1BETA1_GENERIC_WORKER_COMPONENT_TYPE
             ):
-                pool_key = component_name
+                pool_key = self._unmapped_pool_key(component_name)
             if not pool_key:
                 continue
             cost_key = (
@@ -334,7 +390,7 @@ class KubernetesCapacityManager(CapacityManager):
             pools[pool_key] = PoolSpec(
                 sub_type=pool_key,
                 component_name=component_name,
-                current_replicas=service.number_replicas(),
+                current_replicas=self._target_replicas(connector, deployment, service),
                 gpu_per_replica=gpu_per_replica,
             )
         return pools
@@ -348,15 +404,19 @@ class KubernetesCapacityManager(CapacityManager):
         participant_id: str,
         targets: list[TargetReplica],
         blocking: bool,
+        expected_replicas: Optional[dict[str, int]] = None,
     ) -> None:
         """Apply desired replica targets to one participant.
 
         Raises ``DynamoGraphDeploymentNotReadyError`` when the participant is not
         in a state that can accept scaling; the orchestrator maps that to a soft
-        rejection.
+        rejection. Raises ``ReplicaTargetChangedError`` when a target differs from
+        ``expected_replicas``; the orchestrator then decides again.
         """
         connector = self.connectors[participant_id]
-        await connector.set_component_replicas(targets, blocking=blocking)
+        await connector.set_component_replicas(
+            targets, blocking=blocking, expected_replicas=expected_replicas
+        )
 
     async def wait_for_capacity_release(
         self, pools: PoolSnapshot, max_held_gpus: int, timeout_s: float
@@ -471,12 +531,14 @@ class KubernetesCapacityManager(CapacityManager):
 
     def current_replicas(self, participant_id: str) -> dict[str, int]:
         connector = self.connectors[participant_id]
-        role_hints = self._component_roles.get(participant_id, {})
         current_replicas: dict[str, int] = {}
         components_by_pool: dict[str, str] = {}
         deployment = connector.kube_api.get_graph_deployment(connector.parent_dgd_name)
+        resolved_roles = self._resolve_requested_roles(
+            deployment, self._requested_roles.get(participant_id)
+        )
         for component_name, component in get_components_by_name(deployment).items():
-            sub_type = self._component_role(component_name, component, role_hints)
+            sub_type = self._component_role(component_name, component, resolved_roles)
             if sub_type:
                 self._record_pool_component(
                     components_by_pool,

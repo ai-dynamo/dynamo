@@ -7,6 +7,8 @@
 # Each model DGD is self-contained (Frontend + Workers + Planner) and serves a
 # different model. The GlobalPlanner in the ctrl DGD rejects any scale request
 # that would push the total GPU count across its managed DGDs above MAX_TOTAL_GPUS.
+# If the total is already above a positive limit, a request that only scales down
+# is accepted even if it does not get under the limit.
 #
 # The budget applies only to DGDs managed by this GlobalPlanner (see
 # managed_namespaces), not to every DGD in the cluster. In this example the

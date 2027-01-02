@@ -37,6 +37,7 @@ __all__ = [
     "EmptyTargetReplicasError",
     "PowerAnnotationMissingError",
     "PowerAnnotationInvalidError",
+    "ReplicaTargetChangedError",
     "RolloutFailedError",
 ]
 
@@ -92,6 +93,22 @@ class DynamoGraphDeploymentNotReadyError(PlannerError):
         return (
             f"{self.__class__.__name__}("
             f"deployment_name={self.deployment_name!r}, namespace={self.namespace!r})"
+        )
+
+
+class ReplicaTargetChangedError(PlannerError):
+    """Raised when a conditional scale finds a different replica target."""
+
+    def __init__(
+        self, component_name: str, expected: int | None, actual: int | None = None
+    ):
+        self.component_name = component_name
+        self.expected = expected
+        self.actual = actual
+        super().__init__(
+            f"Replica target of component '{component_name}' changed: "
+            f"expected {expected}, "
+            + ("write conflict" if actual is None else f"found {actual}")
         )
 
 

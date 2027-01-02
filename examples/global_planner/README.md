@@ -32,7 +32,7 @@ DGD model-b:    Frontend + VllmPrefillWorker + VllmDecodeWorker + Planner  (MODE
 
 - No GlobalRouter needed — each model has its own endpoint.
 - Each DGD's local planner uses `environment: "global-planner"` to delegate scaling.
-- GlobalPlanner rejects any scale request that would push total GPUs above the limit.
+- GlobalPlanner rejects any scale request that would push total GPUs above the limit. If the total is already above a positive limit, a request that only scales down is accepted even if it does not get under the limit.
 
 ### Pattern 2: Single Endpoint, Multi-Pool (`global-planner-vllm-test.yaml`)
 
@@ -177,8 +177,8 @@ managed_namespaces:
 
 | Field | Description |
 |-------|-------------|
-| `max_total_gpus` | Reject requests that would exceed N total GPUs across all managed DGDs. `0` = no GPU scaling allowed, `-1` (default) = unlimited |
-| `min_total_gpus` | Deny scale-down requests that would drop below N total GPUs unless they can be paired with a pending scale-up. `-1` (default) disables the floor |
+| `max_total_gpus` | Reject requests that would exceed N total GPUs across all managed DGDs. If the total is already above a positive N, a request that only scales down is accepted even if it does not get under N. `0` = only requests after which no GPU is left are accepted, `-1` (default) = unlimited |
+| `min_total_gpus` | Deny scale-down requests that would drop below N total GPUs unless they can be paired with a pending scale-up. If the total is already below N, a request that only scales up is accepted even if it does not reach N. `-1` (default) disables the floor |
 | `intent_cache_ttl_seconds` | Keep scale intents eligible for pairing for N seconds. Defaults to `360`, which covers two default throughput-scaling ticks |
 | `managed_namespaces` | Only accept scale requests from listed Dynamo namespaces (default: accept all). See *Management Modes* below |
 | `no_operation` | Log scale requests without executing them (useful for dry-run testing) |

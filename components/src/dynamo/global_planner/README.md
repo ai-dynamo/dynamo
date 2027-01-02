@@ -100,8 +100,8 @@ Config fields:
 - `managed_namespaces` (non-empty list): Allowlist for `caller_namespace`. If omitted or `null`, accepts all namespaces; an empty list is rejected.
 - `environment` (`"kubernetes"`): Execution environment (currently only `kubernetes` is supported).
 - `no_operation` (bool): Log incoming scale requests and return success without applying Kubernetes scaling.
-- `max_total_gpus` (int): Reject scale requests that would push the managed pools above the configured total GPU cap. `-1` (default) disables the ceiling.
-- `min_total_gpus` (int): Floor for total GPUs across managed pools. Scale-down requests that would drop below the floor are denied unless they can be paired with a pending scale-up on another pool (intra-DGD or cross-DGD). `-1` (default) disables the floor.
+- `max_total_gpus` (int): Reject scale requests that would push the managed pools above the configured total GPU cap. A request that only scales down is accepted even if the total after it is still above a positive cap, for example after the cap was lowered. `0` accepts only requests after which no GPU is left. `-1` (default) disables the ceiling.
+- `min_total_gpus` (int): Floor for total GPUs across managed pools. Scale-down requests that would drop below the floor are denied unless they can be paired with a pending scale-up on another pool (intra-DGD or cross-DGD). A request that only scales up is accepted even if the total after it is still below the floor. `-1` (default) disables the floor.
 - `intent_cache_ttl_seconds` (float): How long a cached scale intent from a pool is considered fresh for pairing (default `360`). Should be at least `2x` the local planner's slowest tick interval so opposite-direction intents can overlap; throughput-based scaling ticks every `180s` by default, so `360` covers two ticks.
 
 ## Scale Request Contract
@@ -122,7 +122,7 @@ Request fields:
 
 - `sub_component_type`: `prefill` or `decode`
 - `desired_replicas`: integer replica target
-- `component_name`: optional component override
+- `component_name`: component to scale when the DGD has no component typed as the role. For `decode`, a sole `type: worker` component is used before this name. The GPU budget counts the same component
 
 Response fields:
 
@@ -290,7 +290,7 @@ When `min_total_gpus` is set the Global Planner enforces a floor on total GPUs a
 
 **Multi-partner packing**: the search packs as many qualifying partners as fit. Candidates are tried in ascending `abs(delta_gpu)` order, fully admitted while the running total stays inside `[min - tolerance, max]`. When the next candidate's full inclusion would push past the band's far edge, the algorithm tries **partial consumption** — applying an intermediate replica count between the partner's current and its cached `last_desired` — that lands at the band edge. The cached intent's `last_desired` is **not** mutated by a partial application; the residual stays pending and can pair with future requests.
 
-If no packing brings totals into the band, the request is rejected (`REJECTED`) and nothing is applied.
+If no packing brings totals into the band and the request is not acceptable on its own (see below), it is rejected (`REJECTED`) and nothing is applied.
 
 When the selected partners span multiple DGDs:
 
@@ -301,11 +301,11 @@ When the selected partners span multiple DGDs:
 
 This scope is needed for "multiple agg pools sharing a budget" deployments such as [`examples/global_planner/global-planner-gpu-budget.yaml`](../../../../examples/global_planner/global-planner-gpu-budget.yaml).
 
-**Tolerance for asymmetric pools.** When two paired pools have different `resources.limits.gpu` per replica, a single-worker step cannot always exactly cancel. Paired transfers may land up to `max(gpu_per_replica across the paired pools)` **below** `min` so the pair can still rebalance in whole-worker steps. `max` is a hard cluster-capacity bound and is never relaxed — pairs whose post-transfer total would exceed `max` are denied. Standalone (non-paired) requests must stay strictly within `[min, max]`.
+**Tolerance for asymmetric pools.** When two paired pools have different `resources.limits.gpu` per replica, a single-worker step cannot always exactly cancel. Paired transfers may land up to `max(gpu_per_replica across the paired pools)` **below** `min` so the pair can still rebalance in whole-worker steps. `max` is a hard cluster-capacity bound and is never relaxed — pairs whose post-transfer total would exceed `max` are denied. Standalone (non-paired) requests must stay strictly within `[min, max]`, except that a request which only scales down is accepted even if the total after it is still above a positive `max`, and a request which only scales up is accepted even if the total after it is still below `min`, as long as it does not exceed `max`. Both exceptions hold only for the replica targets the decision was based on: if one of them changed before the write, nothing is written for that component and the Global Planner decides again, at most 3 times in total. If the total is below `min`, a scale-up that is acceptable on its own is applied without partners when pairing would not raise the total.
 
-**Intent cache.** Each scale request updates a per-pool cache with the pool's most recent desired replica count and a timestamp. Entries are eligible as pair partners when they are within `intent_cache_ttl_seconds` of the current time and the pool's cached `desired` still differs from its current Kubernetes replica count (i.e., the intent is *pending*, not yet satisfied). An entry whose desired equals current is considered satisfied and is skipped when looking for partners.
+**Intent cache.** Each scale request updates a per-pool cache with the pool's most recent desired replica count and a timestamp. Entries are eligible as pair partners when they are within `intent_cache_ttl_seconds` of the current time and the pool's cached `desired` still differs from its current replica target in Kubernetes (the scaling adapter's target when the component has one, otherwise the DGD replica count; i.e., the intent is *pending*, not yet satisfied). An entry whose desired equals current is considered satisfied and is skipped when looking for partners.
 
-**Soft floor at startup.** If the discovered initial total GPUs is below `min_total_gpus`, the Global Planner logs a warning and continues. Scale-down requests that breach the floor are still denied, and natural scale-ups from local planners will drift toward the floor. No proactive fill is issued; if load is permanently low, the deployment may remain below the floor. The floor is a target enforced on the way down, not a hard invariant.
+**Soft floor at startup.** If the discovered initial total GPUs is below `min_total_gpus`, the Global Planner logs a warning and continues. Scale-down requests that breach the floor are still denied, and natural scale-ups from local planners will drift toward the floor, also when one step does not reach it. No proactive fill is issued; if load is permanently low, the deployment may remain below the floor. The floor is a target enforced on the way down, not a hard invariant.
 
 ## Managed Allocation (Experimental)
 

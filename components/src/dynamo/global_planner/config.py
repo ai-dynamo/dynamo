@@ -80,8 +80,10 @@ class GlobalPlannerConfig(BaseModel):
         ge=-1,
         description=(
             "Ceiling on total GPUs across all managed pools. A hard bound -- "
-            "never relaxed by pairing tolerance. 0 forbids all GPU scaling; "
-            "-1 disables the ceiling."
+            "never relaxed by pairing tolerance. While the total is above a "
+            "positive ceiling, a request that only scales down is accepted "
+            "even if it does not get under the ceiling. 0 accepts only "
+            "requests after which no GPU is left; -1 disables the ceiling."
         ),
     )
 
@@ -91,7 +93,9 @@ class GlobalPlannerConfig(BaseModel):
         description=(
             "Floor on total GPUs across all managed pools. Scale-downs that "
             "breach it are denied unless they can be paired with a pending "
-            "opposite-direction intent. -1 disables the floor."
+            "opposite-direction intent. While the total is below the floor, a "
+            "request that only scales up is accepted even if it does not "
+            "reach the floor. -1 disables the floor."
         ),
     )
 

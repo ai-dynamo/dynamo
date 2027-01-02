@@ -45,7 +45,10 @@ from dynamo.planner.core import budget
 
 # Planner-level "not ready" signal a backend may raise from ``scale``; the
 # orchestrator treats it as a soft rejection. Not a Kubernetes SDK type.
-from dynamo.planner.errors import DynamoGraphDeploymentNotReadyError
+from dynamo.planner.errors import (
+    DynamoGraphDeploymentNotReadyError,
+    ReplicaTargetChangedError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +59,10 @@ class PoolIntent:
 
     last_desired: int
     last_seen_at: float
+
+
+# Decisions per request when replica targets change before the write.
+_MAX_DECISION_ATTEMPTS = 3
 
 
 @dataclass
@@ -86,6 +93,9 @@ class MediationResult:
     # no-budget path".
     selected_partners: list[PartnerTransfer]
     reject_message: Optional[str] = None
+    # The total stays out of bounds; the request is approved only because it
+    # moves toward them. Valid only for the observed replica counts.
+    is_recovery: bool = False
 
 
 @dataclass
@@ -106,9 +116,13 @@ class Orchestrator:
     Budget enforcement:
     - ``max_total_gpus`` is a ceiling; scale-ups that would exceed it are
       rejected unless a cached opposite-direction intent can be paired.
+      A request that only scales down is accepted even if the total after it is
+      still above a positive ceiling.
     - ``min_total_gpus`` is a floor; scale-downs that would drop below it are
       denied unless a cached opposite-direction intent from another participant
       can be paired with them (intra- or cross-participant).
+      A request that only scales up is accepted even if the total after it is
+      still below the floor.
     - Paired transfers may land up to ``tolerance`` GPUs **below** ``min``, where
       tolerance = max per-replica GPU across the pools actually being paired.
       ``max`` is a hard cluster-capacity bound and is never relaxed.
@@ -306,6 +320,40 @@ class Orchestrator:
         deployment_name: str,
         caller_name: str,
     ) -> Optional[ScaleOutcome]:
+        """Run ``_observe_decide_apply_once``, again if a target changed meanwhile."""
+        last_change = ""
+        for attempt in range(1, _MAX_DECISION_ATTEMPTS + 1):
+            try:
+                return await self._observe_decide_apply_once(
+                    participant_id, targets, blocking, deployment_name, caller_name
+                )
+            except ReplicaTargetChangedError as e:
+                last_change = str(e)
+                logger.info(
+                    "Scale request for %s was decided on outdated replicas "
+                    "(attempt %d of %d): %s",
+                    deployment_name,
+                    attempt,
+                    _MAX_DECISION_ATTEMPTS,
+                    e,
+                )
+        return ScaleOutcome(
+            status=ScaleStatus.REJECTED,
+            message=(
+                f"Replica targets of {deployment_name} kept changing during "
+                f"{_MAX_DECISION_ATTEMPTS} attempts: {last_change}"
+            ),
+            current_replicas={},
+        )
+
+    async def _observe_decide_apply_once(
+        self,
+        participant_id: str,
+        targets: list[TargetReplica],
+        blocking: bool,
+        deployment_name: str,
+        caller_name: str,
+    ) -> Optional[ScaleOutcome]:
         """Observe all pools, decide the budget outcome, and apply it.
 
         Returns a terminal ``ScaleOutcome`` for a rejection or an unrecoverable
@@ -365,6 +413,15 @@ class Orchestrator:
                     desired_replicas=partner.applied_desired,
                 )
             )
+
+        # A recovery step has no partners, so this covers every write it makes.
+        expected_replicas: Optional[dict[str, int]] = None
+        if result.is_recovery:
+            request_pools = all_pools[participant_id]
+            expected_replicas = {
+                spec.component_name: spec.current_replicas
+                for spec in (request_pools[t.sub_component_type.value] for t in targets)
+            }
 
         # Compute net GPU delta per participant for ordering.
         net_deltas: dict[str, int] = {}
@@ -443,7 +500,12 @@ class Orchestrator:
                 )
                 continue
             try:
-                await self.capacity_manager.scale(pid, tgts, blocking=blocking)
+                await self.capacity_manager.scale(
+                    pid,
+                    tgts,
+                    blocking=blocking,
+                    expected_replicas=expected_replicas,
+                )
                 applied.append(pid)
             except DynamoGraphDeploymentNotReadyError as patch_err:
                 if i == 0:
@@ -556,11 +618,30 @@ class Orchestrator:
         standalone_ok, standalone_reason = self._bounds_for_total(
             total_standalone, internally_paired, standalone_tolerance
         )
+        replica_deltas = [
+            t.desired_replicas - pools[t.sub_component_type.value].current_replicas
+            for t in targets
+            if t.sub_component_type.value in pools
+        ]
+        all_pools_known = len(replica_deltas) == len(targets)
+        only_frees = (
+            all_pools_known and net_delta < 0 and all(d <= 0 for d in replica_deltas)
+        )
+        only_adds = (
+            all_pools_known and net_delta > 0 and all(d >= 0 for d in replica_deltas)
+        )
+        # Already above the ceiling: accept each step down, because no single
+        # deployment may be able to free enough GPUs at once.
+        recovers_down = only_frees and 0 < self.max_total_gpus < total_standalone
+        # Already below the floor: accept each step up in the same way. The
+        # config ensures that the floor is not above the ceiling.
+        recovers_up = only_adds and total_standalone < self.min_total_gpus
+        is_recovery = recovers_down or recovers_up
+        standalone_ok = standalone_ok or is_recovery
 
-        # TODO(global-planner): Rework boundary and partner selection to allow
-        # monotonic recovery from an already-out-of-bounds state, compute
-        # tolerance only from selected pools, and prefer an already-valid
-        # standalone request.
+        # TODO(global-planner): Rework boundary and partner selection to compute
+        # tolerance only from selected pools, and prefer a standalone request
+        # that is already within the bounds.
         # Multi-partner packing: pack as many opposite-direction cached intents
         # as fit within the band, partially consuming one over-sized candidate if
         # needed.
@@ -576,6 +657,17 @@ class Orchestrator:
             standalone_overrides,
             changing_request_pools,
         )
+
+        # The tolerance can let a pairing below the floor give back what the
+        # request adds. Then the standalone step is better.
+        current_total = self._total_gpus_from_snapshot(all_pools, {})
+        if (
+            only_adds
+            and standalone_ok
+            and current_total < self.min_total_gpus
+            and total_paired <= current_total
+        ):
+            selected_partners = []
 
         # Decide:
         # 1. Non-empty pair set → apply request + all partners.
@@ -610,7 +702,9 @@ class Orchestrator:
                 f"total {total_standalone} GPUs "
                 f"(internally_paired={internally_paired})"
             )
-            return MediationResult(approved=True, selected_partners=[])
+            return MediationResult(
+                approved=True, selected_partners=[], is_recovery=is_recovery
+            )
         else:
             # Budget breach: standalone out-of-bounds and no feasible partner set
             # found.
