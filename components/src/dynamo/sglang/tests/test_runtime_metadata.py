@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import argparse
 import asyncio
 import json
 from types import SimpleNamespace
@@ -19,7 +20,11 @@ from dynamo.sglang.capacity import (
 # Keep import errors so the fixture still fails if a registration test runs.
 _register_import_error = None
 try:
+    from sglang.srt.configs.model_config import is_deepseek_v4
+    from sglang.srt.server_args import ServerArgs
+
     from dynamo.sglang import register as _register
+    from dynamo.sglang._compat import get_sglang_model_config
 except ImportError as exc:
     _register = None
     _register_import_error = exc
@@ -29,6 +34,7 @@ pytestmark = [
     pytest.mark.sglang,
     pytest.mark.core,
     pytest.mark.gpu_0,
+    pytest.mark.profiled_vram_gib(0),
     pytest.mark.pre_merge,
 ]
 
@@ -376,17 +382,65 @@ def test_hicache_native_offloading_capacity_ignores_invalid_values(value):
     )
 
 
-def test_hicache_derives_ratio_based_capacity():
-    assert get_hicache_native_offloading_capacity(
-        SimpleNamespace(
-            enable_hierarchical_cache=True,
-            hicache_size=0,
-            hicache_write_policy="write_back",
-            hicache_ratio=3.0,
-            page_size=16,
+@pytest.mark.parametrize(
+    "hf_config, expected",
+    [
+        (
+            {"architectures": ["LlamaForCausalLM"], "model_type": "llama"},
+            {"total_tokens": 95232},
         ),
-        {"max_total_num_tokens": 100},
-    ) == {"total_tokens": 304}
+        # SGLang sizes DeepSeek V4 host pages differently (94976 tokens here).
+        (
+            {
+                "architectures": ["DeepseekV4ForCausalLM"],
+                "model_type": "deepseek_v4",
+                "head_dim": 512,
+                "qk_rope_head_dim": 64,
+                "sliding_window": 128,
+                "index_head_dim": 128,
+                "compress_ratios": [0, 4],
+                "num_hidden_layers": 2,
+                "rope_scaling": None,
+            },
+            None,
+        ),
+    ],
+)
+@pytest.mark.usefixtures("register")
+def test_hicache_derives_ratio_based_capacity(tmp_path, hf_config, expected):
+    # SGLang caches parsed configs by model path, and pytest can reuse a passed
+    # test's tmp_path name, so give each config its own path.
+    model_dir = tmp_path / hf_config["model_type"]
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps(hf_config))
+    parser = argparse.ArgumentParser()
+    ServerArgs.add_cli_args(parser)
+    server_args = ServerArgs.from_cli_args(
+        parser.parse_args(
+            [
+                "--model-path",
+                str(model_dir),
+                "--enable-hierarchical-cache",
+                "--hicache-ratio",
+                "2.9",
+                "--hicache-write-policy",
+                "write_back",
+                "--page-size",
+                "256",
+            ]
+        )
+    )
+    # Guard the fixture: SGLang itself must see the DeepSeek V4 architecture.
+    assert is_deepseek_v4(get_sglang_model_config(server_args).hf_config) is (
+        expected is None
+    )
+
+    assert (
+        get_hicache_native_offloading_capacity(
+            server_args, {"max_total_num_tokens": 32768}
+        )
+        == expected
+    )
 
 
 @pytest.mark.parametrize(

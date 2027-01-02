@@ -3,11 +3,25 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
 from dynamo.common.native_offloading import native_offloading_capacity
+
+# SGLang is optional during marker-only test collection.
+get_sglang_model_config: Callable[[Any], Any] | None
+try:
+    from sglang.srt.configs.model_config import is_deepseek_v4
+
+    from dynamo.sglang._compat import (
+        get_sglang_model_config as _get_sglang_model_config,
+    )
+
+    get_sglang_model_config = _get_sglang_model_config
+except ImportError:
+    is_deepseek_v4 = None
+    get_sglang_model_config = None
 
 
 @dataclass(frozen=True)
@@ -243,14 +257,18 @@ def get_hicache_native_offloading_capacity(
     host_tokens = scheduler_info.get("hicache_host_total_tokens")
     policy = getattr(server_args, "hicache_write_policy", None)
     if "hicache_host_total_tokens" not in scheduler_info:
-        model_config = getattr(server_args, "model_config", None)
         if (
             not getattr(server_args, "enable_hierarchical_cache", False)
             or getattr(server_args, "hicache_size", None) != 0
             or policy not in ("write_back", "write_through")
             or (getattr(server_args, "dcp_size", 1) or 1) > 1
-            or getattr(model_config, "is_deepseek_v4_arch", False)
         ):
+            return None
+        if is_deepseek_v4 is None or get_sglang_model_config is None:
+            return None
+        # DeepSeek V4 sizes its host pool with a different page rule, so the
+        # estimate below would overstate it. Omit capacity we cannot prove.
+        if is_deepseek_v4(get_sglang_model_config(server_args).hf_config):
             return None
         page_size = getattr(server_args, "page_size", None)
         ratio = getattr(server_args, "hicache_ratio", None)
