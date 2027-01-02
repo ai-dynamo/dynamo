@@ -39,6 +39,21 @@ are special tokens. Caller can still override explicitly via
 This is exactly the failure mode that broke `test_reasoning_effort` for
 gpt-oss before the harmony/gpt_oss whitelist landed.
 
+For ordinary chat without tools, the unified Gemma 4 preprocessor can
+send vLLM workers the four special tool-call and tool-response token IDs
+as an optional hint. It uses the effective parser after frontend overrides.
+Each marker must resolve to a distinct special token. Explicit token
+constraints, raw token input, `skip_special_tokens=false`, guided output,
+tools and conflicting stop strings or token IDs suppress the hint.
+Text stops can span tokens. For example, a newline followed by the start
+of `<|tool_call>` can match the stop `\n<|tool_`.
+
+Python vLLM generation workers apply the hint only when both local sampler
+limits allow all four exclusions. Prefill and older workers can ignore
+the hint without changing worker group membership. Native vLLM gRPC
+discovery does not report those limits, so the sidecar skips the hint.
+Explicit caller constraints still follow the usual protocol checks.
+
 ## PRE.2 — Per-request reasoning gate
 
 **Function:** `OpenAIPreprocessor::is_reasoning_disabled_by_request`

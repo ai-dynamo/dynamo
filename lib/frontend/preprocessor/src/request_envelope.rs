@@ -358,6 +358,7 @@ impl RequestScope {
             multi_modal_order: _,
             mm_routing_info: _,
             output_options: _,
+            tool_token_exclusions: _,
             eos_token_ids: _,
             annotations: _,
             require_reasoning: _,

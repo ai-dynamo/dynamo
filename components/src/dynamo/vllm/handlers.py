@@ -36,6 +36,7 @@ from typing import (
 
 import numpy as np
 import torch
+import vllm.envs as vllm_envs
 from vllm import PoolingParams
 from vllm.config import ModelConfig
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
@@ -645,6 +646,8 @@ def build_sampling_params(
     model_max_len: int | None = None,
     enable_rl: bool = False,
     max_output_tokens: int | None = None,
+    *,
+    is_prefill: bool = False,
 ) -> SamplingParams:
     """
     Build SamplingParams from a PreprocessedRequest (internal protocol format).
@@ -746,6 +749,23 @@ def build_sampling_params(
             reps,
         )
         sampling_params.routed_experts_prompt_start = 0
+
+    # The prefill router clones the request. Only the worker generating the
+    # answer should apply this hint, and only within its own sampler limits.
+    if (
+        not is_prefill
+        and (ids := request.get("tool_token_exclusions"))
+        and len(ids) == 4
+        and "bad_words_token_ids" not in sampling_options
+        and "allowed_token_ids" not in sampling_options
+        and hasattr(sampling_params, "_bad_words_token_ids")
+        and not sampling_params.bad_words
+        and not sampling_params._bad_words_token_ids
+        and not sampling_params.allowed_token_ids
+        and getattr(vllm_envs, "VLLM_MAX_NUM_BAD_WORDS", 0) >= len(ids)
+        and getattr(vllm_envs, "VLLM_MAX_BAD_WORDS_TOTAL_TOKENS", 0) >= len(ids)
+    ):
+        sampling_params._bad_words_token_ids = [[token_id] for token_id in ids]
 
     # Apply stop_conditions
     for key, value in request.get("stop_conditions", {}).items():
@@ -4573,6 +4593,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             self.model_max_len,
             enable_rl=self.config.enable_rl,
             max_output_tokens=self.max_output_tokens,
+            is_prefill=True,
         )
         self._validate_structural_tag_backend(sampling_params)
 
