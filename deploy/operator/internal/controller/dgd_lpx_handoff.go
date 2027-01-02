@@ -5,12 +5,14 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -55,7 +57,11 @@ func (r *dgdLPXHandoff) Reconcile(ctx context.Context, source *v1beta1.DynamoGra
 		}
 	}
 	child.Spec.InputRevision = revision
-	if restart != "" && restart != child.Annotations[dynamo.LPXRestartAnnotation] {
+	selection := meta.FindStatusCondition(source.Status.Conditions, dynamo.LPXRestartSelected)
+	if restart != "" && selection != nil && dynamo.LPXRestartToken(source, "") == restart && source.Status.Restart.Phase == v1beta1.RestartPhaseRestarting {
+		marker := fmt.Sprintf("%x/%d", sha256.Sum256([]byte(restart)), selection.ObservedGeneration)
+		metav1.SetMetaDataAnnotation(&child.ObjectMeta, dynamo.LPXRestartRevisionAnnotation, marker)
+	} else if restart != "" && restart != child.Annotations[dynamo.LPXRestartAnnotation] {
 		metav1.SetMetaDataAnnotation(&child.ObjectMeta, dynamo.LPXRestartRevisionAnnotation, dynamo.NewLPXRestartRevision(restart))
 	}
 	metav1.SetMetaDataAnnotation(&child.ObjectMeta, dynamo.LPXRestartAnnotation, restart)

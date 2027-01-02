@@ -406,6 +406,27 @@ func TestLPXRestartUsesPersistedSelectionAndCurrentChildStatus(t *testing.T) {
 			next.Annotations[dynamo.LPXRestartRevisionAnnotation] = firstRevision
 			require.Empty(t, dynamo.LPXRestartRevision(next.Annotations))
 			require.NotEqual(t, updated.Spec.InputRevision, next.Spec.InputRevision)
+
+			t.Log("Select the first ID twice with an intervening restart that never reaches the child")
+			for _, id := range []string{"restart-1", "restart-2", "restart-1"} {
+				source.Generation++
+				source.Spec.Restart.ID = id
+				status := source.Status.DeepCopy()
+				status.Restart = newDGDRestartReconciler().Resolve(t.Context(), source, &source.Status, progress).Status
+				recordLPXRestartSelection(source, status)
+				source.Status = *status
+				if id == "restart-2" {
+					continue
+				}
+				require.Equal(t, []string{"lpx"}, progress(t.Context(), source, []string{"lpx"}))
+				selected, err := handoff.Reconcile(t.Context(), source)
+				require.NoError(t, err)
+				require.NotEqual(t, firstRevision, dynamo.LPXRestartRevision(selected.Annotations))
+				firstRevision = dynamo.LPXRestartRevision(selected.Annotations)
+				retry, err := handoff.Reconcile(t.Context(), source)
+				require.NoError(t, err)
+				require.Equal(t, selected, retry)
+			}
 		})
 	}
 }

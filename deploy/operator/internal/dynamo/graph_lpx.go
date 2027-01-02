@@ -23,6 +23,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/semanticenv"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/utils/ptr"
 )
@@ -104,6 +105,7 @@ func RenderLPXWorkloadTemplates(
 
 const (
 	// Older children have no revision marker. Only a new selection rolls their templates.
+	LPXRestartSelected           = "LPXRestartSelected"
 	LPXRestartRevisionAnnotation = "lpx.nvidia.com/restart-revision"
 	LPXRestartAnnotation         = "lpx.nvidia.com/restart-id"
 	LPXServingLabel              = "lpx.nvidia.com/serving"
@@ -152,6 +154,7 @@ type lpxInputRevisionPayload struct {
 	Environment           []corev1.EnvVar `json:"Env"`
 	PriorityClass         string
 	TopologyConstraint    *v1beta1.SpecTopologyConstraint
+	RestartSelection      int64  `json:",omitempty"`
 	RestartToken          string `json:"Restart"`
 	ServingHash           string
 	ProviderOverride      *v1beta1.ProviderOverride
@@ -227,6 +230,11 @@ func LPXInputRevision(dgd *v1beta1.DynamoGraphDeployment, restart string) (strin
 					input.AlphaSubComponentType[component.ComponentName] = source.SubComponentType
 				}
 			}
+		}
+	}
+	if restart != "" {
+		if c := meta.FindStatusCondition(dgd.Status.Conditions, LPXRestartSelected); c != nil {
+			input.RestartSelection = c.ObservedGeneration
 		}
 	}
 	data, err := json.Marshal(input)
