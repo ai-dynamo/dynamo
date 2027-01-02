@@ -952,11 +952,15 @@ func (v *dynamoGraphDeploymentValidation) validateObjectMetaUpdate(
 
 	allErrs = append(allErrs, v.sharedValidation.validateObjectMetaUpdate(newObjectMeta, oldObjectMeta, fldPath)...)
 
+	// Provisioning always requires an operator identity. The marker and provider enforce ownership when one is configured.
+	operatorConfigured := v.operatorPrincipal != ""
+	isOperator := operatorConfigured && v.userInfo != nil && v.userInfo.Username == v.operatorPrincipal
+
 	// The operator records provisioning once for the current DGD incarnation.
 	newKeyUID, newKeyExists := newObjectMeta.Annotations[consts.KubeAnnotationMPISSHKeyCreated]
 	oldKeyUID, oldKeyExists := oldObjectMeta.Annotations[consts.KubeAnnotationMPISSHKeyCreated]
 	if !oldKeyExists && newKeyExists {
-		if v.operatorPrincipal == "" || v.userInfo == nil || v.userInfo.Username != v.operatorPrincipal {
+		if !isOperator {
 			allErrs = append(allErrs, field.Forbidden(
 				annotationsPath.Key(consts.KubeAnnotationMPISSHKeyCreated),
 				"may only be set by the Dynamo operator",
@@ -991,7 +995,7 @@ func (v *dynamoGraphDeploymentValidation) validateObjectMetaUpdate(
 	oldMarker, oldMarkerExists := oldObjectMeta.Annotations[consts.AnnotationWorkerHashExcludesRolloutStrategy]
 	markerPath := annotationsPath.Key(consts.AnnotationWorkerHashExcludesRolloutStrategy)
 	if !oldMarkerExists && newMarkerExists {
-		if v.operatorPrincipal != "" && (v.userInfo == nil || v.userInfo.Username != v.operatorPrincipal) {
+		if operatorConfigured && !isOperator {
 			allErrs = append(allErrs, field.Forbidden(markerPath, "may only be set by the Dynamo operator"))
 		}
 		if newMarker != consts.KubeLabelValueTrue {
@@ -1007,23 +1011,22 @@ func (v *dynamoGraphDeploymentValidation) validateObjectMetaUpdate(
 	}
 
 	// Reserve the initial legacy-provider materialization for the configured operator identity.
-	if !oldProviderExists && newProviderExists && v.operatorPrincipal != "" &&
-		(v.userInfo == nil || v.userInfo.Username != v.operatorPrincipal) {
-		allErrs = append(allErrs, field.Forbidden(
-			annotationsPath.Key(consts.KubeAnnotationWorkloadProvider),
-			"may only be materialized by the Dynamo operator",
-		))
-	}
+	if !oldProviderExists && newProviderExists {
+		if operatorConfigured && !isOperator {
+			allErrs = append(allErrs, field.Forbidden(
+				annotationsPath.Key(consts.KubeAnnotationWorkloadProvider),
+				"may only be materialized by the Dynamo operator",
+			))
+		}
 
-	// Ordinary updates validate provider values in the new-state traversal.
-	// Terminating updates skip it, so newly materialized values still need checking here.
-	if !newObjectMeta.DeletionTimestamp.IsZero() && !oldProviderExists && newProviderExists &&
-		!isSupportedWorkloadProvider(newProvider) {
-		allErrs = append(allErrs, field.NotSupported(
-			annotationsPath.Key(consts.KubeAnnotationWorkloadProvider),
-			newProvider,
-			supportedWorkloadProviders(),
-		))
+		// Terminating updates skip the new-state traversal, so check new provider values here.
+		if !newObjectMeta.DeletionTimestamp.IsZero() && !isSupportedWorkloadProvider(newProvider) {
+			allErrs = append(allErrs, field.NotSupported(
+				annotationsPath.Key(consts.KubeAnnotationWorkloadProvider),
+				newProvider,
+				supportedWorkloadProviders(),
+			))
+		}
 	}
 
 	// Once materialized, the workload provider cannot be replaced or removed.

@@ -12,6 +12,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -22,6 +23,7 @@ import (
 	common "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/clusterenv"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/golden"
 	"github.com/stretchr/testify/assert"
@@ -186,6 +188,36 @@ func setupUpgradeDGDController(mgr ctrl.Manager, opts SetupOptions, completed *u
 	return controller.Complete(completed)
 }
 
+// checkLatestWorkerMigration checks the two version-specific fields before the
+// common golden comparison. Keep the captured graph intact for release export.
+func checkLatestWorkerMigration(
+	t *testing.T,
+	objects []unstructured.Unstructured,
+	workerHash string,
+) []unstructured.Unstructured {
+	t.Helper()
+
+	// The single-node fixtures have no strategy overrides, so both hashes must equal the reviewed binding.
+	for i, obj := range objects {
+		if obj.GetKind() != upgradeDynamoGraphDeploymentKind {
+			continue
+		}
+		annotations := obj.GetAnnotations()
+		require.Equal(t, workerHash, annotations[consts.AnnotationCurrentWorkerHash])
+		require.Equal(t, "true", annotations[consts.AnnotationWorkerHashExcludesRolloutStrategy])
+
+		// Compare every remaining field, including the v2 hash, against the unchanged latest golden.
+		view := slices.Clone(objects)
+		view[i] = *obj.DeepCopy()
+		delete(annotations, consts.AnnotationCurrentWorkerHash)
+		delete(annotations, consts.AnnotationWorkerHashExcludesRolloutStrategy)
+		view[i].SetAnnotations(annotations)
+		return view
+	}
+	t.Fatal("missing DynamoGraphDeployment in captured graph")
+	return nil
+}
+
 func TestClusterOperatorUpgrade(t *testing.T) {
 	historical, err := upgradeInputs("history")
 	require.NoError(t, err)
@@ -296,10 +328,18 @@ func TestClusterOperatorUpgrade(t *testing.T) {
 				})
 				t.Log("Wait for a completed production reconcile, then compare the full owned resource graph")
 				require.Eventually(t, func() bool { return candidate.completed(client.ObjectKeyFromObject(dgd)) }, 90*time.Second, 200*time.Millisecond, "candidate did not complete a successful reconciliation")
+
+				// A pre-1.9 CREATE initializes v2 first and records the migration on the next reconcile.
+				origin := map[string]string{consts.KubeAnnotationDynamoOperatorOriginVersion: version}
+				expectMigration := !isHistory && strings.HasSuffix(relative, "/single/component") &&
+					!compatibility.RolloutStrategyAnnotationsInPlace.Enabled(origin)
 				if !isHistory {
 					t.Log("Wait for the admitted DGD and its worker hash to converge before capture")
 					require.Eventually(t, func() bool {
 						live := getOnlyClusterDGD(t, ctx, env.Client(), namespace)
+						if expectMigration && live.Annotations[consts.AnnotationWorkerHashExcludesRolloutStrategy] != "true" {
+							return false
+						}
 						want, err := dynamo.ComputeDGDWorkersSpecHash(live)
 						return err == nil && live.Status.ObservedGeneration == live.Generation && live.Annotations[consts.AnnotationCurrentWorkerHashV2] == want
 					}, 90*time.Second, 200*time.Millisecond)
@@ -332,7 +372,11 @@ func TestClusterOperatorUpgrade(t *testing.T) {
 					if !isHistory {
 						variables = upgradeLatestVariables(t, path, version, dgd.UID)
 					}
-					golden.MatchCapturedManifestsWithVariables(t, after, path, variables)
+					comparison := after
+					if expectMigration {
+						comparison = checkLatestWorkerMigration(t, after, variables["worker-hash"])
+					}
+					golden.MatchCapturedManifestsWithVariables(t, comparison, path, variables)
 				}
 				if root := os.Getenv("DYNAMO_UPGRADE_CAPTURE_DIR"); root != "" && !t.Failed() {
 					path := filepath.Join(root, relative, "input.yaml")
