@@ -316,7 +316,9 @@ func (r *graphReconciler) removeReleasedAgentPod(ctx context.Context, pcsgs map[
 	if err := r.Get(ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, pod); err != nil {
 		return fmt.Errorf("observe released Agent Pod %q: %w", ref.Name, err)
 	}
-	if pod.UID != types.UID(ref.UID) {
+
+	// Grove can reuse the PodClique name while the old Agent Pod terminates.
+	if pod.UID != types.UID(ref.UID) || !pod.DeletionTimestamp.IsZero() {
 		return nil
 	}
 
@@ -361,6 +363,10 @@ func (r *graphReconciler) deletePipelineRequests(ctx context.Context, requests [
 		}
 
 		if err := client.IgnoreNotFound(r.Delete(ctx, request, client.Preconditions{UID: &request.UID, ResourceVersion: &request.ResourceVersion})); err != nil {
+			// The request watch supplies a fresh observation before retirement can resume.
+			if apierrors.IsConflict(err) {
+				return nil
+			}
 			return fmt.Errorf("delete LPUPipelineRequest %q: %w", request.Name, err)
 		}
 	}

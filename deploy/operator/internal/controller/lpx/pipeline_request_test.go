@@ -31,10 +31,11 @@ import (
 
 func TestRemoveReleasedAgentPods(t *testing.T) {
 	for _, tc := range []struct {
-		name, change                                  string
-		podOwnerVersion, cliqueOwnerVersion           string
-		reason                                        lpxv1alpha1.ReleaseReason
-		remove, wantError, deleteError, missingClique bool
+		name, change                                         string
+		podOwnerVersion, cliqueOwnerVersion                  string
+		reason                                               lpxv1alpha1.ReleaseReason
+		podDeletionTimestamp                                 *metav1.Time
+		remove, wantError, deleteError, missingClique, retry bool
 	}{
 		{name: "dependency changed", remove: true},
 		{name: "beta Pod owner", podOwnerVersion: grovev1beta1.SchemeGroupVersion.String(), remove: true},
@@ -56,6 +57,8 @@ func TestRemoveReleasedAgentPods(t *testing.T) {
 		{name: "same-name successor", change: "successor"},
 		{name: "foreign graph in same namespace", change: "foreign-group", wantError: true},
 		{name: "replaced PodClique", change: "stale-clique", wantError: true},
+		{name: "terminating Pod after PodClique replacement", change: "stale-clique", podDeletionTimestamp: new(metav1.Now())},
+		{name: "terminating Pod with missing PodClique", podDeletionTimestamp: new(metav1.Now()), missingClique: true},
 		{name: "replaced scaling group", change: "stale-group", wantError: true},
 		{name: "ownerless Pod", change: "pod-owner", wantError: true},
 		{name: "ownerless PodClique", change: "clique-owner", wantError: true},
@@ -63,8 +66,8 @@ func TestRemoveReleasedAgentPods(t *testing.T) {
 		{name: "Pod owner has wrong kind", change: "kind", wantError: true},
 		{name: "PodClique owner has foreign API", change: "api", wantError: true},
 		{name: "terminating PodClique", change: "terminating", remove: true},
-		{name: "PodClique cache miss retries", missingClique: true, wantError: true},
-		{name: "delete failure retries", deleteError: true, wantError: true},
+		{name: "PodClique cache miss retries", missingClique: true, wantError: true, retry: true},
+		{name: "delete failure retries", deleteError: true, wantError: true, retry: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Observe one released Agent Pod and its ownership beneath a trusted scaling group")
@@ -75,6 +78,9 @@ func TestRemoveReleasedAgentPods(t *testing.T) {
 			execution := &request.Status.Committed.Execution
 			if tc.reason != "" {
 				execution.Release.Reason = tc.reason
+			}
+			if tc.podDeletionTimestamp != nil {
+				pod.DeletionTimestamp, pod.Finalizers = tc.podDeletionTimestamp, []string{"example.com/cleanup"}
 			}
 			switch tc.change {
 			case "target":
@@ -132,6 +138,7 @@ func TestRemoveReleasedAgentPods(t *testing.T) {
 					if tc.deleteError {
 						return errors.New("delete temporarily unavailable")
 					}
+					require.True(t, tc.remove, "unexpected Pod delete")
 					return delegated.Delete(ctx, object, opts...)
 				},
 			})}
@@ -151,7 +158,7 @@ func TestRemoveReleasedAgentPods(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			if tc.deleteError || tc.missingClique {
+			if tc.retry {
 				t.Log("Complete cleanup after the transient failure clears")
 				r.Client = base
 				if tc.missingClique {
