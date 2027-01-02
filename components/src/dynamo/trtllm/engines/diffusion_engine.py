@@ -254,8 +254,3 @@ class DiffusionEngine:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         logger.info("DiffusionEngine cleanup complete")
-
-    @property
-    def is_initialized(self) -> bool:
-        """Check if the engine is initialized."""
-        return self._initialized

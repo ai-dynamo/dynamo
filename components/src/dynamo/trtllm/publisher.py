@@ -398,24 +398,16 @@ class ManagedThread(threading.Thread):
         task: Optional[Union[Callable[..., Awaitable[bool]], weakref.WeakMethod]],
         error_queue: Optional[Queue] = None,
         name: Optional[str] = None,
-        loop: Optional[asyncio.AbstractEventLoop] = None,
         **kwargs,
     ):
         super().__init__(name=name)
         self.task = task
         self.error_queue = error_queue
         self.kwargs = kwargs
-        # `loop` is accepted for ABI compatibility but is no longer used: the
-        # thread constructs and owns its own loop in run().
-        self.loop = loop
         self.daemon = True
         self._owned_loop: Optional[asyncio.AbstractEventLoop] = None
 
         self._stop_event = threading.Event()
-
-    def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
-        # ABI-preserving no-op; see class docstring.
-        self.loop = loop
 
     def run(self) -> None:
         loop = asyncio.new_event_loop()
@@ -1281,10 +1273,8 @@ class Publisher:
                 )
 
     def start(self) -> None:
-        # Each ManagedThread owns its own asyncio loop now, so we no longer
-        # capture the request-handler loop and pass it via set_loop(). The
-        # threads run their polling coroutines on private loops, off the
-        # request loop.
+        # Each ManagedThread runs its polling coroutine on its own asyncio
+        # loop, off the request loop.
         if (
             self.publish_kv_cache_events_thread
             and not self.publish_kv_cache_events_thread.is_alive()
