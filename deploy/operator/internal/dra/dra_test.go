@@ -240,6 +240,24 @@ func TestExtractGPUCountFromResourceRequirements_RejectsFractionalGPU(t *testing
 	assert.Contains(t, err.Error(), "500m")
 }
 
+func TestDeviceDriverConstraints(t *testing.T) {
+	for _, tc := range []struct {
+		expression string
+		known      bool
+	}{
+		{`device.driver == "gpu.nvidia.com" ? false : device.driver == "nic.example.com"`, false},
+		{`!(device.driver == "gpu.nvidia.com")`, false},
+		{`device.driver == "gpu.nvidia.com" || device.driver == "nic.example.com"`, false},
+		{`("gpu.nvidia.com" == device.driver) && (true || false)`, true},
+	} {
+		selectors := []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: tc.expression}}}
+		gpu, known, err := classifyDeviceRequest(&resourcev1.DeviceClass{}, selectors)
+		require.NoError(t, err)
+		require.Equal(t, tc.known, known, tc.expression)
+		require.Equal(t, tc.known, gpu, tc.expression)
+	}
+}
+
 func TestResolveGPUCountFromResourceClaims(t *testing.T) {
 	driverSelectors := func(driver string) []resourcev1.DeviceSelector {
 		return []resourcev1.DeviceSelector{{

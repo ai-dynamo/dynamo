@@ -8,9 +8,13 @@ package dra
 import (
 	"context"
 	"fmt"
-	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/google/cel-go/common"
+	"github.com/google/cel-go/common/ast"
+	"github.com/google/cel-go/common/operators"
+	"github.com/google/cel-go/parser"
 
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	corev1 "k8s.io/api/core/v1"
@@ -32,10 +36,37 @@ const (
 	DefaultDeviceClassName = "gpu.nvidia.com"
 )
 
-// deviceDriverEqualityPattern extracts positive device.driver equality constraints
-// from CEL conjunctions. classifyDeviceClass deliberately ignores disjunctions,
-// where one matching branch does not classify every device selected by the class.
-var deviceDriverEqualityPattern = regexp.MustCompile(`(?:^|&&)\s*\(*\s*device\.driver\s*==\s*["']([^"']+)["']`)
+// Only a top-level equality or a term in a conjunction constrains every selected device.
+func requiredDrivers(expr ast.Expr) []string {
+	if expr.Kind() != ast.CallKind {
+		return nil
+	}
+	call := expr.AsCall()
+	args := call.Args()
+	if call.FunctionName() == operators.LogicalAnd {
+		var drivers []string
+		for _, arg := range args {
+			drivers = append(drivers, requiredDrivers(arg)...)
+		}
+		return drivers
+	}
+	if call.FunctionName() != operators.Equals || len(args) != 2 {
+		return nil
+	}
+	for i, field := range args {
+		literal := args[1-i]
+		if field.Kind() != ast.SelectKind || literal.Kind() != ast.LiteralKind {
+			continue
+		}
+		sel := field.AsSelect()
+		if !sel.IsTestOnly() && sel.FieldName() == "driver" && sel.Operand().Kind() == ast.IdentKind && sel.Operand().AsIdent() == "device" {
+			if driver, ok := literal.AsLiteral().Value().(string); ok {
+				return []string{driver}
+			}
+		}
+	}
+	return nil
+}
 
 // ApplyClaim replaces the first container's scalar GPU resources with a shared
 // DRA ResourceClaim. Every container that references this claim name will share
@@ -542,12 +573,19 @@ func classifyDeviceRequest(deviceClass *resourcev1.DeviceClass, requestSelectors
 	selectors = append(selectors, requestSelectors...)
 	var isGPU, hasDriver bool
 	for _, selector := range selectors {
-		if selector.CEL == nil || strings.Contains(selector.CEL.Expression, "||") {
+		if selector.CEL == nil {
 			continue
 		}
-		matches := deviceDriverEqualityPattern.FindAllStringSubmatch(selector.CEL.Expression, -1)
-		for _, match := range matches {
-			candidateIsGPU := looksLikeGPUIdentifier(match[1])
+		p, err := parser.NewParser()
+		if err != nil {
+			return false, false, err
+		}
+		tree, issues := p.Parse(common.NewTextSource(selector.CEL.Expression))
+		if len(issues.GetErrors()) > 0 {
+			continue
+		}
+		for _, driver := range requiredDrivers(tree.Expr()) {
+			candidateIsGPU := looksLikeGPUIdentifier(driver)
 			if hasDriver && candidateIsGPU != isGPU {
 				return false, false, fmt.Errorf("DeviceClass %q and its request selectors constrain device.driver to both GPU and non-GPU drivers", deviceClass.Name)
 			}
