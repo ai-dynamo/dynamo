@@ -608,9 +608,11 @@ def get_best_configs_for_target_load(
     if pareto_df is None or pareto_df.empty:
         return pd.DataFrame()
 
-    has_rate = target_request_rate is not None
-    has_conc = target_concurrency is not None
-    if has_rate == has_conc:
+    if target_request_rate is not None and target_concurrency is None:
+        load_col, target_load = "seq/s", target_request_rate
+    elif target_concurrency is not None and target_request_rate is None:
+        load_col, target_load = "concurrency", target_concurrency
+    else:
         raise ValueError(
             "Exactly one of target_request_rate or target_concurrency must be provided."
         )
@@ -636,28 +638,14 @@ def get_best_configs_for_target_load(
         candidates["_sla_exceeded"] = False
 
     # 2. Compute replicas needed per-row
-    if has_rate:
-        load_col = "seq/s"
-        if load_col not in candidates.columns:
-            logger.warning(
-                "Pareto DataFrame is missing '%s' column for load-match.", load_col
-            )
-            return pd.DataFrame()
-        candidates["replicas_needed"] = np.ceil(
-            target_request_rate / candidates[load_col]
-        ).astype(int)
-    else:
-        load_col = "concurrency"
-        if load_col not in candidates.columns:
-            logger.warning(
-                "Pareto DataFrame is missing '%s' column for load-match.", load_col
-            )
-            return pd.DataFrame()
-        candidates["replicas_needed"] = np.ceil(
-            target_concurrency / candidates[load_col]
-        ).astype(int)
-
-    candidates["replicas_needed"] = candidates["replicas_needed"].clip(lower=1)
+    if load_col not in candidates.columns:
+        logger.warning(
+            "Pareto DataFrame is missing '%s' column for load-match.", load_col
+        )
+        return pd.DataFrame()
+    candidates["replicas_needed"] = (
+        np.ceil(target_load / candidates[load_col]).astype(int).clip(lower=1)
+    )
 
     candidates["total_gpus_needed"] = (
         candidates["replicas_needed"] * candidates["num_total_gpus"]
@@ -671,35 +659,25 @@ def get_best_configs_for_target_load(
     if max_total_gpus is not None and not candidates["_sla_exceeded"].all():
         fits = candidates[candidates["total_gpus_needed"] <= max_total_gpus]
         if fits.empty:
-            logger.warning(
-                "Target load requires more GPUs than available (%d). "
-                "Returning best config scaled to use all %d GPUs. "
-                "The target load may NOT be fully served.",
-                max_total_gpus,
-                max_total_gpus,
-            )
-            # Cap replicas to what fits in the GPU budget and keep going.
-            # Switch to maximizing throughput since all configs exceed budget.
-            # Save uncapped replicas to compute load_served_pct.
-            uncapped_replicas = candidates["replicas_needed"].copy()
-            candidates["replicas_needed"] = (
-                (max_total_gpus // candidates["num_total_gpus"])
-                .clip(lower=1)
-                .astype(int)
-            )
+            # Keep the minimum layout size for display, but score only capacity
+            # that can actually be deployed within the budget.
+            available_replicas = max_total_gpus // candidates["num_total_gpus"]
+            candidates["replicas_needed"] = available_replicas.clip(lower=1).astype(int)
             candidates["total_gpus_needed"] = (
                 candidates["replicas_needed"] * candidates["num_total_gpus"]
             )
-            # Percentage of target load that the capped deployment can serve
-            candidates["load_served_pct"] = (
-                (candidates["replicas_needed"] / uncapped_replicas) * 100
-            ).round(1)
-            # Recompute cluster throughput with capped replicas
+            if target_load > 0:
+                served = available_replicas * candidates[load_col]
+                candidates["load_served_pct"] = (100.0 * served / target_load).round(1)
+            else:
+                candidates["load_served_pct"] = 100.0
             candidates["tokens/s/gpu_cluster"] = (
                 candidates["tokens/s/gpu"]
-                * candidates["replicas_needed"]
+                * available_replicas
                 * candidates["num_total_gpus"]
                 / max_total_gpus
+                if max_total_gpus
+                else 0.0
             )
             gpu_capped = True
         else:
@@ -734,5 +712,22 @@ def get_best_configs_for_target_load(
         .head(top_n)
         .reset_index(drop=True)
     )
+    if gpu_capped and not candidates.empty:
+        best = candidates.iloc[0]
+        if best["num_total_gpus"] > max_total_gpus:
+            logger.warning(
+                "The top layout needs %d GPUs for one replica. "
+                "No replica fits the %d-GPU budget.",
+                best["num_total_gpus"],
+                max_total_gpus,
+            )
+        else:
+            logger.warning(
+                "Target load exceeds the %d-GPU budget. "
+                "The top configuration uses %d GPUs and serves %.1f%% of the target.",
+                max_total_gpus,
+                best["total_gpus_needed"],
+                best["load_served_pct"],
+            )
     candidates = candidates.drop(columns=["_sla_exceeded"], errors="ignore")
     return candidates
