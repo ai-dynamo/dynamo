@@ -76,3 +76,10 @@ def compatibility_spec(
         }
     )
     return spec
+
+
+# Workers before 1.8.0 lack the bounded discovery writes from #17575. One
+# stalled write can leave the model unpublished while the worker pod stays
+# Ready (#17409).
+def lacks_bounded_discovery_persistence(image: str) -> bool:
+    return tuple(map(int, runtime_version(image).split("."))) < (1, 8, 0)
