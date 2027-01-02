@@ -57,8 +57,13 @@ class EmbeddingWorkerHandler(BaseWorkerHandler):
         *,
         trace_header: dict[str, str] | None,
         trace_id: str | None,
+        dimensions: int | None = None,
     ) -> Any:
-        """Dispatch text and pre-tokenized inputs through their native paths."""
+        """Dispatch text and pre-tokenized inputs through their native paths.
+
+        ``dimensions`` goes to SGLang, whose pooler truncates and then
+        normalizes, so a Matryoshka-reduced embedding keeps unit norm.
+        """
         request_id: str | list[str] | None = trace_id
         if (
             isinstance(embedding_input, list)
@@ -78,6 +83,7 @@ class EmbeddingWorkerHandler(BaseWorkerHandler):
                 input_ids=embedding_input,
                 external_trace_header=trace_header,
                 rid=request_id,
+                dimensions=dimensions,
             )
             responses = self.engine.tokenizer_manager.generate_request(request, None)
             return await anext(responses)
@@ -86,6 +92,7 @@ class EmbeddingWorkerHandler(BaseWorkerHandler):
             prompt=embedding_input,
             external_trace_header=trace_header,
             rid=request_id,
+            dimensions=dimensions,
         )
 
     async def generate(
@@ -152,6 +159,7 @@ class EmbeddingWorkerHandler(BaseWorkerHandler):
             prompt,
             trace_header=trace_header,
             trace_id=trace_id,
+            dimensions=dimensions,
         )
 
         # Transform the response to OpenAI format
@@ -173,8 +181,8 @@ class EmbeddingWorkerHandler(BaseWorkerHandler):
         """Transform SGLang response to the internal worker->frontend
         embedding format.
 
-        - ``dimensions``: Matryoshka-style truncation; keeps the first N
-          values of each embedding vector.
+        - ``dimensions``: SGLang already truncated (and normalized) each
+          vector; keeping the first N values is a no-op guard.
         - ``encoding_format``: validated upstream in ``generate`` for
           spec compliance, but no longer branches the worker's output.
           The ``embedding`` field is always emitted as a base64-encoded
