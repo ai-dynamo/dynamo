@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Per-request tracker for capturing request lifecycle metrics.
@@ -65,11 +65,18 @@ pub struct RoutedWorker {
     pub worker_type: Option<&'static str>,
 }
 
+/// Resolve a worker's JSON grammar timing at dispatch, while it is still registered.
+pub trait DecodeGrammarTiming: std::fmt::Debug + Send + Sync {
+    fn is_immediate(&self, worker_id: u64) -> bool;
+}
+
 /// The workers of the latest routed attempt. Each field is first-write-wins within an attempt.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RoutedWorkers {
     pub prefill: RoutedWorker,
     pub decode: RoutedWorker,
+    /// Only an explicit, immediate grammar can bypass reasoning recovery.
+    pub immediate_json: bool,
     /// A retry began, so its first write replaces these workers. Until then they still name
     /// the failed attempt, for a request that ends before it is routed again.
     superseded: bool,
@@ -158,6 +165,7 @@ pub struct RequestTracker {
 
     /// Prefill and decode workers. In aggregated mode both name the same worker.
     workers: Mutex<RoutedWorkers>,
+    decode_grammar: OnceLock<Box<dyn DecodeGrammarTiming>>,
 
     /// Request phase (Prefill/Decode/Aggregated)
     phase: Mutex<RequestPhase>,
@@ -244,6 +252,7 @@ impl RequestTracker {
             cached_tokens: OnceLock::new(),
             osl_tokens: AtomicU64::new(0),
             workers: Mutex::new(RoutedWorkers::default()),
+            decode_grammar: OnceLock::new(),
             phase: Mutex::new(RequestPhase::Aggregated),
             phase_semaphore: Arc::new(Semaphore::new(1)),
             tokenize_total_ns_plus_one: AtomicU64::new(0),
@@ -466,16 +475,47 @@ impl RequestTracker {
         self.workers.lock().superseded = true;
     }
 
+    /// The chat frontend installs this only for a discovered, bare JSON guide.
+    pub fn set_decode_grammar(&self, grammar: impl DecodeGrammarTiming + 'static) {
+        let _ = self.decode_grammar.set(Box::new(grammar));
+    }
+
+    pub fn is_json_immediate(&self, worker_id: u64) -> bool {
+        self.decode_grammar
+            .get()
+            .is_some_and(|grammar| grammar.is_immediate(worker_id))
+    }
+
     /// Record worker ID, optional DP rank, and worker type based on the current phase.
     ///
     /// Worker ID and type are recorded as soon as they are known. DP rank is recorded only
     /// when it is concrete, allowing the unresolved rank to remain unset until later.
     pub fn record_worker(&self, instance_id: u64, dp_rank: Option<u32>, worker_type: &'static str) {
+        self.record_dispatched_worker(instance_id, dp_rank, worker_type, None);
+    }
+
+    /// A router that records a worker after the transport accepts the request
+    /// supplies the timing it saw before sending. Other routers record on selection.
+    pub fn record_dispatched_worker(
+        &self,
+        instance_id: u64,
+        dp_rank: Option<u32>,
+        worker_type: &'static str,
+        immediate: Option<bool>,
+    ) {
         let phase = self.phase();
+        let immediate = phase != RequestPhase::Prefill
+            && immediate.unwrap_or_else(|| self.is_json_immediate(instance_id));
         let mut guard = self.workers.lock();
         let RoutedWorkers {
-            prefill, decode, ..
+            prefill,
+            decode,
+            immediate_json,
+            ..
         } = guard.current_attempt();
+        if phase != RequestPhase::Prefill && decode.id.is_none() {
+            *immediate_json = immediate;
+        }
         match phase {
             RequestPhase::Prefill => {
                 Self::record_prefill_worker(prefill, instance_id, dp_rank, worker_type)
@@ -650,9 +690,15 @@ impl RequestTracker {
     /// First-write-wins per field within an attempt: this process's own recordings take
     /// precedence.
     pub fn set_external_worker_info(&self, info: WorkerIdInfo) {
+        let immediate = info
+            .decode_worker_id
+            .is_some_and(|id| self.is_json_immediate(id));
         let mut guard = self.workers.lock();
         let RoutedWorkers {
-            prefill, decode, ..
+            prefill,
+            decode,
+            immediate_json,
+            ..
         } = guard.current_attempt();
         if let Some(id) = info.prefill_worker_id {
             Self::record_once(&mut prefill.id, id, "prefill_worker_id");
@@ -661,6 +707,9 @@ impl RequestTracker {
             Self::record_once(&mut prefill.dp_rank, rank, "prefill_dp_rank");
         }
         if let Some(id) = info.decode_worker_id {
+            if decode.id.is_none() {
+                *immediate_json = immediate;
+            }
             Self::record_once(&mut decode.id, id, "decode_worker_id");
         }
         if let Some(rank) = info.decode_dp_rank {
@@ -938,6 +987,35 @@ mod tests {
                 decode_dp_rank: Some(2),
             })
         );
+    }
+
+    #[test]
+    fn decode_timing_follows_the_first_worker_per_attempt() {
+        #[derive(Debug)]
+        struct ImmediateOn42;
+        impl DecodeGrammarTiming for ImmediateOn42 {
+            fn is_immediate(&self, worker_id: u64) -> bool {
+                worker_id == 42
+            }
+        }
+        let tracker = RequestTracker::new();
+        tracker.set_decode_grammar(ImmediateOn42);
+        let forwarded = WorkerIdInfo {
+            prefill_worker_id: Some(7),
+            prefill_dp_rank: None,
+            decode_worker_id: Some(42),
+            decode_dp_rank: None,
+        };
+        // The replacement now advertises immediate timing under the same ID.
+        tracker.record_dispatched_worker(42, None, WORKER_TYPE_DECODE, Some(false));
+        tracker.set_external_worker_info(forwarded.clone());
+        assert!(!tracker.workers().immediate_json);
+        tracker.begin_retry();
+        tracker.set_external_worker_info(forwarded);
+        assert!(tracker.workers().immediate_json);
+        tracker.begin_retry();
+        tracker.record_worker(7, None, WORKER_TYPE_DECODE);
+        assert!(!tracker.workers().immediate_json);
     }
 
     #[test]

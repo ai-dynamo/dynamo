@@ -141,6 +141,13 @@ thought, closing marker and answer to appear in content. The v2 parser
 separates a complete thought at the marker. Without a marker it can
 also show a thought that starts with a brace as an answer.
 
+Use the decoder's timing at dispatch for the full attempt. Do not use
+the prefill worker's timing. If the decoder leaves or another worker
+takes its ID, keep the original timing for the open response. Reset the
+decision for a new attempt. Migration stays disabled for guided output.
+With a standalone router the first worker report
+identifies the decoder. Unknown timing keeps parser recovery active.
+
 A closed worker configuration watch makes timing unknown. For example,
 with `qwen3_coder` and `qwen3` under automatic selection, an immediate
 worker with a live watch keeps the unfinished `{"draft":"plan</think>{}`

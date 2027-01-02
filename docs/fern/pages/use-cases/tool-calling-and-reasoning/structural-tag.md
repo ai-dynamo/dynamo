@@ -395,21 +395,24 @@ The Python frontends can forward modifiers from an ignored format.
 
 LPX applies the grammar from the first token. For required and named
 Hermes calls, the Rust frontend decides whether to include a reasoning
-prefix before it selects a worker. Use the same grammar timing for all
-workers on the route. When you change this setting, workers with the new
-timing wait until the last worker with the old timing leaves. This also
-applies when the frontend selects the tool parser.
+prefix before it selects a worker. Use the same tag policy, parsers and
+grammar timing for all token chat workers on a route. Discovery compares
+the normalized tag policy and parser settings. A worker with incompatible
+settings must wait for the last old registration to expire. A stopped
+process can still have a live registration.
 
-If the frontend loses its watch on worker configurations, it cannot
-confirm when guidance starts. It uses the configured parser even with
-an LPX timing hint. At the token limit, a literal reasoning marker in
+Give each replacement a new instance ID or wait for the old registration
+to disappear before you reuse its ID. To change the guide modes that
+the engine supports, drain the route first. Use separate namespaces to
+serve both configurations at the same time.
+
+The Rust frontend records the decoder's grammar timing for each request
+attempt. With a standalone router, it first learns the decoder ID from
+the routing metadata. If the frontend loses its configuration watch or
+has no timing for the selected decoder, it uses
+the configured parser. At the token limit, a literal reasoning marker in
 an unfinished JSON string can then split the answer. Check the finish
 reason and discard partial JSON.
-
-To change guide modes or enable or disable structural tags with the same
-timing, drain all workers on the route before you start the new workers.
-An overlapping rollout can retain the old settings. Use separate namespaces
-to serve both configurations at the same time.
 
 The `vllm` and `sglang` chat processors apply the same scope and schema policy,
 with these differences:
