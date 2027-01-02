@@ -1,0 +1,166 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Slime GRPO trainer as a KubeRay RayJob. KubeRay starts a one-Pod Ray cluster
+# from the Slime trainer image (../container), a submitter Job runs
+# `ray job submit` with the entrypoint below, and KubeRay deletes the cluster
+# after the job ends. Apply it after the DynamoGraphDeployment in dgd.yaml.
+#
+# rayjob-entrypoint.sh waits for the engines and the frontend, then runs
+# launch-slime.sh, which adds the engine list, the Dynamo generator and
+# incremental streaming. The arguments below are Slime's own: the model,
+# data, GRPO and optimizer settings, and disk weight updates through the
+# shared volume. Do not add --use-score-centering: Slime rejects it with
+# streaming rollouts.
+#
+# Keep $, ;, &, |, #, single quotes and backticks out of the entrypoint. In
+# K8sJobMode, the submitter Pod's shell parses the entrypoint before Ray
+# receives it.
+apiVersion: ray.io/v1
+kind: RayJob
+metadata:
+  name: slime-grpo
+spec:
+  entrypoint: >-
+    bash /opt/dynamo/rl/slime/rayjob-entrypoint.sh
+    --hf-checkpoint /data/Qwen3-0.6B
+    --ref-load /data/Qwen3-0.6B_torch_dist
+    --prompt-data /data/gsm8k/train.parquet
+    --input-key messages
+    --label-key label
+    --apply-chat-template
+    --apply-chat-template-kwargs "{\"enable_thinking\": false}"
+    --rollout-shuffle
+    --rm-type math
+    --num-rollout 10
+    --rollout-batch-size 8
+    --n-samples-per-prompt 8
+    --global-batch-size 64
+    --rollout-max-response-len 1024
+    --rollout-temperature 1
+    --actor-num-nodes 1
+    --actor-num-gpus-per-node 1
+    --tensor-model-parallel-size 1
+    --pipeline-model-parallel-size 1
+    --context-parallel-size 1
+    --use-dynamic-batch-size
+    --max-tokens-per-gpu 9216
+    --advantage-estimator grpo
+    --kl-loss-coef 0.00
+    --entropy-coef 0.00
+    --eps-clip 0.2
+    --eps-clip-high 0.28
+    --optimizer adam
+    --lr 1e-6
+    --lr-decay-style constant
+    --weight-decay 0.1
+    --adam-beta1 0.9
+    --adam-beta2 0.98
+    --attention-dropout 0.0
+    --hidden-dropout 0.0
+    --accumulate-allreduce-grads-in-fp32
+    --attention-softmax-in-fp32
+    --attention-backend flash
+    --update-weight-mode full
+    --update-weight-transport disk
+    --update-weight-disk-dir /data/weight-updates
+    --custom-update-weight-post-write-path dynamo_weight_sync.make_weights_readable
+  # Ray workers do not inherit the driver's shell, so job-level variables go in
+  # the runtime environment. Use literal values: in K8sJobMode the submitter's
+  # shell expands $ in this field too. The image already sets SLIME_HOME and
+  # PYTHONPATH, and a .pth file puts /opt/dynamo/rl/slime on sys.path.
+  runtimeEnvYAML: |
+    env_vars:
+      DYNAMO_ROLLOUT_URL: "http://slime-sglang-rollout:8000"
+      DYNAMO_ENGINE_ADDRS: "slime-sglang-engine-0:30000 slime-sglang-engine-1:30000"
+      SLIME_MODEL_ARGS_SCRIPT: "scripts/models/qwen3-0.6B.sh"
+      CUDA_DEVICE_MAX_CONNECTIONS: "1"
+      NCCL_NVLS_ENABLE: "0"
+      PYTHONUNBUFFERED: "1"
+  shutdownAfterJobFinishes: true
+  ttlSecondsAfterFinished: 60
+  activeDeadlineSeconds: 3600
+  backoffLimit: 0
+  submissionMode: K8sJobMode
+  submitterPodTemplate:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: ray-job-submitter
+          # Runs only the ray CLI. Keep the tag at the trainer image's Ray
+          # version. The rayproject/ray images are multi-arch.
+          image: rayproject/ray:2.59.0-py312
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              memory: 2Gi
+  rayClusterSpec:
+    # Must match the trainer image's Ray version (label ai.dynamo.rl.ray-version).
+    rayVersion: "2.59.0"
+    headGroupSpec:
+      rayStartParams:
+        dashboard-host: "0.0.0.0"
+        num-gpus: "1"
+        disable-usage-stats: "true"
+      # Head-only cluster. The job driver imports Transformer Engine, which
+      # needs libcuda, so the head needs a GPU; with a one-GPU trainer it also
+      # hosts the Megatron actor. For multi-node training, keep the head GPU
+      # and add workerGroupSpecs with the same image, volumes and tolerations.
+      template:
+        spec:
+          # The Slime image is linux/amd64 only.
+          nodeSelector:
+            kubernetes.io/arch: amd64
+          # Tolerates a NoSchedule taint on key nvidia.com/gpu with any value.
+          # Keep the operator Exists; prepare-job.yaml explains why. Adapt it
+          # to the taints of your GPU nodes.
+          tolerations:
+            - key: nvidia.com/gpu
+              operator: Exists
+              effect: NoSchedule
+          containers:
+            - name: ray-head
+              image: ${SLIME_TRAINER_IMAGE}
+              ports:
+                - containerPort: 6379
+                  name: gcs-server
+                - containerPort: 8265
+                  name: dashboard
+                - containerPort: 10001
+                  name: client
+              resources:
+                requests:
+                  cpu: "16"
+                  memory: 200Gi
+                  nvidia.com/gpu: "1"
+                limits:
+                  memory: 200Gi
+                  nvidia.com/gpu: "1"
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                - name: dshm
+                  mountPath: /dev/shm
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: slime-dynamo-data
+            # Shared memory for NCCL and the Ray object store.
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 64Gi

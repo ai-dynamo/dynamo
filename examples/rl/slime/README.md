@@ -24,6 +24,12 @@ The included custom generator sends rollout requests to the Dynamo frontend.
 > Keep each worker component at one replica. If you change the worker set,
 > restart Slime.
 
+> [!IMPORTANT]
+> These recipes pin the Dynamo frontend and SGLang runtime images to **1.6.1**.
+> Newer SGLang sidecar integrations require a Rust server that does not expose
+> the native weight-update APIs used here; do not replace these pins with
+> current-main runtime images without validating that integration.
+
 ## Prerequisites
 
 - Install the Dynamo Kubernetes Platform on a GPU-capable Kubernetes cluster.
@@ -146,6 +152,66 @@ Read the Slime
 [external rollout engine guide](https://github.com/THUDM/slime/blob/main/docs/en/advanced/external-rollout-engines.md)
 for NCCL updates, full-checkpoint disk updates, and delta disk updates.
 
+## Trainer Image
+
+[`container/Dockerfile`](container/Dockerfile) builds a Slime trainer image: a
+published Slime image plus this example's adapter in `/opt/dynamo/rl/slime`.
+It installs nothing else, so Slime's CUDA, PyTorch, NCCL, Megatron, and Ray
+versions stay as published. The adapter directory contains these files:
+
+- `dynamo_generate.py` and `launch-slime.sh` from this example.
+- `dynamo_weight_sync.py`, a hook for disk weight updates. The Slime image
+  trains as root, safetensors writes each weight shard with mode `0600`, and
+  the Dynamo SGLang runtime runs as uid 1000. The hook makes each saved policy
+  version readable before the engines reload it. Pass it with
+  `--custom-update-weight-post-write-path dynamo_weight_sync.make_weights_readable`.
+- `rayjob-entrypoint.sh`, an entrypoint for a KubeRay RayJob. It sources a
+  Slime model script, waits for the engines and the frontend, and runs
+  `launch-slime.sh`.
+- `check_trainer_image.py`, a smoke test that needs no GPU.
+
+The image sets `SLIME_HOME=/root/slime` and adds the adapter directory to
+`sys.path` with a `.pth` file, so Ray workers import the adapter without a
+`PYTHONPATH` setting. The user, working directory, and entrypoint stay as in
+the Slime image. The image carries the labels `ai.dynamo.rl.framework`,
+`ai.dynamo.rl.adapter-dir`, `ai.dynamo.rl.ray-version`, and
+`ai.dynamo.rl.nccl-version`, the version of the NCCL library that the build
+found loaded in the Slime image.
+
+Slime publishes `linux/amd64` images only. Build and push the image with
+[`container/build.sh`](container/build.sh) on an amd64 host or an amd64
+buildx builder:
+
+```bash
+REGISTRY=<registry> PUSH=1 examples/rl/slime/container/build.sh
+```
+
+The script tags the image
+`<registry>/dynamo-rl-slime:<Slime image tag>-dynamo-<commit>`. Set `IMAGE`
+instead of `REGISTRY` to choose the full image reference. The build runs the
+smoke test, which fails unless the base image has the Ray and NCCL versions
+in the Dockerfile. To run the smoke test on a built image:
+
+```bash
+docker run --rm --entrypoint python3 <image> \
+  /opt/dynamo/rl/slime/check_trainer_image.py --expect-ray 2.59.0 --expect-nccl 2.30.7
+```
+
+`--entrypoint` skips the Slime image's entrypoint, as Ray Pods do, so the NVIDIA
+banner does not precede the JSON report.
+
+Kubernetes Pods that set a container command, such as Ray Pods, skip the Slime
+image's entrypoint and its CUDA forward-compatibility setup. Their nodes need
+a GPU driver that supports CUDA 13 (driver 580 or newer).
+
+## Run on Kubernetes
+
+[`deploy/`](deploy/) runs the whole example on Kubernetes. A prepare Job
+downloads the model and data to a shared volume, the DynamoGraphDeployment
+loads the model from that volume, and the trainer runs as a KubeRay RayJob
+from the trainer image. Slime sends each policy update to the engines through
+the shared volume. Follow the steps in [`deploy/README.md`](deploy/README.md).
+
 ## Current Boundary
 
 This example uses a fixed worker set. It does not support elastic discovery,
@@ -154,7 +220,8 @@ dynamic endpoint registration, or external-engine fault recovery.
 Before you use the example for training, complete these tests:
 
 1. Run one rollout with the selected model and weight transport.
-2. Apply one policy update.
+2. Apply one policy update to both engines.
 3. Run one post-update rollout.
-4. Simulate one worker failure.
-5. Make sure that the system recovers.
+4. Stop one worker during a test run.
+5. Make sure that Slime stops or reports the worker failure.
+6. Restart the Slime job after Kubernetes replaces the worker Pod.

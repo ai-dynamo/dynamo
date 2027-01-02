@@ -1,0 +1,104 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Prepares the shared volume (pvc.yaml) once: downloads Qwen3-0.6B and GSM8K at
+# pinned revisions, converts the checkpoint to Megatron torch_dist with the
+# converter in the Slime trainer image, and creates the weight-update directory.
+# Each step leaves a completion marker, so a rerun skips finished steps. The
+# markers sit inside the directories they describe, so deleting a directory
+# reruns its step. Slime copies the non-weight files of /data/Qwen3-0.6B, the
+# marker included, into each policy version; the engines ignore it.
+#
+# The script uses literal paths. The only shell expansion, ${MODEL_ARGS[@]}, is
+# not a variable name that envsubst replaces.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: slime-dynamo-prepare
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      # The Slime image is linux/amd64 only.
+      nodeSelector:
+        kubernetes.io/arch: amd64
+      # Tolerates a NoSchedule taint on key nvidia.com/gpu with any value, such
+      # as nvidia.com/gpu=true:NoSchedule. Keep the operator Exists. The
+      # ExtendedResourceToleration admission plugin adds this exact toleration
+      # to Pods that request nvidia.com/gpu. If an Equal toleration sits next to
+      # it, PodTolerationRestriction drops the Equal one on every Pod update,
+      # and the API server rejects the update. AKS enables both plugins. The Job
+      # controller then cannot remove its tracking finalizer, so the Job never
+      # completes. Adapt the toleration to the taints of your GPU nodes.
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Exists
+          effect: NoSchedule
+      containers:
+        - name: prepare
+          image: ${SLIME_TRAINER_IMAGE}
+          command: ["bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              cd /root/slime
+              source scripts/models/qwen3-0.6B.sh
+              if [[ ! -f /data/Qwen3-0.6B/.complete ]]; then
+                hf download Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca \
+                  --local-dir /data/Qwen3-0.6B
+                touch /data/Qwen3-0.6B/.complete
+              fi
+              if [[ ! -f /data/gsm8k/.complete ]]; then
+                hf download --repo-type dataset zhuzilin/gsm8k \
+                  --revision 0cbd9f31d91ac21a7613dcbc7fef992adac459ae --local-dir /data/gsm8k
+                touch /data/gsm8k/.complete
+              fi
+              if [[ ! -f /data/Qwen3-0.6B_torch_dist/latest_checkpointed_iteration.txt ]]; then
+                PYTHONPATH=/root/Megatron-LM:/root/slime torchrun --nproc-per-node 1 --standalone \
+                  tools/convert_hf_to_torch_dist.py "${MODEL_ARGS[@]}" \
+                  --hf-checkpoint /data/Qwen3-0.6B --save /data/Qwen3-0.6B_torch_dist
+              fi
+              mkdir -p /data/weight-updates
+          env:
+            - name: HF_HOME
+              value: /tmp/hf-home
+          envFrom:
+            - secretRef:
+                name: hf-token-secret
+                optional: true
+          # The torch_dist converter imports Megatron and Transformer Engine,
+          # which need a GPU.
+          resources:
+            requests:
+              cpu: "8"
+              memory: 64Gi
+              nvidia.com/gpu: "1"
+            limits:
+              memory: 64Gi
+              nvidia.com/gpu: "1"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: slime-dynamo-data
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Gi
