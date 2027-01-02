@@ -46,8 +46,7 @@ def process_experiment_result(
     Returns:
         tuple:
             - best_config_df: Best configuration dataframe.
-            - best_throughput: Best throughput (or 1/total_gpus_needed for
-              load-match mode so that ``max()`` picks fewest GPUs).
+            - best_throughput: Cluster throughput per GPU of the rank-1 config.
             - pareto_frontier_df: Pareto frontier dataframe.
             - x_axis_col: X-axis column name.
             - best_latencies: Dict with ``ttft``, ``tpot``, ``request_latency``
@@ -104,6 +103,23 @@ def process_experiment_result(
     )
 
 
+def load_match_rank(row: pd.Series, task: Task) -> tuple[int, float, float]:
+    """Order full fits, GPU-capped deployments and SLA fallbacks, best first."""
+    if task.request_latency is not None and task.request_latency > 0:
+        latency, limit = row["request_latency"], task.request_latency
+    else:
+        latency, limit = row["tpot"], task.tpot
+    if latency > limit:
+        return (2, latency, 0.0)
+
+    throughput = row["tokens/s/gpu_cluster"]
+    # Only capped rows have a load percentage. An exact fit may fill the
+    # budget, and a capped deployment can leave GPUs unused.
+    if pd.notna(row.get("load_served_pct")):
+        return (1, 0.0, -throughput)
+    return (0, row["total_gpus_needed"], -throughput)
+
+
 def _merge_into_top_n(
     exps: list[str],
     tasks: dict[str, Task],
@@ -125,6 +141,10 @@ def _merge_into_top_n(
         if not df.empty:
             df["backend"] = backend_name
             df["_task_key"] = exp_name
+            if "total_gpus_needed" in df:
+                df["_load_match_rank"] = [
+                    load_match_rank(row, tasks[exp_name]) for _, row in df.iterrows()
+                ]
             best_configs_dfs.append(df)
 
         pf = pareto_fronts.get(exp_name)
@@ -136,9 +156,15 @@ def _merge_into_top_n(
 
     if best_configs_dfs:
         df_best_configs = pd.concat(best_configs_dfs, ignore_index=True)
-        df_best_configs = df_best_configs.sort_values(
-            "tokens/s/gpu_cluster", ascending=False
-        ).head(top_n)
+        if "_load_match_rank" in df_best_configs:
+            df_best_configs = df_best_configs.sort_values(
+                "_load_match_rank", kind="stable"
+            ).drop(columns="_load_match_rank")
+        else:
+            df_best_configs = df_best_configs.sort_values(
+                "tokens/s/gpu_cluster", ascending=False
+            )
+        df_best_configs = df_best_configs.head(top_n)
     else:
         df_best_configs = pd.DataFrame()
     best_throughput = (
