@@ -75,6 +75,7 @@ pub(super) async fn start_zmq_listener(
     mm_request_cache_scope: bool,
     idempotent_stores: bool,
     recurrent_groups: Option<Vec<u32>>,
+    group_kinds: Option<Vec<(u32, String)>>,
     hash_lookahead_tokens: Option<u32>,
     recovery: Option<ZmqRecoveryConfig>,
 ) {
@@ -91,6 +92,7 @@ pub(super) async fn start_zmq_listener(
         .with_mm_request_cache_scope(mm_request_cache_scope)
         .with_idempotent_stores(idempotent_stores)
         .with_recurrent_groups(recurrent_groups)
+        .with_group_kinds(group_kinds)
         .with_hash_lookahead_tokens(hash_lookahead_tokens);
     if let Some(recovery) = recovery {
         let ingest = super::zmq_recovery::RecoveryIngest::new(

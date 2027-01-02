@@ -1424,6 +1424,7 @@ class KvEventPublisher:
         recurrent_groups: Optional[List[int]] = None,
         mm_request_cache_scope: bool = False,
         hash_lookahead_tokens: Optional[int] = None,
+        group_kinds: Optional[Dict[int, str]] = None,
     ) -> None:
         """
         Create a `KvEventPublisher` object.
@@ -1464,6 +1465,13 @@ class KvEventPublisher:
                 registered block hashes cover. KV events whose lookahead differs are
                 dropped with a warning, because the router cannot match them. When
                 None, nothing is checked.
+            group_kinds: The kind of each KV cache group of the engine, by group
+                index, under the names of an event's kv_cache_spec_kind
+                ("full_attention", "mamba", ...). An event that names only its
+                group is classified by these until a store of that group arrives,
+                so a removal of a recurrent group 0 is filtered. They publish
+                nothing. When None, such a removal of group 0 is taken for main
+                attention, as on a model with one group.
         """
 
     def publish_stored(

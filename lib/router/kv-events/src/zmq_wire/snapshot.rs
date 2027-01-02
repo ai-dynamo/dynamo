@@ -83,6 +83,7 @@ mod tests {
             let state: serde_json::Value = rmp_serde::from_slice(&snapshot.state).unwrap();
             for field in [
                 "recurrent_groups",
+                "group_kinds",
                 "recurrent_presence",
                 "recurrent_copies",
                 "idempotent_stores",
@@ -93,10 +94,30 @@ mod tests {
                 ZmqEventNormalizer::restore_snapshot(&snapshot, 4, false, false).unwrap();
             assert_eq!(restored.uses_routing_block_ids(), translate);
             assert!(restored.recurrent_groups.is_none());
+            assert!(restored.group_kinds.is_none());
             assert!(restored.recurrent_presence.is_empty());
             assert!(restored.recurrent_copies.is_empty());
             assert!(!restored.idempotent_stores);
         }
+    }
+
+    /// A restored normalizer classifies an unlearned group as the one it was
+    /// taken from does.
+    #[test]
+    fn snapshot_keeps_declared_group_kinds() {
+        let normalizer = ZmqEventNormalizer::new(4).with_group_kinds(Some(vec![
+            (3, "full_attention".to_string()),
+            (0, "mamba".to_string()),
+        ]));
+        let snapshot = normalizer.snapshot().unwrap();
+        let restored = ZmqEventNormalizer::restore_snapshot(&snapshot, 4, false, false).unwrap();
+        assert_eq!(
+            restored.group_kinds,
+            Some(vec![
+                (0, crate::zmq_wire::KvCacheSpecKind::Mamba),
+                (3, crate::zmq_wire::KvCacheSpecKind::FullAttention),
+            ])
+        );
     }
 
     #[test]
