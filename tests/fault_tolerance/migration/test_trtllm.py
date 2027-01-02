@@ -27,7 +27,6 @@ from .request_utils import (
 from .utils import (
     DynamoFrontendProcess,
     expected_ongoing_migrations,
-    managed_processes_concurrently,
     run_migration_test,
     wait_for_endpoint_instances,
 )
@@ -353,7 +352,7 @@ class DynamoWorkerProcess(ManagedProcess):
         )
 
 
-@pytest.mark.timeout(290)  # 3x average
+@pytest.mark.timeout(590)  # Add one 300s worker startup to the previous budget
 @pytest.mark.nightly
 @pytest.mark.profiled_vram_gib(7.2)
 @pytest.mark.requested_trtllm_kv_tokens(4096)
@@ -403,7 +402,7 @@ def test_request_migration_trtllm_aggregated(
             tmp_path,
             max_seq_len=AGGREGATED_MAX_SEQ_LEN,
         )
-        with managed_processes_concurrently(worker1, worker2):
+        with worker1, worker2:
             logger.info("Worker 1 PID: %s", worker1.get_pid())
             logger.info("Worker 2 PID: %s", worker2.get_pid())
             wait_for_endpoint_instances(
@@ -432,7 +431,7 @@ def test_request_migration_trtllm_aggregated(
             )
 
 
-@pytest.mark.timeout(350)  # 3x average
+@pytest.mark.timeout(950)  # Add two 300s worker startups to the previous budget
 @pytest.mark.nightly
 @pytest.mark.profiled_vram_gib(10.4)
 @pytest.mark.requested_trtllm_kv_tokens(2048)
@@ -498,7 +497,7 @@ def test_request_migration_trtllm_kv_transfer(
             publish_metrics=True,
             enable_block_reuse=False,
         )
-        with managed_processes_concurrently(prefill_worker, decode1, decode2):
+        with prefill_worker, decode1, decode2:
             logger.info("Prefill Worker PID: %s", prefill_worker.get_pid())
             logger.info("Decode Worker 1 PID: %s", decode1.get_pid())
             logger.info("Decode Worker 2 PID: %s", decode2.get_pid())
@@ -558,7 +557,7 @@ def test_request_migration_trtllm_kv_transfer(
             assert_output_prefix(migrated_output, stable_output_prefix)
 
 
-@pytest.mark.timeout(350)  # 3x average
+@pytest.mark.timeout(950)  # Add two 300s worker startups to the previous budget
 @pytest.mark.nightly
 @pytest.mark.profiled_vram_gib(12.6)
 @pytest.mark.requested_trtllm_kv_tokens(4096)
@@ -617,7 +616,7 @@ def test_request_migration_trtllm_decode(
             mode="decode",
             max_seq_len=DECODE_MAX_SEQ_LEN,
         )
-        with managed_processes_concurrently(prefill_worker, decode1, decode2):
+        with prefill_worker, decode1, decode2:
             logger.info("Prefill Worker PID: %s", prefill_worker.get_pid())
             logger.info("Decode Worker 1 PID: %s", decode1.get_pid())
             logger.info("Decode Worker 2 PID: %s", decode2.get_pid())

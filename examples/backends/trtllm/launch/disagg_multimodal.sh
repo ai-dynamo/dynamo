@@ -46,6 +46,10 @@ CUDA_VISIBLE_DEVICES=$PREFILL_CUDA_VISIBLE_DEVICES python3 -m dynamo.trtllm \
   "${TRTLLM_OVERRIDE_ARGS[@]}" \
   --disaggregation-mode prefill &
 
+if cuda_devices_overlap "$PREFILL_CUDA_VISIBLE_DEVICES" "$DECODE_CUDA_VISIBLE_DEVICES"; then
+    wait_for_ready "http://localhost:${DYN_SYSTEM_PORT1:-8081}/health" 300
+fi
+
 # run decode worker
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT2:-8082} \
 CUDA_VISIBLE_DEVICES=$DECODE_CUDA_VISIBLE_DEVICES python3 -m dynamo.trtllm \

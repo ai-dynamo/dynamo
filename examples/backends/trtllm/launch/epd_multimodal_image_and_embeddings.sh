@@ -55,6 +55,11 @@ CUDA_VISIBLE_DEVICES=$ENCODE_CUDA_VISIBLE_DEVICES python3 -m dynamo.trtllm \
   --max-file-size-mb "$MAX_FILE_SIZE_MB" \
   --disaggregation-mode encode &
 
+if cuda_devices_overlap "$ENCODE_CUDA_VISIBLE_DEVICES" "$PREFILL_CUDA_VISIBLE_DEVICES" || \
+   cuda_devices_overlap "$ENCODE_CUDA_VISIBLE_DEVICES" "$DECODE_CUDA_VISIBLE_DEVICES"; then
+    wait_for_ready "http://localhost:${DYN_SYSTEM_PORT1:-8081}/health" 300
+fi
+
 # run prefill worker with metrics on port 8082
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT2:-8082} \
 CUDA_VISIBLE_DEVICES=$PREFILL_CUDA_VISIBLE_DEVICES python3 -m dynamo.trtllm \
@@ -65,6 +70,10 @@ CUDA_VISIBLE_DEVICES=$PREFILL_CUDA_VISIBLE_DEVICES python3 -m dynamo.trtllm \
   "${TRTLLM_OVERRIDE_ARGS[@]}" \
   --disaggregation-mode prefill \
   --encode-endpoint "$ENCODE_ENDPOINT" &
+
+if cuda_devices_overlap "$PREFILL_CUDA_VISIBLE_DEVICES" "$DECODE_CUDA_VISIBLE_DEVICES"; then
+    wait_for_ready "http://localhost:${DYN_SYSTEM_PORT2:-8082}/health" 300
+fi
 
 # run decode worker with metrics on port 8083
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT3:-8083} \
