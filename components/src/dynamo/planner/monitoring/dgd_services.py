@@ -14,12 +14,12 @@
 # limitations under the License.
 
 import logging
-from dataclasses import dataclass
 from typing import Optional
 
 from pydantic import BaseModel
 
 from dynamo.planner.config.defaults import SubComponentType
+from dynamo.planner.environment.state import ComponentGPUShape, ComponentPowerConfig
 from dynamo.planner.errors import (
     DuplicateSubComponentError,
     GPUShapeUnavailableError,
@@ -50,14 +50,6 @@ V1BETA1_COMPONENT_TYPES = {"prefill", "decode"}
 # two are asserted identical by a contract test rather than shared as a package
 # import, because the agent image does not install the ``dynamo`` package.
 POWER_ANNOTATION_KEY = "dynamo.nvidia.com/gpu-power-limit"
-
-
-@dataclass(frozen=True)
-class ComponentGPUShape:
-    """Inference-engine GPU width and unique allocation per replica."""
-
-    gpus_per_engine: int
-    gpus_per_replica: int
 
 
 def get_components_by_name(deployment: dict) -> dict[str, dict]:
@@ -222,25 +214,6 @@ def get_component_from_type_or_name(
         raise SubComponentNotFoundError(component_type.value)
 
     return Service(name=name, service=components[name])
-
-
-@dataclass(frozen=True)
-class ComponentPowerConfig:
-    """Resolved per-role power facts for one worker component.
-
-    Built by :func:`resolve_component_power_configs` from the DGD-owned per-GPU
-    annotation and the component's per-replica GPU total. ``watts_per_replica``
-    is the value the power-budget projection and clamp consume.
-    """
-
-    component_name: str
-    role: str  # prefill | decode | worker
-    gpu_power_limit_watts: int
-    gpus_per_replica: int
-
-    @property
-    def watts_per_replica(self) -> int:
-        return self.gpu_power_limit_watts * self.gpus_per_replica
 
 
 def _resolve_one_power_service(

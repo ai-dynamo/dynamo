@@ -86,6 +86,75 @@ class RequestFlowObservation:
 
 
 @dataclass
+class Metrics:
+    """Traffic averages and rates of the last pull; None when unknown."""
+
+    ttft: Optional[float] = None
+    itl: Optional[float] = None
+    num_req: Optional[float] = None
+    isl: Optional[float] = None
+    osl: Optional[float] = None
+    request_duration: Optional[float] = None
+    p_load: Optional[float] = None
+    d_load: Optional[float] = None
+    kv_hit_rate: Optional[float] = None
+    accept_length: Optional[float] = None
+    # Requests that completed over the last full traffic pull and the length
+    # of the window that pull covered, in seconds; None when unknown.
+    completed_req: Optional[float] = None
+    traffic_window_s: Optional[float] = None
+
+    def request_flow(self, end_s: float) -> Optional[RequestFlowObservation]:
+        """Requests that arrived and completed over the last traffic window,
+        which ended at ``end_s``; None when a count or the window is unknown.
+        The latency and length averages are not needed: a window in which
+        requests arrived and none completed has a flow."""
+        arrivals, completions = self.num_req, self.completed_req
+        window_s = self.traffic_window_s
+        if arrivals is None or completions is None or window_s is None:
+            return None
+        if not (math.isfinite(arrivals) and math.isfinite(completions)):
+            return None
+        duration = self.request_duration
+        return RequestFlowObservation(
+            duration_s=window_s,
+            arrivals=arrivals,
+            completions=completions,
+            mean_request_duration_s=(
+                duration
+                if duration is not None and math.isfinite(duration) and duration > 0
+                else None
+            ),
+            end_s=end_s,
+        )
+
+    def normalize_idle_nans(self) -> list[str]:
+        """Replace undefined averages only for a confirmed idle window."""
+        if self.num_req != 0:
+            return []
+
+        normalized: list[str] = []
+        for field_name in ("ttft", "itl", "isl", "osl", "request_duration"):
+            value = getattr(self, field_name)
+            if value is not None and math.isnan(value):
+                setattr(self, field_name, 0.0)
+                normalized.append(field_name)
+        return normalized
+
+    def is_valid(self) -> bool:
+        """Check if all required metrics are valid (not None and not NaN)."""
+        required = [
+            self.ttft,
+            self.itl,
+            self.isl,
+            self.osl,
+            self.num_req,
+            self.request_duration,
+        ]
+        return all(v is not None and not math.isnan(v) for v in required)
+
+
+@dataclass
 class WorkerCounts:
     """Current worker inventory as reported by the adapter."""
 

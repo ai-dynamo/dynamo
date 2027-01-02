@@ -23,6 +23,7 @@ from dynamo.planner.core.types import (
     BatchDrainLimitDecision,
     BatchSchedulingObservation,
     FpmObservations,
+    Metrics,
     TrafficObservation,
 )
 from dynamo.planner.environment.interface import (
@@ -34,13 +35,13 @@ from dynamo.planner.environment.metrics_provider.interface import (
     FpmMetricsProvider,
     TrafficMetricsProvider,
 )
-from dynamo.planner.environment.state import ComponentState, DeploymentState
-from dynamo.planner.errors import DeploymentValidationError
-from dynamo.planner.monitoring.dgd_services import (
+from dynamo.planner.environment.state import (
     ComponentGPUShape,
     ComponentPowerConfig,
+    ComponentState,
+    DeploymentState,
 )
-from dynamo.planner.monitoring.traffic_metrics import Metrics
+from dynamo.planner.errors import DeploymentValidationError
 
 logger = logging.getLogger(__name__)
 

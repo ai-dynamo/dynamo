@@ -39,7 +39,7 @@ from dynamo.global_planner.priority import (
     PriorityResolver,
     ResolvedPriority,
 )
-from dynamo.planner import SubComponentType, TargetReplica
+from dynamo.planner.config.defaults import SubComponentType, TargetReplica
 from dynamo.planner.connectors.protocol import ScaleStatus
 from dynamo.planner.core import budget
 

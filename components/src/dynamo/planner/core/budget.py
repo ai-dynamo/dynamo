@@ -29,9 +29,7 @@ from typing import Iterable, Optional
 
 from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.errors import DeploymentValidationError
-from dynamo.runtime.logging import configure_dynamo_logging
 
-configure_dynamo_logging()
 logger = logging.getLogger(__name__)
 
 

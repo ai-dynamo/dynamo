@@ -65,6 +65,7 @@ from dynamo.planner.core.engine_protocol import (
 )
 from dynamo.planner.core.types import (
     FpmObservations,
+    Metrics,
     PlannerEffects,
     RequestFlowObservation,
     RetuneDecision,
@@ -76,7 +77,6 @@ from dynamo.planner.core.types import (
     WorkerCounts,
 )
 from dynamo.planner.monitoring.diagnostics_recorder import DiagnosticsRecorder
-from dynamo.planner.monitoring.traffic_metrics import Metrics
 from dynamo.planner.offline.replay_signals import ReplaySignalFeeder
 from dynamo.planner.plugins.clock import VirtualClock
 from dynamo.planner.plugins.orchestrator.engine_adapter import OrchestratorEngineAdapter

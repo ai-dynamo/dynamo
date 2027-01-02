@@ -10,6 +10,33 @@ from typing import Optional
 from dynamo.planner.monitoring.worker_info import WorkerInfo
 
 
+@dataclass(frozen=True)
+class ComponentGPUShape:
+    """Inference-engine GPU width and unique allocation per replica."""
+
+    gpus_per_engine: int
+    gpus_per_replica: int
+
+
+@dataclass(frozen=True)
+class ComponentPowerConfig:
+    """Resolved per-role power facts for one worker component.
+
+    The connector resolves it from the per-GPU power limit and the component's
+    per-replica GPU total. ``watts_per_replica`` is the value the power-budget
+    projection and clamp consume.
+    """
+
+    component_name: str
+    role: str  # prefill | decode | worker
+    gpu_power_limit_watts: int
+    gpus_per_replica: int
+
+    @property
+    def watts_per_replica(self) -> int:
+        return self.gpu_power_limit_watts * self.gpus_per_replica
+
+
 @dataclass
 class ReplicaState:
     active: int = 0

@@ -17,10 +17,10 @@ from dynamo.planner.core.types import (
     BatchDrainLimitDecision,
     BatchSchedulingObservation,
     FpmObservations,
+    Metrics,
     TrafficObservation,
 )
 from dynamo.planner.environment.state import DeploymentState
-from dynamo.planner.monitoring.traffic_metrics import Metrics
 
 
 class DeploymentStateSource(Protocol):

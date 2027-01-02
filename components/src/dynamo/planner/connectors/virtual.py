@@ -9,8 +9,8 @@ from typing import Any, Optional
 from dynamo._core import VirtualConnectorCoordinator
 from dynamo.planner.config.defaults import SubComponentType, TargetReplica
 from dynamo.planner.connectors.base import PlannerConnector, WorkerInfoProvider
+from dynamo.planner.environment.state import ComponentGPUShape
 from dynamo.planner.errors import EmptyTargetReplicasError
-from dynamo.planner.monitoring.dgd_services import ComponentGPUShape
 from dynamo.planner.monitoring.worker_info import WorkerInfo
 from dynamo.runtime import DistributedRuntime
 from dynamo.runtime.logging import configure_dynamo_logging

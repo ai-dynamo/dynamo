@@ -24,6 +24,7 @@ from dynamo.planner.connectors.protocol import (
     ScaleStatus,
 )
 from dynamo.planner.core.types import WorkerCounts
+from dynamo.planner.environment.state import ComponentGPUShape
 from dynamo.planner.errors import (
     DeploymentModelNameMismatchError,
     DeploymentValidationError,
@@ -31,7 +32,6 @@ from dynamo.planner.errors import (
     ModelNameNotFoundError,
     UserProvidedModelNameMismatchError,
 )
-from dynamo.planner.monitoring.dgd_services import ComponentGPUShape
 from dynamo.planner.monitoring.worker_info import (
     WorkerInfo,
     build_worker_info_from_defaults,
