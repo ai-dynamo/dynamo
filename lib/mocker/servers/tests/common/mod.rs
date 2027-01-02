@@ -14,6 +14,7 @@ use dynamo_kv_events::event::{KV_EVENT_SUBJECT, KvCacheEventData, RouterEvent};
 use dynamo_kv_hashing::routing::compute_block_hash_for_seq;
 use dynamo_kv_indexer::host::{KvIndexerInterface, KvIndexerMetrics, LocalKvIndexer};
 use dynamo_runtime::distributed::DistributedConfig;
+use dynamo_runtime::pipeline::network::ResponsePlaneMode;
 use dynamo_runtime::transports::event_plane::EventSubscriber;
 use dynamo_runtime::{DistributedRuntime, Runtime};
 use futures::StreamExt;
@@ -63,7 +64,10 @@ pub async fn check_kv_events(engine: &impl LLMEngine, block_size: u32, evict: bo
 
     let drt = DistributedRuntime::new(
         Runtime::from_current().unwrap(),
-        DistributedConfig::process_local(),
+        DistributedConfig {
+            response_plane: Some(ResponsePlaneMode::Tcp),
+            ..DistributedConfig::process_local()
+        },
     )
     .await
     .unwrap();
