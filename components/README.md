@@ -41,7 +41,7 @@ The frontend component provides the HTTP API layer and request processing:
 - **Router** - Routes requests to appropriate workers based on load and KV cache state
 - **Auto-discovery** - Automatically discovers and registers available workers
 
-### [Planner](src/dynamo/planner/)
+### [Planner](../planner/src/dynamo/planner/)
 
 The planner component monitors system state and dynamically adjusts worker allocation:
 

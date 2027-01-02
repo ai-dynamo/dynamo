@@ -13,6 +13,7 @@ import pytest
 
 from dynamo.llm import KvRouterConfig
 from dynamo.mocker.config import normalize_mocker_config
+from dynamo.planner.config import defaults as planner_defaults
 
 MOONCAKE_TRACE_FIRST20 = """{"timestamp": 0, "input_length": 6755, "output_length": 500, "hash_ids": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]}
 {"timestamp": 0, "input_length": 7319, "output_length": 490, "hash_ids": [0, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]}
@@ -282,6 +283,7 @@ def _replay_cli_env() -> dict[str, str]:
     pythonpath_entries = [
         str(repo_root / "lib/bindings/python/src"),
         str(repo_root / "components/src"),
+        str(repo_root / "planner/src"),
     ]
     existing_pythonpath = env.get("PYTHONPATH")
     if existing_pythonpath:
@@ -299,8 +301,8 @@ def _planner_profile_data_npz_path() -> Path:
 
 def _planner_profile_data_dir_path() -> Path:
     return (
-        Path(__file__).resolve().parents[5]
-        / "components/src/dynamo/planner/tests/data/profiling_results/H200_TP1P_TP1D"
+        Path(planner_defaults.__file__).resolve().parents[1]
+        / "tests/data/profiling_results/H200_TP1P_TP1D"
     )
 
 

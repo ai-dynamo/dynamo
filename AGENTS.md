@@ -12,7 +12,8 @@ SPDX-License-Identifier: Apache-2.0
 | Path | Contents |
 |------|----------|
 | `lib/` | Rust crates, including `runtime`, `llm`, `kv-router`, `mocker`, `backends/*` (the SGLang, vLLM, TensorRT-LLM, LPX, Triton and experimental robot-policy engines, and the SGLang and vLLM `/generate` formats), `sidecar/*` (engine gRPC sidecars), and `bindings/python` (the PyO3 extension, built with maturin, outside the Cargo workspace) |
-| `components/src/dynamo/` | Python packages: `frontend`, `planner`, `router`, `vllm`/`sglang`/`trtllm`/`tokenspeed` backends, `mocker`, `profiler`, and more |
+| `components/src/dynamo/` | Python packages: `frontend`, `router`, `vllm`/`sglang`/`trtllm`/`tokenspeed` backends, `mocker`, `profiler`, and more |
+| `planner/src/dynamo/` | Python packages `planner` and `global_planner`; same `dynamo` namespace and `ai-dynamo` wheel as `components/src/dynamo/` |
 | `deploy/` | Kubernetes `operator`, Helm charts, `inference-gateway` ext-proc, `observability` |
 | `container/` | Dockerfiles and build scripts for runtime and dev images |
 | `docs/fern/` | Fern docs site; pages are in `pages/` |
@@ -137,7 +138,7 @@ python3 -m dynamo.frontend --help   # verify
 ```
 
 The features match the CI wheel. Without `kv-indexer`, router tests that start a standalone
-indexer fail. Python edits under `components/src/` take effect without a rebuild. After a
+indexer fail. Python edits under `components/src/` and `planner/src/` take effect without a rebuild. After a
 Rust change that Python uses, rerun the `maturin develop` command.
 
 To work against an engine, build a `local-dev` image and mount your worktree into it.

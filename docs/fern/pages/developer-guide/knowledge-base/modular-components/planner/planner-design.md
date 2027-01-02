@@ -355,7 +355,7 @@ Per-engine FPM queue depths from `_collect_fpm()` are exported as labeled Promet
 ### Regression Models
 
 The regression from FPM observations to forward-pass time is AISimulate's `fpm_regression`
-estimator. `PlannerEnginePerfModel` in `components/src/dynamo/planner/core/perf_model/` builds one
+estimator. `PlannerEnginePerfModel` in `planner/src/dynamo/planner/core/perf_model/` builds one
 estimator for each worker type and tunes it with the observed FPMs. From its forward-pass
 estimates the Planner derives TTFT by simulating chunked prefill scheduling (chunks of
 `max_num_batched_tokens`), ITL for the total decode load, and the capacity of one engine.
@@ -872,26 +872,26 @@ Throughput-based scaling exists because real demand changes over time, so static
 
 | File / package | Purpose |
 | --------------- | ------- |
-| `components/src/dynamo/planner/core/base.py` | Runtime I/O loop: gathers observations and applies scaling effects. |
-| `components/src/dynamo/planner/core/state_machine.py` | Shared builtin scaling state used by local planner plugins. |
-| `components/src/dynamo/planner/core/load_scaling.py` | FPM-driven load scaling algorithm. |
-| `components/src/dynamo/planner/core/throughput_scaling.py` | Prediction-driven throughput scaling algorithm. |
-| `components/src/dynamo/planner/plugins/builtins/` | Builtin plugins that expose the local planner algorithms to the pipeline. |
-| `components/src/dynamo/planner/plugins/orchestrator/` | PREDICT -> PROPOSE -> RECONCILE -> CONSTRAIN pipeline driver and engine adapter. |
-| `components/src/dynamo/planner/plugins/proto/v1/` | Public gRPC/proto plugin API. |
-| `components/src/dynamo/planner/monitoring/` | Prometheus, diagnostics reports, live dashboard, and worker metadata. |
-| `components/src/dynamo/planner/connectors/` | K8s, virtual, global-planner, and remote connector implementations. |
-| `components/src/dynamo/planner/config/` | PlannerConfig schema, defaults, backend component names, and profiling bootstrap specs. |
-| `components/src/dynamo/planner/core/burst_scaling.py` | `burst_scaling` rules: the decision hooks of both loops and the guards of the observed-latency trigger. |
-| `components/src/dynamo/planner/core/live_signals.py` | Scrape-binned request counters and histograms, and the window queries the rules use. |
-| `components/src/dynamo/planner/monitoring/burst_signals.py` | Live feeder of the signal layer: one Prometheus range query per tick. |
-| `components/src/dynamo/planner/offline/replay_signals.py` | Replay feeder of the signal layer: the same series emulated from the simulator. |
-| `components/src/dynamo/planner/retune/controller.py` | `RetuneController`: window schedule, candidate checks, sweep launch and harvest, and scoring decisions. |
-| `components/src/dynamo/planner/retune/sweep.py` | Sweep worker processes, candidate replays, scoring, and the load-predictor pre-sweep. |
-| `components/src/dynamo/planner/retune/window.py` | Request-trace window and history reader for sweeps. |
-| `components/src/dynamo/planner/retune/domains.py` | Expansion of `retune.router` and `retune.planner` into the candidate grid. |
-| `components/src/dynamo/planner/retune/live/` | Live retune (`executor: dgdr`): deployment rules, window cuts, DGDR v1beta2 sweeps, leadership and state Leases, router actuation, and clean-up. |
-| `components/src/dynamo/planner/offline/replay_adapter.py` | Replay host: tick records, scaling events, router parameter updates, and retune actuation. |
-| `components/src/dynamo/planner/simulation/` | AISimulate Planner adapter: the `planner` section of `aisimulate predict` and `recommend`. |
+| `planner/src/dynamo/planner/core/base.py` | Runtime I/O loop: gathers observations and applies scaling effects. |
+| `planner/src/dynamo/planner/core/state_machine.py` | Shared builtin scaling state used by local planner plugins. |
+| `planner/src/dynamo/planner/core/load_scaling.py` | FPM-driven load scaling algorithm. |
+| `planner/src/dynamo/planner/core/throughput_scaling.py` | Prediction-driven throughput scaling algorithm. |
+| `planner/src/dynamo/planner/plugins/builtins/` | Builtin plugins that expose the local planner algorithms to the pipeline. |
+| `planner/src/dynamo/planner/plugins/orchestrator/` | PREDICT -> PROPOSE -> RECONCILE -> CONSTRAIN pipeline driver and engine adapter. |
+| `planner/src/dynamo/planner/plugins/proto/v1/` | Public gRPC/proto plugin API. |
+| `planner/src/dynamo/planner/monitoring/` | Prometheus, diagnostics reports, live dashboard, and worker metadata. |
+| `planner/src/dynamo/planner/connectors/` | K8s, virtual, global-planner, and remote connector implementations. |
+| `planner/src/dynamo/planner/config/` | PlannerConfig schema, defaults, backend component names, and profiling bootstrap specs. |
+| `planner/src/dynamo/planner/core/burst_scaling.py` | `burst_scaling` rules: the decision hooks of both loops and the guards of the observed-latency trigger. |
+| `planner/src/dynamo/planner/core/live_signals.py` | Scrape-binned request counters and histograms, and the window queries the rules use. |
+| `planner/src/dynamo/planner/monitoring/burst_signals.py` | Live feeder of the signal layer: one Prometheus range query per tick. |
+| `planner/src/dynamo/planner/offline/replay_signals.py` | Replay feeder of the signal layer: the same series emulated from the simulator. |
+| `planner/src/dynamo/planner/retune/controller.py` | `RetuneController`: window schedule, candidate checks, sweep launch and harvest, and scoring decisions. |
+| `planner/src/dynamo/planner/retune/sweep.py` | Sweep worker processes, candidate replays, scoring, and the load-predictor pre-sweep. |
+| `planner/src/dynamo/planner/retune/window.py` | Request-trace window and history reader for sweeps. |
+| `planner/src/dynamo/planner/retune/domains.py` | Expansion of `retune.router` and `retune.planner` into the candidate grid. |
+| `planner/src/dynamo/planner/retune/live/` | Live retune (`executor: dgdr`): deployment rules, window cuts, DGDR v1beta2 sweeps, leadership and state Leases, router actuation, and clean-up. |
+| `planner/src/dynamo/planner/offline/replay_adapter.py` | Replay host: tick records, scaling events, router parameter updates, and retune actuation. |
+| `planner/src/dynamo/planner/simulation/` | AISimulate Planner adapter: the `planner` section of `aisimulate predict` and `recommend`. |
 | `components/src/dynamo/router/simulation/config.py` | AISimulate router section schemas, including `retune.router`. |
 | `components/src/dynamo/aisimulate/domains.py` | Shared search-domain helpers for AISimulate sections and retune. |

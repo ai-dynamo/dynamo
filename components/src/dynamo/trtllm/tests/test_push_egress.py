@@ -42,6 +42,8 @@ import pytest
 # tests/ -> trtllm/ -> dynamo/ -> src/ -> components/ -> repo root. Derived, not
 # hardcoded: these tests must run from any checkout, worktree, or container path.
 _COMPONENTS_SRC = pathlib.Path(__file__).resolve().parents[3]
+# The planner packages have their own source root in a checkout.
+_PLANNER_SRC = _COMPONENTS_SRC.parents[1] / "planner" / "src"
 
 
 def _load_push_egress():
@@ -804,12 +806,13 @@ class TestNoBleedIntoOtherEngines:
 
     def test_only_trtllm_handlers_declare_response_sender(self):
         offenders = {}
-        for path in (_COMPONENTS_SRC / "dynamo").rglob("*.py"):
-            if "/trtllm/" in path.as_posix():
-                continue  # the one engine that is supposed to have it
-            hits = self._declares_response_sender(path)
-            if hits:
-                offenders[path.relative_to(_COMPONENTS_SRC).as_posix()] = hits
+        for root in (_COMPONENTS_SRC, _PLANNER_SRC):
+            for path in (root / "dynamo").rglob("*.py"):
+                if "/trtllm/" in path.as_posix():
+                    continue  # the one engine that is supposed to have it
+                hits = self._declares_response_sender(path)
+                if hits:
+                    offenders[path.relative_to(root).as_posix()] = hits
 
         assert not offenders, (
             "non-TRT-LLM code declares a `response_sender` parameter: "

@@ -90,10 +90,10 @@ dynamo/
 | End-to-End         | User workflows, CLI, API              | `tests/serve/`, `tests/deploy/`, etc.         |
 | GPU Memory Service | GPU Memory Service E2E                | `tests/gpu_memory_service/`                   |
 | Router             | Router E2E with backends              | `tests/router/`                               |
-| Planner            | Planner unit + integration tests      | `components/src/dynamo/planner/tests/`        |
+| Planner            | Planner unit + integration tests      | `planner/src/dynamo/planner/tests/`        |
 | Frontend           | Frontend HTTP/gRPC tests              | `tests/frontend/`                             |
 | Profiler           | Profiler unit + integration tests     | `components/src/dynamo/profiler/tests/`       |
-| Global Planner     | Global planner unit tests             | `components/src/dynamo/global_planner/tests/` |
+| Global Planner     | Global planner unit tests             | `planner/src/dynamo/global_planner/tests/` |
 | Fault Tolerance    | Chaos, migration, cancellation        | `tests/fault_tolerance/`                      |
 | Deployment         | Deployment validation                 | `tests/deploy/`                               |
 | Benchmark          | Performance/load                      | `benchmarks/`                                 |
@@ -559,7 +559,7 @@ Tests must be deterministic. A flaky test -- one that sometimes passes and somet
    - `tests/frontend/test_frontend_api_surface_compliance.py:_retry_network_op` -- sync, network-only exception list.
    - `tests/router/helper.py:send_request_with_retry` -- async, status-code-driven (aiohttp).
    - `tests/deploy/dgd_utils.py` -- sync connect retry with 1.5x backoff.
-   - `components/src/dynamo/planner/connectors/remote_client.py` -- sync exponential backoff (`2**attempt`).
+   - `planner/src/dynamo/planner/connectors/remote_client.py` -- sync exponential backoff (`2**attempt`).
 3. **If retry is not enough either**, quarantine the test to prevent it from blocking other developers:
    - `@pytest.mark.skip(reason="Flaky: <ticket link>")` -- disables the test entirely. Use when the test provides no signal in its current state.
    - `@pytest.mark.xfail(reason="Flaky: <ticket link>", strict=False)` -- runs the test but does not fail the suite. Use when you still want visibility into pass/fail rates while you investigate.

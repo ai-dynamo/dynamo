@@ -181,20 +181,20 @@
 # === planner  (@ai-dynamo/dynamo-planner-codeowners) ===
 /gyms/planner-gym/                                                                                      @ai-dynamo/dynamo-planner-codeowners
 /examples/global_planner/                                                                               @ai-dynamo/dynamo-planner-codeowners
+/planner/src/dynamo/planner/                                                                            @ai-dynamo/dynamo-planner-codeowners
 /examples/power-aware-budget/                                                                           @ai-dynamo/dynamo-planner-codeowners
-/components/src/dynamo/planner/                                                                         @ai-dynamo/dynamo-planner-codeowners
 /components/src/dynamo/profiler/                                                                        @ai-dynamo/dynamo-planner-codeowners
+/planner/src/dynamo/planner/core/                                                                       @ai-dynamo/dynamo-planner-codeowners
 /components/src/dynamo/aisimulate/                                                                      @ai-dynamo/dynamo-planner-codeowners
-/components/src/dynamo/planner/core/                                                                    @ai-dynamo/dynamo-planner-codeowners
-/components/src/dynamo/planner/tests/                                                                   @ai-dynamo/dynamo-planner-codeowners
-/components/src/dynamo/global_planner/                                                                  @ai-dynamo/dynamo-planner-codeowners
-/components/src/dynamo/planner/config/                                                                  @ai-dynamo/dynamo-planner-codeowners
+/planner/src/dynamo/planner/tests/                                                                      @ai-dynamo/dynamo-planner-codeowners
+/planner/src/dynamo/global_planner/                                                                     @ai-dynamo/dynamo-planner-codeowners
+/planner/src/dynamo/planner/config/                                                                     @ai-dynamo/dynamo-planner-codeowners
+/planner/src/dynamo/planner/offline/                                                                    @ai-dynamo/dynamo-planner-codeowners
 /components/src/dynamo/profiler/tests/                                                                  @ai-dynamo/dynamo-planner-codeowners
 /components/src/dynamo/profiler/utils/                                                                  @ai-dynamo/dynamo-planner-codeowners
-/components/src/dynamo/planner/offline/                                                                 @ai-dynamo/dynamo-planner-codeowners
-/components/src/dynamo/planner/connectors/                                                              @ai-dynamo/dynamo-planner-codeowners
-/components/src/dynamo/planner/monitoring/                                                              @ai-dynamo/dynamo-planner-codeowners
-/components/src/dynamo/global_planner/tests/                                                            @ai-dynamo/dynamo-planner-codeowners
+/planner/src/dynamo/planner/connectors/                                                                 @ai-dynamo/dynamo-planner-codeowners
+/planner/src/dynamo/planner/monitoring/                                                                 @ai-dynamo/dynamo-planner-codeowners
+/planner/src/dynamo/global_planner/tests/                                                               @ai-dynamo/dynamo-planner-codeowners
 
 # === runtime  (@ai-dynamo/dynamo-runtime-codeowners) ===
 /tests/                                                                                                 @ai-dynamo/dynamo-runtime-codeowners
@@ -844,6 +844,7 @@ requirements.txt                                                                
 /.github/actions/teardown-dynamo-operator/action.yml                                                    @ai-dynamo/dynamo-ops-codeowners @ai-dynamo/dynamo-operator-codeowners
 /components/src/dynamo/common/tests/test_rl_admin.py                                                    @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-rl-codeowners
 /lib/frontend/llm/src/http/service/busy_threshold.rs                                                    @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-kv-memory-codeowners @ai-dynamo/dynamo-epp-codeowners
+/planner/src/dynamo/planner/connectors/kubernetes.py                                                    @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-operator-codeowners
 /components/src/dynamo/common/forward_pass_metrics.py                                                   @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-observability-codeowners
 /components/src/dynamo/trtllm/multimodal_processor.py                                                   @ai-dynamo/dynamo-backend-trtllm-codeowners @ai-dynamo/dynamo-multimodal-codeowners
 /components/src/dynamo/vllm/instrumented_scheduler.py                                                   @ai-dynamo/dynamo-backend-vllm-codeowners @ai-dynamo/dynamo-observability-codeowners
@@ -852,21 +853,20 @@ requirements.txt                                                                
 /components/src/dynamo/profiler/utils/dgdr_validate.py                                                  @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-operator-codeowners
 /docs/fern/pages/blog/2026/agentic-harness-support.mdx                                                  @ai-dynamo/dynamo-docs-codeowners @ai-dynamo/dynamo-agents-codeowners
 /lib/frontend/llm/src/frontend_input/busy_threshold.rs                                                  @ai-dynamo/dynamo-frontend-codeowners @ai-dynamo/dynamo-kv-memory-codeowners @ai-dynamo/dynamo-epp-codeowners
-/components/src/dynamo/planner/connectors/kubernetes.py                                                 @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-operator-codeowners
 /components/src/dynamo/profiler/utils/dgd_generation.py                                                 @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-operator-codeowners
 /components/src/dynamo/common/backend/sample_diffusion_*                                                @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-diffusion-codeowners
 /components/src/dynamo/common/multimodal/routing_utils.py                                               @ai-dynamo/dynamo-multimodal-codeowners @ai-dynamo/dynamo-router-codeowners
 /components/src/dynamo/trtllm/configs/diffusion_config.py                                               @ai-dynamo/dynamo-backend-trtllm-codeowners @ai-dynamo/dynamo-diffusion-codeowners
 /components/src/dynamo/trtllm/engines/diffusion_engine.py                                               @ai-dynamo/dynamo-backend-trtllm-codeowners @ai-dynamo/dynamo-diffusion-codeowners
 /components/src/dynamo/trtllm/request_handlers/diffusion/                                               @ai-dynamo/dynamo-backend-trtllm-codeowners @ai-dynamo/dynamo-diffusion-codeowners
+/planner/src/dynamo/planner/environment/metrics_provider/                                               @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-observability-codeowners
+/planner/src/dynamo/planner/monitoring/planner_metrics.py                                               @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-observability-codeowners
+/planner/src/dynamo/planner/monitoring/traffic_metrics.py                                               @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-observability-codeowners
 /components/src/dynamo/common/recv_forward_pass_metrics.py                                              @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-observability-codeowners
 /components/src/dynamo/sglang/request_handlers/multimodal/                                              @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-multimodal-codeowners
 /components/src/dynamo/profiler/utils/dgdr_v1beta1_types.py                                             @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-operator-codeowners
 /components/src/dynamo/trtllm/tests/test_trtllm_snapshot.py                                             @ai-dynamo/dynamo-backend-trtllm-codeowners @ai-dynamo/dynamo-gms-codeowners
 /components/src/dynamo/trtllm/tests/test_trtllm_snapshot.py                                             @ai-dynamo/dynamo-backend-trtllm-codeowners @ai-dynamo/dynamo-gms-codeowners
-/components/src/dynamo/planner/environment/metrics_provider/                                            @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-observability-codeowners
-/components/src/dynamo/planner/monitoring/planner_metrics.py                                            @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-observability-codeowners
-/components/src/dynamo/planner/monitoring/traffic_metrics.py                                            @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-observability-codeowners
 /deploy/observability/grafana-planner-dashboard-configmap.yaml                                          @ai-dynamo/dynamo-observability-codeowners @ai-dynamo/dynamo-planner-codeowners
 /docs/fern/pages/blog/2026/agentic-inference-optimizations.mdx                                          @ai-dynamo/dynamo-docs-codeowners @ai-dynamo/dynamo-agents-codeowners
 /components/src/dynamo/sglang/request_handlers/image_diffusion/                                         @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-diffusion-codeowners
@@ -875,9 +875,9 @@ requirements.txt                                                                
 /deploy/observability/grafana-operator-dashboard-configmap.yaml                                         @ai-dynamo/dynamo-observability-codeowners @ai-dynamo/dynamo-operator-codeowners
 /components/src/dynamo/common/utils/label_injecting_collector.py                                        @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-observability-codeowners
 /components/src/dynamo/sglang/request_handlers/video_generation/                                        @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-diffusion-codeowners
+/planner/src/dynamo/planner/connectors/clients/kubernetes_api.py                                        @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-operator-codeowners
 /components/src/dynamo/common/configuration/groups/*router_args.py                                      @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-router-codeowners
 /components/src/dynamo/vllm/tests/test_vllm_sleep_wake_handlers.py                                      @ai-dynamo/dynamo-backend-vllm-codeowners @ai-dynamo/dynamo-gms-codeowners
-/components/src/dynamo/planner/connectors/clients/kubernetes_api.py                                     @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-operator-codeowners
 /components/src/dynamo/sglang/request_handlers/embedding/metrics.py                                     @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-observability-codeowners
 /components/src/dynamo/sglang/tests/test_sglang_gms_memory_saver.py                                     @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-gms-codeowners
 /components/src/dynamo/common/tests/multimodal/test_routing_utils.py                                    @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-multimodal-codeowners @ai-dynamo/dynamo-router-codeowners
@@ -887,10 +887,10 @@ requirements.txt                                                                
 /components/src/dynamo/sglang/request_handlers/llm/diffusion_handler.py                                 @ai-dynamo/dynamo-backend-sglang-codeowners @ai-dynamo/dynamo-diffusion-codeowners
 /components/src/dynamo/common/tests/configuration/test_kv_router_args.py                                @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-router-codeowners
 /components/src/dynamo/common/memory/multimodal_embedding_cache_manager.py                              @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-multimodal-codeowners
+/planner/src/dynamo/planner/tests/unit/test_prometheus_traffic_provider.py                              @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-observability-codeowners
 /components/src/dynamo/common/backend/tests/test_sample_diffusion_engine.py                             @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-diffusion-codeowners
 /components/src/dynamo/mocker/utils/planner_profiler_perf_data_converter.py                             @ai-dynamo/dynamo-performance-codeowners @ai-dynamo/dynamo-planner-codeowners
 /tests/fault_tolerance/hardware/fault_injection_service/**/requirements.txt                             @ai-dynamo/dynamo-fault-tolerance-codeowners @ai-dynamo/dynamo-ops-codeowners
 /tests/fault_tolerance/hardware/fault_injection_service/api_service/main.py                             @ai-dynamo/dynamo-fault-tolerance-codeowners @ai-dynamo/dynamo-observability-codeowners
-/components/src/dynamo/planner/tests/unit/test_prometheus_traffic_provider.py                           @ai-dynamo/dynamo-planner-codeowners @ai-dynamo/dynamo-observability-codeowners
 /components/src/dynamo/common/tests/memory/test_multimodal_embedding_cache_manager.py                   @ai-dynamo/dynamo-runtime-codeowners @ai-dynamo/dynamo-multimodal-codeowners
 /docs/fern/pages/developer-guide/knowledge-base/modular-components/backends/sglang/agents-on-sglang.md  @ai-dynamo/dynamo-docs-codeowners @ai-dynamo/dynamo-agents-codeowners @ai-dynamo/dynamo-backend-sglang-codeowners

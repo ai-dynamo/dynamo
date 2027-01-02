@@ -3,7 +3,7 @@
 
 """Block Dynamo component packages from shadowing installed dependencies.
 
-Pytest collection puts components/src/dynamo on sys.path, which makes
+Pytest collection puts components/src/dynamo and planner/src/dynamo on sys.path, which makes
 `import vllm` resolve to dynamo.vllm. Spawned subprocesses (EngineCore,
 sglang scheduler) inherit that and crash on `from vllm.v1 ...`. The same
 applies to dynamo.triton vs. the triton compiler package torch imports.
@@ -69,14 +69,16 @@ for _name in ("vllm", "sglang", "triton", "aisimulate"):
 # under the bare name "vllm".
 os.environ.setdefault("PY_IGNORE_IMPORTMISMATCH", "1")
 
-_BAD_DYNAMO_PATH = str(
-    Path(__file__).resolve().parent / "components" / "src" / "dynamo"
+_BAD_DYNAMO_PATHS = tuple(
+    str(Path(__file__).resolve().parent / source_root / "src" / "dynamo")
+    for source_root in ("components", "planner")
 )
 
 
 def _strip_bad_path() -> None:
-    while _BAD_DYNAMO_PATH in sys.path:
-        sys.path.remove(_BAD_DYNAMO_PATH)
+    for bad_path in _BAD_DYNAMO_PATHS:
+        while bad_path in sys.path:
+            sys.path.remove(bad_path)
 
 
 # Strip the bad path before multiprocessing.spawn freezes sys.path for the

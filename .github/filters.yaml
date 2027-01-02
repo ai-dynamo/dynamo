@@ -79,6 +79,7 @@ api_docs:
   - 'deploy/operator/docs/footer.md'
   - 'lib/bindings/python/src/**'
   - 'components/src/dynamo/**'
+  - 'planner/src/dynamo/**'
   - '**/Cargo.toml'
 
 examples:
@@ -427,8 +428,7 @@ planner:
   # tests use packages that requirements.test.txt pins, such as fakeredis.
   - 'container/deps/requirements.planner.txt'
   - 'container/deps/requirements.test.txt'
-  - 'components/src/dynamo/planner/**'
-  - 'components/src/dynamo/global_planner/**'
+  - 'planner/**'
   - 'components/src/dynamo/profiler/**'
   - 'components/src/dynamo/aisimulate/**'
   - 'components/src/dynamo/global_router/**'

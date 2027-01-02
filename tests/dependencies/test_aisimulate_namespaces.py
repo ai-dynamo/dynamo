@@ -41,8 +41,8 @@ CARGO_LOCKFILES = (
     ROOT / "Cargo.lock",
     ROOT / "lib/bindings/python/Cargo.lock",
 )
-DYNAMO_SOURCES = ROOT / "components/src/dynamo"
-AIC_COPY = DYNAMO_SOURCES / "profiler/aic"
+DYNAMO_SOURCES = (ROOT / "components/src/dynamo", ROOT / "planner/src/dynamo")
+AIC_COPY = DYNAMO_SOURCES[0] / "profiler/aic"
 # AISimulate is removing these; the profiler carries its own copy of what it used.
 RETIRED_MODULES = (
     "aiconfigurator",
@@ -310,7 +310,7 @@ def test_dynamo_imports_no_retired_aisimulate_module() -> None:
     # An image that ships the tests without the sources would scan nothing.
     assert (AIC_COPY / "task_v2.py").is_file()
     retired = set()
-    for path in DYNAMO_SOURCES.rglob("*.py"):
+    for path in (path for root in DYNAMO_SOURCES for path in root.rglob("*.py")):
         for module, name in _imports(path):
             dotted = f"{module}.{name}" if name else module
             if any(

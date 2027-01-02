@@ -141,6 +141,8 @@ def workspace(tmp_path: Path) -> Path:
     )
     (ws / "components").mkdir()
     (ws / "components" / "src").symlink_to(REPO_ROOT / "components" / "src")
+    (ws / "planner").mkdir()
+    (ws / "planner" / "src").symlink_to(REPO_ROOT / "planner" / "src")
     return ws
 
 

@@ -76,7 +76,7 @@ runs:
       env:
         DYNAMO_RUN_DGD_OVERRIDE_GO_INTEGRATION: "1"
         DYNAMO_REQUIRE_SNAPSHOT_ENV_PARITY: "1"
-        PYTHONPATH: ${{ github.workspace }}/components/src
+        PYTHONPATH: ${{ github.workspace }}/components/src:${{ github.workspace }}/planner/src
       run: |
         go version
         go -C deploy/operator test \

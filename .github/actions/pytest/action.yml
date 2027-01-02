@@ -140,8 +140,8 @@ runs:
           COVERAGE_ENV=""
           if [[ "${{ inputs.enable_coverage }}" == "true" ]]; then
             echo "📊 Coverage collection enabled"
-            COVERAGE_FLAGS="--cov=components/src/dynamo --cov=lib/bindings/python/src/dynamo --cov-report="
-            COVERAGE_ENV="--env COVERAGE_FILE=/workspace/test-results/.coverage --env PYTHONPATH=/workspace/components/src:/workspace/lib/bindings/python/src"
+            COVERAGE_FLAGS="--cov=components/src/dynamo --cov=planner/src/dynamo --cov=lib/bindings/python/src/dynamo --cov-report="
+            COVERAGE_ENV="--env COVERAGE_FILE=/workspace/test-results/.coverage --env PYTHONPATH=/workspace/components/src:/workspace/planner/src:/workspace/lib/bindings/python/src"
           fi
 
           PYTEST_CMD="pytest --continue-on-collection-errors -v --tb=short --basetemp=/tmp/pytest_temp -o cache_dir=/tmp/.pytest_cache --junitxml=/workspace/test-results/${{ env.PYTEST_XML_FILE }} --alluredir=/workspace/test-results/allure-results --durations=20 ${COVERAGE_FLAGS} -m \"${{ inputs.pytest_marks }}\""
@@ -263,7 +263,7 @@ runs:
           COVERAGE_FLAGS=""
           if [[ "${{ inputs.enable_coverage }}" == "true" ]]; then
             echo "📊 Coverage collection enabled"
-            COVERAGE_FLAGS="--cov=components/src/dynamo --cov=lib/bindings/python/src/dynamo --cov-report="
+            COVERAGE_FLAGS="--cov=components/src/dynamo --cov=planner/src/dynamo --cov=lib/bindings/python/src/dynamo --cov-report="
           fi
 
           # When max_vram_gib is set, the GPU-parallel orchestrator
@@ -303,7 +303,7 @@ runs:
         DOCKER_ENV_FLAGS+=(--env "DYNAMO_TEST_WORKFLOW=${GITHUB_WORKFLOW}")
         if [[ "${{ inputs.enable_coverage }}" == "true" ]]; then
           DOCKER_ENV_FLAGS+=(--env "COVERAGE_FILE=/workspace/test-results/.coverage")
-          DOCKER_ENV_FLAGS+=(--env "PYTHONPATH=/workspace/components/src:/workspace/lib/bindings/python/src")
+          DOCKER_ENV_FLAGS+=(--env "PYTHONPATH=/workspace/components/src:/workspace/planner/src:/workspace/lib/bindings/python/src")
         fi
 
         docker run ${GPU_FLAGS} ${DOCKER_OPTS} \

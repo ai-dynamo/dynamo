@@ -235,7 +235,7 @@ JSON holds the exact overrides.
 ## The knobs
 
 Every key is a field of Dynamo's `PlannerConfig`
-(`components/src/dynamo/planner/config/planner_config.py`), and the meanings
+(`planner/src/dynamo/planner/config/planner_config.py`), and the meanings
 follow the documentation of the fields. "The gym's default" is the value the gym
 sets when a mapping does not; "default" alone is the field's own.
 
