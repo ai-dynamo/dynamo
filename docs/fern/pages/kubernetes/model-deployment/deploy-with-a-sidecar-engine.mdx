@@ -168,7 +168,7 @@ DGD name: `sglang-sidecar-disagg`. SGLang binds the pod network so the decode wo
 kubectl apply -n <namespace> -f lib/sidecar/trtllm/deploy/disagg.yaml
 ```
 
-DGD name: `trtllm-sidecar-disagg`. Both engines get `cache_transceiver_config` from their ConfigMaps. The example was validated with both workers on one node, using NIXL over TCP and CUDA IPC without `rdma/ib`; on an RDMA fabric, add `rdma/ib: "1"` to each engine's limits and requests.
+DGD name: `trtllm-sidecar-disagg`. Both engines get `cache_transceiver_config` from their ConfigMaps. The manifest omits interconnect resources and was validated with both workers on one node using NIXL over TCP and CUDA IPC. For cross-node serving, configure the fabric on both engines: on an RDMA fabric, add `rdma/ib: "1"` to each engine's limits and requests (and `IPC_LOCK` as required); on GB200/GB300 NVL72 with IMEX, attach a `ComputeDomain` resource claim and set `UCX_CUDA_IPC_ENABLE_MNNVL=y` with `cuda_ipc` enabled in `UCX_TLS` — see [Multi-Node NVLink](../../developer-guide/knowledge-base/modular-components/nixl/transports-and-backends.md#multi-node-nvlink) and [Configure NIXL for Your Engine](../../developer-guide/knowledge-base/modular-components/nixl/configure-nixl.mdx).
 
 </Tab>
 </Tabs>
