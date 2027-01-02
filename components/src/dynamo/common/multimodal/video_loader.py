@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -384,16 +384,19 @@ class VideoLoader:
                 "Decoded video timestamp count must match the transferred frame count"
             )
 
-        frame_indices = [
-            max(0, round(float(timestamp) * source_fps))
-            for timestamp in sampled_timestamps
-        ]
-        # A shortened final interval can round the duration below its last source frame.
-        total_num_frames = max(
-            frame_count,
-            round(source_duration * source_fps),
-            max(frame_indices, default=-1) + 1,
-        )
+        try:
+            frame_indices = [
+                max(0, round(float(timestamp) * source_fps))
+                for timestamp in sampled_timestamps
+            ]
+            # A shortened final interval can round the duration below its last source frame.
+            total_num_frames = max(
+                frame_count,
+                round(source_duration * source_fps),
+                max(frame_indices, default=-1) + 1,
+            )
+        except (ValueError, TypeError, OverflowError) as error:
+            raise RuntimeError("Invalid decoded video timing metadata") from error
         return {
             "fps": source_fps,
             "duration": source_duration,

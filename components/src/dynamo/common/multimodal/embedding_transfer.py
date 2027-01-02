@@ -696,6 +696,7 @@ class NixlWriteEmbeddingReceiver(AbstractEmbeddingReceiver):
             self.remote_agents[
                 nixl_request.sender_agent_id
             ] = self.nixl_agent.add_remote_agent(agent_metadata)
+            del agent_metadata
 
         # Allocate tensor to be written into.
         start_time = time.perf_counter()

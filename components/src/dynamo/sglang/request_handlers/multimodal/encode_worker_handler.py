@@ -62,7 +62,7 @@ from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.env import env_bool
 from dynamo.llm import MultimodalEmbeddingCachePublisher
-from dynamo.llm.exceptions import DynamoException, RoutedEngineError
+from dynamo.llm.exceptions import DynamoException, InvalidArgument, RoutedEngineError
 from dynamo.sglang._compat import (
     get_encoder_preprocessor_modules,
     get_mm_encoder_class,
@@ -917,8 +917,8 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         """
         reject_unsupported_multimodal_uuids(request.get("multi_modal_uuids"))
         mm_data = request.get("multi_modal_data")
-        if not mm_data:
-            raise RuntimeError("multi_modal_data is required for the encode worker.")
+        if mm_data is None:
+            raise InvalidArgument("multi_modal_data is required for the encode worker.")
         if not isinstance(mm_data, dict):
             raise RuntimeError("multi_modal_data must be an object.")
 
@@ -933,7 +933,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
             raise RuntimeError("Invalid encode worker video handoff") from error
 
         if not image_items and not video_urls:
-            raise RuntimeError(
+            raise InvalidArgument(
                 "multi_modal_data must contain image_url or video_url entries."
             )
 

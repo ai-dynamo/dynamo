@@ -1,4 +1,4 @@
-#  SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#  SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #  SPDX-License-Identifier: Apache-2.0
 
 """Tests for priority retry forwarding in the global router handler."""
@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from dynamo.global_router.handler import GlobalRouterHandler
+from dynamo.llm.exceptions import InvalidArgument
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -345,3 +346,47 @@ async def test_agg_handler_measures_packed_token_ids_by_count(tmp_path):
 
     assert outputs == [{"pool": "agg-short"}]
     assert short.requests[0]["token_ids"] == [1] * 4096
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after_output", [False, True])
+@pytest.mark.parametrize("failure_kind", [ValueError, TypeError, InvalidArgument])
+async def test_final_pool_failure_preserves_class_and_does_not_retry_output(
+    tmp_path, after_output, failure_kind
+):
+    config = _disagg_config(enable_priority_retry=after_output)
+    handler = _handler(_write_config(tmp_path, config))
+    failure = failure_kind("pool failed")
+
+    class FailingClient(FakeClient):
+        async def generate(self, request, context=None):
+            self.calls += 1
+            if not after_output:
+                raise failure
+
+            async def stream():
+                yield {"token_ids": [5]}
+                raise failure
+
+            return stream()
+
+    slow = FailingClient("prefill-slow")
+    fast = FakeClient("prefill-fast")
+    mid = FakeClient("prefill-mid")
+    handler.prefill_clients = {
+        "prefill-fast": fast,
+        "prefill-mid": mid,
+        "prefill-slow": slow,
+    }
+    expected = InvalidArgument if failure_kind is InvalidArgument else RuntimeError
+    outputs = []
+    with pytest.raises(expected) as raised:
+        async for output in handler.handle_prefill({"token_ids": [1]}):
+            outputs.append(output)
+    assert outputs == ([{"token_ids": [5]}] if after_output else [])
+    assert slow.calls == 1
+    assert fast.calls == mid.calls == 0
+    if expected is RuntimeError:
+        assert raised.value.__cause__ is failure
+    else:
+        assert raised.value is failure

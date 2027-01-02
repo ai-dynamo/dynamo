@@ -59,7 +59,7 @@ class TestMultiModalUtils:
 
     @pytest.mark.parametrize(
         "image_grid, embedding_shape",
-        [([(1, 2, 2)], ["bad"]), ([["bad"]], [1, 2])],
+        [([(1, 2, 2)], ["bad"]), ([["bad"]], [1, 2]), (1, [1, 2])],
     )
     def test_decode_rejects_malformed_tensor_metadata(
         self, image_grid, embedding_shape

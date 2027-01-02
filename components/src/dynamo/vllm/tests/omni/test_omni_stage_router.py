@@ -16,6 +16,7 @@ from dynamo.llm.exceptions import InvalidArgument, RoutedEngineError
 
 try:
     from dynamo.vllm.omni import stage_router
+    from dynamo.vllm.omni.types import _int_keyed
 except ImportError:
     pytest.skip("vLLM omni dependencies not available", allow_module_level=True)
 
@@ -182,6 +183,12 @@ async def test_stage_relay_rejects_malformed_peer_output(payload):
     assert isinstance(raised.value.__cause__, (ValueError, TypeError))
     next_client.round_robin.assert_not_called()
     router._formatter.format.assert_not_called()
+
+
+def test_connector_stage_ids_reject_malformed_peer_keys():
+    with pytest.raises(RuntimeError, match="Invalid Omni connector stage ID") as error:
+        _int_keyed({"bad": {"ticket": "opaque"}})
+    assert isinstance(error.value.__cause__, ValueError)
 
 
 @pytest.mark.asyncio

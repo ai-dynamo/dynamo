@@ -331,8 +331,11 @@ def construct_qwen_decode_mm_data(
     - Decode receives KV blocks from prefill via NIXL transfer anyway, so
       decode-side prefix caching provides minimal benefit in disaggregated setup.
     """
-    if image_grid_thw is None or len(image_grid_thw) == 0:
-        raise RuntimeError("No image grid provided for Qwen model.")
+    try:
+        if image_grid_thw is None or len(image_grid_thw) == 0:
+            raise RuntimeError("No image grid provided for Qwen model.")
+    except (ValueError, TypeError) as error:
+        raise RuntimeError("Invalid Qwen decode embedding metadata") from error
     if embeddings_shape is None:
         raise RuntimeError("embeddings_shape is required for Qwen decode mm data.")
 

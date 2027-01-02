@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """
@@ -20,6 +20,7 @@ import uvloop
 
 from dynamo.common.utils.token_ids import token_ids_to_list
 from dynamo.llm import AisPerfConfig, KvRouter, KvRouterConfig
+from dynamo.llm.exceptions import DynamoException, RoutedEngineError
 from dynamo.router.args import (
     DynamoRouterConfig,
     build_ais_perf_config,
@@ -100,11 +101,16 @@ class StandaloneRouterHandler:
         if preprocessed_request.get("routing") is None and dp_rank is not None:
             preprocessed_request["routing"] = {"dp_rank": dp_rank}
 
-        async for worker_output in await self.kv_router.generate_from_request(
-            preprocessed_request,
-            context=context,
-        ):
-            yield worker_output
+        try:
+            async for worker_output in await self.kv_router.generate_from_request(
+                preprocessed_request,
+                context=context,
+            ):
+                yield worker_output
+        except (DynamoException, RoutedEngineError):
+            raise
+        except (ValueError, TypeError) as error:
+            raise RuntimeError("Downstream worker stream failed") from error
 
     async def best_worker_id(
         self, token_ids, router_config_override=None, cache_namespace=None

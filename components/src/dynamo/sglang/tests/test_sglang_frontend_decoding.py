@@ -400,7 +400,7 @@ async def test_encode_worker_rejects_malformed_handoff_before_loading(payload):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mm_data",
-    [None, 1, {"image_url": 1}, {"video_url": 1}, {"image_url": []}],
+    [0, [], 1, {"image_url": 1}, {"video_url": 1}],
 )
 async def test_encode_worker_rejects_malformed_media_groups(mm_data):
     handler = MultimodalEncodeWorkerHandler.__new__(MultimodalEncodeWorkerHandler)
@@ -416,6 +416,13 @@ async def test_encode_worker_rejects_malformed_media_groups(mm_data):
         async for _ in handler.generate(request, context=None):
             pass
     handler._prepare_image_inputs.assert_not_called()
+
+
+@pytest.mark.parametrize("mm_data", [None, {}, {"image_url": []}])
+def test_encode_worker_keeps_missing_media_client_error(mm_data):
+    handler = MultimodalEncodeWorkerHandler.__new__(MultimodalEncodeWorkerHandler)
+    with pytest.raises(InvalidArgument):
+        handler._extract_media_inputs({"multi_modal_data": mm_data})
 
 
 def test_encode_worker_keeps_cache_uuid_client_error():

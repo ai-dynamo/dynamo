@@ -433,6 +433,7 @@ class ExternalEncoderHandoff:
             raise InvalidArgument(
                 "source image placeholder count must match the number of image URLs"
             )
+        del token_ids
         artifacts = await self._encoder.encode(image_urls)
         result = ExternalEncoderResult.from_artifacts(
             artifacts,

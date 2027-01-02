@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
@@ -274,6 +274,22 @@ async def test_load_video_batch_normalizes_rust_frontend_metadata(
         "video_backend": "dynamo_frontend",
         "do_sample_frames": False,
     }
+
+
+@pytest.mark.parametrize("timestamp", ["bad", None, float("inf")])
+def test_decoded_video_rejects_invalid_timing_metadata(timestamp):
+    metadata = {
+        "Video": {
+            "source_fps": 24.0,
+            "source_duration": 1.0,
+            "sampled_timestamps": [timestamp],
+        }
+    }
+    with pytest.raises(
+        RuntimeError, match="Invalid decoded video timing metadata"
+    ) as error:
+        VideoLoader._normalize_frontend_metadata(metadata, 1)
+    assert isinstance(error.value.__cause__, (ValueError, TypeError, OverflowError))
 
 
 @pytest.mark.asyncio
