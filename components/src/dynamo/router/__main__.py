@@ -26,6 +26,7 @@ from dynamo.router.args import (
     build_kv_router_config,
 )
 from dynamo.router.args import parse_args as parse_router_args
+from dynamo.router.request_envelope import normalize_preprocessed_request
 from dynamo.runtime import Client, DistributedRuntime, dynamo_worker
 from dynamo.runtime.logging import configure_dynamo_logging
 
@@ -93,12 +94,7 @@ class StandaloneRouterHandler:
             logger.error("KvRouter not initialized - cannot process request")
             raise RuntimeError("Router not initialized")
 
-        preprocessed_request = dict(request)
-        preprocessed_request.setdefault("model", "unknown")
-        # Legacy callers send a top-level dp_rank instead of routing hints.
-        dp_rank = preprocessed_request.get("dp_rank")
-        if preprocessed_request.get("routing") is None and dp_rank is not None:
-            preprocessed_request["routing"] = {"dp_rank": dp_rank}
+        preprocessed_request = normalize_preprocessed_request(request)
 
         async for worker_output in await self.kv_router.generate_from_request(
             preprocessed_request,
