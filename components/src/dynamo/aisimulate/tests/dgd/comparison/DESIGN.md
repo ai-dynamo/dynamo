@@ -289,7 +289,7 @@ a stochastic search an exact-diff gate.
 
 The comparison runner is a manual corpus-generation tool. Its unit tests cover composition and
 failure isolation. The automatic public Recommend-to-DGD coverage lives in the
-[DGD CLI E2E table](../e2e/test_dgd_cli.py), using small fixed searches.
+[DGD CLI E2E table](../e2e/test_cases.py), using small fixed searches.
 
 ## Non-goals
 

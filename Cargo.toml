@@ -107,7 +107,7 @@ dynamo-router-policies = { path = "lib/router/plugins/builtin", version = "1.9.0
 dynamo-generate-format = { path = "lib/frontend/generate-format", version = "1.9.0" }
 dynamo-generate-format-catalog = { path = "lib/frontend/generate-format-catalog", version = "1.9.0" }
 # Published separately by https://github.com/ai-dynamo/aisimulate.
-aisim-core = { version = "=0.15.0-dev.202612010000000115" }
+aisim-core = { version = "=0.16.0-dev.202612180000000117" }
 
 # Local crates
 dynamo-pipeline = { path = "lib/pipeline", version = "1.9.0" }
