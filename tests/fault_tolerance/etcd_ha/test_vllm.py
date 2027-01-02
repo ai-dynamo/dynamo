@@ -30,9 +30,17 @@ from tests.utils.device import (
 from tests.utils.engine_process import FRONTEND_PORT
 from tests.utils.managed_process import ManagedProcess, check_health_ready
 from tests.utils.payloads import check_health_generate, check_models_api
-from tests.utils.port_utils import allocate_port, deallocate_port
+from tests.utils.port_utils import (
+    allocate_port,
+    deallocate_port,
+    forward_pass_metrics_enabled,
+)
 
 logger = logging.getLogger(__name__)
+
+# Processes only detect a lost non-HA etcd when their lease expires
+# (ETCD_LEASE_TTL_SECS) and then tear down the engine, which is slow on XPU.
+NON_HA_SHUTDOWN_DEADLINE_SECS = 60
 
 pytestmark = [
     pytest.mark.fault_tolerance,
@@ -126,6 +134,13 @@ class DynamoWorkerProcess(ManagedProcess):
             self.nixl_side_channel_port = allocate_port(DynamoPortRange.NIXL.value)
             env["VLLM_NIXL_SIDE_CHANNEL_PORT"] = str(self.nixl_side_channel_port)
 
+        # With forward-pass metrics on, each worker needs its own port; unset means
+        # the host-wide default 20380, which collides when prefill and decode share a host.
+        # Setting the port also turns the metrics on, so only set it when they already are.
+        if forward_pass_metrics_enabled(env):
+            self.fpm_port = allocate_port(DynamoPortRange.FPM.value)
+            env["DYN_FORWARDPASS_METRIC_PORT"] = str(self.fpm_port)
+
         # KV events config only for prefill worker
         if mode == WorkerMode.PREFILL:
             self.kv_event_port = allocate_port(DynamoPortRange.SERVE.value)
@@ -177,6 +192,7 @@ class DynamoWorkerProcess(ManagedProcess):
             "system_port",
             "kv_event_port",
             "nixl_side_channel_port",
+            "fpm_port",
         ):
             port = getattr(self, port_attr, None)
             if port is None:
@@ -404,7 +420,8 @@ def test_etcd_non_ha_shutdown_vllm_aggregated(request, predownload_models):
 
                     # Step 7: Wait and verify frontend and worker detect the loss
                     wait_for_processes_to_terminate(
-                        {"Worker": worker, "Frontend": frontend}
+                        {"Worker": worker, "Frontend": frontend},
+                        timeout=NON_HA_SHUTDOWN_DEADLINE_SECS,
                     )
 
 
@@ -480,7 +497,8 @@ def test_etcd_non_ha_shutdown_vllm_disaggregated(
                                 "Decode Worker": decode_worker,
                                 "Prefill Worker": prefill_worker,
                                 "Frontend": frontend,
-                            }
+                            },
+                            timeout=NON_HA_SHUTDOWN_DEADLINE_SECS,
                         )
 
 

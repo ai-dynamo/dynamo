@@ -15,7 +15,7 @@ import random
 import socket
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -393,3 +393,15 @@ def deallocate_port(port: int) -> None:
         port: Port number to release
     """
     deallocate_ports([port])
+
+
+def forward_pass_metrics_enabled(env: Mapping[str, str]) -> bool:
+    """Return whether a vLLM worker launched with ``env`` publishes forward-pass metrics.
+
+    The worker turns forward-pass metrics on when ``DYN_FORWARDPASS_METRIC_PORT`` is set
+    or ``DYN_FPM_TRACE`` is truthy. Setting the port alone also turns them on, so give a
+    worker its own port only when this already returns True.
+    """
+    if "DYN_FORWARDPASS_METRIC_PORT" in env:
+        return True
+    return env.get("DYN_FPM_TRACE", "").strip().lower() in ("1", "true", "on", "yes")
