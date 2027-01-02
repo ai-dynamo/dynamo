@@ -128,18 +128,46 @@ func (w workloadRequests) matches(pcs *grovev1alpha1.PodCliqueSet, group *grovev
 
 // A changed model can still have an owned sibling at the same ordinal.
 // It participates in cleanup but cannot supply a deadline or a receipt.
-func (w workloadRequests) observed(requests map[string]*lpxv1alpha1.LPUPipelineRequest, live int32) []*lpxv1alpha1.LPUPipelineRequest {
+func (w workloadRequests) observed(requests map[string]*lpxv1alpha1.LPUPipelineRequest, expired []*lpxv1alpha1.LPUPipelineRequest) []*lpxv1alpha1.LPUPipelineRequest {
+	ordinals := make(map[int64]bool, len(expired))
+	for _, request := range expired {
+		ordinals[request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex] = true
+	}
 	observed := slices.Collect(maps.Values(w.retained))
 	for _, desired := range w.missing {
 		current := requests[desired.Name]
 		if current == nil || !current.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if ref := current.Spec.MaterializationTarget.PodCliqueScalingGroupRef; ref != nil && ref.ReplicaIndex < int64(live) && *ref == *desired.Spec.MaterializationTarget.PodCliqueScalingGroupRef {
+		if ref := current.Spec.MaterializationTarget.PodCliqueScalingGroupRef; ref != nil && ordinals[ref.ReplicaIndex] && *ref == *desired.Spec.MaterializationTarget.PodCliqueScalingGroupRef {
 			observed = append(observed, current)
 		}
 	}
 	return observed
+}
+
+// A replaced engine above live capacity can block recovery after an interrupted
+// scale-in. Leave expired ordinals to deadline cleanup and wait for all releases.
+func retireReplacedRequests(groups map[string]*grovev1alpha1.PodCliqueScalingGroup, requests, desired map[string]*lpxv1alpha1.LPUPipelineRequest, missing, expired []*lpxv1alpha1.LPUPipelineRequest) {
+	protected := make(map[lpxv1alpha1.PodCliqueScalingGroupReference]bool)
+	for _, request := range expired {
+		protected[*request.Spec.MaterializationTarget.PodCliqueScalingGroupRef] = true
+	}
+	for _, request := range missing {
+		if current := requests[request.Name]; current != nil && pipelineRequestCommitted(current) {
+			protected[*request.Spec.MaterializationTarget.PodCliqueScalingGroupRef] = true
+		}
+	}
+	for _, request := range missing {
+		ref := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef
+		current := requests[request.Name]
+		if current == nil || protected[*ref] || ref.ReplicaIndex < int64(groups[ref.Name].Spec.Replicas) {
+			continue
+		}
+		if old := current.Spec.MaterializationTarget.PodCliqueScalingGroupRef; old != nil && *old == *ref {
+			delete(desired, request.Name)
+		}
+	}
 }
 
 func requestsByGroup(deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup, requests map[string]*lpxv1alpha1.LPUPipelineRequest, workloads []*lpx.Workload) map[string]workloadRequests {

@@ -72,8 +72,8 @@ type LPXGraphDeploymentStatus struct {
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
-	// failedSchedulingStarts records the latest expired scheduling start per
-	// scaling group and model at the last SchedulingFailed transition.
+	// failedSchedulingStarts maps each covered request name to its scheduling
+	// start. The name identifies the group, model and replica ordinal.
 	// A deadline edit must not grant a retry to a model that had not expired.
 	// +optional
 	FailedSchedulingStarts map[string]metav1.Time `json:"failedSchedulingStarts,omitempty"`

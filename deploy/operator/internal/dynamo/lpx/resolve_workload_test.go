@@ -715,8 +715,5 @@ func TestResolveUnitsFormatPerWorkload(t *testing.T) {
 
 func ResolveWorkloads(ctx context.Context, reader client.Reader, dgd *v1beta1.DynamoGraphDeployment, pcsName string, registry ModelRegistry) ([]*Workload, error) {
 	workloads, failures := ResolveWorkloadGroups(ctx, reader, dgd, pcsName, registry)
-	if len(failures) > 0 {
-		return nil, errors.Join(failures...)
-	}
-	return workloads, nil
+	return workloads, errors.Join(failures...)
 }

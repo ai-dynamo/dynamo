@@ -980,8 +980,8 @@ func TestLPXDeadlineEditsPreserveOnlyExpiredCycles(t *testing.T) {
 			updateTestDGD(t, r, child, dgd)
 			reconcileAndReload(t, r, child)
 			require.Equal(t, original, meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition))
-			target.Scheduling.AttemptDeadlineSeconds = new(int64(40))
 			if !tc.expireDraft {
+				target.Scheduling.AttemptDeadlineSeconds = new(int64(40))
 				updateTestDGD(t, r, child, dgd)
 				reconcileAndReload(t, r, child)
 				require.Equal(t, original, meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition))
@@ -995,6 +995,12 @@ func TestLPXDeadlineEditsPreserveOnlyExpiredCycles(t *testing.T) {
 			requests, err := r.getPipelineRequests(ctx, pcs)
 			require.NoError(t, err)
 			require.Len(t, requests, 3)
+			target.Scheduling.AttemptDeadlineSeconds = new(int64(40))
+			dgd.GetComponentByName("draft").LPX.Scheduling = nil
+			updateTestDGD(t, r, child, dgd)
+			reconcileAndReload(t, r, child)
+			require.False(t, isSchedulingFailedConditionCurrent(child))
+			requirePipelineRequestNotFound(t, ctx, r.Client, child.Namespace, selected.requests[2].Name)
 		})
 	}
 }
@@ -1014,6 +1020,32 @@ func TestLPXExpiredTargetRetiresReplacedDrafts(t *testing.T) {
 	dgd.GetComponentByName("draft").LPX.BuildID = "target-build"
 	updateTestDGD(t, r, child, dgd)
 	reconcileAndReload(t, r, child)
+	group := &grovev1alpha1.PodCliqueScalingGroup{}
+	require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: child.Namespace, Name: selected.workload.ScalingGroup()}, group))
+	group.Spec.Replicas = 0
+	require.NoError(t, r.Update(ctx, group))
+	base := r.Client.(client.WithWatch)
+	key := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
+	conflict := errors.New("status conflict")
+	r.Client = interceptor.NewClient(base, interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, cl client.Client, subresource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+		if subresource == "status" {
+			return conflict
+		}
+		return cl.SubResource(subresource).Update(ctx, obj, opts...)
+	}})
+	draft := getTestPipelineRequest(t, ctx, r, child.Namespace, selected.requests[0].Name)
+	for _, committed := range []bool{false, true} {
+		if committed {
+			draft.Status = newTestPipelineRequest(child, pcs, draft.Name, time.Now(), lpxv1alpha1.RequestPhaseBound).Status
+			require.NoError(t, r.Update(ctx, draft))
+		}
+		_, err := r.Reconcile(ctx, key)
+		require.ErrorIs(t, err, conflict)
+		kept, err := r.getPipelineRequests(ctx, pcs)
+		require.NoError(t, err)
+		require.Len(t, kept, 3)
+	}
+	r.Client = base
 	reconcileAndReload(t, r, child)
 	require.True(t, isSchedulingFailedConditionCurrent(child))
 	failure := meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition).DeepCopy()
@@ -1027,15 +1059,19 @@ func TestLPXExpiredTargetRetiresReplacedDrafts(t *testing.T) {
 		}
 		require.Equal(t, failure, meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition))
 	}
-	base := r.Client.(client.WithWatch)
-	conflict := errors.New("target delete conflict")
+	conflict = errors.New("delete conflict")
+	blocked := draft.Name
 	r.Client = interceptor.NewClient(base, interceptor.Funcs{Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-		if obj.GetName() == target.Name {
+		if obj.GetName() == blocked {
 			return conflict
 		}
 		return cl.Delete(ctx, obj, opts...)
 	}})
-	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
+	_, err := r.Reconcile(ctx, key)
+	require.ErrorIs(t, err, conflict)
+	require.True(t, getTestPipelineRequest(t, ctx, r, child.Namespace, target.Name).DeletionTimestamp.IsZero())
+	blocked = target.Name
+	_, err = r.Reconcile(ctx, key)
 	require.ErrorIs(t, err, conflict)
 	requests, err := r.getPipelineRequests(ctx, pcs)
 	require.NoError(t, err)
@@ -1049,6 +1085,7 @@ func TestLPXExpiredTargetRetiresReplacedDrafts(t *testing.T) {
 func TestPipelineRequestDeadlineContinuesDuringRequestDeletion(t *testing.T) {
 	t.Log("Publish two pending replicas and expire the tail first")
 	ctx := t.Context()
+	started := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
 	child, dgd, registry := newLPXTestDGD(t, lpx.PipelineSingle)
 	dgd.Spec.Components[0].LPX.Scheduling = &v1beta1.SchedulingSpec{AttemptDeadlineSeconds: ptr.To[int64](30)}
 	dgd.GetComponentByName("lpx").Replicas = new(int32(2))
@@ -1061,7 +1098,7 @@ func TestPipelineRequestDeadlineContinuesDuringRequestDeletion(t *testing.T) {
 	prefix.Status = newTestPipelineRequest(child, pcs, prefix.Name, time.Now(), lpxv1alpha1.RequestPhasePending).Status
 	require.NoError(t, r.Update(ctx, prefix))
 	tail := getTestPipelineRequest(t, ctx, r.Client, child.Namespace, selected.requests[1].Name)
-	tail.Status = newTestPipelineRequest(child, pcs, tail.Name, time.Now().Add(-time.Minute), lpxv1alpha1.RequestPhasePending).Status
+	tail.Status = newTestPipelineRequest(child, pcs, tail.Name, started, lpxv1alpha1.RequestPhasePending).Status
 	tail.Finalizers = []string{"scheduling.lpu.nvidia.com/plan-protection"}
 	require.NoError(t, r.Update(ctx, tail))
 
@@ -1093,8 +1130,9 @@ func TestPipelineRequestDeadlineContinuesDuringRequestDeletion(t *testing.T) {
 
 	t.Log("Continue enforcing the surviving request's independent deadline")
 	prefix = getTestPipelineRequest(t, ctx, r.Client, child.Namespace, prefix.Name)
-	prefix.Status = newTestPipelineRequest(child, pcs, prefix.Name, time.Now().Add(-time.Minute), lpxv1alpha1.RequestPhasePending).Status
+	prefix.Status = newTestPipelineRequest(child, pcs, prefix.Name, started, lpxv1alpha1.RequestPhasePending).Status
 	require.NoError(t, r.Update(ctx, prefix))
+	require.Equal(t, time.Nanosecond, reconcileAndReload(t, r, child).RequeueAfter)
 	_, err = r.Reconcile(ctx, reconcileRequest)
 	require.NoError(t, err)
 	requirePipelineRequestNotFound(t, ctx, r.Client, child.Namespace, prefix.Name)
@@ -1316,6 +1354,7 @@ func TestLPXInterruptedScaleIn(t *testing.T) {
 func TestPipelineRequestDeadlineHoleWaitsForSchedulingChange(t *testing.T) {
 	t.Log("Expire an interior workload while a higher ordinal is still Bound")
 	ctx := t.Context()
+	started := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
 	child, dgd, registry := newLPXTestDGD(t, lpx.PipelineSingle)
 	dgd.Spec.Components[0].LPX.Scheduling = &v1beta1.SchedulingSpec{AttemptDeadlineSeconds: ptr.To[int64](30)}
 	dgd.GetComponentByName("lpx").Replicas = new(int32(2))
@@ -1332,7 +1371,7 @@ func TestPipelineRequestDeadlineHoleWaitsForSchedulingChange(t *testing.T) {
 		if request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex == 1 {
 			phase = lpxv1alpha1.RequestPhaseBound
 		}
-		request.Status = newTestPipelineRequest(child, pcs, request.Name, time.Now().Add(-time.Minute), phase).Status
+		request.Status = newTestPipelineRequest(child, pcs, request.Name, started, phase).Status
 		require.NoError(t, r.Update(ctx, request))
 	}
 
@@ -1356,6 +1395,7 @@ func TestPipelineRequestDeadlineHoleWaitsForSchedulingChange(t *testing.T) {
 	higher := getTestPipelineRequest(t, ctx, r.Client, child.Namespace, desired.requests[1].Name)
 	higher.Status.Phase = lpxv1alpha1.RequestPhasePending
 	require.NoError(t, r.Update(ctx, higher))
+	require.Equal(t, time.Nanosecond, reconcileAndReload(t, r, child).RequeueAfter)
 	result, err = r.Reconcile(ctx, key)
 	require.NoError(t, err)
 	require.Zero(t, result)
@@ -1944,6 +1984,7 @@ func TestLPXRefusedRequestPreservesExistingWorkload(t *testing.T) {
 func TestLPXExplicitScaleInDuringSchedulingFailure(t *testing.T) {
 	t.Log("Publish four replicas with an expired interior request and a finalizer on the healthy tail")
 	ctx := t.Context()
+	started := time.Now().UTC().Truncate(time.Second).Add(-time.Minute)
 	child, dgd, registry := newLPXTestDGD(t, lpx.PipelineSingle)
 	dgd.Spec.Components[0].LPX.Scheduling = &v1beta1.SchedulingSpec{AttemptDeadlineSeconds: ptr.To[int64](30)}
 	dgd.GetComponentByName("lpx").Replicas = new(int32(4))
@@ -1960,7 +2001,7 @@ func TestLPXExplicitScaleInDuringSchedulingFailure(t *testing.T) {
 		if index == 1 {
 			phase = lpxv1alpha1.RequestPhasePending
 		}
-		observed.Status = newTestPipelineRequest(child, pcs, request.Name, time.Now().Add(-time.Hour), phase).Status
+		observed.Status = newTestPipelineRequest(child, pcs, request.Name, started, phase).Status
 		if index == 3 {
 			observed.Finalizers = []string{"scheduling.lpu.nvidia.com/plan-protection"}
 		}
@@ -1998,8 +2039,9 @@ func TestLPXExplicitScaleInDuringSchedulingFailure(t *testing.T) {
 
 	t.Log("Expire the remaining tail and clean its suffix while the removed request still awaits finalization")
 	remainingTail := getTestPipelineRequest(t, ctx, r.Client, child.Namespace, before[2].Name)
-	remainingTail.Status = newTestPipelineRequest(child, pcs, remainingTail.Name, time.Now().Add(-time.Hour), lpxv1alpha1.RequestPhasePending).Status
+	remainingTail.Status = newTestPipelineRequest(child, pcs, remainingTail.Name, started, lpxv1alpha1.RequestPhasePending).Status
 	require.NoError(t, r.Update(ctx, remainingTail))
+	require.Equal(t, time.Nanosecond, reconcileAndReload(t, r, child).RequeueAfter)
 	_, err = r.Reconcile(ctx, request)
 	require.NoError(t, err)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcsg), pcsg))

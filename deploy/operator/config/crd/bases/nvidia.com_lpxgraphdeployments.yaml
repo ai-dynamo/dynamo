@@ -355,8 +355,8 @@ spec:
                     format: date-time
                     type: string
                   description: |-
-                    failedSchedulingStarts records the latest expired scheduling start per
-                    scaling group and model at the last SchedulingFailed transition.
+                    failedSchedulingStarts maps each covered request name to its scheduling
+                    start. The name identifies the group, model and replica ordinal.
                     A deadline edit must not grant a retry to a model that had not expired.
                   type: object
                 modelDownload:

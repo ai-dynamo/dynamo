@@ -179,13 +179,6 @@ func isSchedulingFailedConditionCurrent(deployment *v1alpha1.LPXGraphDeployment)
 		failed.ObservedGeneration >= deployment.Generation
 }
 
-func schedulingModel(request *lpxv1alpha1.LPUPipelineRequest) string {
-	if ref := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef; ref != nil {
-		return ref.Name + "/" + request.Annotations[pipelineRequestModelAnnotation]
-	}
-	return ""
-}
-
 // schedulingFailureCoversPipelineRequests reports whether every expired scheduling cycle
 // predates the recorded failure, even after an input edit. A later cycle needs
 // its own durable failure before cleanup; cleanup must not consume a retry edit.
@@ -202,7 +195,7 @@ func schedulingFailureCoversPipelineRequests(
 	}
 	for _, request := range requests {
 		startedAt := pipelineRequestSchedulingStartedAt(request)
-		if starts := deployment.Status.FailedSchedulingStarts; starts != nil && startedAt.After(starts[schedulingModel(request)].Time) {
+		if !startedAt.Equal(deployment.Status.FailedSchedulingStarts[request.Name].Time) {
 			return false
 		}
 		if startedAt.IsZero() || !startedAt.Before(failed.LastTransitionTime.Time) {
@@ -239,7 +232,7 @@ func acknowledgeSchedulingRetry(deployment *v1alpha1.LPXGraphDeployment, request
 		return
 	}
 	for _, request := range requests {
-		if !isPipelineRequestDeadlineExempt(request) && schedulingFailureCoversPipelineRequests(deployment, []*lpxv1alpha1.LPUPipelineRequest{request}) {
+		if schedulingFailureCoversPipelineRequests(deployment, []*lpxv1alpha1.LPUPipelineRequest{request}) {
 			return
 		}
 	}

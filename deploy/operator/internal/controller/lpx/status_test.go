@@ -39,6 +39,7 @@ func TestPipelineRequestDeadlineFailureSurvivesReadyChanges(t *testing.T) {
 	previous := child.Status.DeepCopy()
 
 	t.Log("Persist the failure independently of Ready's unchanged boolean transition")
+	child.Status.FailedSchedulingStarts = map[string]metav1.Time{request.Name: *request.Status.SchedulingStartedAt}
 	setSchedulingFailedCondition(child, true)
 	require.NoError(t, r.updateStatus(t.Context(), child, previous))
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(child), child))
@@ -259,6 +260,7 @@ func TestSchedulingFailureCoversPipelineRequests(t *testing.T) {
 		generation      int64
 		noCondition     bool
 		noFailureTime   bool
+		legacy          bool
 		start           *metav1.Time
 		created         *metav1.Time
 		noStatus        bool
@@ -270,6 +272,7 @@ func TestSchedulingFailureCoversPipelineRequests(t *testing.T) {
 		{name: "unrelated failure", conditionStatus: metav1.ConditionTrue, reason: "OtherFailure", generation: 2},
 		{name: "previous generation covers older cycle", conditionStatus: metav1.ConditionTrue, reason: pipelineRequestDeadlineExceededReason, generation: 1, start: new(metav1.NewTime(failedAt.Add(-time.Minute))), wantCovered: true},
 		{name: "previous generation does not cover newer cycle", conditionStatus: metav1.ConditionTrue, reason: pipelineRequestDeadlineExceededReason, generation: 1, start: new(metav1.NewTime(failedAt.Add(time.Second)))},
+		{name: "legacy failure requires renewal", legacy: true, conditionStatus: metav1.ConditionTrue, reason: pipelineRequestDeadlineExceededReason, generation: 1},
 		{name: "missing failure timestamp", conditionStatus: metav1.ConditionTrue, reason: pipelineRequestDeadlineExceededReason, generation: 2, noFailureTime: true, wantCurrent: true},
 		{name: "older cycle", conditionStatus: metav1.ConditionTrue, reason: pipelineRequestDeadlineExceededReason, generation: 2, start: new(metav1.NewTime(failedAt.Add(-time.Minute))), wantCurrent: true, wantCovered: true},
 		{name: "same timestamp", conditionStatus: metav1.ConditionTrue, reason: pipelineRequestDeadlineExceededReason, generation: 2, start: new(metav1.NewTime(failedAt)), wantCurrent: true},
@@ -302,6 +305,9 @@ func TestSchedulingFailureCoversPipelineRequests(t *testing.T) {
 			}
 			if tc.noStatus {
 				request.Status = nil
+			}
+			if !tc.legacy {
+				deployment.Status.FailedSchedulingStarts = map[string]metav1.Time{request.Name: metav1.NewTime(pipelineRequestSchedulingStartedAt(request))}
 			}
 			require.Equal(t, tc.wantCurrent, isSchedulingFailedConditionCurrent(deployment))
 			require.Equal(t, tc.wantCovered, schedulingFailureCoversPipelineRequests(deployment, []*lpxv1alpha1.LPUPipelineRequest{request}))

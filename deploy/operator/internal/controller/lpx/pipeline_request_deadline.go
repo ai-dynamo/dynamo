@@ -133,11 +133,13 @@ func (r *graphReconciler) reconcileSchedulingFailure(
 	// Persist evidence covering every expired cycle before deleting any expired request.
 	if len(expired) > 0 && !schedulingFailureCoversPipelineRequests(deployment, expired) {
 		starts := make(map[string]metav1.Time)
-		for _, request := range expired {
-			key := schedulingModel(request)
-			if start := pipelineRequestSchedulingStartedAt(request); start.After(starts[key].Time) {
-				starts[key] = metav1.NewTime(start)
+		for name, prior := range deployment.Status.FailedSchedulingStarts {
+			if request := requests[name]; request != nil && request.DeletionTimestamp.IsZero() && pipelineRequestSchedulingStartedAt(request).Equal(prior.Time) {
+				starts[name] = prior
 			}
+		}
+		for _, request := range expired {
+			starts[request.Name] = metav1.NewTime(pipelineRequestSchedulingStartedAt(request))
 		}
 		deployment.Status.FailedSchedulingStarts = starts
 		setSchedulingFailedCondition(deployment, true)
@@ -157,7 +159,7 @@ func (r *graphReconciler) reconcileSchedulingFailure(
 		if scalingBlocked && explicitReplicas[name] != nil {
 			continue
 		}
-		if err := r.reconcileExpiredPipelineRequests(ctx, pcsgs[name], intent[name].observed(requests, pcsgs[name].Spec.Replicas), expiredByGroup[name], explicitReplicas[name] != nil); err != nil {
+		if err := r.reconcileExpiredPipelineRequests(ctx, pcsgs[name], intent[name].observed(requests, expiredByGroup[name]), expiredByGroup[name], explicitReplicas[name] != nil); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
