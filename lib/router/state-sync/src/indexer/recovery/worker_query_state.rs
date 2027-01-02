@@ -101,6 +101,18 @@ impl RankState {
                     end_event_id: None,
                 }
             }
+            CursorObservation::Contiguous { got }
+                if recoverable && !self.pending_live_events.is_empty() =>
+            {
+                // A late event closed the gap that a failed query or snapshot left buffered.
+                // Ask again from it so the buffered suffix is admitted in order.
+                self.observe_and_buffer(event);
+                self.recovery_inflight = true;
+                LiveEventAction::Recover {
+                    start_event_id: Some(got),
+                    end_event_id: None,
+                }
+            }
             CursorObservation::Gap { expected, .. } if recoverable => {
                 // NOTE: KV RECOVERY CONTRACT: Ordinary gaps request the next expected ID
                 // and preserve the existing index/cursor. Only the server can decide whether
@@ -193,6 +205,23 @@ impl RankState {
             self.max_seen_live_id = None;
         }
         (events, self.recovery_inflight.then_some(last + 1))
+    }
+
+    /// Drain the buffered events contiguous with the cursor after a failed recovery query.
+    ///
+    /// Returns them, and whether live events were seen past a missing ID. Those stay buffered
+    /// and the cursor stays before the gap, as after a failed snapshot, so the next live event
+    /// asks the worker again. Before the first admission every buffered event waits.
+    pub(super) fn drain_contiguous_after_failed_query(&mut self) -> (Vec<RouterEvent>, bool) {
+        let (events, has_gap) = match self.last_admitted_id() {
+            Some(last_admitted_id) => {
+                let (events, missing) = self.drain_contiguous_tail_after(last_admitted_id);
+                (events, missing.is_some())
+            }
+            None => (Vec::new(), !self.pending_live_events.is_empty()),
+        };
+        self.recovery_inflight = false;
+        (events, has_gap)
     }
 
     /// Drain the buffered suffix after an advisory recovery response.
