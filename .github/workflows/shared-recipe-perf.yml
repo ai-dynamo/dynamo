@@ -133,8 +133,15 @@ jobs:
           digest=$(skopeo inspect --raw "docker://$image" | jq -er '
             .manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64") | .digest')
           export RUNTIME_IMAGE="$image@$digest"
+          DD_VERSION=$(printf '%s' "$IMAGE_TAG" |
+            sed -E 's/-ci-([0-9a-f]{8})[0-9a-f]{32}-/-ci-\1-/; s/[^A-Za-z0-9._-]+/-/g' |
+            cut -c1-63 |
+            sed -E 's/^[^A-Za-z0-9]+//; s/[^A-Za-z0-9]+$//')
+          export DD_VERSION
           yq -i '.spec.services[].extraPodSpec.mainContainer.image = strenv(RUNTIME_IMAGE) |
-            .spec.services[].extraPodSpec.imagePullSecrets = [{"name": strenv(ACR_SECRET)}]' "$OVERLAY/patch-deploy.yaml"
+            .spec.services[].extraPodSpec.imagePullSecrets = [{"name": strenv(ACR_SECRET)}] |
+            (.spec.services[] | select(.extraPodMetadata.labels["tags.datadoghq.com/service"] != null) |
+              .extraPodMetadata.labels["tags.datadoghq.com/version"]) = strenv(DD_VERSION)' "$OVERLAY/patch-deploy.yaml"
           for worker in ${WORKERS//,/ }; do
             export WORKER="$worker"
             yq -i '.spec.services[strenv(WORKER)].envFromSecret = strenv(HF_SECRET)' "$OVERLAY/patch-deploy.yaml"
@@ -227,6 +234,11 @@ jobs:
               --prefix --timestamps --since=1m --tail=20 --ignore-errors --max-log-requests=7 || true
             sleep 5
           done
+      - name: Record Datadog benchmark window start
+        id: datadog-window
+        if: ${{ inputs.recipe == 'deepseek-v4-pro-agg' && !inputs.preflight_only }}
+        continue-on-error: true
+        run: echo "start=$(date +%s)000" >> "$GITHUB_OUTPUT"
       - name: Run AIPerf
         if: ${{ !inputs.preflight_only }}
         # The exit marker precedes container termination so emptyDir can be exported.
@@ -251,6 +263,24 @@ jobs:
               --prefix --timestamps --since=1m --tail=20 --ignore-errors || true
             sleep 5
           done
+      - name: Link the Datadog Inference view
+        if: ${{ always() && steps.datadog-window.outputs.start != '' }}
+        continue-on-error: true
+        env:
+          START_MS: ${{ steps.datadog-window.outputs.start }}
+        run: |
+          end_ms="$(date +%s)000"
+          filters="service:dsv4-pro-agg-nightly kube_cluster_name:gcp-dev-02 kube_namespace:$NAMESPACE"
+          query=$(jq -rn --arg filters "$filters" '$filters | @uri')
+          window=$(jq -rn --argjson start "$START_MS" --argjson end "$end_ms" '
+            [($start / 1000 | todateiso8601), ($end / 1000 | todateiso8601)] | join(" to ")')
+          url="https://nv-enterprise-products-shared.datadoghq.com/gpu-monitoring"
+          url+="?mConfigure=false&mPage=inference-monitoring"
+          url+="&start=${START_MS}&end=${end_ms}&paused=true&query=${query}"
+          {
+            printf '\n[Datadog Inference view for this benchmark](%s)\n' "$url"
+            printf '\nRun window (UTC) `%s`\n\nDatadog filters `%s`\n' "$window" "$filters"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Collect logs and perf artifacts
         if: ${{ always() && steps.prepare.outcome == 'success' }}
         timeout-minutes: 5
