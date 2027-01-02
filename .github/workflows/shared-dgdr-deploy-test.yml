@@ -43,7 +43,7 @@ on:
 jobs:
   dgdr-v1beta2-smoke:
     name: CPU / v1beta2 smoke
-    runs-on: prod-deploy-tester-v1
+    runs-on: ${{ vars.DGDR_AZURE_RUNNER == 'true' && 'prod-deploy-tester-v1-azure' || 'prod-deploy-tester-v1' }}
     timeout-minutes: 45
     permissions:
       contents: read
@@ -52,6 +52,12 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
           persist-credentials: false
+
+      - name: Select Azure CI host context
+        if: vars.DGDR_AZURE_RUNNER == 'true'
+        uses: $/.github/actions/set-kube-context
+        env:
+          KUBE_CONTEXT: nv-prd-dgxc.teleport.sh-dynamo-aks-ci
 
       - name: Save host kubeconfig for teardown
         shell: bash
@@ -68,6 +74,7 @@ jobs:
           vcluster_name: dgdr-v2-${{ github.run_id }}-${{ github.run_attempt }}
           vcluster_namespace: gh-id-${{ github.run_id }}-${{ github.run_attempt }}-dgdr-v2-dt
           reset_existing: 'true'
+          in_cluster: ${{ vars.DGDR_AZURE_RUNNER == 'true' && 'true' || 'false' }}
           registry: ${{ secrets.AZURE_ACR_HOSTNAME }}
           repository: ${{ vars.ACR_REPOSITORY }}
           operator_tag: ${{ inputs.operator_tag }}
@@ -80,6 +87,7 @@ jobs:
         id: connect-vcluster
         uses: $/.github/actions/connect-vcluster
         with:
+          in_cluster: ${{ vars.DGDR_AZURE_RUNNER == 'true' && 'true' || 'false' }}
           vcluster_name: ${{ steps.setup.outputs.vcluster_name }}
           vcluster_namespace: ${{ steps.setup.outputs.namespace }}
 
