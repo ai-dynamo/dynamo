@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+metadata:
+  name: null
+  generateName: gemma4-31b-vllm-gb300-agg-bench-
+spec:
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app: gemma4-31b-vllm-gb300-agg-bench
+    spec:
+      automountServiceAccountToken: false
+      affinity:
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    nvidia.com/dynamo-component-type: frontend
+                    nvidia.com/dynamo-graph-deployment-name: gemma4-31b-vllm-gb300-agg
+                topologyKey: kubernetes.io/hostname
+      containers:
+        - name: perf
+          env:
+            - name: ENDPOINT
+              value: gemma4-31b-vllm-gb300-agg-bench:8000
+            - name: TARGET_MODEL
+              value: nvidia/Gemma-4-31B-IT-NVFP4
+            - name: CONCURRENCY
+              value: "280"
+            - name: AIPERF_HTTP_CONNECTION_LIMIT
+              value: "560"
+            - name: HF_HOME
+              value: /model-cache/gemma4-gb300
+            - name: HF_HUB_OFFLINE
+              value: "1"
+          resources:
+            requests:
+              cpu: "10"
+              memory: 24Gi
+            limits:
+              cpu: "24"
+              memory: 128Gi
