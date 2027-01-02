@@ -87,6 +87,7 @@ class Config(DynamoRuntimeConfig, DynamoVllmConfig):
         DynamoRuntimeConfig.validate(self)
         self._resolve_realtime_endpoint_type()
         DynamoVllmConfig.validate(self)
+        self._drop_text_mode_completions()
 
     def _validate_systemone_serial(self) -> None:
         super()._validate_systemone_serial()
@@ -144,6 +145,23 @@ class Config(DynamoRuntimeConfig, DynamoVllmConfig):
             return
         self.endpoint_types = ",".join(types) or "none"
         parse_endpoint_types(self.endpoint_types)
+
+    def _drop_text_mode_completions(self) -> None:
+        if not self.use_vllm_tokenizer or self.embedding_worker:
+            return
+        if self.disaggregation_mode not in (
+            DisaggregationMode.AGGREGATED,
+            DisaggregationMode.DECODE,
+        ):
+            return
+        types = [t.strip().lower() for t in self.endpoint_types.split(",") if t.strip()]
+        if "completions" not in types:
+            return
+        logger.warning(
+            "--use-vllm-tokenizer serves only /v1/chat/completions; "
+            "not registering the completions endpoint."
+        )
+        self.endpoint_types = ",".join(t for t in types if t != "completions") or "none"
 
 
 @register_encoder(Config)
