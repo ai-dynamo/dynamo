@@ -478,8 +478,8 @@ def _validate_stop_token_ids(
     penalizer scatters them into a vocab-sized CUDA tensor on every extend
     batch, prefill included, so one out-of-vocabulary ID kills the scheduler
     (sgl-project/sglang#44535). Decode, diffusion and prefill workers all call
-    this before their engine call. Hidden stop IDs come from the model card,
-    not the client, and are not checked.
+    this before their engine call. The stop IDs that do not come from the client
+    are filtered in _engine_stop_token_ids instead.
     """
     native_payload = native_generate_payload(request)
     if native_payload is not None:
@@ -518,6 +518,30 @@ def _validate_stop_token_ids(
         label = "stop_token_ids"
     if stop_token_ids:
         handler._validate_token_ids(stop_token_ids, label=label)
+
+
+def _engine_stop_token_ids(
+    handler: BaseWorkerHandler, request: Dict[str, Any]
+) -> list[int] | None:
+    """Merge the stop IDs of a token-based request for the engine.
+
+    The hidden IDs and the frontend's EOS IDs describe the model, so one outside
+    its vocabulary is not the client's error. The model cannot sample it, and it
+    crashes the min_new_tokens penalizer before SGLang 1.0.0: drop it.
+    """
+    stop_conditions = request.get("stop_conditions") or {}
+    token_ids = set(stop_conditions.get("stop_token_ids_hidden") or [])
+    token_ids.update(stop_conditions.get("stop_token_ids") or [])
+    # The Python chat processor sends the tokenizer's EOS IDs only here, and the
+    # engine's model config may not have them.
+    if not stop_conditions.get("ignore_eos"):
+        token_ids.update(request.get("eos_token_ids") or [])
+    max_token_id = handler._max_input_token_id
+    return [
+        token_id
+        for token_id in token_ids
+        if token_id >= 0 and (max_token_id is None or token_id <= max_token_id)
+    ] or None
 
 
 def _extract_sglang_stop_reason(
@@ -671,30 +695,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             sampling_opts = request.get("sampling_options", {})
             stop_conditions = request.get("stop_conditions", {})
 
-            _hidden = stop_conditions.get("stop_token_ids_hidden") or []
-            _plain = stop_conditions.get("stop_token_ids") or []
-            _merged = list(set(_hidden).union(_plain))
-            stop_token_ids = _merged if _merged else None
-            # A tokenizer-free SGLang rejects positive min_new_tokens. Let
-            # Dynamo's decoder enforce the floor and keep the engine running so
-            # it cannot stop before Dynamo reaches it.
-            min_tokens = stop_conditions.get("min_tokens")
-            hold_engine_open = bool(
-                min_tokens
-                and min_tokens > 0
-                and self.config.server_args.skip_tokenizer_init
-            )
-            if hold_engine_open:
-                stop_token_ids = None
-
             param_mapping = {
                 "n": sampling_opts.get("n"),
                 "max_new_tokens": stop_conditions.get("max_tokens"),
-                "min_new_tokens": None if hold_engine_open else min_tokens,
-                "ignore_eos": True
-                if hold_engine_open
-                else stop_conditions.get("ignore_eos"),
-                "stop_token_ids": stop_token_ids,
+                "min_new_tokens": stop_conditions.get("min_tokens"),
+                "ignore_eos": stop_conditions.get("ignore_eos"),
+                "stop_token_ids": _engine_stop_token_ids(self, request),
                 **_sampling_option_params(sampling_opts),
                 **self._get_guided_decoding_params(
                     sampling_opts.get("guided_decoding")

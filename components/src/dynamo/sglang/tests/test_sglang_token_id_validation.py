@@ -645,16 +645,18 @@ async def test_decode_passes_boundary_stop_ids_to_the_engine():
 
 
 @pytest.mark.asyncio
-async def test_decode_does_not_check_hidden_model_card_stop_ids():
+@pytest.mark.parametrize("stop_id", STOP_IDS_OUT_OF_VOCAB)
+async def test_decode_drops_out_of_vocab_stop_ids_of_the_model(stop_id):
     engine = SimpleNamespace(async_generate=AsyncMock(side_effect=_Reached))
     handler = _decode_handler_for_generate(engine)
+    request = _stop_token_request([1], hidden=[5, stop_id])
+    request["eos_token_ids"] = [7, stop_id]
 
     with pytest.raises(_Reached):
-        await anext(
-            handler.generate(
-                _stop_token_request([1], hidden=[MAX_TOKEN_ID + 1]), _context()
-            )
-        )
+        await anext(handler.generate(request, _context()))
+
+    sampling_params = engine.async_generate.await_args.kwargs["sampling_params"]
+    assert sorted(sampling_params["stop_token_ids"]) == [1, 5, 7]
 
 
 @pytest.mark.asyncio
@@ -819,6 +821,27 @@ async def test_prefill_rejects_out_of_vocab_stop_id_before_the_engine():
 
     assert error.value.code == 400
     engine.async_generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("min_tokens, expected", [(8, (1, [0, 5, 7])), (0, None)])
+async def test_prefill_masks_the_stops_for_the_first_token(min_tokens, expected):
+    engine = SimpleNamespace(async_generate=AsyncMock(side_effect=_Reached))
+    request = _stop_token_request([0], hidden=[5, 1_000_000_000])
+    request["stop_conditions"]["min_tokens"] = min_tokens
+    request["eos_token_ids"] = [7, MAX_TOKEN_ID + 1]
+
+    with pytest.raises(_Reached):
+        await anext(_prefill_handler(engine).generate(request, _context()))
+
+    sampling_params = engine.async_generate.await_args.kwargs["sampling_params"]
+    assert sampling_params["max_new_tokens"] == 1
+    if expected is None:
+        assert "min_new_tokens" not in sampling_params
+        assert "stop_token_ids" not in sampling_params
+    else:
+        assert sampling_params["min_new_tokens"] == expected[0]
+        assert sorted(sampling_params["stop_token_ids"]) == expected[1]
 
 
 @pytest.mark.asyncio

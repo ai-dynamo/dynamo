@@ -363,6 +363,7 @@ def _new_decode_handler(
     )
     handler._first_token_source = None
     handler._default_sampling_params = {}
+    handler._max_input_token_id = None
 
     @asynccontextmanager
     async def no_cancellation_monitor(*args, **kwargs):
@@ -1845,10 +1846,11 @@ def test_guided_decoding_params_are_accepted_by_sglang(guided_decoding):
     SamplingParams(**sampling_params)
 
 
-def test_build_sampling_params_holds_tokenizer_free_engine_open_for_min_tokens():
+@pytest.mark.parametrize("skip_tokenizer_init", [True, False])
+def test_build_sampling_params_forwards_min_tokens_with_the_stops(skip_tokenizer_init):
     handler = _new_decode_handler(
         use_sglang_tokenizer=False,
-        skip_tokenizer_init=True,
+        skip_tokenizer_init=skip_tokenizer_init,
     )
 
     sampling_params = handler._build_sampling_params(
@@ -1863,37 +1865,81 @@ def test_build_sampling_params_holds_tokenizer_free_engine_open_for_min_tokens()
         }
     )
 
-    assert "min_new_tokens" not in sampling_params
-    assert "stop_token_ids" not in sampling_params
-    assert sampling_params["ignore_eos"] is True
-    assert sampling_params["max_new_tokens"] == 64
-
-    from sglang.srt.sampling.sampling_params import SamplingParams
-
-    SamplingParams(**sampling_params).normalize(tokenizer=None)
-
-
-def test_build_sampling_params_forwards_min_tokens_when_engine_has_tokenizer():
-    handler = _new_decode_handler(
-        use_sglang_tokenizer=False,
-        skip_tokenizer_init=False,
-    )
-
-    sampling_params = handler._build_sampling_params(
-        {
-            "sampling_options": {},
-            "stop_conditions": {
-                "max_tokens": 64,
-                "min_tokens": 8,
-                "stop_token_ids": [7],
-            },
-        }
-    )
-
     assert sampling_params["min_new_tokens"] == 8
-    assert sampling_params["stop_token_ids"] == [7]
+    assert sorted(sampling_params["stop_token_ids"]) == [7, 151643]
     assert "ignore_eos" not in sampling_params
     assert sampling_params["max_new_tokens"] == 64
+
+
+@pytest.mark.parametrize("ignore_eos, expected", [(False, [7, 248046]), (True, [7])])
+def test_build_sampling_params_stops_on_frontend_eos_ids(ignore_eos, expected):
+    handler = _new_decode_handler(use_sglang_tokenizer=False, skip_tokenizer_init=True)
+    request = {
+        "sampling_options": {},
+        "stop_conditions": {"stop_token_ids": [7], "ignore_eos": ignore_eos},
+        "eos_token_ids": [248046],
+    }
+
+    sampling_params = handler._build_sampling_params(request)
+
+    assert sorted(sampling_params["stop_token_ids"]) == expected
+    assert _user_stop_token_ids(request) == {7}
+
+
+def test_tokenizer_free_sglang_masks_stops_until_min_tokens(monkeypatch):
+    import torch
+    from sglang.srt.sampling import sampling_params as sglang_params
+    from sglang.srt.sampling.penaltylib.min_new_tokens import (
+        BatchedMinNewTokensPenalizer,
+    )
+
+    from dynamo.sglang._compat import allow_min_new_tokens_without_tokenizer
+
+    # Registers both for restore after the test.
+    for owner, name in (
+        (sglang_params, "raise_if_tokenizer_required"),
+        (BatchedMinNewTokensPenalizer, "_prepare"),
+    ):
+        monkeypatch.setattr(owner, name, getattr(owner, name))
+    allow_min_new_tokens_without_tokenizer()
+    allow_min_new_tokens_without_tokenizer()
+
+    def request(tokenizer=None, **params):
+        params = sglang_params.SamplingParams(**params)
+        params.normalize(tokenizer)
+        return SimpleNamespace(
+            sampling_params=params, eos_token_ids={2}, tokenizer=tokenizer
+        )
+
+    tokenizer = SimpleNamespace(eos_token_id=3, additional_stop_token_ids=None)
+    reqs = [
+        request(min_new_tokens=2, stop_token_ids=[5]),
+        request(),
+        request(tokenizer, min_new_tokens=1),
+    ]
+
+    class Orchestrator:  # SGLang keeps a weak reference to it
+        vocab_size = 8
+        device = torch.device("cpu")
+
+        def reqs(self):
+            return reqs
+
+    orchestrator = Orchestrator()
+    penalizer = BatchedMinNewTokensPenalizer(orchestrator)
+    penalizer.prepare()
+
+    masked = []
+    for _ in range(3):
+        logits = torch.zeros(3, 8)
+        penalizer.apply(logits)
+        masked.append([torch.nonzero(row.isinf()).flatten().tolist() for row in logits])
+        penalizer.cumulate_output_tokens(torch.zeros(3, dtype=torch.long))
+
+    assert masked == [[[2, 5], [], [2, 3]], [[2, 5], [], []], [[], [], []]]
+    assert [req.tokenizer for req in reqs] == [None, None, tokenizer]
+    with pytest.raises(ValueError, match="stop"):
+        request(stop=["x"])
 
 
 def test_build_sampling_params_maps_min_tokens_for_sglang_tokenizer_requests():

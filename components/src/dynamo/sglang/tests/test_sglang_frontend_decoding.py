@@ -446,6 +446,7 @@ def _new_decode_handler(*, enable_frontend_decoding: bool):
         dynamo_args=SimpleNamespace(enable_rl=False),
     )
     handler._default_sampling_params = {}
+    handler._max_input_token_id = None
     handler._routed_experts_kwargs = {}
     handler._enable_frontend_decoding = enable_frontend_decoding
     handler._first_token_source = None

@@ -61,7 +61,15 @@ pub(crate) fn build_generate_request(
         .map(|&token| i64::from(token))
         .collect();
     let (max_new_tokens, min_new_tokens) = if mode.is_prefill() {
-        (Some(1), None)
+        // Prefill samples the first output token, so a positive minimum must
+        // mask the stops there too.
+        (
+            Some(1),
+            request
+                .stop_conditions
+                .min_tokens
+                .map(|min| i64::from(min.min(1))),
+        )
     } else {
         (
             request.stop_conditions.max_tokens.map(i64::from),

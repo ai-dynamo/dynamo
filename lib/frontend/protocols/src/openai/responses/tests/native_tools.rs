@@ -356,6 +356,27 @@ fn python_adapter_preserves_native_catalog_and_engine_identities() {
 }
 
 #[test]
+fn python_adapter_keeps_named_passthrough_fields_only() {
+    let mut response: NvCreateResponse = serde_json::from_value(json!({
+        "model":"test-model", "input":"hi", "stop_token_ids":[7, 8],
+        "allowed_token_ids":[1, 7], "cache_salt":"tenant"
+    }))
+    .unwrap();
+    // DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS keeps unknown fields in the map.
+    response
+        .unsupported_fields
+        .insert("best_of".into(), json!(2));
+    let chat: NvCreateChatCompletionRequest = response.try_into().unwrap();
+    let python = chat
+        .python_chat_processor_request_json(Default::default())
+        .unwrap();
+    assert_eq!(python["stop_token_ids"], json!([7, 8]));
+    assert_eq!(python["allowed_token_ids"], json!([1, 7]));
+    assert_eq!(python["cache_salt"], "tenant");
+    assert!(python.get("best_of").is_none());
+}
+
+#[test]
 fn python_adapter_merges_split_tool_results_for_kimi_k3_alias() {
     let response: NvCreateResponse = serde_json::from_value(json!({
         "model":"team/Kimi--K3",

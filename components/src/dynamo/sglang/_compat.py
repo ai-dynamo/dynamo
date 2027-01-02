@@ -954,3 +954,50 @@ def default_kv_view_follows_target_swa_ids() -> None:
         return
     if not hasattr(KVLayoutView, "follows_target_swa_ids"):
         KVLayoutView.follows_target_swa_ids = False
+
+
+class _NoTokenizer:
+    """The stop IDs of a request without a tokenizer: none besides its own."""
+
+    eos_token_id = None
+    additional_stop_token_ids = None
+
+
+def allow_min_new_tokens_without_tokenizer() -> None:
+    """Let a tokenizer-free SGLang 1.0.0 apply ``min_new_tokens``.
+
+    SGLang rejects it with ``--skip-tokenizer-init`` because its penalizer reads
+    the EOS ID from the tokenizer. The penalizer also takes the request's stop
+    IDs and the model config's EOS IDs, which are the ones that end a
+    tokenizer-free request. Must run in the worker process, which validates the
+    request, and in each scheduler process, which applies the penalty.
+    Remove once Dynamo pins an SGLang release that accepts it.
+    """
+    from sglang.srt.sampling import sampling_params
+    from sglang.srt.sampling.penaltylib.min_new_tokens import (
+        BatchedMinNewTokensPenalizer,
+    )
+
+    check = sampling_params.raise_if_tokenizer_required
+    if getattr(check, "_dynamo_patched", False):
+        return
+    prepare = BatchedMinNewTokensPenalizer._prepare
+
+    def check_stop_strings_only(
+        tokenizer, stop_strs, stop_regex_strs, min_new_tokens=0
+    ):
+        check(tokenizer, stop_strs, stop_regex_strs)
+
+    def prepare_without_tokenizer(self):
+        reqs = [req for req in self.orchestrator.reqs() if req.tokenizer is None]
+        for req in reqs:
+            req.tokenizer = _NoTokenizer
+        try:
+            prepare(self)
+        finally:
+            for req in reqs:
+                req.tokenizer = None
+
+    check_stop_strings_only._dynamo_patched = True
+    sampling_params.raise_if_tokenizer_required = check_stop_strings_only
+    BatchedMinNewTokensPenalizer._prepare = prepare_without_tokenizer

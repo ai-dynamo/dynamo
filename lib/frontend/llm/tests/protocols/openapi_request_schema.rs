@@ -143,3 +143,37 @@ fn chat_only_fields_are_exported_without_advertising_them_for_completions() {
     assert!(shared["properties"].get("add_generation_prompt").is_none());
     assert!(shared["properties"].get("continue_final_message").is_none());
 }
+
+#[test]
+fn prompt_logprobs_is_exported_only_where_it_is_accepted() {
+    use dynamo_llm::http::service::{
+        OpenApiRouteKind, RouteDoc, openapi_docs::generate_openapi_spec,
+    };
+    /// Whether the request body schema, with its composed parts, declares `field`.
+    fn declares(spec: &serde_json::Value, schema: &serde_json::Value, field: &str) -> bool {
+        if let Some(target) = schema["$ref"].as_str() {
+            let target = spec.pointer(target.trim_start_matches('#')).unwrap();
+            return declares(spec, target, field);
+        }
+        schema["properties"].get(field).is_some()
+            || schema["allOf"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| declares(spec, part, field)))
+    }
+    for (path, kind, accepted) in [
+        (
+            "/v1/chat/completions",
+            OpenApiRouteKind::ChatCompletions,
+            true,
+        ),
+        ("/v1/completions", OpenApiRouteKind::Completions, true),
+        ("/v1/responses", OpenApiRouteKind::Responses, false),
+    ] {
+        let routes = [RouteDoc::new(axum::http::Method::POST, path).with_openapi_kind(kind)];
+        let spec = generate_openapi_spec(&routes).unwrap();
+        let body =
+            &spec["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"];
+        assert!(declares(&spec, body, "top_k"), "{path}");
+        assert_eq!(declares(&spec, body, "prompt_logprobs"), accepted, "{path}");
+    }
+}

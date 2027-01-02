@@ -1443,6 +1443,16 @@ worker responses as Server-Sent Events (SSE).
 with HTTP 400 before dispatching generation. Send each field once, including
 fields inside nested objects.
 
+`/v1/responses` also accepts the sampling extensions of `/v1/chat/completions`
+(`top_k`, `min_p`, `repetition_penalty`, `presence_penalty`,
+`frequency_penalty`, `logit_bias`, `seed`) and its named passthrough fields,
+with the same validation. `client_metadata`, `conversation_params`,
+`prompt_cache_options`, and `user` are accepted without an effect on generation.
+It returns `400` for any other unknown, non-null top-level field unless
+`DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS` is set. `prompt_logprobs` is not
+supported, and a JSON `text.format` cannot be combined with `guided_json`,
+`guided_regex`, `guided_choice`, or `guided_grammar`.
+
 For text-only conversations served by the Rust chat processor, set
 `truncation: "auto"` to allow Dynamo to drop older turns when the rendered
 prompt and the requested `max_output_tokens` exceed the model's token budget.
@@ -1656,9 +1666,9 @@ are disabled by default unless their entry says otherwise. Truthy values are `1`
 or `on`, case-insensitive.
 
 <ParamField path="DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS" type="boolean" default="false">
-  When truthy, `/v1/chat/completions` and `/v1/completions` ignore and drop unknown top-level
-  request fields instead of rejecting the request. This does not forward arbitrary fields to a
-  backend. Named passthrough fields remain subject to their normal validation and handling.
+  When truthy, `/v1/chat/completions`, `/v1/completions`, and `/v1/responses` ignore and drop
+  unknown top-level request fields instead of rejecting the request. This does not forward arbitrary
+  fields to a backend. Named passthrough fields remain subject to their normal validation and handling.
 </ParamField>
 
 <ParamField path="DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION" type="boolean" default="false">

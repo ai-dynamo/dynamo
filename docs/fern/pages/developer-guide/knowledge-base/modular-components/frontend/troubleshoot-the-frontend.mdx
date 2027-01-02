@@ -60,7 +60,7 @@ In a disaggregated deployment, start the missing prefill or decode workers. Whil
 {"message":"Validation: Unsupported parameter(s): `foo`","type":"Bad Request","code":400}
 ```
 
-The request has a top-level field the frontend does not accept. Remove it, or start the frontend with `DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS=1` to drop unknown fields on `/v1/chat/completions` and `/v1/completions`. Dynamo-specific fields go under `nvext`; see [NVIDIA Request Extensions](../../../additional-resources/nvidia-request-extensions-nvext.md). Other `Validation:` messages name the field and the limit, for example `Max tokens must not exceed 1048576`.
+The request has a top-level field the frontend does not accept. Remove it, or start the frontend with `DYN_IGNORE_OPENAI_FE_UNSUPPORTED_FIELDS=1` to drop unknown fields on `/v1/chat/completions`, `/v1/completions`, and `/v1/responses`. Dynamo-specific fields go under `nvext`; see [NVIDIA Request Extensions](../../../additional-resources/nvidia-request-extensions-nvext.md). Other `Validation:` messages name the field and the limit, for example `Max tokens must not exceed 1048576`.
 
 </Accordion>
 <Accordion title="400: Failed to deserialize the JSON body">
