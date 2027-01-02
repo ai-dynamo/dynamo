@@ -4,6 +4,7 @@
 """Transfers exercise actual target/observation skew, including uncertain writes."""
 
 import asyncio
+import logging
 import os
 import signal
 from dataclasses import replace
@@ -16,6 +17,7 @@ from dynamo.global_planner.allocation_policy import AllocationPolicy
 from dynamo.global_planner.config import GlobalPlannerConfig
 from dynamo.global_planner.managed_capacity import (
     ManagedCapacityError,
+    ManagedCapacityReadError,
     ManagedPoolSnapshot,
 )
 from dynamo.global_planner.managed_config import ManagedAllocationConfig
@@ -211,6 +213,159 @@ def test_duplicates_do_not_restore_old_demand(controller):
     assert controller.request_ids["batch"] == "second"
     with pytest.raises(ValueError, match="different demand"):
         controller.submit("batch", 2, "first")
+
+
+@pytest.mark.asyncio
+async def test_read_outage_hides_counts_and_warns_once_per_outage(
+    controller, capacity, caplog
+):
+    await controller.reconcile_once()
+    for episode in (1, 2):
+        capacity.error = ManagedCapacityReadError("504 Gateway Timeout")
+        await controller.reconcile_once()
+        await controller.reconcile_once()
+        assert controller.phase == "ready"
+        assert "waiting for Kubernetes reads" in controller.reason
+        assert "504" in controller.reason
+        warnings = [
+            record
+            for record in caplog.records
+            if record.name == ManagedAllocationController.__module__
+            and record.levelno == logging.WARNING
+        ]
+        assert len(warnings) == episode
+        assert "waiting for Kubernetes reads" in warnings[-1].getMessage()
+        for pool_id in controller.pools:
+            response = controller.status(pool_id)
+            assert response.status == ScaleStatus.SCALING
+            assert response.current_replicas == {}
+            status = response.allocation
+            assert status.reason == controller.reason
+            assert status.granted_replicas == 2
+            assert status.observed_replicas is None
+            assert status.ready_replicas is None
+            assert status.terminating_replicas is None
+
+        capacity.error = None
+        await controller.reconcile_once()
+        assert controller.reason == "allocation settled"
+        assert controller.status("batch").status == ScaleStatus.SUCCESS
+    assert capacity.writes == []
+    assert len(capacity.fences) == 1
+
+
+@pytest.mark.asyncio
+async def test_read_outage_does_not_restart_startup_settlement(policy, capacity):
+    now = 0.0
+    controller = ManagedAllocationController(
+        policy, capacity, clock=lambda: now, operation_timeout_seconds=10
+    )
+    now = 8.0
+    capacity.error = ManagedCapacityReadError("timeout")
+    await controller.reconcile_once()
+    assert controller.phase == "recovering"
+    assert controller.status("batch").status == ScaleStatus.SCALING
+
+    now = 9.0
+    capacity.error = None
+    capacity.snapshots["batch"] = replace(capacity.snapshots["batch"], settled=False)
+    await controller.reconcile_once()
+    assert "waiting for a fenced" in controller.reason
+    now = 11.0
+    await controller.reconcile_once()
+    assert controller.phase == "recovery_required"
+    assert "startup settlement timed out" in controller.reason
+    assert len(capacity.fences) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["acquire", "scale"])
+async def test_only_observe_can_defer_a_poll(
+    controller, capacity, monkeypatch, operation
+):
+    async def fail(*args, **kwargs):
+        raise ManagedCapacityReadError("timeout")
+
+    monkeypatch.setattr(capacity, operation, fail)
+    controller.submit("interactive", 3, "i1")
+    await controller.reconcile_once()
+    assert controller.phase == "recovery_required"
+
+
+@pytest.mark.asyncio
+async def test_read_outage_preserves_donor_charge_until_observed_release(
+    controller, capacity
+):
+    controller.submit("interactive", 3, "i1")
+    await controller.reconcile_once()
+    transfer = controller.active
+    capacity.error = ManagedCapacityReadError("connection reset")
+    await controller.reconcile_once()
+    assert controller.active is transfer
+    assert controller.status("batch").allocation.phase == "waiting_release"
+    assert controller.granted == {"interactive": 3, "batch": 1}
+    assert capacity.writes == [("batch", 1)]
+
+    capacity.error = None
+    await controller.reconcile_once()
+    assert capacity.writes == [("batch", 1)]
+    capacity.settle("batch")
+    await controller.reconcile_once()
+    assert capacity.writes == [("batch", 1), ("interactive", 3)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reads_recover", [True, False])
+async def test_read_outage_does_not_extend_transfer_timeout(
+    policy, capacity, reads_recover
+):
+    now = 0.0
+    controller = ManagedAllocationController(
+        policy, capacity, clock=lambda: now, operation_timeout_seconds=10
+    )
+    controller.submit("interactive", 3, "i1")
+    await controller.reconcile_once()
+    now = 8.0
+    capacity.error = ManagedCapacityReadError("timeout")
+    await controller.reconcile_once()
+    assert controller.phase == "ready"
+    capacity.settle("batch")
+    if reads_recover:
+        capacity.error = None
+    now = 11.0
+    await controller.reconcile_once()
+    assert controller.phase == "recovery_required"
+    assert "transfer settlement timed out" in controller.reason
+    assert controller.granted["interactive"] == 3
+    assert capacity.writes == [("batch", 1)]
+
+
+@pytest.mark.asyncio
+async def test_only_consecutive_read_failures_time_out(policy, capacity):
+    now = 0.0
+    controller = ManagedAllocationController(
+        policy, capacity, clock=lambda: now, operation_timeout_seconds=10
+    )
+    await controller.reconcile_once()
+    now = 100.0
+    capacity.error = ManagedCapacityReadError("timeout")
+    await controller.reconcile_once()
+    now = 109.0
+    capacity.error = None
+    await controller.reconcile_once()
+    now = 112.0
+    capacity.error = ManagedCapacityReadError("connection refused")
+    controller.submit("interactive", 3, "i1")
+    await controller.reconcile_once()
+    assert controller.phase == "ready" and controller.active is None
+    now = 123.0
+    await controller.reconcile_once()
+    assert controller.phase == "recovery_required"
+    assert "connection refused" in controller.reason
+    capacity.error = None
+    await controller.reconcile_once()
+    assert controller.granted == {"interactive": 2, "batch": 2}
+    assert capacity.writes == []
 
 
 @pytest.mark.asyncio

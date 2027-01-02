@@ -416,7 +416,7 @@ readiness from Kubernetes.
 
 | `status` | Meaning |
 | --- | --- |
-| `scaling` | Demand accepted; a transfer is pending or in progress |
+| `scaling` | A transfer is pending or in progress, or Kubernetes reads are unavailable |
 | `success` | The pool's allocation is settled |
 | `error` + phase `recovery_required` | Mutations stopped; manual recovery needed |
 
@@ -424,8 +424,16 @@ Requests must carry a `request_id` (older Local Planners are rejected). The last
 256 IDs per pool are deduplicated; the bundled connector never re-sends a request
 it has sent.
 
-Unknown observations, target, identity or shape drift, uncertain writes and
-settlement timeouts freeze mutations while keeping reservations. To recover:
+On a connection error, timeout, HTTP 429 or HTTP 5xx during observation, the
+controller waits for the next poll without planning or writing. Pools report
+`scaling` with unknown counts. Settlement deadlines keep running.
+
+The controller freezes mutations and keeps reservations if reads keep failing
+for `operation_timeout_seconds`. Other read failures, invalid or incomplete
+observations, target, identity or shape drift, failed writer claims or scale
+operations, and settlement timeouts still freeze mutations immediately.
+
+To recover:
 
 1. Stop the controller and make sure no old instance remains.
 2. Repair every enrolled DGD, adapter and Pod until all pools are settled within

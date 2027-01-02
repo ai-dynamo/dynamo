@@ -29,6 +29,7 @@ from dynamo.global_planner.allocation_policy import AllocationPolicy
 from dynamo.global_planner.managed_capacity import (
     ManagedCapacity,
     ManagedCapacityError,
+    ManagedCapacityReadError,
     ManagedPoolSnapshot,
 )
 from dynamo.planner.connectors.protocol import (
@@ -98,6 +99,8 @@ class ManagedAllocationController:
         self._identities: dict[str, str] = {}
         self._acquired = False
         self._started = clock()
+        # First failed poll and the controller reason to restore on recovery.
+        self._read_outage: tuple[float, str] | None = None
         self._running = False
 
     # -- Request handling (never awaits capacity) ---------------------------
@@ -162,7 +165,9 @@ class ManagedAllocationController:
             return self.phase, self.reason
         reason = self.reasons.get(pool_id, "settled; awaiting demand")
         if self.active is not None and self.active.involves(pool_id):
-            return self.active.phase, reason
+            return self.active.phase, self.reason if self._read_outage else reason
+        if self._read_outage is not None:
+            return AllocationPhase.PENDING, self.reason
         desired = self.desired.get(pool_id)
         if (
             desired is not None
@@ -192,7 +197,14 @@ class ManagedAllocationController:
             if not self._acquired:
                 await self.capacity.acquire(self.controller_id)
                 self._acquired = True
-            snapshots = await self.capacity.observe()
+            try:
+                snapshots = await self.capacity.observe()
+            except ManagedCapacityReadError as exc:
+                self._wait_for_reads(exc)
+                return
+            if self._read_outage is not None:
+                _, self.reason = self._read_outage
+                self._read_outage = None
             self._validate_snapshot(snapshots)
             self.observed = snapshots
             if self.phase == AllocationPhase.RECOVERING:
@@ -208,6 +220,18 @@ class ManagedAllocationController:
                 await self._advance(snapshots)
         except (ManagedCapacityError, TimeoutError) as exc:
             self._freeze(str(exc))
+
+    def _wait_for_reads(self, exc: ManagedCapacityReadError) -> None:
+        self.observed = {}
+        now = self.clock()
+        if self._read_outage is None:
+            self._read_outage = (now, self.reason)
+            logger.warning("Managed allocation waiting for Kubernetes reads: %s", exc)
+        self.reason = f"waiting for Kubernetes reads: {exc}"
+        started, _ = self._read_outage
+        if now - started >= self.operation_timeout_seconds:
+            raise ManagedCapacityError(f"Kubernetes reads timed out: {exc}") from exc
+        self._check_settlement_timeout()
 
     def _freeze(self, reason: str) -> None:
         self.phase = AllocationPhase.RECOVERY_REQUIRED
@@ -261,8 +285,7 @@ class ManagedAllocationController:
     def _recover(self, snapshots: Mapping[str, ManagedPoolSnapshot]) -> None:
         """Adopt a settled, in-bounds allocation as the baseline, or wait."""
         if not _all_settled(snapshots):
-            if self.clock() - self._started >= self.operation_timeout_seconds:
-                raise ManagedCapacityError("startup settlement timed out")
+            self._check_settlement_timeout()
             return
         targets = {p: s.target_replicas for p, s in snapshots.items()}
         if any(
@@ -326,14 +349,21 @@ class ManagedAllocationController:
             self.granted = dict(decision.plan.target_replicas)
             return
 
+    def _check_settlement_timeout(self) -> None:
+        if self.active is not None:
+            if self.clock() - self.active.started >= self.operation_timeout_seconds:
+                raise ManagedCapacityError(
+                    "transfer settlement timed out; reservations retained"
+                )
+        elif self.phase == AllocationPhase.RECOVERING:
+            if self.clock() - self._started >= self.operation_timeout_seconds:
+                raise ManagedCapacityError("startup settlement timed out")
+
     async def _advance(self, snapshots: Mapping[str, ManagedPoolSnapshot]) -> None:
         """Move the active transfer forward by at most one phase."""
         transfer = self.active
         assert transfer is not None
-        if self.clock() - transfer.started >= self.operation_timeout_seconds:
-            raise ManagedCapacityError(
-                "transfer settlement timed out; reservations retained"
-            )
+        self._check_settlement_timeout()
         if transfer.phase == AllocationPhase.REDUCING:
             for pool_id, before in transfer.before.items():
                 if self.granted[pool_id] < before:

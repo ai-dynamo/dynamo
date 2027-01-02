@@ -19,11 +19,12 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from http.client import HTTPException
+from socket import gaierror
 from typing import TypeVar
 
 from kubernetes import client
 from kubernetes.config.config_exception import ConfigException
-from urllib3.exceptions import HTTPError
+from urllib3 import exceptions as urllib3_errors
 
 from dynamo.global_planner.allocation_policy import (
     AllocationPolicy,
@@ -31,6 +32,7 @@ from dynamo.global_planner.allocation_policy import (
 )
 from dynamo.global_planner.managed_capacity import (
     ManagedCapacityError,
+    ManagedCapacityReadError,
     ManagedPoolSnapshot,
 )
 from dynamo.planner.connectors.clients.kubernetes_api import (
@@ -55,6 +57,31 @@ _PROVIDER = "nvidia.com/workload-provider"
 _GPU_RESOURCE = "nvidia.com/gpu"
 _IDLE_PHASES = (None, "", "Completed")
 _Result = TypeVar("_Result")
+
+
+def _retryable_read_error(exc: Exception) -> bool:
+    if isinstance(exc, client.ApiException):
+        # The Kubernetes client wraps a direct urllib3 TLS failure as status 0.
+        if exc.status == 0:
+            return isinstance(exc.__context__, urllib3_errors.SSLError)
+        return exc.status == 429 or (
+            isinstance(exc.status, int) and 500 <= exc.status < 600
+        )
+    error = exc.reason if isinstance(exc, urllib3_errors.MaxRetryError) else exc
+    if isinstance(error, urllib3_errors.ProtocolError):
+        # Both a dropped connection and a truncated response can exhaust retries.
+        return any(isinstance(arg, OSError) for arg in error.args)
+    return isinstance(
+        error,
+        (
+            ConnectionError,
+            TimeoutError,
+            gaierror,
+            urllib3_errors.TimeoutError,
+            urllib3_errors.SSLError,
+            urllib3_errors.ProxyError,
+        ),
+    )
 
 
 def _integer(value: object, label: str) -> int:
@@ -149,7 +176,7 @@ class ManagedKubernetesCapacity:
 
     async def observe(self) -> dict[str, ManagedPoolSnapshot]:
         async with self._lock:
-            return await self._run(self._observe)
+            return await self._run(self._observe, read_only=True)
 
     async def scale(
         self,
@@ -166,7 +193,9 @@ class ManagedKubernetesCapacity:
                 self._scale, pool_id, replicas, expected_identity, expected_target
             )
 
-    async def _run(self, operation: Callable[..., _Result], *args: object) -> _Result:
+    async def _run(
+        self, operation: Callable[..., _Result], *args: object, read_only: bool = False
+    ) -> _Result:
         task = asyncio.create_task(asyncio.to_thread(operation, *args))
         try:
             return await asyncio.shield(task)
@@ -179,13 +208,20 @@ class ManagedKubernetesCapacity:
         except (
             client.ApiException,
             ConfigException,
-            HTTPError,
+            urllib3_errors.HTTPError,
             HTTPException,
             OSError,
             KeyError,
             TypeError,
             ValueError,
         ) as exc:
+            if read_only and _retryable_read_error(exc):
+                detail = (
+                    f"HTTP {exc.status} {exc.reason or ''}".rstrip()
+                    if isinstance(exc, client.ApiException)
+                    else str(exc) or type(exc).__name__
+                )
+                raise ManagedCapacityReadError(detail) from exc
             raise ManagedCapacityError(
                 f"Kubernetes capacity is uncertain: {exc}"
             ) from exc
