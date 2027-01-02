@@ -98,10 +98,10 @@ class TranscriptionWorkerHandler:
     def cleanup(self) -> None:
         """Release handler-owned resources.
 
-        The worker factory and runtime own the AsyncLLM lifecycle. The engine
-        monitor cancels its background tasks when this handler is released.
+        Stop engine monitoring explicitly. The worker factory and runtime own
+        the AsyncLLM lifecycle.
         """
-        return None
+        self.engine_monitor.stop()
 
     @staticmethod
     def _decode_audio(request: dict[str, Any]) -> bytes:
