@@ -198,6 +198,14 @@ dynamo:
       engineMetrics: true
       # -- Path scraped on the engine-http port.
       engineMetricsPath: /metrics
+      # -- Metric relabelings for frontends
+      frontendRelabelings: []
+      # -- Metric relabelings for workers
+      workerRelabelings: []
+      # -- Metric relabelings for planners
+      plannerRelabelings: []
+      # -- Metric relabelings for routers
+      routerRelabelings: []
 
   mpiRun:
     secretName: "mpi-run-ssh-secret"
