@@ -102,14 +102,14 @@ func (w workloadRequests) matches(pcs *grovev1alpha1.PodCliqueSet, group *grovev
 
 // A changed model can still have an owned sibling at the same ordinal.
 // It participates in cleanup but cannot supply a deadline or a receipt.
-func (w workloadRequests) observed(requests map[string]*lpxv1alpha1.LPUPipelineRequest) []*lpxv1alpha1.LPUPipelineRequest {
+func (w workloadRequests) observed(requests map[string]*lpxv1alpha1.LPUPipelineRequest, live int32) []*lpxv1alpha1.LPUPipelineRequest {
 	observed := slices.Collect(maps.Values(w.retained))
 	for _, desired := range w.missing {
 		current := requests[desired.Name]
 		if current == nil || !current.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if ref := current.Spec.MaterializationTarget.PodCliqueScalingGroupRef; ref != nil && *ref == *desired.Spec.MaterializationTarget.PodCliqueScalingGroupRef {
+		if ref := current.Spec.MaterializationTarget.PodCliqueScalingGroupRef; ref != nil && ref.ReplicaIndex < int64(live) && *ref == *desired.Spec.MaterializationTarget.PodCliqueScalingGroupRef {
 			observed = append(observed, current)
 		}
 	}

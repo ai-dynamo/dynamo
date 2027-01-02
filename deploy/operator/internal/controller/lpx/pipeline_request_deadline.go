@@ -6,6 +6,7 @@
 package lpx
 
 import (
+	"cmp"
 	"context"
 	"maps"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 )
 
@@ -130,6 +132,14 @@ func (r *graphReconciler) reconcileSchedulingFailure(
 ) (ctrl.Result, error) {
 	// Persist evidence covering every expired cycle before deleting any expired request.
 	if len(expired) > 0 && !schedulingFailureCoversPipelineRequests(deployment, expired) {
+		starts := make(map[string]metav1.Time)
+		for _, request := range expired {
+			key := schedulingModel(request)
+			if start := pipelineRequestSchedulingStartedAt(request); start.After(starts[key].Time) {
+				starts[key] = metav1.NewTime(start)
+			}
+		}
+		deployment.Status.FailedSchedulingStarts = starts
 		setSchedulingFailedCondition(deployment, true)
 		return ctrl.Result{RequeueAfter: time.Nanosecond}, nil
 	}
@@ -147,7 +157,7 @@ func (r *graphReconciler) reconcileSchedulingFailure(
 		if scalingBlocked && explicitReplicas[name] != nil {
 			continue
 		}
-		if err := r.reconcileExpiredPipelineRequests(ctx, pcsgs[name], intent[name].observed(requests), expiredByGroup[name], explicitReplicas[name] != nil); err != nil {
+		if err := r.reconcileExpiredPipelineRequests(ctx, pcsgs[name], intent[name].observed(requests, pcsgs[name].Spec.Replicas), expiredByGroup[name], explicitReplicas[name] != nil); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -220,5 +230,10 @@ func expiredPipelineRequestSuffix(
 			siblings = append(siblings, request)
 		}
 	}
-	return min(replicas, int32(first)), append(siblings, expired...)
+	// A failed delete must leave a contiguous live suffix for the next pass.
+	removed := append(siblings, expired...)
+	slices.SortFunc(removed[len(siblings):], func(a, b *lpxv1alpha1.LPUPipelineRequest) int {
+		return cmp.Compare(a.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex, b.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex)
+	})
+	return min(replicas, int32(first)), removed
 }

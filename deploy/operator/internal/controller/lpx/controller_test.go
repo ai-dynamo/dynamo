@@ -924,6 +924,62 @@ func TestLPXSharedWorkloadComponentDeadlines(t *testing.T) {
 	}
 }
 
+func TestLPXDeadlineEditsPreserveOnlyExpiredCycles(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		stagger     time.Duration
+		expireDraft bool
+	}{
+		{name: "retained target"},
+		{name: "new draft deadline", expireDraft: true},
+		{name: "staggered draft", stagger: 10 * time.Second, expireDraft: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			child, dgd, registry := newLPXSpecDecodeTestDGD(t)
+			target := dgd.GetComponentByName("lpx").LPX
+			target.Scheduling = &v1beta1.SchedulingSpec{AttemptDeadlineSeconds: new(int64(30))}
+			r, selected := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
+			objects := lpxMaterializedObjects(t, r, child, dgd, selected)
+			createLPXTestObjects(t, ctx, r.Client, objects...)
+			publishSelectedLPXForTest(t, ctx, r, child, selected)
+			pcs := findLPXTestPodCliqueSet(t, objects)
+			started := time.Now().Add(-90 * time.Second)
+			for i, desired := range selected.requests {
+				req := getTestPipelineRequest(t, ctx, r, child.Namespace, desired.Name)
+				start := started
+				if i < 2 {
+					start = start.Add(tc.stagger)
+				}
+				req.Status = newTestPipelineRequest(child, pcs, req.Name, start, lpxv1alpha1.RequestPhasePending).Status
+				require.NoError(t, r.Update(ctx, req))
+			}
+			reconcileAndReload(t, r, child)
+			original := meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition).DeepCopy()
+			require.NotNil(t, original)
+			target.Scheduling.AttemptDeadlineSeconds = new(int64(300))
+			updateTestDGD(t, r, child, dgd)
+			reconcileAndReload(t, r, child)
+			require.Equal(t, original, meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition))
+			target.Scheduling.AttemptDeadlineSeconds = new(int64(40))
+			if !tc.expireDraft {
+				updateTestDGD(t, r, child, dgd)
+				reconcileAndReload(t, r, child)
+				require.Equal(t, original, meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition))
+				requirePipelineRequestNotFound(t, ctx, r.Client, child.Namespace, selected.requests[2].Name)
+				return
+			}
+			dgd.GetComponentByName("draft").LPX.Scheduling = &v1beta1.SchedulingSpec{AttemptDeadlineSeconds: new(int64(60))}
+			updateTestDGD(t, r, child, dgd)
+			reconcileAndReload(t, r, child)
+			require.True(t, isSchedulingFailedConditionCurrent(child))
+			requests, err := r.getPipelineRequests(ctx, pcs)
+			require.NoError(t, err)
+			require.Len(t, requests, 3)
+		})
+	}
+}
+
 func TestLPXExpiredTargetRetiresReplacedDrafts(t *testing.T) {
 	ctx := t.Context()
 	child, dgd, registry := newLPXSpecDecodeTestDGD(t)
@@ -1217,6 +1273,25 @@ func TestLPXInterruptedScaleIn(t *testing.T) {
 	requests, err = r.getPipelineRequests(ctx, pcs)
 	require.NoError(t, err)
 	require.Len(t, requests, 4)
+
+	t.Log("Obsolete requests above live capacity cannot block the expired suffix")
+	for i := 2; i <= 3; i++ {
+		old := getTestPipelineRequest(t, ctx, r, child.Namespace, selected.requests[i].Name)
+		old.Annotations[lpx.WorkloadDigestAnnotation] = "previous"
+		if i == 2 {
+			old.Status = nil
+		}
+		require.NoError(t, r.Update(ctx, old))
+	}
+	reconcileAndReload(t, r, child)
+	requirePipelineRequestNotFound(t, ctx, r, child.Namespace, selected.requests[2].Name)
+	requirePipelineRequestNotFound(t, ctx, r, child.Namespace, interior.Name)
+	committed := getTestPipelineRequest(t, ctx, r, child.Namespace, tail.Name)
+	require.True(t, committed.DeletionTimestamp.IsZero())
+	committed.Status = nil
+	require.NoError(t, r.Update(ctx, committed))
+	reconcileAndReload(t, r, child)
+	requirePipelineRequestNotFound(t, ctx, r, child.Namespace, tail.Name)
 }
 
 func TestPipelineRequestDeadlineHoleWaitsForSchedulingChange(t *testing.T) {

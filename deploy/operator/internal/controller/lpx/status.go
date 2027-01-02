@@ -179,6 +179,13 @@ func isSchedulingFailedConditionCurrent(deployment *v1alpha1.LPXGraphDeployment)
 		failed.ObservedGeneration >= deployment.Generation
 }
 
+func schedulingModel(request *lpxv1alpha1.LPUPipelineRequest) string {
+	if ref := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef; ref != nil {
+		return ref.Name + "/" + request.Annotations[pipelineRequestModelAnnotation]
+	}
+	return ""
+}
+
 // schedulingFailureCoversPipelineRequests reports whether every expired scheduling cycle
 // predates the recorded failure, even after an input edit. A later cycle needs
 // its own durable failure before cleanup; cleanup must not consume a retry edit.
@@ -195,6 +202,9 @@ func schedulingFailureCoversPipelineRequests(
 	}
 	for _, request := range requests {
 		startedAt := pipelineRequestSchedulingStartedAt(request)
+		if starts := deployment.Status.FailedSchedulingStarts; starts != nil && startedAt.After(starts[schedulingModel(request)].Time) {
+			return false
+		}
 		if startedAt.IsZero() || !startedAt.Before(failed.LastTransitionTime.Time) {
 			return false
 		}
@@ -223,11 +233,17 @@ func setSchedulingFailedCondition(deployment *v1alpha1.LPXGraphDeployment, renew
 
 // acknowledgeSchedulingRetry marks an older failure superseded by a later generation.
 // deployment is non-nil; callers must not use this after observing a current expiry.
-func acknowledgeSchedulingRetry(deployment *v1alpha1.LPXGraphDeployment) {
+func acknowledgeSchedulingRetry(deployment *v1alpha1.LPXGraphDeployment, requests map[string]*lpxv1alpha1.LPUPipelineRequest) {
 	prior := meta.FindStatusCondition(deployment.Status.Conditions, schedulingFailedCondition)
 	if prior == nil || deployment.Generation <= prior.ObservedGeneration {
 		return
 	}
+	for _, request := range requests {
+		if !isPipelineRequestDeadlineExempt(request) && schedulingFailureCoversPipelineRequests(deployment, []*lpxv1alpha1.LPUPipelineRequest{request}) {
+			return
+		}
+	}
+	deployment.Status.FailedSchedulingStarts = nil
 	meta.SetStatusCondition(&deployment.Status.Conditions, metav1.Condition{
 		Type: schedulingFailedCondition, Status: metav1.ConditionFalse,
 		ObservedGeneration: deployment.Generation, Reason: "LPXSchedulingRetryAuthorized",

@@ -366,7 +366,7 @@ func TestClearPreviousSchedulingFailure(t *testing.T) {
 				}}
 			}
 			before := deployment.Status.DeepCopy()
-			acknowledgeSchedulingRetry(deployment)
+			acknowledgeSchedulingRetry(deployment, nil)
 			if !tc.wantCleared {
 				require.Equal(t, *before, deployment.Status)
 				return

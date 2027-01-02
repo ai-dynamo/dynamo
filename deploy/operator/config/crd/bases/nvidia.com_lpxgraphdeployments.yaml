@@ -350,6 +350,15 @@ spec:
                   x-kubernetes-list-map-keys:
                     - type
                   x-kubernetes-list-type: map
+                failedSchedulingStarts:
+                  additionalProperties:
+                    format: date-time
+                    type: string
+                  description: |-
+                    failedSchedulingStarts records the latest expired scheduling start per
+                    scaling group and model at the last SchedulingFailed transition.
+                    A deadline edit must not grant a retry to a model that had not expired.
+                  type: object
                 modelDownload:
                   description: modelDownload reports the last observed progress for remote builds.
                   properties:

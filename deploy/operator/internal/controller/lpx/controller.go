@@ -460,7 +460,7 @@ func (r *graphReconciler) reconcileWorkloads(
 			secondsByModel := pipelineRequestDeadlineSeconds(dgd, workload)
 			expired, next := pipelineRequestDeadlines(selected.retained, secondsByModel, deadlineAt)
 			if explicit != nil && len(expired) > 0 {
-				_, removed := expiredPipelineRequestSuffix(selected.observed(requests), expired, pcsg.Spec.Replicas)
+				_, removed := expiredPipelineRequestSuffix(selected.observed(requests, pcsg.Spec.Replicas), expired, pcsg.Spec.Replicas)
 				scalingRequired = scalingRequired || len(removed) > 0
 			}
 			expiredRequests = append(expiredRequests, expired...)
@@ -529,6 +529,14 @@ func (r *graphReconciler) reconcileWorkloads(
 	}
 
 	// Retire released requests after scale-down, keeping all removed names pending.
+	if len(expiredRequests) > 0 || isSchedulingFailedConditionCurrent(deployment) {
+		for _, missing := range missingRequests {
+			ref := missing.Spec.MaterializationTarget.PodCliqueScalingGroupRef
+			if current := requests[missing.Name]; current != nil && ref.ReplicaIndex >= int64(pcsgs[ref.Name].Spec.Replicas) && current.Spec.MaterializationTarget.PodCliqueScalingGroupRef != nil && *current.Spec.MaterializationTarget.PodCliqueScalingGroupRef == *ref {
+				delete(desiredRequests, missing.Name)
+			}
+		}
+	}
 	removed := pipelineRequestsPendingDeletion(requests, desiredRequests)
 	// Grove can still need a departing ordinal even though its deadline no longer applies.
 	released := slices.DeleteFunc(slices.Clone(removed), func(request *lpxv1alpha1.LPUPipelineRequest) bool {
@@ -559,7 +567,7 @@ func (r *graphReconciler) reconcileWorkloads(
 	}
 
 	if !waiting && len(removed) == 0 && !slices.ContainsFunc(missingRequests, func(request *lpxv1alpha1.LPUPipelineRequest) bool { return requests[request.Name] != nil }) {
-		acknowledgeSchedulingRetry(deployment)
+		acknowledgeSchedulingRetry(deployment, requests)
 	}
 	if len(removed) > 0 {
 		markRetiringRequests(deployment)
