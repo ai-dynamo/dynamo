@@ -250,7 +250,7 @@ impl LLMEngine for LpxEngine {
 
     async fn generate(
         &self,
-        request: PreprocessedRequest,
+        mut request: PreprocessedRequest,
         ctx: GenerateContext,
     ) -> Result<OutputStream, DynamoError> {
         let client = self.connected()?;
@@ -267,6 +267,10 @@ impl LLMEngine for LpxEngine {
                 Ok(proto)
             },
         );
+        let mut state = ResponseState::new(&request, &self.discovered);
+        // The RPC owns the serialized guide. A stop can arrive while we free a
+        // large JSON tree, so sample cancellation after that work.
+        request.sampling_options.guided_decoding = None;
         let (proto_request, rejection, is_cleanup) = match prepared {
             Ok(proto_request) => {
                 if let Some(prefill) = &request.prefill_result
@@ -308,14 +312,12 @@ impl LLMEngine for LpxEngine {
                 }
             }
         };
-        let mut state = ResponseState::new(&request, &self.discovered);
-        // A decode leg must dispatch even after cancellation to release staged
-        // prefill KV. Cancellation known before dispatch uses a one-token cleanup,
+        // A decode leg must dispatch even after cancellation to try to release
+        // staged prefill KV. Cancellation known before dispatch uses a one-token cleanup,
         // and every cleanup dispatch is abandoned after RPC_TIMEOUT.
         // Dropping a hybrid engine's stream only detaches delivery; a request
         // already dispatched runs until its own stopping conditions are met.
         let needs_handoff_dispatch = request.prefill_result.is_some();
-        // The RPC owns the serialized guide. Release the JSON tree before we wait.
         drop(request);
         let stopped_ctx = ctx.inner_arc();
         // Hoisted so the loop below does not rebuild the boxed future per token.
@@ -333,13 +335,15 @@ impl LLMEngine for LpxEngine {
                     %request_id,
                     engine = &*self.discovered.engine_name,
                     timeout = ?client::RPC_TIMEOUT,
-                    "Decode handoff cleanup attempt abandoned after timeout; prefill blocks stay held until their lease expires"
+                    "Decode handoff cleanup timed out; unclaimed prefill blocks remain until lease expiry"
                 );
                 None
             },
             result = client.generate(proto_request, trace_headers()) => Some(result),
         };
-        if let Some(error) = rejection {
+        // A failed cleanup can already have claimed the session. Never turn
+        // cancellation or local rejection into a retryable dispatch error.
+        if is_cleanup {
             if let Some(Err(status)) = &dispatched {
                 tracing::warn!(
                     %request_id,
@@ -349,7 +353,10 @@ impl LLMEngine for LpxEngine {
                 );
             }
             drop(dispatched);
-            return Ok(single(Err(error)));
+            return Ok(single(match rejection {
+                Some(error) => Err(error),
+                None => Ok(cancelled(&state)),
+            }));
         }
         let mut stream = match dispatched {
             None => return Ok(single(Ok(cancelled(&state)))),

@@ -22,9 +22,9 @@ use tonic::{Request, Response, Status};
 use crate::pb;
 
 /// The token every scripted stream starts with.
-const FIRST_TOKEN: u32 = 100;
+pub(super) const FIRST_TOKEN: u32 = 100;
 /// The EOS token a completed stream reports as its stop match.
-const EOS_TOKEN: u32 = 2;
+pub(super) const EOS_TOKEN: u32 = 2;
 
 /// What `Generate` does with a request it has recorded.
 #[derive(Clone, Copy)]
@@ -35,8 +35,12 @@ pub(super) enum Behavior {
     ErrorAfterFirstToken,
     /// Never answers, so the response stream never opens.
     NeverOpens,
-    /// Records the dispatch but fails before opening a stream.
-    Unavailable,
+    /// Rejects a handoff before claiming the session.
+    RefuseHandoff,
+    /// Claims the session but loses the reply before the stream opens.
+    LoseHandoffReply,
+    /// The prefill lease has already expired.
+    ExpiredHandoff,
     /// Opens the stream and never sends a message.
     HangBeforeFirstToken,
 }
@@ -64,6 +68,7 @@ pub(super) struct State {
     pub(super) load_calls: AtomicUsize,
 
     pub(super) requests: Mutex<Vec<pb::GenerateRequest>>,
+    pub(super) claimed_sessions: Mutex<Vec<String>>,
     /// The trace metadata each Generate call carried.
     pub(super) metadata: Mutex<Vec<BTreeMap<String, String>>>,
     pub(super) aborts: Mutex<Vec<String>>,
@@ -87,6 +92,7 @@ impl FakeEngine {
             load: Mutex::new(Load::Unimplemented),
             load_calls: AtomicUsize::new(0),
             requests: Mutex::new(Vec::new()),
+            claimed_sessions: Mutex::new(Vec::new()),
             metadata: Mutex::new(Vec::new()),
             aborts: Mutex::new(Vec::new()),
             dropped: Mutex::new(Vec::new()),
@@ -220,7 +226,20 @@ impl pb::inference_server::Inference for FakeEngine {
         let request = request.into_inner();
         self.0.requests.lock().unwrap().push(request.clone());
         let behavior = *self.0.behavior.lock().unwrap();
-        if let Behavior::Unavailable = behavior {
+        if let Behavior::RefuseHandoff = behavior {
+            return Err(Status::failed_precondition("handoff refused before claim"));
+        }
+        if let Behavior::ExpiredHandoff = behavior {
+            return Err(Status::not_found("prefill lease expired"));
+        }
+        if let Some(session) = request.kv.as_ref().and_then(|kv| kv.session.as_ref()) {
+            self.0
+                .claimed_sessions
+                .lock()
+                .unwrap()
+                .push(session.session_id.clone());
+        }
+        if let Behavior::LoseHandoffReply = behavior {
             return Err(Status::unavailable("ambiguous dispatch"));
         }
         if let Behavior::NeverOpens = behavior {
@@ -261,7 +280,7 @@ impl pb::inference_server::Inference for FakeEngine {
                         }),
                     );
                 }
-                Behavior::NeverOpens | Behavior::Unavailable => unreachable!("Generate never answered"),
+                Behavior::NeverOpens | Behavior::RefuseHandoff | Behavior::ExpiredHandoff | Behavior::LoseHandoffReply => unreachable!("Generate never answered"),
                 Behavior::HangBeforeFirstToken => {
                     std::future::pending::<()>().await;
                 }

@@ -143,14 +143,27 @@ async fn the_bootstrap_rejects_a_served_model_name_the_engine_does_not_report() 
 #[tokio::test]
 async fn an_in_band_error_ends_the_stream() {
     let fake = FakeEngine::new(AGG).with_behavior(Behavior::ErrorAfterFirstToken);
+    *fake.0.model_info.lock().unwrap() =
+        model_with_guide_and_cache_salt(pb::GuidedDecodingMode::StructuralTag);
     let server = FakeServer::start(fake).await;
-    let engine = started(&server, AGG).await;
-    let outputs = collect(&engine, request()).await;
-    let [Ok(token), Err(error)] = outputs.as_slice() else {
-        panic!("one token, then the error, then nothing: {outputs:?}");
-    };
-    assert!(token.finish_reason.is_none());
-    assert_backend(error, BackendError::EngineShutdown);
+    let engine = discover_and_start(&server, AGG).await;
+    for guide in [
+        None,
+        Some(GuidedDecodingOptions {
+            structural_tag: Some(hermes_tag(&ToolChoice::Auto, false, "Rome")),
+            ..Default::default()
+        }),
+    ] {
+        let mut request = request();
+        request.sampling_options.guided_decoding = guide;
+        let outputs = collect(&engine, request).await;
+        let [Ok(token), Err(error)] = outputs.as_slice() else {
+            panic!("one token, then the error, then nothing: {outputs:?}");
+        };
+        assert_eq!(token.token_ids, [fake::FIRST_TOKEN]);
+        assert!(token.finish_reason.is_none());
+        assert_backend(error, BackendError::EngineShutdown);
+    }
 }
 
 #[tokio::test]
@@ -268,7 +281,14 @@ async fn structural_tag_registration_requires_explicit_support() {
                         tokio::time::timeout(Duration::from_secs(5), collect(&engine, request))
                             .await
                             .unwrap();
-                    assert!(outputs[0].as_ref().unwrap().extra_args.is_none());
+                    let [Ok(first), Ok(last)] = outputs.as_slice() else {
+                        panic!("expected one token and a stop, got {outputs:?}");
+                    };
+                    assert_eq!(first.token_ids, [fake::FIRST_TOKEN]);
+                    assert!(first.extra_args.is_none());
+                    assert!(first.finish_reason.is_none());
+                    assert_eq!(last.token_ids, [fake::EOS_TOKEN]);
+                    assert_eq!(last.finish_reason, Some(FinishReason::Stop));
                     let sent = std::mem::take(&mut *server.fake.0.requests.lock().unwrap());
                     assert_eq!(sent.len(), 1);
                     assert_eq!(
@@ -449,7 +469,7 @@ async fn a_guided_decode_preserves_the_session_and_salt_even_on_rejection() {
 }
 
 #[tokio::test]
-async fn split_schema_and_tag_rejections_release_the_original_session_once() {
+async fn split_schema_and_tag_rejections_send_one_cleanup_for_the_original_session() {
     use pb::GuidedDecodingMode::{Choice, JsonSchema, StructuralTag};
     use pb::guided_decoding::Guide;
     for mode in [JsonSchema, StructuralTag] {
@@ -584,9 +604,69 @@ async fn an_oversized_json_request_attempts_cleanup_once_and_returns_the_size_er
     assert_eq!(server.fake.requests().len(), 2);
 }
 
+/// The client sees a failed RPC both before and after the server claims
+/// the session. Neither case permits a second handoff.
+#[tokio::test]
+async fn a_failed_cleanup_preserves_cancellation_or_rejection_without_replay() {
+    for behavior in [
+        Behavior::RefuseHandoff,
+        Behavior::LoseHandoffReply,
+        Behavior::ExpiredHandoff,
+    ] {
+        for cancelled in [false, true] {
+            let fake = FakeEngine::new(DECODE).with_behavior(behavior);
+            *fake.0.model_info.lock().unwrap() =
+                model_with_guide_and_cache_salt(pb::GuidedDecodingMode::JsonObject);
+            let server = FakeServer::start(fake).await;
+            let engine = discover_and_start(&server, DECODE).await;
+            let (mut request, kv) = namespaced_decode_request(Some("tenant"));
+            let context = dynamo_backend_common::testing::mock_context();
+            let mut guide = GuidedDecodingOptions::default();
+            if cancelled {
+                context.stop_generating();
+                guide.json = Some(json!({"type":"object"}));
+            } else {
+                guide.structural_tag = Some(hermes_tag(&ToolChoice::Required, false, "Rome"));
+            }
+            request.sampling_options.guided_decoding = Some(guide);
+            let mut stream =
+                tokio::time::timeout(Duration::from_secs(5), open(&engine, request, context))
+                    .await
+                    .expect("cleanup dispatch");
+            let terminal = next_within(&mut stream).await;
+            if cancelled {
+                assert_eq!(
+                    terminal.unwrap().finish_reason,
+                    Some(FinishReason::Cancelled)
+                );
+            } else {
+                let error = terminal.expect_err("local rejection");
+                assert_backend(&error, BackendError::InvalidArgument);
+                assert!(
+                    error
+                        .message()
+                        .contains("GUIDED_DECODING_MODE_STRUCTURAL_TAG")
+                );
+            }
+            assert!(stream.next().await.is_none());
+            let sent = server.fake.requests();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].stopping.as_ref().unwrap().max_tokens, Some(1));
+            assert!(sent[0].guided.is_none());
+            assert_eq!(sent[0].kv, Some(kv.clone()));
+            let claimed = server.fake.0.claimed_sessions.lock().unwrap();
+            if matches!(behavior, Behavior::LoseHandoffReply) {
+                assert_eq!(*claimed, [kv.session.unwrap().session_id]);
+            } else {
+                assert!(claimed.is_empty());
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_ambiguous_guided_dispatch_never_sends_a_second_handoff() {
-    let fake = FakeEngine::new(DECODE).with_behavior(Behavior::Unavailable);
+    let fake = FakeEngine::new(DECODE).with_behavior(Behavior::LoseHandoffReply);
     *fake.0.model_info.lock().unwrap() =
         model_with_guide_and_cache_salt(pb::GuidedDecodingMode::JsonObject);
     let server = FakeServer::start(fake).await;
@@ -748,6 +828,9 @@ async fn a_cancelled_decode_leg_finishes_when_cleanup_dispatch_times_out() {
     let terminal = next_within(&mut stream).await.expect("terminal");
     assert_eq!(terminal.finish_reason, Some(FinishReason::Cancelled));
     assert!(stream.next().await.is_none());
+    let sent = server.fake.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].stopping.as_ref().unwrap().max_tokens, Some(1));
 }
 
 // ---------------------------------------------------------------------------
