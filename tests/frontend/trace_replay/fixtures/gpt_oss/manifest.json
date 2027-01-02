@@ -1,0 +1,47 @@
+{
+  "schema": "dynamo-frontend-replay/v1",
+  "profile": {
+    "name": "gpt-oss-120b-harmony",
+    "model_name": "gpt-oss-120b",
+    "model": {
+      "repo_id": "openai/gpt-oss-120b",
+      "revision": "b5c939de8f754692c1647ca79fbf85e8c1e70f8a",
+      "assets": {
+        "config.json": "933aeb666a3fd851133ddd7686414f369bc564c4185fb5704416550879f10566",
+        "generation_config.json": "f9970ada892d2d1f72e3ed0a6535ccebadd11897318794ca671d8c7014c957da",
+        "tokenizer.json": "0614fe83cadab421296e664e1f48f4261fa8fef6e03e63bb75c20f38e37d07d3",
+        "tokenizer_config.json": "9279e942392b742d633c7adbb89ebe002c98399db8926a7af5125c726f404070",
+        "chat_template.jinja": "eaa976f43b49e3cb9bbec3a1de77d173e64019d6aecd575ea9159f35eacd3481",
+        "o200k_base.tiktoken": "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d"
+      }
+    },
+    "runtime_config": {
+      "tool_call_parser": "harmony",
+      "reasoning_parser": "gpt_oss",
+      "context_length": 32768
+    }
+  },
+  "traces": [
+    {
+      "path": "cases.jsonl",
+      "sha256": "a6d0111a10c635ad5e9459b63105d5b6c52647d053527e698c202b71baca0330",
+      "count": 3
+    }
+  ],
+  "provenance": {
+    "golden_review": {
+      "ids": [
+        "gpt_oss.tool.call",
+        "gpt_oss.tool.return",
+        "gpt_oss.answer.return"
+      ],
+      "method": "OpenAI Harmony renders prompts independently of the pinned Jinja template and parses each token sequence. Both tool calls have the same first 27 IDs. Only the terminal differs.",
+      "openai_harmony_version": "0.0.8",
+      "jinja2_version": "3.1.6",
+      "tokenizers_version": "0.21.4",
+      "upstream_template_sha256": "a4c9919cbbd4acdd51ccffe22da049264b1b73e59055fa58811a99efbd7c8146",
+      "conversation_start_date": "2026-01-01",
+      "vocabulary_url": "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken"
+    }
+  }
+}

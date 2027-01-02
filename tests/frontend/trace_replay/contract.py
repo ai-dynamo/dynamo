@@ -24,6 +24,12 @@ SOURCE_KINDS = frozenset(
 ASSET_NAMES = frozenset(
     {"config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json"}
 )
+HARMONY_VOCAB = "o200k_base.tiktoken"
+STOP_ID_PATHS = (
+    "/eos_token_ids",
+    "/stop_conditions/stop_token_ids_visible",
+    "/stop_conditions/stop_token_ids_hidden",
+)
 SCHEDULES = ("whole", "one_token", "interval4", "fixed32", "recorded")
 MISSING = object()
 
@@ -307,7 +313,22 @@ def parse_case(value: Any) -> Case:
             )
         if not isinstance(response.get("usage"), dict):
             raise ReplayError("response expectation requires usage")
-        expected_message(response["message"])
+        message = expected_message(response["message"])
+        if "sse_order" in response:
+            order = response["sse_order"]
+            channels = {key for key in ("reasoning_content", "content") if message[key]}
+            channels.update(
+                f"tool_calls[{i}]" for i in range(len(message["tool_calls"]))
+            )
+            if (
+                not isinstance(order, list)
+                or not all(isinstance(item, str) for item in order)
+                or set(order) != channels
+                or any(a == b for a, b in zip(order, order[1:]))
+            ):
+                raise ReplayError(
+                    "sse_order must list the message's channel transitions"
+                )
     reference = value.get("reference", {})
     if not isinstance(reference, dict):
         raise ReplayError("reference must be an object")
@@ -367,28 +388,30 @@ def validate_profile(profile: Any) -> dict[str, Any]:
         )
     assets = model.get("assets")
     config = profile.get("runtime_config")
-    required_assets = ASSET_NAMES
-    if isinstance(config, dict) and config.get("tool_call_parser") == "deepseek_v41":
+    if not isinstance(config, dict):
+        raise ReplayError("profile requires runtime_config")
+    pair = (config.get("tool_call_parser"), config.get("reasoning_parser"))
+    required_assets = allowed_assets = ASSET_NAMES
+    if pair == ("deepseek_v41", "deepseek_v41"):
         required_assets = ASSET_NAMES - {"generation_config.json"}
+    elif pair == ("harmony", "gpt_oss"):
+        required_assets = allowed_assets = ASSET_NAMES | {
+            "chat_template.jinja",
+            HARMONY_VOCAB,
+        }
+    elif pair != ("deepseek_v4", "deepseek_v4"):
+        raise ReplayError(
+            "replay requires a matching DeepSeek V4, V4.1 or GPT-OSS parser pair"
+        )
     if (
         not isinstance(assets, dict)
-        or not required_assets <= set(assets) <= ASSET_NAMES
+        or not required_assets <= set(assets) <= allowed_assets
         or any(
             not re.fullmatch(r"[0-9a-f]{64}", str(checksum))
             for checksum in assets.values()
         )
     ):
-        raise ReplayError(
-            "DeepSeek replay requires hashed native tokenizer/config assets"
-        )
-    if (
-        not isinstance(config, dict)
-        or config.get("tool_call_parser") not in ("deepseek_v4", "deepseek_v41")
-        or config.get("reasoning_parser") != config.get("tool_call_parser")
-    ):
-        raise ReplayError(
-            "this replay requires a matching DeepSeek V4 or V4.1 parser pair"
-        )
+        raise ReplayError("replay requires hashed native tokenizer/config assets")
     if type(config.get("context_length")) is not int or config["context_length"] <= 0:
         raise ReplayError("runtime_config.context_length must be positive")
     return profile
@@ -488,14 +511,24 @@ def mismatch(path: str, actual: Any, expected: Any) -> dict[str, Any]:
     return {"path": path, "actual": preview(actual), "expected": preview(expected)}
 
 
+def ordered_stop_ids(value: Any) -> Any:
+    """The worker may serialize sets in any order. Preserve duplicates and nulls."""
+    if isinstance(value, list) and all(type(token) is int for token in value):
+        return sorted(value)
+    return value
+
+
 def judge_preprocessed(case: Case, actual: dict[str, Any]) -> list[dict[str, Any]]:
     expected = case.expected_preprocessed
     pairs = {"/token_ids": expected["token_ids"], **expected.get("fields_equal", {})}
-    return [
-        mismatch(path, pointer(actual, path), value)
-        for path, value in pairs.items()
-        if not same_json(pointer(actual, path), value)
-    ]
+    failures = []
+    for path, value in pairs.items():
+        observed = pointer(actual, path)
+        if path in STOP_ID_PATHS:
+            observed, value = ordered_stop_ids(observed), ordered_stop_ids(value)
+        if not same_json(observed, value):
+            failures.append(mismatch(path, observed, value))
+    return failures
 
 
 def canonical_message(message: Any) -> dict[str, Any]:
@@ -577,11 +610,19 @@ def expected_message(message: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def judge_response(case: Case, response: dict[str, Any]) -> list[dict[str, Any]]:
+def judge_response(
+    case: Case, response: dict[str, Any], *, sse_order: list[str] | None = None
+) -> list[dict[str, Any]]:
     expected = case.expected_response
     if expected is None:
         return []
     failures = []
+    if (
+        sse_order is not None
+        and "sse_order" in expected
+        and sse_order != expected["sse_order"]
+    ):
+        failures.append(mismatch("/sse_order", sse_order, expected["sse_order"]))
     for key in ("http_status", "finish_reason"):
         if not same_json(response.get(key, MISSING), expected[key]):
             failures.append(
