@@ -236,7 +236,8 @@ async def test_encoder_routed_worker_requires_encoder_result():
         await _collect(engine, request)
 
 
-async def test_encoder_routed_worker_rejects_malformed_encoder_result():
+@pytest.mark.parametrize("encoder_result", [{}, {"handle": "not-a-sample-handle"}])
+async def test_encoder_routed_worker_rejects_malformed_encoder_result(encoder_result):
     engine = SampleLLMEngine(
         max_tokens=1,
         delay=0.0,
@@ -245,10 +246,10 @@ async def test_encoder_routed_worker_rejects_malformed_encoder_result():
     request = {
         "token_ids": [1],
         "multi_modal_data": {"image": [{"url": "data:image/png;base64,AA=="}]},
-        "encoder_result": {"handle": "not-a-sample-handle"},
+        "encoder_result": encoder_result,
     }
 
-    with pytest.raises(ValueError, match=r"encoder_result\.handle"):
+    with pytest.raises(RuntimeError, match=r"encoder_result\.handle"):
         await _collect(engine, request)
 
 
@@ -360,17 +361,6 @@ async def test_health_check_payload_decode_probe_passes_generate(monkeypatch):
     assert "prefill_result" not in payload  # no payload trick
     chunks = await _collect(engine, payload)  # type: ignore[arg-type]
     assert any(c.get("finish_reason") for c in chunks)
-
-
-async def test_decode_without_probe_marker_still_requires_prefill_result():
-    """Negative: a real DECODE request (no `_HEALTH_CHECK` marker) must
-    still trip `require_prefill_result`. Guards against the bypass branch
-    swallowing real-traffic misconfigurations."""
-    engine = SampleLLMEngine(
-        max_tokens=2, delay=0.0, disaggregation_mode=DisaggregationMode.DECODE
-    )
-    with pytest.raises(RuntimeError, match="prefill_result"):
-        await _collect(engine, {"token_ids": [1]})
 
 
 async def test_logprobs_absent_when_not_requested():

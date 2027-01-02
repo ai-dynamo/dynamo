@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -302,7 +302,7 @@ class SampleLLMEngine(LLMEngine):
         encoder_result = require_encoder_result(request, self.disaggregation_mode)
         handle = encoder_result.get("handle")
         if not isinstance(handle, str) or not handle.startswith("sample-encoder:"):
-            raise ValueError(
+            raise RuntimeError(
                 "encoder_result.handle must be a string starting with 'sample-encoder:'"
             )
         return encoder_result

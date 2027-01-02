@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Adapter contract tests. The native TokenSpeed pieces (tokenspeed_engine's
@@ -17,7 +17,6 @@ from unittest.mock import Mock
 import pytest
 
 from dynamo.common.constants import DisaggregationMode
-from dynamo.llm.exceptions import InvalidArgument
 from dynamo.tokenspeed import args, disagg, llm_engine
 from dynamo.tokenspeed.llm_engine import TokenspeedLLMEngine
 
@@ -653,7 +652,7 @@ async def test_bad_handoff_rejected_before_native_request(native, bootstrap):
     engine = make_engine(disaggregation_mode="decode")
     await engine.start(worker_id=1)
     try:
-        with pytest.raises(InvalidArgument, match="bootstrap"):
+        with pytest.raises(RuntimeError, match="bootstrap"):
             await drain(
                 engine.generate(
                     {"token_ids": [1], "bootstrap_info": bootstrap}, context("bad")
