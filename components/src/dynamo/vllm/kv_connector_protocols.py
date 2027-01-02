@@ -4,9 +4,9 @@
 """Per-connector PD-coordination strategies for dynamo's vLLM prefill handler.
 
 vLLM's KV connectors disagree on the shape of ``kv_transfer_params``:
-NIXL is pull-based (decode reads block locations from the prefill
-response), Mooncake is push-based (prefill pushes blocks under a
-pre-allocated ``transfer_id``), and LMCache MP is cache-mediated (KV
+NIXL and Ascend Mooncake pull connectors return block locations in the prefill
+response. ``MooncakeConnector`` is push-based (prefill pushes blocks under a
+pre-allocated ``transfer_id``). LMCache MP is cache-mediated (KV
 moves through a shared cache pool keyed by token hash, so no
 per-request params cross the PD boundary at all). This module isolates
 each protocol behind :class:`KvConnectorProtocol` so the handler stays
@@ -19,6 +19,7 @@ from __future__ import annotations
 import copy
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
 from typing import Any, Dict, Optional, Tuple, Type
 
 
@@ -28,6 +29,7 @@ class KvConnectorProtocol(ABC):
     #: False for cache-mediated connectors; wrapper resolution then lets a
     #: transport child own PD coordination.
     produces_kv_transfer_params: bool = True
+    requires_prompt_token_ids: bool = False
 
     def __init__(self, vllm_config: Any) -> None:
         self._vllm_config = vllm_config
@@ -62,6 +64,21 @@ class NixlConnectorProtocol(KvConnectorProtocol):
         self, prefill_response: Any
     ) -> Optional[Dict[str, Any]]:
         return prefill_response.kv_transfer_params
+
+
+class AscendMooncakeConnectorProtocol(NixlConnectorProtocol):
+    """Decode pulls from the block locations returned by vLLM Ascend."""
+
+    def __init__(self, vllm_config: Any) -> None:
+        super().__init__(vllm_config)
+        cfg = vllm_config.kv_transfer_config
+        # Upstream vLLM also registers MooncakePullConnector, but its
+        # scheduler uses transfer_id and bootstrap instead of block locations.
+        if vllm_config.device_config.device_type != "npu":
+            raise ValueError(f"{cfg.kv_connector} PD is only supported on vLLM Ascend.")
+        # V1 sizes the transfer with len(request.prompt_token_ids) at completion.
+        self.requires_prompt_token_ids = cfg.kv_connector == "MooncakeConnectorV1"
+        validate_mooncake_pull_config(cfg)
 
 
 class MooncakeConnectorProtocol(KvConnectorProtocol):
@@ -136,6 +153,9 @@ KV_CONNECTOR_PROTOCOLS: Dict[str, Type[KvConnectorProtocol]] = {
     "NixlConnector": NixlConnectorProtocol,
     "NeuronNixlConnector": NixlConnectorProtocol,
     "MooncakeConnector": MooncakeConnectorProtocol,
+    "MooncakeConnectorV1": AscendMooncakeConnectorProtocol,
+    "MooncakeConnectorV2": AscendMooncakeConnectorProtocol,
+    "MooncakePullConnector": AscendMooncakeConnectorProtocol,
     "LMCacheMPConnector": LMCacheMPConnectorProtocol,
 }
 
@@ -145,6 +165,49 @@ KV_CONNECTOR_PROTOCOLS: Dict[str, Type[KvConnectorProtocol]] = {
 # with the same config shape, so both delegate PD coordination to their
 # single PD-capable child.
 MULTI_CONNECTOR_WRAPPERS: Tuple[str, ...] = ("MultiConnector", "PdConnector")
+
+
+def _connector_configs(kv_cfg: Any) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Yield each connector with its own extra config, including wrapper children."""
+    if kv_cfg is None:
+        return
+    extra = getattr(kv_cfg, "kv_connector_extra_config", {})
+    if kv_cfg.kv_connector in MULTI_CONNECTOR_WRAPPERS:
+        if not isinstance(extra, dict):
+            raise ValueError(
+                f"{kv_cfg.kv_connector} requires kv_connector_extra_config to be a dict."
+            )
+        for child in extra.get("connectors") or []:
+            if isinstance(child, dict) and child.get("kv_connector"):
+                child_extra = child.get("kv_connector_extra_config", {})
+                yield child["kv_connector"], child_extra
+    elif kv_cfg.kv_connector:
+        yield kv_cfg.kv_connector, extra
+
+
+def uses_ascend_mooncake(kv_cfg: Any) -> bool:
+    return any(
+        KV_CONNECTOR_PROTOCOLS.get(name) is AscendMooncakeConnectorProtocol
+        for name, _ in _connector_configs(kv_cfg)
+    )
+
+
+def validate_mooncake_pull_config(kv_cfg: Any) -> None:
+    """Check both PD roles. Only prefill constructs a protocol per request."""
+    for name, extra in _connector_configs(kv_cfg):
+        if name != "MooncakeConnectorV2":
+            continue
+        if not isinstance(extra, dict):
+            raise ValueError(
+                "MooncakeConnectorV2 requires kv_connector_extra_config to be "
+                f"a dict, got {type(extra).__name__}."
+            )
+        if extra.get("use_layerwise"):
+            raise ValueError(
+                "MooncakeConnectorV2 with use_layerwise=true requires decode "
+                "allocation before prefill. Set use_layerwise=false on both "
+                "workers for pull-based PD."
+            )
 
 
 def disable_hybrid_kv_cache_manager_for_incompatible_pd_connector(

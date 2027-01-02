@@ -10,7 +10,7 @@ import { DeploymentPathSwitch } from "@/components/DeploymentPathSwitch";
 
 <DeploymentPathSwitch />
 
-Disaggregated serving separates the prefill and decode phases of inference into independent workers, each scalable on its own and connected by a KV cache transport such as [NIXL](../../developer-guide/knowledge-base/concepts/system-architecture/disaggregated-serving.md) or Mooncake (TokenSpeed only). This is the local equivalent of the disaggregated pattern in the [Kubernetes Disaggregated Serving guide](../../kubernetes/disaggregated-serving/overview.md) — the same architecture, driven by CLI flags instead of a DynamoGraphDeployment.
+Disaggregated serving separates the prefill and decode phases of inference into independent workers, each scalable on its own and connected by a KV cache transport such as [NIXL](../../developer-guide/knowledge-base/concepts/system-architecture/disaggregated-serving.md) or Mooncake. This is the local equivalent of the disaggregated pattern in the [Kubernetes Disaggregated Serving guide](../../kubernetes/disaggregated-serving/overview.md) — the same architecture, driven by CLI flags instead of a DynamoGraphDeployment.
 
 For the architecture and when to use it, see [Disaggregated Serving](../../kubernetes/disaggregated-serving/overview.md).
 
@@ -32,7 +32,48 @@ The vLLM, SGLang, and TensorRT-LLM `launch/disagg.sh` presets start the frontend
     bash launch/disagg.sh
     ```
 
-    Each worker needs a unique `VLLM_NIXL_SIDE_CHANNEL_PORT`; the preset sets these for you.
+    The preset sets a unique `VLLM_NIXL_SIDE_CHANNEL_PORT` for each NIXL worker.
+
+    For an existing [vLLM Ascend Mooncake deployment](https://github.com/vllm-project/vllm-ascend/blob/v0.35.0rc1/docs/source/tutorials/features/pd_disaggregation_mooncake_multi_node.md),
+    pass these options to the two `python -m dynamo.vllm` workers on separate NPUs.
+    Choose available, non-overlapping port ranges on the host.
+
+    ```bash
+    # Prefill worker
+    --disaggregation-mode prefill \
+      --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_producer","kv_port":36100}'
+
+    # Decode worker
+    --disaggregation-mode decode \
+      --kv-transfer-config '{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_consumer","kv_port":36200}'
+    ```
+
+    Use the same connector on both workers. Dynamo forwards the prefill worker's
+    block locations to decode for `MooncakeConnectorV2` (default pull mode),
+    `MooncakePullConnector`, and `MooncakeConnectorV1`. Leave `use_layerwise`
+    disabled. Both worker roles reject V2 layerwise push at startup because
+    it requires decode to allocate blocks before prefill. Use `n=1` for each
+    request. For multiple samples, send separate requests or use aggregated
+    serving. Each pull handoff can safely serve only one decode request.
+
+    For V1, set the prefill and decode TP and DP sizes in
+    `kv_connector_extra_config` as required by vLLM Ascend. V1 requires
+    prompt token IDs to size the transfer. Use aggregated serving for
+    requests that provide only `prompt_embeds`.
+    V1 uses a transfer timeout. V2 and explicit Pull require matching
+    `kv_lease_duration` values on both workers when overriding the default.
+    The unversioned `MooncakeConnector` uses a separate bootstrap protocol.
+
+    Keep the Ascend graph settings from your working vLLM deployment.
+    On Ascend 910B4-1 with Qwen3-4B and vLLM Ascend 0.35.0rc1, the following
+    options on both workers avoided a non-contiguous KV cache error in eager mode.
+    Omit `--enforce-eager` when using these options.
+
+    ```bash
+    --max-num-seqs 8 --block-size 128 \
+      --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8]}' \
+      --additional-config '{"enable_cpu_binding":false,"pa_shape_list":[16]}'
+    ```
   </Tab>
   <Tab title="SGLang" language="sglang">
     ```bash

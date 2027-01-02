@@ -394,6 +394,45 @@ def test_prefill_worker_without_kv_transfer_config_raises(mock_vllm_cli):
         parse_args()
 
 
+@pytest.mark.parametrize(
+    "mode,role", [("prefill", "kv_producer"), ("decode", "kv_consumer")]
+)
+@pytest.mark.parametrize(
+    "wrapped,extra,error",
+    [
+        (False, {"use_layerwise": True}, "use_layerwise"),
+        (True, {"use_layerwise": True}, "use_layerwise"),
+        (True, "bad", "kv_connector_extra_config"),
+        (True, ["bad"], "kv_connector_extra_config"),
+    ],
+)
+def test_ascend_mooncake_invalid_config_at_startup(
+    tmp_path, mode, role, wrapped, extra, error
+):
+    transfer = {
+        "kv_connector": "MooncakeConnectorV2",
+        "kv_role": role,
+        "kv_connector_extra_config": extra,
+    }
+    if wrapped:
+        transfer = {
+            "kv_connector": "MultiConnector",
+            "kv_role": role,
+            "kv_connector_extra_config": {"connectors": [transfer]},
+        }
+    with pytest.raises(ValueError, match=f"MooncakeConnectorV2.*{error}"):
+        parse_args(
+            [
+                "--model",
+                str(tmp_path),
+                "--disaggregation-mode",
+                mode,
+                "--kv-transfer-config",
+                json.dumps(transfer),
+            ]
+        )
+
+
 def test_connector_to_kv_transfer_json_single():
     """Test _connector_to_kv_transfer_json returns valid JSON for a single connector."""
     result = json.loads(_connector_to_kv_transfer_json(["nixl"], "kv_producer"))

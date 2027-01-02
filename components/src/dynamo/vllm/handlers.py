@@ -110,6 +110,7 @@ from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.vllm.kv_connector_protocols import (
     KvConnectorProtocol,
     make_kv_connector_protocol,
+    uses_ascend_mooncake,
 )
 from dynamo.vllm.kv_hints import publish_kv_hint_capabilities
 
@@ -1131,6 +1132,28 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
     # run_in_executor hands back an asyncio Future, not a concurrent.futures one.
     _ep_capacity_inflight: Optional["asyncio.Future[dict]"] = None
     _ep_capacity_executor: Optional[ThreadPoolExecutor] = None
+
+    def _validate_pd_sampling(
+        self, sampling_params: SamplingParams, request: dict[str, Any]
+    ) -> None:
+        if sampling_params.n == 1:
+            # /generate projects n=1 for routing, but decode restores the
+            # original sampling parameters from the native request.
+            extra = request.get("extra_args")
+            native = extra.get("vllm_tito") if isinstance(extra, dict) else None
+            params = native.get("sampling_params") if isinstance(native, dict) else None
+            if not isinstance(params, dict) or params.get("n", 1) == 1:
+                return
+        # One handoff carries one producer request ID. The first completed
+        # decode child can release the blocks while its siblings still read.
+        config = self.engine_client.vllm_config
+        if config.device_config.device_type == "npu" and uses_ascend_mooncake(
+            config.kv_transfer_config
+        ):
+            raise InvalidArgument(
+                "Ascend Mooncake disaggregated serving supports only n=1. "
+                "Use aggregated serving or send separate n=1 requests."
+            )
 
     def _validate_structural_tag_backend(self, sampling_params: SamplingParams) -> None:
         structured_outputs = sampling_params.structured_outputs
@@ -4089,6 +4112,19 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         )
         self._validate_structural_tag_backend(sampling_params)
 
+        # Router params replace native /generate params, even when empty.
+        effective_kv = (
+            kv_params
+            if kv_params is not None
+            else (sampling_params.extra_args or {}).get(
+                _KV_TRANSFER_PARAMS_EXTRA_ARGS_KEY
+            )
+        )
+        if isinstance(effective_kv, Mapping) and (
+            effective_kv.get("do_remote_prefill")
+            or effective_kv.get("do_remote_decode")
+        ):
+            self._validate_pd_sampling(sampling_params, request)
         if kv_params is not None:
             _update_kv_transfer_params(sampling_params, kv_params)
             logger.debug(
@@ -4576,7 +4612,18 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         )
         self._validate_structural_tag_backend(sampling_params)
 
+        if not is_local_probe:
+            self._validate_pd_sampling(sampling_params, request)
         kv_protocol = self._prefill_kv_protocol(is_local_probe, sampling_params)
+        if (
+            kv_protocol is not None
+            and kv_protocol.requires_prompt_token_ids
+            and prompt.get("prompt_token_ids") is None
+        ):
+            raise InvalidArgument(
+                "MooncakeConnectorV1 requires prompt token IDs for KV transfer. "
+                "Use a token prompt or aggregated serving for prompt_embeds."
+            )
 
         # Extract LoRA request if present
         model_name = request.get("model")

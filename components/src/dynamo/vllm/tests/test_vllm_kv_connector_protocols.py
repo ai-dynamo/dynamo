@@ -31,6 +31,7 @@ from dynamo.vllm.kv_connector_protocols import (
 pytestmark = [
     pytest.mark.unit,
     pytest.mark.vllm,
+    pytest.mark.core,
     pytest.mark.gpu_0,
     pytest.mark.pre_merge,
 ]
@@ -40,11 +41,14 @@ _MOONCAKE_MOD = (
 )
 
 
-def _config(connector: Optional[str], **kv_extra) -> SimpleNamespace:
+def _config(
+    connector: Optional[str], *, device_type: str = "cuda", **kv_extra
+) -> SimpleNamespace:
     if connector is None:
         return SimpleNamespace(kv_transfer_config=None)
     return SimpleNamespace(
-        kv_transfer_config=SimpleNamespace(kv_connector=connector, **kv_extra)
+        device_config=SimpleNamespace(device_type=device_type),
+        kv_transfer_config=SimpleNamespace(kv_connector=connector, **kv_extra),
     )
 
 
@@ -79,8 +83,18 @@ def fake_mooncake(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_nixl_prefill_request_shape():
-    proto = NixlConnectorProtocol(_config("NixlConnector"))
+@pytest.mark.parametrize(
+    "connector, device_type",
+    [
+        ("NixlConnector", "cuda"),
+        ("MooncakeConnectorV1", "npu"),
+        ("MooncakeConnectorV2", "npu"),
+        ("MooncakePullConnector", "npu"),
+    ],
+)
+def test_pull_prefill_request_shape(connector, device_type):
+    cfg = _config(connector, device_type=device_type, kv_connector_extra_config={})
+    proto = make_kv_connector_protocol(cfg)
     assert proto.prefill_request_kv_transfer_params() == {
         "do_remote_decode": True,
         "do_remote_prefill": False,
@@ -104,6 +118,74 @@ def test_nixl_decode_returns_none_when_engine_omits():
     proto = NixlConnectorProtocol(_config("NixlConnector"))
     response = SimpleNamespace(kv_transfer_params=None)
     assert proto.decode_request_kv_transfer_params(response) is None
+
+
+def test_ascend_mooncake_pull_preserves_engine_metadata_with_store():
+    cfg = _config(
+        "MultiConnector",
+        device_type="npu",
+        kv_role="kv_producer",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": "AscendStoreConnector",
+                    "kv_role": "kv_producer",
+                    "kv_connector_extra_config": {"backend": "mooncake"},
+                },
+                {
+                    "kv_connector": "MooncakeConnectorV2",
+                    "kv_role": "kv_producer",
+                    "kv_connector_extra_config": {"use_layerwise": False},
+                },
+            ]
+        },
+    )
+    proto = make_kv_connector_protocol(cfg)
+    payload = {
+        "do_remote_prefill": True,
+        "do_remote_decode": False,
+        "remote_block_ids": [[3, 4], [5]],
+        "remote_num_prompt_tokens": 192,
+        "remote_engine_id": "engine-1",
+        "remote_host": "192.0.2.1",
+        "remote_port": 36100,
+        "remote_request_id": "prefill-1",
+        "remote_kv_lease_duration": 120,
+        "last_token_id": 42,
+    }
+    response = SimpleNamespace(kv_transfer_params=payload)
+    assert proto.decode_request_kv_transfer_params(response) is payload
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize(
+    "extra,error",
+    [({"use_layerwise": True}, "use_layerwise"), ([], "kv_connector_extra_config")],
+)
+def test_ascend_mooncake_v2_rejects_invalid_config(wrapped, extra, error):
+    connector = "MooncakeConnectorV2"
+    if wrapped:
+        child = {
+            "kv_connector": connector,
+            "kv_role": "kv_producer",
+            "kv_connector_extra_config": extra,
+        }
+        connector = "MultiConnector"
+        extra = {"connectors": [child]}
+    cfg = _config(
+        connector,
+        device_type="npu",
+        kv_role="kv_producer",
+        kv_connector_extra_config=extra,
+    )
+    with pytest.raises(ValueError, match=f"MooncakeConnectorV2.*{error}"):
+        make_kv_connector_protocol(cfg)
+
+
+def test_mooncake_pull_on_cuda_does_not_use_ascend_handoff():
+    cfg = _config("MooncakePullConnector", device_type="cuda")
+    with pytest.raises(ValueError, match="MooncakePullConnector.*Ascend"):
+        make_kv_connector_protocol(cfg)
 
 
 # ---------------------------------------------------------------------------
@@ -533,7 +615,9 @@ def test_registry_keys_match_vllm_connector_names():
         "MooncakeConnector",
         "LMCacheMPConnector",
         "NeuronNixlConnector",
-        "MooncakeConnector",
+        "MooncakeConnectorV1",
+        "MooncakeConnectorV2",
+        "MooncakePullConnector",
     }
     for cls in KV_CONNECTOR_PROTOCOLS.values():
         assert issubclass(cls, KvConnectorProtocol)
