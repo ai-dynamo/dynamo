@@ -652,8 +652,11 @@ def _add_mocker_arguments(parser: argparse.ArgumentParser, env: ArgEnv | None) -
     parser.add_argument(
         "--extra-engine-args",
         type=Path,
-        help="Path to JSON file with mocker configuration. "
-        "If provided, overrides individual CLI arguments.",
+        help="Path to JSON file with mocker configuration. If provided, its engine "
+        "settings replace the engine CLI flags, except that --kv-bytes-per-token (or "
+        "the value computed from --model-path), --ais-perf-model VALUE, and the "
+        "per-worker port lists still apply. --ais-perf-model without a value does "
+        "not change the file's timing model.",
     )
 
     # Worker type configuration
@@ -742,7 +745,9 @@ def _add_mocker_arguments(parser: argparse.ArgumentParser, env: ArgEnv | None) -
         type=int,
         default=None,
         help="KV cache bytes per token. If not specified, auto-computed from model config "
-        "using: num_layers * 2 * num_kv_heads * head_dim * dtype_bytes.",
+        "using: num_layers * 2 * num_kv_heads * head_dim * dtype_bytes. The value, given "
+        "or computed, also replaces engine.kv_transfer_bytes_per_token in an "
+        "--extra-engine-args file.",
     )
     parser.add_argument(
         "--num-host-blocks",
