@@ -30,7 +30,10 @@ use dynamo_renderer::OAIChatLikeRequest;
 use dynamo_runtime::error::{DynamoError, ErrorType};
 use serde_json::Value;
 
-fn invalid_argument(message: impl Into<String>, public_message: Option<&str>) -> DynamoError {
+pub(super) fn invalid_argument(
+    message: impl Into<String>,
+    public_message: Option<&str>,
+) -> DynamoError {
     let mut error = DynamoError::builder()
         .error_type(ErrorType::InvalidArgument)
         .message(message);
@@ -89,6 +92,14 @@ impl OpenAIPreprocessor {
         let tools = request
             .validated_effective_tools()
             .map_err(|error| invalid_argument(error.to_string(), None))?;
+        if let Some(constraint) = self.chat_protocol.apply_tool_grammar(
+            request,
+            tools.as_ref(),
+            self.runtime_config.structural_tag.as_ref(),
+            common_request,
+        )? {
+            return Ok(constraint);
+        }
         let constraint = self.try_apply_tool_choice_guided_decoding(
             request,
             common_request,
@@ -666,7 +677,7 @@ pub fn declare_legacy_builtin_tools_for_beam(
     count
 }
 
-fn install_structural_tag(
+pub(super) fn install_structural_tag(
     common_request: &mut PreprocessedRequest,
     structural_tag: serde_json::Value,
 ) {

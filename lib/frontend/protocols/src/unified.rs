@@ -489,6 +489,10 @@ impl OAIChatLikeRequest for UnifiedRequest {
         OAIChatLikeRequest::response_format(&self.inner)
     }
 
+    fn continue_final_message(&self) -> bool {
+        OAIChatLikeRequest::continue_final_message(&self.inner)
+    }
+
     fn should_add_generation_prompt(&self) -> bool {
         OAIChatLikeRequest::should_add_generation_prompt(&self.inner)
     }

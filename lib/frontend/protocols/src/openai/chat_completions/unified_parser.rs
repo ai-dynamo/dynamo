@@ -37,6 +37,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
+use anyhow::Context as _;
 use async_stream::stream;
 use dynamo_error::annotated::Annotated;
 use dynamo_parsers::tool_calling::ToolDefinition;
@@ -57,8 +58,8 @@ use uuid::Uuid;
 
 use crate::openai::GuidedToolConstraint;
 use dynamo_model_card_types::parser_family::{
-    BEAM_UNIFIED_FAMILY, DEEPSEEK_V41_UNIFIED_FAMILY, GLM47_UNIFIED_FAMILY, KIMI_K3_UNIFIED_FAMILY,
-    MISTRAL_UNIFIED_FAMILY, MUSE_SPARK_UNIFIED_FAMILY, MUSE_UNIFIED_FAMILY,
+    BEAM_UNIFIED_FAMILY, DEEPSEEK_V41_UNIFIED_FAMILY, ERGO_UNIFIED_FAMILY, GLM47_UNIFIED_FAMILY,
+    KIMI_K3_UNIFIED_FAMILY, MISTRAL_UNIFIED_FAMILY, MUSE_SPARK_UNIFIED_FAMILY, MUSE_UNIFIED_FAMILY,
     NEMOTRON_V3_UNIFIED_FAMILY, QWEN3_UNIFIED_FAMILY, SOLAR_OPEN2_UNIFIED_FAMILY,
     configured_family,
 };
@@ -208,6 +209,42 @@ fn required_token(family: &str) -> Option<&'static RequiredToken> {
         .find(|required| required.family == family)
 }
 
+/// Framing and grammar exclusions must come from the same tokenizer.
+pub struct ErgoTokens {
+    pub protocol: dynamo_parsers_v2::unified::ergo::ErgoProtocol,
+    pub special_ids: Vec<u32>,
+}
+
+/// The tokenizer implementation validates piece types when it loads the model.
+/// Requiring special membership here also rejects ordinary spelling lookalikes.
+pub fn ergo_tokens(tokenizer: &dyn Tokenizer) -> anyhow::Result<ErgoTokens> {
+    let special_ids = tokenizer.special_token_ids()?;
+    let id = |piece: &str| -> anyhow::Result<u32> {
+        let id = tokenizer
+            .token_to_id(piece)?
+            .with_context(|| format!("Ergo tokenizer is missing {piece}"))?;
+        anyhow::ensure!(
+            special_ids.contains(&id),
+            "Ergo {piece} must be a CONTROL/EOS piece"
+        );
+        Ok(id)
+    };
+    let protocol = dynamo_parsers_v2::unified::ergo::ErgoProtocol {
+        interaction_open: id("<ctrl0>")?,
+        interaction_close: id("<ctrl100>")?,
+        reasoning_open: id("<ctrl1>")?,
+        reasoning_close: id("<ctrl2>")?,
+        tool_call_open: id("<ctrl3>")?,
+        tool_call_close: id("<ctrl4>")?,
+        eos: id("<eos>")?,
+    };
+    protocol.validate()?;
+    Ok(ErgoTokens {
+        protocol,
+        special_ids,
+    })
+}
+
 /// Reject model setup when the configured unified family needs a vocabulary token
 /// this tokenizer lacks.
 pub fn check_family_tokens(
@@ -215,9 +252,12 @@ pub fn check_family_tokens(
     reasoning_parser: Option<&str>,
     tokenizer: &dyn Tokenizer,
 ) -> anyhow::Result<()> {
-    let Some(required) =
-        configured_family(tool_call_parser, reasoning_parser).and_then(required_token)
-    else {
+    let family = configured_family(tool_call_parser, reasoning_parser);
+    if family == Some(ERGO_UNIFIED_FAMILY) {
+        ergo_tokens(tokenizer)?;
+        return Ok(());
+    }
+    let Some(required) = family.and_then(required_token) else {
         return Ok(());
     };
     let token = required.token;
@@ -279,9 +319,10 @@ pub fn needs_tokenizer_check(
     tool_call_parser: Option<&str>,
     reasoning_parser: Option<&str>,
 ) -> bool {
-    configured_family(tool_call_parser, reasoning_parser)
-        .and_then(required_token)
-        .is_some()
+    configured_family(tool_call_parser, reasoning_parser).is_some_and(|family| {
+        dynamo_parsers_v2::is_token_native_unified_family(family)
+            || required_token(family).is_some()
+    })
 }
 
 /// Request facts for parser initialization and response interpretation.
@@ -5706,6 +5747,7 @@ pub(crate) mod tests {
             prompt_logprobs: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Default::default(),
         };
         Annotated::from_data(response)
     }
@@ -5859,6 +5901,33 @@ pub(crate) mod tests {
     }
 
     // --- selected_family / configured_family -------------------------------------
+
+    #[test]
+    fn ergo_registration_is_contextual_and_checks_the_tokenizer() {
+        use crate::parser_version::ParserVersion;
+
+        assert!(FAMILY_NAMES.contains(&"ergo"));
+        for (tool, reasoning) in [
+            (Some("ergo"), Some("ergo")),
+            (Some("ergo"), None),
+            (None, Some("ergo")),
+        ] {
+            assert_eq!(configured_family(tool, reasoning), Some("ergo"));
+            assert!(needs_tokenizer_check(tool, reasoning));
+            for version in [ParserVersion::Auto, ParserVersion::V2] {
+                assert_eq!(
+                    selected_family_for_selection(tool, reasoning, version),
+                    Some("ergo")
+                );
+            }
+            assert_eq!(
+                selected_family_for_selection(tool, reasoning, ParserVersion::V1),
+                None
+            );
+        }
+        assert_eq!(configured_family(Some("ergo"), Some("qwen3")), None);
+        assert!(create_unified_parser_for_family("ergo", &[]).is_err());
+    }
 
     #[tokio::test]
     async fn deepseek_v41_preserves_calls_across_utf8_chunk_boundaries() {
@@ -10860,6 +10929,7 @@ pub(crate) mod tests {
                 prompt_logprobs: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                token_parsed_choices: Default::default(),
             };
             Annotated::from_data(response)
         }
@@ -12459,6 +12529,7 @@ pub(crate) mod tests {
                 prompt_logprobs: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                token_parsed_choices: Default::default(),
             };
             Annotated::from_data(response)
         }

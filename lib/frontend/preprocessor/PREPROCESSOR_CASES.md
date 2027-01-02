@@ -18,6 +18,26 @@ When adding a new parser, walk every PRE.\* row in the truth table below
 and decide the value explicitly (including `N/A`). Don't silently inherit
 the default — write the row.
 
+## Choosing parser input
+
+Decoded text is the default. A checkpoint whose framing disappears during
+decoding needs a token protocol. A SentencePiece file alone tells us nothing
+about the chat grammar.
+
+1. Declare the required family from checkpoint metadata on the model card,
+   and set its native-thinking and migration policy in
+   `ChatCapabilities::for_family`. Frontend parser and decoder state survives
+   retries; set `supports_migration: false` when the worker keeps state that
+   replay cannot rebuild, as Ergo's strict-thinking filter does.
+2. Bind the protocol once in [ChatProtocol](src/chat_protocol.rs). Reuse the
+   same vocabulary for tool constraints, worker stops and response parsing.
+3. Implement [TokenProtocol](src/token_stream.rs) for the request state.
+   Each choice gets a fresh parser. The stream delivers stop-filtered text
+   and control IDs in order, then `TokenEvents` bypasses text parsing.
+
+[Ergo](src/chat_protocol/ergo.rs) shows how to keep admission, continuation
+and worker settings in the adapter.
+
 ---
 
 ## PRE.1 — `skip_special_tokens` default
@@ -33,6 +53,11 @@ decoded text and the parser sees plain prose with no structure to match.
 The preprocessor flips the default to `false` for parsers whose markers
 are special tokens. Caller can still override explicitly via
 `output_options.skip_special_tokens`.
+
+Ergo preserves CONTROL IDs independently of decoded text, so its native parser
+also honors an explicit text-decoding override. Its cutoff policy follows the
+client's streaming mode, including Responses and Anthropic Messages requests
+streamed internally.
 
 **Wrong value silently produces:** empty `reasoning_content` /
 `tool_calls` even when the model emitted them correctly. No error path.
@@ -114,6 +139,12 @@ output, allowing either bare JSON or reasoning followed by guided JSON. When a
 reasoning parser is configured, `chat_template_args` are forwarded as
 request-local reasoning metadata.
 
+Rust Ergo uses the shared structural-tag named-tool policy: exactly one call to
+the selected function, regardless of `parallel_tool_calls`, as for other model
+families. The native SGLang chat processor retains upstream Ergo policy, which
+permits repeated calls to that function when `parallel_tool_calls` is omitted or
+true. Set it to false when one call is required through either processor.
+
 **Wrong value silently produces:** bare JSON consumed as reasoning, or valid
 reasoning omitted from `reasoning_content`.
 
@@ -123,7 +154,9 @@ reasoning omitted from `reasoning_content`.
 
 When `ignore_eos = true` the preprocessor does not propagate the model's
 EOS token ids; otherwise it does. Universal — not parser-specific —
-included here as a baseline reminder that the preprocessor owns this.
+included here as a baseline reminder that the preprocessor owns this. Ergo also
+keeps its token parser active after EOS and interaction-close CONTROL IDs when
+`ignore_eos = true`, preserving subsequent text and token accounting.
 
 ## PRE.6 — Disabled Nemotron leading `<think>` strip
 
@@ -151,6 +184,7 @@ if you know the answer, fill it in.
 
 | Parser | PRE.1 needs special tokens | PRE.2 reasoning gate | PRE.6 disabled-Nemotron leading `<think>` strip | PRE.3 force-reasoning override on tool-continuation | Notes |
 |---|---|---|---|---|---|
+| `ergo` (tool + reasoning) | **YES**, preserve CONTROL IDs | native boolean/null `thinking`; omitted means enabled; `false` or `null` disables and takes precedence over nested aliases | N/A | `require_reasoning` matches the parser's initial phase: both start in response for a final-assistant continuation, otherwise follow thinking | Metadata-selected SentencePiece and token-native parser own one decode/stop pass. Native token-triggered tool grammar applies to active tools even without `strict`; `none` suppresses structured calls. Unsupported strict root unions or `$ref` siblings return HTTP 400 before backend dispatch. No text-marker reparsing. |
 | `harmony` (tool) / `gpt_oss` (reasoning) | **YES** | — | — | — | Channels: `<\|channel\|>analysis<\|message\|>...<\|end\|>`. gpt-oss-20B/120B. |
 | `gemma4` (tool + reasoning) | **YES** | `enable_thinking=false` | — | — | Prompt trigger: `<\|think\|>` in the system turn. Parser-visible reasoning output: `<\|channel>thought\n...<channel\|>`. |
 | `kimi_k25` (reasoning) | **YES** | normalized `thinking=false` | — | ON when thinking is enabled or omitted; OFF when disabled | `thinking` and `enable_thinking` are normalized before rendering; omitted means enabled. Marker-free K2.5 post-tool answers are a known model deviation. |
@@ -172,6 +206,17 @@ if you know the answer, fill it in.
 | `glm47` (tool) | NO | — | — | — | Plain XML. |
 | `jamba` (tool) | NO | — | — | — | `<tool_calls>` plain text wrapper. |
 | `qwen` (reasoning, basic `<think>`) | NO | — | — | — | Plain `<think>...</think>`. |
+
+Native Kimi K3 tool-call deltas are held until the parser confirms call completion,
+so recovery can discard an abandoned call before it reaches an API client.
+Completed calls, text, and reasoning retain their relative order. This delays
+the first tool-argument delta until the call completes; guided JSON retains its
+existing incremental behavior. An unfinished buffered call at EOF is suppressed
+and the response finishes with `length`.
+
+Ergo admits complete tool-result runs with matching call IDs before prompt
+rendering. Orphan, missing, excess, or mismatched results return HTTP 400.
+Reversed complete result runs and an unanswered final call at EOF are supported.
 
 ---
 

@@ -63,7 +63,7 @@ def _resolve_server_args_for_fpm(config: Config) -> None:
         load_plugins()
         server_args.resolve_once()
 
-    config.validate_dcp_attention_backend(server_args)
+    config.validate_engine_server_args(server_args)
     effective = resolved_server_args(server_args)
     cp_size = getattr(effective, "attn_cp_size", None) or 1
     if not effective.enable_forward_pass_metrics or cp_size <= 1:

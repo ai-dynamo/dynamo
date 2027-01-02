@@ -49,9 +49,8 @@ pub struct AnthropicStreamConverter {
     tool_call_states: Vec<ToolCallState>,
     // The chat completion id, from the first chunk; `tool_use` ids derive from it.
     chat_id: String,
-    // Text that arrived after a tool call. Tool blocks stream only once their
-    // call is complete, so this text waits and streams in arrival order.
-    pending_text: Vec<PendingText>,
+    // Content after a tool call waits for that call's complete block.
+    pending_content: Vec<PendingContent>,
     tool_blocks_flushed: bool,
     tool_flush_requested: bool,
     // Block index counter
@@ -62,9 +61,16 @@ pub struct AnthropicStreamConverter {
     backend_stop_reason: Option<serde_json::Value>,
 }
 
-/// Text that arrived after `after_calls` tool calls had started.
-struct PendingText {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingContentKind {
+    Text,
+    Thinking,
+}
+
+/// Content that arrived after `after_calls` tool calls had started.
+struct PendingContent {
     after_calls: usize,
+    kind: PendingContentKind,
     /// Each fragment with the cumulative usage when its chunk was processed.
     fragments: Vec<(String, AnthropicUsage)>,
 }
@@ -118,7 +124,7 @@ impl AnthropicStreamConverter {
             published: AnthropicUsage::default(),
             tool_call_states: Vec::new(),
             chat_id: String::new(),
-            pending_text: Vec::new(),
+            pending_content: Vec::new(),
             tool_blocks_flushed: false,
             tool_flush_requested: false,
             next_block_index: 0,
@@ -211,13 +217,21 @@ impl AnthropicStreamConverter {
         state.is_complete
     }
 
-    fn buffer_text(&mut self, text: &str, usage_snapshot: &AnthropicUsage) {
+    fn buffer_content(
+        &mut self,
+        kind: PendingContentKind,
+        text: &str,
+        usage_snapshot: &AnthropicUsage,
+    ) {
         let after_calls = self.tool_call_states.len();
         let fragment = (text.to_owned(), usage_snapshot.clone());
-        match self.pending_text.last_mut() {
-            Some(pending) if pending.after_calls == after_calls => pending.fragments.push(fragment),
-            _ => self.pending_text.push(PendingText {
+        match self.pending_content.last_mut() {
+            Some(pending) if pending.after_calls == after_calls && pending.kind == kind => {
+                pending.fragments.push(fragment)
+            }
+            _ => self.pending_content.push(PendingContent {
                 after_calls,
+                kind,
                 fragments: vec![fragment],
             }),
         }
@@ -328,8 +342,8 @@ impl AnthropicStreamConverter {
                 }
                 continue;
             }
-            drain_pending_text(
-                &mut self.pending_text,
+            drain_pending_content(
+                &mut self.pending_content,
                 Some(call_index),
                 &mut block_index,
                 &mut events,
@@ -406,7 +420,12 @@ impl AnthropicStreamConverter {
         }
 
         if is_final {
-            drain_pending_text(&mut self.pending_text, None, &mut block_index, &mut events);
+            drain_pending_content(
+                &mut self.pending_content,
+                None,
+                &mut block_index,
+                &mut events,
+            );
         }
         self.next_block_index = block_index;
         events
@@ -460,6 +479,22 @@ impl AnthropicStreamConverter {
         {
             events.push(self.serialize_event(sig_type, &sig_delta));
             events.push(make_sse_event(stop_type, &block_stop));
+        }
+    }
+
+    fn close_text_block(&mut self) -> Option<AnthropicStreamEvent> {
+        if !self.text_block_started || self.text_block_closed {
+            return None;
+        }
+        self.text_block_closed = true;
+        Some(AnthropicStreamEvent::ContentBlockStop {
+            index: self.text_block_index,
+        })
+    }
+
+    fn append_text_block_close(&mut self, events: &mut Vec<Result<Event, anyhow::Error>>) {
+        if let Some(event) = self.close_text_block() {
+            events.push(make_sse_event("content_block_stop", &event));
         }
     }
 
@@ -638,30 +673,34 @@ impl AnthropicStreamConverter {
             if let Some(ref reasoning) = delta.reasoning_content
                 && !reasoning.is_empty()
             {
-                // Emit content_block_start on first thinking token
-                if !self.thinking_block_started {
-                    self.thinking_block_started = true;
-                    self.thinking_block_index = self.next_block_index;
-                    self.next_block_index += 1;
+                if !self.tool_call_states.is_empty() {
+                    self.buffer_content(PendingContentKind::Thinking, reasoning, &usage_snapshot);
+                } else {
+                    self.append_text_block_close(events);
+                    if !self.thinking_block_started || self.thinking_block_closed {
+                        self.thinking_block_started = true;
+                        self.thinking_block_closed = false;
+                        self.thinking_block_index = self.next_block_index;
+                        self.next_block_index += 1;
 
-                    let block_start = AnthropicStreamEvent::ContentBlockStart {
+                        let block_start = AnthropicStreamEvent::ContentBlockStart {
+                            index: self.thinking_block_index,
+                            content_block: AnthropicResponseContentBlock::Thinking {
+                                thinking: String::new(),
+                                signature: String::new(),
+                            },
+                        };
+                        events.push(make_sse_event("content_block_start", &block_start));
+                    }
+
+                    let block_delta = AnthropicStreamEvent::ContentBlockDelta {
                         index: self.thinking_block_index,
-                        content_block: AnthropicResponseContentBlock::Thinking {
-                            thinking: String::new(),
-                            signature: String::new(),
+                        delta: AnthropicDelta::ThinkingDelta {
+                            thinking: reasoning.clone(),
                         },
                     };
-                    events.push(make_sse_event("content_block_start", &block_start));
+                    events.push(self.serialize_event("content_block_delta", &block_delta));
                 }
-
-                // Emit thinking delta
-                let block_delta = AnthropicStreamEvent::ContentBlockDelta {
-                    index: self.thinking_block_index,
-                    delta: AnthropicDelta::ThinkingDelta {
-                        thinking: reasoning.clone(),
-                    },
-                };
-                events.push(self.serialize_event("content_block_delta", &block_delta));
             }
 
             // Handle text content deltas
@@ -677,16 +716,17 @@ impl AnthropicStreamConverter {
                 .flatten()
                 .filter(|text| !text.is_empty())
             {
-                // Close thinking block before text starts (Anthropic spec: thinking → text → tool_use)
+                // Close the previous channel before opening a text block.
                 self.append_thinking_block_close(events);
 
-                if self.text_block_closed || !self.tool_call_states.is_empty() {
+                if !self.tool_call_states.is_empty() {
                     // Text after a tool call streams after that call's block.
-                    self.buffer_text(text, &usage_snapshot);
+                    self.buffer_content(PendingContentKind::Text, text, &usage_snapshot);
                 } else {
                     // Emit content_block_start on first text
-                    if !self.text_block_started {
+                    if !self.text_block_started || self.text_block_closed {
                         self.text_block_started = true;
+                        self.text_block_closed = false;
                         self.text_block_index = self.next_block_index;
                         self.next_block_index += 1;
 
@@ -719,13 +759,7 @@ impl AnthropicStreamConverter {
                 // Close the text block before opening any tool blocks.
                 // Anthropic streaming spec requires each block to be closed
                 // (content_block_stop) before the next block starts.
-                if self.text_block_started && !self.text_block_closed {
-                    self.text_block_closed = true;
-                    let block_stop = AnthropicStreamEvent::ContentBlockStop {
-                        index: self.text_block_index,
-                    };
-                    events.push(make_sse_event("content_block_stop", &block_stop));
-                }
+                self.append_text_block_close(events);
 
                 for tool_call in tool_calls {
                     has_completed_tool |= self.record_tool_call(tool_call, &usage_snapshot);
@@ -784,12 +818,7 @@ impl AnthropicStreamConverter {
         self.append_thinking_block_close(events);
 
         // Close text block if started and not already closed mid-stream
-        if self.text_block_started && !self.text_block_closed {
-            let block_stop = AnthropicStreamEvent::ContentBlockStop {
-                index: self.text_block_index,
-            };
-            events.push(make_sse_event("content_block_stop", &block_stop));
-        }
+        self.append_text_block_close(events);
 
         // EOF remains a fallback for backends that omit a terminal finish reason.
         // If a finish chunk already flushed these blocks, this is a no-op.
@@ -842,42 +871,64 @@ impl AnthropicStreamConverter {
     }
 }
 
-/// Moves held text into `events` as text blocks: the text that arrived before
-/// tool call `before_call`, or all of it when `None`.
+/// Release held content before `before_call`, or everything at EOF.
 #[allow(clippy::type_complexity)]
-fn drain_pending_text(
-    pending_text: &mut Vec<PendingText>,
+fn drain_pending_content(
+    pending_content: &mut Vec<PendingContent>,
     before_call: Option<usize>,
     block_index: &mut u32,
     events: &mut Vec<(&'static str, AnthropicStreamEvent, Option<AnthropicUsage>)>,
 ) {
     let count = match before_call {
-        Some(call_index) => pending_text
+        Some(call_index) => pending_content
             .iter()
             .take_while(|text| text.after_calls <= call_index)
             .count(),
-        None => pending_text.len(),
+        None => pending_content.len(),
     };
-    for text in pending_text.drain(..count) {
+    for content in pending_content.drain(..count) {
         events.push((
             "content_block_start",
             AnthropicStreamEvent::ContentBlockStart {
                 index: *block_index,
-                content_block: AnthropicResponseContentBlock::Text {
-                    text: String::new(),
-                    citations: None,
+                content_block: match content.kind {
+                    PendingContentKind::Text => AnthropicResponseContentBlock::Text {
+                        text: String::new(),
+                        citations: None,
+                    },
+                    PendingContentKind::Thinking => AnthropicResponseContentBlock::Thinking {
+                        thinking: String::new(),
+                        signature: String::new(),
+                    },
                 },
             },
             None,
         ));
-        for (fragment, usage) in text.fragments {
+        for (fragment, usage) in content.fragments {
             events.push((
                 "content_block_delta",
                 AnthropicStreamEvent::ContentBlockDelta {
                     index: *block_index,
-                    delta: AnthropicDelta::TextDelta { text: fragment },
+                    delta: match content.kind {
+                        PendingContentKind::Text => AnthropicDelta::TextDelta { text: fragment },
+                        PendingContentKind::Thinking => {
+                            AnthropicDelta::ThinkingDelta { thinking: fragment }
+                        }
+                    },
                 },
                 Some(usage),
+            ));
+        }
+        if content.kind == PendingContentKind::Thinking {
+            events.push((
+                "content_block_delta",
+                AnthropicStreamEvent::ContentBlockDelta {
+                    index: *block_index,
+                    delta: AnthropicDelta::SignatureDelta {
+                        signature: "erased".into(),
+                    },
+                },
+                None,
             ));
         }
         events.push((
@@ -969,6 +1020,12 @@ impl AnthropicStreamConverter {
         }
     }
 
+    fn append_text_block_close_tagged(&mut self, events: &mut Vec<TaggedEvent>) {
+        if let Some(event) = self.close_text_block() {
+            events.push(make_tagged_event("content_block_stop", &event));
+        }
+    }
+
     /// Like `process_chunk` but returns tagged events for test assertions.
     fn process_chunk_tagged(
         &mut self,
@@ -1005,28 +1062,34 @@ impl AnthropicStreamConverter {
             if let Some(ref reasoning) = delta.reasoning_content
                 && !reasoning.is_empty()
             {
-                if !self.thinking_block_started {
-                    self.thinking_block_started = true;
-                    self.thinking_block_index = self.next_block_index;
-                    self.next_block_index += 1;
+                if !self.tool_call_states.is_empty() {
+                    self.buffer_content(PendingContentKind::Thinking, reasoning, &usage_snapshot);
+                } else {
+                    self.append_text_block_close_tagged(&mut events);
+                    if !self.thinking_block_started || self.thinking_block_closed {
+                        self.thinking_block_started = true;
+                        self.thinking_block_closed = false;
+                        self.thinking_block_index = self.next_block_index;
+                        self.next_block_index += 1;
 
-                    let ev = AnthropicStreamEvent::ContentBlockStart {
+                        let ev = AnthropicStreamEvent::ContentBlockStart {
+                            index: self.thinking_block_index,
+                            content_block: AnthropicResponseContentBlock::Thinking {
+                                thinking: String::new(),
+                                signature: String::new(),
+                            },
+                        };
+                        events.push(make_tagged_event("content_block_start", &ev));
+                    }
+
+                    let ev = AnthropicStreamEvent::ContentBlockDelta {
                         index: self.thinking_block_index,
-                        content_block: AnthropicResponseContentBlock::Thinking {
-                            thinking: String::new(),
-                            signature: String::new(),
+                        delta: AnthropicDelta::ThinkingDelta {
+                            thinking: reasoning.clone(),
                         },
                     };
-                    events.push(make_tagged_event("content_block_start", &ev));
+                    events.push(make_tagged_event("content_block_delta", &ev));
                 }
-
-                let ev = AnthropicStreamEvent::ContentBlockDelta {
-                    index: self.thinking_block_index,
-                    delta: AnthropicDelta::ThinkingDelta {
-                        thinking: reasoning.clone(),
-                    },
-                };
-                events.push(make_tagged_event("content_block_delta", &ev));
             }
 
             let content_text = match &delta.content {
@@ -1045,11 +1108,12 @@ impl AnthropicStreamConverter {
                 self.append_thinking_block_close_tagged(&mut events);
 
                 self.usage.output_tokens += 1;
-                if self.text_block_closed || !self.tool_call_states.is_empty() {
-                    self.buffer_text(text, &usage_snapshot);
+                if !self.tool_call_states.is_empty() {
+                    self.buffer_content(PendingContentKind::Text, text, &usage_snapshot);
                 } else {
-                    if !self.text_block_started {
+                    if !self.text_block_started || self.text_block_closed {
                         self.text_block_started = true;
+                        self.text_block_closed = false;
                         self.text_block_index = self.next_block_index;
                         self.next_block_index += 1;
 
@@ -1077,13 +1141,7 @@ impl AnthropicStreamConverter {
                 // Close thinking block before tool blocks
                 self.append_thinking_block_close_tagged(&mut events);
 
-                if self.text_block_started && !self.text_block_closed {
-                    self.text_block_closed = true;
-                    let ev = AnthropicStreamEvent::ContentBlockStop {
-                        index: self.text_block_index,
-                    };
-                    events.push(make_tagged_event("content_block_stop", &ev));
-                }
+                self.append_text_block_close_tagged(&mut events);
 
                 for tool_call in tool_calls {
                     self.record_tool_call(tool_call, &usage_snapshot);
@@ -1110,12 +1168,7 @@ impl AnthropicStreamConverter {
         // Close thinking block if not already closed
         self.append_thinking_block_close_tagged(&mut events);
 
-        if self.text_block_started && !self.text_block_closed {
-            let ev = AnthropicStreamEvent::ContentBlockStop {
-                index: self.text_block_index,
-            };
-            events.push(make_tagged_event("content_block_stop", &ev));
-        }
+        self.append_text_block_close_tagged(&mut events);
 
         // EOF fallback; a finish-triggered drain leaves no events here.
         for (event_type, event, _usage) in self.drain_buffered_tool_events(true) {
@@ -1180,6 +1233,7 @@ pub mod test_fixtures {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Default::default(),
         }
     }
 
@@ -1254,6 +1308,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Default::default(),
         }
     }
 
@@ -2108,6 +2163,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Default::default(),
         }
     }
 
@@ -3030,6 +3086,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            token_parsed_choices: Default::default(),
         }
     }
 
@@ -3060,6 +3117,85 @@ mod tests {
         }
         assert_eq!(open, None, "a block was left open");
         types
+    }
+
+    #[rstest::rstest]
+    #[case::thinking_first(
+        vec![reasoning_chunk("r1"), text_chunk("A"), reasoning_chunk("r2"), text_chunk("B")],
+        &["thinking", "text", "thinking", "text"],
+        &["r1", "A", "r2", "B"]
+    )]
+    #[case::text_first(
+        vec![text_chunk("A"), reasoning_chunk("r1"), text_chunk("B"), reasoning_chunk("r2")],
+        &["text", "thinking", "text", "thinking"],
+        &["A", "r1", "B", "r2"]
+    )]
+    #[case::after_tools(
+        vec![
+            reasoning_chunk("r1"),
+            text_chunk("A"),
+            tool_call_chunk(0, Some("call-a"), Some("first"), Some("{}")),
+            reasoning_chunk("r2"),
+            text_chunk("B"),
+            tool_call_chunk(1, Some("call-b"), Some("second"), Some("{}")),
+            text_chunk("C"),
+        ],
+        &["thinking", "text", "tool_use", "thinking", "text", "tool_use", "text"],
+        &["r1", "A", "r2", "B", "C"]
+    )]
+    #[tokio::test]
+    async fn channel_transitions_reopen_distinct_anthropic_blocks(
+        #[case] chunks: Vec<NvCreateChatCompletionStreamResponse>,
+        #[case] expected_blocks: &[&str],
+        #[case] expected_fragments: &[&str],
+    ) {
+        for packed in [false, true] {
+            let mut converter = AnthropicStreamConverter::new("model".into(), 0);
+            let mut events = Vec::new();
+            if packed {
+                let mut chunk = text_chunk("");
+                chunk.inner.choices = chunks
+                    .iter()
+                    .flat_map(|chunk| chunk.inner.choices.clone())
+                    .collect();
+                converter.append_chunk_events(&chunk, &mut events);
+            } else {
+                for chunk in &chunks {
+                    converter.append_chunk_events(chunk, &mut events);
+                }
+            }
+            converter.append_chunk_events(&finish_chunk(FinishReason::Stop), &mut events);
+            converter.append_end_events(&mut events);
+            let values = sse_values(events).await;
+            assert_eq!(block_types(&values), expected_blocks, "packed={packed}");
+            let fragments: Vec<_> = values
+                .iter()
+                .filter_map(|event| {
+                    event["delta"]["thinking"]
+                        .as_str()
+                        .or_else(|| event["delta"]["text"].as_str())
+                })
+                .collect();
+            assert_eq!(fragments, expected_fragments, "packed={packed}");
+            let signatures = values
+                .iter()
+                .filter(|event| event["delta"]["type"] == "signature_delta")
+                .count();
+            assert_eq!(
+                signatures,
+                expected_blocks
+                    .iter()
+                    .filter(|kind| **kind == "thinking")
+                    .count()
+            );
+            assert_eq!(
+                values
+                    .iter()
+                    .filter(|event| event["type"] == "message_stop")
+                    .count(),
+                1
+            );
+        }
     }
 
     /// Text after a tool call keeps its place among the tool blocks, in a text

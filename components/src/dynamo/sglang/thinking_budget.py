@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from functools import lru_cache
 from typing import Any
 
@@ -79,8 +79,10 @@ def _validate_server_config(server_args: Any, engine: Any | None) -> None:
 
     from sglang.srt.environ import envs
 
+    tokenizer_manager = getattr(engine, "tokenizer_manager", None)
+    tokenizer = getattr(tokenizer_manager, "tokenizer", None)
     if (
-        _token_filter_is_active(reasoning_parser)
+        _token_filter_is_active(reasoning_parser, tokenizer)
         or envs.SGLANG_MAX_THINK_TOKENS.get() >= 0
     ):
         return
@@ -93,15 +95,29 @@ def _validate_server_config(server_args: Any, engine: Any | None) -> None:
 
 
 @lru_cache(maxsize=None)
-def _token_filter_is_active(reasoning_parser: str) -> bool:
-    """Return whether the parser's excluded tokens activate its token filter."""
+def _reasoning_filter_setup(
+    reasoning_parser: str,
+) -> bool | Callable[[Any], list[int]]:
+    """Cache validation metadata, independently of a worker's tokenizer."""
     try:
         parser = _create_reasoning_parser(reasoning_parser)
     except (TypeError, ValueError) as exc:
         raise InvalidArgument(
             f"Unable to validate SGLang reasoning parser {reasoning_parser!r}: {exc}"
         ) from exc
+    excluded_id_getter = getattr(parser.detector, "get_think_excluded_token_ids", None)
+    if excluded_id_getter is not None:
+        # Retain only this validation getter; the detector never parses output.
+        return excluded_id_getter
     return bool(parser.detector.think_excluded_tokens)
+
+
+def _token_filter_is_active(reasoning_parser: str, tokenizer: Any | None) -> bool:
+    """Evaluate native exclusions against the current worker's tokenizer."""
+    setup = _reasoning_filter_setup(reasoning_parser)
+    if isinstance(setup, bool):
+        return setup
+    return tokenizer is not None and bool(setup(tokenizer))
 
 
 def apply_thinking_budget(

@@ -96,7 +96,7 @@ A rising `max_seq_len_exceeded` counter means your limit may be too low for the 
 
 ## Known Limitations
 
-Migration is silently skipped for two request types even when `--migration-limit` is greater than 0. Know these before relying on it:
+Migration is skipped for the following request types even when `--migration-limit` is greater than 0:
 
 ### Multiple Choices (`n > 1`)
 
@@ -105,6 +105,14 @@ Request migration is **not supported** for OpenAI-compatible requests that ask f
 ### Guided Decoding (Structured Output)
 
 Request migration is **not supported** for requests that use guided decoding (structured output / JSON schema). When a worker fails mid-stream, the error is propagated to the client instead of migrating. Inference backends initialize the guided-decoding finite state machine (FSM) fresh for every request and advance it only on newly-generated tokens; a migrated worker replays prior tokens as context but starts the FSM from the schema root, and that mismatch produces corrupted output (typically duplicated or nested JSON). This applies equally to all backends (vLLM, SGLang, TRT-LLM).
+
+### Token-native Ergo
+
+Ergo models receive zero retries, even when `--migration-limit` is greater than 0. This applies with `--dyn-chat-processor dynamo` and `--dyn-chat-processor sglang` (see the [Ergo recipe](../../recipes/model-recipes/ergo.mdx)), to plain single-choice requests, and to failures both before the first token and mid-stream.
+
+When a positive migration limit is disabled by a model's capability, the frontend logs a warning when it builds that model's pipeline. The warning includes the model name, configured limit and effective limit of `0`.
+
+Frontend parser and decoder state survives retries. SGLang serves Ergo with strict thinking, and a replacement worker restarts its reasoning filter from the beginning. Migration also does not carry over thinking-budget counters. In GB200 tests, a retry after reasoning had finished repeated the answer.
 
 ## Benefits
 
