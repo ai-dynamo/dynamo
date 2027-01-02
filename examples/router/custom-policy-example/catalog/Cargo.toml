@@ -17,4 +17,5 @@ simple-filter-score-pick-policy = { package = "dynamo-custom-policy-example-simp
 disagg-filter-score-pick-policy = { package = "dynamo-custom-policy-example-disagg-filter-score-pick", path = "../disagg-filter-score-pick" }
 simple-stacked-score-pick-policy = { package = "dynamo-custom-policy-example-simple-stacked-score-pick", path = "../simple-stacked-score-pick" }
 adaptive-imbalance-policy = { package = "dynamo-custom-policy-example-adaptive-imbalance", path = "../adaptive-imbalance" }
+lmetric-policy = { package = "dynamo-custom-policy-example-lmetric", path = "../lmetric" }
 dynamo-kv-router = { workspace = true }
