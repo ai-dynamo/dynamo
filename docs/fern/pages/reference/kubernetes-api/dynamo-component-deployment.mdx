@@ -456,6 +456,8 @@ The operator maintains observed state under `status`.
 <ParamField path="status.conditions" type="[]metav1.Condition">
   Standard Kubernetes conditions. `Available` reports whether the component is serving traffic; `DynamoComponentReady` reports whether the underlying Dynamo component is ready.
 
+  A condition's `observedGeneration` records the spec generation the controller evaluated. When the controller records a reconciliation error, it sets `Available` to `False` for that generation without advancing the top-level `status.observedGeneration`. Conditions carried forward retain their previous generation. Existing deployments gain condition-level values as the controller recomputes their conditions.
+
   For a Deployment-backed component, `Available` is `False` with reason `ContainerCrashLooping` while a not-Ready Pod that the Deployment selects, other than one being deleted, has a container that restarted at least twice and is down after a non-zero exit. During a rollout this includes Pods of the previous template. LeaderWorkerSet-backed components do not report it.
 
   When the workload cannot render, for example because its `checkpointRef` PodSnapshot was deleted, the operator can lower an owned Deployment or LeaderWorkerSet to an explicit `replicas` target, including an intermediate rolling-update target. The fallback never raises replicas or changes the Pod template. Scale-up requires successful rendering and normal sync. API writes and dependency read failures remain retryable.
