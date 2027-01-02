@@ -39,6 +39,57 @@ use crate::prelude::{
     WorkerId, WorkerWithDpRank,
 };
 
+/// A rare conflicting restore anchor is checked in the same walk as every
+/// other conflict. Each depth names only the ranks that need its hash.
+pub(super) type RestoreChecks =
+    FxHashMap<usize, Vec<(WorkerWithDpRank, Option<ExternalSequenceBlockHash>)>>;
+
+/// A block observed on a hint-only branch has no active local rank.
+pub(super) trait TierObserver {
+    fn on_worker(&mut self, _worker: WorkerWithDpRank) {}
+    fn on_owner(&mut self, _owner: ResidencyOwnerKey) {}
+    fn on_block(
+        &mut self,
+        position: usize,
+        hash: ExternalSequenceBlockHash,
+        active: Option<&dyn Fn(&WorkerWithDpRank) -> bool>,
+    );
+}
+
+impl<T: MatchObserver> TierObserver for T {
+    fn on_worker(&mut self, worker: WorkerWithDpRank) {
+        self.observe_worker(worker);
+    }
+    fn on_owner(&mut self, owner: ResidencyOwnerKey) {
+        self.observe_cache_owner(owner);
+    }
+    fn on_block(
+        &mut self,
+        position: usize,
+        hash: ExternalSequenceBlockHash,
+        _active: Option<&dyn Fn(&WorkerWithDpRank) -> bool>,
+    ) {
+        self.observe_block(position, hash);
+    }
+}
+
+impl TierObserver for RestoreChecks {
+    fn on_block(
+        &mut self,
+        position: usize,
+        hash: ExternalSequenceBlockHash,
+        active: Option<&dyn Fn(&WorkerWithDpRank) -> bool>,
+    ) {
+        if let (Some(active), Some(targets)) = (active, self.get_mut(&position)) {
+            for (worker, anchor) in targets {
+                if active(worker) {
+                    *anchor = Some(hash);
+                }
+            }
+        }
+    }
+}
+
 type WorkerSet = FxHashSet<WorkerWithDpRank>;
 type HintSourceSet = FxHashSet<ResidencyOwnerKey>;
 
@@ -121,7 +172,7 @@ impl FetchSources {
         local_frontier: bool,
         covered_by_root: impl Fn(KvTransferCandidateSource) -> bool,
         extensions: &mut KvTransferExtensions,
-        observer: &mut Option<&mut dyn MatchObserver>,
+        observer: &mut Option<&mut dyn TierObserver>,
         view: OwnerView<'_>,
         snapshot: &ResidencyRoutingSnapshot,
     ) {
@@ -165,10 +216,10 @@ impl FetchSources {
                         if let Some(observer) = observer.as_mut() {
                             match source {
                                 KvTransferCandidateSource::Worker(worker) => {
-                                    observer.observe_worker(worker)
+                                    observer.on_worker(worker)
                                 }
                                 KvTransferCandidateSource::CacheOwner(key) => {
-                                    observer.observe_cache_owner(key)
+                                    observer.on_owner(key)
                                 }
                             }
                         }
@@ -1305,14 +1356,14 @@ impl LowerTierIndexer {
         continuations: &std::collections::HashMap<WorkerWithDpRank, LowerTierContinuation, S>,
         retain_kv_transfer_extensions: bool,
         snapshot: &ResidencyRoutingSnapshot,
-        mut observer: Option<&mut dyn MatchObserver>,
+        mut observer: Option<&mut dyn TierObserver>,
     ) -> LowerTierMatchDetails
     where
         S: BuildHasher,
     {
         if let Some(observer) = observer.as_mut() {
             for worker in continuations.keys() {
-                observer.observe_worker(*worker);
+                observer.on_worker(*worker);
             }
         }
         let owners = self.owners.snapshot.load();
@@ -1350,7 +1401,7 @@ impl LowerTierIndexer {
                 let sources = self.root_router_hint_sources(first_hash, snapshot);
                 if let Some(observer) = observer.as_mut() {
                     for source in &sources {
-                        observer.observe_cache_owner(*source);
+                        observer.on_owner(*source);
                     }
                 }
                 if !sources.is_empty() {
@@ -1643,7 +1694,7 @@ fn advance_state_to_breakpoint(
     overflow: &mut FrontierBuckets,
     final_states: &mut FinalStates,
     mut kv_transfer_extensions: Option<&mut KvTransferExtensions>,
-    observer: &mut Option<&mut dyn MatchObserver>,
+    observer: &mut Option<&mut dyn TierObserver>,
     view: OwnerView<'_>,
     snapshot: &ResidencyRoutingSnapshot,
 ) {
@@ -1789,7 +1840,12 @@ fn advance_state_to_breakpoint(
 
         let child_hash = edge.child_hash();
         if let Some(observer) = observer.as_mut() {
-            observer.observe_block(cur_pos + 1, child_hash);
+            let has = |rank: &WorkerWithDpRank| active_workers.contains(rank);
+            observer.on_block(
+                cur_pos + 1,
+                child_hash,
+                (!active_workers.is_empty()).then_some(&has),
+            );
         }
         if let Some(extensions) = kv_transfer_extensions.as_deref_mut()
             && !extensions.record_block(cur_pos, child_hash)
@@ -1841,7 +1897,7 @@ fn advance_scalar(
     overflow: &mut FrontierBuckets,
     final_states: &mut FinalStates,
     mut kv_transfer_extensions: Option<&mut KvTransferExtensions>,
-    observer: &mut Option<&mut dyn MatchObserver>,
+    observer: &mut Option<&mut dyn TierObserver>,
     view: OwnerView<'_>,
     snapshot: &ResidencyRoutingSnapshot,
 ) {
@@ -1895,7 +1951,8 @@ fn advance_scalar(
 
         let child_hash = owners.child_hash();
         if let Some(observer) = observer.as_mut() {
-            observer.observe_block(cur_pos + 1, child_hash);
+            let has = |rank: &WorkerWithDpRank| worker.as_ref() == Some(rank);
+            observer.on_block(cur_pos + 1, child_hash, worker.is_some().then_some(&has));
         }
         if let Some(extensions) = kv_transfer_extensions.as_deref_mut()
             && !extensions.record_block(cur_pos, child_hash)

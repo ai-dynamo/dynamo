@@ -5,6 +5,7 @@
 //! projection, and the per-lookup routing snapshot the lower tiers pin.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -166,13 +167,14 @@ pub struct ResolvedRouterHintSource {
 pub struct ResidencyRoutingSnapshot {
     projection: ResidencyProjection,
     router_hint_sources: FxHashMap<ResidencyOwnerKey, ResolvedRouterHintSource>,
+    pub(crate) host_restore_blocks: FxHashMap<WorkerWithDpRank, NonZeroUsize>,
 }
 
 impl ResidencyRoutingSnapshot {
     pub fn from_projection(projection: ResidencyProjection) -> Self {
         Self {
             projection,
-            router_hint_sources: FxHashMap::default(),
+            ..Self::default()
         }
     }
 
@@ -202,7 +204,25 @@ impl ResidencyRoutingSnapshot {
         Self {
             projection,
             router_hint_sources,
+            ..Self::default()
         }
+    }
+
+    /// Limit this rank's HostPinned restores to complete, root-aligned objects
+    /// of `blocks` routing blocks. Set only for a connector that explicitly
+    /// guarantees this layout. Event block size and batch length do not imply it.
+    /// Omit ranks that can restore a partial tail. One restores native behavior.
+    pub fn with_host_restore_blocks(
+        mut self,
+        worker: WorkerWithDpRank,
+        blocks: NonZeroUsize,
+    ) -> Self {
+        if blocks.get() == 1 {
+            self.host_restore_blocks.remove(&worker);
+        } else {
+            self.host_restore_blocks.insert(worker, blocks);
+        }
+        self
     }
 
     pub fn projection(&self) -> &ResidencyProjection {
