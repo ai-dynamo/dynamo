@@ -157,7 +157,7 @@ fn prefill_clamps_generation_and_disables_decode_only_options() {
     };
     let mapped = build(&request, DisaggregationMode::Prefill).unwrap();
     assert_eq!(sampling(&mapped).max_new_tokens, Some(1));
-    assert_eq!(sampling(&mapped).min_new_tokens, None);
+    assert_eq!(sampling(&mapped).min_new_tokens, Some(1));
     assert_eq!(logprob_controls(&mapped), (false, 0, -1));
     let (host, port, room) = rendezvous(&mapped).unwrap();
     assert_eq!((host.as_str(), port), ("prefill", 5000));
