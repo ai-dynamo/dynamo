@@ -2080,3 +2080,42 @@ async def test_encode_response_read_reports_malformed_peer_metadata(operation_ki
         connector.begin_read.assert_not_called()
     else:
         connector.begin_read.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("embeddings_shape", ["bad"]),
+        ("embeddings_dtype", []),
+        (
+            "auxiliary_data",
+            {"bad_tensor": {"data": ["bad"], "shape": [1], "dtype": "torch.float32"}},
+        ),
+    ],
+)
+async def test_encode_response_reconstruction_reports_malformed_peer_tensors(
+    field, value
+):
+    read_op = MagicMock()
+    read_op.wait_for_completion = AsyncMock()
+    connector = MagicMock()
+    connector.begin_read = AsyncMock(return_value=read_op)
+    response = {
+        "embeddings_shape": [2, 2],
+        "embeddings_dtype": "torch.float32",
+        "nixl_readable_metadata": {
+            "descriptors": [{"ptr": 1, "size": 16, "device": "cpu"}],
+            "operation_kind": 1,
+            "notification_key": "test-read",
+            "nixl_metadata": "metadata",
+        },
+        field: value,
+    }
+    with pytest.raises(RuntimeError) as error:
+        await EncodeHelper.read_embeddings_from_encode_response(response, connector)
+    assert isinstance(error.value.__cause__, (ValueError, TypeError))
+    if field == "auxiliary_data":
+        read_op.wait_for_completion.assert_awaited_once()
+    else:
+        connector.begin_read.assert_not_awaited()

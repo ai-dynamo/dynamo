@@ -181,10 +181,13 @@ class EncodeHelper:
             raise RuntimeError(str(error)) from error
 
         # Dynamically allocate tensor with correct shape and dtype
-        embeddings_dtype = EncodeHelper.get_torch_dtype_from_string(
-            embeddings_dtype_str
-        )
-        encodings_tensor = torch.zeros(*embeddings_shape, dtype=embeddings_dtype)
+        try:
+            embeddings_dtype = EncodeHelper.get_torch_dtype_from_string(
+                embeddings_dtype_str
+            )
+            encodings_tensor = torch.zeros(*embeddings_shape, dtype=embeddings_dtype)
+        except (ValueError, TypeError) as error:
+            raise RuntimeError(str(error)) from error
 
         # Create descriptor for our allocated tensor
         descriptor = nixl_connect.Descriptor(encodings_tensor)
@@ -204,9 +207,12 @@ class EncodeHelper:
         # Reconstruct original format and return
         if auxiliary_data:
             # Deserialize auxiliary tensors and reconstruct dictionary format
-            deserialized_auxiliary = EncodeHelper.deserialize_tensor_dict(
-                auxiliary_data
-            )
+            try:
+                deserialized_auxiliary = EncodeHelper.deserialize_tensor_dict(
+                    auxiliary_data
+                )
+            except (ValueError, TypeError) as error:
+                raise RuntimeError(str(error)) from error
             result = {"mm_embeddings": encodings_tensor}
             result.update(deserialized_auxiliary)
             return result
