@@ -220,6 +220,8 @@ struct Engine {
     /// as vLLM's gate does while an elastic-EP resize runs or once a rank is
     /// retired. The engine behind it keeps running.
     gate: Option<&'static str>,
+    completion_gate: Option<oneshot::Receiver<()>>,
+    fail_next_model_lookup: bool,
     /// The front end has answered a status poll with `dead`.
     served_dead: bool,
     /// The front end exits right after it first answers `dead`.
@@ -249,6 +251,8 @@ impl Engine {
             idle: false,
             unreachable: false,
             gate: None,
+            completion_gate: None,
+            fail_next_model_lookup: false,
             served_dead: false,
             exit_after_dead: false,
             die_on_order: false,
@@ -532,6 +536,17 @@ impl FakeWorld {
         self.lock().orders.clone()
     }
 
+    /// Record the next completion but hold its response until released.
+    pub fn block_next_completion(&self, rank: u32) -> oneshot::Sender<()> {
+        let (release, gate) = oneshot::channel();
+        self.engine(rank, |engine| engine.completion_gate = Some(gate));
+        release
+    }
+
+    pub fn fail_next_model_lookup(&self, rank: u32) {
+        self.engine(rank, |engine| engine.fail_next_model_lookup = true);
+    }
+
     pub fn wakes(&self) -> Vec<Wake> {
         self.lock().wakes.clone()
     }
@@ -681,14 +696,21 @@ async fn status(State(front): State<Front>) -> Response {
         .into_response()
 }
 
-async fn models(State(front): State<Front>) -> Json<Value> {
+async fn models(State(front): State<Front>) -> Result<Json<Value>, StatusCode> {
     hang_if_unreachable(&front).await;
-    Json(json!({"object": "list", "data": [{"id": "fake-model", "object": "model"}]}))
+    let mut world = front.world.lock().unwrap();
+    let engine = world.engines.get_mut(&front.rank).unwrap();
+    if std::mem::take(&mut engine.fail_next_model_lookup) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(Json(
+        json!({"object": "list", "data": [{"id": "fake-model", "object": "model"}]}),
+    ))
 }
 
 async fn completions(State(front): State<Front>, Json(body): Json<Value>) -> Json<Value> {
     hang_if_unreachable(&front).await;
-    let faulted = {
+    let (faulted, gate) = {
         let mut world = front.world.lock().unwrap();
         if body["model"] != "fake-model" || body["max_tokens"] != 1 {
             world
@@ -699,10 +721,15 @@ async fn completions(State(front): State<Front>, Json(body): Json<Value>) -> Jso
             rank: front.rank,
             at: Instant::now(),
         });
-        world.faulted
+        let engine = world.engines.get_mut(&front.rank).unwrap();
+        let gate = engine.completion_gate.take();
+        (world.faulted, gate)
     };
     if faulted {
         notice(&front.world, front.rank);
+    }
+    if let Some(gate) = gate {
+        let _ = gate.await;
     }
     Json(json!({
         "id": "cmpl-fake",
@@ -1214,12 +1241,22 @@ impl Running {
         settings: Settings,
         rounds: Arc<dyn RoundStore>,
     ) -> Self {
+        Self::start_ranks_with_wake_timeout(fake, ranks, settings, rounds, ms(250))
+    }
+
+    pub fn start_ranks_with_wake_timeout(
+        fake: &FakeWorld,
+        ranks: impl IntoIterator<Item = u32>,
+        settings: Settings,
+        rounds: Arc<dyn RoundStore>,
+        wake_timeout: Duration,
+    ) -> Self {
         let client = http_client().unwrap();
         let ranks = ranks
             .into_iter()
             .map(|rank| {
                 let url = fake.url(rank).parse().unwrap();
-                let engine = HttpEngine::new(client.clone(), &url, ms(250), ms(250)).unwrap();
+                let engine = HttpEngine::new(client.clone(), &url, ms(250), wake_timeout).unwrap();
                 let member = Rank {
                     engine: Arc::new(engine),
                     store_host: store_host(rank),

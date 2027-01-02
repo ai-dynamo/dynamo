@@ -7,17 +7,20 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use common::{
-    FakeWorld, FrontEnd, RETIRED, Running, SCALING, STORE_PORT_BASE, Status, Timing, file_store,
-    ms, settings, store_host, wait_until,
+    FakeWorld, FrontEnd, RETIRED, RecordingEscalator, Running, SCALING, STORE_PORT_BASE, Status,
+    Timing, file_store, ms, settings, store_host, wait_until,
 };
-use dynamo_ft_controller::controller::{ConfigError, Event, Outcome};
+use dynamo_ft_controller::controller::{ConfigError, Controller, Event, Outcome, Rank};
 use dynamo_ft_controller::decision::StoreAddr;
 use dynamo_ft_controller::engine::{ApplyError, EngineFt, HttpEngine, http_client};
-use dynamo_ft_controller::protocol::{ApplyRequest, Instruction, round_params};
+use dynamo_ft_controller::protocol::{
+    ApplyRequest, EngineReport, EngineStatus, Instruction, round_params,
+};
 use dynamo_ft_controller::round::{FileRoundStore, MemoryRoundStore, RoundRecord, RoundStore};
 use serde_json::{Value, json};
 
@@ -685,6 +688,172 @@ async fn an_unreachable_rank_with_healthy_survivors_is_not_escalated() {
     assert!(escalator.calls.lock().unwrap().is_empty());
     assert_clean(&fake);
     assert_eq!(controller.stop().await, Outcome::Stopped);
+}
+
+async fn within_deadline(test: impl Future<Output = ()>) {
+    tokio::time::timeout(Duration::from_secs(10), test)
+        .await
+        .expect("wake test exceeded 10 s");
+}
+
+async fn expect_wake(controller: &mut Running, expected: &[u32]) {
+    match controller.next_event().await {
+        Event::Woke(ranks) => assert_eq!(ranks, expected),
+        other => panic!("expected a wake to {expected:?}, got {other:?}"),
+    }
+}
+
+async fn start_blocked_wake() -> (FakeWorld, Running, tokio::sync::oneshot::Sender<()>) {
+    let fake = FakeWorld::start(3, Timing::default()).await;
+    let mut config = settings("w-slow-wake");
+    config.policy.wake_max_gap = Duration::from_secs(2);
+    let mut controller = Running::start_ranks_with_wake_timeout(
+        &fake,
+        fake.members(),
+        config,
+        Arc::new(MemoryRoundStore::default()),
+        Duration::from_secs(30),
+    );
+    controller.formed().await;
+    let release = fake.block_next_completion(0);
+    fake.answer_503(2, Some(SCALING));
+    expect_wake(&mut controller, &[0, 1]).await;
+    wait_until(|| fake.wakes_of(0) >= 1 && fake.wakes_of(1) >= 1).await;
+    (fake, controller, release)
+}
+
+async fn restore_contact(fake: &FakeWorld, mut controller: Running, rank: u32) {
+    fake.answer_503(rank, None);
+    controller.cleared().await;
+    assert!(fake.orders().is_empty());
+    assert!(controller.escalator.calls.lock().unwrap().is_empty());
+    assert_clean(fake);
+    assert_eq!(controller.stop().await, Outcome::Stopped);
+}
+
+#[tokio::test]
+async fn a_slow_wake_does_not_overlap_or_advance_backoff() {
+    within_deadline(async {
+        let (fake, mut controller, release) = start_blocked_wake().await;
+        wait_until(|| fake.wakes_of(1) >= 3).await;
+        assert_eq!(fake.wakes_of(0), 1, "overlapping wakes to rank 0");
+        expect_wake(&mut controller, &[1]).await;
+        expect_wake(&mut controller, &[1]).await;
+
+        // Both ranks were due together. Counting the two skipped attempts
+        // would delay rank 0 another 800 ms, well beyond five 20 ms polls.
+        let polls = fake.polls(0);
+        release.send(()).unwrap();
+        wait_until(|| fake.wakes_of(0) >= 2).await;
+        assert!(
+            fake.polls(0) <= polls + 5,
+            "rank 0 did not retry within five polls"
+        );
+        expect_wake(&mut controller, &[0]).await;
+
+        restore_contact(&fake, controller, 2).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pending_wake_survives_incident_clearance() {
+    within_deadline(async {
+        let (fake, mut controller, release) = start_blocked_wake().await;
+        fake.answer_503(2, None);
+        controller.cleared().await;
+
+        fake.answer_503(2, Some(SCALING));
+        expect_wake(&mut controller, &[1]).await;
+        wait_until(|| fake.wakes_of(1) >= 2).await;
+        assert_eq!(fake.wakes_of(0), 1);
+
+        release.send(()).unwrap();
+        expect_wake(&mut controller, &[0]).await;
+        wait_until(|| fake.wakes_of(0) >= 2).await;
+        restore_contact(&fake, controller, 2).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_model_lookup_allows_another_wake() {
+    within_deadline(async {
+        let fake = FakeWorld::start(2, Timing::default()).await;
+        let mut controller = Running::start(
+            &fake,
+            settings("w-model"),
+            Arc::new(MemoryRoundStore::default()),
+        );
+        controller.formed().await;
+        fake.fail_next_model_lookup(0);
+        fake.answer_503(1, Some(SCALING));
+
+        // Only the second wake gets as far as the completion endpoint.
+        expect_wake(&mut controller, &[0]).await;
+        expect_wake(&mut controller, &[0]).await;
+        wait_until(|| fake.wakes_of(0) >= 1).await;
+        restore_contact(&fake, controller, 1).await;
+        assert_eq!(fake.wakes_of(0), 1);
+    })
+    .await;
+}
+
+struct PanicOnce {
+    status: EngineStatus,
+    attempts: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl EngineFt for PanicOnce {
+    async fn status(&self) -> Result<EngineReport> {
+        Ok(EngineReport::with_status(self.status.clone()))
+    }
+
+    async fn apply(&self, _: &ApplyRequest) -> Result<(), ApplyError> {
+        panic!("unexpected recovery order")
+    }
+
+    async fn wake(&self) -> Result<()> {
+        if self.attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+            panic!("first wake panicked");
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_panicked_wake_is_retried_after_backoff() {
+    let engine = |status| {
+        Arc::new(PanicOnce {
+            status,
+            attempts: AtomicUsize::new(0),
+        })
+    };
+    let survivor = engine(EngineStatus::Healthy);
+    let ranks = [(0, survivor.clone()), (1, engine(EngineStatus::Dead))]
+        .into_iter()
+        .map(|(rank, engine)| {
+            let store_host = store_host(rank);
+            (rank, Rank { engine, store_host })
+        })
+        .collect();
+    let config = settings("w-panic");
+    let earliest_retry = 3 * config.policy.wake_after;
+    let controller = Controller::new(
+        config,
+        ranks,
+        Arc::new(MemoryRoundStore::default()),
+        Arc::new(RecordingEscalator::default()),
+    )
+    .unwrap();
+    within_deadline(async {
+        let started = Instant::now();
+        let retried = wait_until(|| survivor.attempts.load(Ordering::Relaxed) >= 2);
+        assert_eq!(controller.run(retried).await.unwrap(), Outcome::Stopped);
+        assert!(started.elapsed() >= earliest_retry);
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

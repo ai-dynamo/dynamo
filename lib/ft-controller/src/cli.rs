@@ -80,8 +80,9 @@ pub struct Cli {
     #[arg(long, value_parser = humantime::parse_duration, default_value = "2s")]
     pub wake_after: Duration,
 
-    /// Longest gap between two wakes of one rank. The gap doubles from
-    /// --wake-after up to this and stays there while the fault lasts.
+    /// Maximum scheduled backoff between wakes of one rank. Each wake
+    /// started doubles the interval from --wake-after up to this limit.
+    /// A wake still in flight can delay the next one beyond this limit.
     #[arg(long, value_parser = humantime::parse_duration, default_value = "30s")]
     pub wake_max_gap: Duration,
 

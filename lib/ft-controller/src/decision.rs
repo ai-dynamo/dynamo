@@ -29,13 +29,13 @@ pub struct Policy {
     /// poll interval: the binary's command line checks that, and a host with
     /// its own `EngineFt` must check it too.
     pub unreachable_grace: Duration,
-    /// Survivors that still report healthy this long after the fault was
-    /// suspected get woken with one tiny request. Must be positive: the gap
-    /// between wakes doubles from it.
+    /// Survivors still healthy this long after the fault was suspected
+    /// become eligible for a wake. Must be positive.
     pub wake_after: Duration,
-    /// Longest gap between two wakes of one rank. The gap after the n-th wake
-    /// is `wake_after * 2^n`, capped at this, so wakes go on at a bounded rate
-    /// for as long as the fault lasts.
+    /// Maximum scheduled backoff for one rank. After its n-th dispatch in
+    /// this incident the rank is eligible again after `wake_after * 2^n`,
+    /// capped at this value. A wake still in flight can delay dispatch
+    /// beyond the cap without advancing the backoff.
     pub wake_max_gap: Duration,
     /// Recovery rounds per incident. Must be at least 1. Once they are spent
     /// the controller escalates at once, whatever the survivors report: once
@@ -107,8 +107,8 @@ pub struct StoreState {
 pub enum Decision {
     /// Nothing to do yet; the text says what the controller waits for.
     Wait(String),
-    /// Send one tiny request to each of these idle survivors, so they run a
-    /// step and notice the dead peer.
+    /// These idle survivors are due for a tiny request so they run a step
+    /// and notice the dead peer. Skip ranks with a wake still in flight.
     Wake(Vec<u32>),
     /// Every rank is healthy again and no round was sent: the fault cleared
     /// by itself, for example a rank the controller could not reach answers
@@ -197,7 +197,7 @@ impl Incident {
         &self.dead
     }
 
-    /// Wakes were sent to `ranks` at `now`.
+    /// Record only wakes dispatched at `now` (simulated in a dry run).
     pub fn record_wakes(&mut self, ranks: &[u32], now: Instant) {
         for &rank in ranks {
             let log = self.wakes.entry(rank).or_insert(WakeLog {

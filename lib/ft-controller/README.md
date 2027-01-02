@@ -74,8 +74,13 @@ controller polls once per `--call-timeout`.
    unreachable rank is enough, so an idle world notices a lost node) get one
    tiny completion (`POST {base}/v1/completions`, model from
    `GET {base}/v1/models`, `max_tokens` 1, short timeout, result ignored).
-   The gap between wakes of one rank doubles up to `--wake-max-gap` and
-   stays there while the fault lasts.
+   The controller runs at most one wake per rank at a time, including model
+   lookup, even across incidents. Within an incident, each wake it starts
+   doubles that rank's scheduled retry interval from `--wake-after` up to
+   `--wake-max-gap`. If the previous wake is still in flight when a retry is
+   due, the controller skips that rank without advancing its backoff. It
+   retries on the first eligible poll after the wake finishes, so the actual
+   gap can exceed `--wake-max-gap`.
 5. **Decide.**
    - No fault report from vLLM (say, only some ranks are unreachable):
      nothing but the wakes.
@@ -337,7 +342,7 @@ and so on.
 | `--call-timeout` | `2s` | Timeout of each status poll and order |
 | `--unreachable-grace` | `10s` | During a fault, escalate once a rank has been unreachable this long (nothing proves it dead); must be longer than `--call-timeout` plus `--poll-interval` |
 | `--wake-after` | `2s` | Wake survivors still healthy this long after the fault |
-| `--wake-max-gap` | `30s` | Longest gap between two wakes of one rank |
+| `--wake-max-gap` | `30s` | Maximum scheduled backoff between wakes of one rank |
 | `--wake-timeout` | `2s` | Timeout of a wake request |
 | `--max-rounds` | `3` | Rounds per incident before escalating |
 | `--round-timeout` | none | Escalate if a round has not ended after this; by default it may run until the recovery deadline |
