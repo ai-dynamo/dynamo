@@ -268,6 +268,25 @@ where
         Self::from_client_with_options(client, router_mode, PushRouterOptions::default()).await
     }
 
+    /// Use the configured frontend worker gateway for a generation router.
+    /// Explicit dispatch overrides still take precedence.
+    pub async fn from_client_with_worker_transport(
+        client: Client,
+        router_mode: RouterMode,
+        mut options: PushRouterOptions<T, U>,
+    ) -> anyhow::Result<Self> {
+        if options.dispatch.is_none()
+            && let Some(dispatch) = client.endpoint.drt().worker_grpc_dispatch()
+        {
+            anyhow::ensure!(
+                !router_mode.is_direct_routing(),
+                "gateway-epp requires Frontend worker selection"
+            );
+            options.dispatch = Some(Arc::new(dispatch.clone()));
+        }
+        Self::from_client_with_options(client, router_mode, options).await
+    }
+
     /// Create a new PushRouter from `client` with the given optional capabilities.
     /// A caller-supplied `dispatch` replaces the default final hop;
     /// fault detection stays on, so its `ErrorType` mapping drives report-down,

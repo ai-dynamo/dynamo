@@ -170,7 +170,7 @@ impl RoutingHostBuilder {
             .map_or((None, None), |(indexer, extractor)| {
                 (Some(indexer), Some(extractor))
             });
-        let inner = LlmPushRouter::from_client_with_options(
+        let inner = LlmPushRouter::from_client_with_worker_transport(
             client,
             router_mode,
             PushRouterOptions {

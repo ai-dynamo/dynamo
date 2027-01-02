@@ -1601,7 +1601,7 @@ impl From<dynamo_router_protocol::worker_type::WorkerType> for WorkerType {
 #[pymethods]
 impl DistributedRuntime {
     #[new]
-    #[pyo3(signature = (event_loop, discovery_backend, request_plane, enable_nats=None, *, event_plane=None, response_plane=None))]
+    #[pyo3(signature = (event_loop, discovery_backend, request_plane, enable_nats=None, *, event_plane=None, response_plane=None, worker_gateway_url=None))]
     fn new(
         event_loop: Py<PyAny>,
         discovery_backend: String,
@@ -1609,6 +1609,7 @@ impl DistributedRuntime {
         enable_nats: Option<bool>,
         event_plane: Option<String>,
         response_plane: Option<String>,
+        worker_gateway_url: Option<String>,
     ) -> PyResult<Self> {
         if enable_nats.is_some() {
             Python::attach(|py| {
@@ -1679,7 +1680,13 @@ impl DistributedRuntime {
         };
         let inner = runtime
             .secondary()
-            .block_on(rs::DistributedRuntime::new(runtime, runtime_config))
+            .block_on(async move {
+                let inner = rs::DistributedRuntime::new(runtime, runtime_config).await?;
+                match worker_gateway_url {
+                    Some(url) => inner.with_worker_gateway(url),
+                    None => Ok(inner),
+                }
+            })
             .map_err(to_pyerr)?;
 
         Ok(DistributedRuntime {
@@ -1916,7 +1923,7 @@ impl Endpoint {
         })
     }
 
-    #[pyo3(signature = (generator, graceful_shutdown = true, metrics_labels = None, health_check_payload = None, *, track_response_completion = false))]
+    #[pyo3(signature = (generator, graceful_shutdown = true, metrics_labels = None, health_check_payload = None, *, track_response_completion = false, worker_grpc_port = None))]
     fn serve_endpoint<'p>(
         &self,
         py: Python<'p>,
@@ -1925,7 +1932,14 @@ impl Endpoint {
         metrics_labels: Option<Vec<(String, String)>>,
         health_check_payload: Option<&Bound<'p, PyDict>>,
         track_response_completion: bool,
+        worker_grpc_port: Option<u16>,
     ) -> PyResult<Bound<'p, PyAny>> {
+        if worker_grpc_port == Some(0) {
+            return Err(PyValueError::new_err(
+                "worker_grpc_port must be between 1 and 65535",
+            ));
+        }
+
         // The network engines read the role per request, so one recorded later
         // by `register_model` takes effect from then on, through the gate of
         // the worker this endpoint serves for.
@@ -1963,9 +1977,10 @@ impl Endpoint {
         // inspection, which can silently answer "no", and without the pull line
         // the only symptom would be the absence of the push line.
         let endpoint_name = self.inner.name().to_string();
-        let (ingress, local_engine): (
+        let (ingress, local_engine, grpc_engine): (
             Arc<dyn rs::pipeline::network::PushWorkHandler>,
-            Option<Arc<engine::PythonAsyncEngine>>,
+            rs::local_endpoint_registry::LocalAsyncEngine,
+            Option<Arc<engine::PythonNetworkEngine>>,
         ) = if use_push_egress {
             tracing::info!(endpoint = %endpoint_name, "serving endpoint with push egress");
             // Same handler object, two engines: a refcount bump, not a copy.
@@ -1973,6 +1988,8 @@ impl Endpoint {
                 generator.clone_ref(py),
                 self.event_loop.clone(),
             )?);
+            let grpc_engine = worker_grpc_port
+                .map(|_| Arc::new(local.network_engine(backend_role.clone(), admission.clone())));
             let ingress = PythonPushEgressIngress::for_engine_with_adapter(
                 Arc::new(push_egress::PythonPushEngine::new(
                     generator,
@@ -1983,7 +2000,7 @@ impl Endpoint {
                 python_payload::PythonIngressPayloadAdapter,
             )
             .map_err(to_pyerr)?;
-            (ingress, Some(local))
+            (ingress, local, grpc_engine)
         } else {
             tracing::debug!(endpoint = %endpoint_name, "serving endpoint with pull egress");
             let engine = Arc::new(engine::PythonAsyncEngine::new(
@@ -1991,12 +2008,13 @@ impl Endpoint {
                 self.event_loop.clone(),
             )?);
             let network_engine = Arc::new(engine.network_engine(backend_role, admission));
+            let grpc_engine = worker_grpc_port.map(|_| network_engine.clone());
             let ingress = PythonServerStreamingIngress::for_engine_with_adapter(
                 network_engine,
                 python_payload::PythonIngressPayloadAdapter,
             )
             .map_err(to_pyerr)?;
-            (ingress, Some(engine))
+            (ingress, engine, grpc_engine)
         };
 
         // Convert Python dict to serde_json::Value if provided and validate it's an object
@@ -2036,18 +2054,57 @@ impl Endpoint {
             builder = builder.health_check_payload(payload);
         }
 
-        // Register the engine in the local endpoint registry for in-process calls
-        if let Some(engine) = local_engine {
-            builder = builder.register_local_engine(engine).map_err(to_pyerr)?;
-        }
-
         let graceful_shutdown = graceful_shutdown.unwrap_or(true);
-        crate::future_into_py(py, async move {
-            builder
-                .graceful_shutdown(graceful_shutdown)
-                .start()
-                .await
+        let builder = builder.graceful_shutdown(graceful_shutdown);
+        let Some((port, grpc_engine)) = worker_grpc_port.zip(grpc_engine) else {
+            let builder = builder
+                .register_local_engine(local_engine)
                 .map_err(to_pyerr)?;
+            return crate::future_into_py(
+                py,
+                async move { builder.start().await.map_err(to_pyerr) },
+            );
+        };
+        let runtime = self.inner.drt().clone();
+        crate::future_into_py(py, async move {
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port))
+                .await
+                .map_err(|error| {
+                    to_pyerr(format!(
+                        "could not bind worker gRPC listener on port {port}: {error}"
+                    ))
+                })?;
+            let shutdown = runtime.child_token();
+            let _cancel_on_drop = shutdown.clone().drop_guard();
+            let drain = graceful_shutdown.then(|| runtime.register_graceful_task());
+
+            // Keep native registration and cleanup together if Python cancels its waiter.
+            tokio::spawn(async move {
+                let _drain = drain;
+                let started = builder
+                    .register_local_engine(local_engine)?
+                    .start_with_registration()
+                    .await?;
+                let instance = started.instance().endpoint_instance_id();
+                let grpc = rs::pipeline::network::worker_grpc::serve_worker_grpc(
+                    listener,
+                    instance,
+                    grpc_engine,
+                    python_payload::PythonIngressPayloadAdapter,
+                    shutdown.clone(),
+                );
+                tokio::pin!(grpc);
+                tokio::select! {
+                    result = &mut grpc => result.and(started.shutdown().await),
+                    () = shutdown.cancelled() => {
+                        let (result, cleanup) = tokio::join!(grpc, started.shutdown());
+                        result.and(cleanup)
+                    }
+                }
+            })
+            .await
+            .map_err(to_pyerr)?
+            .map_err(to_pyerr)?;
             Ok(())
         })
     }
