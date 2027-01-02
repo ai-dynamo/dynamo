@@ -294,6 +294,123 @@ async def test_resume_passes_tags_to_controller():
     handler._pause_controller.resume.assert_awaited_once_with(["kv_cache"])
 
 
+@pytest.mark.asyncio
+async def test_resume_retries_reregistration_after_partial_pause_recovery_failure():
+    """Transient register_endpoint_instance() failure after partial-pause
+    engine recovery must leave resume_memory_occupation retryable instead of
+    early-returning 'Memory already resumed' with the endpoint unregistered.
+    """
+    handler = _make_handler()
+    controller = TRTLLMEnginePauseController(MagicMock())
+    controller._collective_rpc = MagicMock()
+    controller._release_gms_weights = MagicMock(
+        side_effect=RuntimeError("weights release failed")
+    )
+    controller._restore_gms_weights = MagicMock(
+        side_effect=RuntimeError("weights restore failed")
+    )
+    handler._pause_controller = controller
+
+    # Partial pause fails on weights and rollback resume also fails, leaving
+    # is_paused=False, needs_resume_recovery=True, endpoint unregistered, and
+    # _reject_new_requests=True.
+    release_res = await handler.release_memory_occupation({})
+    assert release_res["status"] == "error"
+    assert controller.is_paused is False
+    assert controller.needs_resume_recovery is True
+    assert handler._reject_new_requests is True
+    handler.generate_endpoint.unregister_endpoint_instance.assert_awaited_once()
+
+    # Engine recovery succeeds (clearing _pending_resume_tags), but discovery
+    # re-registration fails transiently.
+    controller._restore_gms_weights = MagicMock()
+    handler.generate_endpoint.register_endpoint_instance = AsyncMock(
+        side_effect=RuntimeError("discovery write timeout")
+    )
+    first_resume = await handler.resume_memory_occupation({})
+    assert first_resume["status"] == "error"
+    assert controller.is_paused is False
+    assert controller.needs_resume_recovery is False
+    assert handler._reject_new_requests is True
+
+    # Retry once discovery recovers: must re-register endpoint and re-enable
+    # admission without redundantly re-running engine wakeup.
+    handler.generate_endpoint.register_endpoint_instance = AsyncMock()
+    controller._restore_gms_weights.reset_mock()
+    controller._collective_rpc.reset_mock()
+
+    second_resume = await handler.resume_memory_occupation({})
+    assert second_resume == {"status": "ok", "message": "Memory resumed"}
+    handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
+    controller._restore_gms_weights.assert_not_called()
+    controller._collective_rpc.assert_not_called()
+    assert handler._reject_new_requests is False
+
+    third_resume = await handler.resume_memory_occupation({})
+    assert third_resume == {"status": "ok", "message": "Memory already resumed"}
+    handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_resume_recovers_after_release_rollback_reregister_failure():
+    """If release_memory_occupation rollback fails to re-register the endpoint,
+    a subsequent resume_memory_occupation must complete re-registration and
+    re-enable request admission.
+    """
+    handler = _make_handler()
+    handler._pause_controller.pause = AsyncMock(
+        side_effect=RuntimeError("engine error")
+    )
+    handler.generate_endpoint.register_endpoint_instance = AsyncMock(
+        side_effect=RuntimeError("discovery unavailable")
+    )
+
+    release_res = await handler.release_memory_occupation({})
+    assert release_res["status"] == "error"
+    assert handler._reject_new_requests is True
+    handler.generate_endpoint.unregister_endpoint_instance.assert_awaited_once()
+
+    handler.generate_endpoint.register_endpoint_instance = AsyncMock()
+    resume_res = await handler.resume_memory_occupation({})
+    assert resume_res == {"status": "ok", "message": "Memory resumed"}
+    handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
+    handler._pause_controller.resume.assert_not_awaited()
+    assert handler._reject_new_requests is False
+
+
+@pytest.mark.asyncio
+async def test_release_rollback_reregisters_when_unregister_raises():
+    """When unregister_endpoint_instance() raises (e.g., discovery applied
+    removal before failing), rollback must still attempt re-registration and
+    leave resume_memory_occupation() retryable if that re-registration fails.
+    """
+    handler = _make_handler()
+    handler.generate_endpoint.unregister_endpoint_instance = AsyncMock(
+        side_effect=RuntimeError("discovery write failed after apply")
+    )
+
+    result = await handler.release_memory_occupation({})
+    assert result["status"] == "error"
+    handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
+    assert handler._endpoint_unregistered is False
+    assert handler._reject_new_requests is False
+
+    handler.generate_endpoint.register_endpoint_instance = AsyncMock(
+        side_effect=RuntimeError("discovery unavailable")
+    )
+    failed_rollback = await handler.release_memory_occupation({})
+    assert failed_rollback["status"] == "error"
+    assert handler._endpoint_unregistered is True
+    assert handler._reject_new_requests is True
+
+    handler.generate_endpoint.register_endpoint_instance = AsyncMock()
+    resume_res = await handler.resume_memory_occupation({})
+    assert resume_res == {"status": "ok", "message": "Memory resumed"}
+    handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
+    assert handler._endpoint_unregistered is False
+    assert handler._reject_new_requests is False
+
+
 # ---------------------------------------------------------------------------
 # generate_locally inflight guard
 # ---------------------------------------------------------------------------

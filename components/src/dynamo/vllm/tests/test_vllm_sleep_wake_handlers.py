@@ -246,3 +246,105 @@ async def test_wake_up_returns_error_for_register_failure():
     handler.engine_client.wake_up.assert_awaited_once_with()
     handler.engine_client.resume_generation.assert_awaited_once()
     assert handler._pause_controller.is_paused is True
+
+
+@pytest.mark.asyncio
+async def test_wake_up_retries_reregistration_after_partial_pause_recovery_failure():
+    """Transient register_endpoint_instance() failure after partial-pause
+    generation recovery must keep wake_up retryable instead of early-returning
+    'Engine already awake' while the endpoint stays absent from discovery.
+    """
+    handler = _make_handler()
+    handler.engine_client.sleep = AsyncMock(side_effect=RuntimeError("sleep failed"))
+    handler.engine_client.resume_generation = AsyncMock(
+        side_effect=RuntimeError("resume failed")
+    )
+
+    # Sleep unregisters endpoint, pauses generation, fails sleep + rollback.
+    sleep_res = await handler.sleep({"level": 1})
+    assert sleep_res["status"] == "error"
+    assert handler._pause_controller.is_paused is False
+    assert handler._pause_controller.needs_resume_recovery is True
+    handler.generate_endpoint.unregister_endpoint_instance.assert_awaited_once()
+
+    # First wake_up resumes generation (clearing _generation_paused), then fails
+    # transiently when re-registering the endpoint.
+    handler.engine_client.resume_generation = AsyncMock()
+    handler.generate_endpoint.register_endpoint_instance = AsyncMock(
+        side_effect=RuntimeError("discovery write timeout")
+    )
+    first_wake = await handler.wake_up({})
+    assert first_wake["status"] == "error"
+    assert handler._pause_controller.is_paused is False
+    assert handler._pause_controller.needs_resume_recovery is False
+    handler.engine_client.resume_generation.assert_awaited_once()
+
+    # Retry wake_up once discovery recovers: must re-register the endpoint
+    # without redundantly calling wake_up() or resume_generation().
+    handler.generate_endpoint.register_endpoint_instance = AsyncMock()
+    second_wake = await handler.wake_up({})
+    assert second_wake == {"status": "ok", "message": "Engine woke"}
+    handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
+    handler.engine_client.wake_up.assert_not_awaited()
+    handler.engine_client.resume_generation.assert_awaited_once()
+
+    third_wake = await handler.wake_up({})
+    assert third_wake == {"status": "ok", "message": "Engine already awake"}
+    handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_wake_up_recovers_after_sleep_rollback_reregister_failure():
+    """If sleep rollback resumes generation cleanly but fails to re-register
+    the endpoint, a subsequent wake_up must retry re-registration instead of
+    early-returning 'Engine already awake'.
+    """
+    handler = _make_handler()
+    handler.engine_client.sleep = AsyncMock(side_effect=RuntimeError("sleep failed"))
+    handler.generate_endpoint.register_endpoint_instance = AsyncMock(
+        side_effect=RuntimeError("discovery unavailable")
+    )
+
+    sleep_res = await handler.sleep({"level": 1})
+    assert sleep_res["status"] == "error"
+    assert handler._pause_controller.is_paused is False
+    assert handler._pause_controller.needs_resume_recovery is False
+    handler.engine_client.resume_generation.assert_awaited_once()
+    handler.generate_endpoint.unregister_endpoint_instance.assert_awaited_once()
+
+    handler.generate_endpoint.register_endpoint_instance = AsyncMock()
+    wake_res = await handler.wake_up({})
+    assert wake_res == {"status": "ok", "message": "Engine woke"}
+    handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
+    handler.engine_client.wake_up.assert_not_awaited()
+    handler.engine_client.resume_generation.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_sleep_rollback_reregisters_when_unregister_raises():
+    """When unregister_endpoint_instance() raises (e.g., discovery applied
+    removal before failing), rollback must still attempt re-registration and
+    leave wake_up() retryable if that re-registration fails.
+    """
+    handler = _make_handler()
+    handler.generate_endpoint.unregister_endpoint_instance = AsyncMock(
+        side_effect=RuntimeError("discovery write failed after apply")
+    )
+
+    result = await handler.sleep({"level": 1})
+    assert result["status"] == "error"
+    handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
+    assert handler._endpoint_unregistered is False
+
+    handler.generate_endpoint.register_endpoint_instance = AsyncMock(
+        side_effect=RuntimeError("discovery unavailable")
+    )
+    failed_rollback = await handler.sleep({"level": 1})
+    assert failed_rollback["status"] == "error"
+    assert handler._endpoint_unregistered is True
+
+    handler.generate_endpoint.register_endpoint_instance = AsyncMock()
+    wake_res = await handler.wake_up({})
+    assert wake_res == {"status": "ok", "message": "Engine woke"}
+    handler.generate_endpoint.register_endpoint_instance.assert_awaited_once()
+    assert handler._endpoint_unregistered is False
