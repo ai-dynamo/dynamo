@@ -79,9 +79,7 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 	status.ComponentNames = []string{pcsg.Name}
 	status.Replicas = pcsg.Status.Replicas
 	status.AvailableReplicas = new(pcsg.Status.AvailableReplicas)
-	if pcsg.Status.ObservedGeneration == nil || *pcsg.Status.ObservedGeneration != pcsg.Generation {
-		return pending("Waiting for the exact observed LPX scaling group")
-	}
+	groupObserved := ptr.Deref(pcsg.Status.ObservedGeneration, -1) == pcsg.Generation
 	status.ScheduledReplicas = new(pcsg.Status.ScheduledReplicas)
 	replicas := pcsg.Spec.Replicas
 	groupCurrent := ptr.Deref(pcsg.Status.CurrentPodCliqueSetGenerationHash, "") == *hash
@@ -90,7 +88,7 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 	}
 	// Observe every member before returning so partial draft readiness remains visible.
 	capacityMatches := ptr.Deref(component.Replicas, replicas) == replicas
-	completed = groupCurrent && capacityMatches && pcsg.Status.Replicas == replicas && pcsg.Status.UpdatedReplicas == replicas
+	completed = groupObserved && groupCurrent && capacityMatches && groupFullyUpdated(pcsg, replicas)
 	conductor := component.ComponentRole(v1beta1.ComponentRoleLPXConductor)
 	var unreadyMessage, resizeMessage string
 	for replica := range replicas {
@@ -112,7 +110,8 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 				readiness.ready = false
 				readiness.reason = fmt.Sprintf("Waiting for the LPUPipelineRequest for %s", name)
 			}
-			updated = updated && readiness.revision.hasCompletedAcceptedPCSRevision(hash)
+			updated = updated && lpxRevisionCurrent(readiness.revision)
+			completed = completed && readiness.revision.hasCompletedAcceptedPCSRevision(hash)
 			// Sum complete model instances, never physical Agent Pod counts.
 			if isDraft {
 				draft.ComponentNames = append(draft.ComponentNames, name)
@@ -129,7 +128,6 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 				replicaReady = false
 			}
 		}
-		completed = completed && updated
 		if updated {
 			status.UpdatedReplicas++
 		}
@@ -138,6 +136,9 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 		}
 	}
 	status.UpdatedReplicas = min(status.UpdatedReplicas, pcsg.Status.UpdatedReplicas)
+	if !groupObserved {
+		return pending("Waiting for the exact observed LPX scaling group")
+	}
 	if !groupCurrent {
 		return pending("LPX scaling group has not applied the desired revision and capacity")
 	}
@@ -203,8 +204,7 @@ func observeLPXRole(ctx context.Context, pclq *grovev1alpha1.PodClique) groveCom
 }
 
 func pcsgStatusReady(pcsg *grovev1alpha1.PodCliqueScalingGroup, desiredReplicas int32) (bool, string) {
-	if pcsg.Status.Replicas == desiredReplicas &&
-		pcsg.Status.UpdatedReplicas == desiredReplicas &&
+	if groupFullyUpdated(pcsg, desiredReplicas) &&
 		pcsg.Status.AvailableReplicas == desiredReplicas {
 		return true, ""
 	}
@@ -234,4 +234,12 @@ func setLPXRuntimeNamespaces(pcs *grovev1alpha1.PodCliqueSet, statuses map[strin
 		}
 		statuses[name] = memberStatus
 	}
+}
+
+func lpxRevisionCurrent(revision groveComponentRevisionState) bool {
+	return revision.currentPCSRevisionHash != nil && revision.updatedReplicas > 0 && revision.updatedReplicas == revision.replicas && (!revision.updateInProgress || revision.updateEnded)
+}
+
+func groupFullyUpdated(group *grovev1alpha1.PodCliqueScalingGroup, desired int32) bool {
+	return group.Status.Replicas == desired && group.Status.UpdatedReplicas == desired
 }

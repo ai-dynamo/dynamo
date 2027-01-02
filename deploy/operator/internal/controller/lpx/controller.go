@@ -805,6 +805,9 @@ func (r *graphReconciler) reconcileWorkloadCapacities(
 		if workload.Pipeline() != lpx.PipelineHybrid {
 			continue
 		}
+		if placed, _ := cyborgPlacementApplies(component, workload); placed {
+			continue
+		}
 		if replicas := component.ComponentRole(v1beta1.ComponentRoleLPXConductor).Replicas; replicas != nil {
 			changed, err := scalePodCliques(ctx, r, pcsg, pclqs, workload.ConductorTemplate(), workload.Digest().String(), *replicas, waiting)
 			if changed || err != nil {
@@ -827,6 +830,21 @@ func (r *graphReconciler) reconcileRuntimeResources(ctx context.Context, deploym
 	return nil
 }
 
+func restartMatches(component *v1beta1.DynamoComponentDeploymentSharedSpec, template *grovev1alpha1.PodCliqueTemplateSpec, token string) bool {
+	role := component.ComponentRole(v1beta1.ComponentRoleLPXAgent)
+	if template.Annotations[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleCyborgWorker {
+		role = component.ComponentRole(v1beta1.ComponentRoleLPXConductor)
+	}
+	var authored string
+	if role != nil && role.PodTemplate != nil {
+		authored = role.PodTemplate.Annotations[consts.RestartAnnotation]
+	}
+	if token != "" && token == authored && template.Annotations[dynamo.LPXRestartAnnotation] != token {
+		return false
+	}
+	return template.Annotations[consts.RestartAnnotation] == cmp.Or(token, authored)
+}
+
 func observedMembers(dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet, group *grovev1alpha1.PodCliqueScalingGroup, hash, token string) (string, []string, bool) {
 	var owner string
 	var members []string
@@ -845,7 +863,7 @@ func observedMembers(dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodC
 		if template.Labels[dynamo.LPXServingLabel] == consts.KubeLabelValueTrue {
 			owner = name
 		}
-		if template.Labels[consts.KubeLabelDynamoWorkerHash] != hash || template.Annotations[consts.RestartAnnotation] != token {
+		if template.Labels[consts.KubeLabelDynamoWorkerHash] != hash || !restartMatches(dgd.GetComponentByName(name), template, token) {
 			current = false
 		}
 	}
@@ -907,7 +925,7 @@ func (r *graphReconciler) reconcileReadiness(
 		groupRequests, matching, verified := selected.forStatus(appliedRequests, pcsg, pcs, dgd, name, len(groups[name]), applied)
 		maps.Copy(applicable, groupRequests)
 		current = current && matching && slices.Equal(members, groups[name])
-		checkConvergence(&observed, name, pendingPlacement[pcsg.Name], current && verified && len(selected.missing) == 0)
+		checkConvergence(&observed, name, pendingPlacement[pcsg.Name] || placementWidthPending(pcs, selected.workload), current && verified && len(selected.missing) == 0)
 		state := v1beta1.DGDStatePending
 		if observed.Ready {
 			state = v1beta1.DGDStateSuccessful
@@ -1007,6 +1025,18 @@ func externallyScaled(dgd *v1beta1.DynamoGraphDeployment, groups map[string][]st
 	if observed == 1 && len(groups) == 1 {
 		for name, desired := range groups {
 			return slices.Equal(members, desired) && dgd.GetComponentByName(name).Replicas == nil
+		}
+	}
+	return false
+}
+
+func placementWidthPending(pcs *grovev1alpha1.PodCliqueSet, w *lpx.Workload) bool {
+	if w == nil || w.Pipeline() != lpx.PipelineHybrid {
+		return false
+	}
+	for _, template := range pcs.Spec.Template.Cliques {
+		if template.Name == w.ConductorTemplate() && template.Labels[cyborgPlacementLabel] == cyborgPlacementPerFabricPod {
+			return template.Spec.Replicas != w.ConductorReplicas()
 		}
 	}
 	return false

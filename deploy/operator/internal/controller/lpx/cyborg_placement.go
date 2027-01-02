@@ -205,10 +205,20 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 						continue
 					}
 				}
-				if clique.Spec.Replicas != int32(len(fabricPods))*template.Spec.Replicas {
+				width := template.Spec.Replicas
+				if template.Labels[cyborgPlacementLabel] != cyborgPlacementPerFabricPod || template.Annotations[lpx.WorkloadDigestAnnotation] != clique.Annotations[lpx.WorkloadDigestAnnotation] {
+					// Preserve the old clique's total while Grove replaces its template.
+					pending[pcsg.Name] = true
+					if len(fabricPods) == 0 || clique.Spec.Replicas%int32(len(fabricPods)) != 0 || clique.Spec.Replicas == 0 {
+						continue
+					}
+					width = clique.Spec.Replicas / int32(len(fabricPods))
+				}
+				settling, err := r.placeCyborgPods(ctx, clique, fabricPods, width, pipeline)
+				if settling {
 					pending[pcsg.Name] = true
 				}
-				if err := r.placeCyborgPods(ctx, clique, fabricPods, template.Spec.Replicas, pipeline); err != nil {
+				if err != nil {
 					errs = append(errs, err)
 				}
 			}
@@ -468,13 +478,13 @@ func (r *graphReconciler) placeCyborgPods(
 	fabricPods []string,
 	replicas int32,
 	pipeline *cyborgPipeline,
-) error {
+) (bool, error) {
 	logger := log.FromContext(ctx).WithValues("podClique", clique.Name)
 	capacity := replicas * int32(len(fabricPods))
 
 	list := &corev1.PodList{}
 	if err := r.List(ctx, list, client.InNamespace(clique.Namespace), client.MatchingLabels{grovecommon.LabelPodClique: clique.Name}); err != nil {
-		return fmt.Errorf("list the Cyborg Pods of PodClique %q: %w", clique.Name, err)
+		return true, fmt.Errorf("list the Cyborg Pods of PodClique %q: %w", clique.Name, err)
 	}
 
 	var (
@@ -733,7 +743,8 @@ func (r *graphReconciler) placeCyborgPods(
 	// for a Grove that does not keep the placement gate makes more Pods that nothing
 	// can place.
 	if len(errs) > 0 || unknown || clique.Spec.Replicas == capacity || (clique.Spec.Replicas > capacity && (len(surplus) > 0 || live != clique.Spec.Replicas)) {
-		return errors.Join(errs...)
+		pending := unknown || len(errs) > 0 || clique.Spec.Replicas != capacity || len(indexes) != int(capacity) || len(surplus)+len(unplaced)+len(unstaged)+len(leaving) > 0
+		return pending, errors.Join(errs...)
 	}
 
 	// Grove can replace this PodClique with one of the same name that the placement
@@ -741,12 +752,12 @@ func (r *graphReconciler) placeCyborgPods(
 	// A conflict is an error: not every new version of a PodClique starts a pass.
 	switch err := updateScale(ctx, r.Client, clique, capacity); {
 	case apierrors.IsNotFound(err):
-		return nil
+		return true, nil
 	case err != nil:
-		return fmt.Errorf("scale Cyborg PodClique %q: %w", clique.Name, err)
+		return true, fmt.Errorf("scale Cyborg PodClique %q: %w", clique.Name, err)
 	}
 	logger.Info("Scaled Cyborg PodClique for its placement", "replicas", capacity, "fabricPods", fabricPods)
-	return nil
+	return true, nil
 }
 
 // pinCyborgPod records fabricPod, rank and index on the cached Pod that the

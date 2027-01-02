@@ -351,6 +351,11 @@ func TestIndependentLPXRoleScalingAndReadiness(t *testing.T) {
 	}
 
 	placed.Labels[cyborgPlacementLabel] = ""
+	placed.Spec.Replicas = 8
+	placed.Status.Replicas, placed.Status.UpdatedReplicas, placed.Status.ScheduledReplicas, placed.Status.ReadyReplicas = 4, 4, 4, 4
+	partial := dynamo.EvaluateLPXGroveReadiness(t.Context(), dgd, "lpx", []string{"lpx"}, pcs, groups[serving.ScalingGroup()], cliques, requests)
+	require.EqualValues(t, 2, partial.ComponentStatuses["lpx"].UpdatedReplicas)
+	require.False(t, partial.Ready)
 	placed.Status.CurrentPodCliqueSetGenerationHash = new("old")
 	stale := dynamo.EvaluateLPXGroveReadiness(t.Context(), dgd, "lpx", []string{"lpx"}, pcs, groups[serving.ScalingGroup()], cliques, requests)
 	require.Contains(t, stale.Message, "has not applied the desired revision")
@@ -652,6 +657,16 @@ func TestLPXPartialManifestWorkerValidation(t *testing.T) {
 			for _, width := range []int32{6, 8} {
 				worker.Spec.Replicas = width
 				markLPXTestObjectsReady([]client.Object{worker})
+				if missing == i && width == 6 {
+					hash := worker.Status.CurrentPodCliqueSetGenerationHash
+					worker.Status.CurrentPodCliqueSetGenerationHash = new("old")
+					require.NoError(t, r.Update(ctx, worker))
+					_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
+					require.ErrorContains(t, err, "manifest offline")
+					require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(child), child))
+					require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Components[w.ServingComponentName()].Conditions, v1alpha1.LPXReadyCondition).Reason)
+					worker.Status.CurrentPodCliqueSetGenerationHash = hash
+				}
 				require.NoError(t, r.Update(ctx, worker))
 				_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
 				if missing >= 0 {
@@ -2908,6 +2923,7 @@ func TestExhaustedRefreshAllowsScaleIn(t *testing.T) {
 			if tc.external {
 				dgd.GetComponentByName("lpx").Replicas = nil
 				group.Spec.Replicas = 2
+				group.Generation++
 				require.NoError(t, r.Update(ctx, group))
 			}
 			updateTestDGD(t, r, child, dgd)
@@ -3769,11 +3785,11 @@ func TestLPXPartialManifestReadiness(t *testing.T) {
 }
 
 func TestLPXTemplateChangeDuringDownload(t *testing.T) {
-	for _, change := range []string{"policy", "image", "restart", "priority", "authored restart"} {
+	for _, change := range []string{"policy", "image", "restart", "priority", "authored restart", "equal restart"} {
 		t.Run(change, func(t *testing.T) {
 			ctx := t.Context()
 			child, dgd, registry := newLPXTestDGD(t, lpx.PipelineSingle)
-			if change == "authored restart" {
+			if change == "authored restart" || change == "equal restart" {
 				dgd.Spec.Components[0].Roles[0].PodTemplate.Annotations = map[string]string{consts.RestartAnnotation: "manual"}
 			}
 			r, selected := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
@@ -3784,6 +3800,10 @@ func TestLPXTemplateChangeDuringDownload(t *testing.T) {
 			publishBoundLPXForTest(t, r, child, selected, pcs)
 			reconcileAndReload(t, r, child)
 			switch change {
+			case "equal restart":
+				require.Equal(t, "manual", pcs.Spec.Template.Cliques[0].Annotations[consts.RestartAnnotation])
+				child.Annotations = map[string]string{dynamo.LPXRestartAnnotation: "manual"}
+				require.NoError(t, r.Update(ctx, child))
 			case "restart":
 				child.Annotations = map[string]string{dynamo.LPXRestartAnnotation: "2026-11-15T12:00:00Z"}
 				require.NoError(t, r.Update(ctx, child))

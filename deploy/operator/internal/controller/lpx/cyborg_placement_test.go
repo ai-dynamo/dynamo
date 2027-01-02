@@ -21,6 +21,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
+	commoncapnpv1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/manifest/common/v1"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
 	grovecommon "github.com/ai-dynamo/grove/operator/api/common"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
@@ -355,7 +356,9 @@ func TestLPXCyborgPlacementOutlivesItsAnnotation(t *testing.T) {
 
 	t.Log("The user removes the annotation; Grove has not replaced this PodClique yet, so it keeps the placement label")
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dgd), dgd))
-	dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXConductor).PodTemplate.Annotations = nil
+	conductor = dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXConductor)
+	conductor.PodTemplate.Annotations = nil
+	conductor.Replicas = new(int32(2))
 	updateTestDGD(t, r, child, dgd)
 	_, err = r.Reconcile(ctx, key)
 	require.NoError(t, err)
@@ -385,7 +388,15 @@ func TestLPXCyborgPlacementOutlivesItsAnnotation(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.NoError(t, r.Get(ctx, cliqueKey, clique))
-	require.Equal(t, int32(1), clique.Spec.Replicas)
+	require.Equal(t, int32(2), clique.Spec.Replicas)
+	conductor.PodTemplate.Annotations = map[string]string{cyborgPlacementAnnotation: cyborgPlacementPerFabricPod}
+	conductor.Replicas = new(int32(1))
+	updateTestDGD(t, r, child, dgd)
+	for range 3 {
+		reconcileAndReload(t, r, child)
+	}
+	require.NoError(t, r.Get(ctx, cliqueKey, clique))
+	require.EqualValues(t, 2, clique.Spec.Replicas, "ordinary workers keep their total until Grove replaces them")
 }
 
 func TestLPXCyborgPlacementOfPods(t *testing.T) {
@@ -864,7 +875,7 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 
 			t.Log("Given the observed PodCliqueSet, PodClique, Nodes, requests and Cyborg Pods of one workload replica")
 			pcs := &grovev1alpha1.PodCliqueSet{Name: "pcs", Namespace: "default", Generation: 1}
-			pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Spec: grovev1alpha1.PodCliqueSpec{Replicas: tc.replicas}}}
+			pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Labels: map[string]string{cyborgPlacementLabel: cyborgPlacementPerFabricPod}, Spec: grovev1alpha1.PodCliqueSpec{Replicas: tc.replicas}}}
 			pcs.Spec.Template.Cliques[0].Annotations = map[string]string{lpx.WorkloadDigestAnnotation: cmp.Or(tc.templateDigest, clique.Annotations[lpx.WorkloadDigestAnnotation])}
 			pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grovev1alpha1.PodCliqueScalingGroupConfig{{Name: "lpx", CliqueNames: []string{"cond"}}}
 			pcsg := &grovev1alpha1.PodCliqueScalingGroup{Name: "pcs-0-lpx", Namespace: "default"}
@@ -1055,7 +1066,7 @@ func TestLPXCyborgPlacementContinuesPastOnePodClique(t *testing.T) {
 
 	t.Log("Two workload replicas have a placed PodClique: the first one selects no Node, the second one selects fabric pod a")
 	pcs := &grovev1alpha1.PodCliqueSet{Name: "pcs", Namespace: "default"}
-	pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Spec: grovev1alpha1.PodCliqueSpec{Replicas: 1}}}
+	pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Labels: map[string]string{cyborgPlacementLabel: cyborgPlacementPerFabricPod}, Spec: grovev1alpha1.PodCliqueSpec{Replicas: 1}}}
 	pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grovev1alpha1.PodCliqueScalingGroupConfig{{Name: "lpx", CliqueNames: []string{"cond"}}}
 	pcsg := &grovev1alpha1.PodCliqueScalingGroup{Name: "pcs-0-lpx", Namespace: "default"}
 	pcsg.Spec.Replicas = 2
@@ -1105,7 +1116,7 @@ func TestLPXCyborgPlacementSelectsOnlyCyborgPodCliques(t *testing.T) {
 
 	t.Log("An operator before the placement let a user set the placement label on an Agent role, and on a Cyborg role with a different value")
 	pcs := &grovev1alpha1.PodCliqueSet{Name: "pcs", Namespace: "default"}
-	pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Spec: grovev1alpha1.PodCliqueSpec{Replicas: 1}}}
+	pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Labels: map[string]string{cyborgPlacementLabel: cyborgPlacementPerFabricPod}, Spec: grovev1alpha1.PodCliqueSpec{Replicas: 1}}}
 	pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grovev1alpha1.PodCliqueScalingGroupConfig{{Name: "lpx", CliqueNames: []string{"cond"}}}
 	pcsg := &grovev1alpha1.PodCliqueScalingGroup{Name: "pcs-0-lpx", Namespace: "default"}
 	pcsg.Spec.Replicas = 2
@@ -1142,7 +1153,7 @@ func TestLPXCyborgPlacementDoesNotScaleFromAnOldObservation(t *testing.T) {
 
 	t.Log("The pass observes a placed PodClique with capacity for one of two fabric pods")
 	pcs := &grovev1alpha1.PodCliqueSet{Name: "pcs", Namespace: "default"}
-	pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Spec: grovev1alpha1.PodCliqueSpec{Replicas: 1}}}
+	pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{Name: "cond", Labels: map[string]string{cyborgPlacementLabel: cyborgPlacementPerFabricPod}, Spec: grovev1alpha1.PodCliqueSpec{Replicas: 1}}}
 	pcs.Spec.Template.PodCliqueScalingGroupConfigs = []grovev1alpha1.PodCliqueScalingGroupConfig{{Name: "lpx", CliqueNames: []string{"cond"}}}
 	pcsg := &grovev1alpha1.PodCliqueScalingGroup{Name: "pcs-0-lpx", Namespace: "default"}
 	pcsg.Spec.Replicas = 1
@@ -1367,7 +1378,12 @@ func testCyborgFabricPods(pods []*corev1.Pod) []string {
 
 func TestLPXCyborgObservedFabricWidth(t *testing.T) {
 	ctx := t.Context()
-	child, dgd, registry := newLPXTestDGD(t, lpx.PipelineHybrid)
+	root := t.TempDir()
+	writeTestGraphBuild(t, root, "placed", testXTGraphManifestCapnp(t, testXTGraphManifestFixture{partitionCount: 3, devicesPerNode: 8, units: independentXTUnits(3), nonLPUDeviceTypes: []commoncapnpv1.DeviceType{commoncapnpv1.DeviceType_cuda}}))
+	registry, err := lpx.NewModelRegistry(root, nil)
+	require.NoError(t, err)
+	dgd := loadTestDGD(t, lpx.PipelineHybrid, "placed")
+	child := newLPXTestDeployment(t, dgd)
 	conductor := dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXConductor)
 	conductor.PodTemplate.Annotations = map[string]string{cyborgPlacementAnnotation: cyborgPlacementPerFabricPod}
 	conductor.Replicas = new(int32(2))
@@ -1375,17 +1391,55 @@ func TestLPXCyborgObservedFabricWidth(t *testing.T) {
 	selected := resolveLPXTestWorkload(t, r, ctx, child, dgd)
 	objects := lpxMaterializedObjects(t, r, child, dgd, selected)
 	clique := getResource[*grovev1alpha1.PodClique](t, objects, selected.workload.ConductorCliqueName(0))
-	clique.Annotations[cyborgPartitionsAnnotation] = "1,1,0"
+
 	clique.Spec.Replicas = 2
 	markLPXTestObjectsReady(objects)
 	createLPXTestObjects(t, ctx, r.Client, objects...)
 	publishSelectedLPXForTest(t, ctx, r, child, selected)
-	placeTestPipelineRequests(t, ctx, r, findLPXTestPodCliqueSet(t, objects), selected.workload.ScalingGroup(), lpxv1alpha1.RequestPhaseBound, "a", "b")
+	placeTestPipelineRequests(t, ctx, r, findLPXTestPodCliqueSet(t, objects), selected.workload.ScalingGroup(), lpxv1alpha1.RequestPhaseBound, "a", "b", "b")
 	reconcileAndReload(t, r, child)
 	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason, child.Status.Conditions)
 	require.EqualValues(t, 1, child.Status.Components["lpx"].UpdatedReplicas)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(clique), clique))
 	require.EqualValues(t, 4, clique.Spec.Replicas)
+	clique.Status.ObservedGeneration = new(clique.Generation)
+	markLPXTestObjectsReady([]client.Object{clique})
+	require.NoError(t, r.Update(ctx, clique))
+	replaceTestCyborgPods(t, ctx, r.Client, clique)
+	for range 3 {
+		reconcileAndReload(t, r, child)
+	}
+	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, v1alpha1.LPXReadyCondition), child.Status.Conditions)
+
+	pods := listTestCyborgPods(t, ctx, r.Client, clique)
+	pods[0].Status.Phase = corev1.PodFailed
+	require.NoError(t, r.Status().Update(ctx, pods[0]))
+	reconcileAndReload(t, r, child)
+	require.True(t, meta.IsStatusConditionFalse(child.Status.Conditions, v1alpha1.LPXReadyCondition))
+	require.Len(t, listTestCyborgPods(t, ctx, r.Client, clique), 3)
+	replaceTestCyborgPods(t, ctx, r.Client, clique)
+	for range 3 {
+		reconcileAndReload(t, r, child)
+	}
+	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, v1alpha1.LPXReadyCondition))
+
+	conductor.Replicas = nil
+	updateTestDGD(t, r, child, dgd)
+	r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/cold"}}
+	reconcileAndReload(t, r, child)
+	require.EqualValues(t, 1, child.Status.Components["lpx"].UpdatedReplicas)
+	require.True(t, meta.IsStatusConditionFalse(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition))
+	r.modelRegistry = registry
+	for range 2 {
+		reconcileAndReload(t, r, child)
+	}
+	replaceTestCyborgPods(t, ctx, r.Client, clique)
+	reconcileAndReload(t, r, child)
+	require.EqualValues(t, 1, child.Status.Components["lpx"].UpdatedReplicas)
+	require.True(t, meta.IsStatusConditionFalse(child.Status.Conditions, v1alpha1.LPXReadyCondition))
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(clique), clique))
+	require.EqualValues(t, 2, clique.Spec.Replicas)
+	removeTestExcessCyborgPods(t, ctx, r.Client, clique)
 	clique.Status.ObservedGeneration = new(clique.Generation)
 	markLPXTestObjectsReady([]client.Object{clique})
 	require.NoError(t, r.Update(ctx, clique))
