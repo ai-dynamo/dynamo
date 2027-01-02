@@ -8,11 +8,11 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, startup_deadline};
 use dynamo_backend_common::{
     AsyncEngineContext, DynamoError, EngineConfig, GenerateContext, LLMEngine, LLMEngineOutput,
     LLMEngineOutputExt, MetricsBindings, MetricsCtx, PreprocessedRequest, WorkerConfig, usage,
 };
-use dynamo_sidecar_common::{GrpcEndpoint, GrpcTransportConfig, startup_deadline};
 use futures::stream::BoxStream;
 use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;
@@ -229,6 +229,7 @@ impl LLMEngine for LpxEngine {
             total_kv_blocks = ?discovered.total_kv_blocks,
             max_running_requests = ?discovered.max_running_requests,
             reports_load = discovered.load.is_some(),
+            supports_cache_salt = discovered.supports_cache_salt,
             connections,
             "LPX OpenEngine server identified"
         );
@@ -254,7 +255,12 @@ impl LLMEngine for LpxEngine {
                     && ctx.is_stopped()
                 {
                     (
-                        build_handoff_cleanup_request(&request.token_ids, prefill, &request_id)?,
+                        build_handoff_cleanup_request(
+                            &request,
+                            prefill,
+                            &request_id,
+                            &self.discovered,
+                        )?,
                         None,
                         true,
                     )
@@ -266,7 +272,12 @@ impl LLMEngine for LpxEngine {
                 let Some(prefill) = &request.prefill_result else {
                     return Ok(single(Err(error)));
                 };
-                match build_handoff_cleanup_request(&request.token_ids, prefill, &request_id) {
+                match build_handoff_cleanup_request(
+                    &request,
+                    prefill,
+                    &request_id,
+                    &self.discovered,
+                ) {
                     Ok(cleanup) => (cleanup, Some(error), true),
                     Err(cleanup_error) => {
                         tracing::warn!(
@@ -331,6 +342,7 @@ impl LLMEngine for LpxEngine {
             }
         };
 
+        let max_message_size = self.transport.max_message_size_bytes.get();
         Ok(Box::pin(async_stream::stream! {
             loop {
                 tokio::select! {
@@ -371,6 +383,7 @@ impl LLMEngine for LpxEngine {
                             break;
                         }
                         Err(status) => {
+                            let status = dynamo_backend_common::transport::v14::response_status(status, max_message_size);
                             yield Err(stream_status(status));
                             break;
                         }

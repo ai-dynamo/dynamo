@@ -22,7 +22,9 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // upgradeCompatibilityHooks adds scenario-specific checks to the shared
@@ -131,18 +133,28 @@ func testUpgradeMissingOriginAfterTakeover(t *testing.T, env *clusterenv.TestEnv
 	require.ErrorContains(t, upgradeSafetyError(false, after, changed), "historical origin changed")
 
 	t.Log("A valid worker edit still reaches the requested Grove generation and keeps origin absent")
-	current := getOnlyClusterDGD(t, t.Context(), env.Client(), namespace)
-	oldHash := current.Annotations[consts.AnnotationCurrentWorkerHashV2]
-	for i := range current.Spec.Components {
-		if current.Spec.Components[i].ComponentName == "worker" {
-			container := &current.Spec.Components[i].PodTemplate.Spec.Containers[0]
-			container.Env = append(container.Env, corev1.EnvVar{Name: "WORKER_REVISION", Value: "2"})
+	key := client.ObjectKeyFromObject(getOnlyClusterDGD(t, t.Context(), env.Client(), namespace))
+	var desiredHash string
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &nvidiacomv1beta1.DynamoGraphDeployment{}
+		if err := env.Client().Get(t.Context(), key, current); err != nil {
+			return err
 		}
-	}
-	desiredHash, err := dynamo.ComputeDGDWorkersSpecHash(current)
-	require.NoError(t, err)
-	require.NotEqual(t, oldHash, desiredHash)
-	require.NoError(t, env.Client().Update(t.Context(), current))
+
+		oldHash := current.Annotations[consts.AnnotationCurrentWorkerHashV2]
+		for i := range current.Spec.Components {
+			if current.Spec.Components[i].ComponentName == "worker" {
+				container := &current.Spec.Components[i].PodTemplate.Spec.Containers[0]
+				container.Env = append(container.Env, corev1.EnvVar{Name: "WORKER_REVISION", Value: "2"})
+			}
+		}
+
+		var err error
+		desiredHash, err = dynamo.ComputeDGDWorkersSpecHash(current)
+		require.NoError(t, err)
+		require.NotEqual(t, oldHash, desiredHash)
+		return env.Client().Update(t.Context(), current)
+	}))
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		live := getOnlyClusterDGD(t, t.Context(), env.Client(), namespace)
 		assert.NotContains(c, live.Annotations, consts.KubeAnnotationDynamoOperatorOriginVersion)

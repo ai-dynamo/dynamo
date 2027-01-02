@@ -35,6 +35,7 @@ class DefaultPort(IntEnum):
 class DynamoPortRange(IntEnum):
     """Disjoint port bases for Dynamo CI allocations.
 
+    Keep allocations below SGLang's default rendezvous window (22000-29999).
     These bases are intentionally spaced far enough apart to leave headroom
     for the allocator's 500-port random start offset plus sequential retries,
     so concurrent host-network test containers can allocate independently
@@ -42,14 +43,14 @@ class DynamoPortRange(IntEnum):
     NIXL, and FPM workloads.
     """
 
-    FRONTEND = 22500
-    SERVE = 24000
-    BOOTSTRAP = 24600
-    PREFILL = 25200
-    NIXL = 25800
-    NCCL = 26400
-    ROUTER = 27000
-    FPM = 28500
+    FRONTEND = 12400
+    SERVE = 13900
+    BOOTSTRAP = 14500
+    PREFILL = 15100
+    NIXL = 15700
+    NCCL = 16300
+    ROUTER = 16900
+    FPM = 18400
 
 
 # Env-driven defaults for specific test groups

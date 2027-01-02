@@ -15,10 +15,10 @@ use hf_hub::{
     api::tokio::{Api, ApiBuilder, ApiError},
 };
 
-use dynamo_runtime::config::environment_names::model as env_model;
+use dynamo_env_names::model as env_model;
 
 fn is_offline_mode() -> bool {
-    dynamo_runtime::config::env_is_truthy(env_model::huggingface::HF_HUB_OFFLINE)
+    dynamo_truthy::env_is_truthy(env_model::huggingface::HF_HUB_OFFLINE)
 }
 
 const LORA_DOWNLOAD_TIMEOUT_SECS: &str = "LORA_DOWNLOAD_TIMEOUT_SECS";

@@ -11,7 +11,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -21,22 +21,19 @@ use std::{
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use arc_swap::ArcSwapOption;
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use crossbeam_queue::SegQueue;
 use dashmap::DashMap;
+use dynamo_planes::response::quic::*;
+pub use dynamo_planes::response::quic::{QuicResponseConnectionInfo, TRANSPORT_NAME};
+use dynamo_transports::quic::{ALPN, bind_server_udp, pinned_client_config};
 use parking_lot::Mutex;
 use prometheus::IntCounter;
-use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use rustls::{
-    DigitallySignedStruct, SignatureScheme,
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
-};
-use serde::{Deserialize, Serialize};
+use quinn::crypto::rustls::QuicServerConfig;
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
-use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, BufReader},
+    io::BufReader,
     sync::{Notify, Semaphore, mpsc, oneshot},
     time::{Instant, sleep_until},
 };
@@ -45,7 +42,7 @@ use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_64;
 
 use super::{
-    ConnectionInfo, RegisteredStream, ResponseStreamPrologue, StreamPrologueError, StreamReceiver,
+    ConnectionInfo, RegisteredStream, StreamPrologueError, StreamReceiver,
     tombstones::InstanceTombstones,
 };
 use crate::{
@@ -53,9 +50,6 @@ use crate::{
     engine::AsyncEngineContext, pipeline::PipelineError,
 };
 
-pub const TRANSPORT_NAME: &str = "quic-response";
-const PROTOCOL_VERSION: u8 = 3;
-const ALPN: &[u8] = b"dynamo-response-v2";
 const BULK_CONNECTIONS: usize = 8;
 const BULK_LANES: usize = 8;
 const PRIORITY_CONNECTIONS: usize = 1;
@@ -68,7 +62,6 @@ const BULK_LANE_QUEUE_CAPACITY: usize = 4_096;
 const MAX_BATCH_FRAMES: usize = 512;
 const DEFAULT_BATCH_INTERVAL_US: u64 = 5_000;
 const MAX_BATCH_INTERVAL_US: u64 = 100_000;
-const FRAME_HEADER_LEN: usize = 1 + 16 + 4;
 // A writer batch can contain hundreds of small response frames. Buffer reads
 // at the receiver so parsing those frames does not poll Quinn once per header
 // and payload and exhaust Tokio's cooperative task budget.
@@ -82,7 +75,6 @@ const READ_BUDGET_BYTES: usize = 4 * 1024;
 const SERVER_ENDPOINTS: usize = 32;
 #[cfg(not(target_os = "linux"))]
 const SERVER_ENDPOINTS: usize = 1;
-const MAX_FRAME_PAYLOAD: usize = 32 * 1024 * 1024;
 const RESPONSE_BUFFER_CAPACITY: usize = 16_384;
 const MAX_RESPONSE_BUFFER_CAPACITY: usize = 65_536;
 const MAX_DEFERRED_RESPONSE_FRAMES: usize = 1_024;
@@ -137,192 +129,6 @@ where
     Ok(value)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuicResponseConnectionInfo {
-    version: u8,
-    address: String,
-    frontend_id: String,
-    registration_id: Uuid,
-    request_id: String,
-    certificate_sha256: String,
-}
-
-impl From<QuicResponseConnectionInfo> for ConnectionInfo {
-    fn from(value: QuicResponseConnectionInfo) -> Self {
-        Self {
-            transport: TRANSPORT_NAME.to_string(),
-            info: serde_json::to_string(&value).expect("QUIC connection info must serialize"),
-        }
-    }
-}
-
-impl TryFrom<ConnectionInfo> for QuicResponseConnectionInfo {
-    type Error = anyhow::Error;
-
-    fn try_from(value: ConnectionInfo) -> Result<Self> {
-        if value.transport != TRANSPORT_NAME {
-            bail!(
-                "expected {TRANSPORT_NAME} connection info, got {}",
-                value.transport
-            );
-        }
-        let info: Self = serde_json::from_str(&value.info)?;
-        if info.version != PROTOCOL_VERSION {
-            bail!(
-                "unsupported QUIC response protocol version {} (expected {})",
-                info.version,
-                PROTOCOL_VERSION
-            );
-        }
-        Ok(info)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-enum FrameKind {
-    Prologue = 1,
-    Data = 2,
-    /// Terminal pre-stream failure. Payload layout is [`QUIC_TYPED_ERROR_KIND`].
-    Error = 3,
-    End = 4,
-    Stop = 5,
-    Kill = 6,
-    Reset = 7,
-    FirstData = 8,
-    PriorityEnd = 9,
-    Bundle = 10,
-    Register = 11,
-    Registered = 12,
-}
-
-impl TryFrom<u8> for FrameKind {
-    type Error = anyhow::Error;
-
-    fn try_from(value: u8) -> Result<Self> {
-        match value {
-            1 => Ok(Self::Prologue),
-            2 => Ok(Self::Data),
-            3 => Ok(Self::Error),
-            4 => Ok(Self::End),
-            5 => Ok(Self::Stop),
-            6 => Ok(Self::Kill),
-            7 => Ok(Self::Reset),
-            8 => Ok(Self::FirstData),
-            9 => Ok(Self::PriorityEnd),
-            10 => Ok(Self::Bundle),
-            11 => Ok(Self::Register),
-            12 => Ok(Self::Registered),
-            _ => bail!("unknown QUIC response frame kind {value}"),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct Frame {
-    kind: FrameKind,
-    registration_id: Uuid,
-    payload: Bytes,
-}
-
-impl Frame {
-    fn new(kind: FrameKind, registration_id: Uuid, payload: Bytes) -> Self {
-        Self {
-            kind,
-            registration_id,
-            payload,
-        }
-    }
-
-    fn header(&self) -> Bytes {
-        let mut header = BytesMut::with_capacity(FRAME_HEADER_LEN);
-        header.put_u8(self.kind as u8);
-        header.extend_from_slice(self.registration_id.as_bytes());
-        header.put_u32(self.payload.len() as u32);
-        header.freeze()
-    }
-}
-
-/// Typed [`FrameKind::Error`] payloads are JSON tagged with this `kind`.
-///
-/// Untyped errors stay raw UTF-8 so a mixed-version frontend still sees the
-/// worker's text. A current frontend accepts only this discriminant and
-/// recovers [`ResponseStreamPrologue`]. An older frontend reads the payload as
-/// UTF-8 and treats the object as the message. Untagged JSON, including a
-/// decoy `{"error","code"}` object, stays that message. The protocol version
-/// stays 3 because those bytes are already valid UTF-8 for an old decoder.
-const QUIC_TYPED_ERROR_KIND: &str = "dynamo.quic.typed_error";
-
-/// JSON object carrying [`QUIC_TYPED_ERROR_KIND`] and a [`ResponseStreamPrologue`].
-#[derive(Serialize, Deserialize)]
-struct QuicTypedErrorWire {
-    kind: String,
-    #[serde(flatten)]
-    prologue: ResponseStreamPrologue,
-}
-
-/// Encode a pre-stream error for [`FrameKind::Error`].
-fn encode_error_payload(error: StreamPrologueError) -> Bytes {
-    let Some(typed_error) = error.typed_error else {
-        return Bytes::from(error.message);
-    };
-    let wire = QuicTypedErrorWire {
-        kind: QUIC_TYPED_ERROR_KIND.to_string(),
-        prologue: ResponseStreamPrologue {
-            error: Some(error.message),
-            typed_error: Some(typed_error),
-        },
-    };
-    match serde_json::to_vec(&wire) {
-        Ok(bytes) => Bytes::from(bytes),
-        Err(err) => {
-            tracing::error!(
-                error = %err,
-                "QUIC error prologue did not serialize; sending untyped text"
-            );
-            Bytes::from(wire.prologue.error.unwrap_or_default())
-        }
-    }
-}
-
-/// Decode a [`FrameKind::Error`] payload.
-fn decode_error_payload(payload: &[u8]) -> Result<StreamPrologueError> {
-    if payload.first() == Some(&b'{')
-        && let Ok(wire) = serde_json::from_slice::<QuicTypedErrorWire>(payload)
-        && wire.kind == QUIC_TYPED_ERROR_KIND
-        && let Some(message) = wire.prologue.error
-    {
-        return Ok(StreamPrologueError {
-            message,
-            typed_error: wire.prologue.typed_error,
-        });
-    }
-    let message = String::from_utf8(payload.to_vec())
-        .context("QUIC response terminal error was not UTF-8")?;
-    Ok(StreamPrologueError::from_message(message))
-}
-
-async fn read_frame<R>(recv: &mut R) -> Result<Frame>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut header = [0_u8; FRAME_HEADER_LEN];
-    recv.read_exact(&mut header).await?;
-    let kind = FrameKind::try_from(header[0])?;
-    let registration_id = Uuid::from_slice(&header[1..17])?;
-    let payload_len = u32::from_be_bytes(header[17..21].try_into().unwrap()) as usize;
-    if payload_len > MAX_FRAME_PAYLOAD {
-        bail!("QUIC response frame payload {payload_len} exceeds {MAX_FRAME_PAYLOAD}");
-    }
-    let mut payload = BytesMut::zeroed(payload_len);
-    recv.read_exact(&mut payload).await?;
-    Ok(Frame {
-        kind,
-        registration_id,
-        payload: payload.freeze(),
-    })
-}
-
 struct LaneSender(Arc<LaneQueue>);
 
 struct LaneReceiver(Arc<LaneQueue>);
@@ -340,7 +146,7 @@ struct LaneQueue {
 
 #[derive(Debug)]
 enum LaneTrySendError {
-    Closed(Frame),
+    Closed,
     Full(Frame),
 }
 
@@ -380,14 +186,14 @@ impl LaneQueue {
         let permit = match self.slots.try_acquire() {
             Ok(permit) => permit,
             Err(tokio::sync::TryAcquireError::Closed) => {
-                return Err(LaneTrySendError::Closed(frame));
+                return Err(LaneTrySendError::Closed);
             }
             Err(tokio::sync::TryAcquireError::NoPermits) => {
                 return Err(LaneTrySendError::Full(frame));
             }
         };
         self.push_with_permit(frame, permit)
-            .map_err(LaneTrySendError::Closed)
+            .map_err(|_| LaneTrySendError::Closed)
     }
 
     async fn send(&self, frame: Frame) -> Result<()> {
@@ -923,30 +729,6 @@ impl Drop for QuicResponseServer {
     }
 }
 
-fn bind_server_udp(address: SocketAddr, join_reuseport: bool) -> std::io::Result<UdpSocket> {
-    let socket = Socket::new(
-        Domain::for_address(address),
-        Type::DGRAM,
-        Some(Protocol::UDP),
-    )?;
-    #[cfg(target_os = "linux")]
-    if join_reuseport {
-        socket.set_reuse_address(true)?;
-        socket.set_reuse_port(true)?;
-    }
-    socket.set_nonblocking(true)?;
-    socket.bind(&address.into())?;
-    // Bind the first endpoint exclusively so an ephemeral port cannot join an
-    // unrelated server's reuse-port group. Linux permits enabling reuse-port
-    // after that first bind, and the remaining endpoints can then join.
-    #[cfg(target_os = "linux")]
-    if !join_reuseport {
-        socket.set_reuse_address(true)?;
-        socket.set_reuse_port(true)?;
-    }
-    Ok(socket.into())
-}
-
 fn remove_registration_data(state: &ServerState, registration_id: Uuid) {
     let mut registration = state.registration(registration_id).lock();
     if let Some(pending) = registration.pending.remove(&registration_id) {
@@ -1128,10 +910,10 @@ async fn run_server_lane(
     let (control_tx, mut control_rx) = mpsc::channel::<Frame>(RESPONSE_BUFFER_CAPACITY);
     let writer = async move {
         while let Some(frame) = control_rx.recv().await {
-            let mut chunks = [frame.header(), frame.payload];
+            let mut chunks = [frame.header()?, frame.payload];
             send.write_all_chunks(&mut chunks).await?;
         }
-        Ok::<(), quinn::WriteError>(())
+        Ok::<(), anyhow::Error>(())
     };
 
     let reader = async {
@@ -1169,7 +951,7 @@ async fn run_server_lane(
         result = &mut reader => result,
         result = &mut writer => match result {
             Ok(()) => bail!("QUIC reverse-control writer exited unexpectedly"),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         },
     }
 }
@@ -1630,6 +1412,7 @@ fn send_control(
 }
 
 struct Lane {
+    #[cfg(test)]
     index: usize,
     sender: LaneSender,
 }
@@ -1641,6 +1424,7 @@ struct ResponseLanes {
 
 struct ClientConnectionBundle {
     _endpoints: Arc<[quinn::Endpoint]>,
+    #[cfg(test)]
     connections: Arc<[quinn::Connection]>,
     lanes: Arc<[ResponseLanes]>,
     contexts: Arc<Mutex<HashMap<Uuid, Arc<ClientResponseContext>>>>,
@@ -1908,6 +1692,7 @@ impl QuicResponseClientPool {
             let (send, recv) = connection.open_bi().await?;
             let (lane_tx, lane_rx) = lane_queue(BULK_LANE_QUEUE_CAPACITY);
             let ordered = Arc::new(Lane {
+                #[cfg(test)]
                 index,
                 sender: lane_tx,
             });
@@ -1926,6 +1711,7 @@ impl QuicResponseClientPool {
             let (priority_send, priority_recv) = priority_connection.open_bi().await?;
             let (priority_tx, priority_rx) = lane_queue(LANE_QUEUE_CAPACITY);
             let priority = Arc::new(Lane {
+                #[cfg(test)]
                 index,
                 sender: priority_tx,
             });
@@ -1952,6 +1738,7 @@ impl QuicResponseClientPool {
         );
         Ok(Arc::new(ClientConnectionBundle {
             _endpoints: endpoints.into(),
+            #[cfg(test)]
             connections,
             lanes: lanes.into(),
             contexts,
@@ -2052,7 +1839,7 @@ async fn run_client_writer(
     contexts: Arc<Mutex<HashMap<Uuid, Arc<ClientResponseContext>>>>,
 ) -> Result<()> {
     let bundle = Frame::new(FrameKind::Bundle, bundle_id, Bytes::new());
-    let mut bundle_chunks = [bundle.header()];
+    let mut bundle_chunks = [bundle.header()?];
     send.write_all_chunks(&mut bundle_chunks).await?;
 
     let mut batch = Vec::with_capacity(max_batch_frames);
@@ -2060,7 +1847,7 @@ async fn run_client_writer(
     while receive_batch(&mut receiver, &mut batch, interval, max_batch_frames).await {
         chunks.clear();
         for frame in &batch {
-            chunks.push(frame.header());
+            chunks.push(frame.header()?);
             if !frame.payload.is_empty() {
                 chunks.push(frame.payload.clone());
             }
@@ -2303,7 +2090,7 @@ impl QuicResponseSender {
         }
         match lane.sender.try_send(frame) {
             Ok(()) => Ok(()),
-            Err(LaneTrySendError::Closed(_)) => {
+            Err(LaneTrySendError::Closed) => {
                 bail!("QUIC response lane closed")
             }
             Err(LaneTrySendError::Full(frame)) => lane.sender.send(frame).await,
@@ -2341,81 +2128,6 @@ impl Drop for QuicResponseSender {
             });
         }
     }
-}
-
-#[derive(Debug)]
-struct PinnedCertificateVerifier {
-    expected: [u8; 32],
-    provider: Arc<rustls::crypto::CryptoProvider>,
-}
-
-impl ServerCertVerifier for PinnedCertificateVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        let actual: [u8; 32] = Sha256::digest(end_entity.as_ref()).into();
-        if actual != self.expected {
-            return Err(rustls::Error::General(
-                "QUIC response certificate fingerprint mismatch".to_string(),
-            ));
-        }
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-fn pinned_client_config(expected: [u8; 32]) -> Result<quinn::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = Arc::new(PinnedCertificateVerifier {
-        expected,
-        provider: provider.clone(),
-    });
-    let mut crypto = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    crypto.alpn_protocols = vec![ALPN.to_vec()];
-    let crypto = QuicClientConfig::try_from(crypto)?;
-    Ok(quinn::ClientConfig::new(Arc::new(crypto)))
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -2788,36 +2500,6 @@ mod tests {
             receiver.rx.recv().await.unwrap(),
             Bytes::from_static(b"bulk")
         );
-        shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn priority_path_preserves_response_order() {
-        let (shutdown, server) = test_server(RESPONSE_BUFFER_CAPACITY);
-        let pool = test_pool();
-
-        let context = PipelineContext::new(());
-        let registered = server.register_response(context.context());
-        let (connection_info, provider) = registered.into_parts();
-        let mut sender = pool
-            .sender(context.context(), connection_info)
-            .await
-            .unwrap();
-        sender.send_prologue(None).await.unwrap();
-        sender.send(Bytes::from_static(b"first")).await.unwrap();
-        sender.send(Bytes::from_static(b"second")).await.unwrap();
-        sender.finish().await.unwrap();
-
-        let mut receiver = provider.await.unwrap().unwrap();
-        assert_eq!(
-            receiver.rx.recv().await.unwrap(),
-            Bytes::from_static(b"first")
-        );
-        assert_eq!(
-            receiver.rx.recv().await.unwrap(),
-            Bytes::from_static(b"second")
-        );
-        assert!(receiver.rx.recv().await.is_none());
         shutdown.cancel();
     }
 
@@ -3494,5 +3176,72 @@ mod tests {
 
         let other_primary = bind_server_udp(ephemeral, false).unwrap();
         assert_ne!(other_primary.local_addr().unwrap(), bound);
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_keeps_established_quic_responses_open() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::graceful_shutdown_keeps_established_quic_responses_open"
+            ),
+            &[("DYN_TCP_RESPONSE_STREAM_HOST", "127.0.0.1")],
+        ) {
+            return;
+        }
+
+        let wait = Duration::from_secs(5);
+        let runtime = crate::Runtime::from_current().unwrap();
+        let mut config = crate::distributed::DistributedConfig::process_local();
+        config.response_plane = Some(crate::pipeline::network::ResponsePlaneMode::Quic);
+        let drt = crate::DistributedRuntime::new(runtime, config)
+            .await
+            .unwrap();
+        let server = drt.quic_response_server().await.unwrap();
+
+        // Holds the drain open, as the frontend does while HTTP responses finish.
+        let drain = drt.register_graceful_task();
+
+        let context = PipelineContext::new(());
+        let (connection_info, provider) = server.register_response(context.context()).into_parts();
+        let pool = test_pool();
+        let mut sender = pool
+            .sender(context.context(), connection_info)
+            .await
+            .unwrap();
+        sender.send_prologue(None).await.unwrap();
+        let mut receiver = tokio::time::timeout(wait, provider)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        drt.shutdown();
+        tokio::time::timeout(wait, drt.child_token().cancelled())
+            .await
+            .unwrap();
+        assert!(
+            !server.shutdown.is_cancelled(),
+            "the QUIC server must stay open while the drain waits for responses"
+        );
+
+        sender
+            .send(Bytes::from_static(b"during-drain"))
+            .await
+            .expect("an established response must stay writable during the drain");
+        let item = tokio::time::timeout(wait, receiver.rx.recv())
+            .await
+            .unwrap();
+        assert_eq!(item, Some(Bytes::from_static(b"during-drain")));
+
+        sender.finish().await.unwrap();
+        drop(drain);
+        tokio::time::timeout(wait, drt.primary_token().cancelled())
+            .await
+            .unwrap();
+        assert!(
+            server.shutdown.is_cancelled(),
+            "the QUIC server must shut down once the drain finishes"
+        );
     }
 }

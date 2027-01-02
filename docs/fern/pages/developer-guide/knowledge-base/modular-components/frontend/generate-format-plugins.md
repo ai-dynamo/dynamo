@@ -28,10 +28,10 @@ Each worker advertises a capability in its runtime data. The frontend sends a re
 
 | Path | Contents | Owner |
 |---|---|---|
-| `lib/llm/src/generate_format.rs` | The `GenerateFormat` and `GenerateExchange` traits, and the format registry | Frontend |
-| `lib/llm/src/generate_format/error.rs` | The error types that map worker errors to HTTP status and request metrics | Frontend |
-| `lib/llm/src/http/service/format_generate.rs` | The shared HTTP handler for all formats | Frontend |
-| `lib/generate-format-catalog` | The default catalog, which registers the built-in formats | Frontend |
+| `lib/frontend/generate-format/src/lib.rs` | The `GenerateFormat` and `GenerateExchange` traits, and the format registry | Frontend |
+| `lib/frontend/generate-format/src/error.rs` | The error types that map worker errors to HTTP status and request metrics | Frontend |
+| `lib/frontend/llm/src/http/service/format_generate.rs` | The shared HTTP handler for all formats | Frontend |
+| `lib/frontend/generate-format-catalog` | The default catalog, which registers the built-in formats | Frontend |
 | `lib/backends/sglang` (`generate_format`) | The SGLang format, in the crate that also holds the SGLang engine | SGLang backend |
 | `lib/backends/vllm` (`generate_format`) | The vLLM format, in the crate that also holds the vLLM engine | vLLM backend |
 
@@ -125,7 +125,7 @@ To serve a format that Dynamo does not include, link a custom catalog into the f
 
 The frontend installs the registry one time at startup. An unknown format name causes a startup error.
 
-For the built-in catalog, refer to [`lib/generate-format-catalog/src/lib.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/generate-format-catalog/src/lib.rs).
+For the built-in catalog, refer to [`lib/frontend/generate-format-catalog/src/lib.rs`](https://github.com/ai-dynamo/dynamo/blob/main/lib/frontend/generate-format-catalog/src/lib.rs).
 
 ## Related Pages
 

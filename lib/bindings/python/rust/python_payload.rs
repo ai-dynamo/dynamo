@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
-use dynamo_llm::admission_gate::{AdmissionRequest, AdmissionResponse, ResponseOutput};
+use dynamo_backend_common::admission_gate::{AdmissionRequest, AdmissionResponse, ResponseOutput};
 use dynamo_runtime::dynamo_nvtx_keyed_range;
 use dynamo_runtime::pipeline::PipelineError;
 use dynamo_runtime::pipeline::network::{
@@ -306,7 +306,14 @@ pub(crate) async fn encode_python_item(
     classify: bool,
     nvtx_key: Option<u64>,
 ) -> EncodedPythonResponse {
+    // The span keeps the request fields on the error an exception item may log.
+    let span = item.0.is_err().then(tracing::Span::current);
     tokio::task::spawn_blocking(move || {
+        let _enter = span.as_ref().map(tracing::Span::enter);
+        let request_span = span
+            .as_ref()
+            .map(|_| dynamo_runtime::logging::current_handle_payload_span());
+        let _request_enter = request_span.as_ref().map(tracing::Span::enter);
         // Runs inside the stream's next(), before worker.egress.chunk opens, so
         // without its own range it reads as engine time in the inter-chunk gap.
         let _nvtx = dynamo_nvtx_keyed_range!("pybridge.encode_response", nvtx_key);
@@ -889,7 +896,7 @@ mod tests {
     // `accepted` once the stream has it.
 
     use super::WaitClassification;
-    use dynamo_llm::admission_gate::ResponseOutput;
+    use dynamo_backend_common::admission_gate::ResponseOutput;
 
     const INTERIM: ResponseOutput = ResponseOutput::INTERIM;
     const TOKEN: ResponseOutput = ResponseOutput {

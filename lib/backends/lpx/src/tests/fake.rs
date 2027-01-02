@@ -4,6 +4,8 @@
 //! An in-process fake of an LPX engine's OpenEngine `Inference` and
 //! `Control` services on a loopback port.
 
+use tonic_v14 as tonic;
+
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,6 +51,7 @@ pub(super) struct State {
     server_info: pb::ServerInfo,
     /// GetServerInfo never answers this many more times.
     pub(super) server_info_stalls: Mutex<usize>,
+    pub(super) model_info: Mutex<pb::ModelInfo>,
     /// The next GetModelInfo fails with this status, when set.
     pub(super) model_info_status: Mutex<Option<tonic::Code>>,
     /// GetModelInfo never answers this many more times.
@@ -74,6 +77,7 @@ impl FakeEngine {
         Self(Arc::new(State {
             server_info: server_info(mode),
             server_info_stalls: Mutex::new(0),
+            model_info: Mutex::new(model_info()),
             model_info_status: Mutex::new(None),
             model_info_stalls: Mutex::new(0),
             model_info_calls: AtomicUsize::new(0),
@@ -265,6 +269,13 @@ impl pb::inference_server::Inference for FakeEngine {
 
 #[tonic::async_trait]
 impl pb::control_server::Control for FakeEngine {
+    async fn shutdown(
+        &self,
+        _request: Request<pb::ShutdownRequest>,
+    ) -> Result<Response<pb::ShutdownResponse>, Status> {
+        Err(Status::unimplemented("engine shutdown is not implemented"))
+    }
+
     async fn get_server_info(
         &self,
         _request: Request<pb::GetServerInfoRequest>,
@@ -302,7 +313,7 @@ impl pb::control_server::Control for FakeEngine {
         if stall {
             std::future::pending::<()>().await;
         }
-        Ok(Response::new(model_info()))
+        Ok(Response::new(self.0.model_info.lock().unwrap().clone()))
     }
 
     async fn abort(

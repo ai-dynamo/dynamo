@@ -10,17 +10,18 @@
 //! session, which it records and then strips because the aggregated Mocker
 //! refuses sessions.
 
+use tonic_v14 as tonic;
+
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use dynamo_backend_common::TEST_STARTUP_TIMEOUT;
+use dynamo_backend_common::transport::{DEFAULT_MAX_GRPC_MESSAGE_SIZE, struct_to_json_v14};
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
 use dynamo_lpx::LpxEngine;
 use dynamo_mocker::common::protocols::EngineType;
 use dynamo_model_card::model_card::ModelDeploymentCard;
-use dynamo_sidecar_common::{
-    DEFAULT_MAX_GRPC_MESSAGE_SIZE, TEST_STARTUP_TIMEOUT, struct_to_json, struct_to_json_v14,
-};
 use dynamo_sidecar_testkit::control::{Controller, RequestHandle};
 use dynamo_sidecar_testkit::fixtures::Outputs;
 use dynamo_sidecar_testkit::server::TestServer;
@@ -127,7 +128,7 @@ impl SidecarFixture for Fixture {
     }
 
     async fn engine(&self) -> Self::Engine {
-        let argv = vec![
+        let mut argv = vec![
             "dynamo-lpx-sidecar".into(),
             "--grpc-endpoint".into(),
             self.server.endpoint(),
@@ -135,8 +136,6 @@ impl SidecarFixture for Fixture {
             self.config.model.clone(),
             "--disaggregation-mode".into(),
             self.config.disaggregation_mode.to_string(),
-            "--grpc-connections".into(),
-            self.config.connections.to_string(),
             "--grpc-connect-attempt-timeout-secs".into(),
             "1".into(),
             "--grpc-retry-interval-secs".into(),
@@ -144,6 +143,7 @@ impl SidecarFixture for Fixture {
             "--grpc-startup-deadline-secs".into(),
             TEST_STARTUP_TIMEOUT.as_secs().to_string(),
         ];
+        argv.extend(self.config.grpc_args());
         let started = Instant::now();
         let args = <dynamo_lpx_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
         LpxEngine::connect(args.unwrap().engine_options())
@@ -242,6 +242,13 @@ impl Inference for ControlledService {
 
 #[tonic::async_trait]
 impl Control for ControlledService {
+    async fn shutdown(
+        &self,
+        _request: Request<pb::ShutdownRequest>,
+    ) -> Result<Response<pb::ShutdownResponse>, Status> {
+        Err(Status::unimplemented("engine shutdown is not implemented"))
+    }
+
     async fn get_server_info(
         &self,
         request: Request<pb::GetServerInfoRequest>,
@@ -378,7 +385,7 @@ impl HandoffFixture<Fixture> for vllm::Fixture {
             .native_request()
             .and_then(|wire| wire.kv?.session)
             .expect("decode KV session at the engine");
-        let attributes = struct_to_json(
+        let attributes = struct_to_json_v14(
             session.attributes_struct.expect("session attributes"),
             "LPX",
             "attributes_struct",

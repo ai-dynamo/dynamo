@@ -75,8 +75,8 @@ func TestValidateCheckpointCompatibility(t *testing.T) {
 	}
 }
 
-func TestComputeSnapshotCompatibilityHashV2KnownAnswer(t *testing.T) {
-	t.Log("Build a representative v2 contract fixture")
+func TestComputeSnapshotCompatibilityHashV3KnownAnswer(t *testing.T) {
+	t.Log("Build a representative v3 contract fixture")
 	claimName := "gpu-claim"
 	template := corev1.PodTemplateSpec{Spec: corev1.PodSpec{
 		Containers: []corev1.Container{{
@@ -185,8 +185,8 @@ func TestComputeSnapshotCompatibilityHashV2KnownAnswer(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	t.Log("Require an explicit fixture update when the v2 wire contract changes")
-	assert.Equal(t, "bdd84a0ec0b3c59217f168356fd65f64507e30de28e7d4fe2eda7290dd9f80f1", got)
+	t.Log("Require an explicit fixture update when the v3 wire contract changes")
+	assert.Equal(t, "b30cff26ba51b54aad02329d651f0b4184fb79b1a405b3548f3d0776de8d7e14", got)
 }
 
 func TestComputeSnapshotCompatibilityHashIsPortableAcrossGraphIdentity(t *testing.T) {
@@ -410,11 +410,11 @@ func TestSnapshotRestoreEnvironmentNamesMatchPythonRuntime(t *testing.T) {
 		}
 	}
 
-	// Refresh the offline policy without changing the persisted v2 hash contract.
+	// Refresh the offline policy without changing the persisted hash contract.
 	require.Contains(t, pythonNames, "HF_HUB_OFFLINE")
 	delete(pythonNames, "HF_HUB_OFFLINE")
 	assert.Equal(t, pythonNames, snapshotRestoreEnvironmentNames,
-		"Go compatibility filtering must track Python restore env except HF_HUB_OFFLINE, retained in v2")
+		"Go compatibility filtering must track Python restore env except HF_HUB_OFFLINE, retained in the hash")
 }
 
 func snapshotCompatibilityTestPodTemplate(dgdName, namespace, workerSuffix string) corev1.PodTemplateSpec {

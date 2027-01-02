@@ -20,10 +20,10 @@ import os
 from typing import Any
 
 import yaml
-from aisim.generator.enumerate import check_model_hardware_support
 from aisim_core.sdk.utils import get_model_config_from_model_path
 
 from deploy.utils.dynamo_deployment import cleanup_remaining_deployments
+from dynamo.profiler.aic.enumerate import check_model_hardware_support
 from dynamo.profiler.interpolation import run_interpolation
 from dynamo.profiler.rapid import run_rapid
 from dynamo.profiler.thorough import run_thorough

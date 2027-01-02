@@ -15,7 +15,7 @@ TokenIdType = int
 # ============================================================================
 # Standard LLM Protocol Types
 # ============================================================================
-# derived from lib/frontend-protocols/src/worker/preprocessor.rs
+# derived from lib/frontend/protocols/src/worker/preprocessor.rs
 class StopConditions(BaseModel):
     max_tokens: Optional[int] = None
     stop: Optional[List[str]] = None
@@ -41,6 +41,7 @@ class SamplingOptions(BaseModel):
     use_beam_search: Optional[bool] = None
     length_penalty: Optional[float] = None
     seed: Optional[int] = None
+    watermarking: Optional[bool] = None
     # Keys arrive as int on the msgpack request plane and as str on JSON; lax mode coerces both.
     logit_bias: Optional[Dict[int, float]] = None
 

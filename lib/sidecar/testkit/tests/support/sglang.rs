@@ -11,6 +11,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use dynamo_backend_common::TEST_STARTUP_TIMEOUT;
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
 use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
 use dynamo_mocker::common::protocols::EngineType;
@@ -23,7 +24,6 @@ use dynamo_sglang::proto::{
     self as pb, generate_stream_item::Item, sglang_service_server::SglangServiceServer,
 };
 use dynamo_sglang_mocker::{MockerServerConfig, ServerMode, SglangMockerService};
-use dynamo_sidecar_common::TEST_STARTUP_TIMEOUT;
 use dynamo_sidecar_testkit::control::{Controller, Protocol, RequestHandle};
 use dynamo_sidecar_testkit::fixtures::Outputs;
 use dynamo_sidecar_testkit::server::TestServer;
@@ -301,14 +301,12 @@ impl SidecarFixture for Fixture {
     }
 
     async fn engine(&self) -> Self::Engine {
-        let argv = vec![
+        let mut argv = vec![
             "dynamo-sglang-sidecar".into(),
             "--grpc-endpoint".into(),
             self.server.endpoint(),
             "--disaggregation-mode".into(),
             self.config.disaggregation_mode.to_string(),
-            "--grpc-connections".into(),
-            self.config.connections.to_string(),
             "--grpc-connect-attempt-timeout-secs".into(),
             "1".into(),
             "--grpc-retry-interval-secs".into(),
@@ -316,6 +314,7 @@ impl SidecarFixture for Fixture {
             "--grpc-startup-deadline-secs".into(),
             TEST_STARTUP_TIMEOUT.as_secs().to_string(),
         ];
+        argv.extend(self.config.grpc_args());
         *self.server_info_entered.lock().unwrap() = None;
         let started = Instant::now();
         let args = <dynamo_sglang_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
@@ -1109,7 +1108,11 @@ pub mod http {
             return Ok(());
         }
         let is_health = line.starts_with("GET /health ");
-        assert!(is_health || line.starts_with("POST /generate "), "{line}");
+        let is_server_info = line.starts_with("GET /server_info ");
+        assert!(
+            is_health || is_server_info || line.starts_with("POST /generate "),
+            "{line}"
+        );
         let mut length = 0;
         loop {
             line.clear();
@@ -1129,6 +1132,16 @@ pub mod http {
             reader
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await?;
+            return Ok(());
+        }
+        if is_server_info {
+            let body = br#"{"language_only":false}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            reader.write_all(head.as_bytes()).await?;
+            reader.write_all(body).await?;
             return Ok(());
         }
         let mut body = vec![0; length];

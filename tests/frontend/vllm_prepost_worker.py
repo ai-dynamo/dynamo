@@ -9,12 +9,15 @@ import asyncio
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import uvloop
 from transformers import AutoTokenizer
+from vllm.config import StructuredOutputsConfig
 
 from dynamo.common.token_budget import TokenBudget, publish_token_budget
+from dynamo.common.utils.structural_tag import publish_vllm_structural_tag_backend
 from dynamo.llm import (
     ModelInput,
     ModelRuntimeConfig,
@@ -22,10 +25,13 @@ from dynamo.llm import (
     WorkerType,
     register_model,
 )
+from dynamo.llm.exceptions import InvalidArgument, WorkerOverloaded
 from dynamo.runtime import DistributedRuntime
 from tests.frontend.test_prepost import OUTPUTS_INTERVAL_20
 from tests.frontend.test_vllm_prepost_integration import (
     CAPTURE_PATH_ENV,
+    ENTRY_INVALID_MARKER,
+    ENTRY_OVERLOAD_MARKER,
     TOKEN_BUDGET_LIMIT,
 )
 from tests.utils.constants import QWEN
@@ -65,7 +71,17 @@ class VllmPrepostTestHandler:
         tmp_path.write_text(json.dumps(captured), encoding="utf-8")
         tmp_path.replace(path)
 
-    async def generate(self, request: dict[str, Any], context):
+    def generate(self, request: dict[str, Any], context):
+        # Raise before returning the generator, as a handler that refuses a
+        # request at entry does.
+        prompt = self.tokenizer.decode(request.get("token_ids", []))
+        if ENTRY_INVALID_MARKER in prompt:
+            raise InvalidArgument("rejected at handler entry")
+        if ENTRY_OVERLOAD_MARKER in prompt:
+            raise WorkerOverloaded("overloaded at handler entry")
+        return self._stream(request)
+
+    async def _stream(self, request: dict[str, Any]):
         self._write_capture(request)
 
         for output in OUTPUTS_INTERVAL_20:
@@ -92,6 +108,12 @@ async def main():
             combined_limit=TOKEN_BUDGET_LIMIT,
             reject_prompt_overflow=True,
             reject_total_overflow=False,
+        ),
+    )
+    publish_vllm_structural_tag_backend(
+        runtime_config,
+        SimpleNamespace(
+            structured_outputs_config=StructuredOutputsConfig(backend="auto")
         ),
     )
     await register_model(

@@ -255,7 +255,9 @@ func TestUnitProjection(t *testing.T) {
 			projection := projections[0]
 
 			t.Log("Request one LPX partition per kept reservation with the units' connectors and no compiler envelope")
-			spec := projection.RequestSpec(&MaterializationPlan{}, "agents")
+			workload, err := newWorkload("test-pcs", false, projections, 1, 1)
+			require.NoError(t, err)
+			spec := workload.RequestSpec(0, 0)
 			if test.wantPartitions == nil {
 				test.wantPartitions = []lpxv1alpha1.PartitionRequest{}
 			}
@@ -318,5 +320,18 @@ func TestUnitProjectionRootAccess(t *testing.T) {
 
 	t.Log("Fail at the local selection instead of indexing a missing root")
 	_, err = projectTestUnits(build, &dynamov1beta1.LPXLocalPartitions{Mode: dynamov1beta1.LPXLocalPartitionsModeIDs, IDs: []int64{0}})
+	require.ErrorContains(t, err, "no root partition")
+
+	t.Log("Fail with no selection too: the layout would give that unit as one that runs on the Cyborg GPU")
+	_, err = projectTestUnits(build, nil)
+	require.ErrorContains(t, err, "no root partition")
+
+	t.Log("Fail also when an other unit of the build has a reservation")
+	build, err = acquireTestUnitBundle(t, testUnitBundle{
+		architecture: deploymentcapnpv1.LpuArchitecture_lp20, devicesPerNode: 8,
+		hybrid: true, partitions: testUnitPartitions(0), units: []testLPUUnit{{Reservations: []testLPUReservation{testNodesReservation(1, 0)}, Connectors: []testLPUConnector{{}}}, {}},
+	})
+	require.NoError(t, err)
+	_, err = projectTestUnits(build, nil)
 	require.ErrorContains(t, err, "no root partition")
 }

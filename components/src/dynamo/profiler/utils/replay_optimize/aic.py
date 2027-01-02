@@ -10,7 +10,7 @@ from typing import Any
 def _load_aisimulate_modules() -> tuple[Any, Any, Any]:
     try:
         common = importlib.import_module("aisim_core.sdk.common")
-        task = importlib.import_module("aisim.sdk.task_v2")
+        task = importlib.import_module("dynamo.profiler.aic.task_v2")
         utils = importlib.import_module("aisim_core.sdk.utils")
     except ModuleNotFoundError as exc:
         raise RuntimeError(

@@ -1,0 +1,7 @@
+{"metadata":{"benchmark_phase":"warmup","was_cancelled":false,"request_start_ns":1000000000,"request_end_ns":1100000000},"metrics":{"request_latency":{"value":100.0},"time_to_first_token":{"value":20.0}}}
+{"metadata":{"benchmark_phase":"profiling","was_cancelled":true,"request_start_ns":2000000000,"request_end_ns":2500000000},"metrics":{"request_latency":{"value":500.0},"time_to_first_token":{"value":100.0}}}
+{"metadata":{"benchmark_phase":"profiling","was_cancelled":false,"request_start_ns":2000000000,"request_end_ns":2200000000},"metrics":{"request_latency":{"value":200.0},"time_to_first_token":{"value":40.0}}}
+{"metadata":{"benchmark_phase":"profiling","was_cancelled":false,"request_start_ns":2100000000,"request_end_ns":2350000000},"metrics":{"request_latency":{"value":250.0},"time_to_first_token":{"value":50.0}}}
+{"metadata":{"benchmark_phase":"profiling","was_cancelled":false,"request_start_ns":2200000000,"request_end_ns":2500000000},"metrics":{"request_latency":{"value":300.0},"time_to_first_token":{"value":60.0}}}
+{"metadata":{"benchmark_phase":"profiling","was_cancelled":false,"request_start_ns":2400000000,"request_end_ns":2800000000},"metrics":{"request_latency":{"value":400.0},"time_to_first_token":{"value":80.0}}}
+{"metadata":{"benchmark_phase":"profiling","was_cancelled":false,"request_start_ns":2500000000,"request_end_ns":3000000000},"metrics":{"request_latency":{"value":500.0},"time_to_first_token":{"value":100.0}}}

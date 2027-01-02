@@ -5,11 +5,14 @@
 
 import asyncio
 import logging
+from pathlib import Path
 from typing import Any, cast
 
 import torch
+import vllm_omni
 import vllm_omni.config as omni_config
 from vllm.sampling_params import RequestOutputKind, SamplingParams
+from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerializer
 from vllm_omni.entrypoints.stage_utils import shm_read_bytes
 from vllm_omni.entrypoints.utils import coerce_param_message_types
@@ -17,6 +20,10 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
 
 from dynamo.common.utils.output_modalities import RequestType, parse_request_type
 from dynamo.common.utils.video_utils import compute_num_frames, parse_size
+from dynamo.vllm.omni.request_validation import (
+    json_schema_stage_index,
+    output_modalities_for_request,
+)
 
 DEFAULT_IMAGE_SIZE = "1024x1024"
 DEFAULT_VIDEO_SIZE = "832x480"
@@ -39,6 +46,27 @@ def resolve_stage_configs(
     return resolved.config_path, [
         _dynamo_stage_config(stage) for stage in resolved.stage_configs
     ]
+
+
+def resolve_realtime_deploy_config(
+    model: str, *, trust_remote_code: bool, deploy_config_path: str | None
+) -> str | None:
+    """Use Qwen3-Omni's bundled duplex profile when its default is turn mode."""
+    if deploy_config_path is not None:
+        return deploy_config_path
+    pipeline = StageConfigFactory.get_pipeline_config(
+        model=model,
+        trust_remote_code=trust_remote_code,
+        deploy_config_path=None,
+    )
+    if (
+        pipeline is not None
+        and pipeline.default_deploy_config_name == "qwen3_omni_moe.yaml"
+    ):
+        return str(
+            Path(vllm_omni.__file__).parent / "deploy" / "qwen3_omni_duplex_mrv2.yaml"
+        )
+    return None
 
 
 def _dynamo_stage_config(stage: Any) -> Any:
@@ -378,6 +406,8 @@ async def parse_omni_request(
     output_modalities: list,
     default_video_fps: int = 16,
     tokenizer_getter=None,
+    *,
+    stage_config: Any | None = None,
 ) -> dict:
     """Parse a raw frontend request into engine_inputs, original_prompt, sampling_params_list.
 
@@ -391,6 +421,13 @@ async def parse_omni_request(
       original_prompt:      rich prompt dict with geometry/params for processor functions
       sampling_params_list: raw user overrides dict (height/width/nvext) or None for chat
     """
+    json_schema_stage_index(
+        request,
+        [stage_config] if stage_config is not None else None,
+        staged=True,
+        output_modalities=output_modalities,
+    )
+    output_modalities = output_modalities_for_request(request, output_modalities)
     _, request_type = parse_request_type(request, output_modalities)
 
     if request_type in (RequestType.VIDEO_GENERATION, RequestType.IMAGE_GENERATION):

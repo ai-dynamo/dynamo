@@ -31,6 +31,7 @@ from tests.utils.payloads import (
     BasePayload,
     CachedTokensChatPayload,
     ChatPayload,
+    EncoderImagePayload,
     ImageAccuracyPayload,
     ImageCacheIdentityPayload,
     MediaAccuracyPayload,
@@ -42,7 +43,7 @@ from tests.utils.payloads import (
 # word. Keeping them different subjects is what let expectations drift from the
 # footage they were written against.
 LOCAL_VIDEO_TEST_PATH = Path(
-    WORKSPACE_DIR, "lib/llm/tests/data/media/triangle_240p_10.mp4"
+    WORKSPACE_DIR, "lib/frontend/llm/tests/data/media/triangle_240p_10.mp4"
 ).resolve()
 LOCAL_VIDEO_TEST_URI = LOCAL_VIDEO_TEST_PATH.as_uri()
 
@@ -190,6 +191,7 @@ def make_image_payload(
     max_attempts: int = 1,
     repeat_count: int = 1,
     expected_log: Optional[list[str]] = None,
+    seed: Optional[int] = None,
 ) -> ChatPayload:
     """Standard image color-identification payload using MULTIMODAL_IMG_URL.
 
@@ -201,6 +203,7 @@ def make_image_payload(
     for cache smoke coverage.
     ``expected_log`` contains regex patterns that must appear in the deployment
     log, allowing callers to verify that optional multimodal paths were enabled.
+    ``seed`` is sent with the request when set, alongside ``temperature=0``.
     """
     return chat_payload(
         [
@@ -215,6 +218,7 @@ def make_image_payload(
         expected_log=expected_log,
         temperature=0.0,
         max_tokens=100,
+        extra_body={"seed": seed} if seed is not None else None,
         max_attempts=max_attempts,
     )
 
@@ -300,10 +304,15 @@ class UuidPassthroughChatPayload(ChatPayload):
         self._uuid_eviction_image_uuid = (
             f"{image_uuid}-eviction" if exercise_embedding_cache else None
         )
+        # vLLM 0.35+ prefixes caller-supplied UUIDs with "uuid:"; 0.33/0.34 keep them bare.
+        logged_identifiers = "|".join(
+            re.escape(repr(identifier))
+            for identifier in (image_uuid, f"uuid:{image_uuid}")
+        )
         self._uuid_final_expected_log = (
             [
                 "Dynamo multimodal embedding cache hit: "
-                f"identifier={re.escape(repr(image_uuid))}"
+                f"identifier=(?:{logged_identifiers})"
             ]
             if exercise_embedding_cache
             else []
@@ -500,6 +509,45 @@ def make_image_payload_b64(
         temperature=0.0,
         repeat_count=repeat_count,
     )
+
+
+def make_encoder_image_payloads(*, split: bool) -> list[EncoderImagePayload]:
+    """Two distinct images requiring native encoder handoffs and expanded usage."""
+    payloads = []
+    for color in ("green", "red"):
+        payload = chat_payload(
+            [
+                {
+                    "type": "image_url",
+                    "image_url": {
+                        "url": "data:image/png;base64,"
+                        + base64.b64encode(
+                            get_multimodal_test_image_bytes(color)
+                        ).decode()
+                    },
+                },
+                {
+                    "type": "text",
+                    "text": "What color is the square? Answer with one color.",
+                },
+            ],
+            temperature=0,
+            max_tokens=16,
+            expected_response=[color],
+            extra_body={"seed": 0, "nvext": {"extra_fields": ["worker_id"]}},
+        )
+        payloads.append(
+            EncoderImagePayload(
+                body=payload.body,
+                color=color,
+                split=split,
+                expected_response=payload.expected_response,
+                expected_log=payload.expected_log,
+                # Content-only retry: https://github.com/ai-dynamo/dynamo/issues/19445
+                max_attempts=3,
+            )
+        )
+    return payloads
 
 
 def make_video_payload(
