@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# vLLM audio dependency for a vllm runtime image built without the vLLM-Omni
+# layer (context.yaml vllm_omni_ref: ""), which otherwise brings it in.
+# Installed with --no-deps; the floor is the one vLLM-Omni declares.
+soundfile>=0.12.1

@@ -6,7 +6,7 @@
 
 An engine is selected when one of its CUDA runtime images in
 `container/context.yaml` changed, or when its mocker server or the shared
-parity code changed.
+parity code changed. Entries with `mocker_parity: false` are ignored.
 """
 
 import argparse
@@ -35,13 +35,18 @@ def git(*args):
 
 
 def images(revision):
-    """Each engine's CUDA runtime images, newest CUDA version first."""
+    """Each engine's parity CUDA runtime images, newest CUDA version first."""
     context = yaml.safe_load(git("show", f"{revision}:container/context.yaml"))
     return {
         engine: [
             "{runtime_image}:{runtime_image_tag}".format(**context[engine][key])
             for key in sorted(
-                (key for key in context[engine] if key.startswith("cuda")),
+                (
+                    key
+                    for key in context[engine]
+                    if key.startswith("cuda")
+                    and context[engine][key].get("mocker_parity", True)
+                ),
                 key=lambda key: tuple(int(part) for part in key[4:].split(".")),
                 reverse=True,
             )
