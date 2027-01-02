@@ -236,6 +236,7 @@
 /lib/sidecar/README.md                                                                                  @ai-dynamo/dynamo-runtime-codeowners
 /tests/serve/fixtures/                                                                                  @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/src/utils/                                                                                 @ai-dynamo/dynamo-runtime-codeowners
+/examples/backends/gcpu/                                                                                @ai-dynamo/dynamo-runtime-codeowners
 /lib/frontend/discovery/                                                                                @ai-dynamo/dynamo-runtime-codeowners
 /lib/frontend/llm/tests/                                                                                @ai-dynamo/dynamo-runtime-codeowners
 /lib/telemetry/src/perf/                                                                                @ai-dynamo/dynamo-runtime-codeowners
@@ -251,6 +252,7 @@
 /lib/runtime/src/discovery/                                                                             @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/src/protocols/                                                                             @ai-dynamo/dynamo-runtime-codeowners
 /lib/sidecar/dynamo-sidecar                                                                             @ai-dynamo/dynamo-runtime-codeowners
+/components/src/dynamo/gcpu/                                                                            @ai-dynamo/dynamo-runtime-codeowners
 /lib/runtime/src/transports/                                                                            @ai-dynamo/dynamo-runtime-codeowners
 /lib/sidecar/SUPPORT_NOTES.md                                                                           @ai-dynamo/dynamo-runtime-codeowners
 /components/src/dynamo/common/                                                                          @ai-dynamo/dynamo-runtime-codeowners
