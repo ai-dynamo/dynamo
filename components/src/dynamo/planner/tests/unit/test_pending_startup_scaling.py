@@ -13,6 +13,7 @@ from kubernetes import client
 
 from dynamo.common.forward_pass_metrics import (
     ForwardPassMetrics,
+    QueuedRequestMetrics,
     ScheduledRequestMetrics,
 )
 from dynamo.planner.config.defaults import SubComponentType, TargetReplica
@@ -20,6 +21,7 @@ from dynamo.planner.config.planner_config import PlannerConfig
 from dynamo.planner.connectors.clients.kubernetes_api import KubernetesAPI
 from dynamo.planner.connectors.global_planner import GlobalPlannerConnector
 from dynamo.planner.connectors.kubernetes import KubernetesConnector
+from dynamo.planner.core.perf_model.ais_adapter import PlannerEnginePerfModel
 from dynamo.planner.core.state_machine import PlannerScalingState
 from dynamo.planner.core.types import (
     EngineCapabilities,
@@ -70,9 +72,9 @@ def _caps():
     )
 
 
-def _counts(ready=1, pending=1):
+def _counts(ready=1, pending=1, prefill=1):
     return WorkerCounts(
-        ready_num_prefill=1,
+        ready_num_prefill=prefill,
         ready_num_decode=ready,
         prefill_scaling_in_progress=True,
         decode_scaling_in_progress=True,
@@ -80,13 +82,22 @@ def _counts(ready=1, pending=1):
     )
 
 
-def _obs(ready=1, kv=0):
+def _obs(ready=1, kv=0, prefill=1, decode_requests=0, prefill_queue=0, wall_time=0.0):
     return FpmObservations(
-        prefill={("p", 0): ForwardPassMetrics(worker_id="p")},
+        prefill={
+            (f"p{i}", 0): ForwardPassMetrics(
+                worker_id=f"p{i}",
+                queued_requests=QueuedRequestMetrics(sum_prefill_tokens=prefill_queue),
+            )
+            for i in range(prefill)
+        },
         decode={
             (f"d{i}", 0): ForwardPassMetrics(
                 worker_id=f"d{i}",
-                scheduled_requests=ScheduledRequestMetrics(sum_decode_kv_tokens=kv),
+                wall_time=wall_time,
+                scheduled_requests=ScheduledRequestMetrics(
+                    num_decode_requests=decode_requests, sum_decode_kv_tokens=kv
+                ),
             )
             for i in range(ready)
         },
@@ -515,27 +526,217 @@ async def test_unready_connector_rejects_non_reductions_and_negative_targets(tar
 
 
 @pytest.mark.asyncio
-async def test_builtin_pipeline_cancels_pending_decode_after_observation_window():
-    config = _config()
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize(
+    ("gates", "neutral_tick"),
+    [
+        ({}, False),
+        ({"load_scale_down_hold_share_ticks": 0.5}, False),
+        ({"load_scale_down_hold_share_ticks": 0.5}, True),
+        ({"load_scale_cooldown_seconds": 30.0}, False),
+    ],
+)
+async def test_builtin_pipeline_cancels_pending_decode_after_observation_window(
+    mode, gates, neutral_tick
+):
+    """4 ready decode workers, 1 starting, floor 4, steady low decode load:
+    the starting replica is given up once the gates let the reduction through."""
+    config = _config(mode, min_endpoint=4, **gates)
     clock = VirtualClock()
     adapter = OrchestratorEngineAdapter(config, _caps(), clock=clock)
+    counts = _counts(ready=4, pending=1, prefill=4)
+    # One decode request per worker at 10% KV (scale-down threshold 20%);
+    # prefill queues sit between its thresholds.
+    low = _obs(ready=4, kv=100, prefill=4, decode_requests=1, prefill_queue=500)
+    neutral = _obs(ready=4, kv=500, prefill=4, decode_requests=1, prefill_queue=500)
+    # Load ticks until the first emitted reduction, plus one to confirm it.
+    # A 0.5 fleet-share hold is 2 ticks for 4 GPUs (agg), 4 for 8 (disagg).
+    hold_ticks = (
+        {"agg": 2, "disagg": 4}[mode]
+        if "load_scale_down_hold_share_ticks" in gates
+        else 0
+    )
+    applies_at = max(hold_ticks, 1)
+    if neutral_tick:
+        # A neutral tick where the reduction would be applied: the
+        # cancellation starts over and waits the full hold again.
+        neutral_at = applies_at
+        applies_at = 2 * applies_at + 1
     tick = adapter.initial_tick(start_s=0.0)
-    for index in range(2):
+    for index in range(applies_at + 1):
+        assert tick is not None
+        obs = neutral if neutral_tick and index == neutral_at else low
+        effects = await adapter.tick(
+            tick,
+            TickInput(now_s=tick.at_s, worker_counts=counts, fpm_observations=obs),
+        )
+        if index < applies_at:
+            assert effects.scale_to is None, index
+        else:
+            assert effects.scale_to is not None
+            assert effects.scale_to.num_decode == 4
+            assert effects.scale_to.num_prefill is None
+        tick = effects.next_tick
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("mode", ["agg", "disagg"])
+@pytest.mark.parametrize("inventory_changes", [False, True])
+async def test_builtin_pipeline_invalidates_startup_repeat_between_load_ticks(
+    mode, inventory_changes
+):
+    config = _config(
+        mode,
+        min_endpoint=4,
+        enable_throughput_scaling=False,
+        load_adjustment_interval_seconds=3,
+        load_scale_cooldown_seconds=60,
+        scheduling={"scale_interval_seconds": 1},
+    )
+    adapter = OrchestratorEngineAdapter(config, _caps(), clock=VirtualClock())
+    starting = _counts(ready=4, pending=1, prefill=4)
+    became_ready = _counts(ready=5, pending=0, prefill=4)
+    tick = adapter.initial_tick(start_s=0.0)
+
+    # The first load tick proposes cancellation at t=3. At t=4 a worker
+    # becomes ready, then the original counts return at t=5, before load
+    # scaling runs again at t=6. That new startup must meet the cooldown.
+    for second in range(1, 7):
+        assert tick is not None
+        assert tick.at_s == second
+        assert tick.run_load_scaling is (second % 3 == 0)
+        counts = became_ready if inventory_changes and second == 4 else starting
+        obs = _obs(
+            ready=counts.ready_num_decode,
+            kv=100,
+            prefill=4,
+            decode_requests=1,
+            prefill_queue=500,
+        )
+        effects = await adapter.tick(
+            tick,
+            TickInput(now_s=tick.at_s, worker_counts=counts, fpm_observations=obs),
+        )
+        if second < 6 or inventory_changes:
+            assert effects.scale_to is None, second
+        else:
+            assert effects.scale_to is not None
+            assert effects.scale_to.num_decode == 4
+            assert effects.scale_to.num_prefill is None
+        if second == 6 and inventory_changes:
+            assert effects.diagnostics.load_decision_reason == "scale_cooldown"
+        tick = effects.next_tick
+
+
+@pytest.mark.asyncio
+async def test_builtin_pipeline_keeps_ready_peer_reduction_with_startup_cancellation():
+    config = _config(
+        prefill_min_endpoint=3,
+        decode_min_endpoint=4,
+        load_scale_down_hold_share_ticks=0.25,
+    )
+    adapter = OrchestratorEngineAdapter(config, _caps(), clock=VirtualClock())
+    counts = _counts(ready=4, pending=1, prefill=4)
+    obs = _obs(ready=4, kv=100, prefill=4, decode_requests=1, prefill_queue=1)
+    tick = adapter.initial_tick(start_s=0.0)
+
+    # Eight ready GPUs give both pools a two-tick hold. Confirmation then
+    # needs the same pair on the next load tick, even though only decode starts.
+    for index in range(3):
         assert tick is not None
         effects = await adapter.tick(
             tick,
-            TickInput(
-                now_s=tick.at_s,
-                worker_counts=_counts(),
-                fpm_observations=_obs(),
-            ),
+            TickInput(now_s=tick.at_s, worker_counts=counts, fpm_observations=obs),
         )
-        if index == 0:
-            assert effects.scale_to is None
+        if index < 2:
+            assert effects.scale_to is None, index
         else:
             assert effects.scale_to is not None
-            assert effects.scale_to.num_decode == 1
+            assert effects.scale_to.num_prefill == 3
+            assert effects.scale_to.num_decode == 4
+        tick = effects.next_tick
+
+
+@pytest.mark.asyncio
+async def test_builtin_pipeline_repeats_sla_decode_reduction_without_ttft():
+    config = PlannerConfig(
+        mode="agg",
+        optimization_target="sla",
+        enable_throughput_scaling=False,
+        enable_load_scaling=True,
+        served_model_name="test",
+        min_endpoint=1,
+        min_gpu_budget=-1,
+        max_gpu_budget=-1,
+        load_scale_down_hold_share_ticks=0.5,
+        load_agg_itl_estimate="expected",
+        ais_perf_model={
+            "model": "example/model",
+            "system": "unprofiled",
+            "backend": "vllm",
+            "estimation_mode": "fpm_regression",
+        },
+    )
+    caps = _caps()
+    regression = PlannerEnginePerfModel(
+        worker_type="aggregated", config=config, capabilities=caps.decode
+    )
+    regression.load_benchmark_fpms(
+        [
+            ForwardPassMetrics(
+                worker_id="history",
+                wall_time=0.002 + 0.0001 * batch,
+                scheduled_requests=ScheduledRequestMetrics(
+                    num_decode_requests=batch,
+                    sum_decode_kv_tokens=batch * 20,
+                ),
+            )
+            for batch in range(1, 17)
+        ]
+    )
+    # One live prefill pass supplies the next request's input length, without
+    # training a mixed pass. TTFT remains unavailable while decode has a fit.
+    regression.add_observations(
+        {
+            ("history", 0): ForwardPassMetrics(
+                worker_id="history",
+                wall_time=0.01,
+                scheduled_requests=ScheduledRequestMetrics(
+                    num_prefill_requests=1, sum_prefill_tokens=100
+                ),
+            )
+        }
+    )
+    assert regression.has_sufficient_data()
+    assert regression.has_live_prefill
+    adapter = OrchestratorEngineAdapter(config, caps, clock=VirtualClock())
+    adapter.install_regressions(agg=regression)
+    counts = _counts(ready=4, pending=1, prefill=0)
+    obs = _obs(ready=4, kv=100, prefill=0, decode_requests=1, wall_time=0.0025)
+    tick = adapter.initial_tick(start_s=0.0)
+
+    for index in range(3):
+        assert tick is not None
+        effects = await adapter.tick(
+            tick,
+            TickInput(now_s=tick.at_s, worker_counts=counts, fpm_observations=obs),
+        )
+        group = [obs.decode[("d0", 0)]]
+        assert (
+            regression.estimate_queued_prefill_time(
+                group, max_num_batched_tokens=caps.decode.max_num_batched_tokens
+            )
+            is None
+        )
+        itl = regression.estimate_scheduled_decode_itl(group, expected=True)
+        assert itl is not None and 0 < itl * 1000 < config.itl_ms * 0.8
+        if index < 2:
+            assert effects.scale_to is None, index
+        else:
+            assert effects.scale_to is not None
             assert effects.scale_to.num_prefill is None
+            assert effects.scale_to.num_decode == 3
         tick = effects.next_tick
 
 

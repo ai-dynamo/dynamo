@@ -32,7 +32,11 @@ from dynamo.planner.core.budget import (
     proportional_clamp_single,
 )
 from dynamo.planner.core.burst_scaling import BurstScalingMixin
-from dynamo.planner.core.load_scaling import EmittedLoadChange, LoadScalingMixin
+from dynamo.planner.core.load_scaling import (
+    EmittedLoadChange,
+    GatedStartupCancel,
+    LoadScalingMixin,
+)
 from dynamo.planner.core.perf_model import PlannerEnginePerfModel
 from dynamo.planner.core.request_flow import RequestFlowTracker
 from dynamo.planner.core.throughput_scaling import (
@@ -188,6 +192,9 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
             "prefill": float("-inf"),
             "decode": float("-inf"),
         }
+        # The emitted cancellation of starting replicas the gates let
+        # through, repeated without gates (``_gate_pool_wishes``).
+        self._load_startup_cancel: Optional[GatedStartupCancel] = None
 
         # Diagnostics scratch fields populated by mixins and read by adapters.
         self._diag_estimated_ttft_ms: Optional[float] = None
@@ -289,6 +296,7 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
         self._load_down_streak = {"prefill": 0, "decode": 0}
         self._load_emitted_from = None
         self._last_scale_down_s = {"prefill": float("-inf"), "decode": float("-inf")}
+        self._load_startup_cancel = None
         self._request_flow = RequestFlowTracker()
         self._clock_start_s = self._clock_now_s
 
@@ -607,6 +615,17 @@ class PlannerScalingState(BurstScalingMixin, LoadScalingMixin, ThroughputScaling
         self._decode_scaling_in_progress = counts.decode_scaling_in_progress
         self._pending_num_p = counts.pending_num_prefill
         self._pending_num_d = counts.pending_num_decode
+        if (
+            self._load_startup_cancel is not None
+            and (
+                self._num_p_workers,
+                self._num_d_workers,
+                self._pending_num_p,
+                self._pending_num_d,
+            )
+            != self._load_startup_cancel.inventory
+        ):
+            self._load_startup_cancel = None
         self._burst_observe_inventory()
 
     def _pending_startup(self, component: str) -> int:
