@@ -88,7 +88,7 @@ class GlobalPlannerConnector(PlannerConnector):
         self.model_name = model_name
         self.remote_client: Optional[RemotePlannerClient] = None
 
-        # Cache for predicted load (will be set by planner before scaling)
+        # Optional predicted load forwarded in scale requests.
         self.last_predicted_load: Optional[dict] = None
         # Local demand remains distinct from the controller's allocation grant.
         # Neither value substitutes for Kubernetes readiness observations.
@@ -113,20 +113,6 @@ class GlobalPlannerConnector(PlannerConnector):
         logger.info(
             f"GlobalPlannerConnector initialized: will delegate to {self.global_planner_namespace}.{self.global_planner_component}"
         )
-
-    def set_predicted_load(
-        self, num_requests: Optional[float], isl: Optional[float], osl: Optional[float]
-    ):
-        """
-        Set predicted load for inclusion in next scale request.
-
-        This is called by planner_core.py before calling set_component_replicas.
-        """
-        self.last_predicted_load = {
-            "num_requests": num_requests,
-            "isl": isl,
-            "osl": osl,
-        }
 
     async def set_component_replicas(
         self, target_replicas: list[TargetReplica], blocking: bool = True

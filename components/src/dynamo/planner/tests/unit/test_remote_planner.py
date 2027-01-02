@@ -245,7 +245,7 @@ async def test_connector_initialization(connector, connector_runtime):
 
 @pytest.mark.asyncio
 async def test_connector_set_replicas_success(connector):
-    """Test GlobalPlannerConnector scaling with enum conversion and predicted load"""
+    """Test GlobalPlannerConnector scaling with enum conversion"""
     target_replicas = [
         TargetReplica(
             sub_component_type=SubComponentType.PREFILL,
@@ -270,7 +270,6 @@ async def test_connector_set_replicas_success(connector):
         mock_client = AsyncMock()
         mock_client.send_scale_request = AsyncMock(return_value=mock_response)
         connector.remote_client = mock_client
-        connector.set_predicted_load(100.0, 512.0, 256.0)
 
         await connector.set_component_replicas(target_replicas, blocking=False)
 
@@ -278,7 +277,6 @@ async def test_connector_set_replicas_success(connector):
         request = mock_client.send_scale_request.call_args[0][0]
         assert request.caller_namespace == "test-ns"
         assert request.blocking is False
-        assert request.predicted_load["num_requests"] == 100.0
         assert len(request.target_replicas) == 2
         assert request.target_replicas[0].sub_component_type == "prefill"
         assert isinstance(request.target_replicas[0].sub_component_type, str)
@@ -421,8 +419,8 @@ async def test_connector_wait_for_deployment_ready_propagates_exceptions(
         await c.wait_for_deployment_ready(include_planner=False)
 
 
-def test_connector_model_name_and_predicted_load(connector_runtime):
-    """Test GlobalPlannerConnector model name and predicted load tracking.
+def test_connector_model_name(connector_runtime):
+    """Test GlobalPlannerConnector model name resolution.
 
     The ``model_name=None`` branch forces KubernetesConnector init to raise
     so the connector falls back to the "managed-remotely" placeholder
@@ -442,10 +440,6 @@ def test_connector_model_name_and_predicted_load(connector_runtime):
             connector_runtime, "ns", "gns", "GP", model_name=None
         )
         assert c2.get_model_name() == "managed-remotely"
-
-    # Predicted load
-    c1.set_predicted_load(42.0, 256.0, 128.0)
-    assert c1.last_predicted_load == {"num_requests": 42.0, "isl": 256.0, "osl": 128.0}
 
 
 def test_connector_get_worker_info_delegates_to_local_k8s(connector_runtime):
