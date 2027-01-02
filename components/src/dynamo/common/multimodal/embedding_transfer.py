@@ -689,11 +689,13 @@ class NixlWriteEmbeddingReceiver(AbstractEmbeddingReceiver):
                 raise RuntimeError(
                     f"Missing agent metadata for new sender {nixl_request.sender_agent_id}"
                 )
+            try:
+                agent_metadata = base64.b64decode(nixl_request.agent_metadata)
+            except ValueError as e:
+                raise RuntimeError(str(e)) from e
             self.remote_agents[
                 nixl_request.sender_agent_id
-            ] = self.nixl_agent.add_remote_agent(
-                base64.b64decode(nixl_request.agent_metadata)
-            )
+            ] = self.nixl_agent.add_remote_agent(agent_metadata)
 
         # Allocate tensor to be written into.
         start_time = time.perf_counter()

@@ -168,6 +168,11 @@ class TestNixlReadEmbeddingTransfer:
             "Missing agent metadata for new sender",
             None,
         ),
+        (
+            '{"sender_agent_id":"new-sender","agent_metadata":"bad","tensor_id":0,"tensor_size":16}',
+            "Incorrect padding",
+            ValueError,
+        ),
         ("not-json", "Invalid JSON", ValueError),
         ("{}", "Field required", ValueError),
         (
@@ -176,7 +181,13 @@ class TestNixlReadEmbeddingTransfer:
             ValueError,
         ),
     ],
-    ids=["missing-agent", "invalid-json", "missing-fields", "invalid-size"],
+    ids=[
+        "missing-agent",
+        "malformed-agent",
+        "invalid-json",
+        "missing-fields",
+        "invalid-size",
+    ],
 )
 async def test_write_receiver_rejects_invalid_handoff_before_allocating(
     serialized_request, match, cause
