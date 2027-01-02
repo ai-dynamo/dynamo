@@ -150,6 +150,11 @@ pub struct NvVideosResponse {
     /// Inference time in seconds
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inference_time_s: Option<f64>,
+
+    /// Peak GPU memory of the job in MiB, when the engine reports it (vLLM-Omni reports the
+    /// primary rank's caching-allocator high-water mark)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_memory_mb: Option<f64>,
 }
 
 fn default_object_type() -> String {
@@ -176,6 +181,7 @@ impl NvVideosResponse {
             data: vec![],
             error: None,
             inference_time_s: None,
+            peak_memory_mb: None,
         }
     }
 }

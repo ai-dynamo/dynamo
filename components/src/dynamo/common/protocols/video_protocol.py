@@ -173,3 +173,8 @@ class NvVideosResponse(BaseModel):
     """
     Inference time in seconds
     """
+    peak_memory_mb: StrictFloat | None = None
+    """
+    Peak GPU memory of the job in MiB, when the engine reports it (vLLM-Omni reports the
+    primary rank's caching-allocator high-water mark)
+    """
