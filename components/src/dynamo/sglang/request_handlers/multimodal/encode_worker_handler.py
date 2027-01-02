@@ -58,6 +58,7 @@ from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.env import env_bool
 from dynamo.llm import MultimodalEmbeddingCachePublisher
+from dynamo.llm.exceptions import DynamoException, RoutedEngineError
 from dynamo.sglang._compat import (
     get_encoder_preprocessor_modules,
     get_mm_encoder_class,
@@ -1269,27 +1270,36 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                     request.transfer_payload = transfer_request
             # Get the response generator from downstream worker
             payload = request.model_dump_json()
-            response_generator = await self.pd_worker_client.round_robin(
-                payload, context=context
-            )
+            try:
+                response_generator = await self.pd_worker_client.round_robin(
+                    payload, context=context
+                )
 
-            # Parse PD worker responses and yield as LLMEngineOutput-
-            # compatible dicts for the Rust frontend to post-process.
-            async for response in response_generator:
-                raw = response.data() if hasattr(response, "data") else str(response)
-                try:
-                    data = json.loads(raw) if isinstance(raw, str) else raw
-                except json.JSONDecodeError:
-                    logger.warning("Non-JSON response from PD worker: %r", raw[:200])
-                    data = {"token_ids": [], "text": raw}
-                # Strip the internal 'finished' flag — the Rust frontend
-                # uses 'finish_reason' (present when finished=True).
-                data.pop("finished", None)
-                # Remove empty 'text' so the Rust frontend detokenizes
-                # from token_ids instead of using the empty string.
-                if not data.get("text"):
-                    data.pop("text", None)
-                yield data
+                # Parse PD worker responses and yield as LLMEngineOutput-
+                # compatible dicts for the Rust frontend to post-process.
+                async for response in response_generator:
+                    raw = (
+                        response.data() if hasattr(response, "data") else str(response)
+                    )
+                    try:
+                        data = json.loads(raw) if isinstance(raw, str) else raw
+                    except json.JSONDecodeError:
+                        logger.warning(
+                            "Non-JSON response from PD worker: %r", raw[:200]
+                        )
+                        data = {"token_ids": [], "text": raw}
+                    # Strip the internal 'finished' flag — the Rust frontend
+                    # uses 'finish_reason' (present when finished=True).
+                    data.pop("finished", None)
+                    # Remove empty 'text' so the Rust frontend detokenizes
+                    # from token_ids instead of using the empty string.
+                    if not data.get("text"):
+                        data.pop("text", None)
+                    yield data
+            except (DynamoException, RoutedEngineError):
+                raise
+            except (ValueError, TypeError) as e:
+                raise RuntimeError("SGLang downstream worker stream failed") from e
 
             if transfer_future is not None:
                 await transfer_future

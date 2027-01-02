@@ -16,12 +16,14 @@ import pytest
 import torch
 from PIL import Image
 
+from dynamo._core import _raise_routed_http_error
 from dynamo.common.constants import DisaggregationMode, EmbeddingTransferMode
 from dynamo.common.memory.multimodal_embedding_cache_manager import (
     MultimodalEmbeddingCacheManager,
 )
 from dynamo.common.multimodal import TransferRequest
 from dynamo.llm import HttpError
+from dynamo.llm.exceptions import DynamoException, InvalidArgument, RoutedEngineError
 from dynamo.sglang import _compat
 from dynamo.sglang.backend_args import DynamoSGLangConfig
 from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
@@ -241,6 +243,74 @@ async def test_encode_worker_caches_frontend_decoded_image(caplog):
     assert pd_request["multimodal_inputs"][0]["image_grid_thw"] == [1, 2, 2]
     assert pd_request["multimodal_inputs"][0]["num_mm_tokens"] == 4
     assert "Decoded" not in json.dumps(pd_request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(Modality is None, reason="SGLang Modality is required")
+@pytest.mark.parametrize("failure_stage", ["call", "stream"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ValueError("worker failed"),
+        TypeError("worker failed"),
+        InvalidArgument("invalid media"),
+        413,
+        415,
+    ],
+)
+async def test_encode_worker_relay_preserves_client_errors(failure_stage, failure):
+    handler = MultimodalEncodeWorkerHandler.__new__(MultimodalEncodeWorkerHandler)
+    handler.image_token_id = None
+    handler.video_token_id = None
+    handler._max_input_token_id = 100
+    handler._embedding_cache = None
+    handler._extract_media_inputs = Mock(return_value=([], []))
+    handler._prepare_image_inputs = AsyncMock(return_value=([], [], {}))
+    failures = []
+
+    def fail():
+        try:
+            if isinstance(failure, int):
+                _raise_routed_http_error(
+                    failure, "private media detail", routed_engine=False
+                )
+            raise failure
+        except (DynamoException, ValueError, TypeError) as error:
+            failures.append(error)
+            raise
+
+    async def round_robin(payload, context=None):
+        if failure_stage == "call":
+            fail()
+
+        async def responses():
+            yield json.dumps({"token_ids": [7], "finished": False, "text": ""})
+            fail()
+
+        return responses()
+
+    handler.pd_worker_client = SimpleNamespace(round_robin=round_robin)
+    expected = (
+        RoutedEngineError
+        if isinstance(failure, int)
+        else InvalidArgument
+        if isinstance(failure, InvalidArgument)
+        else RuntimeError
+    )
+    request = {
+        "token_ids": [1, 2],
+        "stop_conditions": {"max_tokens": 8},
+        "sampling_options": {"temperature": 0.0},
+    }
+    outputs = []
+    with pytest.raises(expected) as raised:
+        async for output in handler.generate(request, context=None):
+            outputs.append(output)
+    assert outputs == ([{"token_ids": [7]}] if failure_stage == "stream" else [])
+    if expected is RuntimeError:
+        assert raised.value.__cause__ is failures[0]
+    else:
+        assert raised.value is failures[0]
 
 
 @pytest.mark.asyncio
