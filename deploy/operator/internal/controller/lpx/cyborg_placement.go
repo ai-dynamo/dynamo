@@ -848,7 +848,7 @@ func retiringPosition(fabrics []string, ranks map[string]map[int]bool, indexes m
 		for indexes[index] && stride > 0 {
 			index += stride
 		}
-		if index >= total || indexes[index] {
+		if index > math.MaxInt32 || indexes[index] {
 			continue
 		}
 		for _, fabric := range fabrics {

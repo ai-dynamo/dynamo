@@ -612,6 +612,11 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			want:     []string{"0 a 0/0", "1 b 0/1", "2 c 0/2"}, wantCapacity: 3,
 		},
 		{
+			name:     "a pruned clique keeps sparse indices",
+			replicas: 1, capacity: 3, templateDigest: "later", nodes: nodes("a", "c", "e"),
+			pods: []*corev1.Pod{placed(0, "a", 0), placed(2, "c", 0), gated(4, placement)},
+			want: []string{"0 a 0/0", "2 c 0/2", "4 e 0/4"}, wantCapacity: 3,
+		}, {
 			name:     "the surviving labels establish width two",
 			replicas: 2, capacity: 4, templateDigest: "later", nodes: nodes("a", "b"),
 			pods: []*corev1.Pod{placed(0, "a", 0), placed(1, "a", 1), placed(2, "b", 0), gated(3, placement)},
