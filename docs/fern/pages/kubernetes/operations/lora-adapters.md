@@ -300,7 +300,7 @@ The following Kubernetes and local workflows use vLLM. For the aggregated SGLang
     ./agg_lora.sh
     ```
 
-    The script sets `DYN_LORA_ENABLED`, `DYN_LORA_PATH`, MinIO credentials, and starts `dynamo.frontend` plus `dynamo.vllm` with `--enable-lora` and `--max-lora-rank 64`. Override the base model with the `MODEL` environment variable.
+    The script sets `DYN_LORA_ENABLED`, `DYN_LORA_PATH`, MinIO credentials, and starts `dynamo.frontend` plus `dynamo.vllm` with `--enable-lora` and `--max-lora-rank 64`. The script always serves `Qwen/Qwen3-0.6B` and ignores `MODEL`. To use another base model, run [`agg_lora_hf.sh`](https://github.com/ai-dynamo/dynamo/blob/main/examples/backends/vllm/launch/lora/agg_lora_hf.sh) with `MODEL` and a compatible `HF_LORA_REPO`, or change `--model` in the manual commands below.
 
     To run the commands manually instead:
 
@@ -331,6 +331,21 @@ The following Kubernetes and local workflows use vLLM. For the aggregated SGLang
         }
       }'
     ```
+
+    `agg_lora_hf.sh` loads no adapter. After the worker is ready, send the request it prints. That request loads `LORA_URI` (default `hf://$HF_LORA_REPO`) under the name `LORA_NAME` (default `HF_LORA_REPO` without any `@revision` suffix). With the defaults:
+
+    ```bash
+    curl -X POST http://localhost:8081/v1/loras \
+      -H "Content-Type: application/json" \
+      -d '{
+        "lora_name": "codelion/Qwen3-0.6B-accuracy-recovery-lora",
+        "source": {
+          "uri": "hf://codelion/Qwen3-0.6B-accuracy-recovery-lora"
+        }
+      }'
+    ```
+
+    Then set `model` in the inference request to that `lora_name`.
 
     Use `file:///path/to/my-lora` for local adapters. List loaded adapters with `GET /v1/loras`. Unload with `DELETE /v1/loras/{lora_name}`.
   </Step>
