@@ -800,8 +800,10 @@ version = "1.9.0"
 name = "dynamo-error"
 version = "1.9.0"
 dependencies = [
+ "http",
  "serde",
  "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
