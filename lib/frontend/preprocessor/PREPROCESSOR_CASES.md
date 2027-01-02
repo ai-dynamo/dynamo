@@ -102,6 +102,14 @@ can seed `<think>` after a merged tool result; see
 **Wrong value silently produces:** `</think>` literal leaking into
 `content` (DSv4) or final answer mislabeled as reasoning (Kimi K2.5).
 
+### JSON answers with an open reasoning prompt
+
+For a JSON response format or a top-level `guided_json` without a tool
+envelope, use the selected decode worker's grammar timing. When JSON must
+start at the first token, pass the answer through unchanged. A reasoning
+marker inside a string is part of the answer. For unknown or deferred
+timing, keep the reasoning parser. A JSON object can be a private thought.
+
 ## PRE.4 — `tool_choice` forcing guided JSON
 
 **Function:** inline gate in

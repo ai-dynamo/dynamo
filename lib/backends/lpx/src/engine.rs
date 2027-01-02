@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Dynamo backend for the LPX engines' OpenEngine (`openengine.v1`) gRPC
@@ -230,6 +230,7 @@ impl LLMEngine for LpxEngine {
             max_running_requests = ?discovered.max_running_requests,
             reports_load = discovered.load.is_some(),
             supports_cache_salt = discovered.supports_cache_salt,
+            supports_json_object = discovered.supports_json_object,
             connections,
             "LPX OpenEngine server identified"
         );
@@ -245,11 +246,17 @@ impl LLMEngine for LpxEngine {
         let request_id = ctx.id().to_string();
         // A request this sidecar rejects is a deterministic 4xx: deliver it as
         // the first stream item so the frontend does not migrate it.
-        let (proto_request, rejection, is_cleanup) = match build_generate_request(
-            &request,
-            &request_id,
-            &self.discovered,
-        ) {
+        let prepared = build_generate_request(&request, &request_id, &self.discovered).and_then(
+            |mut proto| {
+                // A local size error occurs before the RPC and still needs a
+                // handoff. Never resend a session after a transport failure.
+                if request.prefill_result.is_some() {
+                    client.check_handoff_size(&mut proto)?;
+                }
+                Ok(proto)
+            },
+        );
+        let (proto_request, rejection, is_cleanup) = match prepared {
             Ok(proto_request) => {
                 if let Some(prefill) = &request.prefill_result
                     && ctx.is_stopped()

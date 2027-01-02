@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! An in-process fake of an LPX engine's OpenEngine `Inference` and
@@ -35,6 +35,8 @@ pub(super) enum Behavior {
     ErrorAfterFirstToken,
     /// Never answers, so the response stream never opens.
     NeverOpens,
+    /// Records the dispatch but fails before opening a stream.
+    Unavailable,
     /// Opens the stream and never sends a message.
     HangBeforeFirstToken,
 }
@@ -218,6 +220,9 @@ impl pb::inference_server::Inference for FakeEngine {
         let request = request.into_inner();
         self.0.requests.lock().unwrap().push(request.clone());
         let behavior = *self.0.behavior.lock().unwrap();
+        if let Behavior::Unavailable = behavior {
+            return Err(Status::unavailable("ambiguous dispatch"));
+        }
         if let Behavior::NeverOpens = behavior {
             std::future::pending::<()>().await;
         }
@@ -256,7 +261,7 @@ impl pb::inference_server::Inference for FakeEngine {
                         }),
                     );
                 }
-                Behavior::NeverOpens => unreachable!("Generate never answered"),
+                Behavior::NeverOpens | Behavior::Unavailable => unreachable!("Generate never answered"),
                 Behavior::HangBeforeFirstToken => {
                     std::future::pending::<()>().await;
                 }

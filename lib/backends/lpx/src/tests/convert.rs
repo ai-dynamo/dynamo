@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Request and response conversion, and the error mapping.
@@ -12,6 +12,56 @@ use crate::pb;
 
 fn build(request: &PreprocessedRequest) -> Result<pb::GenerateRequest, DynamoError> {
     build_generate_request(request, "request-1", &discovered(AGG))
+}
+
+#[test]
+fn json_object_requires_explicit_support_and_keeps_the_output_budget() {
+    use pb::GuidedDecodingMode::{Choice, JsonObject, JsonSchema};
+
+    let mut request = request();
+    request.stop_conditions.max_tokens = Some(1);
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(json!({"type":"object"})),
+        ..Default::default()
+    });
+    let engine = |supported, modes| {
+        let mut model = fake::model_info();
+        model.generation = Some(pb::GenerationCapabilities {
+            guided_decoding: Some(pb::GuidedDecodingCapabilities { supported, modes }),
+            ..Default::default()
+        });
+        DiscoveredEngine::check(fake::server_info(AGG), model, AGG).expect("valid model")
+    };
+    for unsupported in [
+        engine(None, vec![JsonObject as i32]),
+        engine(Some(false), vec![JsonObject as i32]),
+        engine(Some(true), vec![Choice as i32, JsonSchema as i32]),
+    ] {
+        assert!(!unsupported.supports_json_object);
+        assert!(build_generate_request(&request, "test", &unsupported).is_err());
+        assert!(
+            !unsupported
+                .engine_config()
+                .runtime_data
+                .contains_key("tool_call_structural_tag_reasoning_gate")
+        );
+    }
+    let supported = engine(
+        Some(true),
+        vec![0, Choice as i32, i32::MAX, JsonObject as i32],
+    );
+    assert_eq!(
+        supported.engine_config().runtime_data["tool_call_structural_tag_reasoning_gate"],
+        false
+    );
+    let sent = build_generate_request(&request, "test", &supported).unwrap();
+    assert_eq!(sent.stopping.unwrap().max_tokens, Some(1));
+    assert_eq!(
+        sent.input,
+        Some(pb::generate_request::Input::TokenIds(pb::TokenIds {
+            ids: request.token_ids.as_ref().clone()
+        }))
+    );
 }
 
 fn stop_id(id: u32) -> pb::StopCondition {
@@ -460,6 +510,30 @@ fn engine_usage(prompt: u32, completion: u32, cached: Option<u32>) -> pb::Usage 
 }
 
 #[test]
+fn only_the_first_nonempty_json_delta_marks_the_answer_boundary() {
+    let mut request = request();
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(json!({"type":"object"})),
+        ..Default::default()
+    });
+    let mut state = ResponseState::new(&request, &discovered(AGG));
+    assert!(state.convert(token(&[], Some(0))).unwrap().is_none());
+    let first = state.convert(token(&[11], Some(0))).unwrap().unwrap();
+    assert_eq!(
+        first.extra_args.as_deref(),
+        Some(&json!({"immediate_json":true}))
+    );
+    assert!(
+        state
+            .convert(token(&[12], Some(0)))
+            .unwrap()
+            .unwrap()
+            .extra_args
+            .is_none()
+    );
+}
+
+#[test]
 fn tokens_stream_and_the_terminal_carries_authoritative_usage() {
     let mut state = ResponseState::new(&request(), &discovered(AGG));
     let output = state
@@ -467,6 +541,7 @@ fn tokens_stream_and_the_terminal_carries_authoritative_usage() {
         .expect("token")
         .expect("a delta");
     assert_eq!(output.token_ids, [11, 12]);
+    assert!(output.extra_args.is_none());
     assert_eq!(output.index, Some(0));
     assert!(output.finish_reason.is_none());
     assert!(
@@ -740,6 +815,99 @@ fn in_band_errors_map_by_code_and_retryability() {
         assert!(
             error.to_string().contains("lpx-test engine error: boom"),
             "{error}"
+        );
+    }
+}
+
+#[test]
+fn json_object_rejects_unsupported_constraints_and_modifiers() {
+    let mut engine = discovered(AGG);
+    engine.supports_json_object = true;
+    let reject = |options, field: &str| {
+        let mut request = request();
+        request.sampling_options.guided_decoding = Some(options);
+        let error = build_generate_request(&request, "test", &engine).expect_err(field);
+        assert_backend(&error, BackendError::InvalidArgument);
+        assert!(error.message().contains(field), "{error}");
+    };
+    for backend in ["", "llguidance", "xgrammar"] {
+        for json in [None, Some(json!({"type":"object"}))] {
+            reject(
+                GuidedDecodingOptions {
+                    json,
+                    backend: Some(backend.into()),
+                    ..Default::default()
+                },
+                "backend",
+            );
+        }
+    }
+    reject(
+        GuidedDecodingOptions {
+            json: Some(json!({"type":"object"})),
+            whitespace_pattern: Some(" *".into()),
+            ..Default::default()
+        },
+        "whitespace_pattern",
+    );
+    reject(
+        GuidedDecodingOptions {
+            grammar: Some(r#"root ::= "yes""#.into()),
+            ebnf_full_assistant: true,
+            ..Default::default()
+        },
+        "ebnf_full_assistant",
+    );
+    for json in [
+        json!({"type":"object","required":["answer"]}),
+        json!({"type":"object","properties":{}}),
+        json!({"type":"string"}),
+        json!(r#"{"type":"object"}"#),
+        json!({}),
+        json!(true),
+    ] {
+        reject(
+            GuidedDecodingOptions {
+                json: Some(json),
+                ..Default::default()
+            },
+            "JSON Schema",
+        );
+    }
+    for json in [None, Some(json!({"type":"object"}))] {
+        for choice in [vec![], vec!["A".into(), "B".into()]] {
+            reject(
+                GuidedDecodingOptions {
+                    choice: Some(choice),
+                    json: json.clone(),
+                    ..Default::default()
+                },
+                "choice",
+            );
+        }
+        reject(
+            GuidedDecodingOptions {
+                regex: Some("A+".into()),
+                json: json.clone(),
+                ..Default::default()
+            },
+            "regex",
+        );
+        reject(
+            GuidedDecodingOptions {
+                grammar: Some(r#"root ::= "A""#.into()),
+                json: json.clone(),
+                ..Default::default()
+            },
+            "grammar",
+        );
+        reject(
+            GuidedDecodingOptions {
+                structural_tag: Some(json!({"type":"structural_tag"})),
+                json,
+                ..Default::default()
+            },
+            "structural_tag",
         );
     }
 }

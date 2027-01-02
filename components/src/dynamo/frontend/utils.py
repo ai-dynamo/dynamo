@@ -1,4 +1,4 @@
-#  SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#  SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #  SPDX-License-Identifier: Apache-2.0
 
 """Shared utilities for frontend chat processors (vLLM, SGLang)."""
@@ -44,8 +44,20 @@ def validate_legacy_guided_decoding_constraints(request: dict[str, Any]) -> None
         )
 
 
+def guided_decoding_modifiers(request: dict[str, Any]) -> dict[str, Any]:
+    """Preserve explicit modifiers, including empty strings, for worker validation."""
+    return {
+        key: request[field]
+        for field, key in (
+            ("guided_decoding_backend", "backend"),
+            ("guided_whitespace_pattern", "whitespace_pattern"),
+        )
+        if request.get(field) is not None
+    }
+
+
 def legacy_guided_decoding(request: dict[str, Any]) -> dict[str, Any] | None:
-    """Convert one legacy guided-decoding constraint and its modifier to a dict."""
+    """Return the constraint alone so parser selection can compare guides."""
     validate_legacy_guided_decoding_constraints(request)
     choice = request.get("guided_choice")
     for key, value in (
@@ -55,12 +67,19 @@ def legacy_guided_decoding(request: dict[str, Any]) -> dict[str, Any] | None:
         ("choice", choice or None),
     ):
         if value is not None:
-            guidance = {key: value}
-            whitespace_pattern = request.get("guided_whitespace_pattern")
-            if whitespace_pattern is not None:
-                guidance["whitespace_pattern"] = whitespace_pattern
-            return guidance
+            return {key: value}
     return None
+
+
+def immediate_json_answer(preproc: dict[str, Any], response: dict[str, Any]) -> bool:
+    """Check the selected worker's first token. Model cards can describe other workers."""
+    extra = response.get("extra_args")
+    return (
+        isinstance(extra, dict)
+        and extra.get("immediate_json") is True
+        and "json"
+        in ((preproc.get("sampling_options") or {}).get("guided_decoding") or {})
+    )
 
 
 def read_jinja_chat_template(

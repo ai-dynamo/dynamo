@@ -1,4 +1,4 @@
-#  SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#  SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #  SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for vLLM processor components.
@@ -2658,6 +2658,49 @@ async def test_generator_inner_follows_rendered_glm_reasoning_state(
 
 @pytest.mark.asyncio
 @pytest.mark.core
+async def test_selected_worker_can_start_guided_json_in_an_open_thought(
+    vllm_processor_module, monkeypatch, tokenizer
+):
+    request = {
+        "model": MODEL,
+        "messages": [{"role": "user", "content": "Return JSON"}],
+        "stream": True,
+        "guided_json": {"type": "object"},
+    }
+    preproc, post = await _capture_rendered_reasoning_processors(
+        vllm_processor_module,
+        monkeypatch,
+        tokenizer,
+        request,
+        "<|im_start|>assistant\n<think>\n",
+        "deepseek_r1",
+        False,
+    )
+    assert not post.reasoning_is_done
+    assert vllm_processor_module.immediate_json_answer(
+        preproc, {"extra_args": {"immediate_json": True}}
+    )
+    post.start_json_answer()
+    parts = ['{"value":"literal </thi', 'nk>"}']
+    content = ""
+    for i, text in enumerate(parts):
+        choice = post.process_output(
+            SimpleNamespace(
+                index=0,
+                text=text,
+                token_ids=tokenizer.encode(text, add_special_tokens=False),
+                finish_reason="stop" if i else None,
+                logprobs=None,
+            )
+        )
+        assert not choice["delta"].get("reasoning_content")
+        content += choice["delta"]["content"]
+    assert content == "".join(parts)
+    assert choice["finish_reason"] == "stop"
+
+
+@pytest.mark.asyncio
+@pytest.mark.core
 @pytest.mark.parametrize(
     ("parser_name", "guidance", "backend_defers_grammar", "include_reasoning"),
     [
@@ -4201,14 +4244,24 @@ class TestReasoningParserGuidanceForwarding:
         )
 
     @pytest.mark.asyncio
-    async def test_rewrite_is_forwarded_without_a_tool_parser(self, tokenizer):
+    @pytest.mark.parametrize(
+        "extra, expected",
+        [({}, {}), ({"guided_decoding_backend": "xgrammar"}, {"backend": "xgrammar"})],
+    )
+    async def test_rewrite_is_forwarded_without_a_tool_parser(
+        self, tokenizer, extra, expected
+    ):
         """The whole point: no tool parser anywhere in the request."""
         result = await self._preprocess(
             tokenizer,
+            request=self._request(**extra),
             reasoning_parser_class=_FakeStructuralTagReasoningParser,
         )
 
-        assert result.guided_decoding == {"structural_tag": '{"format": "reasoning"}'}
+        assert result.guided_decoding == {
+            "structural_tag": '{"format": "reasoning"}',
+            **expected,
+        }
         # The pre-adjustment copy must not win.
         assert result.guided_decoding != {"json": {"type": "object"}}
 
@@ -5745,6 +5798,14 @@ class TestToolCallGuidedDecoding:
             (
                 {"response_format": {"type": "json_object"}},
                 {"json": {"type": "object"}},
+            ),
+            (
+                {
+                    "response_format": {"type": "json_object"},
+                    "guided_decoding_backend": "",
+                    "guided_whitespace_pattern": " *",
+                },
+                {"json": {"type": "object"}, "backend": "", "whitespace_pattern": " *"},
             ),
             ({"guided_regex": "yes|no"}, {"regex": "yes|no"}),
         ],
@@ -7524,6 +7585,20 @@ class TestResponseFormatReasoningStart:
         assert guided == (
             self._after_reasoning(plain["json"], end) if wrapped else plain
         )
+
+    @pytest.mark.asyncio
+    async def test_backend_modifier_keeps_the_reasoning_boundary(self, tokenizer):
+        guided = await self._guided(
+            tokenizer,
+            prompt_text="<|im_start|>assistant\n<think>",
+            reasoning_parser_class=_prompt_reasoning_parser_with_end(),
+            extra={"guided_decoding_backend": "xgrammar"},
+        )
+        end = tokenizer.convert_tokens_to_ids("</think>")
+        assert guided == {
+            **self._after_reasoning({"type": "object"}, end),
+            "backend": "xgrammar",
+        }
 
     @pytest.mark.asyncio
     async def test_json_schema_keeps_the_schema(self, tokenizer):

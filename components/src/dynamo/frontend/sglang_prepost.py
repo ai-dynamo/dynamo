@@ -1,4 +1,4 @@
-#  SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#  SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #  SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -59,7 +59,12 @@ from .thinking import (
     apply_default_thinking_mode_to_template_kwargs,
     glm_prompt_reasoning_open,
 )
-from .utils import PreprocessError, legacy_guided_decoding, random_call_id
+from .utils import (
+    PreprocessError,
+    guided_decoding_modifiers,
+    legacy_guided_decoding,
+    random_call_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1042,9 +1047,6 @@ def preprocess_chat_request(
         full_assistant_ebnf_supported=full_assistant_ebnf_supported,
         reasoning_open=force_reasoning if glm_open is None else glm_open,
     )
-    # This path also never reads the legacy guided_json / guided_regex /
-    # guided_grammar / guided_choice fields at all, so those are dropped silently
-    # while both other paths honor them (and reject them against a forced choice).
     if (
         response_format_guided_decoding is not None
         and tool_call_guided_decoding is not None
@@ -1087,6 +1089,12 @@ def preprocess_chat_request(
         or tool_call_guided_decoding
     )
 
+    # Compare only constraints above. The selected worker validates modifiers.
+    if guided_decoding is not None and (
+        legacy_guidance or response_format_guided_decoding
+    ):
+        guided_decoding.update(guided_decoding_modifiers(request))
+
     # Match the parser to the installed format, including forced-choice fallback.
     tool_call_parser, reasoning_parser = create_parsers(
         request,
@@ -1111,7 +1119,7 @@ def preprocess_chat_request(
         positional_tool_history=positional_tool_history,
         named_zero_arg_tool=(
             named_closed_zero_arg_tool(request, sglang_tools=sglang_tools)
-            if guided_decoding == {"regex": r"\{\}"}
+            if (guided_decoding or {}).get("regex") == r"\{\}"
             else None
         ),
     )
@@ -1376,6 +1384,23 @@ class SglangStreamingPostProcessor:
             and not isinstance(tool_call_parser, JsonArrayParser)
             else None
         )
+
+    def start_json_answer(self) -> None:
+        """The worker started a JSON document even though the prompt opened a thought."""
+        if (
+            self._is_json_array_parser
+            or self._named_tool
+            or (
+                self.reasoning_parser is not None
+                and isinstance(self.reasoning_parser.detector, GptOssDetector)
+            )
+        ):
+            return
+        self._recipe_parser = None
+        self._glm_output = None
+        self.reasoning_parser = None
+        self.tool_call_parser = None
+        self._fast_plain_text = True
 
     def _strip_matched_stop_token_ids(
         self, token_ids: list[int], stop_reason: Any

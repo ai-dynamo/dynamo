@@ -1,16 +1,12 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Conversion between Dynamo's `PreprocessedRequest` / `LLMEngineOutput` and
 //! the LPX engines' OpenEngine (`openengine.v1`) messages.
 //!
-//! The sidecar forwards every field a client set that OpenEngine can express
-//! and lets the engine decide what it supports; the engine's rejection
-//! reaches the client as a 4xx. The LPU-only engine accepts and ignores
-//! sampling penalties rather than rejecting them. The sidecar rejects a field
-//! itself only when OpenEngine has no place for it, when dropping it would
-//! silently change the request's meaning, or when the response could not
-//! carry the result back.
+//! Check the advertised mode before sending a guide. Reject options that
+//! cannot be represented or returned to the caller. For other options the
+//! engine reports its own errors through OpenEngine.
 
 use tonic_v14 as tonic;
 
@@ -18,8 +14,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use dynamo_backend_common::{
-    BackendError, CompletionUsage, DynamoError, ErrorType, FinishReason, LLMEngineOutput,
-    PrefillResult, PreprocessedRequest, PromptTokensDetails, StopReason, usage,
+    BackendError, CompletionUsage, DynamoError, ErrorType, FinishReason, GuidedDecodingOptions,
+    LLMEngineOutput, PrefillResult, PreprocessedRequest, PromptTokensDetails, StopReason, usage,
 };
 
 use crate::client::{
@@ -37,6 +33,7 @@ pub(crate) fn build_generate_request(
 ) -> Result<pb::GenerateRequest, DynamoError> {
     let cache_salt = cache_salt(request, engine)?;
     validate_request(request)?;
+    let guided = guided_decoding(request.sampling_options.guided_decoding.as_ref(), engine)?;
 
     let sampling = &request.sampling_options;
     let stop = &request.stop_conditions;
@@ -83,7 +80,7 @@ pub(crate) fn build_generate_request(
         // Logprobs are rejected in `validate_request`.
         response: None,
         kv,
-        guided: None,
+        guided,
         media: Vec::new(),
         lora_name: request
             .routing
@@ -226,6 +223,58 @@ fn cache_salt(
     Ok(namespace.map(str::to_owned))
 }
 
+fn guided_decoding(
+    guided: Option<&GuidedDecodingOptions>,
+    engine: &DiscoveredEngine,
+) -> Result<Option<pb::GuidedDecoding>, DynamoError> {
+    let Some(guided) = guided else {
+        return Ok(None);
+    };
+    if guided.backend.is_some() {
+        return Err(invalid_argument(
+            "LPX does not support a guided decoding backend override",
+        ));
+    }
+    if guided.whitespace_pattern.is_some() || guided.ebnf_full_assistant {
+        return Err(invalid_argument(
+            "OpenEngine guided decoding does not support whitespace_pattern or ebnf_full_assistant",
+        ));
+    }
+
+    if guided.choice.is_some()
+        || guided.regex.is_some()
+        || guided.grammar.is_some()
+        || guided.structural_tag.is_some()
+    {
+        return Err(invalid_argument(
+            "LPX guided decoding does not support choice, regex, grammar or structural_tag",
+        ));
+    }
+    let Some(json) = &guided.json else {
+        return Ok(None);
+    };
+    // The frontend uses this exact value for object mode. Dropping any
+    // additional key could weaken the requested schema.
+    if !json.as_object().is_some_and(|schema| {
+        schema.len() == 1 && schema.get("type").is_some_and(|kind| kind == "object")
+    }) {
+        return Err(invalid_argument(
+            "LPX guided decoding does not support JSON Schema",
+        ));
+    }
+    if !engine.supports_json_object {
+        return Err(invalid_argument(
+            "engine does not advertise guided decoding mode GUIDED_DECODING_MODE_JSON_OBJECT",
+        ));
+    }
+    Ok(Some(pb::GuidedDecoding {
+        guide: Some(pb::guided_decoding::Guide::JsonObject(
+            pb::JsonObjectConstraint {},
+        )),
+        backend: String::new(),
+    }))
+}
+
 fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
     if request.token_ids.is_empty() {
         return Err(invalid_argument("token_ids must not be empty"));
@@ -281,19 +330,6 @@ fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
     if request.output_options.logprobs.is_some() {
         return Err(invalid_argument(
             "logprobs are not supported by the LPX sidecar",
-        ));
-    }
-    if sampling.guided_decoding.as_ref().is_some_and(|guided| {
-        guided.json.is_some()
-            || guided.regex.is_some()
-            || guided.choice.is_some()
-            || guided.grammar.is_some()
-            || guided.structural_tag.is_some()
-            || guided.backend.is_some()
-            || guided.whitespace_pattern.is_some()
-    }) {
-        return Err(invalid_argument(
-            "guided decoding is not supported by the LPX sidecar",
         ));
     }
     if let Some(extra_sampling) = request
@@ -359,6 +395,7 @@ pub(crate) struct ResponseState {
     /// transferred blocks, a different quantity reported under the same name.
     handoff_cached_tokens: Option<Option<u32>>,
     kept_stops: KeptStops,
+    immediate_json: bool,
 }
 
 /// The matched stop tokens the frontend decodes: a visible one, such as
@@ -407,6 +444,12 @@ impl ResponseState {
                     .and_then(|details| details.cached_tokens)
             }),
             kept_stops: KeptStops::new(request),
+            // LPX accepts only bare JSON objects and starts them at token zero.
+            immediate_json: request
+                .sampling_options
+                .guided_decoding
+                .as_ref()
+                .is_some_and(|guide| guide.json.is_some()),
         }
     }
 
@@ -461,11 +504,16 @@ impl ResponseState {
         if token_ids.is_empty() {
             return Ok(None);
         }
+        // Python response processors do not have the selected worker's
+        // runtime config. Report the boundary once, with the first token.
+        let extra_args = (self.immediate_json && self.completion_tokens == 0)
+            .then(|| Box::new(serde_json::json!({"immediate_json": true})));
         self.completion_tokens = self
             .completion_tokens
             .saturating_add(token_ids.len() as u32);
         Ok(Some(LLMEngineOutput {
             token_ids,
+            extra_args,
             index: Some(0),
             ..Default::default()
         }))

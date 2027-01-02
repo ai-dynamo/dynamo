@@ -1,4 +1,4 @@
-#  SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#  SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #  SPDX-License-Identifier: Apache-2.0
 
 #
@@ -69,6 +69,7 @@ from .utils import (
     backend_invalid_argument_to_http_error,
     extract_mm_urls,
     handle_engine_error,
+    immediate_json_answer,
     make_internal_error,
     nvext_extra_field_requested,
     parsed_finish_reason,
@@ -1358,6 +1359,8 @@ class VllmProcessor:
         return_tokens_as_token_ids = request.get("return_tokens_as_token_ids") is True
         prompt_logprobs = PromptLogprobsAccumulator(request)
         pending_terminals: dict[int, dict[str, Any]] = {}
+        # LPX supports a single choice. Decide before vLLM buffers the first token.
+        first_token = sp.n == 1
         locally_stopped_requests: set[str] = set()
 
         try:
@@ -1434,6 +1437,11 @@ class VllmProcessor:
                         }
                     )
                     break
+
+                if first_token and engine_response.get("token_ids"):
+                    first_token = False
+                    if immediate_json_answer(dynamo_preproc, engine_response):
+                        post_processors[output_idx].start_json_answer()
 
                 finish_reason = map_finish_reason(raw_finish_reason)
                 stop_reason = engine_response.get("stop_reason")

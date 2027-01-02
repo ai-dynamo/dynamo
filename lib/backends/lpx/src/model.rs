@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Checks that the OpenEngine server serves the expected role and a model the
@@ -10,6 +10,7 @@ use std::sync::Arc;
 use dynamo_backend_common::{
     DisaggregationMode, DynamoError, EngineConfig, LlmRegistration, WorkerConfig,
 };
+use dynamo_model_card::local_model::runtime_config::TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY;
 use dynamo_runtime::metrics::prometheus_names::labels;
 
 use crate::client::{UNIDENTIFIED_PEER, invalid_argument, protocol_error};
@@ -44,6 +45,7 @@ pub(crate) struct DiscoveredEngine {
     pub(crate) served_model_name: String,
     pub(crate) served_model_aliases: Vec<String>,
     pub(crate) context_length: u32,
+    pub(crate) supports_json_object: bool,
     pub(crate) kv_block_size: Option<u32>,
     pub(crate) total_kv_blocks: Option<u64>,
     pub(crate) max_running_requests: Option<u64>,
@@ -104,6 +106,7 @@ impl DiscoveredEngine {
             )));
         }
 
+        let generation = model.generation.unwrap_or_default();
         let capacity = server.capacity.unwrap_or_default();
         let kv_block_size = capacity.kv_block_size.filter(|size| *size > 0);
         Ok(Self {
@@ -119,6 +122,12 @@ impl DiscoveredEngine {
                 .filter(|alias| !alias.is_empty())
                 .collect(),
             context_length,
+            supports_json_object: generation.guided_decoding.is_some_and(|guided| {
+                guided.supported == Some(true)
+                    && guided
+                        .modes()
+                        .any(|mode| mode == pb::GuidedDecodingMode::JsonObject)
+            }),
             kv_block_size,
             // Counted in `kv_block_size` blocks, so meaningless without one.
             total_kv_blocks: kv_block_size.and(capacity.total_kv_blocks.filter(|count| *count > 0)),
@@ -126,10 +135,7 @@ impl DiscoveredEngine {
             max_batched_tokens: capacity.max_batched_tokens.filter(|count| *count > 0),
             tool_call_parser: non_empty(model.tool_call_parser),
             reasoning_parser: non_empty(model.reasoning_parser),
-            supports_cache_salt: model
-                .generation
-                .and_then(|generation| generation.supports_cache_salt)
-                .unwrap_or(false),
+            supports_cache_salt: generation.supports_cache_salt.unwrap_or(false),
             load: None,
         })
     }
@@ -179,10 +185,17 @@ impl DiscoveredEngine {
     /// The model is the served name too, so the worker's metrics carry it; the
     /// tokenizer source is `WorkerConfig.model_name`.
     pub(crate) fn engine_config(&self) -> EngineConfig {
-        let runtime_data = HashMap::from([(
+        let mut runtime_data = HashMap::from([(
             "grpc_service".to_string(),
             serde_json::Value::String("openengine.v1.Inference".to_string()),
         )]);
+        if self.supports_json_object {
+            // The mask applies to the first token, even when the chat prompt opens a thought.
+            runtime_data.insert(
+                TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY.to_owned(),
+                serde_json::Value::Bool(false),
+            );
+        }
         EngineConfig {
             model: self.served_model_name.clone(),
             served_model_name: Some(self.served_model_name.clone()),

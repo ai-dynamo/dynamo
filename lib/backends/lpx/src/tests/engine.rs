@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! The sidecar engine driven against the in-process fake.
@@ -8,8 +8,8 @@ use tonic_v14 as tonic;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use dynamo_backend_common::FinishReason;
 use dynamo_backend_common::transport::startup_deadline;
+use dynamo_backend_common::{FinishReason, GuidedDecodingOptions};
 use tracing::Instrument;
 use tracing_subscriber::{Layer, layer::SubscriberExt};
 
@@ -176,6 +176,237 @@ async fn a_cache_namespace_is_forwarded_as_the_cache_salt() {
             })
         );
     }
+}
+
+fn model_with_guide_and_cache_salt(mode: pb::GuidedDecodingMode) -> pb::ModelInfo {
+    let mut model = model_with_cache_salt(true);
+    model.generation.as_mut().unwrap().guided_decoding = Some(pb::GuidedDecodingCapabilities {
+        supported: Some(true),
+        modes: vec![mode as i32],
+    });
+    model
+}
+
+#[tokio::test]
+async fn only_object_mode_reaches_an_engine_that_also_offers_choices_schema_and_regex() {
+    use pb::GuidedDecodingMode::{Choice, JsonObject, JsonSchema, Regex};
+    let fake = FakeEngine::new(AGG);
+    let mut model = model_with_guide_and_cache_salt(JsonObject);
+    model
+        .generation
+        .as_mut()
+        .unwrap()
+        .guided_decoding
+        .as_mut()
+        .unwrap()
+        .modes
+        .extend([Choice as i32, JsonSchema as i32, Regex as i32]);
+    *fake.0.model_info.lock().unwrap() = model;
+    let server = FakeServer::start(fake).await;
+    let engine = discover_and_start(&server, AGG).await;
+    let mut request = request();
+    let send = |request| tokio::time::timeout(Duration::from_secs(5), collect(&engine, request));
+    request.routing_mut().cache_namespace = Some("tenant".into());
+    for options in [
+        GuidedDecodingOptions {
+            choice: Some(vec!["A".into(), "B".into()]),
+            ..Default::default()
+        },
+        GuidedDecodingOptions {
+            json: Some(json!({"type":"object"})),
+            backend: Some(String::new()),
+            ..Default::default()
+        },
+        GuidedDecodingOptions {
+            json: Some(serde_json::json!({"type":"object","required":["answer"]})),
+            ..Default::default()
+        },
+        GuidedDecodingOptions {
+            regex: Some("A+".into()),
+            ..Default::default()
+        },
+    ] {
+        request.sampling_options.guided_decoding = Some(options);
+        let outputs = send(request.clone()).await.expect("rejection");
+        assert_backend(
+            outputs[0].as_ref().expect_err("unsupported guide"),
+            BackendError::InvalidArgument,
+        );
+    }
+    assert!(server.fake.requests().is_empty());
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(serde_json::json!({"type":"object"})),
+        ..Default::default()
+    });
+    let outputs = send(request).await.expect("completion");
+    assert_eq!(
+        outputs.last().unwrap().as_ref().unwrap().finish_reason,
+        Some(FinishReason::Stop)
+    );
+    let sent = server.fake.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent[0].kv.as_ref().unwrap().cache_salt.as_deref(),
+        Some("tenant")
+    );
+    assert_eq!(
+        sent[0].guided,
+        Some(pb::GuidedDecoding {
+            guide: Some(pb::guided_decoding::Guide::JsonObject(
+                pb::JsonObjectConstraint {}
+            )),
+            ..Default::default()
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_guided_decode_preserves_the_session_and_salt_even_on_rejection() {
+    use pb::GuidedDecodingMode::{Choice, JsonObject};
+
+    for mode in [Choice, JsonObject] {
+        let fake = FakeEngine::new(DECODE);
+        *fake.0.model_info.lock().unwrap() = model_with_guide_and_cache_salt(mode);
+        let server = FakeServer::start(fake).await;
+        let engine = discover_and_start(&server, DECODE).await;
+        let (mut request, kv) = namespaced_decode_request(Some("tenant"));
+        request.stop_conditions.max_tokens = Some(7);
+        request.require_reasoning = true;
+        request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+            json: Some(json!({"type":"object"})),
+            ..Default::default()
+        });
+
+        let outputs = tokio::time::timeout(Duration::from_secs(5), collect(&engine, request))
+            .await
+            .expect("decode or cleanup");
+        let sent = server.fake.requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].kv, Some(kv));
+        let budget = sent[0].stopping.as_ref().unwrap().max_tokens;
+        if mode == JsonObject {
+            assert_eq!(
+                outputs.last().unwrap().as_ref().unwrap().finish_reason,
+                Some(FinishReason::Stop)
+            );
+            assert_eq!(budget, Some(7));
+            assert_eq!(
+                sent[0].guided.as_ref().unwrap().guide,
+                Some(pb::guided_decoding::Guide::JsonObject(
+                    pb::JsonObjectConstraint {}
+                ))
+            );
+        } else {
+            let [Err(error)] = outputs.as_slice() else {
+                panic!("expected only the guide rejection, got {outputs:?}");
+            };
+            assert_backend(error, BackendError::InvalidArgument);
+            assert_eq!(
+                error.message(),
+                "engine does not advertise guided decoding mode GUIDED_DECODING_MODE_JSON_OBJECT"
+            );
+            assert_eq!(budget, Some(1));
+            assert!(sent[0].guided.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_json_request_attempts_cleanup_once_and_returns_the_size_error() {
+    let fake = FakeEngine::new(DECODE);
+    *fake.0.model_info.lock().unwrap() =
+        model_with_guide_and_cache_salt(pb::GuidedDecodingMode::JsonObject);
+    let server = FakeServer::start(fake).await;
+    let mut options = options(&server.endpoint);
+    options.worker.disaggregation_mode = DECODE;
+    options.transport = transport();
+    options.transport.max_message_size_bytes = NonZeroUsize::new(4096).unwrap();
+    let (engine, _) = discover(options).await.unwrap();
+    engine.start(0).await.unwrap();
+
+    // A cleanup must also fit. Its size error must not replace the original rejection.
+    let (mut request, _) = namespaced_decode_request(Some("tenant"));
+    request.token_ids = Arc::new(vec![u32::MAX; 1024]);
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(json!({"type":"object"})),
+        backend: Some(String::new()),
+        ..Default::default()
+    });
+    let outputs = tokio::time::timeout(Duration::from_secs(5), collect(&engine, request))
+        .await
+        .expect("local rejection");
+    let [Err(error)] = outputs.as_slice() else {
+        panic!("expected guide rejection")
+    };
+    assert_backend(error, BackendError::InvalidArgument);
+    assert_eq!(
+        error.message(),
+        "LPX does not support a guided decoding backend override"
+    );
+    assert!(server.fake.requests().is_empty());
+
+    let (mut request, kv) = namespaced_decode_request(Some("tenant"));
+    // The one-token cleanup keeps the prompt and session but omits the stops.
+    request.stop_conditions.stop_token_ids = Some((0..1024).collect());
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(json!({"type":"object"})),
+        ..Default::default()
+    });
+    let outputs = tokio::time::timeout(Duration::from_secs(5), collect(&engine, request))
+        .await
+        .expect("cleanup");
+    let [Err(error)] = outputs.as_slice() else {
+        panic!("expected only the size rejection, got {outputs:?}");
+    };
+    assert_backend(error, BackendError::InvalidArgument);
+    assert!(error.message().contains("exceeds the 4096-byte limit"));
+    let sent = server.fake.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].kv, Some(kv));
+    assert_eq!(sent[0].stopping.as_ref().unwrap().max_tokens, Some(1));
+    assert!(sent[0].guided.is_none());
+
+    // Each of these IDs fits in one byte. The upper bound alone would
+    // incorrectly reject this request.
+    let (mut request, _) = namespaced_decode_request(Some("tenant"));
+    request.token_ids = Arc::new(vec![1; 1024]);
+    let outputs = tokio::time::timeout(Duration::from_secs(5), collect(&engine, request))
+        .await
+        .expect("decode");
+    assert_eq!(
+        outputs.last().unwrap().as_ref().unwrap().finish_reason,
+        Some(FinishReason::Stop)
+    );
+    assert_eq!(server.fake.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn an_ambiguous_guided_dispatch_never_sends_a_second_handoff() {
+    let fake = FakeEngine::new(DECODE).with_behavior(Behavior::Unavailable);
+    *fake.0.model_info.lock().unwrap() =
+        model_with_guide_and_cache_salt(pb::GuidedDecodingMode::JsonObject);
+    let server = FakeServer::start(fake).await;
+    let engine = discover_and_start(&server, DECODE).await;
+    let (mut request, kv) = namespaced_decode_request(Some("tenant"));
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(json!({"type":"object"})),
+        ..Default::default()
+    });
+    let context = dynamo_backend_common::testing::mock_context();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.generate(request, GenerateContext::new(context, None)),
+    )
+    .await
+    .expect("dispatch");
+    let Err(error) = result else {
+        panic!("expected a retryable dispatch error")
+    };
+    assert!(error.message().contains("ambiguous dispatch"));
+    let sent = server.fake.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].kv, Some(kv));
+    assert!(sent[0].guided.is_some());
 }
 
 /// A local rejection still dispatches the handoff, then drops the stream

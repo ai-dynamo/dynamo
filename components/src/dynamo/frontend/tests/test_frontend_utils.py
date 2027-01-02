@@ -1,4 +1,4 @@
-#  SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#  SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #  SPDX-License-Identifier: Apache-2.0
 
 import logging
@@ -8,6 +8,8 @@ import pytest
 from dynamo.frontend.utils import (
     backend_invalid_argument_to_http_error,
     handle_engine_error,
+    immediate_json_answer,
+    legacy_guided_decoding,
     make_backend_error,
     make_internal_error,
     parsed_finish_reason,
@@ -45,6 +47,15 @@ class TestMakeBackendError:  # FRONTEND.8 — BackendError construction
         assert err["error"]["message"] == "unknown backend error"
 
 
+@pytest.mark.parametrize("value", [True, False, None, "true", 1])
+def test_only_explicit_worker_timing_identifies_immediate_json(value):
+    response = {"extra_args": {"immediate_json": value}}
+    guided = {"sampling_options": {"guided_decoding": {"json": {"type": "object"}}}}
+    assert immediate_json_answer(guided, response) is (value is True)
+    assert not immediate_json_answer({}, response)
+    assert not immediate_json_answer(guided, {})
+
+
 class TestValidateLegacyGuidedDecodingConstraints:
     @pytest.mark.parametrize(
         "payload",
@@ -59,6 +70,17 @@ class TestValidateLegacyGuidedDecodingConstraints:
             match="Only one guided-decoding constraint can be set; received:",
         ):
             validate_legacy_guided_decoding_constraints(payload)
+
+    @pytest.mark.parametrize("backend", ["", "xgrammar"])
+    def test_compares_constraints_independently_of_modifiers(self, backend):
+        guide = legacy_guided_decoding(
+            {
+                "guided_json": {"type": "object"},
+                "guided_decoding_backend": backend,
+                "guided_whitespace_pattern": "",
+            }
+        )
+        assert guide == {"json": {"type": "object"}}
 
     def test_accepts_one_constraint_and_ignores_modifiers(self):
         validate_legacy_guided_decoding_constraints(
