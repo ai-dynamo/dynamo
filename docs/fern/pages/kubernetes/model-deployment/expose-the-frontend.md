@@ -54,19 +54,28 @@ The operator creates the Ingress object; the controller provisions the actual ad
 
 ## Option 2: A LoadBalancer Service
 
-To skip an Ingress and use a cloud load balancer directly, expose the Frontend Service as `type: LoadBalancer`:
+To skip an Ingress and use a cloud load balancer directly, create a second Service of `type: LoadBalancer` next to the operator-created `<name>-frontend` Service. `kubectl expose service` copies the selector and port 8000 from that Service. Write the new Service to a file first, so you can add cloud load-balancer annotations before it is created:
 
 ```bash
-kubectl expose deployment <name>-frontend \
-  --type=LoadBalancer --port=8000 --target-port=8000 \
-  -n <namespace>
+kubectl expose service <name>-frontend \
+  --name=<name>-frontend-lb --type=LoadBalancer --target-port=http \
+  --labels=app.kubernetes.io/name=<name>-frontend-lb \
+  -n <namespace> --dry-run=client -o yaml > <name>-frontend-lb.yaml
 ```
 
+`--target-port=http` routes to the Frontend container's named HTTP port, including when `DYN_HTTP_PORT` sets a custom port. The Service still exposes port 8000. `--labels` replaces the labels that would otherwise be copied from `<name>-frontend`, so the new Service does not carry the operator's Dynamo discovery labels.
+
+If your cloud needs load-balancer annotations, add them under `metadata.annotations` in `<name>-frontend-lb.yaml` now. Some annotations are read only when the Service is created. For example, the [AWS Load Balancer Controller](https://kubernetes-sigs.github.io/aws-load-balancer-controller/latest/guide/service/annotations/) says to set `service.beta.kubernetes.io/aws-load-balancer-type` at creation, and changing it on an existing Service can leave the load balancer misconfigured. To change such an annotation later, delete the Service and create it again. Then create the Service and wait for its address:
+
 ```bash
-kubectl get svc <name>-frontend -n <namespace> -w   # wait for EXTERNAL-IP
+kubectl apply -f <name>-frontend-lb.yaml
+kubectl get svc <name>-frontend-lb -n <namespace> -w   # wait for EXTERNAL-IP
 ```
 
 Send requests to the external IP on port 8000.
+
+> [!NOTE]
+> Do not change the type of `<name>-frontend` itself (for example with `kubectl patch svc`). The operator manages that Service and resets it to `ClusterIP`, and the `nvidia.com/v1beta1` API has no field that sets its type. The DGD does not own `<name>-frontend-lb`: delete it with `kubectl delete svc <name>-frontend-lb -n <namespace>` when you delete the deployment.
 
 ## Option 3: The Inference Gateway (GAIE)
 

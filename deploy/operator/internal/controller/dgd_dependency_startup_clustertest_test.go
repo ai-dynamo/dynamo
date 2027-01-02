@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -35,6 +36,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 )
 
 func TestClusterFrontendDependencyStartup(t *testing.T) {
@@ -73,6 +75,10 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 			env := clusterTestEnv.RunT(t)
 			kubeClient, err := kubernetes.NewForConfig(env.RESTConfig())
 			require.NoError(t, err)
+			frontendHTTPPort := 8000
+			if dependency.name == "etcd" {
+				frontendHTTPPort = 8080
+			}
 
 			t.Log("Mount the same local model metadata in the worker and frontend without model downloads")
 			const modelPath = "/opt/dynamo/test-model"
@@ -167,6 +173,9 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 				}
 				// Explicit protection also supports graphs whose origin predates the generated default.
 				if componentType == nvidiacomv1beta1.ComponentTypeFrontend {
+					component.PodTemplate.Spec.Containers[0].Env = append(component.PodTemplate.Spec.Containers[0].Env,
+						corev1.EnvVar{Name: "DYN_HTTP_PORT", Value: fmt.Sprint(frontendHTTPPort)})
+					component.PodTemplate.Spec.Containers[0].Ports = []corev1.ContainerPort{{Name: "http", ContainerPort: int32(frontendHTTPPort)}}
 					component.PodTemplate.Spec.Containers[0].StartupProbe = &corev1.Probe{
 						ProbeHandler:  corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/live", Port: intstr.FromString("http")}},
 						PeriodSeconds: 10, TimeoutSeconds: 1, FailureThreshold: 30,
@@ -372,7 +381,7 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 			t.Log("Verify worker discovery through the frontend models API using the Kubernetes pod proxy")
 			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				body, err := kubeClient.CoreV1().RESTClient().Get().Namespace(env.Namespace()).Resource("pods").
-					Name(frontendPod + ":8000").SubResource("proxy").Suffix("v1/models").Timeout(5 * time.Second).DoRaw(ctx)
+					Name(fmt.Sprintf("%s:%d", frontendPod, frontendHTTPPort)).SubResource("proxy").Suffix("v1/models").Timeout(5 * time.Second).DoRaw(ctx)
 				require.NoError(c, err)
 				var models struct {
 					Data []struct {
@@ -385,6 +394,47 @@ func TestClusterFrontendDependencyStartup(t *testing.T) {
 					modelNames = append(modelNames, model.ID)
 				}
 				require.Contains(c, modelNames, "mock-llama")
+			}, time.Minute, time.Second)
+
+			t.Log("Create the guide's LoadBalancer Service and reach the frontend through its named HTTP port")
+			guide, err := os.ReadFile("../../../../docs/fern/pages/kubernetes/model-deployment/expose-the-frontend.md")
+			require.NoError(t, err)
+			_, option, found := strings.Cut(string(guide), "## Option 2: A LoadBalancer Service")
+			require.True(t, found)
+			_, block, found := strings.Cut(option, "```bash\n")
+			require.True(t, found)
+			command, _, found := strings.Cut(block, "\n```")
+			require.True(t, found)
+			command, _, found = strings.Cut(command, " > ")
+			require.True(t, found)
+			command = strings.NewReplacer("\\\n", "", "<name>", dgd.Name, "<namespace>", env.Namespace()).Replace(command)
+			args := strings.Fields(command)
+			require.NotEmpty(t, args)
+			require.Equal(t, "kubectl", args[0])
+			args = append([]string{"--context", clusterenv.RequireEnv(t, clusterenv.ContextEnvVar)}, args[1:]...)
+			commandCtx, cancelCommand := context.WithTimeout(ctx, 30*time.Second)
+			defer cancelCommand()
+			manifest, err := exec.CommandContext(commandCtx, "../../bin/kubectl", args...).Output()
+			require.NoError(t, err)
+			var loadBalancer corev1.Service
+			require.NoError(t, yaml.Unmarshal(manifest, &loadBalancer))
+			require.Equal(t, corev1.ServiceTypeLoadBalancer, loadBalancer.Spec.Type)
+			require.Len(t, loadBalancer.Spec.Ports, 1)
+			require.Equal(t, int32(8000), loadBalancer.Spec.Ports[0].Port)
+			require.Equal(t, intstr.FromString("http"), loadBalancer.Spec.Ports[0].TargetPort)
+			require.NoError(t, env.Client().Create(ctx, &loadBalancer))
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				endpoints := &discoveryv1.EndpointSliceList{}
+				require.NoError(c, env.Client().List(ctx, endpoints, client.InNamespace(env.Namespace()),
+					client.MatchingLabels{discoveryv1.LabelServiceName: loadBalancer.Name}))
+				require.NotEmpty(c, endpoints.Items)
+				for _, slice := range endpoints.Items {
+					require.Len(c, slice.Ports, 1)
+					require.Equal(c, int32(frontendHTTPPort), ptr.Deref(slice.Ports[0].Port, 0))
+				}
+				_, err := kubeClient.CoreV1().RESTClient().Get().Namespace(env.Namespace()).Resource("services").
+					Name(loadBalancer.Name + ":8000").SubResource("proxy").Suffix("live").Timeout(5 * time.Second).DoRaw(ctx)
+				require.NoError(c, err)
 			}, time.Minute, time.Second)
 
 			t.Log("Verify that the first application Pod retried the dependency connection before recovering")
