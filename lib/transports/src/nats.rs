@@ -1125,6 +1125,17 @@ mod tests {
     use figment::Jail;
     use serde::{Deserialize, Serialize};
 
+    // `Jail` tests set the TLS variables process-wide, so tests outside a `Jail` must not read them.
+    fn builder_without_tls_env() -> ClientOptionsBuilder {
+        let mut builder = ClientOptions::builder();
+        builder
+            .tls_ca_cert_path(None)
+            .tls_client_cert_path(None)
+            .tls_client_key_path(None)
+            .tls_insecure(false);
+        builder
+    }
+
     #[test]
     fn timeout_warnings_keep_transport_target() {
         let warnings = crate::config::env_config::tests::capture_warnings(
@@ -1222,7 +1233,7 @@ mod tests {
     #[tokio::test]
     async fn cancellation_interrupts_startup(#[case] during_attempt: bool) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let options = ClientOptions::builder()
+        let options = builder_without_tls_env()
             .server(format!("nats://{}", listener.local_addr().unwrap()))
             .build()
             .unwrap();
@@ -1293,7 +1304,7 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let options = ClientOptions::builder()
+        let options = builder_without_tls_env()
             .server(format!("nats://{}", listener.local_addr().unwrap()))
             .startup_connect_timeout(Duration::from_secs(3))
             .build()
@@ -1438,7 +1449,7 @@ mod tests {
         }
 
         // CA cert set but server is nats:// (not tls://) → rejected before connecting.
-        let opts = ClientOptions::builder()
+        let opts = builder_without_tls_env()
             .server("nats://localhost:4222".to_string())
             .tls_ca_cert_path(Some(PathBuf::from("/etc/certs/ca.pem")))
             .build()
@@ -1446,7 +1457,7 @@ mod tests {
         assert_scheme_error(opts.connect().await, "nats:// + CA cert");
 
         // Insecure mode set but server is nats:// → also rejected.
-        let opts = ClientOptions::builder()
+        let opts = builder_without_tls_env()
             .server("nats://localhost:4222".to_string())
             .tls_insecure(true)
             .build()
@@ -1484,7 +1495,7 @@ mod tests {
     #[tokio::test]
     async fn test_nats_mtls_client_cert_requires_ca() {
         // Client cert/key set, tls:// URL, but no CA and not insecure → rejected.
-        let opts = ClientOptions::builder()
+        let opts = builder_without_tls_env()
             .server("tls://localhost:4222".to_string())
             .tls_client_cert_path(Some(PathBuf::from("/tmp/client.pem")))
             .tls_client_key_path(Some(PathBuf::from("/tmp/client-key.pem")))
@@ -1502,7 +1513,7 @@ mod tests {
     #[tokio::test]
     async fn test_nats_mtls_partial_client_identity_errors() {
         // Client cert without key → rejected before connecting.
-        let opts = ClientOptions::builder()
+        let opts = builder_without_tls_env()
             .server("tls://localhost:4222".to_string())
             .tls_ca_cert_path(Some(PathBuf::from("/tmp/ca.pem")))
             .tls_client_cert_path(Some(PathBuf::from("/tmp/client.pem")))
@@ -1529,7 +1540,7 @@ mod tests {
         };
 
         // Set up client
-        let client_options = ClientOptions::builder()
+        let client_options = builder_without_tls_env()
             .server("nats://localhost:4222")
             .build()
             .expect("Failed to build client options");
@@ -1577,7 +1588,7 @@ mod tests {
         let timeout = time::Duration::from_secs(0);
 
         // Connect to NATS client first to delete stream if it exists
-        let client_options = Client::builder()
+        let client_options = builder_without_tls_env()
             .server(nats_server.clone())
             .build()
             .expect("Failed to build client options");
