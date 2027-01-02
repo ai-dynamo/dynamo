@@ -726,6 +726,54 @@ async fn booked_hint_uses_live_native_ids_after_normalization() {
     }
 }
 
+#[rstest::rstest]
+#[case(1)]
+#[case(2)]
+#[timeout(Duration::from_secs(5))]
+#[tokio::test]
+async fn first_unpinned_pick_after_host_eviction_uses_remaining_prefix(#[case] threads: usize) {
+    let mut fixture = NativeHintFixture::new(threads).await;
+    let tokens: Vec<u32> = (1..=8).collect();
+    for (worker, ids) in [(1, &[101, 102][..]), (2, &[201][..])] {
+        let store = serde_json::json!({
+            "type": "BlockStored", "block_hashes": ids, "medium": "CPU",
+            "parent_block_hash": null, "token_ids": tokens[..4 * ids.len()],
+            "block_size": 4,
+        });
+        fixture.apply(worker, store).await;
+    }
+    let request = || {
+        let mut request = select_request();
+        request.prompt.token_ids = Some(tokens.clone());
+        request
+    };
+    fixture
+        .entry
+        .indexer
+        .flush_residency_events()
+        .await
+        .unwrap();
+    let before = fixture.core.select(request()).await.unwrap();
+    assert_eq!(before.worker_id, 1);
+    assert_eq!((before.overlap.cpu, before.overlap.gpu), (8, 0));
+
+    let evict = serde_json::json!({
+        "type": "BlockRemoved", "block_hashes": [101, 102], "medium": "CPU",
+    });
+    fixture.apply(1, evict).await;
+    // Wait for the removal without using a selection as a warm-up.
+    fixture
+        .entry
+        .indexer
+        .flush_residency_events()
+        .await
+        .unwrap();
+    let after = fixture.core.select(request()).await.unwrap();
+    assert_eq!(after.worker_id, 2);
+    assert_eq!((after.overlap.cpu, after.overlap.gpu), (4, 0));
+    fixture.core.shutdown();
+}
+
 #[tokio::test]
 async fn booked_hint_keeps_fetchable_suffix_after_source_prefix_eviction() {
     for threads in [1, 2] {
