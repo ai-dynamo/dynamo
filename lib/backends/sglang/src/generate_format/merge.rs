@@ -46,6 +46,7 @@
 //! checks the file against the installed SGLang and fails on unclassified
 //! fields.
 
+use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
 use dynamo_runtime::error::DynamoError;
@@ -339,13 +340,11 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
                 }
                 // Admission runs even without retries, since the budgets above
                 // come from it; only the migration state is skipped.
-                let continuation = continuation.and_then(|continuation| {
-                    if worker.can_migrate {
-                        Ok(continuation)
-                    } else {
-                        Err("the frontend's migration limit is 0".to_string())
-                    }
-                });
+                let continuation = match continuation {
+                    Ok(continuation) if worker.can_migrate => Ok(continuation),
+                    Ok(_) => Err(Cow::Borrowed("the frontend never retries this request")),
+                    Err(reason) => Err(Cow::Owned(reason)),
+                };
                 let request = PreprocessedRequest::builder()
                     .model(worker.model.to_string())
                     .token_ids(input_ids)
@@ -426,7 +425,7 @@ impl<C: ClientCodec> GenerateFormat for SglangFormat<C> {
 struct Exchange<C: ClientCodec> {
     codec: Arc<C>,
     assembler: Assembler<C>,
-    continuation: Result<Continuation, String>,
+    continuation: Result<Continuation, Cow<'static, str>>,
     /// Generated tokens seen across attempts.
     delivered: usize,
     request_id: String,
@@ -487,7 +486,10 @@ impl<C: ClientCodec> GenerateExchange for Exchange<C> {
     }
 
     fn migration(&self) -> Result<(), String> {
-        self.continuation.as_ref().map(|_| ()).map_err(Clone::clone)
+        self.continuation
+            .as_ref()
+            .map(|_| ())
+            .map_err(|reason| reason.to_string())
     }
 
     fn migrate(
@@ -495,7 +497,10 @@ impl<C: ClientCodec> GenerateExchange for Exchange<C> {
         delivered_tokens: usize,
         request: &mut PreprocessedRequest,
     ) -> Result<(), String> {
-        let continuation = self.continuation.as_ref().map_err(Clone::clone)?;
+        let continuation = self
+            .continuation
+            .as_ref()
+            .map_err(|reason| reason.to_string())?;
         if delivered_tokens != self.delivered {
             return Err(format!(
                 "Dynamo delivered {delivered_tokens} tokens but SGLang reported {}",

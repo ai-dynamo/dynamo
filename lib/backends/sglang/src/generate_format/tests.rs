@@ -477,7 +477,7 @@ fn requests_build_no_migration_state_when_the_frontend_never_retries() {
     migratable.exchange.migration().unwrap();
     assert_eq!(
         fixed.exchange.migration().unwrap_err(),
-        "the frontend's migration limit is 0"
+        "the frontend never retries this request"
     );
     assert_eq!(
         migratable.request.annotations,

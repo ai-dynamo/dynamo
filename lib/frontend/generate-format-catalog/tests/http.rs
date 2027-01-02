@@ -50,20 +50,43 @@ fn sglang() -> SharedFormat {
     Arc::new(dynamo_sglang::generate_format::SglangFormat::native())
 }
 
+fn worker_set(
+    format: &SharedFormat,
+    engine: dynamo_discovery::types::openai::generate::GenerateStreamingEngine,
+    engine_info: Option<Value>,
+) -> dynamo_discovery::WorkerSet {
+    let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("test-model");
+    card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+    let runtime_data = &mut card.runtime_config.runtime_data;
+    runtime_data.insert(format.capability().into(), Value::Bool(true));
+    if let Some(engine_info) = engine_info {
+        runtime_data.insert(
+            dynamo_model_card::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY.into(),
+            engine_info,
+        );
+    }
+    dynamo_discovery::WorkerSet::new("test".into(), "test".into(), card)
+        .with_generate_engine(engine)
+}
+
 async fn respond(
     state: Arc<service_v2::State>,
     format: SharedFormat,
     engine: dynamo_discovery::types::openai::generate::GenerateStreamingEngine,
     body: Value,
+    headers: HeaderMap,
+) -> Response {
+    let ws = worker_set(&format, engine, None);
+    dispatch(state, format, ws, body, headers).await
+}
+
+async fn dispatch(
+    state: Arc<service_v2::State>,
+    format: SharedFormat,
+    ws: dynamo_discovery::WorkerSet,
+    body: Value,
     mut headers: HeaderMap,
 ) -> Response {
-    let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("test-model");
-    card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
-    card.runtime_config
-        .runtime_data
-        .insert(format.capability().into(), Value::Bool(true));
-    let ws = dynamo_discovery::WorkerSet::new("test".into(), "test".into(), card)
-        .with_generate_engine(engine);
     assert!(state.manager().add_worker_set("test-model", "test", ws));
     let (_, router) = format_generate::router(state, None, format);
     let mut request = Request::post("/generate")
@@ -638,7 +661,7 @@ async fn streaming_preserves_json_bytes_and_event_order() {
 mod error_policy;
 
 #[tokio::test]
-async fn native_requests_carry_a_continuation_only_when_the_frontend_migrates() {
+async fn native_requests_carry_a_continuation_only_when_the_pipeline_migrates() {
     type Seen = (bool, Option<u32>);
     struct Capture(tokio::sync::mpsc::UnboundedSender<Seen>);
     #[async_trait::async_trait]
@@ -664,41 +687,23 @@ async fn native_requests_carry_a_continuation_only_when_the_frontend_migrates() 
                 .await
         }
     }
-    for (migration_limit, continues) in [(0, false), (1, true)] {
-        let state = service_v2::HttpService::builder()
-            .migration_limit(migration_limit)
-            .build()
-            .unwrap()
-            .state_clone();
+    for can_migrate in [false, true] {
         let format = sglang();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut card =
-            dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("test-model");
-        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
-        let runtime_data = &mut card.runtime_config.runtime_data;
-        runtime_data.insert(format.capability().into(), Value::Bool(true));
-        runtime_data.insert(
-            dynamo_model_card::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY.into(),
-            serde_json::json!({
-                "skip_tokenizer_init": true,
-                "combined_token_limit": 64,
-                "preferred_sampling_params": {"max_new_tokens": 9},
-            }),
-        );
-        let ws = dynamo_discovery::WorkerSet::new("test".into(), "test".into(), card)
-            .with_generate_engine(Arc::new(Capture(tx)));
-        assert!(state.manager().add_worker_set("test-model", "test", ws));
-        let (_, router) = format_generate::router(state, None, format);
-        let request = Request::post("/generate")
-            .header("content-type", "application/json")
-            .body(Body::from(r#"{"input_ids":[1,2,3]}"#))
-            .unwrap();
-        let response = router.oneshot(request).await.unwrap();
+        let engine_info = serde_json::json!({
+            "skip_tokenizer_init": true,
+            "combined_token_limit": 64,
+            "preferred_sampling_params": {"max_new_tokens": 9},
+        });
+        let ws = worker_set(&format, Arc::new(Capture(tx)), Some(engine_info))
+            .with_generate_migration(can_migrate);
+        let body = serde_json::json!({"input_ids": [1, 2, 3]});
+        let response = dispatch(state(), format, ws, body, HeaderMap::new()).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             rx.recv().await.unwrap(),
-            (continues, Some(9)),
-            "migration limit {migration_limit}"
+            (can_migrate, Some(9)),
+            "can_migrate {can_migrate}"
         );
     }
 }

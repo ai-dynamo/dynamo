@@ -92,6 +92,8 @@ pub struct GenerateEngineSelection {
     /// The worker set takes media only as an encoder result, so the format
     /// routes the request's media through the set's encoder.
     pub requires_encoder_result: bool,
+    /// The engine retries a failed request on another worker.
+    pub can_migrate: bool,
     pub image_routing: Option<Arc<GenerateImageRouting>>,
     /// What the worker set advertises to its `/generate` format.
     pub engine_info: serde_json::Value,
@@ -904,6 +906,7 @@ impl Model {
                         .supports_runtime_capability(VLLM_GENERATE_CONTENT_PARTS_CAPABILITY),
                     requires_encoder_result: EncoderPolicy::from_card(ws.card())
                         == EncoderPolicy::EncoderRequired,
+                    can_migrate: ws.generate_can_migrate,
                     image_routing: ws.image_routing.clone(),
                     engine_info: ws
                         .card()

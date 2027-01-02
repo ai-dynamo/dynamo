@@ -116,11 +116,11 @@ A format supports migration through two `GenerateExchange` methods:
 - `migration` returns `Ok` when the request can migrate, or an error that tells why not. The handler asks one time, before dispatch. The default implementation refuses.
 - `migrate` updates the native body for the next attempt.
 
-`Worker::can_migrate` tells the format whether the frontend can retry the request. When it is `false`, the frontend never retries, and the format does not need to keep state for a retry.
+`Worker::can_migrate` tells the format whether the frontend can retry the request: the generate pipeline of the worker set has a migration limit greater than 0. When it is `false`, the frontend never retries, and the format does not need to keep state for a retry.
 
 ### SGLang Migration
 
-When the frontend can retry, a native SGLang request migrates unless one of these conditions is true:
+When the frontend can retry, the SGLang format accepts a native request for migration unless one of these conditions is true:
 
 - The worker does not advertise `generate_engine_info` in its runtime data. Only workers that the Rust SGLang engine serves advertise it.
 - The engine does not report `skip_tokenizer_init: true`. Text cannot continue across workers.
@@ -131,7 +131,9 @@ When the frontend can retry, a native SGLang request migrates unless one of thes
 - A field in `migration.block_unless_default` of `merge_rules.json` is not at its default value. For a `sampling_params` field, the request value counts, or the preferred value of the engine when the request omits the field. These fields keep engine state that a retry cannot rebuild, such as penalties, seeds, grammars, and sessions.
 - The request sets a `return_*` flag that the format does not classify.
 
-On a retry, the format sets `sampling_params.max_new_tokens` and `sampling_params.min_new_tokens` to the remaining budgets. If the client already has prompt-side outputs, such as input log probabilities, the retry also sets `logprob_start_len` to `-1`.
+The frontend limits still apply to a request that the format accepts. For example, a request that grows past `--migration-max-seq-len` does not migrate.
+
+On a retry, the format sets `sampling_params.max_new_tokens` and `sampling_params.min_new_tokens` to the remaining budgets. If the format already holds prompt-side outputs, such as input log probabilities, the retry also sets `logprob_start_len` to `-1`.
 
 After a migration inside a reasoning span, `reasoning_tokens` in the response is a lower bound.
 

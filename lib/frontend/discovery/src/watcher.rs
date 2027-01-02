@@ -1052,6 +1052,7 @@ impl ModelWatcher {
                     )
                     .context("build generate (preprocessed) pipeline")?;
                 worker_set.generate_engine = Some(generate_engine);
+                worker_set.generate_can_migrate = self.migration_limit > 0;
                 tracing::info!("Generate (token-in/token-out) is ready");
             }
 

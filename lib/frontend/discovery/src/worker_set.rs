@@ -226,6 +226,9 @@ pub struct WorkerSet {
     pub(crate) realtime_engine: Option<RealtimeBidirectionalEngine>,
     pub(crate) action_engine: Option<FrameStreamEngine>,
     pub(crate) generate_engine: Option<GenerateStreamingEngine>,
+    /// `generate_engine` retries a failed request on another worker: its
+    /// `Migration` has a limit above 0.
+    pub(crate) generate_can_migrate: bool,
     pub(crate) canonical_decision_engine: Option<DecisionWorkerStreamingEngine>,
 
     /// Validated capabilities of the deployment revision used to build this set.
@@ -302,6 +305,7 @@ impl WorkerSet {
             realtime_engine: None,
             action_engine: None,
             generate_engine: None,
+            generate_can_migrate: false,
             canonical_decision_engine: None,
             decision_profile,
             systemone_preprocessor: None,
@@ -324,6 +328,13 @@ impl WorkerSet {
     /// Attach the token-level engine served by this worker set's generate formats.
     pub fn with_generate_engine(mut self, engine: GenerateStreamingEngine) -> Self {
         self.generate_engine = Some(engine);
+        self
+    }
+
+    /// Whether the attached generate engine retries a failed request on
+    /// another worker. Defaults to `false`.
+    pub fn with_generate_migration(mut self, can_migrate: bool) -> Self {
+        self.generate_can_migrate = can_migrate;
         self
     }
 
@@ -799,6 +810,7 @@ impl WorkerSet {
             // Bidirectional like Realtime: no LoRA context wrapper, so fail closed.
             action_engine: None,
             generate_engine,
+            generate_can_migrate: self.generate_can_migrate,
             // Canonical decisions do not support adapter identity propagation.
             canonical_decision_engine: None,
             decision_profile,

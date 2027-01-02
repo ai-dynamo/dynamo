@@ -136,9 +136,9 @@ pub struct Worker<'a> {
     /// The workers advertise `REQUIRES_ENCODER_RESULT`: they take media only
     /// as the result of the worker set's encoder.
     pub requires_encoder_result: bool,
-    /// The frontend may retry this request on another worker: its configured
-    /// migration limit is above 0. When `false`, the frontend never retries,
-    /// so a format need not build migration state.
+    /// The frontend may retry this request on another worker: the worker
+    /// set's generate pipeline has a migration limit above 0. When `false`,
+    /// the frontend never retries, so a format need not build migration state.
     pub can_migrate: bool,
     /// Exact KV routing for raw images; `None` when the frontend has none for
     /// this worker set.

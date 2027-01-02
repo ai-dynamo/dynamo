@@ -407,8 +407,7 @@ async fn handler(
         tower_connector_lora_enabled: selection.tower_connector_lora_enabled,
         supports_content_parts: selection.supports_content_parts,
         requires_encoder_result: selection.requires_encoder_result,
-        // The limit the generate pipeline's `Migration` enforces; the card's is unused.
-        can_migrate: state.migration_limit > 0,
+        can_migrate: selection.can_migrate,
         image_routing: image_routing
             .as_ref()
             .map(|routing| routing as &dyn ImageRouting),
@@ -421,13 +420,15 @@ async fn handler(
         Err(error) => return reject(client_error(format, error)),
     };
     request.tracker = Some(tracker.clone());
-    let migration = exchange.migration();
+    let migration = selection.can_migrate.then(|| exchange.migration());
     let exchange: SharedExchange = Arc::new(ExchangeCell(Mutex::new(exchange)));
     match migration {
-        Ok(()) => request.continuation = Some(exchange.clone() as _),
-        Err(reason) => {
+        Some(Ok(())) => request.continuation = Some(exchange.clone() as _),
+        Some(Err(reason)) => {
             dispatch_span.in_scope(|| tracing::debug!(%reason, "generate request does not migrate"))
         }
+        // The pipeline never retries.
+        None => {}
     }
 
     let context: Context<PreprocessedRequest> =
