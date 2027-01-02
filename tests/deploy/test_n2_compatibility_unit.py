@@ -31,7 +31,11 @@ from tests.deploy.n2_matrix import (
     runtime_version,
     version_matrix,
 )
-from tests.deploy.n2_utils import MODELS, compatibility_spec
+from tests.deploy.n2_utils import (
+    MODELS,
+    compatibility_spec,
+    lacks_bounded_discovery_persistence,
+)
 
 pytestmark = [
     pytest.mark.unit,
@@ -78,7 +82,7 @@ async def test_api_checks_rebuild_failed_port_forward(
 
     monkeypatch.setattr(suite, f"check_{scenario}_api", check_api)
     if recover:
-        await suite.test_n2_compatibility((deployment, tmp_path), scenario)
+        await suite.test_n2_compatibility((deployment, tmp_path, "wk:1.9.0"), scenario)
         assert [call.kwargs["stream"] for call in sender.call_args_list] == [
             False,
             False,
@@ -87,7 +91,9 @@ async def test_api_checks_rebuild_failed_port_forward(
         assert sender.call_args_list[1].args[0] == sender.call_args_list[2].args[0]
     else:
         with pytest.raises(requests.ReadTimeout, match="port-forward stalled"):
-            await suite.test_n2_compatibility((deployment, tmp_path), scenario)
+            await suite.test_n2_compatibility(
+                (deployment, tmp_path, "wk:1.9.0"), scenario
+            )
         assert sender.call_count == 2
     initial.stop.assert_called_once()
     assert deployment.port_forward.call_count == 2
@@ -99,6 +105,79 @@ async def test_api_checks_rebuild_failed_port_forward(
         f"http://localhost:{replacement.local_port}{endpoint}"
     )
     assert all(call.kwargs["method"] == "POST" for call in sender.call_args_list)
+
+
+@pytest.mark.parametrize(
+    "image,expected",
+    [
+        ("nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.6.2", True),
+        ("nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.7.1", True),
+        ("nvcr.io/nvidia/ai-dynamo/sglang-runtime:1.8.0", False),
+        ("registry:5000/sglang-runtime:1.9.0-ci-abc", False),
+    ],
+)
+def test_bounded_discovery_persistence_gate(image, expected):
+    assert lacks_bounded_discovery_persistence(image) is expected
+
+
+@pytest.mark.parametrize(
+    "worker_image,listed,recovers",
+    [
+        ("wk:1.7.1", False, True),
+        ("wk:1.7.1", True, False),
+        ("wk:1.8.0", False, False),
+    ],
+)
+async def test_unpublished_model_replaces_only_a_historical_worker(
+    monkeypatch, tmp_path, worker_image, listed, recovers
+):
+    scenario = "embedding"
+    stalled, replacement = MagicMock(), MagicMock()
+    stalled.name, replacement.name = "decode-old", "decode-new"
+    # The deleted pod stays listed and Ready, and the replacement is not Ready
+    # on the first poll, so only a wait for a different Ready pod returns.
+    stalled.ready.return_value = True
+    replacement.ready.side_effect = [False, True]
+    deployment = MagicMock()
+    deployment._capture_discovery_state = AsyncMock()
+
+    def get_pods(services):
+        if services == ["Frontend"]:
+            return {"Frontend": [MagicMock()]}
+        return {
+            "decode": [stalled, replacement] if stalled.delete.called else [stalled]
+        }
+
+    deployment.get_pods.side_effect = get_pods
+    model = MODELS[scenario][0]
+    models = MagicMock()
+    models.json.return_value = {"data": [{"id": model}] if listed else []}
+    list_models = MagicMock(return_value=models)
+    monkeypatch.setattr(suite.requests, "get", list_models)
+    monkeypatch.setattr(suite.asyncio, "sleep", AsyncMock())
+    availability = MagicMock(side_effect=[False, True])
+    monkeypatch.setattr(suite, "wait_for_model_availability", availability)
+    check_api = MagicMock()
+    monkeypatch.setattr(suite, f"check_{scenario}_api", check_api)
+
+    run = suite.test_n2_compatibility((deployment, tmp_path, worker_image), scenario)
+    if recovers:
+        await run
+        deployment.get_pod_manifest_logs_metrics.assert_called_once_with(
+            "decode", stalled, ".before-restart"
+        )
+        deployment._capture_discovery_state.assert_awaited_once()
+        stalled.delete.assert_called_once()
+        assert replacement.ready.call_count == 2
+        assert availability.call_count == 2
+        check_api.assert_called_once()
+    else:
+        with pytest.raises(AssertionError, match=f"Model {model} did not become"):
+            await run
+        stalled.delete.assert_not_called()
+        assert availability.call_count == 1
+    # Current workers fail without querying the model list.
+    assert list_models.called is (worker_image == "wk:1.7.1")
 
 
 def test_matrix_uses_both_age_directions_without_candidate_controls():
