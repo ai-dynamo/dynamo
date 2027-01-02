@@ -447,6 +447,64 @@ async fn prompt_candidates_are_honoured_without_output_candidates() {
     );
 }
 
+/// Only a generation-only request, one that carries a KV session, is exempt
+/// from the max_num_tokens limit; a context-only request and a decode request
+/// that bypassed prefill are checked.
+#[tokio::test]
+async fn max_num_tokens_exempts_only_a_generation_only_request() {
+    let unchunked = MockerConfig::from_value(serde_json::json!({
+        "engine": {
+            "backend": EngineType::Trtllm,
+            "num_gpu_blocks": 4_096usize,
+            "block_size": 4usize,
+            "speedup_ratio": 0.0,
+            "max_num_batched_tokens": 512usize,
+            "enable_chunked_prefill": false
+        }
+    }))
+    .unwrap();
+    let long_prompt = Some(pb::generate_request::Input::TokenIds(pb::TokenIds {
+        ids: vec![1; 513],
+    }));
+    let prefill_config = MockerServerConfig {
+        mode: ServerMode::Prefill,
+        ..config()
+    };
+    let decode_config = MockerServerConfig {
+        mode: ServerMode::Decode,
+        ..config()
+    };
+
+    let mut context_only = request("pf-long", 1);
+    context_only.input = long_prompt.clone();
+    context_only.extra = Some(context_only_extra());
+    let prefill = TrtllmMockerService::new(prefill_config.clone(), unchunked.clone()).unwrap();
+    let error = generate_error(&prefill, context_only.clone()).await;
+    assert_eq!(error.code(), Code::Internal);
+    assert!(error.message().contains("max_num_tokens (512)"), "{error}");
+
+    // A chunked-prefill context server hands off the long prompt.
+    let chunked_prefill = TrtllmMockerService::new(prefill_config, admitting_args()).unwrap();
+    let session = session_of(&drain(&chunked_prefill, context_only).await.unwrap());
+
+    let decode = TrtllmMockerService::new(decode_config, unchunked).unwrap();
+    let mut generation_only = request("dc-long", 2);
+    generation_only.input = long_prompt.clone();
+    generation_only.kv = Some(pb::KvOptions {
+        session: Some(session),
+        ..Default::default()
+    });
+    drain(&decode, generation_only)
+        .await
+        .expect("a generation-only request is exempt from max_num_tokens");
+
+    let mut bypassed = request("dc-long-plain", 2);
+    bypassed.input = long_prompt;
+    let error = generate_error(&decode, bypassed).await;
+    assert_eq!(error.code(), Code::Internal);
+    assert!(error.message().contains("max_num_tokens (512)"), "{error}");
+}
+
 /// How many streamed token infos carry no logprob.
 fn missing_logprobs(responses: &[pb::GenerateResponse]) -> usize {
     events(responses)

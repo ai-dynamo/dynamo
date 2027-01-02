@@ -85,6 +85,14 @@ two legs' token accounting matches a real engine's.
   no KV bytes move between mocker processes and network transfer time is not
   simulated. A decode request that bypasses prefill still computes its prompt.
 - Guided decoding is rejected with `UNIMPLEMENTED`; rejected requests are not recorded.
+- With `engine.enable_chunked_prefill` set to `false` in `--extra-engine-args`,
+  a prompt longer than `engine.max_num_batched_tokens` times
+  `--context-parallel-size` fails with `INTERNAL`, as TensorRT-LLM's
+  `max_num_tokens` check does. A decode request that carries a KV session is
+  exempt. Chunked prefill is on by default, so the default configuration has
+  no such limit. The mocker scheduler's per-step token budget is
+  `engine.max_num_batched_tokens` times `--context-parallel-size`, so an
+  admitted prompt always fits one step.
 
 ## `--context-length` interacts with capacity
 

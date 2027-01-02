@@ -423,6 +423,18 @@ pub async fn prefill<E: LLMEngine>(model: &str, engine: &E) -> Outcome {
     outcome
 }
 
+/// A prompt one token over the engine's per-step token budget, within the
+/// context length. TensorRT-LLM rejects it unless chunked prefill is enabled.
+pub async fn over_max_num_tokens<E: LLMEngine>(
+    model: &str,
+    engine: &E,
+    max_num_tokens: u32,
+) -> Outcome {
+    let mut over = request(model, 1);
+    over.token_ids = vec![PROMPT[0]; max_num_tokens as usize + 1].into();
+    outcome(generate(engine, over, context("parity-over-max-num-tokens"), false).await)
+}
+
 /// Fails with a readable diff of every scenario that differs.
 pub fn assert_same(engine: &[(&str, Outcome)], mocker: &[(&str, Outcome)]) {
     let differences: Vec<String> = engine

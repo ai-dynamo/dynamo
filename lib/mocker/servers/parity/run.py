@@ -25,6 +25,8 @@ from pathlib import Path
 MODEL = "Qwen/Qwen3-0.6B"
 RESULTS = Path("test-results/mocker-parity")
 CONTEXT_LENGTH = 1024
+# Below CONTEXT_LENGTH so TensorRT-LLM's max_num_tokens prompt limit is visible.
+TRTLLM_MAX_NUM_TOKENS = 512
 MAX_NUM_SEQS = 4
 BLOCK_SIZE = 16
 PACKAGES = {"vllm": "vllm", "sglang": "sglang", "trtllm": "tensorrt_llm"}
@@ -83,7 +85,7 @@ def engine_command(engine, model, grpc_port, http_port, kv_port, scratch):
         json.dumps(
             {
                 "max_batch_size": MAX_NUM_SEQS,
-                "max_num_tokens": CONTEXT_LENGTH,
+                "max_num_tokens": TRTLLM_MAX_NUM_TOKENS,
                 "kv_cache_config": {
                     "tokens_per_block": BLOCK_SIZE,
                     "free_gpu_memory_fraction": 0.1,

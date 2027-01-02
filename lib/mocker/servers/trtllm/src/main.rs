@@ -50,6 +50,13 @@ struct Args {
     #[arg(long, default_value_t = 32_768)]
     context_length: u32,
 
+    /// TensorRT-LLM's context_parallel_size, reported by Control.GetServerInfo.
+    /// With chunked prefill disabled in --extra-engine-args, a prompt other
+    /// than a generation-only one is rejected when its length divided by this
+    /// exceeds the engine's max_num_batched_tokens.
+    #[arg(long, default_value_t = 1)]
+    context_parallel_size: u32,
+
     /// Maximum number of admitted RPCs, including requests queued by Mocker.
     #[arg(long, default_value_t = 256)]
     max_concurrent_requests: usize,
@@ -120,6 +127,7 @@ async fn main() -> anyhow::Result<()> {
             mode: args.disaggregation_mode,
             seed: args.seed,
             context_length: args.context_length,
+            context_parallel_size: args.context_parallel_size,
             max_concurrent_requests: args.max_concurrent_requests,
             kv_host: args.kv_host,
             kv_port: args.kv_port,
