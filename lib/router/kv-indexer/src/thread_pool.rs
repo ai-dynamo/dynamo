@@ -1753,6 +1753,7 @@ mod tests {
         RemoveWorker,
         DumpEvents,
         TtlRoutingDecision,
+        LruAcquire,
         LruStats,
         LruRelease,
     }
@@ -1766,7 +1767,7 @@ mod tests {
         };
         let retention = match wait {
             AckedWait::TtlRoutingDecision => Some(ApproximateRetentionConfig::Ttl(fallback_ttl)),
-            AckedWait::LruStats | AckedWait::LruRelease => {
+            AckedWait::LruAcquire | AckedWait::LruStats | AckedWait::LruRelease => {
                 Some(ApproximateRetentionConfig::Lru { fallback_ttl })
             }
             _ => None,
@@ -1801,6 +1802,12 @@ mod tests {
                         .await
                 }
                 AckedWait::LruStats => indexer.approximate_lru_stats().await.map(drop),
+                AckedWait::LruAcquire => lease
+                    .as_ref()
+                    .expect("LRU retention is enabled")
+                    .acquire(Vec::new(), 0)
+                    .await
+                    .map(drop),
                 AckedWait::LruRelease => {
                     let ack = lease
                         .as_ref()
@@ -1828,6 +1835,7 @@ mod tests {
     #[case::remove_worker(AckedWait::RemoveWorker)]
     #[case::dump_events(AckedWait::DumpEvents)]
     #[case::ttl_routing_decision(AckedWait::TtlRoutingDecision)]
+    #[case::lru_acquire(AckedWait::LruAcquire)]
     #[case::lru_stats(AckedWait::LruStats)]
     #[case::lru_release(AckedWait::LruRelease)]
     #[tokio::test]
