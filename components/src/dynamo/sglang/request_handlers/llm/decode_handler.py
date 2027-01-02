@@ -46,6 +46,7 @@ from dynamo.sglang.engine_generate import (
     native_generate_payload,
     native_generate_stream,
     new_sglang_request_id,
+    raise_if_sglang_kv_transfer_error,
 )
 from dynamo.sglang.kv_hints import kv_hint_kwargs
 from dynamo.sglang.publisher import DynamoSglangPublisher
@@ -119,7 +120,12 @@ def _sanitize_sglang_compiler_abort(
     return {**finish_reason, "message": INVALID_STRUCTURED_OUTPUT_MESSAGE}
 
 
-def _raise_if_sglang_error(finish_reason: dict[str, Any], context: Context) -> None:
+def _raise_if_sglang_error(
+    finish_reason: dict[str, Any],
+    context: Context,
+    *,
+    is_disaggregated_decode: bool = False,
+) -> None:
     """Propagate error-bearing aborts before their placeholder output is emitted."""
     finish_reason = _sanitize_sglang_compiler_abort(finish_reason, context)
     message = _sglang_abort_error_message(finish_reason)
@@ -135,6 +141,10 @@ def _raise_if_sglang_error(finish_reason: dict[str, Any], context: Context) -> N
         status_code = 500
 
     message = message[:_MAX_ABORT_MESSAGE_LENGTH]
+
+    raise_if_sglang_kv_transfer_error(
+        finish_reason, is_disaggregated_decode=is_disaggregated_decode
+    )
 
     if status_code == 400:
         # Explicit InvalidArgument keeps a client-visible validation message
@@ -1184,6 +1194,18 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                     if submitted_request_id is None:
                         self._abort_requests(request_ids, context)
                     continue
+                finish_reason = (
+                    meta_info.get("finish_reason")
+                    if isinstance(meta_info, dict)
+                    else None
+                )
+                if isinstance(finish_reason, dict):
+                    raise_if_sglang_kv_transfer_error(
+                        finish_reason,
+                        is_disaggregated_decode=(
+                            self.serving_mode == DisaggregationMode.DECODE
+                        ),
+                    )
                 if not first_output_seen and (
                     native_response.get("output_ids") or native_response.get("text")
                 ):
@@ -1210,11 +1232,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                                 "sglang_response": public_response,
                             },
                         }
-                finish_reason = (
-                    meta_info.get("finish_reason")
-                    if isinstance(meta_info, dict)
-                    else None
-                )
                 if isinstance(finish_reason, dict):
                     public_finish = _sanitize_sglang_compiler_abort(
                         finish_reason, context
@@ -1326,7 +1343,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         raise EngineShutdown(
                             "Engine was shut down during token generation"
                         )
-                    _raise_if_sglang_error(finish_reason, context)
+                    _raise_if_sglang_error(
+                        finish_reason,
+                        context,
+                        is_disaggregated_decode=self.serving_mode
+                        == DisaggregationMode.DECODE,
+                    )
                     out["finish_reason"] = normalize_finish_reason(
                         finish_reason["type"]
                     )
@@ -1497,7 +1519,12 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                         raise EngineShutdown(
                             "Engine was shut down during token generation"
                         )
-                    _raise_if_sglang_error(finish_reason, context)
+                    _raise_if_sglang_error(
+                        finish_reason,
+                        context,
+                        is_disaggregated_decode=self.serving_mode
+                        == DisaggregationMode.DECODE,
+                    )
                     finish_reason_type = normalize_finish_reason(finish_reason["type"])
                 else:
                     finish_reason_type = None

@@ -183,6 +183,21 @@ where
     where
         F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
     {
+        self.dispatch_preselected_within_prepared(request, instance_id, None, prepare)
+            .await
+    }
+
+    /// Dispatch a selected worker with fallback limited to the caller's eligible workers.
+    pub async fn dispatch_preselected_within_prepared<M, F>(
+        &self,
+        request: SingleIn<T>,
+        instance_id: u64,
+        allowed_fallback: Option<&HashSet<u64>>,
+        prepare: F,
+    ) -> anyhow::Result<(M, ManyOut<U>)>
+    where
+        F: FnOnce(&mut T, u64) -> anyhow::Result<M>,
+    {
         // Fallback-enabled dispatch still honors a selected worker while it remains in
         // discovery. Local inhibition only filters worker selection owned by this router;
         // fallback is considered only if the selected worker disappears after this check.
@@ -191,7 +206,7 @@ where
         self.dispatch_with_fault_detection(
             instance_id,
             request,
-            TransportFallback::Allow,
+            allowed_fallback.map_or(TransportFallback::Allow, TransportFallback::Within),
             OverloadCheck::Required,
             |request, instance| prepare(request, instance.id()),
         )

@@ -16,10 +16,11 @@ from dynamo.common.multimodal import EMBEDDING_RECEIVER_FACTORIES, TransferReque
 from dynamo.common.output_token_limit import cap_sglang_output_tokens
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.engine_response import normalize_finish_reason
-from dynamo.llm.exceptions import InvalidArgument
+from dynamo.llm.exceptions import InvalidArgument, KvTransferFailed
 from dynamo.sglang._compat import require_reasoning_kwargs
 from dynamo.sglang._disagg import validate_disagg_parallel_sampling
 from dynamo.sglang.args import Config
+from dynamo.sglang.engine_generate import raise_if_sglang_kv_transfer_error
 from dynamo.sglang.protocol import (
     DisaggSglangMultimodalRequest,
     SglangMultimodalRequest,
@@ -239,7 +240,11 @@ class StreamProcessor:
 
     @staticmethod
     async def process_sglang_stream(
-        stream_source, nvtx_stages: Any = _nvtx.NO_STAGES, *, num_choices: int = 1
+        stream_source,
+        nvtx_stages: Any = _nvtx.NO_STAGES,
+        *,
+        is_disaggregated_decode: bool = False,
+        num_choices: int = 1,
     ) -> AsyncIterator[str]:
         """Process SGLang stream output.
 
@@ -274,6 +279,10 @@ class StreamProcessor:
                     }
 
                     if finish_reason:
+                        raise_if_sglang_kv_transfer_error(
+                            finish_reason,
+                            is_disaggregated_decode=is_disaggregated_decode,
+                        )
                         # For n > 1, choices can finish independently and SGLang
                         # may continue emitting chunks for other choice indices.
                         output.update(
@@ -305,6 +314,8 @@ class StreamProcessor:
                     }
                     yield json.dumps(error_output)
                     break
+                except KvTransferFailed:
+                    raise
                 except Exception as e:
                     logger.error(f"Error processing SGLang response: {e}")
                     error_output = {
@@ -316,6 +327,8 @@ class StreamProcessor:
                     yield json.dumps(error_output)
                     break
 
+        except KvTransferFailed:
+            raise
         except Exception as e:
             # SGLang validates the request on the first read of the stream and
             # raises ValueError for a bad one, before producing any output.
@@ -611,7 +624,7 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
                 finally:
                     _nvtx.end_range(rng_agg)
 
-        except InvalidArgument:
+        except (InvalidArgument, KvTransferFailed):
             raise
         except Exception as e:
             logger.error(f"Error in multimodal generation: {e}", exc_info=True)
@@ -680,7 +693,10 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
         first_token = True
         try:
             async for output in StreamProcessor.process_sglang_stream(
-                decode_stream, nvtx_stages, num_choices=sampling_params.get("n") or 1
+                decode_stream,
+                nvtx_stages,
+                is_disaggregated_decode=True,
+                num_choices=sampling_params.get("n") or 1,
             ):
                 if first_token:
                     end_ttft()
@@ -989,7 +1005,7 @@ class MultimodalPrefillWorkerHandler(
                                 ),
                             )
 
-        except InvalidArgument:
+        except (InvalidArgument, KvTransferFailed):
             raise
         except Exception as e:
             logger.error(f"Error in prefill generation: {e}", exc_info=True)

@@ -11,11 +11,13 @@ use async_trait::async_trait;
 use dynamo_backend_common::structural_tag::{StructuralTagFlag, resolve_structural_tag};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{
-    AsyncEngineContext, DisaggregationMode, DynamoError, GenerateContext, KvEventSource, LLMEngine,
-    LLMEngineOutput, LLMEngineOutputExt, ModelInput, RlAdminBaseUrl, WorkerConfig,
+    AsyncEngineContext, BackendError, DisaggregationMode, DynamoError, ErrorType, GenerateContext,
+    KvEventSource, LLMEngine, LLMEngineOutput, LLMEngineOutputExt, ModelInput, RlAdminBaseUrl,
+    WorkerConfig,
 };
 use dynamo_lora::{LoRADownloader, lora_serving_enabled};
 use dynamo_runtime::component::Endpoint;
+use dynamo_runtime::error::RetryHint;
 use futures::stream::BoxStream;
 use serde_json::{Map, Value, json};
 use tokio::sync::{OnceCell, watch};
@@ -60,6 +62,21 @@ fn cancelled(state: &ResponseState) -> LLMEngineOutput {
         state.reported_completion_tokens(),
         state.prompt_cached_tokens(),
     ))
+}
+
+fn generate_stream_error(status: tonic::Status, awaiting_remote_prefill: bool) -> DynamoError {
+    // vLLM uses this same status for KV-load and other internal finish errors.
+    if awaiting_remote_prefill
+        && status.code() == tonic::Code::Internal
+        && status.message() == "engine failed during generation"
+    {
+        return DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::Disconnected))
+            .message("GenerateStream: engine failed during generation (Internal)")
+            .retry_hint(RetryHint::UnclassifiedDecodeFailure)
+            .build();
+    }
+    client::stream_status_to_dynamo("GenerateStream", status)
 }
 
 /// What [`VllmEngine::connect`] needs beyond what vLLM reports about itself.
@@ -882,6 +899,14 @@ impl LLMEngine for VllmEngine {
         }
         let mut state = ResponseState::new(&request, self.mode);
         let data_parallel_rank = data_parallel_rank(&request, self.mode);
+        let has_remote_prefill = self.mode.is_decode()
+            && request.prefill_result.as_ref().is_some_and(|prefill| {
+                prefill
+                    .disaggregated_params
+                    .get("do_remote_prefill")
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            });
         let mut proto_request = build_generate_request(
             request,
             request_id,
@@ -1017,7 +1042,10 @@ impl LLMEngine for VllmEngine {
                     }
                     Err(status) => {
                         let status = dynamo_backend_common::transport::v14::response_status(status, max_message_size);
-                        yield Err(client::stream_status_to_dynamo("GenerateStream", status));
+                        yield Err(generate_stream_error(
+                            status,
+                            has_remote_prefill && !first_token_observed,
+                        ));
                         break;
                     }
                 }
@@ -1568,8 +1596,54 @@ mod tests {
     use super::*;
     use crate::test_fixtures::{minimal_request, model_info, server_info};
 
-    use dynamo_backend_common::{BackendError, ErrorType};
     use dynamo_model_card::local_model::runtime_config::{StructuralTagConfig, StructuralTagScope};
+
+    #[test]
+    fn ambiguous_engine_failure_can_retry_without_assigning_blame() {
+        for (awaiting_remote_prefill, code, message, migrates) in [
+            (
+                true,
+                tonic::Code::Internal,
+                "engine failed during generation",
+                true,
+            ),
+            (
+                false,
+                tonic::Code::Internal,
+                "engine failed during generation",
+                false,
+            ),
+            (
+                true,
+                tonic::Code::InvalidArgument,
+                "engine failed during generation",
+                false,
+            ),
+            (
+                true,
+                tonic::Code::Internal,
+                "unrelated engine failure",
+                false,
+            ),
+        ] {
+            let status = tonic::Status::new(code, message);
+            let expected = client::stream_status_to_dynamo("GenerateStream", status.clone());
+            let error = generate_stream_error(status, awaiting_remote_prefill);
+            assert_eq!(
+                error.retry_hint(),
+                migrates.then_some(RetryHint::UnclassifiedDecodeFailure)
+            );
+            if migrates {
+                assert_eq!(
+                    error.error_type(),
+                    ErrorType::Backend(BackendError::Disconnected)
+                );
+            } else {
+                assert_eq!(error.error_type(), expected.error_type());
+                assert_eq!(error.to_string(), expected.to_string());
+            }
+        }
+    }
 
     fn base_options() -> VllmEngineOptions {
         VllmEngineOptions::new(GrpcEndpoint::parse("127.0.0.1:12345", "--grpc-endpoint").unwrap())

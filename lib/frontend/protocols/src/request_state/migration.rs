@@ -45,6 +45,7 @@ pub struct MigrationState {
 #[derive(Debug, Default)]
 struct MigrationStateInner {
     excluded_worker_ids: Vec<WorkerId>,
+    prefill_transfer_excluded_worker_ids: Vec<WorkerId>,
     last_error: Option<DynamoError>,
     request_lifecycle: Option<Box<RequestLifecycle>>,
     prefill_release: Option<Box<dyn PrefillBookingRelease>>,
@@ -53,6 +54,20 @@ struct MigrationStateInner {
 
 impl MigrationState {
     pub fn record_failure(&self, worker_id: WorkerId, error: Option<DynamoError>) {
+        self.record_worker_failure(worker_id, error, false);
+    }
+
+    /// Attribute a confirmed KV transfer failure to the prefill worker.
+    pub fn record_prefill_transfer_failure(&self, worker_id: WorkerId, error: DynamoError) {
+        self.record_worker_failure(worker_id, Some(error), true);
+    }
+
+    fn record_worker_failure(
+        &self,
+        worker_id: WorkerId,
+        error: Option<DynamoError>,
+        prefill_transfer: bool,
+    ) {
         let mut inner = self
             .inner
             .get_or_init(Default::default)
@@ -60,6 +75,13 @@ impl MigrationState {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !inner.excluded_worker_ids.contains(&worker_id) {
             inner.excluded_worker_ids.push(worker_id);
+        }
+        if prefill_transfer
+            && !inner
+                .prefill_transfer_excluded_worker_ids
+                .contains(&worker_id)
+        {
+            inner.prefill_transfer_excluded_worker_ids.push(worker_id);
         }
         if error.is_some() {
             inner.last_error = error;
@@ -74,6 +96,17 @@ impl MigrationState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .excluded_worker_ids
+            .clone()
+    }
+
+    pub fn prefill_transfer_excluded_worker_ids(&self) -> Vec<WorkerId> {
+        let Some(inner) = self.inner.get() else {
+            return Vec::new();
+        };
+        inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prefill_transfer_excluded_worker_ids
             .clone()
     }
 

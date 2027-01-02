@@ -27,7 +27,7 @@ use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_admission::host::AbortCause;
 use dynamo_protocols::types::CompletionUsage;
 use dynamo_runtime::engine::Data;
-use dynamo_runtime::error::{self, DynamoError, ErrorReason, ErrorType};
+use dynamo_runtime::error::{self, DynamoError, ErrorReason, ErrorType, RetryHint};
 use dynamo_runtime::metrics::prometheus_names::frontend_service;
 use dynamo_runtime::pipeline::{
     AsyncEngineContext, AsyncEngineContextProvider, Context, ManyOut, Operator, PipelineOperator,
@@ -167,9 +167,9 @@ fn is_migratable_for_request(
     request: &PreprocessedRequest,
     err: &(dyn StdError + 'static),
 ) -> bool {
-    if !is_migratable(err) {
+    let Some(error) = migratable_error_in_chain(err) else {
         return false;
-    }
+    };
 
     let allows_phase = |phase| match explicit_target(request, phase) {
         Ok(None) => true,
@@ -187,6 +187,10 @@ fn is_migratable_for_request(
             false
         }
     };
+
+    if error.retry_hint() == Some(RetryHint::KvTransferFailed) {
+        return allows_phase(RequestPhase::Prefill);
+    }
 
     let Some(tracker) = request.tracker.as_ref() else {
         // Without a tracker there is no authoritative current phase. Any explicit
@@ -1558,6 +1562,10 @@ mod tests {
     #[tokio::test]
     async fn phase_specific_pin_only_blocks_its_matching_phase() {
         let error = migratable_error(ErrorType::WorkerOverloaded);
+        let transfer_error = DynamoError::builder()
+            .error_type(ErrorType::Backend(BackendError::Disconnected))
+            .retry_hint(dynamo_runtime::error::RetryHint::KvTransferFailed)
+            .build();
 
         let prefill_tracker = Arc::new(RequestTracker::new());
         let mut prefill_pinned = create_mock_request(1);
@@ -1571,6 +1579,7 @@ mod tests {
         drop(permit);
         let permit = prefill_tracker.set_phase(RequestPhase::Decode).await;
         assert!(is_migratable_for_request(&prefill_pinned, &error));
+        assert!(!is_migratable_for_request(&prefill_pinned, &transfer_error));
         drop(permit);
 
         let decode_tracker = Arc::new(RequestTracker::new());
@@ -1585,6 +1594,14 @@ mod tests {
         drop(permit);
         let permit = decode_tracker.set_phase(RequestPhase::Decode).await;
         assert!(!is_migratable_for_request(&decode_pinned, &error));
+        assert!(is_migratable_for_request(&decode_pinned, &transfer_error));
+        assert_eq!(
+            replay_request(&decode_pinned, None)
+                .routing
+                .unwrap()
+                .decode_worker_id,
+            Some(22)
+        );
         drop(permit);
     }
 

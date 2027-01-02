@@ -700,15 +700,30 @@ impl<'de> Deserialize<'de> for Diagnostic {
 pub enum RetryHint {
     /// The selected worker rejected admission before executing the request.
     Draining,
+    /// A disaggregated decode worker could not load the KV cache its prefill
+    /// worker staged. A retry should avoid that prefill worker, not this decode
+    /// worker.
+    KvTransferFailed,
+    /// Decode failed before output while a remote KV load was still possible.
+    /// Retry without excluding either worker.
+    UnclassifiedDecodeFailure,
 }
 
 fn deserialize_retry_hint<'de, D>(deserializer: D) -> Result<Option<RetryHint>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    Ok(Option::<serde_json::Value>::deserialize(deserializer)?
-        .filter(|hint| hint.as_str() == Some("draining"))
-        .map(|_| RetryHint::Draining))
+    Ok(
+        match Option::<serde_json::Value>::deserialize(deserializer)?
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("draining") => Some(RetryHint::Draining),
+            Some("kv_transfer_failed") => Some(RetryHint::KvTransferFailed),
+            Some("unclassified_decode_failure") => Some(RetryHint::UnclassifiedDecodeFailure),
+            _ => None,
+        },
+    )
 }
 
 // ============================================================================
@@ -958,16 +973,22 @@ impl DynamoError {
         }
     }
 
-    /// Returns a recognized hint only for a compatible worker-unavailable identity.
-    /// This does not authorize replay or extend a consumer's retry budget by itself.
+    /// Returns a recognized hint only for the identity it refines: `Draining`
+    /// for a worker-unavailable error and decode retry hints for a backend
+    /// disconnect. Consumers decide when to replay and enforce the retry budget.
     pub fn retry_hint(&self) -> Option<RetryHint> {
-        if self.error_type() == ErrorClass::WorkerUnavailable
-            && self.reason().as_str() == "backend.worker_unavailable"
-        {
-            self.retry_hint
-        } else {
-            None
-        }
+        let hint = self.retry_hint?;
+        let compatible = match hint {
+            RetryHint::Draining => {
+                self.error_type() == ErrorClass::WorkerUnavailable
+                    && self.reason().as_str() == "backend.worker_unavailable"
+            }
+            RetryHint::KvTransferFailed | RetryHint::UnclassifiedDecodeFailure => {
+                self.error_type() == ErrorClass::Backend(BackendError::Disconnected)
+                    && self.reason().as_str() == "backend.disconnected"
+            }
+        };
+        compatible.then_some(hint)
     }
 
     /// Returns the stable reason key.
@@ -1386,6 +1407,44 @@ mod tests {
             assert_eq!(decoded.error_type(), ErrorClass::WorkerUnavailable);
             assert_eq!(decoded.reason().as_str(), "backend.worker_unavailable");
             assert_eq!(decoded.retry_hint(), None);
+        }
+    }
+
+    #[test]
+    fn decode_retry_hints_keep_an_ordinary_backend_disconnect_on_the_wire() {
+        let plain = serde_json::to_value(
+            DynamoError::builder()
+                .error_type(ErrorType::Backend(BackendError::Disconnected))
+                .message("decode failed")
+                .build(),
+        )
+        .unwrap();
+        for (hint, wire_name) in [
+            (RetryHint::KvTransferFailed, "kv_transfer_failed"),
+            (
+                RetryHint::UnclassifiedDecodeFailure,
+                "unclassified_decode_failure",
+            ),
+        ] {
+            let hinted = DynamoError::builder()
+                .error_type(ErrorType::Backend(BackendError::Disconnected))
+                .message("decode failed")
+                .retry_hint(hint)
+                .build();
+            let mut encoded = serde_json::to_value(&hinted).unwrap();
+            assert_eq!(encoded["retry_hint"], wire_name);
+            let decoded: DynamoError = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(decoded.retry_hint(), Some(hint));
+            assert_eq!(decoded.reason().as_str(), "backend.disconnected");
+
+            encoded.as_object_mut().unwrap().remove("retry_hint");
+            assert_eq!(encoded, plain);
+
+            let other = DynamoError::builder()
+                .class(ErrorClass::WorkerUnavailable)
+                .retry_hint(hint)
+                .build();
+            assert_eq!(other.retry_hint(), None);
         }
     }
 
