@@ -30,8 +30,9 @@ import (
 )
 
 func TestDGDPrimaryPredicateObservesMetadataWithoutGenerationChanges(t *testing.T) {
-	t.Log("The primary predicate combines metadata and generation/deletion changes, not status")
+	t.Log("Observe LPX replica changes and ignore unrelated status writes")
 	old := &v1beta1.DynamoGraphDeployment{Generation: 1}
+	old.Spec.Components = []v1beta1.DynamoComponentDeploymentSharedSpec{{ComponentName: "engine", ComponentType: v1beta1.ComponentTypeLPX}}
 	filter := dgdPrimaryPredicate()
 	for _, test := range []struct {
 		name   string
@@ -46,6 +47,9 @@ func TestDGDPrimaryPredicateObservesMetadataWithoutGenerationChanges(t *testing.
 		{"deletion", func(o *v1beta1.DynamoGraphDeployment) {
 			now := metav1.Now()
 			o.DeletionTimestamp = &now
+		}, true},
+		{"LPX recovery", func(o *v1beta1.DynamoGraphDeployment) {
+			o.Status.Components = map[string]v1beta1.ComponentReplicaStatus{"engine": {AvailableReplicas: new(int32(1))}}
 		}, true},
 		{"status noise", func(o *v1beta1.DynamoGraphDeployment) {
 			o.Status.State = v1beta1.DGDStateSuccessful
