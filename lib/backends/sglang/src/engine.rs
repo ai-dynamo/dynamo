@@ -71,6 +71,21 @@ struct DiscoveredKvEventSource {
     dp_rank: u32,
 }
 
+impl DiscoveredKvEventSource {
+    fn zmq(&self) -> KvEventSource {
+        KvEventSource::Zmq {
+            heartbeat_timeout: None,
+            endpoint: self.endpoint.clone(),
+            topic: self.topic.clone(),
+            dp_rank: self.dp_rank,
+            image_token_id: None,
+            idempotent_stores: true,
+            // Every SGLang build with the Rust gRPC server uses wide pad values.
+            engine_owned_mm_identity: true,
+        }
+    }
+}
+
 /// Default for [`SglangEngineOptions::native_http_max_event_bytes`].
 pub const DEFAULT_NATIVE_HTTP_MAX_EVENT_BYTES: NonZeroUsize =
     NonZeroUsize::new(512 * 1024 * 1024).unwrap();
@@ -812,14 +827,7 @@ impl LLMEngine for SglangEngine {
         Ok(state
             .kv_event_sources
             .iter()
-            .map(|source| KvEventSource::Zmq {
-                heartbeat_timeout: None,
-                endpoint: source.endpoint.clone(),
-                topic: source.topic.clone(),
-                dp_rank: source.dp_rank,
-                image_token_id: None,
-                idempotent_stores: true,
-            })
+            .map(DiscoveredKvEventSource::zmq)
             .collect())
     }
 }
@@ -1135,8 +1143,8 @@ mod tests {
 
     use super::{
         BootstrapHostFallback, DisaggregationMode, DiscoveredKvEventSource, EngineConfig,
-        EngineInfo, SglangEncoderOptions, SglangEngine, SglangEngineOptions, WORKER_GROUP_KEY,
-        combined_token_limit, discovery_bootstrap_port, lacks_draft_reserve,
+        EngineInfo, KvEventSource, SglangEncoderOptions, SglangEngine, SglangEngineOptions,
+        WORKER_GROUP_KEY, combined_token_limit, discovery_bootstrap_port, lacks_draft_reserve,
         omitted_max_tokens_default, resolve_bootstrap_host, resolve_bootstrap_host_with_local,
         sglang_eagle_enabled,
     };
@@ -2091,6 +2099,26 @@ mod tests {
         // The option field for a typed caller, and the flag for the sidecar's operator.
         assert!(message.contains("set `bootstrap_host`"), "{message}");
         assert!(message.contains("`--bootstrap-host`"), "{message}");
+    }
+
+    #[test]
+    fn kv_event_sources_declare_wide_pad_identity() {
+        let source = DiscoveredKvEventSource {
+            endpoint: "tcp://127.0.0.1:5557".into(),
+            topic: "kv".into(),
+            dp_rank: 1,
+        };
+        let KvEventSource::Zmq {
+            engine_owned_mm_identity,
+            idempotent_stores,
+            dp_rank,
+            ..
+        } = source.zmq()
+        else {
+            panic!("SGLang publishes over ZMQ");
+        };
+        assert!(engine_owned_mm_identity && idempotent_stores);
+        assert_eq!(dp_rank, 1);
     }
 
     #[test]
