@@ -154,7 +154,7 @@ class PrometheusSignalFeeder:
             end_time=datetime.fromtimestamp(
                 self._origin + last * step, tz=timezone.utc
             ),
-            step=f"{step:g}s",
+            step=str(step),
         )
 
     def _read(
