@@ -1056,9 +1056,10 @@ async fn changed_prefill_binding_after_decode_tracking_aborts_before_dispatch() 
         {
             let _permit = tracker.set_phase(RequestPhase::Decode).await;
         }
+        let request_id = request.id().to_string();
         let decision = fixture
             .router
-            .plan_conditional_disagg_decode(&request, request.id())
+            .plan_conditional_disagg_decode(&mut request, &request_id)
             .await
             .unwrap()
             .expect("optional Prefill permits a media bypass");

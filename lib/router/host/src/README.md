@@ -218,9 +218,11 @@ queueing are both configured and the policy sets no decode busy threshold.
 
 Encoder handoffs that require Prefill, or lack producer release support, cannot bypass
 an active Prefill pool. Raw media stays on Prefill after an optional Encode failure or when
-Prefill requires encoder output. With `media_requires_prefill` enabled, raw media also stays
-on Prefill when `block_mm_routing_info()` returns no metadata. Expanded image routing tokens
-with an empty block list still follow the configured bypass policy. A changed binding
+Prefill requires encoder output. With `media_requires_prefill` enabled, bypass requires the
+selected Decode rank's event-backed primary prefix to cover every media block at preview
+and admission. Canonical image pads can locate media even with an empty block list.
+Predictions and weighted lower-tier hits cannot prove coverage. If coverage changes at
+admission, the router releases the booking and continues through Prefill. A changed binding
 invalidates a conditional media plan: release its decode booking and return retryable
 `WorkerUnavailable`. A late untargeted fallback restores the prior request phase.
 
