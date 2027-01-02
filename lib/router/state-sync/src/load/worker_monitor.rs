@@ -286,20 +286,28 @@ impl WorkerLoadState {
             );
         }
 
-        self.decode_overload_latches.clear();
-        if let Some(threshold) = active_decode_blocks_threshold {
-            for &dp_rank in &declared_dp_ranks {
-                self.update_decode_overload_latch(
-                    dp_rank,
-                    self.active_decode_blocks.get(&dp_rank).copied(),
-                    self.kv_used_blocks.get(&dp_rank).copied(),
-                    threshold,
-                );
-            }
-        }
+        self.recompute_decode_overload_latches(active_decode_blocks_threshold);
 
         self.declared_dp_ranks = Some(declared_dp_ranks.clone());
         declared_dp_ranks
+    }
+
+    /// Rebuilds every latch from the stored load, as if it had been observed under `threshold`.
+    fn recompute_decode_overload_latches(&mut self, active_decode_blocks_threshold: Option<f64>) {
+        self.decode_overload_latches.clear();
+        let Some(threshold) = active_decode_blocks_threshold else {
+            return;
+        };
+        // A latch exists only for ranks with a known capacity.
+        let dp_ranks: Vec<u32> = self.kv_total_blocks.keys().copied().collect();
+        for dp_rank in dp_ranks {
+            self.update_decode_overload_latch(
+                dp_rank,
+                self.active_decode_blocks.get(&dp_rank).copied(),
+                self.kv_used_blocks.get(&dp_rank).copied(),
+                threshold,
+            );
+        }
     }
 
     fn accepts_dp_rank(&self, dp_rank: u32) -> bool {
@@ -576,7 +584,6 @@ impl OverloadedWorkerTracker {
         changed
     }
 
-    #[cfg(test)]
     fn contains(&self, worker_id: u64) -> bool {
         self.overloaded_workers.contains(&worker_id)
     }
@@ -599,6 +606,20 @@ fn collect_overloaded_workers(
                 .then_some(*entry.key())
         })
         .collect()
+}
+
+/// The overloaded set under `config` after a threshold change: latches cached under the old
+/// threshold are rebuilt from the stored load first, so `is_overloaded` judges the new one.
+fn recompute_overloaded_workers(
+    worker_load_states: &DashMap<u64, WorkerLoadState>,
+    config: &LoadThresholdConfig,
+) -> HashSet<u64> {
+    for mut entry in worker_load_states.iter_mut() {
+        entry
+            .value_mut()
+            .recompute_decode_overload_latches(config.active_decode_blocks_threshold);
+    }
+    collect_overloaded_workers(worker_load_states, config)
 }
 
 /// The live busy thresholds and the switch that moves their enforcement from the worker
@@ -1071,6 +1092,19 @@ impl WorkerLoadMonitor for KvWorkerMonitor {
                             (total_blocks, worker_overloaded)
                         };
 
+                        // Recompute the full overloaded set only when thresholds change;
+                        // otherwise incrementally update just this worker. When the set
+                        // changes, publish to both the decode Client and (in disaggregated
+                        // serving) the prefill Client — see `publish_overloaded_instances`.
+                        let overloaded_changed = if thresholds_changed {
+                            last_thresholds = cfg.clone();
+                            let overloaded_workers =
+                                recompute_overloaded_workers(&worker_load_states, &cfg);
+                            overloaded_tracker.replace(overloaded_workers)
+                        } else {
+                            overloaded_tracker.update_worker(worker.worker_id, worker_overloaded)
+                        };
+
                         if tracing::enabled!(tracing::Level::DEBUG) {
                             tracing::debug!(
                                 worker_id = worker.worker_id,
@@ -1080,23 +1114,10 @@ impl WorkerLoadMonitor for KvWorkerMonitor {
                                 active_decode_blocks_threshold = ?cfg.active_decode_blocks_threshold,
                                 active_prefill_tokens_threshold = ?cfg.active_prefill_tokens_threshold,
                                 active_prefill_tokens_threshold_frac = ?cfg.active_prefill_tokens_threshold_frac,
-                                worker_overloaded,
+                                worker_overloaded = overloaded_tracker.contains(worker.worker_id),
                                 "processed active load update"
                             );
                         }
-
-                        // Recompute the full overloaded set only when thresholds change;
-                        // otherwise incrementally update just this worker. When the set
-                        // changes, publish to both the decode Client and (in disaggregated
-                        // serving) the prefill Client — see `publish_overloaded_instances`.
-                        let overloaded_changed = if thresholds_changed {
-                            last_thresholds = cfg.clone();
-                            let overloaded_workers =
-                                collect_overloaded_workers(&worker_load_states, &cfg);
-                            overloaded_tracker.replace(overloaded_workers)
-                        } else {
-                            overloaded_tracker.update_worker(worker.worker_id, worker_overloaded)
-                        };
 
                         publish_overloaded_instances_if_needed(
                             &client,
@@ -1163,7 +1184,7 @@ impl WorkerLoadMonitor for KvWorkerMonitor {
                         if thresholds_changed {
                             last_thresholds = cfg.clone();
                             overloaded_changed |= overloaded_tracker.replace(
-                                collect_overloaded_workers(&worker_load_states, &cfg),
+                                recompute_overloaded_workers(&worker_load_states, &cfg),
                             );
                         }
                         publish_overloaded_instances_if_needed(
@@ -1231,6 +1252,7 @@ mod tests {
         OverloadedWorkerTracker, RemoteActiveLoadSnapshot, RoutableThresholds, WORKER_LOAD_METRICS,
         WorkerLoadState, cleanup_worker_metrics, collect_overloaded_workers,
         overload_reconciliation_needed, publish_overloaded_instances_if_needed,
+        recompute_overloaded_workers,
     };
     use crate::load::ActiveLoad;
     use dynamo_router_protocol::worker::WorkerWithDpRank;
@@ -1635,18 +1657,6 @@ mod tests {
                 active_prefill_tokens: 0,
             })
         };
-        let published = |active_decode_blocks, kv_used_blocks| {
-            LoadObservation::Remote(
-                ActiveLoad {
-                    worker_id: 1,
-                    dp_rank: 0,
-                    active_decode_blocks,
-                    active_prefill_tokens: None,
-                    kv_used_blocks,
-                }
-                .into(),
-            )
-        };
         let fresh = || {
             let mut state = WorkerLoadState::default();
             state.kv_total_blocks.insert(0, 100);
@@ -1712,6 +1722,93 @@ mod tests {
         // ...so the engine reporting the KV drained releases it.
         state.apply_load_observation(used(10), Some(0.6), DecodeSignals::EngineOnly);
         assert!(!state.is_overloaded(Some(0.6), None, None));
+    }
+
+    fn published(
+        active_decode_blocks: Option<u64>,
+        kv_used_blocks: Option<u64>,
+    ) -> LoadObservation {
+        LoadObservation::Remote(
+            ActiveLoad {
+                worker_id: 1,
+                dp_rank: 0,
+                active_decode_blocks,
+                active_prefill_tokens: None,
+                kv_used_blocks,
+            }
+            .into(),
+        )
+    }
+
+    fn monitored_worker_state(kv_total_blocks: u64) -> WorkerLoadState {
+        let mut state = WorkerLoadState::default();
+        state.reconcile_runtime_config(0..1, Some(kv_total_blocks), None, None);
+        state
+    }
+
+    fn decode_config(threshold: f64) -> LoadThresholdConfig {
+        LoadThresholdConfig {
+            active_decode_blocks_threshold: Some(threshold),
+            ..Default::default()
+        }
+    }
+
+    fn observe(
+        state: &mut WorkerLoadState,
+        active_decode_blocks: Option<u64>,
+        kv_used_blocks: Option<u64>,
+        threshold: f64,
+        signals: DecodeSignals,
+    ) {
+        state.apply_load_observation(
+            published(active_decode_blocks, kv_used_blocks),
+            Some(threshold),
+            signals,
+        );
+    }
+
+    #[test]
+    fn raising_the_decode_threshold_releases_a_latched_worker_without_a_new_observation() {
+        let states = dashmap::DashMap::new();
+        let mut state = monitored_worker_state(100);
+        observe(&mut state, None, Some(70), 0.5, DecodeSignals::All);
+        states.insert(1u64, state);
+        assert_eq!(
+            recompute_overloaded_workers(&states, &decode_config(0.5)),
+            HashSet::from([1])
+        );
+
+        assert!(recompute_overloaded_workers(&states, &decode_config(0.9)).is_empty());
+    }
+
+    #[test]
+    fn lowering_the_decode_threshold_trips_a_worker_whose_latch_was_clear() {
+        let states = dashmap::DashMap::new();
+        let mut state = monitored_worker_state(100);
+        observe(&mut state, None, Some(70), 0.9, DecodeSignals::All);
+        states.insert(1u64, state);
+        assert!(recompute_overloaded_workers(&states, &decode_config(0.9)).is_empty());
+
+        assert_eq!(
+            recompute_overloaded_workers(&states, &decode_config(0.5)),
+            HashSet::from([1])
+        );
+    }
+
+    #[test]
+    fn threshold_change_rebuilds_both_decode_signals_so_no_cleared_flag_stays_stuck() {
+        let states = dashmap::DashMap::new();
+        let mut state = monitored_worker_state(100);
+        observe(&mut state, Some(70), Some(70), 0.5, DecodeSignals::All);
+        // This KV-only update leaves the earlier active-decode reading in effect until the threshold rebuild reevaluates it.
+        observe(&mut state, None, Some(10), 0.5, DecodeSignals::EngineOnly);
+        states.insert(1u64, state);
+        assert_eq!(
+            recompute_overloaded_workers(&states, &decode_config(0.5)),
+            HashSet::from([1])
+        );
+
+        assert!(recompute_overloaded_workers(&states, &decode_config(0.9)).is_empty());
     }
 
     #[test]
