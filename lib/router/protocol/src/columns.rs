@@ -12,7 +12,7 @@ use crate::worker::{WorkerCapacity, WorkerWithDpRank};
 /// Optional worker-signal groups a stage component declares: a classifier, filter, scorer,
 /// or picker asks for the columns it reads, and the kernel builds rows with exactly those.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WorkerInputs(u8);
+pub struct WorkerInputs(u16);
 
 impl WorkerInputs {
     /// Request no optional worker inputs.
@@ -55,6 +55,9 @@ impl WorkerInputs {
     /// the KV path rejects any policy that declares it.
     #[doc(hidden)]
     pub const DEVICE: Self = Self(1 << 7);
+    /// Request a read-only rank view before overload filtering. Experimental and picker only.
+    /// Declare [`Self::LOAD`] and [`Self::CACHE`] for its optional load and cache estimates.
+    pub const PREFILL_RANKS: Self = Self(1 << 8);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {

@@ -44,6 +44,14 @@ pub trait CandidateRowSource {
     /// A rank's load after the actor's bookings, for prepared rows whose load was not
     /// filled or no longer holds.
     fn load(&self, worker: WorkerWithDpRank) -> WorkerLoadInput;
+
+    /// Compatible ranks for a picker declaring the experimental Prefill input.
+    fn prefill_ranks(
+        &self,
+        _inputs: WorkerInputs,
+    ) -> Option<crate::experimental::prefill_ranks::PrefillRanks<'_>> {
+        None
+    }
 }
 
 /// Receives each rank of a [`CandidateRowSource`] walk. The method is generic over the
@@ -220,30 +228,24 @@ impl WorkerSelectionPolicy {
         // Fetch inputs are filled once every row is built, so only scorers receive them.
         let picker_inputs = picker_declared_inputs.without(WorkerInputs::KV_COPY);
         // Freeze each declaration once; callbacks must not inherit another component's access.
-        // Active-request counts are a picker lookup, so filters and scorers never receive them.
+        // Picker-only inputs are not supplied to filters or scorers.
+        let picker_only = WorkerInputs::ACTIVE_REQUESTS
+            | WorkerInputs::DECODE_PROGRESS
+            | WorkerInputs::PREFILL_RANKS;
         let filters: Vec<_> = filters
             .into_iter()
             .map(|filter| {
                 (
-                    filter.required_worker_inputs().without(
-                        WorkerInputs::KV_COPY
-                            | WorkerInputs::ACTIVE_REQUESTS
-                            | WorkerInputs::DECODE_PROGRESS,
-                    ),
+                    filter
+                        .required_worker_inputs()
+                        .without(WorkerInputs::KV_COPY | picker_only),
                     filter,
                 )
             })
             .collect();
         let scorers: Vec<_> = scorers
             .into_iter()
-            .map(|scorer| {
-                (
-                    scorer
-                        .required_worker_inputs()
-                        .without(WorkerInputs::ACTIVE_REQUESTS | WorkerInputs::DECODE_PROGRESS),
-                    scorer,
-                )
-            })
+            .map(|scorer| (scorer.required_worker_inputs().without(picker_only), scorer))
             .collect();
         let filter_inputs = filters
             .iter()
@@ -773,7 +775,11 @@ impl ComposedPolicyState {
                 .copied()
                 .unwrap_or_else(|| source.load(candidates[row].worker).active_requests() as u64)
         };
-        let picker_input = WorkerInputView::materialized(
+        let prefill_ranks = picker_inputs
+            .contains(WorkerInputs::PREFILL_RANKS)
+            .then(|| source.prefill_ranks(*picker_inputs))
+            .flatten();
+        let mut picker_input = WorkerInputView::materialized(
             candidates,
             picker_inputs
                 .contains(WorkerInputs::CACHE)
@@ -793,6 +799,7 @@ impl ComposedPolicyState {
                 .then_some(cache_snapshot.resident_blocks)
                 .flatten(),
         );
+        picker_input.prefill_ranks = prefill_ranks.as_ref();
         let picker_input = picker_input.with_decode_progress(
             picker_inputs
                 .contains(WorkerInputs::DECODE_PROGRESS)

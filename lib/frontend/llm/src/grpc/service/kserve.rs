@@ -1807,6 +1807,84 @@ mod drain_tests {
         }
     }
 
+    #[tokio::test]
+    async fn rejected_completions_record_overload_for_unary_and_streaming_requests() {
+        use dynamo_metrics::request::{Endpoint, ErrorType, RequestType, Status as RequestStatus};
+        use dynamo_runtime::error::{DynamoError, ErrorType as DispatchError};
+
+        struct AtCapacity;
+
+        #[async_trait::async_trait]
+        impl
+            AsyncEngine<
+                SingleIn<NvCreateCompletionRequest>,
+                ManyOut<Annotated<NvCreateCompletionResponse>>,
+                Error,
+            > for AtCapacity
+        {
+            async fn generate(
+                &self,
+                _: SingleIn<NvCreateCompletionRequest>,
+            ) -> Result<ManyOut<Annotated<NvCreateCompletionResponse>>, Error> {
+                Err(DynamoError::builder()
+                    .error_type(DispatchError::ResourceExhausted)
+                    .message("all eligible workers are overloaded")
+                    .build()
+                    .into())
+            }
+        }
+
+        let core = FrontendCore::new(Default::default()).unwrap();
+        core.catalog()
+            .add_completions_model(MODEL, "mdc", Arc::new(AtCapacity))
+            .unwrap();
+        let hosted = transport(&core, 0);
+        let metrics = hosted.state.metrics_clone();
+        for streaming in [false, true] {
+            let InferRequest::Completions(mut request) =
+                InferRequest::from_model_infer(&hosted.state, infer_request(), None).unwrap()
+            else {
+                panic!("expected a completions request");
+            };
+            request.inner.stream = Some(streaming);
+            let status = super::completion_response_stream(
+                hosted.state.clone(),
+                request,
+                &tonic::metadata::MetadataMap::new(),
+            )
+            .await
+            .err()
+            .expect("the engine rejected the request");
+            assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+            let kind = if streaming {
+                RequestType::Stream
+            } else {
+                RequestType::Unary
+            };
+            assert_eq!(
+                metrics.get_request_counter(
+                    MODEL,
+                    &Endpoint::Completions,
+                    &kind,
+                    &RequestStatus::Error,
+                    &ErrorType::Overload,
+                ),
+                1
+            );
+            assert_eq!(
+                metrics.get_request_counter(
+                    MODEL,
+                    &Endpoint::Completions,
+                    &kind,
+                    &RequestStatus::Error,
+                    &ErrorType::Internal,
+                ),
+                0
+            );
+        }
+        assert_eq!(metrics.get_rejection_count(MODEL, Endpoint::Completions), 2);
+    }
+
     /// Serve a hosted transport on a free loopback port until the host's shutdown
     /// token fires, and connect a client to it.
     async fn serve(

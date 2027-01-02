@@ -207,6 +207,191 @@ fn custom_picker_receives_requested_cache_inputs() {
 }
 
 #[test]
+fn prefill_picker_sees_overloaded_capacity_within_hard_constraints() {
+    use crate::test_utils::SimpleWorkerConfig;
+    use crate::types::WorkerIdSet;
+    use dynamo_router_protocol::worker::WorkerCapacity;
+    use dynamo_slot_tracker::host::BusyThresholdsHostExt;
+    use dynamo_slot_tracker::{BusyThresholds, FullRankCounts};
+    use dynamo_worker_selection::experimental::prefill_ranks::prefill_ranks;
+
+    const READY: WorkerWithDpRank = WorkerWithDpRank {
+        worker_id: 10,
+        dp_rank: 2,
+    };
+    const OVERLOADED: WorkerWithDpRank = WorkerWithDpRank {
+        worker_id: 20,
+        dp_rank: 2,
+    };
+
+    struct InspectCapacity(WorkerInputs);
+
+    impl WorkerPicker for InspectCapacity {
+        fn required_worker_inputs(&self) -> WorkerInputs {
+            self.0
+        }
+
+        fn pick(
+            &self,
+            _request: &WorkerSelectionRequest<'_>,
+            input: WorkerInputView<'_>,
+        ) -> Result<usize, WorkerSelectionPolicyError> {
+            assert_eq!(input.len(), 1);
+            assert_eq!(input.candidates()[0].worker(), READY);
+
+            let ranks = prefill_ranks(input);
+            if self.0.contains(WorkerInputs::PREFILL_RANKS) {
+                let ranks = ranks.expect("declared prefill rank inputs");
+                assert_eq!(ranks.len(), 2);
+                let ready = &ranks[&READY];
+                let overloaded = &ranks[&OVERLOADED];
+                assert!(overloaded.taints().contains("zone-a"));
+                assert_eq!(ready.load(), None);
+                assert_eq!(
+                    overloaded
+                        .load()
+                        .map(|(active, budget)| (active, budget.get())),
+                    self.0.contains(WorkerInputs::LOAD).then_some((840, 1024)),
+                );
+                let cache = self.0.contains(WorkerInputs::CACHE);
+                assert_eq!(ready.gpu_cached_tokens(), cache.then_some(0));
+                assert_eq!(overloaded.gpu_cached_tokens(), cache.then_some(32));
+            } else {
+                assert!(ranks.is_none());
+            }
+            Ok(0)
+        }
+    }
+
+    let unavailable = 30;
+    let disallowed = 40;
+    let wrong_zone = 50;
+    let zone_a = SimpleWorkerConfig {
+        data_parallel_start_rank: 2,
+        max_num_batched_tokens: Some(1024),
+        taints: HashSet::from(["zone-a".into()]),
+        ..Default::default()
+    };
+    let workers = HashMap::from([
+        (READY.worker_id, zone_a.clone()),
+        (OVERLOADED.worker_id, zone_a.clone()),
+        (unavailable, zone_a.clone()),
+        (disallowed, zone_a),
+        (wrong_zone, SimpleWorkerConfig::default()),
+    ]);
+    let mut request = base_request(128);
+    request.allowed_worker_ids = Some(HashSet::from([
+        READY.worker_id,
+        OVERLOADED.worker_id,
+        unavailable,
+        wrong_zone,
+    ]));
+    request
+        .routing_constraints
+        .required_taints
+        .insert("zone-a".into());
+    request.worker_loads.insert(
+        OVERLOADED,
+        WorkerLoadProjection {
+            active_prefill_tokens: 840,
+            ..Default::default()
+        },
+    );
+    request
+        .overlap
+        .tier_overlap_blocks
+        .device
+        .insert(OVERLOADED, 2);
+    request
+        .overlap
+        .tier_overlap_blocks
+        .host_pinned
+        .insert(OVERLOADED, 3);
+    let available = WorkerIdSet::from_iter([
+        READY.worker_id,
+        OVERLOADED.worker_id,
+        disallowed,
+        wrong_zone,
+    ]);
+    let overloaded = HashSet::from([OVERLOADED.worker_id]);
+    let mut full_ranks = FullRankCounts::default();
+    full_ranks.reset(BusyThresholds::default().with_prefill_busy_threshold(Some(800)));
+    full_ranks.record(
+        OVERLOADED,
+        WorkerCapacity::default(),
+        &request.worker_loads[&OVERLOADED],
+    );
+    let externally_overloaded = request.eligibility_with_overloaded(Some(&overloaded));
+    let projected_full = request.eligibility().with_full_worker_ranks(&full_ranks);
+
+    let ranks = WorkerInputs::PREFILL_RANKS;
+    let cache = WorkerInputs::CACHE;
+    let load = WorkerInputs::LOAD;
+    for inputs in [
+        cache | load,
+        ranks,
+        ranks | cache,
+        ranks | load,
+        ranks | cache | load,
+    ] {
+        let policy =
+            WorkerSelectionPolicy::new("test", Vec::new(), Box::new(InspectCapacity(inputs)));
+        for eligibility in [externally_overloaded, projected_full] {
+            let selected = policy
+                .select_worker(WorkerSelectionInput::configured(
+                    &workers,
+                    &request,
+                    eligibility.with_available_workers(Some(&available)),
+                    16,
+                ))
+                .unwrap();
+            assert_eq!(selected.worker, READY);
+        }
+    }
+}
+
+#[test]
+fn picker_no_capacity_maps_to_overload_but_failure_remains_policy_error() {
+    struct RejectingPicker(bool);
+
+    impl WorkerPicker for RejectingPicker {
+        fn pick(
+            &self,
+            _request: &WorkerSelectionRequest<'_>,
+            input: WorkerInputView<'_>,
+        ) -> Result<usize, WorkerSelectionPolicyError> {
+            assert_eq!(input.len(), 1);
+            if self.0 {
+                Err(WorkerSelectionPolicyError::NoCapacity)
+            } else {
+                Err(WorkerSelectionPolicyError::failed("policy failed"))
+            }
+        }
+    }
+
+    let workers = HashMap::from([(10, TaintedWorkerConfig::default())]);
+    let request = base_request(128);
+    let select = |no_capacity| {
+        WorkerSelectionPolicy::new("test", Vec::new(), Box::new(RejectingPicker(no_capacity)))
+            .select_worker(WorkerSelectionInput::configured(
+                &workers,
+                &request,
+                request.eligibility(),
+                16,
+            ))
+    };
+    assert!(matches!(
+        select(true),
+        Err(KvSchedulerError::AllEligibleWorkersOverloaded)
+    ));
+    assert!(matches!(
+        select(false),
+        Err(KvSchedulerError::WorkerSelectionPolicy(WorkerSelectionPolicyError::Failed(message)))
+            if message == "policy failed"
+    ));
+}
+
+#[test]
 fn components_read_fetchable_prefixes_only_when_declared() {
     use crate::kv_hints::KvTransferCandidates;
     use dynamo_kv_hashing::ExternalSequenceBlockHash;

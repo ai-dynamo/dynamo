@@ -9,6 +9,10 @@ pub enum WorkerSelectionPolicyError {
     #[error("worker selection policy failed: {0}")]
     Failed(String),
 
+    /// The policy has no usable candidate for this request at the current load.
+    #[error("no capacity in the worker selection policy")]
+    NoCapacity,
+
     #[error("scorer {scorer_index} produced a non-finite cost for candidate row {row}")]
     NonFiniteCost { scorer_index: usize, row: usize },
 

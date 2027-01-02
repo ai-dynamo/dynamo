@@ -435,6 +435,7 @@ pub struct WorkerCopyInput {
 #[derive(Clone, Copy)]
 pub struct WorkerInputView<'a> {
     rows: PickerRows<'a>,
+    pub(crate) prefill_ranks: Option<&'a crate::experimental::prefill_ranks::PrefillRanks<'a>>,
     cache: Option<WorkerCacheInputs<'a>>,
     load: Option<&'a [WorkerLoadInput]>,
     // Set only on the KV path, for a picker that declared RESIDENT_BLOCKS.
@@ -666,6 +667,7 @@ impl<'a> WorkerInputView<'a> {
             load,
             resident_blocks,
             decode_progress: None,
+            prefill_ranks: None,
         }
     }
 
@@ -688,6 +690,7 @@ impl<'a> WorkerInputView<'a> {
             load: None,
             resident_blocks: None,
             decode_progress: None,
+            prefill_ranks: None,
         }
     }
 

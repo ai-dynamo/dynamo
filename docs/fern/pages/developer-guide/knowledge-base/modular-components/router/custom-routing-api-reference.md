@@ -19,7 +19,7 @@ A plugin crate depends only on `dynamo-kv-router` and imports the module for its
 | `plugins::worker_selection` | `WorkerFilter`, `WorkerScorer`, `WorkerPicker`, `SoftmaxPicker`, `WorkerSelectionPolicy`, `WorkerSelectionRequest`, the picker's table, `WorkerSelectionPolicyContext`, `SelectionConfig`, factories, and the root `plugins` items. | Can change in a minor release, with deprecation notes. |
 | `plugins::request_classifier` | `RequestClassifier`, `ClassifyRequest`, `ClassifyEvent`, `RequestProgress`, registration types, and the root `plugins` items. | Same. |
 | `plugins` | What both kinds share: `RouterPluginRegistry`, `WorkerInputs`, `WorkerCandidates`, `WorkerCandidate`, `WorkerLoadInput`, `WorkerCacheInput`, `WorkerInfo`, `RequestInfo`, `SessionContext` and the identity types. | Same. |
-| `plugins::experimental` | One submodule per API: `resident_blocks`, `decode_progress` and `dispatch_gate`. Names move into a kind's module when ready. | None: an item can change or go in any release. |
+| `plugins::experimental` | One submodule per API: `resident_blocks`, `decode_progress`, `prefill_ranks` and `dispatch_gate`. Names move into a kind's module when ready. | None: an item can change or go in any release. |
 | `plugins::testing` | `SelectionCase`, `CaseWorker` and the registration helpers, for tests and benches only. | Same as the plugin API, except `SelectionCase::dispatch_head`, which follows the dispatch gate. |
 
 - A policy and a classifier read workers through the same rows, so a value added to an input group reaches both.
@@ -192,6 +192,30 @@ With the same declaration, call `input.partial_decode_progress(row)` to read the
 | `observed_age()` | `Duration` since the oldest valid observation. |
 
 Apply a freshness limit and account for unknown requests separately. The budget bounds only the observed requests. Both views return `None` when there are no valid observations, the row is invalid, the picker did not declare the input, or the host lacks support, as in the standalone EPP. Each call reads live, frontend-local state. Concurrent updates can change the results between calls to either accessor or `LOAD`.
+
+### Experimental Prefill Rank View
+
+A KV picker can declare `WorkerInputs::PREFILL_RANKS` and call
+`plugins::experimental::prefill_ranks::prefill_ranks(input)` to inspect ranks
+before overload filtering. The snapshot lasts for one selection call and retains
+the host's placement and availability constraints. The kernel calls the picker
+only when at least one candidate passes filtering. Use the scored candidate table
+to choose a row for dispatch.
+
+| Method | Value |
+|---|---|
+| `taints()` | The rank's worker registration taints. |
+| `load()` | The scheduler's projected active Prefill tokens for this selection and the engine's advertised token budget per step. The projection can lag actual engine load. Requires `LOAD` and returns `None` if either value is unavailable. |
+| `gpu_cached_tokens()` | Estimated GPU prefix-hit tokens from the request's overlap lookup. Requires `CACHE`. `None` means the picker did not declare it. `Some(0)` means the router has no GPU match, including when cache matching is skipped. |
+
+The overlap lookup can lag GPU cache changes, especially while the request is
+queued. The lookup applies any prompt-length limit. The router converts the
+lookup's full device blocks to tokens by multiplying by the block size and
+saturating at `usize::MAX`.
+
+Return `WorkerSelectionPolicyError::NoCapacity` when the policy has no usable
+capacity. KV selection classifies this as pool overload. The frontend reports it
+with `DYN_HTTP_OVERLOAD_STATUS_CODE`, which defaults to 529.
 
 ## Request Classifier
 
