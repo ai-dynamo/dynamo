@@ -5,7 +5,7 @@
 
 use std::{io, time::Duration};
 
-use crate::generate_format::{Inspected, PAYLOAD_KEY, inspect};
+use crate::generate_format::{Inspected, PAYLOAD_KEY, RESPONSE_KEY, inspect};
 use dynamo_backend_common::transport::{GrpcEndpoint, HttpEndpoint};
 use dynamo_backend_common::{
     DisaggregationMode, DynamoError, FirstTokenNotifier, GenerateContext, LLMEngineOutput,
@@ -418,6 +418,7 @@ impl NativeHttp {
     ) -> BoxStream<'static, Result<LLMEngineOutput, DynamoError>> {
         Box::pin(async_stream::stream! {
             let is_prefill = request.is_prefill;
+            let reports_kv_cache_hit = reports_kv_cache_hit(&request);
             let keep_prefill_output = request.keep_prefill_output;
             let mut prefill_handoff = request.prefill_handoff;
             let stopped_ctx = ctx.inner_arc();
@@ -524,6 +525,11 @@ impl NativeHttp {
                         return;
                     }
                 };
+                let kv_cache_hit = if terminal && reports_kv_cache_hit {
+                    native_kv_cache_hit(&output)
+                } else {
+                    None
+                };
                 if terminal {
                     output.disaggregated_params = prefill_handoff.take().map(Box::new);
                 }
@@ -540,6 +546,9 @@ impl NativeHttp {
                         output.engine_data = None;
                     }
                 }
+                if let Some((prompt_tokens, reused_tokens)) = kv_cache_hit {
+                    protocol::attach_kv_cache_hit(&mut output, prompt_tokens, reused_tokens);
+                }
                 if terminal {
                     abort_guard.request_id = None;
                 }
@@ -550,6 +559,35 @@ impl NativeHttp {
             }
         })
     }
+}
+
+/// Whether this request's terminal carries `engine_data.kv_cache_hit`.
+/// Disaggregated decode copies prefill's `cached_tokens`, and with `n > 1`
+/// SGLang first caches the prompt with a warm-up request, so each sample's
+/// `cached_tokens` includes that hit. Neither measures reuse.
+fn reports_kv_cache_hit(request: &NativeRequest) -> bool {
+    !request.is_decode
+        && request
+            .body
+            .pointer("/sampling_params/n")
+            .and_then(Value::as_u64)
+            .unwrap_or(1)
+            <= 1
+}
+
+/// The prompt and cached token counts of a terminal native response.
+fn native_kv_cache_hit(output: &LLMEngineOutput) -> Option<(u64, u64)> {
+    let meta = output
+        .engine_data
+        .as_ref()?
+        .get(RESPONSE_KEY)?
+        .get("meta_info")?;
+    let prompt_tokens = meta.get("prompt_tokens")?.as_u64()?;
+    let reused_tokens = meta
+        .get("cached_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some((prompt_tokens, reused_tokens))
 }
 
 /// An error frame's body, classified like a gRPC Generate error item.
@@ -1160,6 +1198,56 @@ mod tests {
         assert_eq!(terminal.completion_usage.unwrap().total_tokens, 3);
         assert!(stream.next().await.is_none());
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn terminal_reports_cache_hit_beside_the_native_response() {
+        let response = json!({"output_ids": [102], "meta_info": {
+            "finish_reason": {"type": "length"},
+            "prompt_tokens": 5, "completion_tokens": 1, "cached_tokens": 3,
+        }});
+        let hit = json!({"prompt_tokens": 5, "reused_tokens": 3});
+        // (is_prefill, is_decode, n, expected engine_data)
+        for (is_prefill, is_decode, n, expected) in [
+            (
+                false,
+                false,
+                1,
+                json!({"sglang_response": response, "kv_cache_hit": hit}),
+            ),
+            // Prefill's native response is dropped unless annotated; the
+            // report stays for the router.
+            (true, false, 1, json!({"kv_cache_hit": hit})),
+            // Decode's cached_tokens is prefill's.
+            (false, true, 1, json!({"sglang_response": response})),
+            // n > 1 warms the prompt cache before sampling.
+            (false, false, 2, json!({"sglang_response": response})),
+        ] {
+            let (port, server) = serve_once(format!("data: {response}\n\n"), "200 OK").await;
+            let ctx = GenerateContext::new(dynamo_backend_common::testing::mock_context(), None);
+            let outputs: Vec<_> = native_http(port)
+                .generate(
+                    NativeRequest {
+                        rid: "rid".to_string(),
+                        body: json!({"input_ids": [1], "sampling_params": {"n": n}}),
+                        is_prefill,
+                        is_decode,
+                        prefill_handoff: is_prefill.then(|| json!({"bootstrap_room": 1})),
+                        keep_prefill_output: false,
+                    },
+                    ctx,
+                    CancellationToken::new(),
+                )
+                .collect()
+                .await;
+            let terminal = outputs.into_iter().last().unwrap().unwrap();
+            assert_eq!(
+                terminal.engine_data,
+                Some(Box::new(expected)),
+                "prefill={is_prefill} decode={is_decode} n={n}"
+            );
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]
