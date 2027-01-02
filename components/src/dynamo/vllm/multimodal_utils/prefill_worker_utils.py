@@ -25,7 +25,7 @@ from dynamo.common.multimodal.image_loader import (
 )
 from dynamo.common.multimodal.media_descriptor import decoded_content_hash_key
 from dynamo.common.utils.time_section import time_and_log_code_section
-from dynamo.llm.exceptions import DynamoException
+from dynamo.llm.exceptions import DynamoException, RoutedEngineError
 from dynamo.runtime import Client
 
 from .encode_utils import get_embedding_hash
@@ -329,7 +329,7 @@ async def _fetch_from_encode_workers(
                     output = vLLMMultimodalRequest.model_validate_json(response.data())  # type: ignore[attr-defined]
                     if output.multimodal_inputs:
                         multimodal_groups.extend(output.multimodal_inputs)
-        except DynamoException:
+        except (DynamoException, RoutedEngineError):
             raise
         except (ValueError, TypeError) as error:
             raise RuntimeError(str(error)) from error

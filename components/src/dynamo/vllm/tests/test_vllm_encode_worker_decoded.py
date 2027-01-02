@@ -16,10 +16,11 @@ import torch
 from PIL import Image
 from vllm.multimodal.media.image import ImageMediaIO
 
+from dynamo._core import _raise_routed_http_error
 from dynamo.common.memory.multimodal_embedding_cache_manager import (
     MultimodalEmbeddingCacheManager,
 )
-from dynamo.llm.exceptions import InvalidArgument
+from dynamo.llm.exceptions import InvalidArgument, RoutedEngineError
 from dynamo.vllm.constants import EmbeddingTransferMode
 from dynamo.vllm.multimodal_handlers import encode_worker_handler
 from dynamo.vllm.multimodal_handlers.encode_worker_handler import (
@@ -667,3 +668,31 @@ async def test_prefill_preserves_typed_errors_and_converts_plain_stream_failures
         assert error.value is failure
     else:
         assert error.value.__cause__ is failure
+
+
+@pytest.mark.parametrize(
+    "status, expected_class", [(413, "PayloadTooLarge"), (415, "UnsupportedMedia")]
+)
+async def test_prefill_preserves_remote_client_media_errors(status, expected_class):
+    failures = []
+
+    async def stream():
+        try:
+            _raise_routed_http_error(
+                status, "private media detail", routed_engine=False
+            )
+        except RoutedEngineError as error:
+            failures.append(error)
+            raise
+        yield
+
+    client = MagicMock()
+    client.instance_ids.return_value = [1]
+    client.round_robin = AsyncMock(return_value=stream())
+    with pytest.raises(RoutedEngineError) as raised:
+        await prefill_worker_utils._fetch_from_encode_workers(
+            client, ["image-url"], "relay-media-test", MagicMock()
+        )
+
+    assert raised.value is failures[0]
+    assert json.loads(raised.value._dynamo_error)["class"] == expected_class

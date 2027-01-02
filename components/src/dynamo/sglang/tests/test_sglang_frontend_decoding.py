@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
@@ -144,7 +144,7 @@ async def test_encode_worker_rejects_decoded_images_without_frontend_decoding():
     handler._decoded_content_hash_warning_emitted = False
     handler._image_loader = None
 
-    with pytest.raises(ValueError, match="--frontend-decoding is not enabled"):
+    with pytest.raises(RuntimeError, match="--frontend-decoding is not enabled"):
         await handler._prepare_image_inputs(
             [{"Decoded": {"shape": [4, 4, 3], "dtype": "UINT8"}}]
         )

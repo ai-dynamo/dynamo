@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
@@ -984,7 +984,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
             if not isinstance(value, dict):
                 raise ValueError(f"Unsupported image data variant: {item}")
             if image_loader is None:
-                raise ValueError(
+                raise RuntimeError(
                     "Received frontend-decoded images but --frontend-decoding "
                     "is not enabled on the multimodal encode worker."
                 )

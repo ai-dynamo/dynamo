@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use dynamo_frontend_protocols::openai::chat_completions::{
@@ -658,8 +658,8 @@ pub(crate) fn python_exception_to_dynamo(py: Python<'_>, error: &PyErr) -> Dynam
     if let Some(error) = worker_unavailable_to_dynamo(py, error) {
         return error;
     }
-    // A `RoutedEngineError` a chat engine let escape keeps its backend's
-    // class and status. No worker endpoint can hold one.
+    // A `RoutedEngineError` keeps the original class and status, including
+    // classified client errors relayed by another worker.
     if let Some(error) = routed_engine_error_to_dynamo(py, error) {
         return error;
     }

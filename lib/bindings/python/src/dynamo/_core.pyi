@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
@@ -3569,7 +3569,8 @@ class RoutedEngineError(ValueError):
     Raised for every classified error except a validation error, which raises
     `InvalidArgument`. A chat engine that lets it escape answers with the
     backend's status, because the original error is restored. `Client` and
-    `KvRouter` streams raise a plain `ValueError` instead.
+    `KvRouter` streams also preserve classified client errors this way, while
+    transport and server errors remain plain `ValueError`s.
     """
 
     ...
