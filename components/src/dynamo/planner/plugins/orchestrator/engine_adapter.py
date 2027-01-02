@@ -88,6 +88,7 @@ from dynamo.planner.core.budget import (
     compute_tolerance,
     proportional_clamp_pair,
     proportional_clamp_single,
+    recover_below_floor_pair,
 )
 from dynamo.planner.core.state_machine import PlannerScalingState
 from dynamo.planner.core.types import (
@@ -2378,11 +2379,13 @@ class OrchestratorEngineAdapter:
                 max(base_d, decode_min_endpoint) if proposed_d else None,
             )
 
-        # Both roles proposed: joint proportional clamp (unchanged).
+        # Both roles proposed: joint proportional clamp with below-floor recovery.
         if proposed_p and proposed_d:
+            target_p = max(base_p, prefill_min_endpoint)
+            target_d = max(base_d, decode_min_endpoint)
             clamped_p, clamped_d = proportional_clamp_pair(
-                max(base_p, prefill_min_endpoint),
-                max(base_d, decode_min_endpoint),
+                target_p,
+                target_d,
                 p_gpu,
                 d_gpu,
                 min_gpus,
@@ -2390,7 +2393,20 @@ class OrchestratorEngineAdapter:
                 prefill_min_endpoint,
                 decode_min_endpoint,
             )
-            return clamped_p, clamped_d
+            tolerance = compute_tolerance([p_gpu, d_gpu]) if max_gpus >= 0 else 0
+            return recover_below_floor_pair(
+                target_p,
+                target_d,
+                clamped_p,
+                clamped_d,
+                p_gpu,
+                d_gpu,
+                min_gpus,
+                max_gpus,
+                prefill_min_endpoint,
+                decode_min_endpoint,
+                tolerance,
+            )
 
         if not proposed_p and not proposed_d:
             return None, None

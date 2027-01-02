@@ -820,3 +820,31 @@ def test_project_scale_to_partial_scale_down_does_not_mutate_unproposed_role():
     assert decision.num_prefill == 2
     # Decode was only a ready echo — must not be emitted / scaled down.
     assert decision.num_decode is None
+
+
+def test_apply_final_budget_recovers_below_floor_rounding_overshoot():
+    """Baseline-only disagg reconciliation must recover when proportional_clamp_pair
+    leaves a below-floor allocation stuck because rounding overshoots max_gpus."""
+    caps = WorkerCapabilities(
+        prefill=EngineCapabilities(num_gpu=2),
+        decode=EngineCapabilities(num_gpu=4),
+    )
+    adapter = _bare_adapter(
+        _mode_config(
+            "disagg",
+            enable_power_awareness=False,
+            min_gpu_budget=16,
+            max_gpu_budget=16,
+        ),
+        caps,
+    )
+    wc = WorkerCounts(
+        ready_num_prefill=1,
+        ready_num_decode=1,
+        expected_num_prefill=1,
+        expected_num_decode=1,
+    )
+    new_p, new_d = adapter._apply_final_budget(1, 1, wc)
+    assert new_p is not None and new_d is not None
+    assert new_p >= 1 and new_d >= 1
+    assert 12 <= new_p * 2 + new_d * 4 <= 16

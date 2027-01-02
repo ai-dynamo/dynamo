@@ -560,6 +560,49 @@ def test_load_budget_below_floor_uses_explicit_reconcile_from_current():
     ) == (2, 2, "gpu_budget_reconcile")
 
 
+def test_load_budget_below_floor_recovers_when_proportional_rounding_overshoots():
+    new_p, new_d, reason = _guard(
+        (1, 1),
+        (1, 1),
+        p_gpu=2,
+        d_gpu=4,
+        min_gpus=16,
+        max_gpus=16,
+        prefill_min_endpoint=1,
+        decode_min_endpoint=1,
+    )
+    assert reason == "gpu_budget_reconcile"
+    assert (new_p, new_d) == (2, 3)
+    assert bounds_for_total(new_p * 2 + new_d * 4, 16, 16, 4)[0]
+
+
+def test_load_budget_below_floor_recovery_handles_asymmetric_rounding_and_infeasible():
+    new_p, new_d, reason = _guard(
+        (1, 1),
+        (1, 1),
+        p_gpu=16,
+        d_gpu=1,
+        min_gpus=35,
+        max_gpus=35,
+        prefill_min_endpoint=1,
+        decode_min_endpoint=1,
+    )
+    assert reason == "gpu_budget_reconcile"
+    assert new_p >= 1 and new_d >= 1
+    assert bounds_for_total(new_p * 16 + new_d * 1, 35, 35, 16)[0]
+
+    assert _guard(
+        (1, 1),
+        (1, 1),
+        p_gpu=2,
+        d_gpu=4,
+        min_gpus=20,
+        max_gpus=10,
+        prefill_min_endpoint=1,
+        decode_min_endpoint=1,
+    ) == (1, 1, "gpu_budget_reconcile")
+
+
 # ---------------------------------------------------------------------------- #
 # proportional_clamp_single (agg)                                              #
 # ---------------------------------------------------------------------------- #

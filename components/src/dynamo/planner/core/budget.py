@@ -381,6 +381,73 @@ def guard_single_scaling_budget(
     return final, None
 
 
+def recover_below_floor_pair(
+    current_p: int,
+    current_d: int,
+    clamped_p: int,
+    clamped_d: int,
+    p_gpu: int,
+    d_gpu: int,
+    min_gpus: int,
+    max_gpus: int,
+    prefill_min_endpoint: int,
+    decode_min_endpoint: int,
+    tolerance: int,
+) -> tuple[int, int]:
+    """Recover a below-floor pair when proportional rounding overshoots max_gpus."""
+    current_total = current_p * p_gpu + current_d * d_gpu
+    clamped_total = clamped_p * p_gpu + clamped_d * d_gpu
+    clamped_in_band, _ = bounds_for_total(clamped_total, min_gpus, max_gpus, tolerance)
+    if clamped_in_band or max_gpus < 0 or current_total >= min_gpus - tolerance:
+        return clamped_p, clamped_d
+
+    # Proportional floor rounding can overshoot max_gpus even when a
+    # non-shrinking pair fits inside the band (e.g. (1, 1) with
+    # p_gpu=2, d_gpu=4, min=max=16 rounds to (3, 3)).
+    if current_total <= 0:
+        raw_p = max(prefill_min_endpoint, current_p, math.ceil(min_gpus / 2 / p_gpu))
+        raw_d = max(
+            decode_min_endpoint,
+            current_d,
+            math.ceil(max(0, min_gpus - raw_p * p_gpu) / d_gpu),
+        )
+    else:
+        scale = min_gpus / current_total
+        raw_p = max(prefill_min_endpoint, current_p, math.ceil(current_p * scale))
+        raw_d = max(decode_min_endpoint, current_d, math.ceil(current_d * scale))
+    new_p, new_d = fit_directional_budget_pair(
+        current_p,
+        current_d,
+        raw_p,
+        raw_d,
+        p_gpu,
+        d_gpu,
+        min_gpus,
+        max_gpus,
+        prefill_min_endpoint,
+        decode_min_endpoint,
+    )
+    fitted_in_band, _ = bounds_for_total(
+        new_p * p_gpu + new_d * d_gpu, min_gpus, max_gpus, tolerance
+    )
+    if not fitted_in_band:
+        max_p = max(current_p, (max_gpus - current_d * d_gpu) // p_gpu)
+        max_d = max(current_d, (max_gpus - current_p * p_gpu) // d_gpu)
+        new_p, new_d = fit_directional_budget_pair(
+            current_p,
+            current_d,
+            max_p,
+            max_d,
+            p_gpu,
+            d_gpu,
+            min_gpus,
+            max_gpus,
+            prefill_min_endpoint,
+            decode_min_endpoint,
+        )
+    return new_p, new_d
+
+
 def guard_disagg_scaling_budget(
     current_p: int,
     current_d: int,
@@ -441,6 +508,19 @@ def guard_disagg_scaling_budget(
             max_gpus,
             prefill_min_endpoint,
             decode_min_endpoint,
+        )
+        new_p, new_d = recover_below_floor_pair(
+            current_p,
+            current_d,
+            new_p,
+            new_d,
+            p_gpu,
+            d_gpu,
+            min_gpus,
+            max_gpus,
+            prefill_min_endpoint,
+            decode_min_endpoint,
+            tolerance,
         )
         return new_p, new_d, "gpu_budget_reconcile"
 
