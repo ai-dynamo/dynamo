@@ -122,6 +122,7 @@ ENGINE_REQUEST_WAITING_LIMIT_ENV = "DYN_BACKEND_ADMISSION_ENGINE_REQUEST_WAITING
 FORMER_ENGINE_WAIT_LIMIT_ENV = "DYN_BACKEND_ADMISSION_ENGINE_WAIT_LIMIT"
 REQUEST_QUEUE_LIMIT_ENV = "DYN_BACKEND_ADMISSION_REQUEST_QUEUE_LIMIT"
 LEGACY_REQUEST_QUEUE_LIMIT_ENV = "DYN_DYNAMO_REQUEST_QUEUE_LIMIT"
+REQUEST_QUEUE_TIMEOUT_ENV = "DYN_BACKEND_ADMISSION_REQUEST_QUEUE_TIMEOUT_MS"
 ADMISSION_SETTINGS = (
     ENGINE_REQUEST_LIMIT_ENV,
     LEGACY_ENGINE_REQUEST_LIMIT_ENV,
@@ -129,6 +130,7 @@ ADMISSION_SETTINGS = (
     FORMER_ENGINE_WAIT_LIMIT_ENV,
     REQUEST_QUEUE_LIMIT_ENV,
     LEGACY_REQUEST_QUEUE_LIMIT_ENV,
+    REQUEST_QUEUE_TIMEOUT_ENV,
 )
 
 # How long a poll may wait for the gate to reach an expected state.
@@ -150,6 +152,7 @@ REQUEST_RECEIVE_TOTAL = f"{PREFIX}_request_receive_total"
 REQUEST_ADMIT_TOTAL = f"{PREFIX}_request_admit_total"
 REJECTION_TOTAL = f"{PREFIX}_rejection_total"
 CANCELLATION_TOTAL = f"{PREFIX}_cancellation_total"
+REQUEST_QUEUE_TIMEOUT_TOTAL = f"{PREFIX}_request_queue_timeout_total"
 
 # The whole family, by type: no limit gauges.
 FAMILIES = {
@@ -160,6 +163,7 @@ FAMILIES = {
     REQUEST_ADMIT_TOTAL: "counter",
     REJECTION_TOTAL: "counter",
     CANCELLATION_TOTAL: "counter",
+    REQUEST_QUEUE_TIMEOUT_TOTAL: "counter",
 }
 GAUGES = (ENGINE_REQUEST_COUNT, ENGINE_REQUEST_WAITING_COUNT, REQUEST_QUEUE_COUNT)
 
@@ -178,6 +182,7 @@ COUNTERS = {
     "queue": (REQUEST_ADMIT_TOTAL, {"source": "queue"}),
     "rejected": (REJECTION_TOTAL, {}),
     "cancelled": (CANCELLATION_TOTAL, {}),
+    "timed_out": (REQUEST_QUEUE_TIMEOUT_TOTAL, {}),
 }
 
 # The mocker's own per-rank engine occupancy (it simulates vLLM by default).
@@ -344,7 +349,7 @@ class Gate:
     async def take_baseline(self) -> None:
         """Anchor counter deltas after readiness has done its own traffic.
 
-        Also checks the shape of the family: exactly its seven metrics, no limit
+        Also checks the shape of the family: exactly its eight metrics, no limit
         gauge among them, one series per served rank and `unspecified` in each
         — no aggregate series — and every counter series present before its
         first event, with no label on rejections beyond `dp_rank` and, as every
@@ -353,7 +358,7 @@ class Gate:
         families = await self.families()
         assert (
             families == FAMILIES
-        ), f"the gate must expose exactly its seven metric families, got {families}"
+        ), f"the gate must expose exactly its {len(FAMILIES)} metric families, got {families}"
 
         self._baseline = await self.sample()
         expected_ranks = set(self.ranks)
@@ -435,10 +440,11 @@ class Gate:
                 + deltas["queue"]
                 + deltas["rejected"]
                 + deltas["cancelled"]
+                + deltas["timed_out"]
             )
             assert (
                 deltas["received"] == outcomes
-            ), f"dp_rank={rank}: receive != admit + rejection + cancellation: {deltas}"
+            ), f"dp_rank={rank}: receive != admit + rejection + cancellation + timeout: {deltas}"
 
     async def await_occupancy(
         self,

@@ -347,6 +347,7 @@ Sum across all `dp_rank` values for worker totals.
 | `dynamo_backend_admission_request_receive_total` | counter | — | All requests received by the gate, counted once regardless of outcome. | Experimental |
 | `dynamo_backend_admission_request_admit_total` | counter | `source` | Requests passed into the engine. `source="direct"` means admitted without queueing; `source="queue"` means admitted after queueing. | Experimental |
 | `dynamo_backend_admission_rejection_total` | counter | — | Requests the gate could neither admit nor queue. | Experimental |
+| `dynamo_backend_admission_request_queue_timeout_total` | counter | — | Requests rejected after waiting in a gate queue for the configured timeout (`DYN_BACKEND_ADMISSION_REQUEST_QUEUE_TIMEOUT_MS`). Separate from `dynamo_backend_admission_rejection_total`. | Experimental |
 | `dynamo_backend_admission_cancellation_total` | counter | — | Requests cancelled before engine admission. | Experimental |
 
 ### KV Event Publishing
