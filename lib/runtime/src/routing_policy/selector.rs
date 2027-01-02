@@ -13,9 +13,25 @@ use crate::{component::DeviceType, pipeline::RouterMode};
 
 /// Picks one instance for a `PushRouter` routing mode.
 ///
-/// `PushRouter` calls [`select_instance`](Self::select_instance) inside its admission lock
+/// `PushRouter` calls [`try_select_instance`](Self::try_select_instance) inside its admission lock
 /// when [`reads_active_requests`](Self::reads_active_requests) is true, so it must not block.
 pub trait InstanceSelector: Send + Sync {
+    /// A named policy can use a built-in mode's dispatch slot. Report the
+    /// policy that actually selects the worker in routing diagnostics.
+    fn policy_name(&self) -> Option<&str> {
+        None
+    }
+
+    /// Preserve plugin failures separately from an empty candidate set.
+    fn try_select_instance(
+        &self,
+        instance_ids: &[u64],
+        active_requests: &dyn Fn(u64) -> u64,
+        device_type: &dyn Fn(u64) -> Option<DeviceType>,
+    ) -> anyhow::Result<Option<u64>> {
+        Ok(self.select_instance(instance_ids, active_requests, device_type, false))
+    }
+
     /// Whether selection reads in-flight request counts. `PushRouter` then tracks them and
     /// reserves the chosen instance.
     fn reads_active_requests(&self) -> bool;

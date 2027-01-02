@@ -200,26 +200,26 @@ worker_selection:
     type: disagg-filter-score-pick
     parameters:
       min_device_overlap_blocks: 0
-  encode:
-    type: simple-filter-score-pick
-    parameters:
-      min_device_overlap_blocks: 0
+  encode: least-loaded
 ```
 
 Each role names a policy type and the parameters that type validates. Raise
-`min_device_overlap_blocks` on one role to require cache affinity for that pool only. A role may be
+`min_device_overlap_blocks` on a filter-score-pick role to require cache affinity for that pool only. A role may be
 a bare type name when the type accepts an empty `parameters` mapping, as `simple-stacked-score-pick`
 does.
 
 - `type` selects a registered provider; `parameters` is the mapping it validates.
 - `worker_selection.aggregated`, `worker_selection.prefill`, `worker_selection.decode`, and `worker_selection.encode` select separate policies for their matching worker pools.
-- `worker_selection.encode` applies only to surface-carrying encode worker sets that construct the standard KV chooser. The surface-less multimodal encoder hop uses `EncoderRouter` and round-robin selection instead.
+- The Rust frontend sends all media in one request to a single dedicated encoder. Use a picker without KV state, filters, scorers or nonempty hints. Omit `encode` or use `default` to keep round-robin.
+- Encode workers with a public model endpoint use the standard KV chooser in KV mode.
 - `--router-prefill-policy` and `--router-decode-policy` override the matching YAML selections with a policy type run on default parameters.
 - `DYN_ROUTER_PREFILL_POLICY` and `DYN_ROUTER_DECODE_POLICY` provide stage-specific environment overrides.
-- `DYN_ROUTER_WORKER_SELECTION_POLICY` overrides every worker-type YAML selection.
+- `DYN_ROUTER_WORKER_SELECTION_POLICY` overrides YAML selections for KV choosers. The dedicated encoder reads its own `worker_selection.encode` entry.
 - The override value `default` selects Dynamo's built-in policy.
 
-Unknown policy types, duplicate registrations, and invalid parameters stop startup.
+Duplicate registrations stop startup. The frontend validates the selected KV policy types and
+parameters at startup. Discovery checks dedicated encoder compatibility before activating the
+worker set, including any entry masked by a global KV override.
 
 The `min_device_overlap_blocks` parameter is a hard filter. A value of `0` keeps cold workers for a smoke test. If every worker is below a positive threshold, Dynamo returns HTTP 503.
 

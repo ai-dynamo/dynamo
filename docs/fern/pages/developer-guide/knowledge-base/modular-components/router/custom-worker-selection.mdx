@@ -427,6 +427,8 @@ HttpFrontend::default()
     .await?;
 ```
 
+For a dedicated multimodal encoder, select a linked picker under `worker_selection.encode` or supply a factory with `RouterPlugins::with_dedicated_encoder(name, factory)`. The picker receives eligible worker IDs and can request active counts and device types. Leave filters, scorers, KV inputs and hints off this hop. Setting only `with_worker_selection` leaves the dedicated encoder on its default round-robin rotation. See [Dedicated encoder selection](../../../../reference/components/frontend-configuration.mdx#dedicated-encoder-selection).
+
 ![Your policy crate registers its plugins with catalog::register, and the router policy YAML names them. Both feed the RouterPluginRegistry, which resolve_plugins turns into a RouterPlugins bundle. The HTTP frontend and the Python KvRouter both pass the bundle to shared router construction, which builds one worker selector per router.](../../../../../assets/img/router-plugin-registration.svg)
 
 ## API Reference

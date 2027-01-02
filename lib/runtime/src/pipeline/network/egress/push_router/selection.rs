@@ -16,7 +16,8 @@ use crate::{
 };
 
 /// One instance picked by an [`InstanceSelector`], booked when the selector reads load.
-pub(super) struct SelectedInstance {
+pub(super) struct SelectedInstance<'a> {
+    pub(super) policy_name: Option<&'a str>,
     pub(super) instance_id: u64,
     pub(super) candidate_count: usize,
     pub(super) load: Option<u64>,
@@ -75,17 +76,19 @@ where
         &self,
         mode: RouterMode,
         request: Option<&T>,
-    ) -> anyhow::Result<SelectedInstance> {
+    ) -> anyhow::Result<SelectedInstance<'_>> {
         let selector = self.selector(mode)?;
         let routing_instances = self.client.routing_instances();
         let candidates = routing_instances.free_ids();
         if candidates.is_empty() {
             return Err(self.empty_free_pool_error(&routing_instances));
         }
+        let policy_name = selector.policy_name();
         let cache_holder =
             request.and_then(|request| self.full_cache_holder(mode, request, candidates));
         if let Some(instance_id) = cache_holder {
             return Ok(SelectedInstance {
+                policy_name,
                 instance_id,
                 candidate_count: candidates.len(),
                 load: self
@@ -98,9 +101,10 @@ where
         let device_type = self.device_type_lookup();
         if !selector.reads_active_requests() {
             let instance_id = selector
-                .select_instance(candidates, &|_| 0, &device_type, false)
+                .try_select_instance(candidates, &|_| 0, &device_type)?
                 .ok_or_else(|| self.empty_free_pool_error(&routing_instances))?;
             return Ok(SelectedInstance {
+                policy_name,
                 instance_id,
                 candidate_count: candidates.len(),
                 load: None,
@@ -110,10 +114,11 @@ where
         let state = self.occupancy_state()?;
         let selection = state.select_and_reserve_with(candidates, |active_requests| {
             selector
-                .select_instance(candidates, active_requests, &device_type, false)
+                .try_select_instance(candidates, active_requests, &device_type)?
                 .ok_or_else(|| self.empty_free_pool_error(&routing_instances))
         })?;
         Ok(SelectedInstance {
+            policy_name,
             instance_id: selection.worker_id(),
             candidate_count: selection.candidate_count(),
             load: Some(selection.load()),
