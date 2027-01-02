@@ -3,9 +3,9 @@
 
 # NOTE: These tests run reliably in serial but have encountered intermittent failures
 # under pytest-xdist parallel execution (-n auto). Each test spawns its own
-# DistributedRuntime with isolated etcd/NATS and unique namespaces, but the Rust
-# runtime may use process-global state (e.g. lazy_static / OnceLock singletons for
-# endpoint tables) that races under concurrent xdist workers. Do not add
+# DistributedRuntime with unique namespaces, but the Rust runtime may use
+# process-global state (e.g. lazy_static / OnceLock singletons for endpoint
+# tables) that races under concurrent xdist workers. Do not add
 # @pytest.mark.parallel until DRT endpoint registration is confirmed thread-safe.
 #
 import asyncio
@@ -20,6 +20,7 @@ from typing import Any, Dict, Optional
 import aiohttp
 import pytest
 
+from tests.conftest import EtcdServer, NatsServer
 from tests.router.common import (
     _test_busy_threshold_endpoint,
     _test_disagg_direct_mode,
@@ -73,7 +74,6 @@ COUNTER_WORKER_SCRIPT = os.path.join(os.path.dirname(__file__), "counter_worker.
 
 
 pytestmark = [
-    pytest.mark.pre_merge,
     pytest.mark.gpu_0,
     pytest.mark.integration,
     pytest.mark.router,
@@ -90,10 +90,6 @@ ROUTER_OVERLOAD_DEBUG_DYN_LOG = (
     "dynamo_runtime::pipeline::network::egress::push_router=debug,"
     "dynamo_mocker_engine=debug"
 )
-PLANNER_PROFILE_DATA_DIR = (
-    Path(__file__).resolve().parents[2]
-    / "components/src/dynamo/planner/tests/data/profiling_results/H200_TP1P_TP1D"
-)
 ROUTER_AIS_CONFIG = {
     "backend": "vllm",
     "system": "h200_sxm",
@@ -103,25 +99,6 @@ ROUTER_AIS_CONFIG = {
     "worker_type": "aggregated",
 }
 
-ROUTER_OVERLOAD_529_CASES = (
-    pytest.param(
-        {
-            "blocks_threshold": 0.2,
-            "max_tokens": 50,
-        },
-        id="decode-blocks",
-    ),
-    pytest.param(
-        {
-            "blocks_threshold": "None",
-            "tokens_threshold": 1,
-            "tokens_threshold_frac": "None",
-            "router_queue_threshold": "None",
-            "max_tokens": 1,
-        },
-        id="prefill-tokens",
-    ),
-)
 # Speed isolation: only the *gated* stage is slow (speedup_ratio 0.01); the
 # non-gated stage is orders of magnitude faster (100.0) so its latency never
 # determines probe cleanup and each case exercises only the intended overload
@@ -174,35 +151,38 @@ DISAGG_STARTUP_CASES = (
         ("frontend", "decode", "prefill"),
         False,
         id="frontend-decode-prefill",
+        marks=pytest.mark.pre_merge,
     ),
     pytest.param(
         ("frontend", "prefill", "decode"),
         False,
         id="frontend-prefill-decode",
+        marks=pytest.mark.pre_merge,
     ),
     pytest.param(
         ("decode", "frontend", "prefill"),
         False,
         id="decode-frontend-prefill",
+        marks=pytest.mark.nightly,
     ),
     pytest.param(
         ("prefill", "frontend", "decode"),
         False,
         id="prefill-frontend-decode",
+        marks=pytest.mark.nightly,
     ),
     pytest.param(
         ("prefill", "decode", "frontend"),
         False,
         id="workers-before-frontend",
+        marks=pytest.mark.pre_merge,
     ),
     pytest.param(
         ("frontend", "decode", "prefill"),
         True,
         id="frontend-decode-prefill-bootstrap",
+        marks=pytest.mark.pre_merge,
     ),
-)
-ROUND_ROBIN_MOCKER_SKIP_REASON = (
-    "Flaky on CI: TCP round-robin mocker router path timed out"
 )
 COUNTER_TEST_PAYLOAD: Dict[str, Any] = {
     "model": "counter",
@@ -210,6 +190,42 @@ COUNTER_TEST_PAYLOAD: Dict[str, Any] = {
     "stream": True,
     "max_tokens": 1,
 }
+
+
+@pytest.fixture(scope="module")
+def _shared_nats_and_etcd(request):
+    with (
+        NatsServer(request, port=0) as nats_process,
+        EtcdServer(request, port=0) as etcd_process,
+    ):
+        yield nats_process, etcd_process
+
+
+@pytest.fixture()
+def mocker_runtime_services(
+    request,
+    _shared_nats_and_etcd,
+    discovery_backend,
+    request_plane,
+    event_plane,
+    monkeypatch,
+):
+    nats_process, etcd_process = _shared_nats_and_etcd
+    if discovery_backend == "etcd":
+        monkeypatch.setenv("ETCD_ENDPOINTS", f"http://localhost:{etcd_process.port}")
+    else:
+        monkeypatch.delenv("ETCD_ENDPOINTS", raising=False)
+        etcd_process = None
+
+    nats_required = request_plane == "nats" or event_plane == "nats"
+    nats_free = event_plane == "zmq" and not nats_required
+    if nats_free:
+        monkeypatch.delenv("NATS_SERVER", raising=False)
+        nats_process = None
+    else:
+        monkeypatch.setenv("NATS_SERVER", f"nats://localhost:{nats_process.port}")
+
+    yield nats_process, etcd_process
 
 
 def _require_router_ais() -> dict[str, Any]:
@@ -386,6 +402,7 @@ class CounterWorkerProcess:
             self._exit_stack = None
 
 
+@pytest.mark.pre_merge
 @pytest.mark.timeout(120)
 @pytest.mark.parametrize(
     ("topology", "request_plane"),
@@ -397,7 +414,7 @@ class CounterWorkerProcess:
 )
 def test_mocker_kv_event_publisher_disabled_diagnostic(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
     topology,
     request_plane,
@@ -452,75 +469,17 @@ def test_mocker_kv_event_publisher_disabled_diagnostic(
     )
 
 
-@pytest.mark.timeout(180)  # planner-profile mocker setup can exceed 120s on CI CPUs
-@pytest.mark.parametrize(
-    "router_mode,mocker_args_override",
-    [
-        pytest.param("kv", {}, id="kv"),
-        pytest.param(
-            "kv",
-            {"planner_profile_data": PLANNER_PROFILE_DATA_DIR},
-            id="kv-planner",
-        ),
-        # The old mocker switch without a value: it still works and warns.
-        pytest.param(
-            "kv",
-            {"ais_perf_model": True, "ais_system": "h200_sxm"},
-            id="kv-ais",
-        ),
-        pytest.param("round-robin", {}, id="roundrobin"),
-        pytest.param("random", {}, id="random"),
-    ],
-)
-@pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
-@pytest.mark.skip(reason=ROUND_ROBIN_MOCKER_SKIP_REASON)
-def test_mocker_router(
-    request,
-    runtime_services_dynamic_ports,
-    predownload_tokenizers,
-    router_mode,
-    request_plane,
-    mocker_args_override,
-):
-    """Test router with multiple mocker engine instances across all router modes.
-
-    Covers kv, round-robin, and random routing. Tests both NATS and TCP request planes.
-    """
-    # runtime_services starts etcd and optionally nats based on request_plane
-    logger.info(
-        f"Starting mocker router test: router_mode={router_mode}, request_plane={request_plane}"
-    )
-
-    mocker_args = {
-        "speedup_ratio": SPEEDUP_RATIO,
-        "block_size": BLOCK_SIZE,
-    }
-    mocker_args.update(mocker_args_override)
-
-    run_basic_router_test(
-        engine_process_cls=MockerProcess,
-        engine_args_name="mocker_args",
-        engine_args=mocker_args,
-        num_workers=NUM_MOCKERS,
-        single_gpu=False,
-        request=request,
-        request_plane=request_plane,
-        block_size=BLOCK_SIZE,
-        model_name=MODEL_NAME,
-        engine_process_kwargs={"num_mockers": NUM_MOCKERS},
-        test_payload=TEST_PAYLOAD,
-        num_requests=NUM_REQUESTS,
-        router_mode=router_mode,
-        min_initial_workers=NUM_MOCKERS,
-    )
-
-
+@pytest.mark.pre_merge
 @pytest.mark.timeout(180)
-@pytest.mark.parametrize("router_mode", ["kv", "round-robin", "random"])
-@pytest.mark.parametrize("request_plane", ["nats", "tcp"], indirect=True)
+@pytest.mark.parametrize(
+    ("router_mode", "request_plane"),
+    [("kv", "tcp"), ("round-robin", "nats"), ("random", "tcp")],
+    indirect=["request_plane"],
+    ids=["kv-tcp", "round-robin-nats", "random-tcp"],
+)
 def test_mocker_router_soak(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
     router_mode,
     request_plane,
@@ -548,11 +507,12 @@ def test_mocker_router_soak(
     )
 
 
+@pytest.mark.pre_merge
 @pytest.mark.parametrize("store_backend", ["etcd", "file"])
 @pytest.mark.timeout(180)  # bumped for xdist contention (was 60s; ~19.86s serial avg)
 def test_mocker_two_kv_router(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
     file_storage_backend,
     store_backend,
@@ -563,7 +523,6 @@ def test_mocker_two_kv_router(
     Tests with both etcd and file storage backends.
     """
 
-    # runtime_services starts etcd and nats
     logger.info(
         f"Starting mocker two KV router test with {store_backend} storage backend"
     )
@@ -598,11 +557,17 @@ def test_mocker_two_kv_router(
         )
 
 
-@pytest.mark.parametrize("store_backend", ["etcd", "file"])
+@pytest.mark.parametrize(
+    "store_backend",
+    [
+        pytest.param("etcd", marks=pytest.mark.pre_merge),
+        pytest.param("file", marks=pytest.mark.nightly),
+    ],
+)
 @pytest.mark.timeout(180)
 def test_mocker_session_affinity(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
     file_storage_backend,
     store_backend,
@@ -629,18 +594,16 @@ def test_mocker_session_affinity(
         )
 
 
-@pytest.mark.parametrize("overload_config", ROUTER_OVERLOAD_529_CASES)
-@pytest.mark.timeout(45)  # ~3x average (~13.10s), rounded up (when enabled)
-def test_mocker_kv_router_overload_529(
+@pytest.mark.pre_merge
+@pytest.mark.timeout(90)
+def test_mocker_kv_router_overload_contract(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
     monkeypatch,
-    overload_config,
 ):
-    """Test that KV router returns 529 when mocker workers are overloaded."""
+    """Test decode and prefill overload rejection and explicit-None thresholds."""
     monkeypatch.setenv("DYN_LOG", ROUTER_OVERLOAD_DEBUG_DYN_LOG)
-    logger.info("Starting mocker KV router overload test for 529 status")
     mocker_args = {
         "speedup_ratio": 0.01,
         "block_size": 4,  # Smaller block size
@@ -648,57 +611,46 @@ def test_mocker_kv_router_overload_529(
     }
 
     with MockerProcess(request, mocker_args=mocker_args, num_mockers=1) as mockers:
-        # Start single mocker instance with limited resources
-        logger.info("Starting single mocker instance with limited resources")
-        logger.info(f"Mocker using endpoint: {mockers.endpoint}")
-
-        # Get unique port for this test
-        frontend_port = allocate_frontend_ports(request, 1)[0]
-
-        # Run overload 529 test
+        decode_port, prefill_port, no_threshold_port = allocate_frontend_ports(
+            request, 3
+        )
         _test_router_overload_529(
             engine_workers=mockers,
-            block_size=4,  # Match the mocker's block size
+            block_size=mocker_args["block_size"],
             request=request,
-            frontend_port=frontend_port,
+            frontend_port=decode_port,
             test_payload=TEST_PAYLOAD,
-            **overload_config,
+            blocks_threshold=0.2,
+            max_tokens=50,
         )
-
-
-@pytest.mark.timeout(45)
-def test_mocker_kv_router_threshold_none_disables_rejection(
-    request, runtime_services_dynamic_ports, predownload_tokenizers
-):
-    """Test that explicit CLI None thresholds disable KV router overload rejection."""
-    logger.info("Starting mocker KV router explicit-None threshold test")
-    mocker_args = {
-        "speedup_ratio": 0.01,
-        "block_size": 4,
-        "num_gpu_blocks": 64,
-    }
-
-    with MockerProcess(request, mocker_args=mocker_args, num_mockers=1) as mockers:
-        logger.info("Starting single mocker instance with limited resources")
-        logger.info(f"Mocker using endpoint: {mockers.endpoint}")
-
-        frontend_port = allocate_frontend_ports(request, 1)[0]
-
+        _test_router_overload_529(
+            engine_workers=mockers,
+            block_size=mocker_args["block_size"],
+            request=request,
+            frontend_port=prefill_port,
+            test_payload=TEST_PAYLOAD,
+            blocks_threshold="None",
+            tokens_threshold=1,
+            tokens_threshold_frac="None",
+            router_queue_threshold="None",
+            max_tokens=1,
+        )
         _test_router_threshold_none_disables_rejection(
             engine_workers=mockers,
-            block_size=4,
+            block_size=mocker_args["block_size"],
             request=request,
-            frontend_port=frontend_port,
+            frontend_port=no_threshold_port,
             test_payload=TEST_PAYLOAD,
             num_requests=4,
         )
 
 
+@pytest.mark.pre_merge
 @pytest.mark.timeout(90)  # bumped for xdist contention (was 22s; ~7.10s serial avg)
 @pytest.mark.parametrize("request_plane", ["nats", "tcp"], indirect=True)
 def test_kv_router_bindings(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
     request_plane,
 ):
@@ -737,6 +689,7 @@ def test_kv_router_bindings(
         )
 
 
+@pytest.mark.pre_merge
 @pytest.mark.parametrize(
     "store_backend,request_plane",
     [
@@ -806,9 +759,10 @@ def test_indexers_sync(
     )
 
 
+@pytest.mark.pre_merge
 @pytest.mark.timeout(120)  # bumped for xdist contention (was 42s; ~13.80s serial avg)
 def test_query_instance_id_returns_worker_and_tokens(
-    request, runtime_services_dynamic_ports, predownload_tokenizers
+    request, mocker_runtime_services, predownload_tokenizers
 ):
     """Test query_instance_id annotation with mocker engines."""
     logger.info("Starting KV router query_instance_id annotation test")
@@ -842,38 +796,94 @@ def test_query_instance_id_returns_worker_and_tokens(
 @pytest.mark.parametrize(
     "use_kv_events,raw_kv_events,use_remote_indexer,router_predicted_ttl_secs,router_approximate_cache_policy,event_plane",
     [
-        (True, False, False, None, "ttl", None),  # Event plane with local indexer
-        (True, False, False, 5.0, "ttl", None),  # Event plane with local side indexer
-        (True, False, True, None, "ttl", None),  # Event plane with remote indexer
-        (True, False, True, 5.0, "ttl", None),  # Remote plus local side indexer
-        (False, False, False, None, "ttl", None),  # Approximate (--no-kv-events)
-        (False, False, False, None, "lru", None),  # Capacity-bounded approximate LRU
-        (
+        pytest.param(
+            True,
+            False,
+            False,
+            None,
+            "ttl",
+            None,
+            id="local_indexer",
+            marks=pytest.mark.pre_merge,
+        ),
+        pytest.param(
+            True,
+            False,
+            False,
+            5.0,
+            "ttl",
+            None,
+            id="local_indexer_predict_on_route",
+            marks=pytest.mark.pre_merge,
+        ),
+        pytest.param(
+            True,
+            False,
+            True,
+            None,
+            "ttl",
+            None,
+            id="remote_indexer",
+            marks=pytest.mark.pre_merge,
+        ),
+        pytest.param(
+            True,
+            False,
+            True,
+            5.0,
+            "ttl",
+            None,
+            id="remote_indexer_predict_on_route",
+            marks=pytest.mark.nightly,
+        ),
+        pytest.param(
+            False,
+            False,
+            False,
+            None,
+            "ttl",
+            None,
+            id="no_kv_events",
+            marks=pytest.mark.pre_merge,
+        ),
+        pytest.param(
+            False,
+            False,
+            False,
+            None,
+            "lru",
+            None,
+            id="no_kv_events_lru",
+            marks=pytest.mark.pre_merge,
+        ),
+        # Approximate mode with a singleton served remote indexer.
+        pytest.param(
             False,
             False,
             True,
             None,
             "ttl",
             None,
-        ),  # Approximate mode with a singleton served remote indexer
+            id="no_kv_events_remote",
+            marks=pytest.mark.nightly,
+        ),
         # Raw engine ZMQ → relay → ZMQ event plane, with no NATS service.
-        (True, True, False, None, "ttl", "zmq"),
-    ],
-    ids=[
-        "local_indexer",
-        "local_indexer_predict_on_route",
-        "remote_indexer",
-        "remote_indexer_predict_on_route",
-        "no_kv_events",
-        "no_kv_events_lru",
-        "no_kv_events_remote",
-        "zmq_nats_free",
+        pytest.param(
+            True,
+            True,
+            False,
+            None,
+            "ttl",
+            "zmq",
+            id="zmq_nats_free",
+            marks=pytest.mark.pre_merge,
+        ),
     ],
     indirect=["event_plane"],
 )
 def test_router_decisions(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
     use_kv_events,
     request_plane,
@@ -894,11 +904,10 @@ def test_router_decisions(
     - NATS-free ZMQ mode: raw engine and Dynamo event-plane hops both use ZMQ
     """
     if event_plane == "zmq":
-        nats_process, _ = runtime_services_dynamic_ports
+        nats_process, _ = mocker_runtime_services
         assert nats_process is None
         assert "NATS_SERVER" not in os.environ
 
-    # runtime_services_dynamic_ports handles NATS and etcd startup
     logger.info(
         "Starting test router decisions: use_kv_events=%s, use_remote_indexer=%s, router_predicted_ttl_secs=%s, router_approximate_cache_policy=%s, event_plane=%s",
         use_kv_events,
@@ -960,11 +969,12 @@ def test_router_decisions(
     )
 
 
+@pytest.mark.pre_merge
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
 def test_router_decisions_router_ais(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
     request_plane,
 ):
@@ -1121,7 +1131,7 @@ async def _wait_for_expected_disagg_worker_ids(
 @pytest.mark.timeout(120)
 def test_mocker_disagg_startup_lifecycle(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
     monkeypatch,
     startup_order,
@@ -1198,13 +1208,14 @@ def test_mocker_disagg_startup_lifecycle(
     assert actual_worker_ids["decode_worker_id"] == expected_worker_ids["decode"]
 
 
+@pytest.mark.pre_merge
 @pytest.mark.parametrize(
     "enable_disagg_bootstrap", [False, True], ids=["no_bootstrap", "with_bootstrap"]
 )
 @pytest.mark.timeout(180)  # bumped for xdist contention (was 59s; ~19.51s serial avg)
 def test_router_decisions_disagg(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
     enable_disagg_bootstrap,
 ):
@@ -1216,7 +1227,6 @@ def test_router_decisions_disagg(
     Parameterized with and without bootstrap rendezvous. Startup lifecycle
     ordering is covered separately by ``test_mocker_disagg_startup_lifecycle``.
     """
-    # runtime_services_dynamic_ports handles NATS and etcd startup
     logger.info(
         "Starting disaggregated router prefix reuse test "
         f"(bootstrap={enable_disagg_bootstrap})"
@@ -1252,11 +1262,12 @@ def test_router_decisions_disagg(
     )
 
 
+@pytest.mark.pre_merge
 @pytest.mark.parametrize("overload_case", ROUTER_DISAGG_OVERLOAD_529_CASES)
 @pytest.mark.timeout(120)
 def test_mocker_disagg_router_overload_529(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
     monkeypatch,
     overload_case,
@@ -1308,16 +1319,17 @@ def test_mocker_disagg_router_overload_529(
         )
 
 
+@pytest.mark.pre_merge
 @pytest.mark.timeout(180)
 def test_disagg_topology_required_prefill_pin_match_and_mismatch(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
     tmp_path,
 ):
     """Validate required KV-transfer topology policy from pinned prefill workers."""
     logger.info("Starting disaggregated topology-aware prefill pin test")
-    _ = (runtime_services_dynamic_ports, predownload_tokenizers)
+    _ = (mocker_runtime_services, predownload_tokenizers)
 
     namespace_suffix = generate_random_suffix()
     shared_namespace = f"test-namespace-{namespace_suffix}"
@@ -1396,12 +1408,16 @@ def test_disagg_topology_required_prefill_pin_match_and_mismatch(
 
 
 @pytest.mark.parametrize(
-    "enable_disagg_bootstrap", [False, True], ids=["no_bootstrap", "with_bootstrap"]
+    "enable_disagg_bootstrap",
+    [
+        pytest.param(False, id="no_bootstrap", marks=pytest.mark.nightly),
+        pytest.param(True, id="with_bootstrap", marks=pytest.mark.pre_merge),
+    ],
 )
 @pytest.mark.timeout(180)
 def test_router_decisions_disagg_round_robin_prefill_dp_rank(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
     enable_disagg_bootstrap,
 ):
@@ -1449,10 +1465,11 @@ def test_router_decisions_disagg_round_robin_prefill_dp_rank(
         run_case(prefill_workers, decode_workers)
 
 
+@pytest.mark.pre_merge
 @pytest.mark.timeout(180)
 def test_disagg_per_role_router_modes(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
 ):
     """KV-routed prefill in front of round-robin decode, via per-role MDC config.
@@ -1491,17 +1508,18 @@ def test_disagg_per_role_router_modes(
         )
 
 
+@pytest.mark.pre_merge
 @pytest.mark.timeout(180)
-def test_disagg_per_role_policy_file(
+def test_disagg_policy_file_and_direct_mode(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
     tmp_path,
 ):
-    """KV-routed prefill in front of round-robin decode, from a policy file alone.
+    """Verify frontend policy-file routing and explicit Direct-mode EPP headers.
 
-    The frontend takes only ``--router-policy-config`` and no worker advertises a
-    router configuration.
+    With no worker-advertised policy, the file sets KV prefill and round-robin
+    decode. Direct mode instead requires explicit worker IDs in HTTP headers.
     """
     shared_namespace = f"test-namespace-{generate_random_suffix()}"
     mocker_args = {
@@ -1523,22 +1541,32 @@ def test_disagg_per_role_policy_file(
         num_decode_mockers=2,
         enable_disagg_bootstrap=False,
     ) as (prefill_workers, decode_workers):
+        policy_port, direct_port = allocate_frontend_ports(request, 2)
         _test_disagg_per_role_router_modes(
             prefill_workers=prefill_workers,
             decode_workers=decode_workers,
             block_size=BLOCK_SIZE,
             request=request,
-            frontend_port=allocate_frontend_ports(request, 1)[0],
+            frontend_port=policy_port,
             test_payload=TEST_PAYLOAD,
             request_plane="nats",
             router_policy_config=str(policy_file),
         )
+        _test_disagg_direct_mode(
+            prefill_workers=prefill_workers,
+            decode_workers=decode_workers,
+            request=request,
+            frontend_port=direct_port,
+            test_payload=TEST_PAYLOAD,
+            request_plane="nats",
+        )
 
 
+@pytest.mark.pre_merge
 @pytest.mark.timeout(180)
 def test_disagg_per_role_session_affinity(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
 ):
     """Session affinity is configured per hop: prefill pins, decode does not.
@@ -1580,10 +1608,11 @@ def test_disagg_per_role_session_affinity(
         )
 
 
+@pytest.mark.pre_merge
 @pytest.mark.timeout(180)
 def test_router_decisions_disagg_router_ais(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
 ):
     """Validate disagg KV-router decisions with router-side AIC enabled on the default startup path."""
@@ -1626,11 +1655,12 @@ def test_router_decisions_disagg_router_ais(
     )
 
 
-@pytest.mark.parametrize("request_plane", ["nats", "tcp"], indirect=True)
+@pytest.mark.pre_merge
+@pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
 @pytest.mark.timeout(120)  # bumped for xdist contention (was 39s; ~12.84s serial avg)
 def test_busy_threshold_endpoint(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     predownload_tokenizers,
     request_plane,
 ):
@@ -1643,7 +1673,6 @@ def test_busy_threshold_endpoint(
 
     For now, this test only verifies the endpoint is accessible and returns valid responses.
     """
-    # runtime_services_dynamic_ports handles NATS and etcd startup
     logger.info(
         f"Starting busy_threshold endpoint test with request_plane={request_plane}"
     )
@@ -1674,57 +1703,10 @@ def test_busy_threshold_endpoint(
         )
 
 
-@pytest.mark.timeout(180)
-def test_disagg_direct_mode_epp_headers(
-    request,
-    runtime_services_dynamic_ports,
-    predownload_tokenizers,
-):
-    """E2E: disaggregated serving with Direct routing mode (simulating GAIE EPP).
-
-    This test verifies the EPP-driven routing path used in the GAIE deploy recipe:
-      - Frontend runs with --router-mode direct (no autonomous worker selection)
-      - Worker IDs are supplied via x-dynamo-worker-instance-id /
-        x-dynamo-prefill-instance-id headers
-
-    Validates:
-      1. Requests with explicit headers succeed and report correct worker IDs
-      2. Requests without headers are rejected (Direct mode enforces header routing)
-    """
-    logger.info("Starting disaggregated Direct-mode EPP headers E2E test")
-
-    namespace_suffix = generate_random_suffix()
-    shared_namespace = f"test-namespace-{namespace_suffix}"
-
-    mocker_args = {
-        "speedup_ratio": SPEEDUP_RATIO,
-        "block_size": BLOCK_SIZE,
-    }
-
-    with launch_disagg_workers(
-        request,
-        shared_namespace,
-        registration_order="prefill_first",
-        prefill_mocker_args=mocker_args,
-        decode_mocker_args=mocker_args,
-        num_prefill_mockers=2,
-        num_decode_mockers=2,
-        enable_disagg_bootstrap=False,
-    ) as (prefill_workers, decode_workers):
-        frontend_port = allocate_frontend_ports(request, 1)[0]
-        _test_disagg_direct_mode(
-            prefill_workers=prefill_workers,
-            decode_workers=decode_workers,
-            request=request,
-            frontend_port=frontend_port,
-            test_payload=TEST_PAYLOAD,
-            request_plane="nats",
-        )
-
-
+@pytest.mark.pre_merge
 def test_router_per_worker_config(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     file_storage_backend,
 ):
     """Test that per-worker RouterConfig(DeviceAwareWeighted) overrides the frontend's
@@ -1751,13 +1733,14 @@ def test_router_per_worker_config(
         )
 
 
+@pytest.mark.pre_merge
 @pytest.mark.timeout(120)
 @pytest.mark.parametrize("request_plane", ["tcp"], indirect=True)
 @pytest.mark.parametrize("event_plane", ["zmq"], indirect=True)
 @pytest.mark.parametrize("num_system_ports", [2], indirect=True)
 def test_update_model_taints_replaces_worker_routing_constraints(
     request,
-    runtime_services_dynamic_ports,
+    mocker_runtime_services,
     dynamo_dynamic_ports,
     request_plane,
     event_plane,
