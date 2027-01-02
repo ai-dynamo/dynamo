@@ -197,3 +197,37 @@ python examples/backends/sglang/test_sglang_profile.py
 ```
 
 View traces using Chrome's `chrome://tracing`, [Perfetto UI](https://ui.perfetto.dev/), or TensorBoard.
+
+## TensorRT-LLM Runtime Profiling
+
+Use these endpoints with a Python TensorRT-LLM LLM worker
+(`python3 -m dynamo.trtllm`) in aggregated, prefill, decode, or multimodal encode
+mode. Diffusion workers and the experimental Rust sidecar have no runtime
+profiling endpoints.
+
+Set `DYN_SYSTEM_PORT=9090` when launching the worker, and leave
+`TLLM_PROFILE_START_STOP` unset (static and runtime profiling schedules are
+mutually exclusive). For classic TensorRT-LLM IPC proxy workers, also set
+`TRTLLM_PROXY_BATCH_REQUESTS=1` at launch unless a single-owner request sender
+or the dedicated proto admin channel is configured. Use `POST` to start and
+stop profiling on the system port. On `1.4.0rc5`, omit `num_steps` and stop
+profiling manually with `/engine/control/stop_profile`.
+
+TensorRT-LLM `1.4.0rc5` creates `output_dir` only on the leader rank. If ranks
+run on multiple nodes or in separate working directories, use a shared path
+writable by every rank, such as `/shared/profiler_output`, or precreate the
+directory at the path each rank resolves and grant each rank write access.
+
+```bash
+# Start profiling
+curl -X POST http://localhost:9090/engine/control/start_profile \
+  -H "Content-Type: application/json" \
+  -d '{"output_dir": "/shared/profiler_output", "activities": ["CPU", "GPU"]}'
+
+# Send inference requests to generate profiling data.
+
+# Request a profiling stop
+curl -X POST http://localhost:9090/engine/control/stop_profile
+```
+
+See [Runtime Profiling](profiler-guide.md#runtime-profiling) for the supported fields.
