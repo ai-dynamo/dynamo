@@ -216,11 +216,11 @@ Every Dynamo process reads its own environment at startup, so set these on each 
   Export deadline in milliseconds for traces and logs. For HTTPS endpoints, this covers the TCP connection, TLS handshake, and export request. Invalid or empty values fall back to the 10-second default.
 </ParamField>
 
-<ParamField path="OTEL_EXPORTER_OTLP_TRACES_TIMEOUT" type="string">
+<ParamField path="OTEL_EXPORTER_OTLP_TRACES_TIMEOUT" type="number">
   Trace-only export deadline in milliseconds. A valid value overrides `OTEL_EXPORTER_OTLP_TIMEOUT`. An invalid or empty value falls back to the generic setting.
 </ParamField>
 
-<ParamField path="OTEL_EXPORTER_OTLP_LOGS_TIMEOUT" type="string">
+<ParamField path="OTEL_EXPORTER_OTLP_LOGS_TIMEOUT" type="number">
   Log-only export deadline in milliseconds, with the same override and fallback rules as `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`.
 </ParamField>
 
