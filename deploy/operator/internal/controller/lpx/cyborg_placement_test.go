@@ -610,6 +610,11 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			want:     []string{"0 a 0/0", "1 b 0/1", "2 c 0/2"}, wantCapacity: 3,
 		},
 		{
+			name:     "the old width must exceed the highest surviving rank",
+			replicas: 1, capacity: 4, templateDigest: "later", nodes: nodes("a", "b"),
+			pods: []*corev1.Pod{placed(0, "a", 0), gated(1, placement), placed(2, "b", 0), placed(3, "b", 1)},
+			want: []string{"0 a 0/0", "1 a 1/1", "2 b 0/2", "3 b 1/3"}, wantCapacity: 4,
+		}, {
 			name:     "a bound plan with a selected row that has no fabric pod keeps the provision in every fabric pod",
 			replicas: 1, capacity: 3, nodes: nodes("a", "b", "c"),
 			requests: []*lpxv1alpha1.LPUPipelineRequest{request(bound, "b", "")},
@@ -1414,9 +1419,11 @@ func TestLPXCyborgObservedFabricWidth(t *testing.T) {
 	markLPXTestObjectsReady([]client.Object{clique})
 	require.NoError(t, r.Update(ctx, clique))
 	replaceTestCyborgPods(t, ctx, r.Client, clique)
-	for range 3 {
+	for range 2 {
 		reconcileAndReload(t, r, child)
+		require.True(t, meta.IsStatusConditionFalse(child.Status.Conditions, v1alpha1.LPXReadyCondition))
 	}
+	reconcileAndReload(t, r, child)
 	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, v1alpha1.LPXReadyCondition), child.Status.Conditions)
 
 	pods := listTestCyborgPods(t, ctx, r.Client, clique)

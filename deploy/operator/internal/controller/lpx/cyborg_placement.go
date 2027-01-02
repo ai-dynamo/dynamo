@@ -542,7 +542,9 @@ func (r *graphReconciler) placeCyborgPods(
 		open[fabricPod] = replicas
 	}
 	ranks, indexes := make(map[string]map[int]bool), make(map[int]bool)
+	maxRank := 0
 	hold := func(fabricPod string, rank, index int) {
+		maxRank = max(maxRank, rank)
 		if ranks[fabricPod] == nil {
 			ranks[fabricPod] = make(map[int]bool)
 		}
@@ -696,11 +698,22 @@ func (r *graphReconciler) placeCyborgPods(
 		// each Pod a position from its index alone, in whatever order the Pods appear.
 		// Grove's scale-in removes a Pod that finds no open position.
 		podIndex := number(pod, grovecommon.LabelPodCliquePodIndex)
+		if retiring {
+			// Every possible old width exceeds each observed rank. At a lower
+			// index the rank is the index itself for every such width.
+			podIndex = 0
+			for indexes[podIndex] {
+				podIndex++
+			}
+			if podIndex > maxRank || podIndex >= int(replicas) {
+				continue
+			}
+		}
 		candidates := fabricPods
 		if block := podIndex / max(int(replicas), 1); block < len(fabricPods) {
 			candidates = append([]string{fabricPods[block]}, fabricPods...)
 		}
-		candidate := slices.IndexFunc(candidates, func(fabricPod string) bool { return open[fabricPod] > 0 && (!retiring || !ranks[fabricPod][0]) })
+		candidate := slices.IndexFunc(candidates, func(fabricPod string) bool { return open[fabricPod] > 0 && (!retiring || !ranks[fabricPod][podIndex]) })
 		if candidate < 0 {
 			continue
 		}
@@ -709,13 +722,6 @@ func (r *graphReconciler) placeCyborgPods(
 		// The Pod takes the rank and the replica index of its Grove index when they
 		// are free, and otherwise the lowest free rank and the lowest free replica
 		// index of that rank. A replacement Pod thus takes the rank that was lost.
-		// Rank zero at index zero is valid for every positive width.
-		if retiring {
-			if indexes[0] || ranks[fabricPod][0] {
-				continue
-			}
-			podIndex = 0
-		}
 		rank := podIndex % int(replicas)
 		for candidate := 0; ranks[fabricPod][rank]; candidate++ {
 			rank = candidate
