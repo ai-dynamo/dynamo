@@ -106,7 +106,7 @@ class Metrics:
         return normalized
 
     def is_valid(self) -> bool:
-        """Check if all required metrics are valid (not None and not NaN)."""
+        """Check that all required metrics are present and finite."""
         required = [
             self.ttft,
             self.itl,
@@ -115,7 +115,7 @@ class Metrics:
             self.num_req,
             self.request_duration,
         ]
-        return all(v is not None and not math.isnan(v) for v in required)
+        return all(v is not None and math.isfinite(v) for v in required)
 
 
 class FrontendMetric(BaseModel):

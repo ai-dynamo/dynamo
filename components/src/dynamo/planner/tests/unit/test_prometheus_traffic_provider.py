@@ -182,6 +182,22 @@ async def blocked_query(traffic_provider):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("value", [float("inf"), float("-inf")])
+@pytest.mark.parametrize(
+    "method",
+    [
+        "get_avg_request_count",
+        "get_avg_input_sequence_tokens",
+        "get_avg_time_to_first_token",
+    ],
+)
+async def test_nonfinite_traffic_is_unavailable(traffic_provider, method, value):
+    provider, client = traffic_provider
+    getattr(client, method).return_value = value
+    assert await provider.collect_traffic() is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.timeout(10)
 @pytest.mark.parametrize("full", [True, False])
 async def test_control_api_responds_during_collection(
