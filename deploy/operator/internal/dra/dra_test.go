@@ -248,6 +248,9 @@ func TestDeviceDriverConstraints(t *testing.T) {
 		known      bool
 	}{
 		{`device.driver == "gpu.nvidia.com" ? false : device.driver == "nic.example.com"`, false},
+		{`device.?driver.orValue("") == "nic.example.com"`, false},
+		{`device.driver in ["gpu.nvidia.com","gpu.intel.com"]`, true},
+		{`device.driver=="gpu.nvidia.com" || device.driver=="gpu.intel.com"`, true},
 		{`!(device.driver == "gpu.nvidia.com")`, false},
 		{`device.driver == "gpu.nvidia.com" || device.driver == "nic.example.com"`, false},
 		{`("gpu.nvidia.com" == device.driver) && (true || false)`, true},
@@ -269,6 +272,15 @@ func TestDeviceDriverConstraints(t *testing.T) {
 	selectors := []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == "gpu.nvidia.com" && "gpu.intel.com" == device.driver`}}}
 	_, _, err := classifyDeviceRequest(class, selectors)
 	require.ErrorContains(t, err, "different drivers")
+	class.Spec.ExtendedResourceName = new("example.com/gpu")
+	selectors[0].CEL.Expression = `device.attributes["example.com"].driver=="nic"`
+	gpu, known, err := classifyDeviceRequest(class, selectors)
+	require.NoError(t, err)
+	require.True(t, known && gpu)
+	class.Spec.Selectors = []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver!="gpu.nvidia.com"`}}}
+	selectors[0].CEL.Expression = `"gpu.nvidia.com"==device.driver`
+	_, _, err = classifyDeviceRequest(class, selectors)
+	require.Error(t, err)
 }
 
 func TestResolveGPUCountFromResourceClaims(t *testing.T) {

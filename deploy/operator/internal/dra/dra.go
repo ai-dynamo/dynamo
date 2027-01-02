@@ -22,6 +22,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -36,36 +37,96 @@ const (
 	DefaultDeviceClassName = "gpu.nvidia.com"
 )
 
-// Only a top-level equality or a term in a conjunction constrains every selected device.
-func requiredDrivers(expr ast.Expr) []string {
+// A nil set permits any driver. Exclusions are applied across required terms only.
+type driverFilter struct {
+	allowed, excluded sets.Set[string]
+}
+
+func (f driverFilter) and(g driverFilter) driverFilter {
+	if f.allowed == nil {
+		f.allowed = g.allowed
+	} else if g.allowed != nil {
+		f.allowed = f.allowed.Intersection(g.allowed)
+	}
+	f.excluded = f.excluded.Union(g.excluded)
+	return f
+}
+
+const driverFieldName = "driver"
+
+func driverField(e ast.Expr) bool {
+	if e.Kind() != ast.SelectKind || e.AsSelect().FieldName() != driverFieldName {
+		return false
+	}
+	obj := e.AsSelect().Operand()
+	return obj.Kind() == ast.IdentKind && obj.AsIdent() == "device"
+}
+
+func mentionsDriver(e ast.Expr) bool {
+	if e.Kind() == ast.SelectKind && e.AsSelect().FieldName() == driverFieldName {
+		obj := e.AsSelect().Operand()
+		if obj.Kind() == ast.CallKind && obj.AsCall().FunctionName() == operators.Index {
+			base := obj.AsCall().Args()[0]
+			if base.Kind() == ast.SelectKind && base.AsSelect().FieldName() == "attributes" {
+				return false
+			}
+		}
+		return true
+	}
+	if e.Kind() != ast.CallKind || e.AsCall().FunctionName() != operators.OptSelect {
+		return false
+	}
+	args := e.AsCall().Args()
+	return len(args) == 2 && args[1].Kind() == ast.LiteralKind && args[1].AsLiteral().Value() == driverFieldName
+}
+
+func driverConstraints(expr ast.Expr) driverFilter {
 	if expr.Kind() != ast.CallKind {
-		return nil
+		return driverFilter{}
 	}
 	call := expr.AsCall()
 	args := call.Args()
-	if call.FunctionName() == operators.LogicalAnd {
-		var drivers []string
-		for _, arg := range args {
-			drivers = append(drivers, requiredDrivers(arg)...)
-		}
-		return drivers
+	if len(args) != 2 {
+		return driverFilter{}
 	}
-	if call.FunctionName() != operators.Equals || len(args) != 2 {
-		return nil
-	}
-	for i, field := range args {
-		literal := args[1-i]
-		if field.Kind() != ast.SelectKind || literal.Kind() != ast.LiteralKind {
-			continue
+	switch call.FunctionName() {
+	case operators.LogicalAnd:
+		return driverConstraints(args[0]).and(driverConstraints(args[1]))
+	case operators.LogicalOr:
+		a, b := driverConstraints(args[0]), driverConstraints(args[1])
+		if a.allowed != nil && b.allowed != nil {
+			return driverFilter{allowed: a.allowed.Difference(a.excluded).Union(b.allowed.Difference(b.excluded))}
 		}
-		sel := field.AsSelect()
-		if !sel.IsTestOnly() && sel.FieldName() == "driver" && sel.Operand().Kind() == ast.IdentKind && sel.Operand().AsIdent() == "device" {
-			if driver, ok := literal.AsLiteral().Value().(string); ok {
-				return []string{driver}
+		return driverFilter{excluded: a.excluded.Intersection(b.excluded)}
+	case operators.In:
+		if driverField(args[0]) && args[1].Kind() == ast.ListKind {
+			names := sets.New[string]()
+			for _, item := range args[1].AsList().Elements() {
+				if item.Kind() != ast.LiteralKind {
+					return driverFilter{}
+				}
+				name, ok := item.AsLiteral().Value().(string)
+				if !ok {
+					return driverFilter{}
+				}
+				names.Insert(name)
+			}
+			return driverFilter{allowed: names}
+		}
+	case operators.Equals, operators.NotEquals:
+		for i, field := range args {
+			literal := args[1-i]
+			if driverField(field) && literal.Kind() == ast.LiteralKind {
+				if name, ok := literal.AsLiteral().Value().(string); ok {
+					if call.FunctionName() == operators.NotEquals {
+						return driverFilter{excluded: sets.New(name)}
+					}
+					return driverFilter{allowed: sets.New(name)}
+				}
 			}
 		}
 	}
-	return nil
+	return driverFilter{}
 }
 
 // ApplyClaim replaces the first container's scalar GPU resources with a shared
@@ -571,8 +632,8 @@ func classifyDeviceRequest(deviceClass *resourcev1.DeviceClass, requestSelectors
 	selectors := make([]resourcev1.DeviceSelector, 0, len(deviceClass.Spec.Selectors)+len(requestSelectors))
 	selectors = append(selectors, deviceClass.Spec.Selectors...)
 	selectors = append(selectors, requestSelectors...)
-	var required string
-	var hasDriver, usesDriver bool
+	var filter driverFilter
+	var usesDriver bool
 	for _, selector := range selectors {
 		if selector.CEL == nil {
 			continue
@@ -586,23 +647,22 @@ func classifyDeviceRequest(deviceClass *resourcev1.DeviceClass, requestSelectors
 			return false, false, nil
 		}
 		ast.PreOrderVisit(tree.Expr(), ast.NewExprVisitor(func(e ast.Expr) {
-			if e.Kind() == ast.SelectKind && e.AsSelect().FieldName() == "driver" {
-				usesDriver = true
-			}
+			usesDriver = usesDriver || mentionsDriver(e)
 		}))
-		for _, driver := range requiredDrivers(tree.Expr()) {
-			if hasDriver && required != driver {
-				if looksLikeGPUIdentifier(required) == looksLikeGPUIdentifier(driver) {
-					return false, false, fmt.Errorf("DeviceClass %q and its request selectors require different drivers", deviceClass.Name)
-				}
-				return false, false, fmt.Errorf("DeviceClass %q and its request selectors constrain device.driver to both GPU and non-GPU drivers", deviceClass.Name)
-			}
-			required = driver
-			hasDriver = true
-		}
+		filter = filter.and(driverConstraints(tree.Expr()))
 	}
-	if hasDriver {
-		return looksLikeGPUIdentifier(required), true, nil
+	if filter.allowed != nil {
+		names := filter.allowed.Difference(filter.excluded)
+		if len(names) == 0 {
+			return false, false, fmt.Errorf("DeviceClass %q and its request selectors require different drivers or constrain device.driver to both GPU and non-GPU drivers", deviceClass.Name)
+		}
+		gpu := 0
+		for name := range names {
+			if looksLikeGPUIdentifier(name) {
+				gpu++
+			}
+		}
+		return gpu == len(names), gpu == 0 || gpu == len(names), nil
 	}
 	if usesDriver {
 		return false, false, nil
