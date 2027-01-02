@@ -931,12 +931,14 @@ class NixlReadEmbeddingReceiver(AbstractEmbeddingReceiver):
         if not readable_metadata.notification_key:
             raise RuntimeError("READ notification_key must not be empty")
         try:
-            agent_metadata = self._nixl_connect.Remote.decode_metadata(
-                readable_metadata.nixl_metadata
+            has_agent_metadata = bool(
+                self._nixl_connect.Remote.decode_metadata(
+                    readable_metadata.nixl_metadata
+                )
             )
         except ValueError as e:
             raise RuntimeError(str(e)) from e
-        if not agent_metadata:
+        if not has_agent_metadata:
             raise RuntimeError("Decoded NIXL agent metadata cannot be empty")
 
         original_descriptor_size = None
