@@ -4,12 +4,14 @@
 //! Match lookups over an [`Indexer`]: primary device tier, lower tiers seeded
 //! from confirmed primary matches, and the predict-on-route side overlay.
 
-use crate::prelude::{LocalBlockHash, OverlapScores, WorkerWithDpRank};
+use std::collections::HashMap;
+
+use crate::prelude::{LocalBlockHash, OverlapScores, StorageTier, WorkerWithDpRank};
 use crate::{ConcurrentRadixTreeCompressed, ThreadPoolIndexer};
 use crate::{
-    KvCacheGroupResidency, KvIndexer, KvRouterError, LowerTierIndexers, LowerTierQueryOptions,
-    MatchDetails, TieredMatchDetails, query_lower_tiers_with_hybrid,
-    query_lower_tiers_with_options,
+    KvCacheGroupResidency, KvIndexer, KvRouterError, LowerTierIndexers, LowerTierMatchDetails,
+    LowerTierQueryOptions, MatchDetails, TieredMatchDetails, lower_tier_query_order,
+    query_lower_tiers_with_hybrid, query_lower_tiers_with_options,
 };
 
 use super::backend::{Indexer, RemotePrimary, SideIndexer};
@@ -263,8 +265,14 @@ impl<'a> LookupPipeline<'a> {
     /// afterwards: a remote primary's, or a local one's with no hybrid
     /// worker. A hybrid worker keeps the score the primary confirmed. The
     /// side indexer does not know its checkpoints, so its score neither
-    /// raises that worker nor adds it.
-    async fn merge_side(&self, primary: MatchDetails, sequence: HashInput<'_>) -> MatchDetails {
+    /// raises that worker nor adds it. `raised` collects each worker the side
+    /// scores raise, with its confirmed score.
+    async fn merge_side(
+        &self,
+        primary: MatchDetails,
+        sequence: HashInput<'_>,
+        raised: Option<&mut Vec<(WorkerWithDpRank, u32)>>,
+    ) -> MatchDetails {
         let Some(side) = self.side else {
             return primary;
         };
@@ -274,11 +282,16 @@ impl<'a> LookupPipeline<'a> {
                 let hybrid = self
                     .group_residency()
                     .map(KvCacheGroupResidency::known_worker_read);
-                merge_overlap_scores(primary, side_scores, |worker| {
-                    hybrid
-                        .as_ref()
-                        .is_some_and(|known| known.filter_bit(worker).is_some())
-                })
+                merge_overlap_scores(
+                    primary,
+                    side_scores,
+                    |worker| {
+                        hybrid
+                            .as_ref()
+                            .is_some_and(|known| known.filter_bit(worker).is_some())
+                    },
+                    raised,
+                )
             }
             Err(error) => {
                 tracing::warn!(
@@ -298,11 +311,27 @@ impl<'a> LookupPipeline<'a> {
         raw: MatchDetails,
         sequence: &[LocalBlockHash],
         evaluator: &mut HybridPrefixEvaluator,
+        raised: Option<&mut Vec<(WorkerWithDpRank, u32)>>,
     ) -> MatchDetails {
         if matches!(self.side, Some(SideIndexer::KvIndexer(_))) {
             evaluator.release_guard();
         }
-        merge_side_or_warn(self.side, raw, HashInput::Borrowed(sequence)).await
+        merge_side_or_warn(self.side, raw, HashInput::Borrowed(sequence), raised).await
+    }
+
+    /// Keep the dense workers among `raised`: the evaluator credits a hybrid
+    /// worker's lower tiers itself, from its checkpoints.
+    fn dense_only(&self, raised: &mut Vec<(WorkerWithDpRank, u32)>) {
+        if raised.is_empty() {
+            return;
+        }
+        let Some(known) = self
+            .group_residency()
+            .map(KvCacheGroupResidency::known_worker_read)
+        else {
+            return;
+        };
+        raised.retain(|(worker, _)| known.filter_bit(*worker).is_none());
     }
 
     async fn find_match_details(
@@ -349,7 +378,7 @@ impl<'a> LookupPipeline<'a> {
             evaluator.prepare_device(&raw);
             if let Some(sequence) = kept {
                 raw = self
-                    .merge_side_before_caps(raw, sequence.as_slice(), &mut evaluator)
+                    .merge_side_before_caps(raw, sequence.as_slice(), &mut evaluator, None)
                     .await;
             }
             evaluator.finish_with_request(
@@ -370,7 +399,7 @@ impl<'a> LookupPipeline<'a> {
                     max_blocks,
                 )
                 .await?;
-            self.merge_side(raw, sequence).await
+            self.merge_side(raw, sequence, None).await
         } else {
             self.primary
                 .find_match_details_retained_with_options(sequence, retain, max_blocks)
@@ -447,9 +476,15 @@ impl<'a> LookupPipeline<'a> {
                 );
                 (lower, Some(snapshot))
             };
+            let mut raised = Vec::new();
             if with_side {
                 raw = self
-                    .merge_side_before_caps(raw, sequence.as_slice(), &mut evaluator)
+                    .merge_side_before_caps(
+                        raw,
+                        sequence.as_slice(),
+                        &mut evaluator,
+                        Some(&mut raised),
+                    )
                     .await;
             }
             evaluator.finish_with_request(
@@ -458,6 +493,8 @@ impl<'a> LookupPipeline<'a> {
                 snapshot.as_deref().unwrap_or(&Default::default()),
                 self.predicted_request(&sequence, with_side),
             );
+            self.dense_only(&mut raised);
+            credit_lower_tiers_past_device(&raw, &raised, &mut lower);
             (raw, lower)
         } else {
             let mut raw = self
@@ -468,11 +505,13 @@ impl<'a> LookupPipeline<'a> {
                     max_blocks,
                 )
                 .await?;
-            let lower =
+            let mut lower =
                 query_lower_tiers_with_options(lower_tier, sequence.as_slice(), &raw, options);
             if with_side {
                 // The side merge is the last reader: it takes the vector.
-                raw = self.merge_side(raw, sequence).await;
+                let mut raised = Vec::new();
+                raw = self.merge_side(raw, sequence, Some(&mut raised)).await;
+                credit_lower_tiers_past_device(&raw, &raised, &mut lower);
             }
             (raw, lower)
         };
@@ -510,7 +549,11 @@ impl<'a> LookupPipeline<'a> {
                         KvRouterError::IndexerOffline
                     })?;
                 if let Some(sequence) = kept {
-                    tiered.device = self.merge_side(tiered.device, sequence).await;
+                    let mut raised = Vec::new();
+                    tiered.device = self
+                        .merge_side(tiered.device, sequence, Some(&mut raised))
+                        .await;
+                    credit_lower_tiers_past_device(&tiered.device, &raised, &mut tiered.lower_tier);
                 }
                 Ok(tiered)
             }
@@ -693,27 +736,63 @@ impl<'a> PrimaryLookup<'a> {
 /// query against primary-only `MatchDetails` before merging side scores.
 ///
 /// A worker that `keeps_confirmed` names takes nothing from the side scores.
+/// `raised` collects each worker whose score the side scores raise, with its
+/// confirmed score (0 for a side-only worker).
 fn merge_overlap_scores(
     mut primary: MatchDetails,
     side: OverlapScores,
     keeps_confirmed: impl Fn(WorkerWithDpRank) -> bool,
+    mut raised: Option<&mut Vec<(WorkerWithDpRank, u32)>>,
 ) -> MatchDetails {
     for (worker, side_score) in side.scores {
         if keeps_confirmed(worker) {
             continue;
         }
-        primary
-            .overlap_scores
-            .scores
-            .entry(worker)
-            .and_modify(|s| {
-                if side_score > *s {
-                    *s = side_score;
-                }
-            })
-            .or_insert(side_score);
+        let score = primary.overlap_scores.scores.entry(worker).or_insert(0);
+        if side_score > *score {
+            if let Some(raised) = raised.as_deref_mut() {
+                raised.push((worker, *score));
+            }
+            *score = side_score;
+        }
     }
     primary
+}
+
+/// Credit each raised worker's lower-tier hits only past its merged device
+/// score, so that no block counts on two tiers. A dense worker's lower-tier
+/// walk starts where its confirmed device match ends, and each tier continues
+/// where the one before it ended. When the side merge raises the device score
+/// past that point, the blocks in between would otherwise count twice: once as
+/// predicted device blocks and again as lower-tier hits. `raised` holds each
+/// raised worker's confirmed device score; a hybrid worker's tiers are cut by
+/// its checkpoints instead and must not be in it.
+fn credit_lower_tiers_past_device(
+    device: &MatchDetails,
+    raised: &[(WorkerWithDpRank, u32)],
+    lower: &mut HashMap<StorageTier, LowerTierMatchDetails>,
+) {
+    if lower.is_empty() {
+        return;
+    }
+    for &(worker, confirmed) in raised {
+        let Some(&merged) = device.overlap_scores.scores.get(&worker) else {
+            continue;
+        };
+        let merged = merged as usize;
+        let mut walked_to = confirmed as usize;
+        for tier in lower_tier_query_order() {
+            let Some(hits) = lower
+                .get_mut(&tier)
+                .and_then(|details| details.hits.get_mut(&worker))
+            else {
+                continue;
+            };
+            let walked_from = walked_to;
+            walked_to += *hits;
+            *hits = walked_to.saturating_sub(walked_from.max(merged));
+        }
+    }
 }
 
 /// Query the predict-on-route side indexer (if present) and merge its scores
@@ -722,22 +801,23 @@ fn merge_overlap_scores(
 /// unchanged so the caller still has a usable scheduling signal. See
 /// [`merge_overlap_scores`] for the lockstep caveat on the returned shape.
 ///
-/// NOTE: when this merged `MatchDetails` is combined with lower-tier hits
-/// seeded from the primary-only anchor (e.g. in `find_matches_by_tier`), the
-/// total cached-token signal can in theory overcount: the device score is
-/// raised by the side indexer but the lower-tier walk used the lower primary
-/// depth. Accepted as edge for now since side scores are short-TTL
-/// approximations and the overcount is bounded and rare in practice.
+/// The lower-tier walk is seeded from the primary-only depth, so a caller that
+/// combines the merged device scores with lower-tier hits passes `raised` and
+/// then credits those hits only past the merged scores
+/// ([`credit_lower_tiers_past_device`]). Otherwise a returning prompt whose
+/// prefix the side indexer predicts on Device and the engine also holds in
+/// host memory is counted on both tiers.
 pub(super) async fn merge_side_or_warn(
     side: Option<&SideIndexer>,
     primary: MatchDetails,
     sequence: HashInput<'_>,
+    raised: Option<&mut Vec<(WorkerWithDpRank, u32)>>,
 ) -> MatchDetails {
     let Some(side) = side else {
         return primary;
     };
     match side.find_matches_input(sequence).await {
-        Ok(side_scores) => merge_overlap_scores(primary, side_scores, |_| false),
+        Ok(side_scores) => merge_overlap_scores(primary, side_scores, |_| false, raised),
         Err(error) => {
             tracing::warn!(
                 error = %error,
@@ -1843,6 +1923,63 @@ mod tests {
         assert_eq!(tiered.lower_tier[&StorageTier::HostPinned].hits[&hybrid], 0);
     }
 
+    /// A dense worker's lower-tier walk starts where its confirmed device
+    /// match ends. When a routing decision raises its device score through
+    /// the side indexer, the blocks between the two count on Device only, and
+    /// each lower tier keeps only its hits past the raised score.
+    #[tokio::test]
+    async fn predicted_device_blocks_of_a_dense_worker_are_not_credited_again_as_lower_tier_hits() {
+        let (indexer, side) = predicting_indexer(Duration::from_secs(60));
+        let dense = WorkerWithDpRank::new(20, 0);
+        let local = [11_u64, 12, 13, 14, 15, 16];
+        let prompt = blocks(&local);
+        // Device holds blocks 1 and 2, the host tier blocks 3 and 4, and the
+        // disk tier blocks 5 and 6.
+        for (event_id, start, end, tier) in [
+            (1, 0, 2, StorageTier::Device),
+            (2, 2, 4, StorageTier::HostPinned),
+            (3, 4, 6, StorageTier::Disk),
+        ] {
+            indexer
+                .try_apply_event(store_event(
+                    20,
+                    0,
+                    event_id,
+                    &local[..start],
+                    &local[start..end],
+                    tier,
+                ))
+                .await
+                .unwrap();
+        }
+        flush_indexer(&indexer).await;
+        let tiered = indexer.find_matches_by_tier(prompt.clone()).await.unwrap();
+        assert_eq!(
+            tiered.device.overlap_scores.scores.get(&dense).copied(),
+            Some(2)
+        );
+        assert_eq!(tiered.lower_tier[&StorageTier::HostPinned].hits[&dense], 2);
+        assert_eq!(tiered.lower_tier[&StorageTier::Disk].hits[&dense], 2);
+
+        // A routing decision for the prompt's first five blocks.
+        let routed = blocks(&local[..5]);
+        let chain = compute_seq_hash_for_block(&routed);
+        indexer
+            .record_hashed_routing_decision(dense, routed, chain)
+            .await
+            .unwrap();
+        flush_indexer(&indexer).await;
+        side.flush().await;
+        let tiered = indexer.find_matches_by_tier(prompt).await.unwrap();
+        assert_eq!(
+            tiered.device.overlap_scores.scores.get(&dense).copied(),
+            Some(5)
+        );
+        // Blocks 3 to 5 count on Device; the disk tier credits block 6 alone.
+        assert_eq!(tiered.lower_tier[&StorageTier::HostPinned].hits[&dense], 0);
+        assert_eq!(tiered.lower_tier[&StorageTier::Disk].hits[&dense], 1);
+    }
+
     /// A prediction is given the overlay's lifetime, and goes with the
     /// worker's checkpoints. Expiry itself is tested on the table, in
     /// `kv_cache_groups`.
@@ -2476,9 +2613,12 @@ mod tests {
         let mut side = super::OverlapScores::default();
         side.scores.extend([(declared, 3), (pending, 3)]);
 
-        let merged = super::merge_overlap_scores(primary, side, |worker| {
-            known.device_summary(worker).is_some()
-        });
+        let merged = super::merge_overlap_scores(
+            primary,
+            side,
+            |worker| known.device_summary(worker).is_some(),
+            None,
+        );
         assert_eq!(merged.overlap_scores.scores.get(&declared), Some(&1));
         assert_eq!(merged.overlap_scores.scores.get(&pending), Some(&3));
     }
