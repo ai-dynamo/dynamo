@@ -2497,6 +2497,7 @@ class TestStreamingTokenIdPrefix:
         results = []
         for chunk in non_streaming_chunks:
             res = non_streaming.process_output(chunk)
+            assert non_streaming.previous_text == ""
             assert non_streaming.previous_token_ids == []
             assert non_streaming.previous_token_ids._tokens == []
             assert non_streaming.previous_token_ids._first_index == {}
@@ -2579,6 +2580,7 @@ class TestStreamingTokenIdPrefix:
                 logprobs=None,
             )
         )
+        assert non_streaming_reasoning.previous_text == ""
         assert non_streaming_reasoning.previous_token_ids._tokens == []
         assert non_streaming_reasoning.previous_token_ids._first_index == {}
         assert non_streaming_reasoning.previous_token_ids._counts == {}
@@ -2593,6 +2595,7 @@ class TestStreamingTokenIdPrefix:
                 finish_reason="stop",
             )
         )
+        assert non_streaming_reasoning.previous_text == ""
         assert non_streaming_reasoning.previous_token_ids._tokens == []
         assert non_streaming_reasoning.previous_token_ids._first_index == {}
         assert non_streaming_reasoning.previous_token_ids._counts == {}
@@ -2631,6 +2634,7 @@ class TestStreamingTokenIdPrefix:
                 logprobs=None,
             )
         )
+        assert non_streaming_mtp.previous_text == ""
         assert non_streaming_mtp.previous_token_ids._tokens == []
         assert non_streaming_mtp.previous_token_ids._first_index == {}
         assert non_streaming_mtp.previous_token_ids._counts == {}
@@ -2644,6 +2648,7 @@ class TestStreamingTokenIdPrefix:
                 logprobs=None,
             )
         )
+        assert non_streaming_mtp.previous_text == ""
         assert non_streaming_mtp.previous_token_ids is empty_prefix
 
         # 4. Qwen3 streams the tool call without needing accumulated token IDs.
@@ -2664,6 +2669,7 @@ class TestStreamingTokenIdPrefix:
         results = []
         for chunk in non_streaming_chunks:
             result = streaming_tools.process_output(chunk)
+            assert streaming_tools.previous_text == ""
             assert streaming_tools.previous_token_ids is empty_prefix
             assert empty_prefix._tokens == []
             if result is not None:
@@ -2688,6 +2694,7 @@ class TestStreamingTokenIdPrefix:
         target = tool._parser_engine if override_engine else tool
         extract = target.extract_tool_calls_streaming
         seen = []
+        seen_text = []
 
         def extract_with_history(
             previous_text,
@@ -2699,6 +2706,7 @@ class TestStreamingTokenIdPrefix:
             request,
         ):
             seen.append((list(previous_token_ids), list(current_token_ids)))
+            seen_text.append((previous_text, current_text))
             return extract(
                 previous_text,
                 current_text,
@@ -2733,7 +2741,257 @@ class TestStreamingTokenIdPrefix:
                 )
             )
         assert seen == [([], [2001]), ([2001], [2001, 2002])]
+        assert seen_text == [("", "hello "), ("hello ", "hello world")]
+        assert post.previous_text == ""
         assert post.previous_token_ids._tokens == []
+
+    @pytest.mark.parametrize("override_engine", [False, True])
+    def test_reasoning_streaming_overrides_still_receive_history(
+        self,
+        tokenizer,
+        qwen3_coder_request_for_sampling,
+        sampling_params,
+        override_engine,
+    ):
+        reasoning_cls = _resolve_qwen3_reasoning_parser_class()
+        seen = []
+
+        if override_engine:
+            base_engine_cls = reasoning_cls._parser_engine_cls
+
+            class _CustomEngine(base_engine_cls):
+                def extract_reasoning_streaming(
+                    self,
+                    previous_text,
+                    current_text,
+                    delta_text,
+                    previous_token_ids,
+                    current_token_ids,
+                    delta_token_ids,
+                ):
+                    seen.append(
+                        (
+                            previous_text,
+                            current_text,
+                            list(previous_token_ids),
+                            list(current_token_ids),
+                        )
+                    )
+                    return super().extract_reasoning_streaming(
+                        previous_text,
+                        current_text,
+                        delta_text,
+                        previous_token_ids,
+                        current_token_ids,
+                        delta_token_ids,
+                    )
+
+            class _CustomReasoningAdapter(reasoning_cls):
+                _parser_engine_cls = _CustomEngine
+
+        else:
+
+            class _CustomReasoningAdapter(reasoning_cls):
+                def extract_reasoning_streaming(
+                    self,
+                    previous_text,
+                    current_text,
+                    delta_text,
+                    previous_token_ids,
+                    current_token_ids,
+                    delta_token_ids,
+                ):
+                    seen.append(
+                        (
+                            previous_text,
+                            current_text,
+                            list(previous_token_ids),
+                            list(current_token_ids),
+                        )
+                    )
+                    return super().extract_reasoning_streaming(
+                        previous_text,
+                        current_text,
+                        delta_text,
+                        previous_token_ids,
+                        current_token_ids,
+                        delta_token_ids,
+                    )
+
+        post = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_for_sampling=qwen3_coder_request_for_sampling,
+            sampling_params=sampling_params,
+            prompt_token_ids=PROMPT_TOKEN_IDS,
+            tool_parser=None,
+            reasoning_parser_class=_CustomReasoningAdapter,
+            chat_template_kwargs={"reasoning_effort": None},
+        )
+        for chunk in (
+            CompletionOutput(
+                index=0,
+                text="<think>step ",
+                token_ids=[151667, 2001],
+                cumulative_logprob=None,
+                logprobs=None,
+            ),
+            CompletionOutput(
+                index=0,
+                text="one</think>ok",
+                token_ids=[2002, 151668, 2003],
+                cumulative_logprob=None,
+                logprobs=None,
+                finish_reason="stop",
+            ),
+        ):
+            post.process_output(chunk)
+
+        assert seen == [
+            ("", "<think>step ", [], [151667, 2001]),
+            (
+                "<think>step ",
+                "<think>step one</think>ok",
+                [151667, 2001],
+                [151667, 2001, 2002, 151668, 2003],
+            ),
+        ]
+        assert post.previous_text == ""
+        assert post.previous_token_ids._tokens == []
+
+    def test_previous_text_skipped_without_streaming_consumer(
+        self,
+        tokenizer,
+        qwen3_coder_request_for_sampling,
+        sampling_params,
+    ):
+        """Accumulated text/token history stays empty when parsers only consume deltas."""
+        # 1. Stock ParserEngine reasoning + tool parsers skip both text and token history.
+        streaming_engine = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_id="req-streaming-engine-pair",
+            request_for_sampling=qwen3_coder_request_for_sampling,
+            sampling_params=sampling_params,
+            prompt_token_ids=PROMPT_TOKEN_IDS,
+            tool_parser=_make_qwen3_tool_parser(
+                tokenizer, qwen3_coder_request_for_sampling.tools
+            ),
+            reasoning_parser_class=_resolve_qwen3_reasoning_parser_class(),
+            chat_template_kwargs={"reasoning_effort": None},
+            stream_response=True,
+        )
+        engine_chunks = [
+            CompletionOutput(
+                index=0,
+                text="<think>Need ",
+                token_ids=[151667, 1001],
+                cumulative_logprob=None,
+                logprobs=None,
+            ),
+            CompletionOutput(
+                index=0,
+                text="the weather.</think>\n<function=get_weather>\n<parameter=location>\nNYC\n</parameter>\n",
+                token_ids=[1002, 151668, 1003],
+                cumulative_logprob=None,
+                logprobs=None,
+            ),
+            CompletionOutput(
+                index=0,
+                text="</function>",
+                token_ids=[1004],
+                cumulative_logprob=None,
+                logprobs=None,
+                finish_reason="stop",
+            ),
+        ]
+        results = []
+        for chunk in engine_chunks:
+            res = streaming_engine.process_output(chunk)
+            assert streaming_engine.previous_text == ""
+            assert streaming_engine.previous_token_ids._tokens == []
+            if res is not None:
+                results.append(res)
+        assert _collect_reasoning(results) == "Need the weather."
+        tool_calls = _collect_tool_calls(results)
+        assert len(tool_calls) == 1
+        assert tool_calls[0]["function"]["name"] == "get_weather"
+        assert json.loads(tool_calls[0]["function"]["arguments"]) == {"location": "NYC"}
+
+        # 2. Non-streaming tool request with stock ParserEngine reasoning skips both histories.
+        non_streaming_engine = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_id="req-non-streaming-engine-pair",
+            request_for_sampling=qwen3_coder_request_for_sampling,
+            sampling_params=sampling_params,
+            prompt_token_ids=PROMPT_TOKEN_IDS,
+            tool_parser=_make_qwen3_tool_parser(
+                tokenizer, qwen3_coder_request_for_sampling.tools
+            ),
+            reasoning_parser_class=_resolve_qwen3_reasoning_parser_class(),
+            chat_template_kwargs={"reasoning_effort": None},
+            stream_response=False,
+        )
+        results = []
+        for chunk in engine_chunks:
+            res = non_streaming_engine.process_output(chunk)
+            assert non_streaming_engine.previous_text == ""
+            assert non_streaming_engine.previous_token_ids._tokens == []
+            if res is not None:
+                results.append(res)
+        assert _collect_reasoning(results) == "Need the weather."
+        tool_calls = _collect_tool_calls(results)
+        assert len(tool_calls) == 1
+        assert tool_calls[0]["function"]["name"] == "get_weather"
+        assert json.loads(tool_calls[0]["function"]["arguments"]) == {"location": "NYC"}
+
+        # 3. Buffered _tool_text_buffer (</think> + <tool_call> in one chunk) does not
+        # accumulate previous_text while collecting chunks.
+        buffered_hermes = StreamingPostProcessor(
+            tokenizer=tokenizer,
+            request_id="req-buffered-tool-text",
+            request_for_sampling=qwen3_coder_request_for_sampling,
+            sampling_params=sampling_params,
+            prompt_token_ids=PROMPT_TOKEN_IDS,
+            tool_parser=Hermes2ProToolParser(tokenizer),
+            reasoning_parser_class=_resolve_qwen3_reasoning_parser_class(),
+            chat_template_kwargs={"reasoning_effort": None},
+            stream_response=True,
+        )
+        buffered_chunks = [
+            CompletionOutput(
+                index=0,
+                text='<think>check</think><tool_call>{"name": "get_weather", ',
+                token_ids=[151667, 1001, 151668, 151657, 1002],
+                cumulative_logprob=None,
+                logprobs=None,
+            ),
+            CompletionOutput(
+                index=0,
+                text='"arguments": {"location": "NYC"}}',
+                token_ids=[1003],
+                cumulative_logprob=None,
+                logprobs=None,
+            ),
+            CompletionOutput(
+                index=0,
+                text="</tool_call>",
+                token_ids=[151658],
+                cumulative_logprob=None,
+                logprobs=None,
+                finish_reason="stop",
+            ),
+        ]
+        results = []
+        for chunk in buffered_chunks:
+            res = buffered_hermes.process_output(chunk)
+            assert buffered_hermes.previous_text == ""
+            assert buffered_hermes.previous_token_ids._tokens == []
+            if res is not None:
+                results.append(res)
+        assert _collect_reasoning(results) == "check"
+        tool_calls = _collect_tool_calls(results)
+        assert len(tool_calls) == 1
+        assert tool_calls[0]["function"]["name"] == "get_weather"
+        assert json.loads(tool_calls[0]["function"]["arguments"]) == {"location": "NYC"}
 
     def test_qwen3_streaming_tool_parser_reads_only_delta(
         self, tokenizer, qwen3_coder_request_for_sampling
@@ -2745,21 +3003,33 @@ class TestStreamingTokenIdPrefix:
             def __getitem__(self, index):
                 raise AssertionError("The parser read a history token")
 
+        class UnreadableText:
+            def __len__(self):
+                raise AssertionError("The parser read the text history length")
+
+            def __getitem__(self, index):
+                raise AssertionError("The parser read the text history")
+
+            def __bool__(self):
+                raise AssertionError("The parser inspected the text history")
+
+            def __getattr__(self, name):
+                raise AssertionError(f"The parser accessed text history.{name}")
+
         tool = _make_qwen3_tool_parser(
             tokenizer, qwen3_coder_request_for_sampling.tools
         )
         history = UnreadableHistory()
-        previous_text = ""
+        text_history = UnreadableText()
         results = []
         chunks = (
             "<function=get_weather>\n<parameter=location>\nNYC\n</parameter>\n",
             "</function>",
         )
         for i, text in enumerate(chunks):
-            current_text = previous_text + text
             delta = tool.extract_tool_calls_streaming(
-                previous_text=previous_text,
-                current_text=current_text,
+                previous_text=text_history,
+                current_text=text_history,
                 delta_text=text,
                 previous_token_ids=history,
                 current_token_ids=history,
@@ -2768,7 +3038,6 @@ class TestStreamingTokenIdPrefix:
             )
             if delta is not None:
                 results.append({"delta": delta.model_dump(exclude_none=True)})
-            previous_text = current_text
         final = tool.finish_streaming()
         if final is not None:
             results.append({"delta": final.model_dump(exclude_none=True)})
@@ -2776,3 +3045,28 @@ class TestStreamingTokenIdPrefix:
         assert len(tool_calls) == 1
         assert tool_calls[0]["function"]["name"] == "get_weather"
         assert json.loads(tool_calls[0]["function"]["arguments"]) == {"location": "NYC"}
+
+        reasoning = _resolve_qwen3_reasoning_parser_class()(tokenizer)
+        reasoning.adjust_initial_state_from_prompt(PROMPT_TOKEN_IDS)
+        reasoning_results = []
+        for text, token_ids in (
+            ("<think>step ", [151667, 1001]),
+            ("one</think>ok", [1002, 151668, 1003]),
+        ):
+            delta = reasoning.extract_reasoning_streaming(
+                previous_text=text_history,
+                current_text=text_history,
+                delta_text=text,
+                previous_token_ids=history,
+                current_token_ids=history,
+                delta_token_ids=token_ids,
+            )
+            if delta is not None:
+                reasoning_results.append({"delta": delta.model_dump(exclude_none=True)})
+        final_reasoning = reasoning.finish_streaming()
+        if final_reasoning is not None:
+            reasoning_results.append(
+                {"delta": final_reasoning.model_dump(exclude_none=True)}
+            )
+        assert _collect_reasoning(reasoning_results) == "step one"
+        assert "".join(r["delta"].get("content", "") for r in reasoning_results) == "ok"
