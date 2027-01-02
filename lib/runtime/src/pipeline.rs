@@ -11,7 +11,7 @@ pub use crate::routing_policy::{
 };
 pub use network::egress::addressed_router::{
     AddressedPushRouter, AddressedRequest, StreamingDispatch, attach_first_response_guard,
-    propagate_first_response_guard,
+    defer_cancellation_until_prologue, propagate_first_response_guard,
 };
 pub use network::egress::push_router::{
     MultimodalCacheIndex, MultimodalCacheKeyExtractor, PinnedRoute, PushRouter, PushRouterOptions,

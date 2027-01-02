@@ -14,27 +14,35 @@
 //! the pipeline between them, so a `map_err` anywhere in the middle that rebuilds the
 //! error with `anyhow!("{e}")` would drop the source chain and silently restore the 500.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use anyhow::Error;
 use dynamo_frontend_protocols::Annotated;
 use dynamo_frontend_protocols::openai::chat_completions::{
     NvCreateChatCompletionRequest, NvCreateChatCompletionStreamResponse,
 };
+use dynamo_frontend_protocols::worker::FinishReason;
 use dynamo_frontend_protocols::worker::llm_backend::BackendOutput;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 use dynamo_llm::http::service::service_v2::HttpService;
+use dynamo_metrics::request::{Endpoint, ErrorType, Metrics, RequestType, Status};
 use dynamo_model_card::local_model::runtime_config::{
     SUPPORTED_INPUT_MODALITIES, TOKEN_BUDGET_RUNTIME_KEY, TokenBudget,
 };
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_runtime::CancellationToken;
+use dynamo_runtime::engine::AsyncEngineContext;
 use dynamo_runtime::pipeline::{
     AsyncEngine, AsyncEngineContextProvider, ManyOut, Operator, ResponseStream, SingleIn,
     async_trait,
 };
 use reqwest::StatusCode;
+use tokio::sync::Notify;
+
+#[path = "common/request_metrics.rs"]
+mod request_metrics;
 
 #[path = "common/ports.rs"]
 mod ports;
@@ -59,11 +67,16 @@ const REQUIRES_USER_TEMPLATE: &str = "\
     {{ messages[0]['content'] }}";
 
 /// Terminal engine for the pipeline. The rejecting-template requests never reach it.
-struct EchoBackend;
+#[derive(Default)]
+struct TestBackend {
+    fail: bool,
+    waiting: Option<Arc<Notify>>,
+    context: OnceLock<Arc<dyn AsyncEngineContext>>,
+}
 
 #[async_trait]
 impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>>, Error>
-    for EchoBackend
+    for TestBackend
 {
     async fn generate(
         &self,
@@ -72,14 +85,20 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>
         let (_request, context) = request.transfer(());
         let ctx = context.context();
 
+        let finish = if self.fail {
+            self.context.set(ctx.clone()).unwrap();
+            FinishReason::Error("worker failed".into())
+        } else {
+            FinishReason::Stop
+        };
         let output = BackendOutput {
             token_ids: vec![],
             tokens: vec![],
-            text: Some("ok".to_string()),
+            text: (!self.fail).then(|| "ok".to_string()),
             cum_log_probs: None,
             log_probs: None,
             top_logprobs: None,
-            finish_reason: Some(dynamo_frontend_protocols::worker::FinishReason::Stop),
+            finish_reason: Some(finish),
             stop_reason: None,
             index: Some(0),
             completion_usage: None,
@@ -91,8 +110,14 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<BackendOutput>
             jailed_text: None,
         };
 
+        let waiting = self.waiting.clone();
+        let worker = ctx.clone();
         Ok(ResponseStream::new(
             Box::pin(futures::stream::once(async move {
+                if let Some(waiting) = waiting {
+                    waiting.notify_one();
+                    worker.killed().await;
+                }
                 Annotated::from_data(output)
             })),
             ctx,
@@ -110,10 +135,10 @@ struct PreprocessingChatEngine {
 }
 
 impl PreprocessingChatEngine {
-    fn new(mdc: ModelDeploymentCard) -> Self {
+    fn new(mdc: ModelDeploymentCard, backend: Arc<TestBackend>) -> Self {
         Self {
             preprocessor: OpenAIPreprocessor::new(mdc).expect("failed to build preprocessor"),
-            backend: Arc::new(EchoBackend),
+            backend,
         }
     }
 }
@@ -135,6 +160,7 @@ impl
 }
 
 struct TestService {
+    metrics: Arc<Metrics>,
     port: u16,
     client: reqwest::Client,
     cancel: CancellationToken,
@@ -147,6 +173,10 @@ impl TestService {
     /// Registers the same model twice, differing only in chat template: one that renders
     /// any history, and one that refuses a history without a user turn.
     async fn start() -> Self {
+        Self::with_backend(Arc::new(TestBackend::default())).await
+    }
+
+    async fn with_backend(backend: Arc<TestBackend>) -> Self {
         let mut template = tempfile::Builder::new()
             .suffix(".jinja")
             .tempfile()
@@ -186,7 +216,7 @@ impl TestService {
                     .unwrap();
             }
             let checksum = mdc.mdcsum().to_string();
-            let engine = Arc::new(PreprocessingChatEngine::new(mdc.clone()));
+            let engine = Arc::new(PreprocessingChatEngine::new(mdc.clone(), backend.clone()));
             service
                 .model_manager()
                 .add_chat_completions_model_with_card(model, &checksum, mdc, engine)
@@ -194,6 +224,7 @@ impl TestService {
         }
 
         let cancel = CancellationToken::new();
+        let metrics = service.state_clone().metrics_clone();
         let join = service.spawn_with_listener(cancel.clone(), listener).await;
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -201,6 +232,7 @@ impl TestService {
             .expect("failed to build HTTP client");
 
         let service = Self {
+            metrics,
             port,
             client,
             cancel,
@@ -274,6 +306,70 @@ impl TestService {
             .expect("HTTP service task panicked")
             .expect("HTTP service returned an error");
     }
+}
+
+/// The real preprocessor calls stop_generating on FinishReason::Error,
+/// including when the client is still waiting for its response.
+#[rstest::rstest]
+#[tokio::test]
+#[serial_test::serial(failure_metrics)]
+async fn unary_worker_error_metrics(#[values(false, true)] disconnect: bool) {
+    let before = request_metrics::internal_failures();
+    let backend = Arc::new(TestBackend {
+        fail: true,
+        waiting: disconnect.then(|| Arc::new(Notify::new())),
+        ..Default::default()
+    });
+    let service = TestService::with_backend(backend.clone()).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let request = service.post_assistant_only(ACCEPTING_MODEL, false);
+        if let Some(waiting) = &backend.waiting {
+            tokio::select! {
+                response = request => panic!("unexpected response before disconnect: {response:?}"),
+                _ = waiting.notified() => {}
+            }
+            request_metrics::assert_cancelled(
+                &service.metrics,
+                ACCEPTING_MODEL,
+                Endpoint::ChatCompletions,
+                RequestType::Unary,
+            )
+            .await;
+            assert!(backend.context.get().unwrap().is_killed());
+        } else {
+            let response = request.await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(body["code"], 500);
+            let errors = |kind| {
+                service.metrics.get_request_counter(
+                    ACCEPTING_MODEL,
+                    &Endpoint::ChatCompletions,
+                    &RequestType::Unary,
+                    &Status::Error,
+                    &kind,
+                )
+            };
+            let ctx = backend.context.get().unwrap();
+            assert!(ctx.is_stopped() && !ctx.is_killed());
+            assert_eq!(
+                [errors(ErrorType::Internal), errors(ErrorType::Cancelled)],
+                [1, 0]
+            );
+            assert_eq!(service.metrics.get_inflight_count(ACCEPTING_MODEL), 0);
+        }
+        assert_eq!(
+            request_metrics::internal_failures(),
+            before + u64::from(!disconnect)
+        );
+        assert_eq!(
+            service.metrics.get_client_disconnect_count(),
+            i64::from(disconnect)
+        );
+    })
+    .await
+    .expect("worker error should finish the request");
+    service.shutdown().await;
 }
 
 #[tokio::test]

@@ -6635,13 +6635,17 @@ async fn builtin_hard_affinity_hit_logs_selected_worker() {
 async fn prefill_prepare_failure_releases_the_booking_before_the_request_counts() {
     let (router, runtime) = router(None).await;
     let started_before = router.request_metrics.requests_started_total.get();
+    let dispatch = super::PrefillDispatchStart::default();
     let error = router
-        .select_and_dispatch_prefill(Context::new(request()), |_, _| -> Result<(), Error> {
-            Err(anyhow::anyhow!("prepare failed"))
-        })
+        .select_and_dispatch_prefill(
+            Context::new(request()),
+            &dispatch,
+            |_, _| -> Result<(), Error> { Err(anyhow::anyhow!("prepare failed")) },
+        )
         .await
         .err()
         .expect("a failed prepare must fail the request");
+    assert!(!dispatch.is_started());
     assert!(format!("{error:#}").contains("prepare failed"));
     assert_eq!(
         router.request_metrics.requests_started_total.get(),

@@ -169,7 +169,8 @@ impl PrefillRouter {
         session_affinity_ttl_secs: Option<u64>,
         session_affinity_mode: SessionAffinityMode,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|self_weak| Self {
+            self_weak: self_weak.clone(),
             binding: arc_swap::ArcSwapOption::empty(),
             handoff_needs_prefill: std::sync::atomic::AtomicBool::new(false),
             target: parking_lot::Mutex::new(None),
@@ -318,7 +319,8 @@ impl PrefillRouter {
                 .as_ref()
                 .is_some_and(crate::plugins::RouterPluginBuilder::has_request_classifier);
 
-        let router = Arc::new(Self {
+        let router = Arc::new_cyclic(|self_weak| Self {
+            self_weak: self_weak.clone(),
             binding: arc_swap::ArcSwapOption::empty(),
             handoff_needs_prefill: std::sync::atomic::AtomicBool::new(false),
             target: parking_lot::Mutex::new(None),
@@ -939,7 +941,20 @@ impl PrefillRouter {
         }
     }
 
-    #[cfg(test)]
+    /// Install an in-process prefill host without starting discovery or transport.
+    #[cfg(feature = "testing")]
+    pub fn set_test_host(&self, endpoint: &Endpoint, router: Arc<RoutingHost>) {
+        self.set_test_binding(Some(Arc::new(PrefillBinding {
+            target_id: WorkerSetTarget::Legacy(endpoint.clone()).id(),
+            endpoint_id: endpoint.id(),
+            router,
+            prefill_router_mode: RouterMode::RoundRobin,
+            encoder_result_requires_prefill: false,
+            owns_request_classifier: false,
+        })));
+    }
+
+    #[cfg(any(test, feature = "testing"))]
     pub(super) fn set_test_binding(&self, binding: Option<Arc<PrefillBinding>>) {
         let _target = self.target.lock();
         if let Some(binding) = &binding {

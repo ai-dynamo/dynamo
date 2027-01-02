@@ -144,22 +144,14 @@ mod monitor_tests {
             )
         }
 
-        // The connection monitor task reacts to handle drops asynchronously.
-        async fn assert_killed(&self) {
-            tokio::time::timeout(Duration::from_secs(1), self.context.killed())
-                .await
-                .expect("dropping an armed stream handle must kill the context");
+        fn assert_killed(&self) {
+            assert!(self.context.is_killed());
             assert_eq!(self.metrics.get_client_disconnect_count(), 1);
             assert_eq!(self.metrics.get_cancellation_count(&self.labels()), 1);
         }
 
-        async fn assert_not_killed(&self) {
-            assert!(
-                tokio::time::timeout(Duration::from_millis(100), self.context.killed())
-                    .await
-                    .is_err(),
-                "a disarmed stream handle must not kill the context"
-            );
+        fn assert_not_killed(&self) {
+            assert!(!self.context.is_killed());
             assert_eq!(self.metrics.get_client_disconnect_count(), 0);
             assert_eq!(self.metrics.get_cancellation_count(&self.labels()), 0);
         }
@@ -224,7 +216,7 @@ mod monitor_tests {
                 .await;
         assert_eq!(ids, ["0", "1", "2"].map(|id| Some(id.to_string())));
         f.assert_counted(true);
-        f.assert_not_killed().await;
+        f.assert_not_killed();
     }
 
     async fn context_stop<T>(endpoint: Endpoint) {
@@ -243,7 +235,7 @@ mod monitor_tests {
         assert!(next.is_none());
         drop(monitored);
         f.assert_counted(false);
-        f.assert_killed().await;
+        f.assert_killed();
     }
 
     async fn drop_unconsumed<T>(endpoint: Endpoint) {
@@ -252,7 +244,7 @@ mod monitor_tests {
             grpc_monitor_for_disconnects(items::<T>(3), f.context.clone(), guard, handle);
         drop(monitored);
         f.assert_counted(false);
-        f.assert_killed().await;
+        f.assert_killed();
     }
 
     async fn drop_partly_consumed<T>(endpoint: Endpoint) {
@@ -267,7 +259,7 @@ mod monitor_tests {
         assert_eq!(first.id.as_deref(), Some("0"));
         drop(monitored);
         f.assert_counted(false);
-        f.assert_killed().await;
+        f.assert_killed();
     }
 
     async fn run_all_monitor_cases<T>(endpoint: Endpoint) {

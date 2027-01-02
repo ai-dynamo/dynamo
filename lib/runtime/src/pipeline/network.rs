@@ -172,15 +172,24 @@ pub trait ResponseService {
     async fn register(&self, options: StreamOptions) -> PendingConnections;
 }
 
+/// What must survive cancellation while waiting for a worker's prologue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResponseSetup {
+    Ordinary,
+    /// Keep the registration alive until the worker settles its media access.
+    Retained,
+    /// Keep admission live too, so decode can claim the staged KV.
+    StagedDecode,
+}
+
 /// A response plane that registers each response stream by id and leaves any
 /// request stream to the TCP callback server. QUIC and Velo work this way.
 #[async_trait]
 pub(crate) trait RegisteredResponsePlane: Send + Sync {
-    /// QUIC ignores `defer_cancellation_until_prologue`.
     fn register_stream(
         self: Arc<Self>,
         context: Arc<dyn AsyncEngineContext>,
-        defer_cancellation_until_prologue: bool,
+        setup: ResponseSetup,
     ) -> Result<RegisteredStream<StreamReceiver>>;
 
     /// Link a registration to its worker. Returns `false` and cancels the

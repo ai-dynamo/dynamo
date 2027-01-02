@@ -306,6 +306,23 @@ newer booking that reused the same request id and worker.
   staged for it. The stages it still runs share one `CleanupBudget`, which starts the first
   time a stage sees the stopped context. When the budget runs out, the stage gives up and logs
   that the staged blocks will sit until they expire.
+  A non-bootstrap prefill worker can stage KV before its first response reaches the router.
+  If a disconnected caller drops the handoff after dispatch starts, the router
+  continues the same operation in the background. One 120-second deadline covers
+  transport setup, the first response, the remaining prefill frames and decode
+  dispatch. The route keeps its original budget. Selection and admission before
+  dispatch remain cancellable.
+  For requests without an encoder export, a client disconnect ends the caller's
+  wait and releases its HTTP queue and in-flight guards. The router finishes
+  any dispatched handoff within the same deadline.
+  For staged decode, TCP, QUIC and Velo defer stop and kill until the response prologue.
+  The worker sends it after its engine takes the request. The router still owns
+  the pending registration, so an earlier establishment timeout or the cleanup
+  deadline can end the wait. No extra task or timeout starts at the handshake.
+  An empty stream, a failure before transfer or a terminal prefill needs no decode.
+  After a valid transfer, a late prefill error still allows cleanup on disconnect.
+  A live caller receives that error without starting decode. With bootstrap information,
+  prefill can run concurrently with decode as described in the prefill hop above.
 - A request that took the conditional bypass reached decode without staged KV, so it cancels
   normally.
 - Encoder handoffs retain the caller's context. For producers advertising

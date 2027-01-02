@@ -28,6 +28,7 @@ use crate::pipeline::network::RequestPlanePayloadCodec;
 use crate::pipeline::network::RequestType;
 use crate::pipeline::network::ResponsePlaneMode;
 use crate::pipeline::network::ResponseService;
+use crate::pipeline::network::ResponseSetup;
 use crate::pipeline::network::ResponseType;
 use crate::pipeline::network::StreamOptions;
 use crate::pipeline::network::StreamPrologueError;
@@ -133,6 +134,16 @@ pub mod testing {
     pub fn migration_sensitive_error_reasons() -> &'static [&'static str] {
         super::MIGRATION_SENSITIVE_ERROR_REASONS
     }
+}
+
+const DEFER_CANCELLATION_KEY: &str = "dynamo.request_plane.defer_cancellation_until_prologue";
+
+struct DeferCancellationUntilPrologue;
+
+/// Defer stop or kill until the worker returns its response prologue.
+/// The caller can still drop the pending dispatch at its deadline.
+pub fn defer_cancellation_until_prologue<T: Data>(context: &mut context::Context<T>) {
+    context.insert(DEFER_CANCELLATION_KEY, DeferCancellationUntilPrologue);
 }
 
 const FIRST_RESPONSE_GUARD_CONTEXT_KEY: &str = "dynamo.request_plane.first_response_guard";
@@ -289,9 +300,8 @@ enum PrologueWait {
     /// Fail with `ResponseTimeout` if the stream is not established within this
     /// long after the ACK. Expiry drops the response registration.
     Deadline(Duration),
-    /// First-response-guarded dispatch: cancellation is deferred until the
-    /// prologue and the wait is unbounded here. `acked` fires after the ACK so
-    /// the caller can bound its own wait.
+    /// The detached dispatch retains its guard until the worker settles.
+    /// `acked` lets the caller bound its own wait independently.
     Retained {
         acked: Option<tokio::sync::oneshot::Sender<()>>,
     },
@@ -821,8 +831,17 @@ impl AddressedPushRouter {
         U: Data + for<'de> Deserialize<'de> + MaybeError,
     {
         let engine_ctx = context.context();
-        let defer_cancellation_until_prologue =
-            matches!(prologue_wait, PrologueWait::Retained { .. });
+        let setup = if context
+            .get_optional::<DeferCancellationUntilPrologue>(DEFER_CANCELLATION_KEY)
+            .map_err(Error::msg)?
+            .is_some()
+        {
+            ResponseSetup::StagedDecode
+        } else if matches!(prologue_wait, PrologueWait::Retained { .. }) {
+            ResponseSetup::Retained
+        } else {
+            ResponseSetup::Ordinary
+        };
 
         let queue_start = Instant::now();
         REQUEST_PLANE_INFLIGHT.inc();
@@ -835,11 +854,7 @@ impl AddressedPushRouter {
         // registration also stays armed while waiting for the response prologue;
         // the request-stream registration is handed off to its forwarder below.
         let (send_registered, recv_registered) = self
-            .register_streams(
-                engine_ctx.clone(),
-                enable_request_stream,
-                defer_cancellation_until_prologue,
-            )
+            .register_streams(engine_ctx.clone(), enable_request_stream, setup)
             .await?;
 
         // Tombstone check: if discovery already removed the worker, fail fast
@@ -1019,7 +1034,7 @@ impl AddressedPushRouter {
         &self,
         engine_ctx: Arc<dyn crate::engine::AsyncEngineContext>,
         enable_request_stream: bool,
-        defer_cancellation_until_prologue: bool,
+        setup: ResponseSetup,
     ) -> Result<(
         Option<RegisteredStream<StreamSender>>,
         RegisteredStream<StreamReceiver>,
@@ -1030,7 +1045,7 @@ impl AddressedPushRouter {
                     .context(engine_ctx)
                     .enable_request_stream(enable_request_stream)
                     .enable_response_stream(true)
-                    .defer_cancellation_until_prologue(defer_cancellation_until_prologue)
+                    .defer_cancellation_until_prologue(setup != ResponseSetup::Ordinary)
                     .build()?;
                 let pending: PendingConnections = responses.register(options).await;
                 pending.into_parts()
@@ -1050,11 +1065,7 @@ impl AddressedPushRouter {
                 };
                 (
                     send_stream,
-                    Some(
-                        responses
-                            .clone()
-                            .register_stream(engine_ctx, defer_cancellation_until_prologue)?,
-                    ),
+                    Some(responses.clone().register_stream(engine_ctx, setup)?),
                 )
             }
         };
@@ -1847,8 +1858,19 @@ mod tests {
         assert_eq!(guard_dropped_rx.try_recv(), Ok(()));
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum Dispatch {
+        Ordinary,
+        Deferred,
+        Retained,
+    }
+
+    #[rstest::rstest]
+    #[case::ordinary(Dispatch::Ordinary)]
+    #[case::caller_owned(Dispatch::Deferred)]
+    #[case::retained(Dispatch::Retained)]
     #[tokio::test]
-    async fn first_response_guard_defers_cancellation_until_prologue() {
+    async fn cancellation_during_response_setup(#[case] dispatch: Dispatch) {
         #[derive(Serialize)]
         struct SignalsDrop {
             value: u64,
@@ -1921,7 +1943,6 @@ mod tests {
                         } else {
                             AddressedPushRouter::new(client, server).unwrap()
                         };
-                        let (guard_dropped_tx, mut guard_dropped_rx) = oneshot::channel();
                         let (request_dropped_tx, mut request_dropped_rx) = oneshot::channel();
                         let mut request = Context::new(AddressedRequest::new(
                             SignalsDrop {
@@ -1930,10 +1951,19 @@ mod tests {
                             },
                             "worker".into(),
                         ));
-                        attach_first_response_guard(
-                            &mut request,
-                            Arc::new(DropSignal(Some(guard_dropped_tx))),
-                        );
+                        let mut guard_dropped = if dispatch == Dispatch::Retained {
+                            let (tx, rx) = oneshot::channel();
+                            attach_first_response_guard(
+                                &mut request,
+                                Arc::new(DropSignal(Some(tx))),
+                            );
+                            Some(rx)
+                        } else {
+                            if dispatch == Dispatch::Deferred {
+                                super::defer_cancellation_until_prologue(&mut request);
+                            }
+                            None
+                        };
                         let context = request.context();
                         let generation = tokio::spawn(async move {
                             let response: ManyOut<Annotated<u64>> =
@@ -1943,7 +1973,9 @@ mod tests {
                         let connection_info = connection_rx.recv().await.unwrap();
                         // The frame is sent: the typed request is gone, the guard is not.
                         assert_eq!(request_dropped_rx.try_recv(), Ok(()));
-                        assert_eq!(guard_dropped_rx.try_recv(), Err(TryRecvError::Empty));
+                        if let Some(rx) = &mut guard_dropped {
+                            assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+                        }
                         let worker_context = Context::with_id_and_metadata(
                             (),
                             context.id().to_string(),
@@ -1975,6 +2007,14 @@ mod tests {
                             )
                         };
 
+                        if dispatch == Dispatch::Ordinary {
+                            context.kill();
+                            worker_context.killed().await;
+                            let mut response = generation.await.unwrap().unwrap();
+                            assert!(response.next().await.is_none());
+                            continue;
+                        }
+
                         for kill in [false, true] {
                             if kill {
                                 context.kill();
@@ -1985,9 +2025,20 @@ mod tests {
                             tokio::time::advance(Duration::from_millis(100)).await;
                             tokio::time::resume();
                             assert!(!worker_context.is_stopped());
-                            assert_eq!(guard_dropped_rx.try_recv(), Err(TryRecvError::Empty));
+                            if let Some(rx) = &mut guard_dropped {
+                                assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+                            }
                             assert!(!generation.is_finished());
                         }
+
+                        let Some(guard_dropped_rx) = guard_dropped else {
+                            // Expiring the caller's budget must tear down a pending
+                            // registration even while the worker withholds its prologue.
+                            generation.abort();
+                            assert!(generation.await.unwrap_err().is_cancelled());
+                            worker_context.killed().await;
+                            continue;
+                        };
 
                         if let Some(sender) = &mut tcp_sender {
                             sender
@@ -2014,7 +2065,7 @@ mod tests {
                     runtime.velo_response_service().shutdown().await;
                 })
                 .await
-                .expect("guarded dispatch did not complete after the error prologue");
+                .expect("dispatch did not release its response registration");
             },
         )
         .await;

@@ -24,6 +24,7 @@ use dynamo_model_card::{endpoint_type::EndpointType, model_card::ModelDeployment
 use dynamo_runtime::metrics::prometheus_names::{frontend_service, name_prefix};
 use dynamo_runtime::{
     CancellationToken,
+    engine::AsyncEngineContext,
     error::{DynamoError, ErrorType as DynamoErrorType},
     pipeline::{
         AsyncEngine, AsyncEngineContextProvider, ManyOut, ResponseStream, SingleIn, async_trait,
@@ -41,6 +42,12 @@ use std::{
 };
 use tokio::time::timeout;
 use tokio_util::codec::FramedRead;
+
+#[path = "common/batch_handoff.rs"]
+mod batch_handoff;
+
+#[path = "common/request_metrics.rs"]
+mod request_metrics;
 
 #[path = "common/ports.rs"]
 mod ports;
@@ -99,9 +106,19 @@ fn audio_response(
     })
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy)]
+enum AudioTail {
+    Complete,
+    Failed,
+    ErrorFrame,
+    BadData,
+    KilledEof,
+}
+
 struct ChunkedAudioEngine {
     release: Arc<tokio::sync::Notify>,
+    tail: AudioTail,
+    stop: bool,
 }
 
 #[async_trait]
@@ -122,10 +139,30 @@ impl
         let request_id = ctx.id().to_string();
         let model = request.model.unwrap_or_default();
         let release = self.release.clone();
+        let tail = self.tail;
+        let stop = self.stop;
         let stream = stream! {
             yield audio_response(&request_id, &model, "pcm", b"first-", "in_progress");
             release.notified().await;
-            yield audio_response(&request_id, &model, "pcm", b"second", "completed");
+            // Stop and yield in the same poll so the ready frame wins the biased select.
+            if stop {
+                ctx.stop();
+            }
+            match tail {
+                AudioTail::Complete => {
+                    yield audio_response(&request_id, &model, "pcm", b"second", "completed");
+                }
+                AudioTail::Failed => {
+                    yield audio_response(&request_id, &model, "pcm", b"", "failed");
+                }
+                AudioTail::ErrorFrame => yield Annotated::from_error("audio generation failed"),
+                AudioTail::BadData => {
+                    let mut frame = audio_response(&request_id, &model, "pcm", b"", "completed");
+                    frame.data.as_mut().unwrap().data[0].b64_json = None;
+                    yield frame;
+                }
+                AudioTail::KilledEof => ctx.kill(),
+            }
         };
 
         Ok(ResponseStream::new(Box::pin(stream), response_ctx))
@@ -134,6 +171,7 @@ impl
 
 #[derive(Default)]
 struct CompleteAudioEngine {
+    stop: bool,
     waiting: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
 }
@@ -156,6 +194,7 @@ impl
         let request_id = ctx.id().to_string();
         let output_format = request.response_format.unwrap_or_else(|| "wav".to_string());
         let model = request.model.unwrap_or_default();
+        let stop = self.stop;
         let waiting = self.waiting.clone();
         let release = self.release.clone();
         let stream = stream! {
@@ -169,6 +208,9 @@ impl
                 b"complete-audio",
                 "completed",
             );
+            if stop {
+                ctx.stop();
+            }
         };
 
         Ok(ResponseStream::new(Box::pin(stream), response_ctx))
@@ -176,7 +218,8 @@ impl
 }
 
 #[derive(Default)]
-struct FirstAudioGateEngine {
+struct GatedAudioEngine {
+    first: Option<Annotated<NvAudioSpeechResponse>>,
     started: Arc<tokio::sync::Notify>,
     cancelled: Arc<tokio::sync::Notify>,
 }
@@ -187,7 +230,7 @@ impl
         SingleIn<NvCreateAudioSpeechRequest>,
         ManyOut<Annotated<NvAudioSpeechResponse>>,
         Error,
-    > for FirstAudioGateEngine
+    > for GatedAudioEngine
 {
     async fn generate(
         &self,
@@ -198,11 +241,14 @@ impl
         let response_ctx = ctx.clone();
         let started = self.started.clone();
         let cancelled = self.cancelled.clone();
+        let first = self.first.clone();
         let stream = stream! {
+            if let Some(first) = first {
+                yield first;
+            }
             started.notify_one();
             ctx.stopped().await;
             cancelled.notify_one();
-            yield Annotated::from_data(NvAudioSpeechResponse::empty());
         };
 
         Ok(ResponseStream::new(Box::pin(stream), response_ctx))
@@ -213,6 +259,7 @@ async fn start_audio_service(
     engine: OpenAIAudiosStreamingEngine,
 ) -> (
     u16,
+    Arc<Metrics>,
     CancellationToken,
     tokio::task::JoinHandle<anyhow::Result<()>>,
 ) {
@@ -222,8 +269,8 @@ async fn start_audio_service(
         .enable_model_endpoint(EndpointType::Audios, true)
         .unwrap();
     let card = ModelDeploymentCard::with_name_only("audio-model");
-    service
-        .state_clone()
+    let state = service.state_clone();
+    state
         .manager()
         .add_audios_model("audio-model", card.mdcsum(), engine)
         .unwrap();
@@ -231,7 +278,19 @@ async fn start_audio_service(
     let token = CancellationToken::new();
     let task = service.spawn_with_listener(token.clone(), listener).await;
     wait_for_service_ready(port).await;
-    (port, token, task)
+    (port, state.metrics_clone(), token, task)
+}
+
+async fn stop_http_service(
+    token: CancellationToken,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    token.cancel();
+    timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .expect("HTTP service did not stop")
+        .unwrap()
+        .unwrap();
 }
 
 // Add a new long-running test engine
@@ -440,31 +499,82 @@ struct AlwaysFailEngine {}
 const INVALID_ARGUMENT_MESSAGE: &str =
     "Received multimodal data but multimodal processing is not enabled";
 
-/// Engine that yields a single `Backend(InvalidArgument)` error frame as the
-/// first stream event after `delay` — modeling a text-only model refusing
-/// multimodal input. A non-zero delay models a backend that fails only after
-/// the frontend's bounded peek window has elapsed.
-struct InvalidArgumentEngine {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum BackendFailure {
+    GenerateInvalidArgument,
+    GenerateInternal,
+    #[default]
+    FirstFrame,
+    AfterData,
+}
+
+/// Fail at dispatch or in the response stream, optionally waiting for a disconnect.
+#[derive(Default)]
+struct BackendErrorEngine {
     delay: std::time::Duration,
+    failure: BackendFailure,
+    waiting: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl BackendErrorEngine {
+    async fn respond<T: Send + Sync + 'static>(
+        &self,
+        ctx: Arc<dyn AsyncEngineContext>,
+        first: impl FnOnce() -> T,
+    ) -> Result<ManyOut<Annotated<T>>, Error> {
+        if matches!(
+            self.failure,
+            BackendFailure::GenerateInvalidArgument | BackendFailure::GenerateInternal
+        ) {
+            if let Some(waiting) = &self.waiting {
+                waiting.notify_one();
+                ctx.killed().await;
+            }
+            if self.failure == BackendFailure::GenerateInternal {
+                anyhow::bail!("mock dispatch failure");
+            }
+            return Err(invalid_argument_error().into());
+        }
+
+        let first = (self.failure == BackendFailure::AfterData).then(first);
+        let waiting = self.waiting.clone();
+        let delay = self.delay;
+        let worker = ctx.clone();
+        let stream = stream! {
+            if let Some(data) = first {
+                yield Annotated::from_data(data);
+            }
+            if let Some(waiting) = waiting {
+                waiting.notify_one();
+                worker.killed().await;
+            } else if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            yield invalid_argument_error_frame();
+        };
+        Ok(ResponseStream::new(Box::pin(stream), ctx))
+    }
 }
 
 /// Engine that rejects during request admission, before a response stream exists.
 struct AdmissionInvalidArgumentEngine {}
 
+fn invalid_argument_error() -> DynamoError {
+    use dynamo_runtime::error::BackendError;
+    DynamoError::builder()
+        .error_type(DynamoErrorType::Backend(BackendError::InvalidArgument))
+        .message(INVALID_ARGUMENT_MESSAGE)
+        .public_message(INVALID_ARGUMENT_MESSAGE)
+        .build()
+}
+
 fn invalid_argument_error_frame<T>() -> Annotated<T> {
-    use dynamo_runtime::error::{BackendError, ErrorType as DynErrorType};
     Annotated {
         data: None,
         id: None,
         event: Some("error".to_string()),
         comment: None,
-        error: Some(
-            DynamoError::builder()
-                .error_type(DynErrorType::Backend(BackendError::InvalidArgument))
-                .message(INVALID_ARGUMENT_MESSAGE)
-                .public_message(INVALID_ARGUMENT_MESSAGE)
-                .build(),
-        ),
+        error: Some(invalid_argument_error()),
     }
 }
 
@@ -474,20 +584,18 @@ impl
         SingleIn<NvCreateChatCompletionRequest>,
         ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>,
         Error,
-    > for InvalidArgumentEngine
+    > for BackendErrorEngine
 {
     async fn generate(
         &self,
         request: SingleIn<NvCreateChatCompletionRequest>,
     ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
-        let (_request, context) = request.transfer(());
-        let ctx = context.context();
-        let delay = self.delay;
-        let stream = stream! {
-            tokio::time::sleep(delay).await;
-            yield invalid_argument_error_frame();
-        };
-        Ok(ResponseStream::new(Box::pin(stream), ctx))
+        self.respond(request.context(), || {
+            request
+                .response_generator(request.id().to_string())
+                .create_choice(0, Some("first".into()), None, None)
+        })
+        .await
     }
 }
 
@@ -497,20 +605,18 @@ impl
         SingleIn<NvCreateCompletionRequest>,
         ManyOut<Annotated<NvCreateCompletionResponse>>,
         Error,
-    > for InvalidArgumentEngine
+    > for BackendErrorEngine
 {
     async fn generate(
         &self,
         request: SingleIn<NvCreateCompletionRequest>,
     ) -> Result<ManyOut<Annotated<NvCreateCompletionResponse>>, Error> {
-        let (_request, context) = request.transfer(());
-        let ctx = context.context();
-        let delay = self.delay;
-        let stream = stream! {
-            tokio::time::sleep(delay).await;
-            yield invalid_argument_error_frame();
-        };
-        Ok(ResponseStream::new(Box::pin(stream), ctx))
+        self.respond(request.context(), || {
+            request
+                .response_generator(request.id().to_string())
+                .create_choice(0, Some("first".into()), None, None)
+        })
+        .await
     }
 }
 
@@ -2127,9 +2233,7 @@ async fn test_streaming_responses_returns_4xx_on_backend_invalid_argument() {
         .add_chat_completions_model(
             "invalid-arg-model",
             card.mdcsum(),
-            Arc::new(InvalidArgumentEngine {
-                delay: std::time::Duration::ZERO,
-            }),
+            Arc::new(BackendErrorEngine::default()),
         )
         .unwrap();
 
@@ -2171,7 +2275,144 @@ async fn test_streaming_responses_returns_4xx_on_backend_invalid_argument() {
 
 const DELAYED_ERROR_MODEL: &str = "delayed-error-model";
 
-/// Delay before `InvalidArgumentEngine` emits its error frame in the tests
+async fn start_backend_error_service(
+    check: BackendErrorCheck,
+    engine: BackendErrorEngine,
+) -> (
+    u16,
+    Arc<Metrics>,
+    CancellationToken,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .enable_chat_endpoints(true)
+        .enable_cmpl_endpoints(true)
+        .streaming_backend_error_check(check)
+        .build()
+        .unwrap();
+    let state = service.state_clone();
+    let metrics = state.metrics_clone();
+    let card = ModelDeploymentCard::with_name_only(DELAYED_ERROR_MODEL);
+    let engine = Arc::new(engine);
+    state
+        .manager()
+        .add_chat_completions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine.clone())
+        .unwrap();
+    state
+        .manager()
+        .add_completions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine)
+        .unwrap();
+
+    let token = CancellationToken::new();
+    let task = service.spawn_with_listener(token.clone(), listener).await;
+    wait_for_service_ready(port).await;
+    (port, metrics, token, task)
+}
+
+/// A disconnect wins over a late worker error. A live request keeps its
+/// original error message, HTTP status and metric classification.
+#[rstest::rstest]
+#[case::completion(Endpoint::Completions, "/v1/completions", serde_json::json!({"prompt": "hi"}))]
+#[case::batch(Endpoint::Completions, "/v1/completions", serde_json::json!({"prompt": ["a", "b"]}))]
+#[case::chat(
+    Endpoint::ChatCompletions,
+    "/v1/chat/completions",
+    delayed_error_chat_body()
+)]
+#[case::responses(Endpoint::Responses, "/v1/responses", serde_json::json!({"input": "hi"}))]
+#[case::anthropic(Endpoint::AnthropicMessages, "/v1/messages", anthropic_stream_body())]
+#[tokio::test]
+async fn test_unary_backend_error_metrics(
+    #[case] endpoint: Endpoint,
+    #[case] path: &str,
+    #[case] mut body: serde_json::Value,
+    #[values(
+        BackendFailure::GenerateInvalidArgument,
+        BackendFailure::GenerateInternal,
+        BackendFailure::FirstFrame,
+        BackendFailure::AfterData
+    )]
+    failure: BackendFailure,
+    #[values(false, true)] disconnect: bool,
+) {
+    let waiting = disconnect.then(|| Arc::new(tokio::sync::Notify::new()));
+    let (port, metrics, token, task) = start_backend_error_service(
+        BackendErrorCheck::UntilFirstEvent,
+        BackendErrorEngine {
+            failure,
+            waiting: waiting.clone(),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    body["model"] = DELAYED_ERROR_MODEL.into();
+    body["stream"] = false.into();
+    let request = reqwest::Client::new()
+        .post(format!("http://localhost:{port}{path}"))
+        .timeout(std::time::Duration::from_secs(5))
+        .json(&body)
+        .send();
+    if let Some(waiting) = waiting {
+        // Drop the pending HTTP request only once the worker reaches the gate.
+        timeout(std::time::Duration::from_secs(5), async {
+            tokio::select! {
+                result = request => panic!("request finished before disconnect: {result:?}"),
+                _ = waiting.notified() => {}
+            }
+        })
+        .await
+        .expect("worker did not reach the error gate");
+        request_metrics::assert_cancelled(
+            &metrics,
+            DELAYED_ERROR_MODEL,
+            endpoint,
+            RequestType::Unary,
+        )
+        .await;
+    } else {
+        let response = request.await.unwrap();
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap();
+        let anthropic = matches!(endpoint, Endpoint::AnthropicMessages);
+        let message = if anthropic {
+            &body["error"]["message"]
+        } else {
+            &body["message"]
+        };
+        let error_type = if failure == BackendFailure::GenerateInternal {
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(
+                message,
+                if anthropic {
+                    "Internal server error"
+                } else {
+                    "Failed to generate completions"
+                }
+            );
+            ErrorType::Internal
+        } else {
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(message, INVALID_ARGUMENT_MESSAGE);
+            ErrorType::Validation
+        };
+        compare_counter(
+            &metrics,
+            DELAYED_ERROR_MODEL,
+            &endpoint,
+            &RequestType::Unary,
+            &Status::Error,
+            &error_type,
+            1,
+        );
+        assert_eq!(metrics.get_inflight_count(DELAYED_ERROR_MODEL), 0);
+    }
+    stop_http_service(token, task).await;
+}
+
+/// Delay before `BackendErrorEngine` emits its error frame in the tests
 /// below: longer than any bounded peek window they configure, shorter than
 /// the request timeouts.
 ///
@@ -2186,33 +2427,14 @@ async fn post_streaming_with_check(
     path: &str,
     body: serde_json::Value,
 ) -> (StatusCode, String) {
-    let (listener, port) = bind_random_port().await;
-    let service = HttpService::builder()
-        .port(port)
-        .enable_chat_endpoints(true)
-        .enable_cmpl_endpoints(true)
-        .streaming_backend_error_check(check)
-        .build()
-        .unwrap();
-    let state = service.state_clone();
-
-    let token = CancellationToken::new();
-    let cancel_token = token.clone();
-    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
-    wait_for_service_ready(port).await;
-
-    let card = ModelDeploymentCard::with_name_only(DELAYED_ERROR_MODEL);
-    let engine = Arc::new(InvalidArgumentEngine {
-        delay: BACKEND_ERROR_DELAY,
-    });
-    state
-        .manager()
-        .add_chat_completions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine.clone())
-        .unwrap();
-    state
-        .manager()
-        .add_completions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine)
-        .unwrap();
+    let (port, _, token, task) = start_backend_error_service(
+        check,
+        BackendErrorEngine {
+            delay: BACKEND_ERROR_DELAY,
+            ..Default::default()
+        },
+    )
+    .await;
 
     // Bound the headers too, not just the body: under `UntilFirstEvent` the
     // status is what the wait holds, so a regression there hangs here rather
@@ -2233,8 +2455,7 @@ async fn post_streaming_with_check(
         .expect("response body did not finish")
         .unwrap_or_default();
 
-    cancel_token.cancel();
-    task.await.unwrap().unwrap();
+    stop_http_service(token, task).await;
     (status, text)
 }
 
@@ -2479,7 +2700,7 @@ fn anthropic_stream_body() -> serde_json::Value {
 /// Chat engine whose first event is a capacity rejection after `delay`.
 ///
 /// A rejection is the pre-commit error whose classification the wire status
-/// cannot reproduce: `InvalidArgumentEngine`'s bare 400 carries none, and
+/// cannot reproduce: `BackendErrorEngine`'s bare 400 carries none, and
 /// `classify_error_for_metrics` falls back to `Internal` for it — which is what
 /// an unclassified guard already reports.
 struct OverloadedEngine {
@@ -2696,11 +2917,14 @@ async fn test_anthropic_pre_commit_disconnect_is_metered_as_cancelled() {
     task.await.unwrap();
 }
 
-/// A non-streaming response assembled after the client hung up is never
-/// delivered, so it is metered as a cancellation, as chat and Responses do.
+/// A disconnected unary request must release its guard even if the worker
+/// never returns the first event.
+#[rstest::rstest]
+#[case::eof(OnKill::EndStream)]
+#[case::pending(OnKill::StayPending)]
 #[tokio::test]
-async fn test_anthropic_unary_disconnect_is_metered_as_cancelled() {
-    let engine = Arc::new(SilentEngine::new(OnKill::EndStream));
+async fn test_anthropic_unary_disconnect_is_metered_as_cancelled(#[case] on_kill: OnKill) {
+    let engine = Arc::new(SilentEngine::new(on_kill));
     let (port, metrics, cancel_token, task) =
         start_anthropic_first_event_service(engine.clone()).await;
 
@@ -2719,14 +2943,11 @@ async fn test_anthropic_unary_disconnect_is_metered_as_cancelled() {
     assert!(request_task.await.unwrap_err().is_cancelled());
     engine.wait_for_cancellation().await;
 
-    wait_for_counter(
+    request_metrics::assert_cancelled(
         &metrics,
         DELAYED_ERROR_MODEL,
-        &Endpoint::AnthropicMessages,
-        &RequestType::Unary,
-        &Status::Error,
-        &ErrorType::Cancelled,
-        1,
+        Endpoint::AnthropicMessages,
+        RequestType::Unary,
     )
     .await;
 
@@ -2796,11 +3017,6 @@ async fn assert_pre_commit_disconnect_is_recorded_once(on_kill: OnKill) {
         1,
     )
     .await;
-    // The request counter moves when the handler's guard drops; a second
-    // disconnect, if the handler produced one, is recorded by the connection
-    // monitor task after that. Give it a scheduling window so the assertions
-    // below can see it.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     assert_eq!(
         metrics.get_client_disconnect_count(),
@@ -2919,6 +3135,140 @@ impl
     }
 }
 
+const BATCH_MODEL: &str = "batch-sibling-model";
+
+async fn start_batch_service(
+    engine: dynamo_discovery::types::openai::completions::OpenAICompletionsStreamingEngine,
+    chat: Option<OpenAIChatCompletionsStreamingEngine>,
+) -> (
+    u16,
+    Arc<Metrics>,
+    CancellationToken,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let (listener, port) = bind_random_port().await;
+    let service = HttpService::builder()
+        .port(port)
+        .enable_chat_endpoints(chat.is_some())
+        .enable_cmpl_endpoints(true)
+        .streaming_backend_error_check(BackendErrorCheck::UntilFirstEvent)
+        .build()
+        .unwrap();
+    let state = service.state_clone();
+
+    let card = ModelDeploymentCard::with_name_only(BATCH_MODEL);
+    state
+        .manager()
+        .add_completions_model(BATCH_MODEL, card.mdcsum(), engine)
+        .unwrap();
+    if let Some(chat) = chat {
+        state
+            .manager()
+            .add_chat_completions_model(BATCH_MODEL, card.mdcsum(), chat)
+            .unwrap();
+    }
+    let token = CancellationToken::new();
+    let task = service.spawn_with_listener(token.clone(), listener).await;
+    wait_for_service_ready(port).await;
+    (port, state.metrics_clone(), token, task)
+}
+
+enum BatchPrologue {
+    Pending,
+    PromptContext,
+    SeparateContext(Arc<dyn AsyncEngineContext>),
+}
+
+struct BatchDispatchEngine {
+    started: tokio::sync::mpsc::Sender<Arc<dyn AsyncEngineContext>>,
+    prologue: BatchPrologue,
+}
+
+#[async_trait]
+impl
+    AsyncEngine<
+        SingleIn<NvCreateCompletionRequest>,
+        ManyOut<Annotated<NvCreateCompletionResponse>>,
+        Error,
+    > for BatchDispatchEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateCompletionRequest>,
+    ) -> Result<ManyOut<Annotated<NvCreateCompletionResponse>>, Error> {
+        let ctx = request.context();
+        self.started.try_send(ctx.clone()).unwrap();
+        let stream_ctx = match &self.prologue {
+            BatchPrologue::Pending => return std::future::pending().await,
+            BatchPrologue::PromptContext => &ctx,
+            BatchPrologue::SeparateContext(other) => other,
+        };
+        // Make the prologue ready in the same poll as the parent kill.
+        ctx.killed().await;
+        Ok(ResponseStream::new(
+            Box::pin(futures::stream::empty()),
+            stream_ctx.clone(),
+        ))
+    }
+}
+
+#[rstest::rstest]
+#[case::stalled(
+    serde_json::json!(["first", "second"]),
+    RequestType::Unary,
+    BatchPrologue::Pending
+)]
+#[case::late_stream(
+    serde_json::json!([[1, 2], [3, 4]]),
+    RequestType::Stream,
+    BatchPrologue::PromptContext
+)]
+#[case::separate_context(
+    serde_json::json!(["first", "second"]),
+    RequestType::Unary,
+    BatchPrologue::SeparateContext(dynamo_runtime::pipeline::Context::new(()).context())
+)]
+#[tokio::test]
+async fn test_batch_disconnect_during_generate(
+    #[case] prompt: serde_json::Value,
+    #[case] kind: RequestType,
+    #[case] prologue: BatchPrologue,
+) {
+    let (started, mut dispatched) = tokio::sync::mpsc::channel(2);
+    let engine = Arc::new(BatchDispatchEngine { started, prologue });
+    let (port, metrics, token, task) = start_batch_service(engine.clone(), None).await;
+    let stream = matches!(kind, RequestType::Stream);
+    let request = reqwest::Client::new()
+        .post(format!("http://localhost:{port}/v1/completions"))
+        .json(&serde_json::json!({"model": BATCH_MODEL, "prompt": prompt, "stream": stream}))
+        .send();
+
+    // Drop the HTTP request while the first prompt is waiting for its prologue.
+    let limit = std::time::Duration::from_secs(5);
+    let first = tokio::select! {
+        result = request => panic!("request finished before disconnect: {result:?}"),
+        ctx = timeout(limit, dispatched.recv()) => ctx.unwrap().unwrap(),
+    };
+    timeout(limit, first.killed())
+        .await
+        .expect("in-progress prompt was not killed");
+    assert!(first.is_client_disconnected());
+    request_metrics::assert_cancelled(&metrics, BATCH_MODEL, Endpoint::Completions, kind).await;
+    assert_eq!(metrics.get_client_disconnect_count(), 1);
+    assert!(
+        dispatched.is_empty(),
+        "dispatched a prompt after disconnect"
+    );
+    if let BatchPrologue::SeparateContext(ctx) = &engine.prologue {
+        assert!(ctx.is_killed(), "late response stream was left running");
+        assert!(
+            ctx.is_client_disconnected(),
+            "late stream missed the disconnect"
+        );
+    }
+    stop_http_service(token, task).await;
+}
+
 /// One prompt's preflight error stops the prompts still running behind it.
 ///
 /// Each prompt gets its own context so it can carry its own request id. Before
@@ -2927,34 +3277,14 @@ impl
 /// backends generating for a response that would never be sent.
 #[tokio::test]
 async fn test_batch_preflight_error_kills_sibling_prompts() {
-    const MODEL: &str = "batch-sibling-model";
-
-    let (listener, port) = bind_random_port().await;
-    let service = HttpService::builder()
-        .port(port)
-        .enable_cmpl_endpoints(true)
-        .streaming_backend_error_check(BackendErrorCheck::UntilFirstEvent)
-        .build()
-        .unwrap();
-    let state = service.state_clone();
-
-    let token = CancellationToken::new();
-    let cancel_token = token.clone();
-    let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
-    wait_for_service_ready(port).await;
-
-    let card = ModelDeploymentCard::with_name_only(MODEL);
     let engine = Arc::new(BatchSiblingEngine::new());
-    state
-        .manager()
-        .add_completions_model(MODEL, card.mdcsum(), engine.clone())
-        .unwrap();
+    let (port, _, token, task) = start_batch_service(engine.clone(), None).await;
 
     let request_task = tokio::spawn(async move {
         reqwest::Client::new()
             .post(format!("http://localhost:{port}/v1/completions"))
             .json(&serde_json::json!({
-                "model": MODEL,
+                "model": BATCH_MODEL,
                 "stream": true,
                 // The sibling is first so it is running by the time the second
                 // prompt's check fails.
@@ -2974,14 +3304,31 @@ async fn test_batch_preflight_error_kills_sibling_prompts() {
 
     engine.wait_for_sibling_cancellation().await;
 
-    cancel_token.cancel();
-    task.await.unwrap().unwrap();
+    stop_http_service(token, task).await;
 }
 
+#[rstest::rstest]
+#[case::completed(AudioTail::Complete, false, ErrorType::None)]
+#[case::graceful_eof(AudioTail::Complete, true, ErrorType::None)]
+#[case::killed_eof(AudioTail::KilledEof, false, ErrorType::Cancelled)]
+#[case::failed(AudioTail::Failed, false, ErrorType::Internal)]
+#[case::stopped_failed(AudioTail::Failed, true, ErrorType::Cancelled)]
+#[case::error_frame(AudioTail::ErrorFrame, false, ErrorType::Internal)]
+#[case::stopped_error_frame(AudioTail::ErrorFrame, true, ErrorType::Cancelled)]
+#[case::bad_data(AudioTail::BadData, false, ErrorType::Internal)]
+#[case::stopped_bad_data(AudioTail::BadData, true, ErrorType::Cancelled)]
 #[tokio::test]
-async fn test_audio_speech_streams_worker_chunks() {
-    let engine = Arc::new(ChunkedAudioEngine::default());
-    let (port, cancel_token, task) = start_audio_service(engine.clone()).await;
+async fn test_audio_speech_streams_worker_chunks(
+    #[case] tail: AudioTail,
+    #[case] stop: bool,
+    #[case] expected: ErrorType,
+) {
+    let engine = Arc::new(ChunkedAudioEngine {
+        release: Arc::new(tokio::sync::Notify::new()),
+        tail,
+        stop,
+    });
+    let (port, metrics, cancel_token, task) = start_audio_service(engine.clone()).await;
 
     let response = timeout(
         std::time::Duration::from_secs(1),
@@ -3010,16 +3357,47 @@ async fn test_audio_speech_streams_worker_chunks() {
     assert_eq!(first, "first-");
 
     engine.release.notify_one();
-    let second = timeout(std::time::Duration::from_secs(1), chunks.next())
-        .await
-        .expect("second chunk should arrive after release")
-        .unwrap()
-        .unwrap();
-    assert_eq!(second, "second");
-    assert!(chunks.next().await.is_none());
+    timeout(std::time::Duration::from_secs(2), async {
+        match tail {
+            AudioTail::Complete => {
+                assert_eq!(chunks.next().await.unwrap().unwrap(), "second");
+                assert!(chunks.next().await.is_none());
+            }
+            AudioTail::KilledEof => assert!(chunks.next().await.is_none()),
+            _ => assert!(chunks.next().await.unwrap().is_err()),
+        }
+    })
+    .await
+    .expect("audio stream should finish after release");
 
-    cancel_token.cancel();
-    task.await.unwrap().unwrap();
+    if matches!(expected, ErrorType::Cancelled) {
+        request_metrics::assert_cancelled(
+            &metrics,
+            "audio-model",
+            Endpoint::Audios,
+            RequestType::Stream,
+        )
+        .await;
+    } else {
+        let status = if matches!(expected, ErrorType::None) {
+            Status::Success
+        } else {
+            Status::Error
+        };
+        wait_for_counter(
+            &metrics,
+            "audio-model",
+            &Endpoint::Audios,
+            &RequestType::Stream,
+            &status,
+            &expected,
+            1,
+        )
+        .await;
+        assert_eq!(metrics.get_inflight_count("audio-model"), 0);
+    }
+
+    stop_http_service(cancel_token, task).await;
 }
 
 #[tokio::test]
@@ -3028,7 +3406,7 @@ async fn test_audio_speech_buffers_complete_response_with_content_length() {
         [("mp3", None, "audio/mpeg"), ("wav", Some(2.0), "audio/wav")]
     {
         let engine = Arc::new(CompleteAudioEngine::default());
-        let (port, cancel_token, task) = start_audio_service(engine.clone()).await;
+        let (port, _, cancel_token, task) = start_audio_service(engine.clone()).await;
 
         let mut body = serde_json::json!({
             "model": "audio-model",
@@ -3072,17 +3450,22 @@ async fn test_audio_speech_buffers_complete_response_with_content_length() {
         );
         assert_eq!(response.bytes().await.unwrap(), "complete-audio");
 
-        cancel_token.cancel();
-        task.await.unwrap().unwrap();
+        stop_http_service(cancel_token, task).await;
     }
 }
 
+#[rstest::rstest]
+#[case::live(false)]
+#[case::graceful_stop(true)]
 #[tokio::test]
-async fn test_audio_speech_alias_meters_under_primary_model() {
+async fn test_audio_speech_alias_meters_under_primary_model(#[case] stop: bool) {
     const PRIMARY: &str = "audio-model";
     const ALIAS: &str = "audio-model-alias";
 
-    let engine = Arc::new(CompleteAudioEngine::default());
+    let engine = Arc::new(CompleteAudioEngine {
+        stop,
+        ..Default::default()
+    });
     // `Notify` keeps one permit from a `notify_one` that arrives before the
     // wait, so arming it here lets the engine run straight through without a
     // second task to release it.
@@ -3136,14 +3519,19 @@ async fn test_audio_speech_alias_meters_under_primary_model() {
     assert_eq!(counter(PRIMARY), 1);
     assert_eq!(counter(ALIAS), 0);
 
-    token.cancel();
-    task.await.unwrap().unwrap();
+    stop_http_service(token, task).await;
 }
 
-#[tokio::test]
-async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
-    let engine = Arc::new(FirstAudioGateEngine::default());
-    let (port, cancel_token, task) = start_audio_service(engine.clone()).await;
+async fn disconnect_audio_speech(
+    format: &str,
+    data_source: &str,
+    first: Option<Annotated<NvAudioSpeechResponse>>,
+) -> Arc<Metrics> {
+    let engine = Arc::new(GatedAudioEngine {
+        first,
+        ..Default::default()
+    });
+    let (port, metrics, cancel_token, task) = start_audio_service(engine.clone()).await;
 
     let client = reqwest::Client::new();
     let mut request = Box::pin(
@@ -3152,7 +3540,8 @@ async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
             .json(&serde_json::json!({
                 "model": "audio-model",
                 "input": "hello",
-                "response_format": "pcm"
+                "response_format": format,
+                "data_source": data_source
             }))
             .send(),
     );
@@ -3160,7 +3549,7 @@ async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
     timeout(std::time::Duration::from_secs(5), async {
         tokio::select! {
             result = &mut request => {
-                panic!("request completed before first audio: {result:?}");
+                panic!("request completed before disconnect: {result:?}");
             }
             _ = engine.started.notified() => {}
         }
@@ -3174,10 +3563,79 @@ async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
         engine.cancelled.notified(),
     )
     .await
-    .expect("disconnect before first audio must cancel the engine context");
+    .expect("disconnect must cancel the engine context");
 
-    cancel_token.cancel();
-    task.await.unwrap().unwrap();
+    stop_http_service(cancel_token, task).await;
+    metrics
+}
+
+// Isolate tests that need exclusive use of a process-wide listener or counter.
+async fn run_in_child(test: &str) -> bool {
+    const CHILD: &str = "DYNAMO_HTTP_SERVICE_TEST_CHILD";
+    if std::env::var(CHILD).as_deref() != Ok(test) {
+        let output = timeout(
+            std::time::Duration::from_secs(15),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, test)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "isolated test failed: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return true;
+    }
+    false
+}
+
+#[tokio::test]
+async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
+    if run_in_child("test_audio_speech_disconnect_before_first_chunk_cancels_engine").await {
+        return;
+    }
+    let before = request_metrics::internal_failures();
+    let metrics = disconnect_audio_speech("pcm", "b64_json", None).await;
+    request_metrics::assert_cancelled(
+        &metrics,
+        "audio-model",
+        Endpoint::Audios,
+        RequestType::Stream,
+    )
+    .await;
+    assert_eq!(
+        request_metrics::internal_failures(),
+        before,
+        "a hangup must not raise a backend failure"
+    );
+}
+
+#[rstest::rstest]
+#[case::url("url", None)]
+#[case::empty("b64_json", None)]
+#[case::bytes("b64_json", Some("completed"))]
+#[case::failed("b64_json", Some("failed"))]
+#[tokio::test]
+async fn test_audio_speech_unary_disconnect_is_metered_as_cancelled(
+    #[case] data_source: &str,
+    #[case] status: Option<&str>,
+) {
+    let first = status.map(|s| audio_response("id", "audio-model", "mp3", b"audio", s));
+    let metrics = disconnect_audio_speech("mp3", data_source, first).await;
+    request_metrics::assert_cancelled(
+        &metrics,
+        "audio-model",
+        Endpoint::Audios,
+        RequestType::Unary,
+    )
+    .await;
 }
 
 /// Audio engine that must not receive a request. The frontend rejects the
@@ -3381,7 +3839,9 @@ async fn test_audio_speech_backend_invalid_argument_returns_4xx() {
 
 /// Audio engine that completes normally but reports `status: "failed"`, the
 /// shape a worker uses to signal it could not produce audio.
-struct FailedStatusAudiosEngine {}
+struct FailedStatusAudiosEngine {
+    stop: bool,
+}
 
 #[async_trait]
 impl
@@ -3401,6 +3861,9 @@ impl
         use dynamo_frontend_protocols::openai::audios::NvAudioSpeechResponse;
         let (_request, context) = request.transfer(());
         let ctx = context.context();
+        if self.stop {
+            ctx.stop();
+        }
         let stream = stream! {
             yield Annotated::from_data(NvAudioSpeechResponse {
                 status: "failed".to_string(),
@@ -3412,42 +3875,30 @@ impl
     }
 }
 
-/// A worker-reported `status: "failed"` returns 400, so it must meter as a
-/// client error too. The inflight guard defaults to `internal` when unmarked,
-/// which would book this 400 as a server fault.
+/// The HTTP 400 stays the same when a stopped worker reports failure.
+#[rstest::rstest]
+#[case::stream("wav", RequestType::Stream, false, ErrorType::Validation)]
+#[case::unary("mp3", RequestType::Unary, false, ErrorType::Validation)]
+#[case::stopped("mp3", RequestType::Unary, true, ErrorType::Validation)]
+#[case::stopped_stream("pcm", RequestType::Stream, true, ErrorType::Validation)]
 #[tokio::test]
-async fn test_audio_speech_failed_status_meters_as_client_error() {
-    let (listener, port) = bind_random_port().await;
-    let service = HttpService::builder().port(port).build().unwrap();
-    service
-        .enable_model_endpoint(dynamo_model_card::endpoint_type::EndpointType::Audios, true)
-        .unwrap();
-
-    let state = service.state_clone();
-    let manager = state.manager();
-
-    let token = CancellationToken::new();
-    let cancel_token = token.clone();
-    let task =
-        tokio::spawn(async move { service.run_with_listener(token.clone(), listener).await });
-    wait_for_service_ready(port).await;
-
-    let registry = Registry::new();
-    let card = ModelDeploymentCard::with_name_only("tts-model");
-    manager
-        .add_audios_model(
-            "tts-model",
-            card.mdcsum(),
-            Arc::new(FailedStatusAudiosEngine {}),
-        )
-        .unwrap();
-
-    let metrics = state.metrics_clone();
-    metrics.register(&registry).unwrap();
+async fn test_audio_speech_failed_status_metrics(
+    #[case] format: &str,
+    #[case] request_type: RequestType,
+    #[case] stop: bool,
+    #[case] expected: ErrorType,
+) {
+    let (port, metrics, cancel_token, task) =
+        start_audio_service(Arc::new(FailedStatusAudiosEngine { stop })).await;
 
     let response = reqwest::Client::new()
         .post(format!("http://localhost:{port}/v1/audio/speech"))
-        .json(&serde_json::json!({"model": "tts-model", "input": "hello"}))
+        .timeout(std::time::Duration::from_secs(5))
+        .json(&serde_json::json!({
+            "model": "audio-model",
+            "input": "hello",
+            "response_format": format,
+        }))
         .send()
         .await
         .expect("POST /v1/audio/speech");
@@ -3463,16 +3914,15 @@ async fn test_audio_speech_failed_status_meters_as_client_error() {
 
     compare_counter(
         &metrics,
-        "tts-model",
+        "audio-model",
         &Endpoint::Audios,
-        &RequestType::Stream,
+        &request_type,
         &Status::Error,
-        &ErrorType::Validation,
+        &expected,
         1,
     );
 
-    cancel_token.cancel();
-    task.await.unwrap().unwrap();
+    stop_http_service(cancel_token, task).await;
 }
 
 /// Engine registered only so the classify/pooling routes resolve a model; the
@@ -3994,11 +4444,14 @@ impl AsyncEngine<SingleIn<NvCreateVideoRequest>, ManyOut<Annotated<NvVideosRespo
     }
 }
 
-/// The frontend owns the `seconds`, `nvext.fps`, and
-/// `nvext.num_inference_steps` lower bounds. A value below 1 returns a 400
-/// that states the rule. The engine does not see the request.
-#[tokio::test]
-async fn test_videos_non_positive_counts_return_400() {
+async fn start_video_service(
+    engine: dynamo_discovery::types::openai::videos::OpenAIVideosStreamingEngine,
+) -> (
+    u16,
+    Arc<Metrics>,
+    CancellationToken,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
     let (listener, port) = bind_random_port().await;
     let service = HttpService::builder().port(port).build().unwrap();
     service
@@ -4008,15 +4461,155 @@ async fn test_videos_non_positive_counts_return_400() {
     service
         .state_clone()
         .manager()
-        .add_videos_model(
-            "video-model",
-            card.mdcsum(),
-            Arc::new(UncalledVideosEngine {}),
-        )
+        .add_videos_model("video-model", card.mdcsum(), engine)
         .unwrap();
+    let metrics = service.state_clone().metrics_clone();
     let token = CancellationToken::new();
     let task = service.spawn_with_listener(token.clone(), listener).await;
     wait_for_service_ready(port).await;
+
+    (port, metrics, token, task)
+}
+
+#[derive(Clone, Copy)]
+enum VideoStop {
+    AtEof { kill: bool },
+    BeforeFrames,
+    WhilePending,
+    KillBeforeFrames,
+}
+
+struct StoppingVideosEngine {
+    stop: VideoStop,
+    pending: tokio::sync::mpsc::Sender<Arc<dyn AsyncEngineContext>>,
+}
+
+#[async_trait]
+impl AsyncEngine<SingleIn<NvCreateVideoRequest>, ManyOut<Annotated<NvVideosResponse>>, Error>
+    for StoppingVideosEngine
+{
+    async fn generate(
+        &self,
+        request: SingleIn<NvCreateVideoRequest>,
+    ) -> Result<ManyOut<Annotated<NvVideosResponse>>, Error> {
+        use dynamo_frontend_protocols::openai::videos::VideoData;
+
+        let ctx = request.context();
+        let producer = ctx.clone();
+        let stop = self.stop;
+        let pending = self.pending.clone();
+        let stream = stream! {
+            match stop {
+                VideoStop::AtEof { kill } => {
+                    if kill {
+                        producer.kill();
+                    } else {
+                        producer.stop_generating();
+                    }
+                    return;
+                }
+                VideoStop::BeforeFrames => producer.stop_generating(),
+                VideoStop::KillBeforeFrames => producer.kill(),
+                VideoStop::WhilePending => {}
+            }
+            for bytes in [b"one", b"two"] {
+                let mut response = NvVideosResponse::empty();
+                response.data.push(VideoData {
+                    output_format: "jpeg".into(),
+                    b64_json: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+                    url: None,
+                    fps: None,
+                    audio_sample_rate: None,
+                });
+                yield Annotated::from_data(response);
+            }
+            if matches!(stop, VideoStop::WhilePending) {
+                pending.try_send(producer).unwrap();
+                std::future::pending::<()>().await;
+            }
+        };
+        Ok(ResponseStream::new(Box::pin(stream), ctx))
+    }
+}
+
+async fn assert_mjpeg_stop(stop: VideoStop, expected: &[u8], cancelled: bool) {
+    let (pending, mut rx) = tokio::sync::mpsc::channel(1);
+    let (port, metrics, token, task) =
+        start_video_service(Arc::new(StoppingVideosEngine { stop, pending })).await;
+    let limit = std::time::Duration::from_secs(5);
+    let response = reqwest::Client::new()
+        .post(format!("http://localhost:{port}/v1/videos/stream"))
+        .json(&serde_json::json!({"model": "video-model", "prompt": "cat"}))
+        .timeout(limit)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    if matches!(stop, VideoStop::WhilePending) {
+        // Wake the monitor after the producer has run out of frames, with no EOF.
+        let ctx = timeout(limit, rx.recv()).await.unwrap().unwrap();
+        ctx.stop_generating();
+    }
+    let body = response
+        .bytes()
+        .await
+        .expect("MJPEG body did not close on stop");
+    assert_eq!(body.as_ref(), expected);
+    if cancelled {
+        request_metrics::assert_cancelled(
+            &metrics,
+            "video-model",
+            Endpoint::Videos,
+            RequestType::Stream,
+        )
+        .await;
+    } else {
+        compare_counter(
+            &metrics,
+            "video-model",
+            &Endpoint::Videos,
+            &RequestType::Stream,
+            &Status::Success,
+            &ErrorType::None,
+            1,
+        );
+        assert_eq!(metrics.get_inflight_count("video-model"), 0);
+    }
+    assert_eq!(metrics.get_client_disconnect_count(), 0);
+    stop_http_service(token, task).await;
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_mjpeg_eof_in_the_same_poll_as_stop_or_kill(#[values(false, true)] kill: bool) {
+    assert_mjpeg_stop(VideoStop::AtEof { kill }, b"", kill).await;
+}
+
+const MJPEG_FRAMES: &[u8] = concat!(
+    "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 3\r\n\r\none\r\n",
+    "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 3\r\n\r\ntwo\r\n",
+)
+.as_bytes();
+
+#[rstest::rstest]
+#[case::ready_eof(VideoStop::BeforeFrames, MJPEG_FRAMES, false)]
+#[case::pending(VideoStop::WhilePending, MJPEG_FRAMES, true)]
+#[case::killed(VideoStop::KillBeforeFrames, b"", true)]
+#[tokio::test]
+async fn test_mjpeg_stop_with_ready_frames(
+    #[case] stop: VideoStop,
+    #[case] expected: &[u8],
+    #[case] cancelled: bool,
+) {
+    assert_mjpeg_stop(stop, expected, cancelled).await;
+}
+
+/// The frontend owns the `seconds`, `nvext.fps`, and
+/// `nvext.num_inference_steps` lower bounds. A value below 1 returns a 400
+/// that states the rule. The engine does not see the request.
+#[tokio::test]
+async fn test_videos_non_positive_counts_return_400() {
+    let (port, _, token, task) = start_video_service(Arc::new(UncalledVideosEngine {})).await;
 
     for (body, rule) in [
         (

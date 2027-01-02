@@ -42,7 +42,7 @@ use uuid::Uuid;
 use xxhash_rust::xxh3::xxh3_64;
 
 use super::{
-    ConnectionInfo, RegisteredStream, StreamPrologueError, StreamReceiver,
+    ConnectionInfo, RegisteredStream, ResponseSetup, StreamPrologueError, StreamReceiver,
     tombstones::InstanceTombstones,
 };
 use crate::{
@@ -413,6 +413,7 @@ impl DeferredResponse {
 
 struct PendingResponse {
     context: Arc<dyn AsyncEngineContext>,
+    defer_cancellation_until_prologue: bool,
     connection: oneshot::Sender<Result<StreamReceiver, StreamPrologueError>>,
     bundle_id: Option<Uuid>,
     deferred: DeferredResponse,
@@ -609,6 +610,14 @@ impl QuicResponseServer {
         &self,
         context: Arc<dyn AsyncEngineContext>,
     ) -> RegisteredStream<StreamReceiver> {
+        self.register_response_with_policy(context, false)
+    }
+
+    fn register_response_with_policy(
+        &self,
+        context: Arc<dyn AsyncEngineContext>,
+        defer_cancellation_until_prologue: bool,
+    ) -> RegisteredStream<StreamReceiver> {
         let registration_id = Uuid::new_v4();
         let request_id = context.id().to_string();
         let (pending_tx, pending_rx) = oneshot::channel();
@@ -620,6 +629,7 @@ impl QuicResponseServer {
                 registration_id,
                 PendingResponse {
                     context,
+                    defer_cancellation_until_prologue,
                     connection: pending_tx,
                     bundle_id: None,
                     deferred: DeferredResponse::default(),
@@ -642,7 +652,12 @@ impl QuicResponseServer {
         RegisteredStream::new(connection_info, pending_rx)
             .with_registration_id(registration_id)
             .with_cleanup(move || {
-                remove_registration(&state, registration_id);
+                // A dropped wait can race the prologue. Leave the monitor
+                // armed so the closed setup or data channel resets the worker.
+                unindex_registration(&state, registration_id);
+                let mut registration = state.registration(registration_id).lock();
+                registration.pending.remove(&registration_id);
+                registration.active.remove(&registration_id);
             })
     }
 
@@ -698,9 +713,10 @@ impl super::RegisteredResponsePlane for QuicResponseServer {
     fn register_stream(
         self: Arc<Self>,
         context: Arc<dyn AsyncEngineContext>,
-        _defer_cancellation_until_prologue: bool,
+        setup: ResponseSetup,
     ) -> anyhow::Result<RegisteredStream<StreamReceiver>> {
-        Ok(QuicResponseServer::register_response(&self, context))
+        // QUIC can cancel a queued worker without closing its pending registration.
+        Ok(self.register_response_with_policy(context, setup == ResponseSetup::StagedDecode))
     }
 
     async fn associate_instance(&self, registration_id: Uuid, id: &EndpointInstanceId) -> bool {
@@ -739,7 +755,7 @@ fn remove_registration_data(state: &ServerState, registration_id: Uuid) {
     }
 }
 
-fn remove_registration(state: &ServerState, registration_id: Uuid) {
+fn unindex_registration(state: &ServerState, registration_id: Uuid) {
     let mut indexes = state.indexes.lock();
     if let Some(instance) = indexes.registration_instance.remove(&registration_id)
         && let Some(registrations) = indexes.instance_registrations.get_mut(&instance)
@@ -749,22 +765,15 @@ fn remove_registration(state: &ServerState, registration_id: Uuid) {
             indexes.instance_registrations.remove(&instance);
         }
     }
-    drop(indexes);
+}
+
+fn remove_registration(state: &ServerState, registration_id: Uuid) {
+    unindex_registration(state, registration_id);
     remove_registration_data(state, registration_id);
 }
 
 fn fail_registration(state: &ServerState, registration_id: Uuid, reason: &str) {
-    let mut indexes = state.indexes.lock();
-    if let Some(instance) = indexes.registration_instance.remove(&registration_id)
-        && let Some(registrations) = indexes.instance_registrations.get_mut(&instance)
-    {
-        registrations.retain(|candidate| *candidate != registration_id);
-        if registrations.is_empty() {
-            indexes.instance_registrations.remove(&instance);
-        }
-    }
-    drop(indexes);
-
+    unindex_registration(state, registration_id);
     let mut registration = state.registration(registration_id).lock();
     if let Some(pending) = registration.pending.remove(&registration_id) {
         pending.monitor_cancel.cancel();
@@ -993,6 +1002,7 @@ async fn process_server_frame(
                         pending.context.clone(),
                         response_rx,
                         pending.monitor_cancel.clone(),
+                        pending.defer_cancellation_until_prologue,
                     ))
                 } else {
                     None
@@ -1002,13 +1012,14 @@ async fn process_server_frame(
             // generate(), so a pre-prologue bundle failure can resolve the
             // pending provider with an error.
             send_control(control_tx, FrameKind::Registered, frame.registration_id)?;
-            if let Some((context, response_rx, monitor_cancel)) = monitor {
+            if let Some((context, response_rx, monitor_cancel, defer)) = monitor {
                 spawn_response_monitor(
                     context,
                     response_rx,
                     frame.registration_id,
                     control_tx.clone(),
                     monitor_cancel,
+                    defer,
                 );
             }
         }
@@ -1024,12 +1035,12 @@ async fn process_server_frame(
                     return Ok(());
                 };
                 let PendingResponse {
-                    context: _,
                     connection,
                     bundle_id: pending_bundle,
                     deferred,
                     monitor_cancel,
                     monitor_response,
+                    ..
                 } = pending;
                 if pending_bundle != Some(bundle_id) {
                     bail!(
@@ -1087,6 +1098,7 @@ async fn process_server_frame(
                         bundle_id
                     );
                 }
+                pending.monitor_cancel.cancel();
                 let _ = pending.connection.send(Err(error));
                 remove_registration(state, frame.registration_id);
             } else {
@@ -1255,16 +1267,15 @@ async fn process_server_frame(
                 bail!("QUIC response Reset frame carried a payload");
             }
             let registration = state.registration(frame.registration_id).lock();
-            let registered_bundle = registration
-                .pending
-                .get(&frame.registration_id)
-                .and_then(|pending| pending.bundle_id)
-                .or_else(|| {
-                    registration
-                        .active
-                        .get(&frame.registration_id)
-                        .map(|active| active.bundle_id)
-                });
+            let registered_bundle =
+                if let Some(pending) = registration.pending.get(&frame.registration_id) {
+                    pending.bundle_id
+                } else if let Some(active) = registration.active.get(&frame.registration_id) {
+                    Some(active.bundle_id)
+                } else {
+                    // A worker abort can cross a local reset on the shared lane.
+                    return Ok(());
+                };
             if registered_bundle != Some(bundle_id) {
                 bail!(
                     "QUIC response registration {} was not registered to bundle {}",
@@ -1351,24 +1362,35 @@ fn spawn_response_monitor(
     registration_id: Uuid,
     control_tx: mpsc::Sender<Frame>,
     cancel: CancellationToken,
+    defer_cancellation_until_prologue: bool,
 ) {
     tokio::spawn(async move {
         let killed = context.killed();
         let stopped = context.stopped();
         tokio::pin!(killed, stopped, response_rx);
+        // The monitor runs independently of the lane reader. It can wait
+        // for control capacity without blocking other registrations.
+        let send = async |kind| {
+            let frame = Frame::new(kind, registration_id, Bytes::new());
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => false,
+                sent = control_tx.send(frame) => sent.is_ok(),
+            }
+        };
         let mut stop_sent = false;
         let response_tx = loop {
             let kind = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => return,
-                _ = &mut killed => Some(FrameKind::Kill),
-                _ = &mut stopped, if !stop_sent => Some(FrameKind::Stop),
+                _ = &mut killed, if !defer_cancellation_until_prologue => FrameKind::Kill,
+                _ = &mut stopped, if !stop_sent && !defer_cancellation_until_prologue => FrameKind::Stop,
                 response = &mut response_rx => match response {
                     Ok(response_tx) => break response_tx,
-                    Err(_) => return,
+                    Err(_) => FrameKind::Reset,
                 },
             };
-            let Some(kind) = kind else { unreachable!() };
-            if send_control(&control_tx, kind, registration_id).is_err() {
+            if !send(kind).await {
                 return;
             }
             tracing::debug!(control_msg = ?kind, "issued control message");
@@ -1383,12 +1405,13 @@ fn spawn_response_monitor(
         tokio::pin!(closed);
         loop {
             let kind = tokio::select! {
+                biased;
                 _ = cancel.cancelled() => return,
                 _ = &mut killed => FrameKind::Kill,
                 _ = &mut stopped, if !stop_sent => FrameKind::Stop,
                 _ = &mut closed => FrameKind::Reset,
             };
-            if send_control(&control_tx, kind, registration_id).is_err() {
+            if !send(kind).await {
                 return;
             }
             tracing::debug!(control_msg = ?kind, "issued control message");
@@ -2393,6 +2416,119 @@ mod tests {
         assert_eq!(bundle.connections.len(), 9); // Eight bulk and one priority.
         assert_eq!(bundle.lanes.len(), 8);
         shutdown.cancel();
+    }
+
+    #[rstest::rstest]
+    #[case::staged_kill(ResponseSetup::StagedDecode, true)]
+    #[case::staged_stop(ResponseSetup::StagedDecode, false)]
+    #[case::ordinary_kill(ResponseSetup::Ordinary, true)]
+    #[case::ordinary_stop(ResponseSetup::Ordinary, false)]
+    #[case::retained_kill(ResponseSetup::Retained, true)]
+    #[case::retained_stop(ResponseSetup::Retained, false)]
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_across_quic_prologue(#[case] setup: ResponseSetup, #[case] kill: bool) {
+        use crate::pipeline::network::RegisteredResponsePlane;
+
+        let (shutdown, server) = test_server(4);
+        let context = PipelineContext::new(()).context();
+        let expected = if kill {
+            context.kill();
+            FrameKind::Kill
+        } else {
+            context.stop_generating();
+            FrameKind::Stop
+        };
+        let registered = server.clone().register_stream(context, setup).unwrap();
+        let id = registered.registration_id().unwrap();
+        let bundle = Uuid::new_v4();
+        let (tx, mut rx) = mpsc::channel(1);
+        let receive = |kind| {
+            process_server_frame(
+                Frame::new(kind, id, Bytes::new()),
+                bundle,
+                &server.state,
+                &tx,
+                4,
+            )
+        };
+        let limit = Duration::from_secs(1);
+        receive(FrameKind::Register).await.unwrap();
+        let ack = tokio::time::timeout(limit, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack.kind, FrameKind::Registered);
+
+        let _stream = if setup == ResponseSetup::StagedDecode {
+            // Paused time advances once the already-woken monitor is idle.
+            assert!(
+                tokio::time::timeout(limit, rx.recv()).await.is_err(),
+                "worker admission received cancellation before prologue"
+            );
+            // Backpressure at the prologue must not lose the deferred control.
+            let slot = tx.try_reserve().unwrap();
+            receive(FrameKind::Prologue).await.unwrap();
+            let stream = tokio::time::timeout(limit, registered.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            tokio::task::yield_now().await;
+            drop(slot);
+            Some(stream)
+        } else {
+            None
+        };
+        let control = tokio::time::timeout(limit, rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(control.kind, expected);
+        shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn dropping_deferred_quic_prologue_wait_resets_only_its_worker() {
+        use crate::pipeline::network::RegisteredResponsePlane;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (shutdown, server) = test_server(4);
+            let pool = test_pool();
+            let context = PipelineContext::new(()).context();
+            let registered = server
+                .clone()
+                .register_stream(context.clone(), ResponseSetup::StagedDecode)
+                .unwrap();
+            let worker = PipelineContext::with_id_and_metadata(
+                (),
+                context.id().to_string(),
+                Default::default(),
+            )
+            .context();
+            let mut sender = pool
+                .sender(worker.clone(), registered.connection_info.clone())
+                .await
+                .unwrap();
+            let bundle = only_bundle(&pool);
+            drop(registered);
+            worker.killed().await;
+            sender.abort().await.unwrap();
+
+            // A late abort and the next registration share the priority lane.
+            let sibling = server.register_response(context.clone());
+            let mut next = pool
+                .sender(context, sibling.connection_info.clone())
+                .await
+                .unwrap();
+            next.send_prologue(None).await.unwrap();
+            next.finish().await.unwrap();
+            assert!(sibling.wait().await.unwrap().is_ok());
+            assert!(bundle.is_healthy());
+            assert!(Arc::ptr_eq(&bundle, &only_bundle(&pool)));
+            shutdown.cancel();
+        })
+        .await
+        .expect("abandoning a registration must reset only that worker");
     }
 
     #[tokio::test]
