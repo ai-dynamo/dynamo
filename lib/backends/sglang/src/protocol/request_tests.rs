@@ -953,7 +953,7 @@ fn room_above_signed_int64_is_rejected() {
         bootstrap_room: i64::MAX as u64 + 1,
         handoff_id: None,
     });
-    assert_invalid(
+    assert_internal(
         build(&request, DisaggregationMode::Decode).unwrap_err(),
         "bootstrap_room must fit",
     );

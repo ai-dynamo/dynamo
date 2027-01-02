@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Consume an external custom encoder handoff in aggregated vLLM."""
@@ -10,7 +10,6 @@ from typing import Any
 
 from vllm.inputs import EmbedsPrompt
 
-from dynamo.llm.exceptions import InvalidArgument
 from dynamo.vllm.multimodal_utils.custom_encoder.adapter.linear import (
     LinearEmbedsPromptBuilder,
 )
@@ -45,6 +44,4 @@ class ExternalEncoderHandoffConsumer:
                 image_token_id=parsed.image_token_id,
             )
         except (TypeError, ValueError) as error:
-            raise InvalidArgument(
-                f"invalid external encoder result: {error}"
-            ) from error
+            raise RuntimeError(f"invalid external encoder result: {error}") from error

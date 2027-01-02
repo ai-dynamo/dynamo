@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
@@ -3922,7 +3922,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             )
         encoder_result = request.get("encoder_result")
         if not isinstance(encoder_result, Mapping):
-            raise InvalidArgument("encoder_result must be an object")
+            raise RuntimeError("encoder_result must be an object")
         token_ids = request.get("token_ids")
         if not isinstance(token_ids, list):
             raise InvalidArgument("external encoder results require token_ids")

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Tests for external encoder results consumed by stock vLLM."""
@@ -213,7 +213,7 @@ def test_consumer_rejects_invalid_tensor(
     consumer = ExternalEncoderHandoffConsumer(_model_config(), _engine_args())
     token_ids = [_IMAGE_TOKEN_ID] * (len(row_splits) - 1)
 
-    with pytest.raises(InvalidArgument, match=match):
+    with pytest.raises(RuntimeError, match=match):
         consumer.prepare_prompt(
             _encoder_result(packed, row_splits=row_splits),
             token_ids,
@@ -226,7 +226,7 @@ def test_consumer_rejects_empty_image_row_split() -> None:
     encoder_result["row_splits"] = [0, 0, 2]
     consumer = ExternalEncoderHandoffConsumer(_model_config(), _engine_args())
 
-    with pytest.raises(InvalidArgument, match="strictly increasing"):
+    with pytest.raises(RuntimeError, match="strictly increasing"):
         consumer.prepare_prompt(
             encoder_result,
             [_IMAGE_TOKEN_ID, _IMAGE_TOKEN_ID],
@@ -236,7 +236,7 @@ def test_consumer_rejects_empty_image_row_split() -> None:
 def test_consumer_rejects_placeholder_count_mismatch() -> None:
     consumer = ExternalEncoderHandoffConsumer(_model_config(), _engine_args())
 
-    with pytest.raises(InvalidArgument, match="placeholder tokens.*image tensors"):
+    with pytest.raises(RuntimeError, match="placeholder tokens.*image tensors"):
         consumer.prepare_prompt(
             _encoder_result(),
             [_IMAGE_TOKEN_ID],
@@ -265,6 +265,16 @@ async def test_handler_assembles_external_prompt_through_handoff_consumer() -> N
         request["encoder_result"],
         request["token_ids"],
     )
+
+
+@pytest.mark.parametrize("encoder_result", [None, []])
+async def test_handler_rejects_non_object_encoder_result(encoder_result) -> None:
+    handler = _handler()
+    with pytest.raises(RuntimeError, match="encoder_result must be an object"):
+        await handler._assemble_external_encoder_prompt(
+            {"token_ids": [_IMAGE_TOKEN_ID], "encoder_result": encoder_result},
+            "req-1",
+        )
 
 
 async def test_handler_rejects_external_result_in_text_mode() -> None:
