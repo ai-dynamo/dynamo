@@ -246,7 +246,7 @@ the frontend and the worker, and only for workers registered through the Python 
 | `worker.handler.prepare:<role>` | Range | From handler entry to the engine generate call |
 | `worker.engine.first_output:<role>` | Range | From the engine generate call to the engine's first output, or to handler exit if there is none |
 | `pybridge.anext_call` | Range | The GIL-bound `__anext__` call, excluding its await |
-| `pybridge.encode_response` | Range | Parsing and serializing one Python response for the wire, on the direct request-plane path |
+| `pybridge.encode_response` | Range | Parsing and serializing one Python response for the wire, on the direct request-plane path. On the TensorRT-LLM push path, it runs inside the handler's `response_sender.send` call and ends before the response is queued. |
 | `pybridge.decode_response` | Range | Converting one Python response into a typed Rust value, on the typed path |
 | `worker.egress.chunk` | Range | Sending one response chunk, including `encode` and `publish` |
 | `worker.egress.encode` | Range | Serializing the chunk |
@@ -265,8 +265,9 @@ The worker also emits two instantaneous markers:
 - `worker.egress.first_chunk` marks the first response chunk published back to the frontend. On a
   prefill worker, that chunk is the handoff to decode; SGLang sends it before its prefill finishes.
 
-`pybridge.encode_response` is newer than v1.7.0. On earlier builds, the time it covers falls in the
-gap before `worker.egress.chunk` and reads as engine time.
+`pybridge.encode_response` is newer than v1.7.0, and on the TensorRT-LLM push path it is newer than
+v1.8.0. On earlier builds, the time it covers falls in the gap before `worker.egress.chunk` and reads
+as engine time.
 
 ## Python Ranges
 

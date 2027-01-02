@@ -39,6 +39,7 @@ use tokio::sync::mpsc;
 use dynamo_backend_common::admission_gate::{
     AdmissionRequest, AdmissionResponse, ResponseOutput, WorkerAdmissionGate,
 };
+use dynamo_runtime::dynamo_nvtx_keyed_range;
 use dynamo_runtime::engine::AsyncEngineContext;
 use dynamo_runtime::error::DynamoError;
 use dynamo_runtime::logging::get_distributed_tracing_context;
@@ -410,6 +411,9 @@ struct ResponseSink {
     /// push far ahead of the gate; the decisive frame carries its own
     /// classification through the channel.
     classification: WaitClassification,
+    /// NVTX key for this request's `pybridge.encode_response` ranges, computed
+    /// once per request as the pull path does. `None` when NVTX is disabled.
+    nvtx_key: Option<u64>,
 }
 
 impl ResponseSink {
@@ -451,13 +455,18 @@ impl ResponseSink {
         // gate first. No classification-state lock is held across Python
         // execution; the encode buffer's own guard is only ever `try_lock`ed
         // (see `PushFrame::encode`).
-        let frame = PushFrame::encode(
-            py,
-            obj,
-            self.codec,
-            &self.encode_buffer,
-            self.classification.classifies(),
-        )?;
+        let frame = {
+            // Covers the encode only; the range ends before the enqueue and
+            // any backpressure wait below.
+            let _nvtx = dynamo_nvtx_keyed_range!("pybridge.encode_response", self.nvtx_key);
+            PushFrame::encode(
+                py,
+                obj,
+                self.codec,
+                &self.encode_buffer,
+                self.classification.classifies(),
+            )?
+        };
         let output = frame.output;
 
         let Some(tx) = self.sender() else {
@@ -638,6 +647,7 @@ pub(crate) fn response_channel(
     impl Stream<Item = PushFrame> + Send + 'static,
 ) {
     let (tx, rx) = mpsc::channel::<PushFrame>(depth);
+    let nvtx_key = dynamo_runtime::nvtx::request_key(ctx.id());
 
     let sender = ResponseSender {
         sink: Arc::new(ResponseSink {
@@ -646,6 +656,7 @@ pub(crate) fn response_channel(
             codec: RequestPlanePayloadCodec::configured(),
             encode_buffer: parking_lot::Mutex::new(EncodeBuffer::new()),
             classification: WaitClassification::new(uses_admission),
+            nvtx_key,
         }),
     };
 
