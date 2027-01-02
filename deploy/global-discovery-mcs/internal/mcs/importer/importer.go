@@ -28,16 +28,22 @@ import (
 	"maps"
 	"net"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	networkingv1beta1 "k8s.io/api/networking/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	utilnet "k8s.io/utils/net"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	mcsv1beta1 "sigs.k8s.io/mcs-api/pkg/apis/v1beta1"
@@ -81,6 +87,11 @@ type Options struct {
 	// families the cluster has. Nil lists none and lets the API server
 	// choose.
 	ClusterIPFamilies []corev1.IPFamily
+	// TentativeIPFamilies are the families of ClusterIPFamilies seen only in
+	// the default ServiceCIDR, which can keep a family the API server no
+	// longer has. The first derived Service the API server rejects for one
+	// of them drops them all until the controller restarts.
+	TentativeIPFamilies []corev1.IPFamily
 	// WatchNamespaces restricts the imports applied; empty means all.
 	WatchNamespaces []string
 	// MaxConcurrentReconciles bounds the workers; default 1.
@@ -121,6 +132,9 @@ type Importer struct {
 	// are the controller's own writes, not drift. The slice entries also
 	// remember which slices the previous apply wrote.
 	written map[types.NamespacedName]map[string]string
+	// tentativeRejected is set once the API server rejected a family of
+	// opts.TentativeIPFamilies.
+	tentativeRejected atomic.Bool
 }
 
 // New returns an Importer. Add it to the manager and call SetupWithManager.
@@ -151,6 +165,42 @@ func New(opts Options) *Importer {
 		epochs:      map[types.NamespacedName]uint64{},
 		written:     map[types.NamespacedName]map[string]string{},
 	}
+}
+
+// clusterIPFamilies returns the families derived Services may list.
+func (i *Importer) clusterIPFamilies() []corev1.IPFamily {
+	if len(i.opts.TentativeIPFamilies) == 0 || !i.tentativeRejected.Load() {
+		return i.opts.ClusterIPFamilies
+	}
+	var fams []corev1.IPFamily
+	for _, f := range i.opts.ClusterIPFamilies {
+		if !slices.Contains(i.opts.TentativeIPFamilies, f) {
+			fams = append(fams, f)
+		}
+	}
+	return fams
+}
+
+// rejectTentativeFamilies reports whether err is the API server refusing an
+// IP family while there are tentative families, and stops listing them.
+func (i *Importer) rejectTentativeFamilies(err error) bool {
+	if len(i.opts.TentativeIPFamilies) == 0 || !apierrors.IsInvalid(err) {
+		return false
+	}
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) || status.Status().Details == nil {
+		return false
+	}
+	for _, c := range status.Status().Details.Causes {
+		if strings.HasPrefix(c.Field, "spec.ipFamilies") {
+			if i.tentativeRejected.CompareAndSwap(false, true) {
+				i.opts.Logger.Info("The API server rejected an IP family found only in the default ServiceCIDR; "+
+					"derived Services no longer list it", "dropped", i.opts.TentativeIPFamilies, "error", err.Error())
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // appliedHash returns the hash last applied for key, or empty, and the
@@ -417,31 +467,49 @@ func (i *Importer) SweepUnwatched(ctx context.Context) error {
 // namespaces (then default) where that is allowed; the API server fills in
 // every family it has and stores nothing. The probe carries the labels of a
 // derived Service of clusterset, so admission policies that admit derived
-// Services admit it too. It falls back to the kubernetes Service of the
-// default namespace, which lists only the primary family on a dual-stack
-// cluster, and logs why the probe was refused.
-func DetectClusterIPFamilies(ctx context.Context, c ctrlclient.Client, namespaces []string, clusterset string, log logr.Logger) ([]corev1.IPFamily, error) {
+// Services admit it too. If refused everywhere, it reads the kubernetes Service
+// (primary family only), plus the default ServiceCIDR's families when readable;
+// those added from the ServiceCIDR are also returned as tentative.
+func DetectClusterIPFamilies(ctx context.Context, c ctrlclient.Client, namespaces []string, clusterset string, log logr.Logger) (fams, tentative []corev1.IPFamily, err error) {
 	var errs []error
 	for _, ns := range append(slices.Clone(namespaces), metav1NamespaceDefault) {
-		fams, err := dryRunIPFamilies(ctx, c, ns, clusterset)
-		if err == nil && len(fams) > 0 {
-			return fams, nil
+		probed, perr := dryRunIPFamilies(ctx, c, ns, clusterset)
+		if perr == nil && len(probed) > 0 {
+			return probed, nil, nil
 		}
-		if err != nil {
-			errs = append(errs, err)
+		if perr != nil {
+			errs = append(errs, perr)
 		}
 	}
-	fams, err := kubernetesServiceIPFamilies(ctx, c)
+	fams, err = kubernetesServiceIPFamilies(ctx, c)
 	if err != nil {
-		return nil, errors.Join(append(errs, err)...)
+		return nil, nil, errors.Join(append(errs, err)...)
 	}
-	if len(errs) > 0 {
-		log.Error(errors.Join(errs...), "The API server refused the dry-run probe for the cluster's IP families in every namespace; "+
-			"using the kubernetes Service, which lists only the primary family on a dual-stack cluster, so an import of the "+
-			"other family gets a ClusterIP of the primary one. Allow the dry-run create, then restart the controller",
-			"families", fams)
+	cidrFams, cidrErr := serviceCIDRIPFamilies(ctx, c)
+	if cidrErr == nil {
+		// The kubernetes Service fixes the primary family when it has one.
+		for _, f := range cidrFams {
+			if !slices.Contains(fams, f) {
+				fams = append(fams, f)
+				tentative = append(tentative, f)
+			}
+		}
 	}
-	return fams, nil
+	if len(errs) == 0 {
+		return fams, tentative, nil
+	}
+	if cidrErr == nil {
+		log.Info("The API server refused the dry-run probe for the cluster's IP families in every namespace; "+
+			"using the kubernetes Service and the default ServiceCIDR",
+			"error", errors.Join(errs...).Error(), "families", fams)
+		return fams, tentative, nil
+	}
+	log.Error(errors.Join(append(errs, cidrErr)...), "The API server refused the dry-run probe for the cluster's IP families in every namespace "+
+		"and the default ServiceCIDR could not be read (it needs Kubernetes 1.33, or the beta API on 1.31 or 1.32, and the get permission); "+
+		"using the kubernetes Service, which lists only the primary family on a dual-stack cluster, so an import of the "+
+		"other family gets a ClusterIP of the primary one. Allow the dry-run create, then restart the controller",
+		"families", fams)
+	return fams, nil, nil
 }
 
 func dryRunIPFamilies(ctx context.Context, c ctrlclient.Client, namespace, clusterset string) ([]corev1.IPFamily, error) {
@@ -482,6 +550,43 @@ func kubernetesServiceIPFamilies(ctx context.Context, reader ctrlclient.Reader) 
 		default:
 			fams = append(fams, corev1.IPv6Protocol)
 		}
+	}
+	return fams, nil
+}
+
+// serviceCIDRIPFamilies returns the default ServiceCIDR's families in CIDR order; ClusterIPs
+// come only from its families, so added ServiceCIDRs are skipped. Needs Kubernetes 1.33+, or
+// 1.31 or 1.32 with the beta API enabled.
+func serviceCIDRIPFamilies(ctx context.Context, reader ctrlclient.Reader) ([]corev1.IPFamily, error) {
+	key := types.NamespacedName{Name: "kubernetes"}
+	var sc networkingv1.ServiceCIDR
+	err := reader.Get(ctx, key, &sc)
+	cidrs := sc.Spec.CIDRs
+	if meta.IsNoMatchError(err) {
+		var beta networkingv1beta1.ServiceCIDR
+		err = reader.Get(ctx, key, &beta)
+		cidrs = beta.Spec.CIDRs
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read the kubernetes ServiceCIDR: %w", err)
+	}
+	var fams []corev1.IPFamily
+	for _, cidr := range cidrs {
+		var f corev1.IPFamily
+		switch utilnet.IPFamilyOfCIDRString(cidr) {
+		case utilnet.IPv4:
+			f = corev1.IPv4Protocol
+		case utilnet.IPv6:
+			f = corev1.IPv6Protocol
+		default:
+			return nil, fmt.Errorf("the kubernetes ServiceCIDR lists %q, which is not a CIDR", cidr)
+		}
+		if !slices.Contains(fams, f) {
+			fams = append(fams, f)
+		}
+	}
+	if len(fams) == 0 {
+		return nil, errors.New("the kubernetes ServiceCIDR lists no CIDR")
 	}
 	return fams, nil
 }

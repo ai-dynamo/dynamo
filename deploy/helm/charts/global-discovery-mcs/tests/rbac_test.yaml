@@ -121,6 +121,13 @@ tests:
               - get
               - patch
               - update
+            - apiGroups:
+              - networking.k8s.io
+              resources:
+              - servicecidrs
+              verbs:
+              - get
+              - list
 
   - it: binds the ClusterRole to the controller ServiceAccount
     template: templates/controller/clusterrolebinding.yaml

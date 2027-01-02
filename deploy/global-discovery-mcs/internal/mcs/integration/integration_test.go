@@ -513,9 +513,10 @@ func TestDualStackImportingCluster(t *testing.T) {
 			require.NoError(t, err)
 			ctx := mcstest.Ctx(t)
 
-			fams, err := importer.DetectClusterIPFamilies(ctx, c, []string{"missing"}, mcstest.ClusterSet, testr.New(t))
+			fams, tentative, err := importer.DetectClusterIPFamilies(ctx, c, []string{"missing"}, mcstest.ClusterSet, testr.New(t))
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, fams)
+			assert.Nil(t, tentative, "the dry run confirms every family")
 			var services corev1.ServiceList
 			require.NoError(t, c.List(ctx, &services, ctrlclient.InNamespace("default")))
 			assert.Len(t, services.Items, 1, "the dry run stores nothing")

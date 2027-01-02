@@ -72,8 +72,12 @@ type App struct {
 	Resyncer *export.Resyncer
 	Importer *importer.Importer
 	// ClusterIPFamilies are the IP families of this cluster's Service
-	// network, from the kubernetes Service; nil when unknown.
+	// network, primary first, from importer.DetectClusterIPFamilies; nil
+	// when unknown.
 	ClusterIPFamilies []corev1.IPFamily
+	// TentativeIPFamilies are the families of ClusterIPFamilies seen only
+	// in the default ServiceCIDR.
+	TentativeIPFamilies []corev1.IPFamily
 
 	connected atomic.Bool
 }
@@ -120,7 +124,7 @@ func New(ctx context.Context, cfg config.Config, restCfg *rest.Config, opts Opti
 		}
 	}
 	logger = logger.WithValues("clusterset", id.ClusterSet, "cluster", id.Cluster)
-	families, err := importer.DetectClusterIPFamilies(ctx, direct, cfg.WatchNamespaces, id.ClusterSet, logger)
+	families, tentative, err := importer.DetectClusterIPFamilies(ctx, direct, cfg.WatchNamespaces, id.ClusterSet, logger)
 	if err != nil {
 		// Derived Services then list no IP family and the API server picks.
 		logger.Info("Could not read the cluster's IP families; derived Services will not list any", "error", err.Error())
@@ -143,7 +147,7 @@ func New(ctx context.Context, cfg config.Config, restCfg *rest.Config, opts Opti
 		return nil, fmt.Errorf("create registry client: %w", err)
 	}
 
-	a := &App{Config: cfg, Identity: id, Manager: mgr, Registry: fakeReg, Metrics: m, ClusterIPFamilies: families}
+	a := &App{Config: cfg, Identity: id, Manager: mgr, Registry: fakeReg, Metrics: m, ClusterIPFamilies: families, TentativeIPFamilies: tentative}
 	if err := a.wire(logger, opts); err != nil {
 		_ = fakeReg.Close()
 		return nil, err
@@ -206,6 +210,7 @@ func (a *App) wire(logger logr.Logger, opts Options) error {
 		AdoptUnmanaged:          cfg.AdoptUnmanagedImports,
 		OmitTargetRefs:          !cfg.ImportTargetRef,
 		ClusterIPFamilies:       a.ClusterIPFamilies,
+		TentativeIPFamilies:     a.TentativeIPFamilies,
 		WatchNamespaces:         cfg.WatchNamespaces,
 		MaxConcurrentReconciles: cfg.MaxConcurrentReconciles,
 		OwnStatus:               a.Exports.SetOwnStatus,
