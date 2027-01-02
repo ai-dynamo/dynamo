@@ -1,10 +1,12 @@
-#  SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#  SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #  SPDX-License-Identifier: Apache-2.0
 
 import logging
+from types import SimpleNamespace
 
 import pytest
 
+from dynamo.frontend.prompt_token_ids import truncate_prompt_token_ids
 from dynamo.frontend.utils import (
     backend_invalid_argument_to_http_error,
     handle_engine_error,
@@ -249,3 +251,85 @@ def test_parsed_finish_reason_with_a_local_stop(engine_finish, expected):
 )
 def test_parsed_finish_reason(choice_finish, engine_finish, expected):
     assert parsed_finish_reason(choice_finish, engine_finish) == expected
+
+
+class TestTruncatePromptTokenIds:
+    @pytest.mark.parametrize("truncation", [True, "longest_first", "only_first"])
+    @pytest.mark.parametrize("truncation_side", ["right", "left"])
+    def test_max_length_zero_truncates_to_empty(self, truncation, truncation_side):
+        tokenizer = SimpleNamespace(
+            model_max_length=10, truncation_side=truncation_side
+        )
+        assert (
+            truncate_prompt_token_ids(
+                tokenizer,
+                [1, 2, 3, 4],
+                {"truncation": truncation, "max_length": 0},
+            )
+            == []
+        )
+
+    @pytest.mark.parametrize("truncation_side", ["right", "left"])
+    @pytest.mark.parametrize("extra_kwargs", [{}, {"max_length": None}])
+    def test_model_max_length_zero_truncates_to_empty(
+        self, truncation_side, extra_kwargs
+    ):
+        tokenizer = SimpleNamespace(model_max_length=0, truncation_side=truncation_side)
+        assert (
+            truncate_prompt_token_ids(
+                tokenizer,
+                [1, 2, 3, 4],
+                {"truncation": True, **extra_kwargs},
+            )
+            == []
+        )
+
+    @pytest.mark.parametrize(
+        ("truncation_side", "expected"),
+        [("right", [10, 20]), ("left", [30, 40])],
+    )
+    def test_normal_truncation(self, truncation_side, expected):
+        tokenizer = SimpleNamespace(
+            model_max_length=10, truncation_side=truncation_side
+        )
+        assert (
+            truncate_prompt_token_ids(
+                tokenizer,
+                [10, 20, 30, 40],
+                {"truncation": True, "max_length": 2},
+            )
+            == expected
+        )
+
+    @pytest.mark.parametrize(
+        ("truncation_side", "expected"),
+        [("right", [10, 20, 30]), ("left", [20, 30, 40])],
+    )
+    @pytest.mark.parametrize("extra_kwargs", [{}, {"max_length": None}])
+    def test_falls_back_to_model_max_length(
+        self, truncation_side, expected, extra_kwargs
+    ):
+        tokenizer = SimpleNamespace(model_max_length=3, truncation_side=truncation_side)
+        assert (
+            truncate_prompt_token_ids(
+                tokenizer,
+                [10, 20, 30, 40],
+                {"truncation": True, **extra_kwargs},
+            )
+            == expected
+        )
+
+    @pytest.mark.parametrize(
+        "template_kwargs",
+        [
+            {"max_length": 0},
+            {"truncation": False, "max_length": 0},
+            {"truncation": "do_not_truncate", "max_length": 2},
+            {"truncation": True},
+        ],
+    )
+    def test_leaves_prompt_unchanged_without_active_limit(self, template_kwargs):
+        tokenizer = SimpleNamespace(truncation_side="right")
+        assert truncate_prompt_token_ids(
+            tokenizer, [10, 20, 30, 40], template_kwargs
+        ) == [10, 20, 30, 40]
