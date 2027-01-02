@@ -59,7 +59,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 # Always copy FFmpeg so libs are available for Rust checks in CI.
 # libvpx.so* is included because the in-tree ffmpeg is built with --enable-libvpx,
 # so libavcodec.so has a runtime dependency on libvpx.so.9.
-RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/local/ \
+RUN --mount=type=bind,from=wheel_builder_base,source=/usr/local/,target=/tmp/usr/local/ \
     mkdir -p /usr/local/lib/pkgconfig && \
     cp -rnL /tmp/usr/local/include/libav* /tmp/usr/local/include/libsw* /usr/local/include/ && \
     cp -nL /tmp/usr/local/lib/libav*.so /tmp/usr/local/lib/libsw*.so /usr/local/lib/ && \
@@ -70,12 +70,10 @@ RUN --mount=type=bind,from=wheel_builder,source=/usr/local/,target=/tmp/usr/loca
 
 # Runtime test images rebuild Rust crates, so carry the same version-matched
 # protoc binary and well-known schemas used by the wheel builder.
-COPY --from=wheel_builder /usr/local/bin/protoc /usr/local/bin/protoc
-COPY --from=wheel_builder /usr/local/include/google/protobuf/ /usr/local/include/google/protobuf/
+COPY --from=wheel_builder_base /usr/local/bin/protoc /usr/local/bin/protoc
+COPY --from=wheel_builder_base /usr/local/include/google/protobuf/ /usr/local/include/google/protobuf/
 ENV PROTOC=/usr/local/bin/protoc
 RUN protoc --version && test -f /usr/local/include/google/protobuf/struct.proto
-
-COPY --chown=dynamo: --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
 
 # Switch to dynamo user and create virtual environment
 USER dynamo
@@ -92,20 +90,9 @@ RUN --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home
 ENV VIRTUAL_ENV=/opt/dynamo/venv \
     PATH="/opt/dynamo/venv/bin:${PATH}"
 
-{% if target not in ("dev", "local-dev") %}
-# Install dynamo wheels (runtime packages only, no test dependencies)
-# uv handles its own locking for the cache, no need to add sharing=locked
-RUN --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home/dynamo/.cache/uv,uid=1000,gid=0,mode=0775,sharing=shared \
-    export UV_CACHE_DIR=/home/dynamo/.cache/uv && \
-    uv pip install \
-    /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl \
-    /opt/dynamo/wheelhouse/ai_dynamo*any.whl
-{% else %}
-# Dev/local-dev: skip dynamo wheel install (users build from source via cargo build + maturin develop).
-{% endif %}
-
 # NIXL from PyPI (all targets). The meta package requires both CUDA backends,
 # so install the backend first and the meta package with --no-deps.
+# Keep its PyTorch and CUDA dependencies below the checkout-specific wheels.
 ARG NIXL_REF
 ARG CUDA_MAJOR
 RUN --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home/dynamo/.cache/uv,uid=1000,gid=0,mode=0775,sharing=shared \
@@ -121,15 +108,6 @@ USER root
 RUN --mount=type=bind,source=./container/deps/register_nixl_libs.py,target=/tmp/register_nixl_libs.py,readonly \
     /opt/dynamo/venv/bin/python /tmp/register_nixl_libs.py --cuda-major "${CUDA_MAJOR}"
 USER dynamo
-
-# Install gpu_memory_service wheel if enabled (all targets)
-ARG ENABLE_GPU_MEMORY_SERVICE
-RUN --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home/dynamo/.cache/uv,uid=1000,gid=0,mode=0775,sharing=shared \
-    if [ "${ENABLE_GPU_MEMORY_SERVICE}" = "true" ]; then \
-        export UV_CACHE_DIR=/home/dynamo/.cache/uv && \
-        GMS_WHEEL=$(ls /opt/dynamo/wheelhouse/gpu_memory_service*.whl 2>/dev/null | head -1); \
-        if [ -n "$GMS_WHEEL" ]; then uv pip install "$GMS_WHEEL"; fi; \
-    fi
 
 # Initialize Git LFS (required for git+https dependencies with LFS artifacts)
 RUN git lfs install
@@ -149,6 +127,29 @@ RUN --mount=type=bind,source=./container/deps/requirements.common.txt,target=/tm
         --requirement /tmp/requirements.common.txt \
         --requirement /tmp/requirements.planner.txt \
         --requirement /tmp/requirements.frontend.txt
+
+COPY --chown=dynamo: --from=wheel_builder /opt/dynamo/dist/*.whl /opt/dynamo/wheelhouse/
+
+{% if target not in ("dev", "local-dev") %}
+# Install dynamo wheels (runtime packages only, no test dependencies)
+# uv handles its own locking for the cache, no need to add sharing=locked
+RUN --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home/dynamo/.cache/uv,uid=1000,gid=0,mode=0775,sharing=shared \
+    export UV_CACHE_DIR=/home/dynamo/.cache/uv && \
+    uv pip install \
+    /opt/dynamo/wheelhouse/ai_dynamo_runtime*.whl \
+    /opt/dynamo/wheelhouse/ai_dynamo*any.whl
+{% else %}
+# Dev/local-dev: skip dynamo wheel install (users build from source via cargo build + maturin develop).
+{% endif %}
+
+# Install gpu_memory_service wheel if enabled (all targets)
+ARG ENABLE_GPU_MEMORY_SERVICE
+RUN --mount=type=cache,id=uv-dynamo-{{ context.dynamo.uv_version }},target=/home/dynamo/.cache/uv,uid=1000,gid=0,mode=0775,sharing=shared \
+    if [ "${ENABLE_GPU_MEMORY_SERVICE}" = "true" ]; then \
+        export UV_CACHE_DIR=/home/dynamo/.cache/uv && \
+        GMS_WHEEL=$(ls /opt/dynamo/wheelhouse/gpu_memory_service*.whl 2>/dev/null | head -1); \
+        if [ -n "$GMS_WHEEL" ]; then uv pip install "$GMS_WHEEL"; fi; \
+    fi
 
 # TODO: skip /workspace COPY for dev/local-dev (bind-mounted from host, gets shadowed)
 # Copy workspace source code
