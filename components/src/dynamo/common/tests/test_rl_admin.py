@@ -96,21 +96,29 @@ def test_route_registry_rejects_non_object_kwargs_for_routes() -> None:
     }
 
 
-def test_register_rl_routes_always_registers_engine_route() -> None:
-    runtime = _Runtime()
-    registry = RLRouteRegistry(runtime)
-
-    async def ping(body: dict) -> dict:
+def test_register_rl_routes_registers_only_when_rl_enabled() -> None:
+    async def route(body: dict) -> dict:
         return {"status": "ok", "body": body}
 
-    register_rl_routes(runtime, registry, {"ping": ping}, enable_dispatch=False)
+    routes = {
+        "update_weights_from_disk": route,
+        "init_weights_update_group": route,
+        "pause_generation": route,
+    }
 
-    assert runtime.registered == [("ping", ping)]
+    runtime = _Runtime()
+    registry = RLRouteRegistry(runtime)
+    register_rl_routes(runtime, registry, routes, enable_dispatch=False)
+
+    assert runtime.registered == []
     assert registry.routes == {}
 
-    register_rl_routes(runtime, registry, {"ping": ping}, enable_dispatch=True)
+    runtime = _Runtime()
+    registry = RLRouteRegistry(runtime)
+    register_rl_routes(runtime, registry, routes, enable_dispatch=True)
 
-    assert registry.routes == {"ping": ping}
+    assert runtime.registered == list(routes.items())
+    assert registry.describe()["routes"] == sorted(routes)
 
 
 def test_first_endpoint_response_returns_first_chunk() -> None:

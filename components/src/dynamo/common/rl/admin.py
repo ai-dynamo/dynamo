@@ -198,8 +198,13 @@ def register_rl_routes(
     *,
     enable_dispatch: bool,
 ) -> None:
-    """Register worker system routes and optionally expose route descriptors."""
+    """Register RL admin routes and their descriptors only when RL is enabled.
+
+    With ``enable_dispatch`` false nothing is registered, so the routes do not
+    exist on the worker system server.
+    """
+    if not enable_dispatch:
+        return
     for name, handler in routes.items():
         runtime.register_engine_route(name, handler)
-        if enable_dispatch:
-            registry.add_route(name, handler)
+        registry.add_route(name, handler)
