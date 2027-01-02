@@ -2343,61 +2343,106 @@ async fn lpx_native_errors_reach_http_and_recover() {
 
 #[tokio::test]
 async fn lpx_structural_tag_scope_reaches_the_frontend_through_registration() {
-    use dynamo_discovery::WorkerSet;
-    use dynamo_frontend_protocols::openai::GuidedToolConstraint;
     use dynamo_model_card::local_model::runtime_config::StructuralTagScope;
-    use dynamo_preprocessor::parsing_options::apply_request_tool_call_parsing_options;
+    use dynamo_trtllm::proto::guided_decoding::Guide;
 
-    tokio::time::timeout(Duration::from_secs(60), async {
-        let env = Environment::new().await;
-        let mut peer = lpx::Fixture::start(
-            Controller::default(),
-            FixtureConfig {
-                model: env.model.clone(),
-                ..Default::default()
-            },
-        )
-        .await;
-        peer.advertise_structural_tags();
-        let mut child = env.spawn_with_args::<lpx::Fixture>(
-            &peer.endpoint(),
-            DisaggregationMode::Aggregated,
-            5,
-            &[
-                "--dyn-tool-call-parser",
-                "hermes",
-                "--dyn-structural-tag",
-                r#"{"scope":"always"}"#,
-            ],
-        );
-        let router = env.ready("backend").await;
-        let mut cards = env.cards().await;
-        assert_eq!(cards.len(), 1);
-        let card = cards.pop().unwrap();
-        let worker = WorkerSet::new(env.namespace.clone(), card.mdcsum().to_owned(), card);
-        let options = worker.parsing_options();
-        assert_eq!(options.tool_call_parser.as_deref(), Some("hermes"));
-        assert_eq!(
-            options.structural_tag.as_ref().map(|config| config.scope),
-            Some(StructuralTagScope::Always)
-        );
-        // Only "always" selects a tag for one non-strict, automatic tool
-        // without a parallel-call limit or a response schema.
-        let request = serde_json::from_value(json!({
-            "model": env.model,
-            "messages": [{"role": "user", "content": "What time is it?"}],
-            "tool_choice": "auto",
-            "tools": [{"type": "function", "function": {"name": "clock", "strict": false}}]
-        }))
-        .unwrap();
-        let parsed = apply_request_tool_call_parsing_options(options, &request).unwrap();
-        assert_eq!(
-            parsed.guided_tool_constraint,
-            GuidedToolConstraint::StructuralTag
-        );
-        child.shutdown().await;
-        env.withdrawn("backend", &router).await;
-        peer.shutdown().await;
+    tokio::time::timeout(Duration::from_secs(90), async {
+        for (flag, scope) in [
+            (
+                Some(r#"{"scope":"always"}"#),
+                Some(StructuralTagScope::Always),
+            ),
+            (Some(r#"{"scope":"auto"}"#), Some(StructuralTagScope::Auto)),
+            (Some("false"), None),
+            (None, None),
+        ] {
+            let env = Environment::new().await;
+            let control = Controller::default();
+            let mut peer = lpx::Fixture::start(
+                control.clone(),
+                FixtureConfig {
+                    model: env.model.clone(),
+                    ..Default::default()
+                },
+            )
+            .await;
+            peer.advertise_structural_tags();
+            let mut args = vec!["--dyn-tool-call-parser", "hermes"];
+            if let Some(flag) = flag {
+                args.extend(["--dyn-structural-tag", flag]);
+            }
+            let mut child = env.spawn_with_args::<lpx::Fixture>(
+                &peer.endpoint(),
+                DisaggregationMode::Aggregated,
+                5,
+                &args,
+            );
+            let router = env.ready("backend").await;
+            let mut cards = env.cards().await;
+            assert_eq!(cards.len(), 1);
+            let card = cards.pop().unwrap();
+            let worker = dynamo_discovery::WorkerSet::new(
+                env.namespace.clone(),
+                card.mdcsum().to_owned(),
+                card,
+            );
+            let options = worker.parsing_options();
+            assert_eq!(options.tool_call_parser.as_deref(), Some("hermes"));
+            assert_eq!(
+                options.structural_tag.as_ref().map(|config| config.scope),
+                scope
+            );
+            let frontend = Frontend::start(&env).await;
+            // The mock engine records the guide but does not implement it.
+            // Use an ordinary auto tool to distinguish always from auto.
+            for strict in [false, true] {
+                let handle = control.next_request(RequestPlan::default());
+                let response = frontend
+                    .chat(&json!({
+                        "model":env.model,"max_tokens":3,"temperature":0,
+                        "messages":[{"role":"user","content":"hello"}],
+                        "tool_choice":"auto",
+                        "tools":[{"type":"function","function":{"name":"clock","strict":strict,
+                            "parameters":{"type":"object","properties":{"city":{"type":"string"}},
+                                "required":["city"],"additionalProperties":false}}}]
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(
+                    response.status().is_success(),
+                    "{}",
+                    response.text().await.unwrap()
+                );
+                let native = handle
+                    .native_request()
+                    .expect("the frontend dispatched Generate");
+                let expected = scope == Some(StructuralTagScope::Always)
+                    || (strict && scope == Some(StructuralTagScope::Auto));
+                match native
+                    .guided
+                    .as_ref()
+                    .and_then(|guided| guided.guide.as_ref())
+                {
+                    Some(Guide::StructuralTag(tag)) if expected => {
+                        let parsed: Value = serde_json::from_str(tag).unwrap();
+                        assert!(
+                            parsed.is_object()
+                                && tag.contains("clock")
+                                && tag.contains("<tool_call>")
+                        );
+                    }
+                    None if !expected => {}
+                    guide => {
+                        panic!("unexpected guide {guide:?} for flag {flag:?}, strict={strict}")
+                    }
+                }
+            }
+            frontend.shutdown().await;
+            child.shutdown().await;
+            env.withdrawn("backend", &router).await;
+            peer.shutdown().await;
+        }
     })
     .await
     .expect("LPX registration exceeded its deadline");
