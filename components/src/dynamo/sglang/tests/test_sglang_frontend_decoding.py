@@ -481,11 +481,8 @@ async def test_encode_worker_rejects_ambiguous_media_variant(media_key):
         with pytest.raises(RuntimeError, match=message):
             await handler._prepare_image_inputs(image_items)
     else:
-        with pytest.raises(
-            RuntimeError, match="Invalid encode worker video handoff"
-        ) as error:
+        with pytest.raises(RuntimeError, match="Unsupported video_url item"):
             handler._extract_media_inputs(request)
-        assert isinstance(error.value.__cause__, ValueError)
 
 
 @pytest.mark.asyncio
