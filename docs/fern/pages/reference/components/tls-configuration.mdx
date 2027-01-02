@@ -346,6 +346,7 @@ plane is not covered):
 | Response stream | Worker → Frontend | Inference output tokens | `tcp/client` → `tcp/server` |
 | Request stream | Frontend → Worker | Streaming input (bidirectional) | `tcp/client` → `tcp/server` |
 | NATS | Frontend/Worker ↔ NATS | Inference requests (when `--request-plane nats`), JetStream recovery, audit logs | `transports/nats` |
+| OTLP export | Frontend/Router/Worker → OTLP collector | Exported traces and runtime logs | TLS for `https://` endpoints, with optional client certificate authentication. See [OpenTelemetry environment variables](../observability/environment-variables.mdx#opentelemetry-traces-and-logs). |
 
 ## Design notes
 

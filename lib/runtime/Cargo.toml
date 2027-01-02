@@ -61,6 +61,7 @@ fastrand = "2"
 futures = { workspace = true }
 fs4 = { workspace = true }
 humantime = { workspace = true }
+hyper-rustls = { workspace = true }
 libc = { workspace = true }
 # NVTX v3 C API (header-only, built in by its build script). No default features: only the
 # core mark/range/thread-name calls are used, not the CUDA resource-naming modules.
@@ -76,10 +77,13 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
+tower = { workspace = true }
+rustls-pemfile = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 mio = { workspace = true }
@@ -94,6 +98,7 @@ tonic = { version = "0.14", default-features = false, features = ["transport"] }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 validator = { workspace = true }
+webpki-roots = { workspace = true }
 xxhash-rust = { workspace = true }
 
 arc-swap = { version = "1" }
@@ -132,7 +137,6 @@ tokio = { workspace = true, features = ["test-util"] }
 dynamo-transports = { workspace = true, features = ["testing"] }
 h2 = "0.4"
 velo = { workspace = true, features = ["test-helpers"] }
-tower = { workspace = true }
 criterion = { version = "0.5", features = ["async_tokio"] }
 rcgen = { workspace = true }
 rstest = { version = "0.23.0" }

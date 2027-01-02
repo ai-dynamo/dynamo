@@ -4019,6 +4019,7 @@ dependencies = [
  "futures",
  "h2 0.4.14",
  "humantime",
+ "hyper-rustls",
  "jsonschema 0.17.1",
  "k8s-openapi",
  "kube",
@@ -4045,6 +4046,8 @@ dependencies = [
  "rstest 0.23.0",
  "rustc-hash 2.1.2",
  "rustls",
+ "rustls-native-certs",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4067,6 +4070,7 @@ dependencies = [
  "uuid",
  "validator",
  "velo",
+ "webpki-roots 1.0.11",
  "xxhash-rust",
 ]
 

@@ -424,7 +424,7 @@ impl ReloadingState {
 ///
 /// The same type serves as both a [`ResolvesServerCert`] (server leaf cert) and
 /// a [`rustls::client::ResolvesClientCert`] (mTLS client identity).
-pub(crate) struct ReloadingCertifiedKey {
+pub struct ReloadingCertifiedKey {
     state: Arc<ReloadingState>,
 }
 
@@ -441,7 +441,7 @@ impl ReloadingCertifiedKey {
     const RELOAD_CHECK_INTERVAL: Duration = Duration::from_secs(30);
     const FAILURE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-    fn new(cert_path: &Path, key_path: &Path) -> Result<Self> {
+    pub fn new(cert_path: &Path, key_path: &Path) -> Result<Self> {
         let loaded = ReloadingState::load(cert_path, key_path)?;
         let state = Arc::new(ReloadingState {
             cert_path: cert_path.to_path_buf(),
@@ -457,10 +457,10 @@ impl ReloadingCertifiedKey {
         self.state.current.load_full()
     }
 
-    /// Test-only: perform one synchronous reload cycle (what the background
-    /// thread does on each tick) so tests can drive rotation deterministically.
-    #[cfg(test)]
-    fn reload_now(&self) -> Result<()> {
+    /// Testing hook: perform one synchronous reload cycle so tests can drive
+    /// rotation deterministically.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn reload_now(&self) -> Result<()> {
         self.state.refresh()
     }
 }

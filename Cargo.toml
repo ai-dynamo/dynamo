@@ -231,6 +231,9 @@ reqwest = { version = "0.12.24", default-features = false, features = [
     "json",
     "stream",
     "rustls-tls",
+    # Used to build a blocking OTLP HTTP client when mTLS is configured —
+    # BatchSpanProcessor exports on an SDK-owned thread without a Tokio reactor.
+    "blocking",
 ] }
 rmp = "0.8"
 rmp-serde = { version = "1" }
@@ -257,6 +260,7 @@ axum = { version = "=0.8.4", features = ["macros", "ws"] }
 axum-core = { version = "0.5.2" }
 hyper = { version = "=1.7.0" }
 hyper-util = { version = "=0.1.17" }
+hyper-rustls = { version = "0.27", default-features = false, features = ["ring", "http2"] }
 mio = { version = "=1.2.2" }
 tracing = { version = "0.1" }
 tracing-subscriber = { version = "0.3", features = [
@@ -273,6 +277,11 @@ opentelemetry-otlp = { version = "0.31.0", features = [
     "grpc-tonic",
     "http-proto",
     "reqwest-rustls",
+    # Span/log exporters run on an SDK-owned thread (BatchSpanProcessor), so
+    # the HTTP transport must be a blocking client, not async reqwest.
+    "reqwest-blocking-client",
+    # dynamo-runtime supplies gRPC TLS through a preconfigured rustls channel;
+    # no TLS feature on opentelemetry-otlp itself is needed.
 ] }
 opentelemetry-appender-tracing = { version = "0.31.0" }
 opentelemetry-proto = { version = "0.31.0", default-features = false, features = [
@@ -307,6 +316,8 @@ sha2 = { version = "0.10" }
 tokio-rustls = { version = "0.26" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pemfile = { version = "2" }
+rustls-native-certs = { version = "0.8" }
+webpki-roots = { version = "1" }
 
 [profile.dev.package]
 insta.opt-level = 3

@@ -3345,6 +3345,7 @@ dependencies = [
  "fs4",
  "futures",
  "humantime",
+ "hyper-rustls",
  "k8s-openapi",
  "kube",
  "libc",
@@ -3369,6 +3370,8 @@ dependencies = [
  "reqwest 0.12.28",
  "rustc-hash 2.1.2",
  "rustls",
+ "rustls-native-certs",
+ "rustls-pemfile",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3380,6 +3383,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic 0.14.6",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-opentelemetry",
@@ -3387,6 +3391,7 @@ dependencies = [
  "uuid",
  "validator",
  "velo",
+ "webpki-roots 1.0.11",
  "xxhash-rust",
 ]
 

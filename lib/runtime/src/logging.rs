@@ -30,7 +30,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Once, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 
 use figment::{
     Figment,
@@ -70,7 +70,7 @@ use uuid::Uuid;
 use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
-use opentelemetry_otlp::{WithExportConfig, WithTonicConfig};
+use opentelemetry_otlp::{WithExportConfig, WithHttpConfig, WithTonicConfig};
 
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
@@ -286,22 +286,320 @@ fn otlp_metadata_for(signal_env: &str) -> tonic::metadata::MetadataMap {
     metadata
 }
 
+#[derive(Debug)]
+struct OtlpTlsMaterial {
+    ca: Option<(std::path::PathBuf, Vec<u8>)>,
+    client_identity: Option<Arc<dynamo_transports::tls_utils::ReloadingCertifiedKey>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum OtlpTlsError {
+    #[error("failed to read {path}: {source}")]
+    ReadFile {
+        path: std::path::PathBuf,
+        source: std::io::Error,
+    },
+    #[error("{certificate_var} and {key_var} must be set together")]
+    PartialIdentity {
+        certificate_var: &'static str,
+        key_var: &'static str,
+    },
+    #[error("{path}: {reason}")]
+    InvalidPem {
+        path: std::path::PathBuf,
+        reason: &'static str,
+    },
+    #[error("failed to load OTLP client identity: {0}")]
+    ClientIdentity(#[source] anyhow::Error),
+    #[error("failed to configure OTLP TLS: {0}")]
+    Config(String),
+    #[error("failed to build OTLP HTTP client: {0}")]
+    HttpClient(#[from] reqwest::Error),
+    #[error("failed to spawn OTLP HTTP client builder thread: {0}")]
+    HttpThreadSpawn(#[source] std::io::Error),
+    #[error("OTLP HTTP client builder thread panicked")]
+    HttpThreadPanic,
+}
+
+impl From<OtlpTlsError> for opentelemetry_otlp::ExporterBuildError {
+    fn from(err: OtlpTlsError) -> Self {
+        opentelemetry_otlp::ExporterBuildError::InternalFailure(err.to_string())
+    }
+}
+
+fn otlp_pem_path(
+    signal_var: &'static str,
+    generic_var: &'static str,
+) -> Option<std::path::PathBuf> {
+    let non_empty = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    non_empty(signal_var)
+        .or_else(|| non_empty(generic_var))
+        .map(std::path::PathBuf::from)
+}
+
+fn read_otlp_pem(
+    signal_var: &'static str,
+    generic_var: &'static str,
+) -> Result<Option<(std::path::PathBuf, Vec<u8>)>, OtlpTlsError> {
+    let Some(path_buf) = otlp_pem_path(signal_var, generic_var) else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(&path_buf).map_err(|source| OtlpTlsError::ReadFile {
+        path: path_buf.clone(),
+        source,
+    })?;
+    Ok(Some((path_buf, bytes)))
+}
+
+fn parse_pem_certs(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, OtlpTlsError> {
+    let mut reader = bytes;
+    let certs = rustls_pemfile::certs(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| OtlpTlsError::InvalidPem {
+            path: path.to_path_buf(),
+            reason: "invalid certificate PEM",
+        })?;
+    if certs.is_empty() {
+        return Err(OtlpTlsError::InvalidPem {
+            path: path.to_path_buf(),
+            reason: "no certificates in PEM",
+        });
+    }
+    Ok(certs)
+}
+
+fn otlp_tls_material_for(
+    signal_ca_var: &'static str,
+    signal_cert_var: &'static str,
+    signal_key_var: &'static str,
+) -> Result<OtlpTlsMaterial, OtlpTlsError> {
+    use env_logging::otlp as otlp_env;
+
+    let ca = read_otlp_pem(signal_ca_var, otlp_env::OTEL_EXPORTER_OTLP_CERTIFICATE)?;
+    let cert = otlp_pem_path(
+        signal_cert_var,
+        otlp_env::OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE,
+    );
+    let key = otlp_pem_path(signal_key_var, otlp_env::OTEL_EXPORTER_OTLP_CLIENT_KEY);
+
+    if let Some((path, bytes)) = &ca {
+        parse_pem_certs(path, bytes)?;
+    }
+
+    let client_identity = match (cert, key) {
+        (Some(cert_path), Some(key_path)) => Some(Arc::new(
+            dynamo_transports::tls_utils::ReloadingCertifiedKey::new(&cert_path, &key_path)
+                .map_err(OtlpTlsError::ClientIdentity)?,
+        )),
+        (None, None) => None,
+        _ => {
+            return Err(OtlpTlsError::PartialIdentity {
+                certificate_var: signal_cert_var,
+                key_var: signal_key_var,
+            });
+        }
+    };
+
+    Ok(OtlpTlsMaterial {
+        ca,
+        client_identity,
+    })
+}
+
+fn is_https_endpoint(endpoint: &str) -> bool {
+    endpoint
+        .trim_start()
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+}
+
+fn otlp_timeout(signal_timeout_var: &'static str) -> std::time::Duration {
+    let timeout_ms = [
+        signal_timeout_var,
+        env_logging::otlp::OTEL_EXPORTER_OTLP_TIMEOUT,
+    ]
+    .into_iter()
+    .find_map(|name| std::env::var(name).ok()?.parse::<u64>().ok())
+    .unwrap_or(10_000);
+    std::time::Duration::from_millis(timeout_ms)
+}
+
+fn otlp_root_store(
+    ca: Option<&(std::path::PathBuf, Vec<u8>)>,
+) -> Result<rustls::RootCertStore, OtlpTlsError> {
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    if let Some(error) = native.errors.first() {
+        tracing::warn!(
+            error = %error,
+            error_count = native.errors.len(),
+            "some system CA certificates could not be loaded"
+        );
+    }
+    if native.certs.is_empty() {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    } else {
+        roots.add_parsable_certificates(native.certs);
+        if roots.is_empty() {
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
+    }
+
+    if let Some((path, pem)) = ca {
+        for cert in parse_pem_certs(path, pem)? {
+            roots.add(cert).map_err(|_| OtlpTlsError::InvalidPem {
+                path: path.clone(),
+                reason: "invalid CA certificate",
+            })?;
+        }
+    }
+    Ok(roots)
+}
+
+fn build_otlp_rustls_config(
+    material: &OtlpTlsMaterial,
+) -> Result<rustls::ClientConfig, OtlpTlsError> {
+    let roots = otlp_root_store(material.ca.as_ref())?;
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|error| OtlpTlsError::Config(error.to_string()))?
+    .with_root_certificates(roots);
+    Ok(match &material.client_identity {
+        Some(identity) => builder.with_client_cert_resolver(identity.clone()),
+        None => builder.with_no_client_auth(),
+    })
+}
+
+fn build_otlp_http_client(
+    material: &OtlpTlsMaterial,
+    timeout: std::time::Duration,
+) -> Result<reqwest::blocking::Client, OtlpTlsError> {
+    let tls = build_otlp_rustls_config(material)?;
+    let builder = reqwest::blocking::Client::builder()
+        .use_preconfigured_tls(tls)
+        .timeout(timeout);
+    // Building a blocking client starts an internal Tokio runtime; do it on a
+    // dedicated std thread so it doesn't panic when we're already inside one.
+    let thread = std::thread::Builder::new()
+        .name("otlp-http-client-init".to_string())
+        .spawn(move || builder.build())
+        .map_err(OtlpTlsError::HttpThreadSpawn)?;
+    match thread.join() {
+        Ok(client) => client.map_err(OtlpTlsError::HttpClient),
+        Err(_) => Err(OtlpTlsError::HttpThreadPanic),
+    }
+}
+
+fn build_otlp_grpc_channel(
+    endpoint: &str,
+    material: &OtlpTlsMaterial,
+    timeout: std::time::Duration,
+) -> Result<tonic::transport::Channel, opentelemetry_otlp::ExporterBuildError> {
+    use tower::Service as _;
+
+    let https_uri: axum::http::Uri =
+        endpoint
+            .trim_start()
+            .parse()
+            .map_err(|error: axum::http::uri::InvalidUri| {
+                opentelemetry_otlp::ExporterBuildError::InvalidUri(
+                    endpoint.to_owned(),
+                    error.to_string(),
+                )
+            })?;
+    let mut connect_parts = https_uri.clone().into_parts();
+    connect_parts.scheme = Some(axum::http::uri::Scheme::HTTP);
+    let connect_uri = axum::http::Uri::from_parts(connect_parts).map_err(|error| {
+        opentelemetry_otlp::ExporterBuildError::InvalidUri(endpoint.to_owned(), error.to_string())
+    })?;
+
+    let tls = build_otlp_rustls_config(material)?;
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_only()
+        .enable_http2()
+        .build();
+    let connector = tower::service_fn(move |uri: axum::http::Uri| {
+        let mut connector = connector.clone();
+        async move {
+            let mut parts = uri.into_parts();
+            parts.scheme = Some(axum::http::uri::Scheme::HTTPS);
+            let uri = axum::http::Uri::from_parts(parts)?;
+            connector.call(uri).await
+        }
+    });
+
+    // Tonic wraps custom connectors in its own TLS layer when another workspace
+    // feature enables it. Keep that wrapper on the HTTP path; hyper-rustls owns
+    // TLS here, while `origin` preserves HTTPS request semantics.
+    let endpoint = tonic::transport::Endpoint::from_shared(connect_uri.to_string())
+        .map_err(|error| {
+            opentelemetry_otlp::ExporterBuildError::InvalidUri(
+                endpoint.to_owned(),
+                error.to_string(),
+            )
+        })?
+        .origin(https_uri)
+        .timeout(timeout)
+        .connect_timeout(timeout);
+    Ok(endpoint.connect_with_connector_lazy(connector))
+}
+
 fn build_span_exporter(
     protocol: OtlpProtocol,
     endpoint: &str,
 ) -> Result<opentelemetry_otlp::SpanExporter, opentelemetry_otlp::ExporterBuildError> {
     match protocol {
-        OtlpProtocol::Grpc => opentelemetry_otlp::SpanExporter::builder()
-            .with_tonic()
-            .with_endpoint(endpoint)
-            .with_metadata(otlp_metadata_for(
-                env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_HEADERS,
-            ))
-            .build(),
-        OtlpProtocol::HttpProtobuf => opentelemetry_otlp::SpanExporter::builder()
-            .with_http()
-            .with_endpoint(endpoint)
-            .build(),
+        OtlpProtocol::Grpc => {
+            let mut builder = opentelemetry_otlp::SpanExporter::builder()
+                .with_tonic()
+                .with_endpoint(endpoint)
+                .with_metadata(otlp_metadata_for(
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_HEADERS,
+                ));
+            if is_https_endpoint(endpoint) {
+                let material = otlp_tls_material_for(
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY,
+                )?;
+                let channel = build_otlp_grpc_channel(
+                    endpoint,
+                    &material,
+                    otlp_timeout(env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_TIMEOUT),
+                )?;
+                builder = builder.with_channel(channel);
+            }
+            builder.build()
+        }
+        OtlpProtocol::HttpProtobuf => {
+            let mut builder = opentelemetry_otlp::SpanExporter::builder()
+                .with_http()
+                .with_endpoint(endpoint);
+            if is_https_endpoint(endpoint) {
+                let material = otlp_tls_material_for(
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY,
+                )?;
+                let client = build_otlp_http_client(
+                    &material,
+                    otlp_timeout(env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_TIMEOUT),
+                )?;
+                builder = builder.with_http_client(client);
+            }
+            builder.build()
+        }
     }
 }
 
@@ -310,17 +608,46 @@ fn build_log_exporter(
     endpoint: &str,
 ) -> Result<opentelemetry_otlp::LogExporter, opentelemetry_otlp::ExporterBuildError> {
     match protocol {
-        OtlpProtocol::Grpc => opentelemetry_otlp::LogExporter::builder()
-            .with_tonic()
-            .with_endpoint(endpoint)
-            .with_metadata(otlp_metadata_for(
-                env_logging::otlp::OTEL_EXPORTER_OTLP_LOGS_HEADERS,
-            ))
-            .build(),
-        OtlpProtocol::HttpProtobuf => opentelemetry_otlp::LogExporter::builder()
-            .with_http()
-            .with_endpoint(endpoint)
-            .build(),
+        OtlpProtocol::Grpc => {
+            let mut builder = opentelemetry_otlp::LogExporter::builder()
+                .with_tonic()
+                .with_endpoint(endpoint)
+                .with_metadata(otlp_metadata_for(
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_LOGS_HEADERS,
+                ));
+            if is_https_endpoint(endpoint) {
+                let material = otlp_tls_material_for(
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY,
+                )?;
+                let channel = build_otlp_grpc_channel(
+                    endpoint,
+                    &material,
+                    otlp_timeout(env_logging::otlp::OTEL_EXPORTER_OTLP_LOGS_TIMEOUT),
+                )?;
+                builder = builder.with_channel(channel);
+            }
+            builder.build()
+        }
+        OtlpProtocol::HttpProtobuf => {
+            let mut builder = opentelemetry_otlp::LogExporter::builder()
+                .with_http()
+                .with_endpoint(endpoint);
+            if is_https_endpoint(endpoint) {
+                let material = otlp_tls_material_for(
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY,
+                )?;
+                let client = build_otlp_http_client(
+                    &material,
+                    otlp_timeout(env_logging::otlp::OTEL_EXPORTER_OTLP_LOGS_TIMEOUT),
+                )?;
+                builder = builder.with_http_client(client);
+            }
+            builder.build()
+        }
     }
 }
 
@@ -2153,6 +2480,7 @@ pub mod tests {
     use serde_json::Value;
     use std::fs::File;
     use std::io::{BufRead, BufReader};
+    use std::time::{Duration, Instant};
     use stdio_override::*;
     use tempfile::NamedTempFile;
 
@@ -3738,5 +4066,725 @@ pub mod tests {
         }
 
         Ok(())
+    }
+
+    // ---------- OTLP TLS ----------
+
+    fn write_temp_pem(name: &str, body: &str) -> tempfile::NamedTempFile {
+        use std::io::Write as _;
+        let mut file = tempfile::Builder::new()
+            .prefix(name)
+            .suffix(".pem")
+            .tempfile()
+            .unwrap();
+        file.write_all(body.as_bytes()).unwrap();
+        file.flush().unwrap();
+        file
+    }
+
+    fn self_signed_pem() -> (String, String) {
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key_pair)
+            .unwrap();
+        (cert.pem(), key_pair.serialize_pem())
+    }
+
+    /// Run `f` with all OTLP TLS and timeout env vars cleared. Each test then
+    /// sets only the variables it cares about and avoids leaking state across tests.
+    fn with_otlp_tls_env<F, R>(sets: &[(&'static str, Option<String>)], f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        use env_logging::otlp as e;
+        let all: [&'static str; 12] = [
+            e::OTEL_EXPORTER_OTLP_CERTIFICATE,
+            e::OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE,
+            e::OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE,
+            e::OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE,
+            e::OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE,
+            e::OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE,
+            e::OTEL_EXPORTER_OTLP_CLIENT_KEY,
+            e::OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY,
+            e::OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY,
+            e::OTEL_EXPORTER_OTLP_TIMEOUT,
+            e::OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
+            e::OTEL_EXPORTER_OTLP_LOGS_TIMEOUT,
+        ];
+        let vars: Vec<(&'static str, Option<String>)> = all
+            .into_iter()
+            .map(|name| {
+                let value = sets
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .and_then(|(_, v)| v.clone());
+                (name, value)
+            })
+            .collect();
+        temp_env::with_vars(vars, f)
+    }
+
+    async fn export_empty_spans(
+        exporter: &opentelemetry_otlp::SpanExporter,
+    ) -> opentelemetry_sdk::error::OTelSdkResult {
+        opentelemetry_sdk::trace::SpanExporter::export(exporter, Vec::new()).await
+    }
+
+    #[test]
+    fn otlp_plaintext_exporters_ignore_invalid_tls_material() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _runtime_guard = runtime.enter();
+        let (cert_pem, _) = self_signed_pem();
+        let cert = write_temp_pem("dynamo-otlp-unused-client-cert", &cert_pem);
+        with_otlp_tls_env(
+            &[
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_CERTIFICATE,
+                    Some("/nonexistent/dynamo-otlp-ca.pem".to_string()),
+                ),
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE,
+                    Some(cert.path().to_string_lossy().into_owned()),
+                ),
+            ],
+            || {
+                for protocol in [OtlpProtocol::Grpc, OtlpProtocol::HttpProtobuf] {
+                    build_span_exporter(protocol, "http://localhost:4317").unwrap_or_else(
+                        |error| panic!("plaintext {protocol:?} trace exporter disabled: {error}"),
+                    );
+                    build_log_exporter(protocol, "http://localhost:4317").unwrap_or_else(|error| {
+                        panic!("plaintext {protocol:?} log exporter disabled: {error}")
+                    });
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn otlp_tls_detection_requires_exact_https_scheme() {
+        for (endpoint, expected) in [
+            ("https://collector:4317", true),
+            ("HTTPS://collector:4317", true),
+            ("  https://collector:4317", true),
+            ("http://collector:4317", false),
+            ("https-collector:4317", false),
+            ("httpsx://collector:4317", false),
+            ("https:/collector:4317", false),
+        ] {
+            assert_eq!(is_https_endpoint(endpoint), expected, "endpoint={endpoint}");
+        }
+    }
+
+    #[test]
+    fn otlp_timeout_invalid_signal_falls_back_to_generic() {
+        with_otlp_tls_env(
+            &[
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
+                    Some("not-a-duration".to_string()),
+                ),
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TIMEOUT,
+                    Some("25".to_string()),
+                ),
+            ],
+            || {
+                assert_eq!(
+                    otlp_timeout(env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_TIMEOUT),
+                    Duration::from_millis(25)
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn otlp_root_store_loads_native_file_and_dir_and_custom_ca() {
+        use dynamo_transports::tls_utils::test_certs::mtls_chain;
+
+        let (file_ca, ..) = mtls_chain();
+        let (dir_ca, ..) = mtls_chain();
+        let (custom_ca, ..) = mtls_chain();
+        let native_dir = tempfile::tempdir().unwrap();
+        std::fs::copy(dir_ca.path(), native_dir.path().join("ca.pem")).unwrap();
+        let custom = (
+            custom_ca.path().to_path_buf(),
+            std::fs::read(custom_ca.path()).unwrap(),
+        );
+
+        temp_env::with_vars(
+            [
+                ("SSL_CERT_FILE", Some(file_ca.path().as_os_str())),
+                ("SSL_CERT_DIR", Some(native_dir.path().as_os_str())),
+            ],
+            || {
+                let roots = otlp_root_store(Some(&custom)).unwrap();
+                assert_eq!(
+                    roots.len(),
+                    3,
+                    "expected CA from SSL_CERT_FILE, SSL_CERT_DIR, and the custom OTLP CA"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn otlp_root_store_falls_back_to_webpki_when_native_store_is_empty() {
+        let empty_file = tempfile::NamedTempFile::new().unwrap();
+        let empty_dir = tempfile::tempdir().unwrap();
+        temp_env::with_vars(
+            [
+                ("SSL_CERT_FILE", Some(empty_file.path().as_os_str())),
+                ("SSL_CERT_DIR", Some(empty_dir.path().as_os_str())),
+            ],
+            || {
+                let roots = otlp_root_store(None).unwrap();
+                assert_eq!(roots.len(), webpki_roots::TLS_SERVER_ROOTS.len());
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn otlp_grpc_tls_handshake_honors_signal_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let endpoint = format!("https://localhost:{port}");
+        let exporter = with_otlp_tls_env(
+            &[(
+                env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
+                Some("100".to_string()),
+            )],
+            || build_span_exporter(OtlpProtocol::Grpc, &endpoint),
+        )
+        .unwrap();
+
+        let started = Instant::now();
+        let result =
+            tokio::time::timeout(Duration::from_secs(2), export_empty_spans(&exporter)).await;
+        server.abort();
+        assert!(
+            accepted_rx.await.is_ok(),
+            "test listener never received the gRPC TLS handshake"
+        );
+        let error = result
+            .expect("stalled gRPC TLS handshake ignored the 100ms signal timeout")
+            .unwrap_err();
+        assert!(
+            started.elapsed() >= Duration::from_millis(80),
+            "stalled gRPC TLS handshake failed immediately: {error}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn otlp_http_export_uses_custom_ca_and_client_identity() {
+        use dynamo_transports::tls_utils::test_certs::mtls_chain;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (ca, server_cert, server_key, client_cert, client_key) = mtls_chain();
+        let server_config = dynamo_transports::tls_utils::server_tls_config(
+            server_cert.path(),
+            server_key.path(),
+            Some(ca.path()),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.expect("mTLS server handshake");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = tls.read(&mut chunk).await.unwrap();
+                assert!(count > 0, "connection closed before HTTP headers");
+                request.extend_from_slice(&chunk[..count]);
+                assert!(request.len() < 64 * 1024, "unbounded HTTP headers");
+            }
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+            String::from_utf8(request).unwrap()
+        });
+
+        let endpoint = format!("https://localhost:{port}/v1/traces");
+        let exporter = with_otlp_tls_env(
+            &[
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_CERTIFICATE,
+                    Some(ca.path().to_string_lossy().into_owned()),
+                ),
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE,
+                    Some(client_cert.path().to_string_lossy().into_owned()),
+                ),
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_CLIENT_KEY,
+                    Some(client_key.path().to_string_lossy().into_owned()),
+                ),
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
+                    Some("5000".to_string()),
+                ),
+            ],
+            || build_span_exporter(OtlpProtocol::HttpProtobuf, &endpoint),
+        )
+        .unwrap();
+
+        let worker =
+            std::thread::spawn(move || futures::executor::block_on(export_empty_spans(&exporter)));
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = result_tx.send(worker.join().unwrap());
+        });
+        result_rx
+            .recv_timeout(Duration::from_secs(7))
+            .expect("HTTP export did not complete within 7 seconds")
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(7), server)
+            .await
+            .expect("mTLS server did not receive an HTTP request within 7 seconds")
+            .unwrap();
+        assert!(
+            request.starts_with("POST /v1/traces HTTP/1.1\r\n"),
+            "unexpected OTLP HTTP request: {request:?}"
+        );
+    }
+
+    async fn http_status(
+        client: reqwest::blocking::Client,
+        url: String,
+    ) -> reqwest::Result<reqwest::StatusCode> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("otlp-test-http-request".to_string())
+            .spawn(move || {
+                let _ = tx.send(client.get(url).send().map(|response| response.status()));
+            })
+            .unwrap();
+        rx.await.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn otlp_http_client_presents_rotated_identity() {
+        use dynamo_transports::tls_utils::test_certs::mtls_chain;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (ca, server_cert, server_key, client_cert, client_key) = mtls_chain();
+        let (rotated_ca, _, _, rotated_cert, rotated_key) = mtls_chain();
+        let client_ca = write_temp_pem(
+            "dynamo-otlp-client-cas",
+            &format!(
+                "{}\n{}",
+                std::fs::read_to_string(ca.path()).unwrap(),
+                std::fs::read_to_string(rotated_ca.path()).unwrap()
+            ),
+        );
+        let mut server_config = dynamo_transports::tls_utils::server_tls_config(
+            server_cert.path(),
+            server_key.path(),
+            Some(client_ca.path()),
+        )
+        .unwrap();
+        server_config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        server_config.send_tls13_tickets = 0;
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut presented = Vec::new();
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(tcp).await.expect("mTLS server handshake");
+                presented.push(
+                    tls.get_ref()
+                        .1
+                        .peer_certificates()
+                        .and_then(|certs| certs.first())
+                        .map(|cert| cert.as_ref().to_vec())
+                        .expect("client certificate required"),
+                );
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let count = tls.read(&mut chunk).await.unwrap();
+                    assert!(count > 0, "connection closed before HTTP headers");
+                    request.extend_from_slice(&chunk[..count]);
+                }
+                tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+                tls.flush().await.unwrap();
+            }
+            presented
+        });
+
+        let original_der = parse_pem_certs(
+            client_cert.path(),
+            &std::fs::read(client_cert.path()).unwrap(),
+        )
+        .unwrap()[0]
+            .as_ref()
+            .to_vec();
+        let rotated_der = parse_pem_certs(
+            rotated_cert.path(),
+            &std::fs::read(rotated_cert.path()).unwrap(),
+        )
+        .unwrap()[0]
+            .as_ref()
+            .to_vec();
+        let material = OtlpTlsMaterial {
+            ca: Some((ca.path().to_path_buf(), std::fs::read(ca.path()).unwrap())),
+            client_identity: Some(Arc::new(
+                dynamo_transports::tls_utils::ReloadingCertifiedKey::new(
+                    client_cert.path(),
+                    client_key.path(),
+                )
+                .unwrap(),
+            )),
+        };
+        let client = build_otlp_http_client(&material, Duration::from_secs(2)).unwrap();
+        let url = format!("https://localhost:{port}/");
+        assert_eq!(
+            http_status(client.clone(), url.clone()).await.unwrap(),
+            reqwest::StatusCode::OK
+        );
+
+        std::fs::write(
+            client_cert.path(),
+            std::fs::read(rotated_cert.path()).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            client_key.path(),
+            std::fs::read(rotated_key.path()).unwrap(),
+        )
+        .unwrap();
+        material
+            .client_identity
+            .as_ref()
+            .unwrap()
+            .reload_now()
+            .unwrap();
+        assert_eq!(
+            http_status(client, url).await.unwrap(),
+            reqwest::StatusCode::OK
+        );
+
+        let presented = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("certificate exchange did not finish")
+            .unwrap();
+        assert_eq!(presented[0], original_der);
+        assert_eq!(presented[1], rotated_der);
+    }
+
+    struct CountingTraceService(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[tonic::async_trait]
+    impl opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::TraceService
+        for CountingTraceService
+    {
+        async fn export(
+            &self,
+            _request: tonic::Request<
+                opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest,
+            >,
+        ) -> Result<
+            tonic::Response<
+                opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse,
+            >,
+            tonic::Status,
+        > {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(tonic::Response::new(
+                opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse {
+                    partial_success: None,
+                },
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn otlp_grpc_export_succeeds_against_mtls_collector() {
+        use dynamo_transports::tls_utils::test_certs::mtls_chain;
+        use opentelemetry_proto::tonic::collector::trace::v1::trace_service_server::TraceServiceServer;
+
+        let (ca, server_cert, server_key, client_cert, client_key) = mtls_chain();
+        let mut server_config = dynamo_transports::tls_utils::server_tls_config(
+            server_cert.path(),
+            server_key.path(),
+            Some(ca.path()),
+        )
+        .unwrap();
+        server_config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let service = CountingTraceService(requests.clone());
+        let incoming = async_stream::stream! {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.expect("mTLS server handshake");
+            yield Ok::<_, std::io::Error>(tls);
+        };
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(TraceServiceServer::new(service))
+                .serve_with_incoming(incoming)
+                .await
+                .unwrap();
+        });
+
+        let endpoint = format!("https://localhost:{port}");
+        let exporter = with_otlp_tls_env(
+            &[
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_CERTIFICATE,
+                    Some(ca.path().to_string_lossy().into_owned()),
+                ),
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE,
+                    Some(client_cert.path().to_string_lossy().into_owned()),
+                ),
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_CLIENT_KEY,
+                    Some(client_key.path().to_string_lossy().into_owned()),
+                ),
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_TIMEOUT,
+                    Some("2000".to_string()),
+                ),
+            ],
+            || build_span_exporter(OtlpProtocol::Grpc, &endpoint),
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), export_empty_spans(&exporter))
+            .await
+            .expect("gRPC mTLS export timed out")
+            .unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[test]
+    fn otlp_tls_material_defaults_to_none_when_env_unset() {
+        with_otlp_tls_env(&[], || {
+            let traces = otlp_tls_material_for(
+                env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE,
+                env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE,
+                env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY,
+            )
+            .unwrap();
+            assert!(traces.ca.is_none());
+            assert!(traces.client_identity.is_none());
+        });
+    }
+
+    #[test]
+    fn otlp_tls_signal_specific_ca_overrides_generic() {
+        let (generic_pem, _) = self_signed_pem();
+        let (specific_pem, _) = self_signed_pem();
+        let generic = write_temp_pem("dynamo-otlp-ca-generic", &generic_pem);
+        let specific = write_temp_pem("dynamo-otlp-ca-traces", &specific_pem);
+        with_otlp_tls_env(
+            &[
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_CERTIFICATE,
+                    Some(generic.path().to_string_lossy().into_owned()),
+                ),
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE,
+                    Some(specific.path().to_string_lossy().into_owned()),
+                ),
+            ],
+            || {
+                let traces = otlp_tls_material_for(
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY,
+                )
+                .unwrap();
+                let logs = otlp_tls_material_for(
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY,
+                )
+                .unwrap();
+
+                let generic_bytes = std::fs::read(generic.path()).unwrap();
+                let specific_bytes = std::fs::read(specific.path()).unwrap();
+                assert_eq!(
+                    traces.ca.as_ref().map(|(_, bytes)| bytes.as_slice()),
+                    Some(specific_bytes.as_slice())
+                );
+                assert_eq!(
+                    logs.ca.as_ref().map(|(_, bytes)| bytes.as_slice()),
+                    Some(generic_bytes.as_slice())
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn otlp_tls_empty_signal_var_falls_back_to_generic() {
+        // Deployment templates often leave a per-signal var as "" by default —
+        // treat it as unset, not as "disable TLS for this signal".
+        let (ca_pem, _) = self_signed_pem();
+        let ca_file = write_temp_pem("dynamo-otlp-ca", &ca_pem);
+        with_otlp_tls_env(
+            &[
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_CERTIFICATE,
+                    Some(ca_file.path().to_string_lossy().into_owned()),
+                ),
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE,
+                    Some(String::new()),
+                ),
+            ],
+            || {
+                let traces = otlp_tls_material_for(
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY,
+                )
+                .unwrap();
+                assert!(
+                    traces.ca.is_some(),
+                    "empty TRACES var should fall back to generic"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn otlp_tls_incomplete_identity_names_signal_variables() {
+        use env_logging::otlp as e;
+
+        let (cert_pem, _) = self_signed_pem();
+        let cert_file = write_temp_pem("dynamo-otlp-cert", &cert_pem);
+        for (env_name, certificate_var, key_var, expected) in [
+            (
+                e::OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE,
+                e::OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE,
+                e::OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY,
+                "OTEL_EXPORTER_OTLP_TRACES_CLIENT",
+            ),
+            (
+                e::OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE,
+                e::OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE,
+                e::OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY,
+                "OTEL_EXPORTER_OTLP_TRACES_CLIENT",
+            ),
+            (
+                e::OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE,
+                e::OTEL_EXPORTER_OTLP_LOGS_CLIENT_CERTIFICATE,
+                e::OTEL_EXPORTER_OTLP_LOGS_CLIENT_KEY,
+                "OTEL_EXPORTER_OTLP_LOGS_CLIENT",
+            ),
+        ] {
+            with_otlp_tls_env(
+                &[(
+                    env_name,
+                    Some(cert_file.path().to_string_lossy().into_owned()),
+                )],
+                || {
+                    let err = otlp_tls_material_for(certificate_var, certificate_var, key_var)
+                        .unwrap_err();
+                    let msg = format!("{err}");
+                    assert!(
+                        msg.contains(certificate_var) && msg.contains(key_var),
+                        "error must name the resolved pair, got: {msg}"
+                    );
+                    assert!(msg.contains(expected), "unexpected signal in error: {msg}");
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn otlp_tls_missing_ca_file_returns_read_error() {
+        with_otlp_tls_env(
+            &[(
+                env_logging::otlp::OTEL_EXPORTER_OTLP_CERTIFICATE,
+                Some("/nonexistent/path/to/ca.pem".to_string()),
+            )],
+            || {
+                let err = otlp_tls_material_for(
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY,
+                )
+                .unwrap_err();
+                let msg = format!("{err}");
+                assert!(
+                    msg.contains("/nonexistent/path/to/ca.pem"),
+                    "error must include the offending path, got {msg}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn otlp_tls_rejects_non_pem_ca_at_startup() {
+        let bogus = write_temp_pem("dynamo-otlp-bogus", "this is not a PEM certificate\n");
+        with_otlp_tls_env(
+            &[(
+                env_logging::otlp::OTEL_EXPORTER_OTLP_CERTIFICATE,
+                Some(bogus.path().to_string_lossy().into_owned()),
+            )],
+            || {
+                let err = otlp_tls_material_for(
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY,
+                )
+                .unwrap_err();
+                let msg = format!("{err}");
+                assert!(msg.contains("PEM"), "expect PEM parse error, got: {msg}");
+            },
+        );
+    }
+
+    #[test]
+    fn otlp_tls_rejects_mismatched_client_cert_and_key() {
+        let (cert_pem, _) = self_signed_pem();
+        let (_, key_pem) = self_signed_pem();
+        let cert = write_temp_pem("dynamo-otlp-cert", &cert_pem);
+        let key = write_temp_pem("dynamo-otlp-key", &key_pem);
+        with_otlp_tls_env(
+            &[
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE,
+                    Some(cert.path().to_string_lossy().into_owned()),
+                ),
+                (
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_CLIENT_KEY,
+                    Some(key.path().to_string_lossy().into_owned()),
+                ),
+            ],
+            || {
+                let err = otlp_tls_material_for(
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CLIENT_CERTIFICATE,
+                    env_logging::otlp::OTEL_EXPORTER_OTLP_TRACES_CLIENT_KEY,
+                )
+                .unwrap_err();
+                let msg = format!("{err}");
+                assert!(
+                    msg.contains("do not match"),
+                    "expect key-mismatch message, got: {msg}"
+                );
+            },
+        );
     }
 }
