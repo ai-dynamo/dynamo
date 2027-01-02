@@ -27,7 +27,7 @@ A request fails before it is queued if the classifier sets a scheduling cost of 
 
 ## What the Queue Does
 
-The queue holds a request only while every eligible worker is past its class's busy threshold, for example `prefill_busy_threshold_frac: 1.0`. When a worker has room, the queue releases requests in the class's order. With no busy threshold set, nothing waits in the router: requests go straight to workers, and a classifier's due time cannot limit how long they wait there.
+The queue holds a request only while every eligible worker is past its class's busy threshold, for example `prefill_busy_threshold_frac: 1.0`. When a worker has room, the queue releases requests in the class's order. Without a busy threshold, capacity alone does not delay dispatch. A classifier's dispatch gate can still hold a request. A zero per-worker queue limit bypasses that gate.
 
 ## Select a Classifier
 
@@ -40,14 +40,36 @@ request_classifier:
 
 One classifier runs per frontend process. `type` selects a registered classifier, and an optional `parameters` mapping is validated by that classifier at startup. Unknown types and invalid parameters stop startup. Without a `request_classifier` block, requests pass through unchanged.
 
-The frontend ships two classifiers:
+The frontend includes the following classifiers.
 
 | Type | What it does |
 |---|---|
 | `thunderagent` | Program-aware admission for agent sessions, used with the paired `thunderagent` worker-selection policy. **Experimental.** See [Schedule Agents with ThunderAgent](../../../../use-cases/agents/thunderagent-program-scheduler.md#native-frontend-plugin). |
 | `output_length_prediction` | Predicts each request's output length and forwards it as the backend priority, so engines that order by priority serve the shortest predicted reply first. See [Priority Scheduling](../../../../use-cases/agents/priority-scheduling.mdx#prioritize-short-replies-automatically). |
+| `prefix_primer` | Sends one request first to warm a shared cold prefix. Matching requests (siblings) wait up to `max_hold_ms` for the primer to return its first successful output token or complete. See [`prefix-primer.yaml`](https://github.com/ai-dynamo/dynamo/blob/main/examples/router/prefix-primer.yaml). |
 
 A custom classifier is a Rust crate compiled into the frontend. See [Write an Admission Control Plugin](custom-admission-control.md).
+
+### Prefix Primer Parameters
+
+The `prefix_primer` classifier groups requests that share a prefix and the same worker restrictions. It checks `bypass_classes` against the resolved policy class, including `default_policy_class` when the request omits the class.
+
+When a request cannot reuse cached prefixes, the scheduler withholds its prefix hashes and the classifier lets it pass through. With `--no-router-assume-kv-reuse`, this applies to every request that uses the frontend default.
+
+Set these options under `request_classifier.parameters`.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `prefix_blocks` | `8` | Number of leading complete KV blocks that identify a shared prefix. Shorter prompts pass through. |
+| `min_uncached_tokens` | `512` | Minimum number of uncached tokens needed to start priming. Prompts shorter than this threshold never wait for a primer. |
+| `max_hold_ms` | `2500` | Maximum time in milliseconds a sibling waits for the primer. Valid range is 1 to 86,400,000 (24 hours). |
+| `warm_ttl_secs` | `30.0` | Seconds the classifier treats a primed prefix as warm. |
+| `max_waiters_per_prefix` | `64` | Maximum number of siblings held per prefix. Additional requests pass through. |
+| `max_tracked_prefixes` | `16384` | Maximum number of distinct prefixes the classifier tracks at once. |
+| `guide_to_primed_worker` | `true` | Guide released siblings and new arrivals with a warm prefix to the worker that primed it. |
+| `bypass_classes` | `[]` | Policy classes that skip priming and waiting, even when selected by default. |
+
+A warm prefix does not override a longer cache match. With `guide_to_primed_worker` enabled, the default selector can still wait for the primed worker to have capacity after the hold ends. Set it to `false` to let the selector choose among all eligible workers.
 
 ## Related Topics
 

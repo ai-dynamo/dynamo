@@ -368,6 +368,13 @@ impl SelectionCore {
             && entry.hint_capable_workers.load(Ordering::Relaxed))
         .then(|| session_context.clone())
         .flatten();
+        // Disaggregated prefill needs reusable identities without booking active blocks.
+        let assume_reuse = self.config.assume_kv_reuse(router_config_override.as_ref());
+        let allow_prefix_reuse = allow_cache_credit && assume_reuse;
+        let need_classifier_hashes = !track_active_blocks
+            && book
+            && allow_prefix_reuse
+            && entry.scheduler.requires_prefix_hashes();
         let PreparedSelectionInputs {
             block_hashes,
             sequence_hashes,
@@ -379,8 +386,7 @@ impl SelectionCore {
             .prepare_selection_inputs(
                 &entry,
                 &prompt,
-                track_active_blocks
-                    .then(|| self.config.assume_kv_reuse(router_config_override.as_ref())),
+                (track_active_blocks || need_classifier_hashes).then_some(assume_reuse),
                 allow_cache_credit,
                 true,
                 retain_kv_transfer_chain,
@@ -420,12 +426,20 @@ impl SelectionCore {
             .as_ref()
             .and_then(|cfg| cfg.track_prefill_tokens)
             .unwrap_or(self.config.track_prefill_tokens);
+        let (tracking_sequence_hashes, classifier_sequence_hashes) = if track_active_blocks {
+            (sequence_hashes, None)
+        } else {
+            (
+                Vec::new(),
+                need_classifier_hashes.then_some(sequence_hashes),
+            )
+        };
         // An unbooked selection with an id caches the booking inputs so a
         // follow-up `create_reservation` can replay them by that id.
         let cached_inputs = replay_id.filter(|_| !book).map(|id| {
             (
                 id,
-                sequence_hashes.clone(),
+                tracking_sequence_hashes.clone(),
                 track_prefill_tokens,
                 match &session {
                     SessionBinding::Query { session_id } => Some(session_id.clone()),
@@ -441,12 +455,12 @@ impl SelectionCore {
         .then(|| block_hashes.clone());
         // Only `Book` callers read the hashes back (the reservation response);
         // the frontend's `Lease` path discards them.
-        let booked_sequence_hashes =
-            matches!(admission, SelectionAdmission::Book { .. }).then(|| sequence_hashes.clone());
+        let booked_sequence_hashes = matches!(admission, SelectionAdmission::Book { .. })
+            .then(|| tracking_sequence_hashes.clone());
         let returned_routing_hashes = return_routing_hashes.then(|| block_hashes.clone());
         let schedule_request = ScheduleRequest {
             mode,
-            token_seq: track_active_blocks.then_some(sequence_hashes),
+            token_seq: track_active_blocks.then_some(tracking_sequence_hashes),
             // Queued overlap refresh must not restore credit for an uncached request.
             block_hashes: allow_cache_credit.then_some(block_hashes),
             isl_tokens,
@@ -492,6 +506,8 @@ impl SelectionCore {
                     schedule_request,
                     tokio::time::Instant::now(),
                     eligibility_refresh,
+                    classifier_sequence_hashes.as_deref(),
+                    allow_prefix_reuse,
                 )
                 .instrument(tracing::info_span!("kv_router.schedule"))
                 .await

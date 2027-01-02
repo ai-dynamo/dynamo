@@ -17,6 +17,7 @@ SPDX-License-Identifier: Apache-2.0
 | Worker selection and request classifier | `thunderagent` | `src/thunderagent/` |
 | Worker selection and request classifier | `duru` | `src/duru/` |
 | Request classifier | `output_length_prediction` | `src/output_length/` |
+| Request classifier | `prefix_primer` | `src/prefix_primer/` |
 
 Hosts link the crate directly. `default_registry` gives the default policy and the routing modes; `register` adds the named policies to a catalog.
 

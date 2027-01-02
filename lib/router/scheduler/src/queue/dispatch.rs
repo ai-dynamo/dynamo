@@ -15,13 +15,13 @@ fn unconstrained(request: &SchedulingRequest) -> bool {
 }
 
 /// Asks the dispatch gate about one head inside a dispatch predicate: `false` holds the head
-/// and records the earliest requested recheck still in the future; `true` stores the gate's
-/// target on the head.
-fn gate_allows(
+/// and records the earliest deadline after the pass started. `true` stores the target.
+pub(super) fn gate_allows(
     gate: &dyn DispatchGate,
     policy_class: &str,
     queued: &QueuedRequest,
     recheck_at: &Cell<Option<Instant>>,
+    pass_started_at: Instant,
 ) -> bool {
     match gate.check(&queued.dispatch_head(policy_class)) {
         DispatchDecision::Go {
@@ -34,9 +34,9 @@ fn gate_allows(
         }
         DispatchDecision::Hold { until } => {
             queued.gate_backend_priority.set(None);
-            // A deadline that already passed arms nothing: re-arming it would wake the actor
-            // again at once while the gate still holds.
-            if let Some(until) = until.filter(|until| *until > Instant::now()) {
+            // A deadline crossed during check needs one immediate retry. A gate that
+            // keeps returning an already expired deadline must not spin the actor.
+            if let Some(until) = until.filter(|until| *until > pass_started_at) {
                 recheck_at.set(Some(recheck_at.get().map_or(until, |at| at.min(until))));
             }
             false
@@ -105,11 +105,28 @@ impl<P: SequencePublisher + 'static, C: WorkerConfigLike> DispatchPass<'_, P, C>
         queued: &QueuedRequest,
     ) -> LaneCheck {
         if let Some(gate) = self.gate
-            && !gate_allows(gate, &class.name, queued, self.gate_recheck_at)
+            && !gate_allows(
+                gate,
+                &class.name,
+                queued,
+                self.gate_recheck_at,
+                self.decay_now,
+            )
         {
             return LaneCheck::Blocked(BlockReason::Gate);
         }
-        self.host_capacity(class_index, class, queued)
+        let answer = self.host_capacity(class_index, class, queued);
+        if matches!(answer, LaneCheck::Blocked(_))
+            && self.eligibility.exclusive
+            && let Some(target) = queued.gate_target.get()
+            && let Some(gate) = self.gate
+            && let Some(at) = gate.target_expires_at(&queued.dispatch_head(&class.name), target)
+        {
+            self.gate_recheck_at.set(Some(
+                self.gate_recheck_at.get().map_or(at, |prior| at.min(prior)),
+            ));
+        }
+        answer
     }
 
     fn host_capacity(
@@ -259,6 +276,13 @@ impl<
         if drained.gate_recheck {
             scope = Some(RecheckScope::All);
         }
+        self.capacity_updates.drain_gate_lanes(|key| {
+            if scope != Some(RecheckScope::All) {
+                for index in 0..self.pending.class_count() {
+                    self.pending.wake_keyed_head(index, key);
+                }
+            }
+        });
         // Consume hints even when there is no pending work.
         if self.pending.pending_count() == 0 {
             return drained.refresh_ended;

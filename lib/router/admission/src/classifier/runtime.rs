@@ -98,7 +98,7 @@ impl PendingTerminals {
 /// while requests can still be held in an older one, so that handle wakes every queue that is
 /// still alive.
 #[derive(Default)]
-struct GateQueues(Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>);
+struct GateQueues(Mutex<Vec<Weak<super::GateWake>>>);
 
 impl GateQueues {
     fn add(&self, recheck: &DispatchRecheck) {
@@ -107,10 +107,10 @@ impl GateQueues {
         queues.push(recheck.downgrade());
     }
 
-    fn wake(&self) {
+    fn wake(&self, lanes: Option<&[crate::LaneKey]>) {
         for queue in self.0.lock().iter() {
             if let Some(wake) = queue.upgrade() {
-                wake();
+                wake(lanes);
             }
         }
     }
@@ -155,7 +155,7 @@ impl RequestClassifierRuntime {
         let gate_queues = Arc::new(GateQueues::default());
         if let Some(gate) = &dispatch_gate {
             let queues = Arc::clone(&gate_queues);
-            gate.attach(DispatchRecheck::new(Arc::new(move || queues.wake())));
+            gate.attach(DispatchRecheck::with_lanes(move |lanes| queues.wake(lanes)));
         }
         let classifier = Arc::new(AsyncMutex::new(classifier));
         let pending_terminals = Arc::new(PendingTerminals::default());
@@ -213,6 +213,10 @@ impl RequestClassifierRuntime {
             shutdown,
             delivery,
         })
+    }
+
+    pub fn request_inputs(&self) -> RequestInputs {
+        self.request_inputs
     }
 
     pub fn worker_inputs(&self) -> WorkerInputs {
@@ -570,6 +574,16 @@ impl RequestLifecycle {
         if self.phase != LifecyclePhase::Terminal {
             self.phase = LifecyclePhase::Registered;
             self.context_tokens = None;
+            // A retry can bypass this router entirely. Prefix reuse needs evidence from
+            // this attempt, never the worker of a failed attempt. An unowned completion
+            // follows the existing missing-worker path in complete().
+            if self
+                .runtime
+                .request_inputs
+                .contains(RequestInputs::REUSABLE_PREFIX)
+            {
+                self.worker = None;
+            }
         }
     }
 

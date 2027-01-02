@@ -910,9 +910,7 @@ impl futures::Stream for LifecycleStream {
             return std::task::Poll::Ready(None);
         };
         let outcome = classify_response_item(&item);
-        // An error item is not a response: when background prefill fails, the hop builds one
-        // for an attempt whose decode may have produced nothing.
-        if !matches!(outcome, ResponseItemOutcome::Failed) {
+        if outcome.starts_response(&item) {
             lifecycle.responding();
         }
         observe_response_tokens(lifecycle, &item);
@@ -1154,7 +1152,7 @@ impl PrefillRouter {
             PrefillOutcome::Terminal { output } => {
                 if let Some(mut lifecycle) = request_lifecycle {
                     let outcome = classify_response_item(&output);
-                    if !matches!(outcome, ResponseItemOutcome::Failed) {
+                    if outcome.starts_response(&output) {
                         lifecycle.responding();
                     }
                     observe_response_tokens(&mut lifecycle, &output);

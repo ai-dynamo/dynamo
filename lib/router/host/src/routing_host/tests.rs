@@ -1972,6 +1972,117 @@ async fn stream_failure_releases_booking_before_error_is_observable() {
 
 #[tokio::test]
 #[serial_test::serial]
+async fn stream_failure_first_item_aborts_classifier_without_emitting_responding() {
+    struct LifecycleRecorder(mpsc::UnboundedSender<&'static str>);
+
+    #[async_trait::async_trait]
+    impl RequestClassifier for LifecycleRecorder {
+        fn classify(
+            &mut self,
+            request: ClassifyRequest,
+            _workers: WorkerCandidates<'_>,
+        ) -> Result<ClassifyRequest, Box<RequestClassifierError>> {
+            Ok(request)
+        }
+
+        async fn on_event(&mut self, event: ClassifyEvent) {
+            let label = match event {
+                ClassifyEvent::Sent { .. } => "sent",
+                ClassifyEvent::Responding { .. } => "responding",
+                ClassifyEvent::Completed { .. } => "completed",
+                ClassifyEvent::Aborted { .. } => "aborted",
+                _ => return,
+            };
+            let _ = self.0.send(label);
+        }
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (router, _dispatch, _, runtime) = router_with_recorded_dispatch_affinity_and_classifier(
+        "kv-stream-failure-no-responding",
+        None,
+        Some(LifecycleRecorder(tx)),
+    )
+    .await;
+    let failure = Annotated {
+        data: None,
+        id: None,
+        event: Some("error".to_string()),
+        comment: None,
+        error: Some(
+            DynamoError::builder()
+                .error_type(ErrorType::Unknown)
+                .message("prefill failed before first token")
+                .build(),
+        ),
+    };
+    let terminal_error = Annotated::from_data(LLMEngineOutput {
+        finish_reason: Some(FinishReason::Error("failed".to_string())),
+        ..Default::default()
+    });
+    for (index, (failure, with_metadata)) in [
+        (failure, false),
+        (cancelled_frame(), false),
+        (terminal_error, false),
+        (cancelled_frame(), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let failed_request = Context::with_id_and_metadata(
+            request(),
+            format!("stream-failure-no-responding-{index}"),
+            Default::default(),
+        );
+        let (mut failed_selection, _) = router
+            .select_with_affinity(
+                &failed_request,
+                RequestPhase::Aggregated,
+                false,
+                &CleanupBudget::default(),
+            )
+            .await
+            .unwrap();
+        let mut failed_guard = track_selection(
+            &router,
+            &failed_request,
+            &mut failed_selection,
+            RequestPhase::Aggregated,
+            &CleanupBudget::default(),
+        )
+        .await
+        .unwrap();
+        failed_guard.on_dispatched();
+        let metadata = with_metadata.then(|| Annotated::from_data(LLMEngineOutput::default()));
+        let source = ResponseStream::new(
+            Box::pin(stream::iter(metadata.into_iter().chain([failure]))),
+            failed_request.context().clone(),
+        );
+        let monitored =
+            monitor_response_stream(source, failed_request.context().clone(), failed_guard);
+        tokio::pin!(monitored);
+
+        if with_metadata {
+            assert!(monitored.next().await.is_some(), "metadata frame");
+        }
+        assert!(monitored.next().await.is_some(), "terminal frame");
+        assert!(monitored.next().await.is_none());
+
+        for expected in ["sent", "aborted"] {
+            let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("timed out waiting for classifier event");
+            assert_eq!(event, Some(expected), "failure variant {index}");
+        }
+    }
+    assert!(rx.try_recv().is_err());
+
+    drop(router);
+    runtime.shutdown();
+}
+
+#[tokio::test]
+#[serial_test::serial]
 async fn decode_progress_collection_follows_picker_declaration() {
     use dynamo_kv_router::plugins::experimental::decode_progress::{
         DECODE_PROGRESS, DecodeProgressByRow,

@@ -39,6 +39,7 @@ pub struct ClassifyRequest {
     input_tokens: usize,
     initial_cached_tokens: usize,
     sequence_hashes: Option<Vec<SequenceHash>>,
+    prefix_scope: u64,
     progress: RequestProgress,
     session_context: Option<SessionContext>,
     pinned_worker: Option<WorkerWithDpRank>,
@@ -96,6 +97,8 @@ impl ClassifyRequest {
     /// use the factory's [`RequestClassifierContext::block_size`] for its token
     /// unit. A partial trailing block is not covered. `None` preserves missing
     /// tracking data; `Some(&[])` preserves a present, empty sequence.
+    /// With [`RequestInputs::REUSABLE_PREFIX`] the host can also supply hashes when
+    /// tracking is off, and omits them when the request cannot reuse a prefix.
     ///
     /// Values retain the host's public/keyed hashing and reuse configuration.
     /// With KV reuse disabled they are randomized tracking identities, not
@@ -110,6 +113,12 @@ impl ClassifyRequest {
     /// multiple classification inputs retains each copy independently.
     pub fn sequence_hashes(&self) -> Option<&[SequenceHash]> {
         self.sequence_hashes.as_deref()
+    }
+
+    /// Opaque scope for prefix reuse within one router. Requests with different worker
+    /// restrictions must not wait on each other's cache. See [`RequestInputs::REUSABLE_PREFIX`].
+    pub fn prefix_scope(&self) -> u64 {
+        self.prefix_scope
     }
 
     /// Live context high-water mark, initialized from `input_tokens()` and raised
@@ -188,6 +197,7 @@ impl crate::host::ClassifyRequestHostExt for ClassifyRequest {
             input_tokens,
             initial_cached_tokens,
             sequence_hashes: None,
+            prefix_scope: 0,
             progress: RequestProgress::new(input_tokens).0,
             session_context: None,
             pinned_worker: None,
@@ -223,6 +233,11 @@ impl crate::host::ClassifyRequestHostExt for ClassifyRequest {
 
     fn with_sequence_hashes(mut self, hashes: Option<&[SequenceHash]>) -> Self {
         self.sequence_hashes = hashes.map(<[SequenceHash]>::to_vec);
+        self
+    }
+
+    fn with_prefix_scope(mut self, scope: u64) -> Self {
+        self.prefix_scope = scope;
         self
     }
 
@@ -308,6 +323,11 @@ impl RequestInputs {
     /// Unpadded multimodal routing tokens and per-block media identities.
     /// See [`RequestProgress::mm_routing_tokens`] and [`RequestProgress::mm_block_hashes`].
     pub const MM_ROUTING_INFO: Self = Self(1 << 2);
+    /// Request reusable prefix hashes even without active-block accounting. The scheduler
+    /// supplies the effective queue class and worker scope and withholds hashes for
+    /// uncached prefill and classes that bypass dispatch gates. On retry the worker
+    /// must be selected again before a completion can establish prefix residency.
+    pub const REUSABLE_PREFIX: Self = Self(1 << 3);
 
     #[inline]
     pub const fn is_empty(self) -> bool {
@@ -352,7 +372,7 @@ pub trait RequestClassifier: Send + 'static {
         WorkerInputs::NONE
     }
 
-    /// Declare optional per-request signal groups the host records on [`RequestProgress`].
+    /// Declare optional per-request signal groups for classification and progress tracking.
     /// The host reads this once at install and records each group only when requested.
     fn required_request_inputs(&self) -> RequestInputs {
         RequestInputs::NONE
@@ -489,22 +509,35 @@ impl DispatchDecision {
     }
 }
 
+pub(crate) type GateWake = dyn Fn(Option<&[LaneKey]>) + Send + Sync;
+
 /// Wakes the router queue to ask the gate about its held heads again. Cheap to clone and to
 /// call from any thread; calls coalesce into one recheck.
 #[derive(Clone)]
-pub struct DispatchRecheck(Arc<dyn Fn() + Send + Sync>);
+pub struct DispatchRecheck(Arc<GateWake>);
 
 impl DispatchRecheck {
-    /// Wraps the wake function the host (or a test) wants `notify` to call.
+    /// A host without selective wake support can always recheck every lane.
     pub fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        Self(wake)
+        Self::with_lanes(move |_| wake())
+    }
+
+    /// None requests a full recheck. A host may conservatively widen a targeted wake.
+    pub fn with_lanes(wake: impl Fn(Option<&[LaneKey]>) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(wake))
     }
 
     pub fn notify(&self) {
-        (self.0)();
+        (self.0)(None);
     }
 
-    pub(crate) fn downgrade(&self) -> std::sync::Weak<dyn Fn() + Send + Sync> {
+    pub fn notify_lanes(&self, lanes: &[LaneKey]) {
+        if !lanes.is_empty() {
+            (self.0)(Some(lanes));
+        }
+    }
+
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<GateWake> {
         Arc::downgrade(&self.0)
     }
 }
@@ -549,6 +582,16 @@ pub trait DispatchGate: Send + Sync + 'static {
     }
 
     fn check(&self, head: &DispatchHead<'_>) -> DispatchDecision;
+
+    /// Earliest time to reconsider a gate target blocked on worker capacity, when
+    /// its validity can change without a capacity event.
+    fn target_expires_at(
+        &self,
+        _head: &DispatchHead<'_>,
+        _target: WorkerWithDpRank,
+    ) -> Option<Instant> {
+        None
+    }
 
     /// The host took `head` out of the queue for admission with `target`, the `Go` target
     /// after the request's hard pin, if any, replaced it.

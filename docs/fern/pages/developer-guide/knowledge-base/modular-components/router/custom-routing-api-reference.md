@@ -200,11 +200,12 @@ Apply a freshness limit and account for unknown requests separately. The budget 
 | `ClassifyRequest` accessor | Meaning |
 |---|---|
 | `scheduling_cost_tokens()` | Estimated uncached input tokens, or the override. |
-| `policy_class()` | Requested policy class, or the override. |
+| `policy_class()` | Requested policy class or its override. With `RequestInputs::REUSABLE_PREFIX`, an omitted class resolves to the default before classification. |
 | `reject_thresholds()` | Router-wide busy thresholds when classification began; `is_configured()` and `has_room()`. |
 | `ingress_at()` | Original router ingress time. |
 | `due_at()` | The classifier's queue deadline, if any. |
-| `sequence_hashes()` | Read-only snapshot of the active-tracking sequence hashes before admission. |
+| `sequence_hashes()` | Read-only snapshot of the sequence hashes before admission. |
+| `prefix_scope()` | Opaque identifier for worker restrictions within a router. With `RequestInputs::REUSABLE_PREFIX`, group only requests with matching scopes and worker pins. |
 | `progress().context_tokens()` | Live high-water mark of input plus generated tokens; logical context, not KV occupancy. |
 | `progress().reply_tool_call()` | Whether the reply ended in a tool call (`finish_reason: tool_calls` on any choice). |
 | `progress().reply_single_choice_stop()` | Whether the native chat frontend saw a single-choice `stop` after tool parsing; another finish reason or a later stream error can disqualify it. `None` until a choice finishes. |
@@ -230,20 +231,25 @@ Apply a freshness limit and account for unknown requests separately. The budget 
 
 `sequence_hashes()` holds one entry per complete tracking block; partial trailing blocks are left out. `None` means no tracking data and `Some(&[])` an empty sequence. The snapshot lives for the `classify` call and does not grow with output. The hashes follow the host's tracking configuration: with KV reuse off they are random identities. Keep public and keyed hashes apart; equal values do not prove KV residency.
 
+To use hashes for prefix reuse, return `RequestInputs::REUSABLE_PREFIX` from `required_request_inputs()`. The scheduler can then supply hashes even when active-block tracking is off. It returns `None` for requests that cannot reuse cached prefixes and for classes with a zero queue limit.
+
 Each eligible scheduling attempt, including retries, copies `8 * hashes.len()` bytes; missing and empty sequences and requests without a classifier copy nothing. For `P` inputs of `H` hashes that is `8 * P * H` bytes plus overhead: 1,024 inputs of 32,768 tokens with 64-token blocks add 4 MiB. Copies are made before the classifier lock and freed when `classify` returns. Queue limits do not bound them, so bound prompt length upstream.
 
 ### Dispatch Gate
 
-`DispatchGate`, `DispatchDecision`, `DispatchHead` and `DispatchRecheck` are in `plugins::experimental::dispatch_gate`, with ThunderAgent their only in-tree user. A classifier returns its gate from `dispatch_gate`.
+`DispatchGate`, `DispatchDecision`, `DispatchHead` and `DispatchRecheck` are in `plugins::experimental::dispatch_gate`. The `thunderagent`, `duru` and `prefix_primer` classifiers each return a gate from `dispatch_gate()`.
 
 | Method | Contract |
 |---|---|
-| `check(head)` | Runs in the dispatch loop, possibly more than once per head. Return `Go { target }` or `Hold { until }` without waiting. |
+| `check(head)` | Runs in the dispatch loop, possibly more than once per head. Return `Go { target, backend_priority }` or `Hold { until }` without waiting. |
+| `target_expires_at(head, target)` | Return `Some(instant)` to recheck an exclusive target blocked on capacity when its hint expires. The default, `None`, sets no timer. |
 | `dispatched(head, target)` | Runs once when the request leaves the queue, before selection. |
-| `attach(recheck)` | Gives the gate a handle; call `notify` on it when what the gate waits for changes. |
+| `attach(recheck)` | Store the `DispatchRecheck` handle so the gate can wake the queue when a hold condition changes. |
 
-- `Hold` keeps the request queued until `notify`, a worker-set change, or `until`. Freed capacity alone does not re-ask, and a past `until` sets no timer. A held request still spends its class budget.
-- `Go` passes the request to Dynamo's own capacity checks; `target` becomes its soft preference unless it has a hard pin. Admission can still fail, ending the lifecycle with `Aborted`.
+Call `DispatchRecheck::notify()` to recheck all held requests at the front of their lanes. If you know which lanes can proceed, call `DispatchRecheck::notify_lanes(&keys)` with their `LaneKey` values. An empty slice does nothing. The scheduler can widen a targeted wake to a full recheck.
+
+- `Hold` keeps the request queued until a gate notification, a worker-set change, or the deadline in `until`. Freeing capacity alone does not trigger a recheck. A past deadline sets no timer. A held request still spends its class budget.
+- `Go` passes the request to Dynamo's capacity checks. The gate can suggest a worker with `target`. A hard pin takes precedence. Admission can still fail, ending the lifecycle with `Aborted`.
 - Key every request the gate may hold with `set_lane_key`. An unkeyed held request sits at the front of the shared queue and blocks everything behind it.
 - A class with a zero queue limit never queues, so its requests skip the gate; the classifier sees them only from `Sent`.
 
@@ -252,11 +258,13 @@ Each eligible scheduling attempt, including retries, copies `8 * hashes.len()` b
 | `ClassifyEvent` | Use |
 |---|---|
 | `Sent` | Record the worker and rank used. |
-| `Responding` | The worker started responding. |
-| `Completed` | Release state; read final context tokens when available. |
+| `Responding` | The worker returned the first successful output token of this attempt. Metadata-only frames, errors and cancellations do not trigger this event. |
+| `Completed` | Release state and read final context tokens when available. A successful request with no output tokens goes from `Sent` to `Completed` without `Responding`. |
 | `Aborted` | Release state after rejection, cancellation or failure. |
 
-In disaggregated serving, an event's `worker` is a prefill worker, including while a decode worker streams the response. The decode worker is not reported, and the `workers` view and a gate's targets are prefill workers. `Sent`, `Responding`, and `Completed` name the prefill worker that received the request. `Aborted` names the prefill worker that was selected, also when dispatch to it failed, and names none when the request failed before selection. No retry is classified again. A retry on a KV-routed prefill hop reports the prefill worker it is sent to. A retry that runs while the decode worker set has no prefill worker set to pair with, or while the prefill hop is not KV-routed, reports no worker of its own, and its final event names the prefill worker of the classified attempt.
+In disaggregated serving, the `workers` view and gate targets refer to prefill workers. `Sent`, `Responding` and `Completed` name the prefill worker that received the request, even while a decode worker streams the response. `Aborted` names the selected prefill worker even if dispatch failed, or no worker if the request failed before selection.
+
+Dynamo reuses the original classification on retry. A KV-routed prefill retry reports the worker that receives it. A retry that skips prefill or uses a prefill hop without KV routing reports no worker of its own. By default, its final event names the prefill worker of the classified attempt. With `RequestInputs::REUSABLE_PREFIX`, the lifecycle clears that worker on retry and reports `Aborted` if the retry completes without selecting a new worker.
 
 ## Testing Helpers
 

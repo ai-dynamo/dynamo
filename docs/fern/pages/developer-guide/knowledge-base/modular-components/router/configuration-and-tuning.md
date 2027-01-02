@@ -86,7 +86,7 @@ Start with the defaults, then change one setting at a time against representativ
 | Balance batch size when decode is compute-bound | Raise `decode_active_request_weight` a little. **Experimental.** |
 | Credit CPU or disk cache hits | `--router-host-cache-hit-weight`, `--router-disk-cache-hit-weight` |
 | Backend KV events are unreliable | `--no-router-kv-events` |
-| Bursts of requests that share a new prefix | `--router-predicted-ttl-secs 5` |
+| Bursts of requests that share a new prefix | `--router-predicted-ttl-secs 5`, or enable the [`prefix_primer` request classifier](request-classifier-and-queue.mdx#select-a-classifier) to hold cold siblings until the first request primes the KV cache. |
 | Disaggregated decode does not reuse transferred blocks | `--no-router-assume-kv-reuse` |
 | A router that serves only decode | `--no-router-track-prefill-tokens` |
 | Output-heavy traffic | `--router-track-output-blocks`, with `nvext.agent_hints.osl` |

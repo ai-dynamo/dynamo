@@ -190,8 +190,7 @@ fn monitor_response_stream(
                         }
                         break !drainable_terminal;
                     };
-                    let outcome = classify_response_item(&item);
-                    guard.on_item(&item).await;
+                    let outcome = guard.on_item(&item).await;
                     match outcome {
                         ResponseItemOutcome::Failed => {
                             // Supersedes the withheld frame: never end a request about to be retried.
@@ -816,6 +815,18 @@ pub(crate) enum ResponseItemOutcome {
     DrainableTerminal,
     /// Terminal and carries the error itself. Yielded, and the stream ends.
     Failed,
+}
+
+impl ResponseItemOutcome {
+    /// Metadata and failure frames can precede any work on the prompt. A successful
+    /// tokenless request still reports Completed at clean EOF.
+    pub(crate) fn starts_response(&self, item: &Annotated<LLMEngineOutput>) -> bool {
+        matches!(self, Self::Healthy)
+            && item
+                .data
+                .as_ref()
+                .is_some_and(|data| !data.token_ids.is_empty())
+    }
 }
 
 pub(crate) fn classify_response_item(item: &Annotated<LLMEngineOutput>) -> ResponseItemOutcome {

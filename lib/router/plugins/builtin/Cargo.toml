@@ -50,3 +50,7 @@ harness = false
 [[bench]]
 name = "thunderagent_ledger"
 harness = false
+
+[[bench]]
+name = "prefix_primer"
+harness = false

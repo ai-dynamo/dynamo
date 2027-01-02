@@ -80,15 +80,17 @@ impl RequestProgress {
         initial_context_tokens: usize,
         request_inputs: RequestInputs,
     ) -> (Self, RequestProgressUpdater) {
-        let tokens = (!request_inputs.is_empty()).then(|| {
-            Box::new(TokenHistory {
-                inputs: request_inputs,
-                prompt: OnceLock::new(),
-                initial_prompt_len: OnceLock::new(),
-                mm: OnceLock::new(),
-                output: Mutex::new(Vec::new()),
-            })
-        });
+        let tokens = (!request_inputs.is_empty()
+            && request_inputs != RequestInputs::REUSABLE_PREFIX)
+            .then(|| {
+                Box::new(TokenHistory {
+                    inputs: request_inputs,
+                    prompt: OnceLock::new(),
+                    initial_prompt_len: OnceLock::new(),
+                    mm: OnceLock::new(),
+                    output: Mutex::new(Vec::new()),
+                })
+            });
         let observed = Arc::new(Observed {
             context_tokens: AtomicUsize::new(initial_context_tokens),
             reply_end: AtomicU8::new(REPLY_UNKNOWN),

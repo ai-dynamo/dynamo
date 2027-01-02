@@ -12,6 +12,7 @@
 mod default;
 mod duru;
 mod output_length;
+mod prefix_primer;
 pub mod router_modes;
 mod sita;
 mod sticky_min_load;
@@ -57,6 +58,7 @@ pub fn register(registry: &mut RouterPluginRegistry) -> Result<(), RouterPluginR
     thunderagent::register(registry)?;
     duru::register(registry)?;
     output_length::register(registry)?;
+    prefix_primer::register(registry)?;
     Ok(())
 }
 
