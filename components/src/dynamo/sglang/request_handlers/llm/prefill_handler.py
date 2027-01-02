@@ -31,6 +31,7 @@ from dynamo.sglang.publisher import DynamoSglangPublisher
 from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
 from dynamo.sglang.request_handlers.llm.decode_handler import (
     _apply_model_default_sampling_params,
+    _engine_stop_token_ids,
     _kv_cache_hit_engine_data,
     _model_default_sampling_params,
     _native_payload_is_batched,
@@ -139,6 +140,13 @@ class PrefillWorkerHandler(BaseWorkerHandler):
                         sampling_opts.get("guided_decoding")
                     ),
                 }
+                if (stop_conditions.get("min_tokens") or 0) > 0:
+                    # Prefill samples the first output token, so it must not be a
+                    # stop. One token is all it generates.
+                    sampling_params["min_new_tokens"] = 1
+                    sampling_params["stop_token_ids"] = _engine_stop_token_ids(
+                        self, inner_request
+                    )
                 sampling_params = {
                     k: v for k, v in sampling_params.items() if v is not None
                 }

@@ -363,6 +363,7 @@ def _new_decode_handler(
     )
     handler._first_token_source = None
     handler._default_sampling_params = {}
+    handler._max_input_token_id = None
 
     @asynccontextmanager
     async def no_cancellation_monitor(*args, **kwargs):
