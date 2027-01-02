@@ -1190,34 +1190,50 @@ async fn picker_reads_max_num_seqs_from_the_worker_catalog() {
     core.shutdown();
 }
 
-/// `PATCH /workers/{id}` updates `max_num_seqs` as it does the other advertised capacities,
-/// and a patch that omits it leaves the value unchanged.
+/// `PATCH /workers/{id}` updates `max_num_seqs` and `cache_owner_capacity_blocks` as it does
+/// the other advertised capacities, and a patch that omits either leaves it unchanged.
 #[tokio::test]
-async fn patched_max_num_seqs_reaches_the_picker() {
+async fn patched_capacities_reach_the_picker() {
     let (factory, observed) = capturing_policy_factory();
     let core = core_with_host_and_policy(SelectionHost::default(), Some(factory));
     core.upsert_worker(WorkerRequest {
         max_num_seqs: Some(64),
+        cache_owner_capacity_blocks: Some(1024),
         ..worker(1)
     })
     .await
     .unwrap();
 
-    for (patch, expected) in [
-        (serde_json::json!({"max_num_seqs": 128}), Some(128)),
-        (serde_json::json!({"total_kv_blocks": 4096}), Some(128)),
+    for (patch, expected_seqs, expected_capacity) in [
+        (
+            serde_json::json!({"max_num_seqs": 128}),
+            Some(128),
+            Some(1024),
+        ),
+        (
+            serde_json::json!({"cache_owner_capacity_blocks": 2048}),
+            Some(128),
+            Some(2048),
+        ),
+        (
+            serde_json::json!({"total_kv_blocks": 4096}),
+            Some(128),
+            Some(2048),
+        ),
     ] {
         core.patch_worker(1, serde_json::from_value(patch).expect("worker patch"))
             .await
             .expect("patch worker");
         core.select(select_request()).await.unwrap();
-        let seen = observed
-            .lock()
-            .last()
-            .expect("a selection")
-            .max_num_seqs
-            .clone();
-        assert_eq!(seen, [(1, expected)]);
+        let observations = observed.lock();
+        let last = observations.last().expect("a selection");
+        assert_eq!(last.max_num_seqs, [(1, expected_seqs)]);
+        let capacities: Vec<_> = last
+            .cache_owner
+            .iter()
+            .map(|&(worker_id, _, capacity)| (worker_id, capacity))
+            .collect();
+        assert_eq!(capacities, [(1, expected_capacity)]);
     }
     core.shutdown();
 }
