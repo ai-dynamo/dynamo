@@ -33,9 +33,16 @@ use ports::bind_random_port;
 const ECHO_MODEL: &str = "echo";
 
 async fn wait_for_health(port: u16) {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while std::time::Instant::now() < deadline {
-        if reqwest::get(format!("http://127.0.0.1:{port}/health"))
+        if client
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .send()
             .await
             .map(|r| r.status().is_success())
             .unwrap_or(false)
@@ -87,6 +94,40 @@ async fn realtime_websocket_route_gated_by_endpoint_flag() {
 
     token.cancel();
     let _ = handle.await;
+}
+
+#[tokio::test]
+async fn realtime_websocket_ignores_inherited_proxy() {
+    // Set proxy variables only in the child, where no other tests run.
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command.args([
+        "--exact",
+        "realtime_websocket_route_gated_by_endpoint_flag",
+        "--nocapture",
+    ]);
+    for name in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        command.env(name, &proxy_url);
+    }
+    command.env_remove("NO_PROXY").env_remove("no_proxy");
+    let output = tokio::time::timeout(Duration::from_secs(30), command.kill_on_drop(true).output())
+        .await
+        .expect("WebSocket subprocess timed out")
+        .expect("failed to start WebSocket subprocess");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed; 0 failed; 0 ignored;"),
+        "WebSocket subprocess failed: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// Read one Text frame off the socket and parse it as JSON, asserting the

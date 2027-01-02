@@ -1959,7 +1959,7 @@ pub mod kserve_test {
     }
 
     async fn wait_for_http_ready(port: u16, timeout_secs: u64) {
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let start = tokio::time::Instant::now();
         let timeout = Duration::from_secs(timeout_secs);
         let url = format!("http://localhost:{}/metrics", port);
@@ -2076,7 +2076,7 @@ pub mod kserve_test {
         wait_for_http_ready(http_metrics_port, 10).await;
 
         let base = format!("http://127.0.0.1:{http_metrics_port}/v1/models");
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let listing: serde_json::Value = client
             .get(&base)
             .send()
@@ -2160,7 +2160,9 @@ pub mod kserve_test {
 
         // Verify metrics are exposed via HTTP endpoint
         let metrics_url = format!("http://localhost:{}/metrics", http_metrics_port);
-        let metrics_body = reqwest::get(&metrics_url)
+        let metrics_body = client
+            .get(&metrics_url)
+            .send()
             .await
             .expect("Failed to fetch metrics")
             .text()

@@ -53,6 +53,15 @@ mod http_harness;
 #[path = "common/scripted_chat_engine.rs"]
 mod scripted_chat_engine;
 
+/// Client for the test servers on loopback. It ignores `HTTP_PROXY` and similar variables,
+/// which would otherwise send local requests to a proxy.
+fn local_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("failed to build local HTTP client")
+}
+
 struct CounterEngine {}
 
 #[derive(Default)]
@@ -680,6 +689,7 @@ async fn test_zstd_chat_request_body() {
     wait_for_service_ready(port).await;
 
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(5))
         .build()
         .unwrap();
@@ -781,7 +791,7 @@ async fn test_http_service() {
     compare_counters(&metrics, "foo", &foo_counters);
     compare_counters(&metrics, "bar", &bar_counters);
 
-    let client = reqwest::Client::new();
+    let client = local_http_client();
 
     let message = dynamo_protocols::types::ChatCompletionRequestMessage::User(
         dynamo_protocols::types::ChatCompletionRequestUserMessage {
@@ -1069,10 +1079,15 @@ async fn test_http_service() {
 
 /// Wait for the HTTP service to be ready by checking its health endpoint
 async fn wait_for_service_ready(port: u16) {
+    let client = local_http_client();
     let start = tokio::time::Instant::now();
     let timeout = tokio::time::Duration::from_secs(5);
     loop {
-        match reqwest::get(&format!("http://localhost:{}/health", port)).await {
+        match client
+            .get(format!("http://localhost:{}/health", port))
+            .send()
+            .await
+        {
             Ok(_) => break,
             Err(_) if start.elapsed() < timeout => {
                 tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
@@ -1224,7 +1239,7 @@ async fn test_sse_keep_alive_emits_comments_during_idle_stream() {
         .expect("failed to build request");
     request.stream = Some(true);
 
-    let response = reqwest::Client::new()
+    let response = local_http_client()
         .post(format!("http://localhost:{port}/v1/chat/completions"))
         .json(&request)
         .send()
@@ -1284,7 +1299,7 @@ async fn test_disabled_batch_api_routes_are_hidden() {
     let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
     wait_for_service_ready(port).await;
 
-    let client = reqwest::Client::new();
+    let client = local_http_client();
     let base = format!("http://localhost:{port}");
     let openapi: serde_json::Value = client
         .get(format!("{base}/openapi.json"))
@@ -1339,7 +1354,7 @@ async fn test_enabled_batch_api_routes_are_documented_and_return_not_implemented
     let task = tokio::spawn(async move { service.run_with_listener(token, listener).await });
     wait_for_service_ready(port).await;
 
-    let client = reqwest::Client::new();
+    let client = local_http_client();
     let base = format!("http://localhost:{port}");
     let openapi: serde_json::Value = client
         .get(format!("{base}/openapi.json"))
@@ -1451,7 +1466,7 @@ async fn check_client_disconnect_cancellation(stream: bool) {
         .add_chat_completions_model("slow-model", card.mdcsum(), long_running_engine.clone())
         .unwrap();
 
-    let client = reqwest::Client::new();
+    let client = local_http_client();
 
     let message = dynamo_protocols::types::ChatCompletionRequestMessage::User(
         dynamo_protocols::types::ChatCompletionRequestUserMessage {
@@ -1526,7 +1541,7 @@ async fn test_request_id_annotation() {
         .unwrap();
 
     // Create reqwest client directly
-    let client = reqwest::Client::new();
+    let client = local_http_client();
 
     // Generate a UUID for the request ID
     let request_uuid = uuid::Uuid::new_v4();
@@ -1710,7 +1725,7 @@ async fn test_concurrent_requests_with_shared_client_request_id() {
         .unwrap();
 
     let client_id = uuid::Uuid::new_v4().to_string();
-    let client = reqwest::Client::new();
+    let client = local_http_client();
     type RequestBody = fn(&str) -> serde_json::Value;
     let routes: [(&str, RequestBody); 3] = [
         ("/v1/chat/completions", |marker| {
@@ -1822,7 +1837,7 @@ async fn test_model_ready_endpoint() {
         )
         .unwrap();
 
-    let client = reqwest::Client::new();
+    let client = local_http_client();
     let base = format!("http://localhost:{}/v1/models", port);
 
     // 1. `/ready` returns the structured readiness body, not the retrieve object.
@@ -1924,6 +1939,7 @@ async fn test_chat_post_uses_request_worker_counts() {
     wait_for_service_ready(port).await;
 
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -2010,7 +2026,7 @@ async fn test_model_ready_endpoint_non_displayable_shadow() {
     // model (exact match wins), NOT the readiness sub-resource of `foo`. Since
     // `foo/ready` is registered-but-not-ready, its gated retrieve returns 503 —
     // crucially *not* a 200 readiness body for `foo` (the pre-fix behavior).
-    let resp = reqwest::Client::new()
+    let resp = local_http_client()
         .get(format!("http://localhost:{}/v1/models/foo/ready", port))
         .send()
         .await
@@ -2057,7 +2073,7 @@ async fn test_nvext_disabled_strips_request_and_response() {
         .add_chat_completions_model("test-model", card.mdcsum(), engine.clone())
         .unwrap();
 
-    let response = reqwest::Client::new()
+    let response = local_http_client()
         .post(format!("http://localhost:{port}/v1/chat/completions"))
         .header("x-dynamo-worker-instance-id", "42")
         .header("x-dynamo-dp-rank", "3")
@@ -2145,7 +2161,7 @@ async fn test_streaming_responses_returns_4xx_on_backend_invalid_argument() {
         }]
     });
 
-    let response = reqwest::Client::new()
+    let response = local_http_client()
         .post(format!("http://localhost:{port}/v1/responses"))
         .json(&body)
         .send()
@@ -2219,7 +2235,7 @@ async fn post_streaming_with_check(
     // than at `response.text()` below.
     let response = timeout(
         std::time::Duration::from_secs(5),
-        reqwest::Client::new()
+        local_http_client()
             .post(format!("http://localhost:{port}{path}"))
             .json(&body)
             .send(),
@@ -2283,7 +2299,7 @@ async fn test_streaming_chat_until_first_event_holds_status_for_first_item() {
         "stream": true,
         "messages": [{"role": "user", "content": "hi"}],
     });
-    let client = reqwest::Client::new();
+    let client = local_http_client();
     let send = client
         .post(format!("http://localhost:{port}/v1/chat/completions"))
         .json(&body)
@@ -2635,7 +2651,7 @@ async fn test_anthropic_pre_commit_backend_error_keeps_its_classification() {
 
     let response = timeout(
         std::time::Duration::from_secs(5),
-        reqwest::Client::new()
+        local_http_client()
             .post(format!("http://localhost:{port}/v1/messages"))
             .json(&anthropic_stream_body())
             .send(),
@@ -2669,7 +2685,7 @@ async fn test_anthropic_pre_commit_disconnect_is_metered_as_cancelled() {
         start_anthropic_first_event_service(engine.clone()).await;
 
     let request_task = tokio::spawn(async move {
-        reqwest::Client::new()
+        local_http_client()
             .post(format!("http://localhost:{port}/v1/messages"))
             .json(&anthropic_stream_body())
             .send()
@@ -2707,7 +2723,7 @@ async fn test_anthropic_unary_disconnect_is_metered_as_cancelled() {
     let mut body = anthropic_stream_body();
     body["stream"] = serde_json::json!(false);
     let request_task = tokio::spawn(async move {
-        reqwest::Client::new()
+        local_http_client()
             .post(format!("http://localhost:{port}/v1/messages"))
             .json(&body)
             .send()
@@ -2770,7 +2786,7 @@ async fn assert_pre_commit_disconnect_is_recorded_once(on_kill: OnKill) {
         .unwrap();
 
     let request_task = tokio::spawn(async move {
-        reqwest::Client::new()
+        local_http_client()
             .post(format!("http://localhost:{port}/v1/chat/completions"))
             .json(&serde_json::json!({
                 "model": MODEL,
@@ -2951,7 +2967,7 @@ async fn test_batch_preflight_error_kills_sibling_prompts() {
         .unwrap();
 
     let request_task = tokio::spawn(async move {
-        reqwest::Client::new()
+        local_http_client()
             .post(format!("http://localhost:{port}/v1/completions"))
             .json(&serde_json::json!({
                 "model": MODEL,
@@ -2985,7 +3001,7 @@ async fn test_audio_speech_streams_worker_chunks() {
 
     let response = timeout(
         std::time::Duration::from_secs(1),
-        reqwest::Client::new()
+        local_http_client()
             .post(format!("http://localhost:{port}/v1/audio/speech"))
             .json(&serde_json::json!({
                 "model": "audio-model",
@@ -3038,7 +3054,7 @@ async fn test_audio_speech_buffers_complete_response_with_content_length() {
         if let Some(speed) = speed {
             body["speed"] = speed.into();
         }
-        let client = reqwest::Client::new();
+        let client = local_http_client();
         let mut request = Box::pin(
             client
                 .post(format!("http://localhost:{port}/v1/audio/speech"))
@@ -3108,7 +3124,7 @@ async fn test_audio_speech_alias_meters_under_primary_model() {
 
     let response = timeout(
         std::time::Duration::from_secs(5),
-        reqwest::Client::new()
+        local_http_client()
             .post(format!("http://localhost:{port}/v1/audio/speech"))
             .json(&serde_json::json!({
                 "model": ALIAS,
@@ -3145,7 +3161,7 @@ async fn test_audio_speech_disconnect_before_first_chunk_cancels_engine() {
     let engine = Arc::new(FirstAudioGateEngine::default());
     let (port, cancel_token, task) = start_audio_service(engine.clone()).await;
 
-    let client = reqwest::Client::new();
+    let client = local_http_client();
     let mut request = Box::pin(
         client
             .post(format!("http://localhost:{port}/v1/audio/speech"))
@@ -3229,7 +3245,7 @@ async fn test_audio_speech_speed_out_of_range_returns_400() {
         )
         .unwrap();
 
-    let response = reqwest::Client::new()
+    let response = local_http_client()
         .post(format!("http://localhost:{port}/v1/audio/speech"))
         .json(&serde_json::json!({
             "model": "tts-model",
@@ -3337,7 +3353,7 @@ async fn test_audio_speech_backend_invalid_argument_returns_4xx() {
     let metrics = state.metrics_clone();
     metrics.register(&registry).unwrap();
 
-    let response = reqwest::Client::new()
+    let response = local_http_client()
         .post(format!("http://localhost:{port}/v1/audio/speech"))
         .json(&serde_json::json!({
             "model": "tts-model",
@@ -3445,7 +3461,7 @@ async fn test_audio_speech_failed_status_meters_as_client_error() {
     let metrics = state.metrics_clone();
     metrics.register(&registry).unwrap();
 
-    let response = reqwest::Client::new()
+    let response = local_http_client()
         .post(format!("http://localhost:{port}/v1/audio/speech"))
         .json(&serde_json::json!({"model": "tts-model", "input": "hello"}))
         .send()
@@ -3680,7 +3696,7 @@ async fn test_pooling_family_validation_errors_are_metered() {
     let metrics = state.metrics_clone();
     metrics.register(&registry).unwrap();
 
-    let client = reqwest::Client::new();
+    let client = local_http_client();
 
     // ==== /v1/classify: empty cache_salt ====
     let response = client
@@ -3850,7 +3866,7 @@ async fn start_images_service(
 }
 
 async fn post_images_generation(port: u16) -> reqwest::Response {
-    reqwest::Client::new()
+    local_http_client()
         .post(format!("http://localhost:{}/v1/images/generations", port))
         .json(&serde_json::json!({
             "model": "image-model",
@@ -3954,7 +3970,7 @@ async fn test_images_out_of_range_values_return_400() {
             "num_inference_steps must be at least 1",
         ),
     ] {
-        let response = reqwest::Client::new()
+        let response = local_http_client()
             .post(format!("http://localhost:{}/v1/images/generations", port))
             .json(&body)
             .send()
@@ -4037,7 +4053,7 @@ async fn test_videos_non_positive_counts_return_400() {
         ),
     ] {
         for path in ["/v1/videos", "/v1/videos/sync"] {
-            let response = reqwest::Client::new()
+            let response = local_http_client()
                 .post(format!("http://localhost:{port}{path}"))
                 .json(&body)
                 .send()
@@ -4284,6 +4300,7 @@ async fn check_reject_media_openai(status: StatusCode) {
     wait_for_service_ready(port).await;
 
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .unwrap();
@@ -4569,6 +4586,7 @@ async fn check_reject_media_anthropic(status: StatusCode) {
         .unwrap();
     let metric_model = state.manager().metric_model_for("text-only").to_string();
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(10))
         .build()
         .unwrap();
@@ -4657,7 +4675,7 @@ async fn check_reject_media_anthropic(status: StatusCode) {
         );
     }
 
-    let response = reqwest::Client::new()
+    let response = local_http_client()
         .post(format!("http://localhost:{port}/v1/messages"))
         .json(&serde_json::json!({}))
         .send()

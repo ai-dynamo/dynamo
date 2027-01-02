@@ -286,15 +286,23 @@ mod tests {
         (base, shutdown)
     }
 
+    fn local_http_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
     async fn get_json(base: &str, path: &str) -> (reqwest::StatusCode, Value) {
-        let response = reqwest::get(format!("{base}{path}")).await.unwrap();
+        let response = local_http_client()
+            .get(format!("{base}{path}"))
+            .send()
+            .await
+            .unwrap();
         let status = response.status();
         let body = response.bytes().await.unwrap();
         (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
     }
 
     async fn post_pool(base: &str, body: &Value) -> (reqwest::StatusCode, Value) {
-        let response = reqwest::Client::new()
+        let response = local_http_client()
             .post(format!("{base}/pools"))
             .header("content-type", "application/json")
             .body(body.to_string())
@@ -384,7 +392,7 @@ mod tests {
         let registration =
             json!({"replica": "aws-west/global-router-0", "url": "http://10.43.0.5:50051"});
         for body in [String::new(), registration.to_string()] {
-            let response = reqwest::Client::new()
+            let response = local_http_client()
                 .post(format!("{base}/routers"))
                 .body(body.clone())
                 .send()
@@ -417,7 +425,7 @@ mod tests {
         // Whatever the body is.
         let (status, _) = post_pool(&base, &json!({})).await;
         assert_eq!(status, reqwest::StatusCode::NOT_IMPLEMENTED);
-        let response = reqwest::Client::new()
+        let response = local_http_client()
             .post(format!("{base}/pools"))
             .send()
             .await
@@ -429,7 +437,7 @@ mod tests {
     #[tokio::test]
     async fn a_registration_must_be_json() {
         let (base, shutdown) = start(registrations_backend()).await;
-        let response = reqwest::Client::new()
+        let response = local_http_client()
             .post(format!("{base}/pools"))
             .body(registration().to_string())
             .send()
@@ -481,7 +489,7 @@ mod tests {
         let mut backend = registrations_backend();
         backend.registrar = Some(Arc::new(Refuses));
         let (base, shutdown) = start(backend).await;
-        let response = reqwest::Client::new()
+        let response = local_http_client()
             .post(format!("{base}/pools"))
             .header("content-type", "application/json")
             .body(registration().to_string())
@@ -522,7 +530,11 @@ mod tests {
         })
         .await;
         for path in ["/pools", "/routers", "/healthz"] {
-            let response = reqwest::get(format!("{base}{path}")).await.unwrap();
+            let response = local_http_client()
+                .get(format!("{base}{path}"))
+                .send()
+                .await
+                .unwrap();
             assert_eq!(
                 response.status(),
                 reqwest::StatusCode::SERVICE_UNAVAILABLE,
@@ -566,15 +578,58 @@ mod tests {
         backend.pools = Arc::new(DownAfterFirst(AtomicBool::new(false)));
         let (base, shutdown) = start(backend).await;
         let healthz = format!("{base}/healthz");
-        let response = reqwest::get(&healthz).await.unwrap();
+        let response = local_http_client().get(&healthz).send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
 
         // The store is down from now on.
         let (status, _) = get_json(&base, "/pools").await;
         assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
-        let response = reqwest::get(&healthz).await.unwrap();
+        let response = local_http_client().get(&healthz).send().await.unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK);
         shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn local_http_requests_ignore_inherited_proxy() {
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "service::tests::register_then_list_pools",
+            "service::tests::routers_use_the_client_shape",
+            "service::tests::invalid_key_is_rejected",
+            "service::tests::routers_cannot_register_and_the_answer_says_why",
+            "service::tests::backend_without_registrar_refuses_registrations",
+            "service::tests::a_registration_must_be_json",
+            "service::tests::a_registration_over_the_body_limit_is_refused",
+            "service::tests::a_rejected_registration_is_unprocessable_and_says_why",
+            "service::tests::unreachable_backend_is_unavailable",
+            "service::tests::once_ready_an_outage_shows_in_requests_not_in_readiness",
+            "--nocapture",
+        ]);
+        for name in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            command.env(name, &proxy_url);
+        }
+        command.env_remove("NO_PROXY").env_remove("no_proxy");
+        let output =
+            tokio::time::timeout(Duration::from_secs(30), command.kill_on_drop(true).output())
+                .await
+                .expect("discovery service subprocess timed out")
+                .expect("failed to start discovery service subprocess");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("10 passed; 0 failed; 0 ignored;"),
+            "discovery service subprocess failed: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[tokio::test]
