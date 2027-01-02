@@ -34,6 +34,7 @@ use crate::native_http::{self, NativeHttp};
 use crate::node::{self, NodeInfo, NodeTable};
 use crate::proto as pb;
 use crate::protocol::{FrameOutput, ResponseConverter, Target, build_generate_request};
+use crate::sampling_defaults::ModelSamplingDefaults;
 
 pub struct SglangEngine {
     endpoint: GrpcEndpoint,
@@ -62,6 +63,7 @@ struct StartedState {
     listeners: NodeListeners,
     kv_event_sources: Vec<DiscoveredKvEventSource>,
     combined_token_limit: Option<u32>,
+    sampling_defaults: ModelSamplingDefaults,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -574,11 +576,13 @@ impl LLMEngine for SglangEngine {
         if combined_token_limit.is_none() {
             tracing::warn!("requests without max_tokens keep SGLang's 128-token default");
         }
+        let sampling_defaults = ModelSamplingDefaults::load(&node.engine.model_path);
         self.state
             .set(StartedState {
                 listeners,
                 kv_event_sources,
                 combined_token_limit,
+                sampling_defaults,
             })
             .map_err(|_| client::engine_shutdown("sglang sidecar already started"))?;
         tracing::info!(
@@ -643,6 +647,7 @@ impl LLMEngine for SglangEngine {
             let stream = native_http.generate(native_request, ctx, self.cancel.child_token());
             return Ok(dispatched.attach(stream));
         }
+        state.sampling_defaults.apply(&mut request.sampling_options);
         if request.stop_conditions.max_tokens.is_none() {
             request.stop_conditions.max_tokens = omitted_max_tokens_default(
                 state.combined_token_limit,

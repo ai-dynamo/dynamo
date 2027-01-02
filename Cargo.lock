@@ -4151,6 +4151,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sglang-api-types",
+ "tempfile",
  "tokio",
  "tokio-util",
  "tonic 0.14.6",
