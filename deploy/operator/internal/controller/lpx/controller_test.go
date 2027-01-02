@@ -1051,13 +1051,9 @@ func TestLPXInterruptedScaleIn(t *testing.T) {
 	group := getResource[*grovev1alpha1.PodCliqueScalingGroup](t, objects, selected.workload.ScalingGroup())
 	markLPXTestObjectsReady(objects)
 	createLPXTestObjects(t, ctx, r.Client, objects...)
-	publishSelectedLPXForTest(t, ctx, r, child, selected)
-	for _, seed := range selected.requests {
-		request := getTestPipelineRequest(t, ctx, r, child.Namespace, seed.Name)
-		request.Status = newTestPipelineRequest(child, pcs, request.Name, time.Now(), lpxv1alpha1.RequestPhaseBound).Status
-		require.NoError(t, r.Update(ctx, request))
-	}
-	r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/cold"}}
+	publishBoundLPXForTest(t, r, child, selected, pcs)
+	readable := &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/cold"}}
+	r.modelRegistry = readable
 	dgd.Spec.Components[0].Replicas = new(int32(2))
 	updateTestDGD(t, r, child, dgd)
 	reconcileAndReload(t, r, child)
@@ -1072,8 +1068,8 @@ func TestLPXInterruptedScaleIn(t *testing.T) {
 	updateTestDGD(t, r, child, dgd)
 	reconcileAndReload(t, r, child)
 	require.Contains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, "cannot support")
+
 	t.Log("Keep the restored rejection when the manifest becomes unavailable")
-	readable := r.modelRegistry
 	r.modelRegistry = &snapshotFailureRegistry{ModelRegistry: readable, err: errors.New("manifest offline")}
 	reconcileAndReload(t, r, child)
 	component := child.Status.Components["lpx"]
@@ -2806,37 +2802,16 @@ func TestLPXScalingWaitsForObservedCapacity(t *testing.T) {
 			r, selected := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
 			objects := lpxMaterializedObjects(t, r, child, dgd, selected)
 			pcsg := getResource[*grovev1alpha1.PodCliqueScalingGroup](t, objects, selected.workload.ScalingGroup())
-			for _, object := range objects {
-				if pclq, ok := object.(*grovev1alpha1.PodClique); ok {
-					pclq.Status.Replicas, pclq.Status.UpdatedReplicas = pclq.Spec.Replicas, pclq.Spec.Replicas
-					pclq.Status.ReadyReplicas, pclq.Status.ScheduledReplicas = pclq.Spec.Replicas, pclq.Spec.Replicas
-				}
-			}
+			pcsg.Spec.Replicas = tc.groupReplicas
+			markLPXTestObjectsReady(objects)
 			createLPXTestObjects(t, ctx, r.Client, objects...)
-			key := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
-			var err error
-			publishSelectedLPXForTest(t, ctx, r, child, selected)
-			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcsg), pcsg))
 			pcs := findLPXTestPodCliqueSet(t, objects)
-			for _, desired := range selected.requests {
-				request := getTestPipelineRequest(t, ctx, r.Client, child.Namespace, desired.Name)
-				request.Status = newTestPipelineRequest(child, pcs, request.Name, time.Now(), lpxv1alpha1.RequestPhaseBound).Status
-				require.NoError(t, r.Update(ctx, request))
-			}
+			publishBoundLPXForTest(t, r, child, selected, pcs)
 
 			t.Log("Request three Cyborg replicas while the PCS template and live cliques still have one")
-			require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dgd), dgd))
 			dgd.GetComponentByName("lpx").ComponentRole(v1beta1.ComponentRoleLPXConductor).Replicas = new(int32(3))
-			require.NoError(t, r.Update(ctx, dgd))
-			require.NoError(t, r.Get(ctx, key.NamespacedName, child))
-			child.Spec.InputRevision, err = dynamo.LPXInputRevision(dgd, "")
-			require.NoError(t, err)
-			child.Generation++
-			require.NoError(t, r.Update(ctx, child))
-			pcsg.Spec.Replicas = tc.groupReplicas
-			pcsg.Status.Replicas, pcsg.Status.UpdatedReplicas = tc.groupReplicas, tc.groupReplicas
-			pcsg.Status.AvailableReplicas, pcsg.Status.ScheduledReplicas = tc.groupReplicas, tc.groupReplicas
-			require.NoError(t, r.Update(ctx, pcsg))
+			updateTestDGD(t, r, child, dgd)
+			key := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
 			cachedPclqs := &grovev1alpha1.PodCliqueList{}
 			require.NoError(t, r.List(ctx, cachedPclqs, client.InNamespace(pcs.Namespace), client.MatchingLabels{grovecommon.LabelPartOfKey: pcs.Name}))
 			cacheStale := true
@@ -3246,6 +3221,17 @@ func updateTestDGD(t *testing.T, r *graphReconciler, child *v1alpha1.LPXGraphDep
 	require.NoError(t, r.Update(t.Context(), child))
 }
 
+func publishBoundLPXForTest(t *testing.T, r *graphReconciler, child *v1alpha1.LPXGraphDeployment, selected *lpxTestWorkload, pcs *grovev1alpha1.PodCliqueSet) {
+	t.Helper()
+	ctx := t.Context()
+	publishSelectedLPXForTest(t, ctx, r, child, selected)
+	for _, seed := range selected.requests {
+		request := getTestPipelineRequest(t, ctx, r, child.Namespace, seed.Name)
+		request.Status = newTestPipelineRequest(child, pcs, request.Name, time.Now(), lpxv1alpha1.RequestPhaseBound).Status
+		require.NoError(t, r.Update(ctx, request))
+	}
+}
+
 func markLPXTestObjectsReady(objects []client.Object) {
 	for _, object := range objects {
 		switch live := object.(type) {
@@ -3330,12 +3316,7 @@ func TestLPXServingRoleChangesDuringDownload(t *testing.T) {
 	group := getResource[*grovev1alpha1.PodCliqueScalingGroup](t, objects, selected.workload.ScalingGroup())
 	markLPXTestObjectsReady(objects)
 	createLPXTestObjects(t, ctx, r.Client, objects...)
-	publishSelectedLPXForTest(t, ctx, r, child, selected)
-	for _, seed := range selected.requests {
-		request := getTestPipelineRequest(t, ctx, r, child.Namespace, seed.Name)
-		request.Status = newTestPipelineRequest(child, pcs, request.Name, time.Now(), lpxv1alpha1.RequestPhaseBound).Status
-		require.NoError(t, r.Update(ctx, request))
-	}
+	publishBoundLPXForTest(t, r, child, selected, pcs)
 	reconcileAndReload(t, r, child)
 	draft := child.Status.Components["draft"].ComponentReplicaStatus
 	require.EqualValues(t, 2, draft.Replicas)
@@ -4795,22 +4776,19 @@ func TestLPXCoherentUpdateDefersScaleAndRequestRetirement(t *testing.T) {
 	survivor.Status = newTestPipelineRequest(child, pcs, survivor.Name, time.Now(), lpxv1alpha1.RequestPhaseBound).Status
 	require.NoError(t, r.Update(ctx, survivor))
 	t.Log("Request scale-in and keep the annotation change pending until rollout completion")
-	liveDGD := &v1beta1.DynamoGraphDeployment{}
-	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dgd), liveDGD))
 	reconcileAndReload(t, r, child)
 	failure := meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition).DeepCopy()
 	require.NotNil(t, failure, "%v", child.Status.Conditions)
 	for _, replicas := range []int32{1, 2} {
-		liveDGD.Spec.Components[0].Replicas = new(replicas)
-		updateTestDGD(t, r, child, liveDGD)
+		dgd.Spec.Components[0].Replicas = new(replicas)
+		updateTestDGD(t, r, child, dgd)
 		reconcileAndReload(t, r, child)
 		require.Equal(t, failure, meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition))
 	}
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
-	liveDGD.Spec.Components[0].Replicas = new(int32(1))
-	liveDGD.Annotations[consts.KubeAnnotationGroveUpdateStrategy] = "RollingRecreate"
-	updateTestDGD(t, r, child, liveDGD)
-	liveChild := child
+	dgd.Spec.Components[0].Replicas = new(int32(1))
+	dgd.Annotations[consts.KubeAnnotationGroveUpdateStrategy] = "RollingRecreate"
+	updateTestDGD(t, r, child, dgd)
 	r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/cold"}}
 	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
 	for _, generation := range []int64{pcs.Generation - 1, pcs.Generation} {
@@ -4827,20 +4805,18 @@ func TestLPXCoherentUpdateDefersScaleAndRequestRetirement(t *testing.T) {
 	require.Equal(t, int32(2), group.Spec.Replicas)
 	retained := getTestPipelineRequest(t, ctx, r.Client, child.Namespace, selected.requests[1].Name)
 	require.True(t, retained.DeletionTimestamp.IsZero())
-	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
 	require.Equal(t, grovev1alpha1.CoherentStrategy, pcs.Spec.UpdateStrategy.Type)
-	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(child), liveChild))
-	require.True(t, meta.IsStatusConditionTrue(liveChild.Status.Conditions, "ScalingDeferred"))
+	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, "ScalingDeferred"))
 
 	t.Log("A restored ordinal recovers its rejection until the next reduction")
 	departing.Status.Phase = lpxv1alpha1.RequestPhaseUnsupported
 	require.NoError(t, r.Update(ctx, departing))
-	liveDGD.Spec.Components[0].Replicas = new(int32(2))
-	updateTestDGD(t, r, child, liveDGD)
+	dgd.Spec.Components[0].Replicas = new(int32(2))
+	updateTestDGD(t, r, child, dgd)
 	reconcileAndReload(t, r, child)
 	require.Equal(t, v1alpha1.LPXReadyReasonFailed, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
-	liveDGD.Spec.Components[0].Replicas = new(int32(1))
-	updateTestDGD(t, r, child, liveDGD)
+	dgd.Spec.Components[0].Replicas = new(int32(1))
+	updateTestDGD(t, r, child, dgd)
 	reconcileAndReload(t, r, child)
 	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
 	require.Equal(t, departing.UID, getTestPipelineRequest(t, ctx, r, child.Namespace, departing.Name).UID)
@@ -4943,40 +4919,17 @@ func TestLPXCoherentUpdateDefersCyborgScaleUntilLiveCapacityMatches(t *testing.T
 	r, selected := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
 	objects := lpxMaterializedObjects(t, r, child, dgd, selected)
 	pcsg := getResource[*grovev1alpha1.PodCliqueScalingGroup](t, objects, selected.workload.ScalingGroup())
-	pcsg.Status.Replicas, pcsg.Status.UpdatedReplicas = 2, 2
-	pcsg.Status.AvailableReplicas, pcsg.Status.ScheduledReplicas = 2, 2
-	for _, object := range objects {
-		if clique, ok := object.(*grovev1alpha1.PodClique); ok {
-			clique.Status.Replicas, clique.Status.UpdatedReplicas = clique.Spec.Replicas, clique.Spec.Replicas
-			clique.Status.ReadyReplicas, clique.Status.ScheduledReplicas = clique.Spec.Replicas, clique.Spec.Replicas
-		}
-	}
+	markLPXTestObjectsReady(objects)
 	createLPXTestObjects(t, ctx, r.Client, objects...)
-	publishSelectedLPXForTest(t, ctx, r, child, selected)
 	pcs := findLPXTestPodCliqueSet(t, objects)
-	for _, desired := range selected.requests {
-		request := getTestPipelineRequest(t, ctx, r.Client, child.Namespace, desired.Name)
-		request.Status = newTestPipelineRequest(child, pcs, request.Name, time.Now(), lpxv1alpha1.RequestPhaseBound).Status
-		require.NoError(t, r.Update(ctx, request))
-	}
-
+	publishBoundLPXForTest(t, r, child, selected, pcs)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
 	pcs.Spec.UpdateStrategy = &grovev1alpha1.PodCliqueSetUpdateStrategy{Type: grovev1alpha1.CoherentStrategy}
 	pcs.Status.UpdateProgress = &grovev1alpha1.PodCliqueSetUpdateProgress{UpdateStartedAt: metav1.Now()}
 	require.NoError(t, r.Update(ctx, pcs))
-	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dgd), dgd))
 	dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXConductor).Replicas = new(int32(3))
-	if dgd.Annotations == nil {
-		dgd.Annotations = make(map[string]string)
-	}
 	dgd.Annotations[consts.KubeAnnotationGroveUpdateStrategy] = string(grovev1alpha1.CoherentStrategy)
-	require.NoError(t, r.Update(ctx, dgd))
-	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(child), child))
-	var err error
-	child.Spec.InputRevision, err = dynamo.LPXInputRevision(dgd, "")
-	require.NoError(t, err)
-	child.Generation++
-	require.NoError(t, r.Update(ctx, child))
+	updateTestDGD(t, r, child, dgd)
 	key := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
 	scaleWrites := 0
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
@@ -4990,7 +4943,7 @@ func TestLPXCoherentUpdateDefersCyborgScaleUntilLiveCapacityMatches(t *testing.T
 
 	t.Log("The updated template does not satisfy the deferred live Cyborg replica change")
 	for range 2 {
-		_, err = r.Reconcile(ctx, key)
+		_, err := r.Reconcile(ctx, key)
 		require.NoError(t, err)
 	}
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
@@ -5034,9 +4987,7 @@ func TestLPXCoherentUpdateDefersCyborgScaleUntilLiveCapacityMatches(t *testing.T
 	firstCyborg := cliques[selected.workload.ConductorCliqueName(0)]
 	firstCyborg.Spec.Replicas = 3
 	require.NoError(t, r.Update(ctx, firstCyborg))
-	_, err = r.Reconcile(ctx, key)
-	require.NoError(t, err)
-	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
+	reconcileAndReload(t, r, child)
 	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, "ScalingDeferred"))
 
 	t.Log("A missing Cyborg observation also leaves the requested scaling deferred")
@@ -5082,9 +5033,7 @@ func TestLPXCoherentUpdateDefersCyborgScaleUntilLiveCapacityMatches(t *testing.T
 		clique.Status.ReadyReplicas, clique.Status.ScheduledReplicas = clique.Spec.Replicas, clique.Spec.Replicas
 		require.NoError(t, r.Update(ctx, clique))
 	}
-	_, err = r.Reconcile(ctx, key)
-	require.NoError(t, err)
-	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
+	reconcileAndReload(t, r, child)
 	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, v1alpha1.LPXReadyCondition))
 }
 
