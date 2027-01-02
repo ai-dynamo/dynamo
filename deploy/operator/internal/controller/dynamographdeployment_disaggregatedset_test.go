@@ -605,7 +605,7 @@ func TestDCDAndDirectDisaggregatedSetRenderingParity(t *testing.T) {
 	)
 	dcdLeader, dcdWorker, err := renderer.renderMultinodePodTemplateSpecs(t.Context(), dcd)
 	require.NoError(t, err)
-	backendFramework, err := dynamo.BackendFrameworkForComponent(component, dgd)
+	backendFramework, err := dynamo.DetermineBackendFrameworkForComponent(component, dgd.Spec.BackendFramework)
 	require.NoError(t, err)
 	directLeader, directWorker, err := renderer.renderMultinodePodTemplateSpecsForDGDComponent(
 		t.Context(),
@@ -828,7 +828,7 @@ func TestDCDAndDirectDisaggregatedSetRoleTemplateRenderingParity(t *testing.T) {
 	)
 	dcdLeader, dcdWorker, err := renderer.renderMultinodePodTemplateSpecs(t.Context(), dcd)
 	require.NoError(t, err)
-	backend, err := dynamo.BackendFrameworkForComponent(component, dgd)
+	backend, err := dynamo.DetermineBackendFrameworkForComponent(component, dgd.Spec.BackendFramework)
 	require.NoError(t, err)
 	dsLeader, dsWorker, err := renderer.renderMultinodePodTemplateSpecsForDGDComponent(
 		t.Context(), dgd, component, "prefill", dcd.Name, dynamo.GetDynamoNamespace(dgd, component), backend, nil,

@@ -92,36 +92,6 @@ func TestResolveKaiSchedulerQueueName(t *testing.T) {
 	}
 }
 
-func TestResolveKaiSchedulerQueue(t *testing.T) {
-	tests := []struct {
-		name        string
-		annotations map[string]string
-		expected    string
-	}{
-		{
-			name:        "default queue",
-			annotations: nil,
-			expected:    commonconsts.DefaultKaiSchedulerQueue,
-		},
-		{
-			name: "custom queue",
-			annotations: map[string]string{
-				commonconsts.KubeAnnotationKaiSchedulerQueue: "my-queue",
-			},
-			expected: "my-queue",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := ResolveKaiSchedulerQueue(tt.annotations)
-			if result != tt.expected {
-				t.Errorf("ResolveKaiSchedulerQueue() = %v, expected %v", result, tt.expected)
-			}
-		})
-	}
-}
-
 func TestInjectKaiSchedulerIfEnabled(t *testing.T) {
 	tests := []struct {
 		name               string

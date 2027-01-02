@@ -749,7 +749,6 @@ func groveTopologyConstraint(topologyName string, packDomain v1beta1.TopologyDom
 }
 
 // resolveKaiSchedulerQueueName extracts the queue name from annotations or returns default
-// This is the shared logic between DetermineKaiSchedulerQueue and ResolveKaiSchedulerQueue
 func resolveKaiSchedulerQueueName(annotations map[string]string) string {
 	queueName := commonconsts.DefaultKaiSchedulerQueue
 	if annotations != nil {
@@ -803,12 +802,6 @@ func DetermineKaiSchedulerQueue(ctx context.Context, annotations map[string]stri
 	}
 
 	return queueName, nil
-}
-
-// ResolveKaiSchedulerQueue determines the queue name for kai-scheduler from deployment annotations or returns default
-// Does NOT validate - use DetermineKaiSchedulerQueue for validation
-func ResolveKaiSchedulerQueue(annotations map[string]string) string {
-	return resolveKaiSchedulerQueueName(annotations)
 }
 
 func resolveVolcanoQueueName(annotations map[string]string) string {
