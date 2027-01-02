@@ -113,6 +113,41 @@ impl CommittedCatalog {
         self.aliases.get(name).map_or(name, String::as_str)
     }
 
+    /// Evaluate transport-specific readiness per request name and report it per primary model.
+    pub fn registered_model_readiness_by(
+        &self,
+        is_ready: impl Fn(&str, &Model) -> bool,
+    ) -> Vec<(String, bool)> {
+        // Aliases can expose a different subset of the primary model's worker sets.
+        let ready_alias_targets = self
+            .aliases
+            .iter()
+            .filter_map(|(alias, primary)| {
+                self.models
+                    .get(alias)
+                    .is_some_and(|model| is_ready(alias, model))
+                    .then_some(primary.as_str())
+            })
+            .collect::<HashSet<_>>();
+        self.primary_model_readiness(|name, model| {
+            ready_alias_targets.contains(name) || is_ready(name, model)
+        })
+    }
+
+    fn primary_model_readiness(
+        &self,
+        is_ready: impl Fn(&str, &Model) -> bool,
+    ) -> Vec<(String, bool)> {
+        let mut readiness = self
+            .models
+            .iter()
+            .filter(|(name, _)| !self.aliases.contains_key(name.as_str()))
+            .map(|(name, model)| (name.clone(), is_ready(name, model)))
+            .collect::<Vec<_>>();
+        readiness.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        readiness
+    }
+
     /// The primary models with an action engine: what a session that names no policy
     /// chooses among. Finding them walks the whole catalog, so the first such session
     /// does it and the catalog keeps the result; a committed catalog does not change. A
@@ -1061,15 +1096,9 @@ impl ModelManager {
     /// distinct servable model rather than a second name for one, is never
     /// recorded in `aliases`, and so keeps its own entry.
     pub fn registered_model_readiness(&self) -> Vec<(String, bool)> {
-        let catalog = self.catalog.load();
-        let mut readiness = catalog
-            .models
-            .iter()
-            .filter(|(name, _)| !catalog.aliases.contains_key(name.as_str()))
-            .map(|(name, model)| (name.clone(), model.is_ready_to_serve()))
-            .collect::<Vec<_>>();
-        readiness.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        readiness
+        self.catalog
+            .load()
+            .primary_model_readiness(|_, model| model.is_ready_to_serve())
     }
 
     /// Whether any registered model can serve at least one inference request

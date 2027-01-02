@@ -407,6 +407,19 @@ impl KserveService {
     }
 }
 
+pub(crate) fn model_readiness_for_metrics(
+    template: Option<&RequestTemplate>,
+) -> crate::frontend_input::metrics_reg::ModelReadiness {
+    let template = template.cloned();
+    Box::new(move |catalog| {
+        let empty_name_target = kserve_ready_model_name(catalog, "", template.as_ref());
+        catalog.registered_model_readiness_by(|name, model| {
+            empty_name_target == Some(name)
+                || (!name.is_empty() && is_named_kserve_model_ready(model))
+        })
+    })
+}
+
 impl KserveServiceConfigBuilder {
     pub fn build(self) -> Result<KserveService, anyhow::Error> {
         let config: KserveServiceConfig = self.build_internal()?;
@@ -1681,6 +1694,68 @@ mod unary_tensor_metrics_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn model_readiness_metrics_follow_tensor_precedence_and_template_alias() {
+        use super::{ModelManager, RequestTemplate, model_readiness_for_metrics};
+        use dynamo_discovery::engines::{StreamingEngineAdapter, make_echo_engine};
+
+        let manager = ModelManager::new();
+        let completions = Arc::new(StreamingEngineAdapter::new(make_echo_engine()));
+        manager
+            .add_completions_model("mixed", "completions-card", completions)
+            .unwrap();
+        assert!(manager.register_alias("template-alias", "mixed"));
+        let completions_workers = manager
+            .get_model("mixed")
+            .unwrap()
+            .get_worker_set("__local_completions_mixed")
+            .unwrap();
+        assert!(manager.add_worker_set_arc("template-alias", "completions", completions_workers));
+
+        let tensor = Arc::new(TensorEngine(FlattenTensor::Int32(vec![1]), vec![1]));
+        let mut card = dynamo_model_card::model_card::ModelDeploymentCard::with_name_only("mixed");
+        card.worker_type = Some(dynamo_router_protocol::worker_type::WorkerType::Aggregated);
+        let mut tensor_workers =
+            dynamo_discovery::WorkerSet::new("tensor".into(), "tensor-card".into(), card);
+        let (workers, instances) = tokio::sync::watch::channel(Vec::new());
+        tensor_workers.set_tensor_engine(tensor.clone());
+        tensor_workers.set_instance_watcher(instances);
+        assert!(manager.add_worker_set("mixed", "tensor", tensor_workers));
+        let tensor_workers = manager
+            .get_model("mixed")
+            .unwrap()
+            .get_worker_set("tensor")
+            .unwrap();
+        assert!(manager.add_worker_set_arc("template-alias", "tensor", tensor_workers));
+
+        let named = model_readiness_for_metrics(None);
+        let template = RequestTemplate {
+            model: "template-alias".into(),
+            temperature: 0.0,
+            max_completion_tokens: 1,
+        };
+        let templated = model_readiness_for_metrics(Some(&template));
+        let snapshot = manager.catalog_snapshot();
+        assert_eq!(named(&snapshot), [("mixed".into(), false)]);
+        assert_eq!(templated(&snapshot), [("mixed".into(), true)]);
+
+        // An empty-name tensor registration takes priority over the template.
+        manager
+            .add_tensor_model("", "empty-tensor", tensor)
+            .unwrap();
+        assert_eq!(
+            templated(&manager.catalog_snapshot()),
+            [("".into(), true), ("mixed".into(), false)]
+        );
+        assert_eq!(templated(&snapshot), [("mixed".into(), true)]);
+
+        workers.send(vec![1]).unwrap();
+        assert_eq!(
+            named(&manager.catalog_snapshot()),
+            [("".into(), true), ("mixed".into(), true)]
+        );
     }
 }
 

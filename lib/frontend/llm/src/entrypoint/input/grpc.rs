@@ -12,7 +12,9 @@ use crate::{
         FrontendInput, FrontendRouteExtension, InProcessModelName, InputHost, InputSetup,
         run_frontend_input,
     },
-    grpc::service::kserve::{GrpcTuningConfig, KserveTransport, has_kserve_ready_model},
+    grpc::service::kserve::{
+        GrpcTuningConfig, KserveTransport, has_kserve_ready_model, model_readiness_for_metrics,
+    },
 };
 
 /// The port the system routes are served on when `--grpc-metrics-port` is unset.
@@ -63,6 +65,7 @@ impl FrontendInput for GrpcInput {
             "RL worker discovery is not supported by the KServe gRPC frontend"
         );
         let template = config.request_template();
+        setup.model_readiness = Some(model_readiness_for_metrics(template.as_ref()));
         setup
             .host_system_routes(
                 "0.0.0.0",
@@ -97,6 +100,53 @@ mod tests {
     use dynamo_model_card::local_model::LocalModelBuilder;
     use dynamo_runtime::{Runtime, distributed::DistributedConfig};
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn hosted_kserve_metrics_exclude_chat_only_readiness() {
+        use crate::frontend_input::{FrontendCore, FrontendCoreConfig};
+        use axum::{body::Body, http::Request};
+        use dynamo_discovery::engines::StreamingEngineAdapter;
+        use http_body_util::BodyExt;
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        let config = LocalModelBuilder::default()
+            .model_name(Some("test".to_string()))
+            .build()
+            .await
+            .unwrap();
+        let mut setup = InputSetup::default();
+        GrpcInput.configure(&config, &mut setup).unwrap();
+        let core = FrontendCore::new(FrontendCoreConfig {
+            model_readiness: setup.model_readiness,
+            ..Default::default()
+        })
+        .unwrap();
+        let engine = Arc::new(StreamingEngineAdapter::new(make_echo_engine()));
+        core.catalog()
+            .add_chat_completions_model("chat-only", "chat", engine.clone())
+            .unwrap();
+        core.catalog()
+            .add_completions_model("completions", "completions", engine)
+            .unwrap();
+
+        let response = core
+            .handle()
+            .build_system_routes(&[])
+            .unwrap()
+            .router
+            .with_state::<()>(Arc::new(|| false))
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body = std::str::from_utf8(&body).unwrap();
+        for (model, ready) in [("chat-only", 0), ("completions", 1)] {
+            let sample = format!("dynamo_frontend_model_ready{{model=\"{model}\"}} {ready}");
+            assert!(body.lines().any(|line| line == sample), "missing {sample}");
+        }
+    }
 
     #[tokio::test]
     #[serial_test::serial(request_trace_lifecycle)]
