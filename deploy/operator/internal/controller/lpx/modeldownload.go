@@ -7,21 +7,16 @@ package lpx
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/url"
-	"slices"
 	"sort"
 	"time"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
-	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	modelpb "github.com/ai-dynamo/modelexpress/modelexpress_client/go/gen/modelexpress/model"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
@@ -30,7 +25,6 @@ const (
 	modelDownloadPendingMessage string = "Waiting for model downloads to complete"
 
 	modelDownloadRefreshInterval = 24 * time.Hour
-	modelDownloadCheckTimeout    = 30 * time.Second
 )
 
 // newLPXModelRegistry constructs a registry from the non-nil operator configuration.
@@ -54,133 +48,52 @@ func newLPXModelRegistry(config *configv1alpha1.OperatorConfiguration) (lpx.Mode
 	return registry, nil
 }
 
-// reconcileModelDownloads gates startup on downloaded builds. A successful
-// observation remains usable during periodic refreshes of a Ready deployment.
-// deployment and dgd are non-nil.
-func (r *graphReconciler) reconcileModelDownloads(
-	ctx context.Context,
-	deployment *v1alpha1.LPXGraphDeployment,
-	dgd *v1beta1.DynamoGraphDeployment,
-) (ctrl.Result, error) {
-	var (
-		lastCheckedAt  *metav1.Time
-		existingBuilds []string
-		recheck        bool
-	)
+type downloadProgress struct {
+	keys              map[string]bool
+	checkpointSources map[string][]string
+	cold              bool
+	waiting           bool
+	retry             bool
+}
 
-	if modelDownload := deployment.Status.ModelDownload; modelDownload != nil {
-		ready := meta.IsStatusConditionTrue(deployment.Status.Conditions, v1alpha1.LPXReadyCondition)
-		lastCheckedAt = modelDownload.LastCheckedAt
-		recheck = ready && deployment.Status.ObservedGeneration == deployment.Generation && lastCheckedAt != nil
-
-		if lastCheckedAt != nil && time.Since(lastCheckedAt.Time) < modelDownloadRefreshInterval {
-			existingBuilds = modelDownload.Builds
-		}
+// A manifest outage leaves the checkpoint set incomplete. Each unchanged
+// immutable build still owns its previously discovered checkpoint.
+func (p downloadProgress) retains(key string, ref downloadOwner) bool {
+	if p.keys[key] {
+		return true
 	}
-
-	downloaded, ready, err := ensureModelsDownloaded(ctx, dgd, r.modelRegistry, existingBuilds)
-	if err != nil || !ready {
-		if recheck {
-			if err != nil {
-				log.FromContext(ctx).Error(err, "Unable to refresh model downloads")
+	if p.checkpointSources == nil {
+		for _, source := range ref.checkpointSources {
+			if p.keys[source] {
+				return true
 			}
-			return ctrl.Result{}, nil
 		}
-
-		deployment.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: downloaded}
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-
-		setReadyCondition(deployment, v1beta1.DGDStatePending, modelDownloadPendingMessage)
-		return ctrl.Result{RequeueAfter: modelDownloadRequeueAfter}, nil
 	}
-
-	if len(downloaded) == 0 {
-		deployment.Status.ModelDownload = nil
-		return ctrl.Result{}, nil
-	}
-
-	if len(existingBuilds) == 0 {
-		lastCheckedAt = new(metav1.Now())
-	}
-
-	deployment.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: downloaded, LastCheckedAt: lastCheckedAt}
-	return ctrl.Result{}, nil
+	return false
 }
 
-// ensureModelsDownloaded requires a non-nil dgd. registry may be nil unless
-// the graph contains LPX components.
-func ensureModelsDownloaded(
-	ctx context.Context,
-	dgd *v1beta1.DynamoGraphDeployment,
-	registry lpx.ModelRegistry,
-	existingBuilds []string,
-) ([]string, bool, error) {
-	builds, err := collectBuilds(dgd, registry)
-	if err != nil {
-		return nil, false, err
-	}
-
-	if len(builds) == 0 {
-		return nil, true, nil
-	}
-
-	downloaded, _, err := ensureDownloaded(ctx, builds, existingBuilds, "model",
-		func(build url.URL) string { return build.String() }, registry.EnsureDownloaded)
-	return downloaded, len(downloaded) == len(builds), err
-}
-
-// ensureDownloaded returns downloaded and pending keys in input order, plus joined
-// download errors. Cached items count when dividing the shared timeout budget.
-// items must be non-empty, and key and download must be non-nil.
-func ensureDownloaded[T any](
-	ctx context.Context,
-	items []T,
-	existing []string,
-	kind string,
-	key func(T) string,
-	download func(context.Context, T) (bool, error),
-) ([]string, []string, error) {
-	var (
-		downloaded     = make([]string, 0, len(items))
-		pending        []string
-		downloadErrors []error
-	)
-
-	ctx, cancel := context.WithTimeout(ctx, modelDownloadCheckTimeout)
-	defer cancel()
-
-	perItemTimeout := modelDownloadCheckTimeout / time.Duration(len(items))
-
+func checkDownloads[T any](q *downloadQueue, owner *v1beta1.DynamoGraphDeployment, progress *downloadProgress, items []T, key func(T) string, run func(context.Context, T) (bool, error)) (confirmed, pending []string, oldest *metav1.Time) {
 	for _, item := range items {
-		itemKey := key(item)
-
-		if slices.Contains(existing, itemKey) {
-			downloaded = append(downloaded, itemKey)
+		k := key(item)
+		progress.keys[k] = true
+		completed, exhausted := q.ensure(owner, k, func(ctx context.Context) (bool, error) { return run(ctx, item) }, progress.checkpointSources[k]...)
+		if time.Since(completed) >= modelDownloadRefreshInterval {
+			pending = append(pending, k)
+			progress.cold = progress.cold || completed.IsZero()
+			progress.waiting = true
+			progress.retry = progress.retry || !exhausted
 			continue
 		}
-
-		ctx, cancel := context.WithTimeout(ctx, perItemTimeout)
-		itemDownloaded, err := download(ctx, item)
-		cancel()
-
-		if err != nil {
-			downloadErrors = append(downloadErrors, fmt.Errorf("ensure %s %q is downloaded: %w", kind, itemKey, err))
-			continue
+		confirmed = append(confirmed, k)
+		if oldest == nil || completed.Before(oldest.Time) {
+			oldest = &metav1.Time{Time: completed.Truncate(time.Second)}
 		}
-		if !itemDownloaded {
-			pending = append(pending, itemKey)
-			continue
-		}
-
-		downloaded = append(downloaded, itemKey)
 	}
-
-	return downloaded, pending, errors.Join(downloadErrors...)
+	return confirmed, pending, oldest
 }
 
-func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistry) ([]url.URL, error) {
+func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistry) ([]url.URL, map[string]string, error) {
+	byComponent := make(map[string]string)
 	buildsByKey := make(map[string]url.URL)
 
 	for _, component := range dgd.Spec.Components {
@@ -192,9 +105,10 @@ func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistr
 		// Each LPX component owns one build, including an agent-only draft.
 		buildURL, err := registry.BuildURL(config.BuildID)
 		if err != nil {
-			return nil, fmt.Errorf("resolve LPX build URL %q: %w", config.BuildID, err)
+			return nil, nil, fmt.Errorf("resolve LPX build URL %q: %w", config.BuildID, err)
 		}
 
+		byComponent[component.ComponentName] = buildURL.String()
 		if buildURL.Scheme == lpx.BuildSchemeGCS {
 			buildsByKey[buildURL.String()] = *buildURL
 		}
@@ -208,5 +122,5 @@ func collectBuilds(dgd *v1beta1.DynamoGraphDeployment, registry lpx.ModelRegistr
 		return builds[i].String() < builds[j].String()
 	})
 
-	return builds, nil
+	return builds, byComponent, nil
 }

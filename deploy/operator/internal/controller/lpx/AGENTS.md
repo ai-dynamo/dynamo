@@ -228,10 +228,8 @@ SPDX-License-Identifier: Apache-2.0
   operator upgrade that added it rolls each placed workload one time, which was
   accepted because no placed workload existed. A later change of its value
   format rolls the placed workloads again, so it needs a documented migration.
-- A refused plan sets the stored `Ready` to false, so a failed periodic
-  download refresh is then not ignored, also for a workload that runs. After a
-  build change that corrects the plan, the refusal of the earlier build stays
-  in the report until the observed PodCliqueSet has the new build.
+- Report a refused plan even when a download is pending. Keep the refusal
+  until the observed PodCliqueSet has the corrected build.
 - The Pod list of the cache can be older than the request cache. After a full
   release and a new plan, two Pods of one rank can thus have one stage number
   until a pass observes the Pod with the earlier shape and removes it.
@@ -335,10 +333,21 @@ SPDX-License-Identifier: Apache-2.0
   acknowledgement and persisting status. Status-write failures remain errors.
   `reconcileWorkload` preserves its error and puts any bounded deadline retry in
   `ctrl.Result`; only the outer `Reconcile` converts that pair to a successful retry.
-- Check downloads before acquiring compiler metadata or deriving deadlines.
-  Reuse fresh successful observations by build URL across revisions, without
-  renewing `LastCheckedAt`. Check new or expired builds. Only a Ready deployment
-  whose generation has been observed may ignore a failed periodic refresh.
+- Use the process queue for build and checkpoint confirmations. After a
+  restart, confirm each download again. Refresh each success after 24 hours.
+  Keep the original completion time when another DGD shares a download.
+  Report errors as DGD warning events. Retry after 30 seconds and then two
+  minutes. Success or release by the last owner resets the attempt count.
+- Release removed build URLs when inputs change. During partial discovery,
+  retain the checkpoints of immutable builds that the DGD still selects.
+- For an applied input, observe live Grove roles and matching LPRs during a
+  download or manifest outage. Preserve current scheduling failures. A draft
+  can have ready Grove instances while a missing Agent request reduces joint
+  availability.
+- Use observed external capacity to retire excess LPRs after scheduler release.
+  Keep readiness pending through finalization. Explicit scale-in requires a
+  resolved workload and a matching template. Require fresh confirmations for
+  new capacity, new requests, creation and rollout.
 - Each build supplies nonempty `lpuUnits`. Runtimes read placement from the
   build, so the operator does not create runtime ConfigMaps.
 

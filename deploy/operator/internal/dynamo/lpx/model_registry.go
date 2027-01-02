@@ -129,14 +129,12 @@ func (r *defaultModelRegistry) EnsureCheckpointDownloaded(
 	return downloaded, nil
 }
 
-// ensureModelExpressDownload sends one download request and classifies the first
-// status update. It returns the update when the status is DOWNLOADED or
-// DOWNLOADING. The receiver must have a non-nil Model Express client.
+// A download can fail after Model Express has reported progress.
 func (r *defaultModelRegistry) ensureModelExpressDownload(
 	ctx context.Context,
 	request *modelpb.ModelDownloadRequest,
 ) (bool, *modelpb.ModelStatusUpdate, error) {
-	rpcCtx, cancel := context.WithCancel(ctx)
+	rpcCtx, cancel := context.WithTimeout(ctx, time.Hour)
 	defer cancel()
 
 	modelName := request.GetModelName()
@@ -146,27 +144,29 @@ func (r *defaultModelRegistry) ensureModelExpressDownload(
 		return false, nil, fmt.Errorf("ensure model express download for %q: %w", modelName, err)
 	}
 
-	update, err := stream.Recv()
-	if err != nil {
-		if errors.Is(err, io.EOF) {
-			return false, nil, fmt.Errorf("model express returned no status for %q", modelName)
+	for {
+		update, err := stream.Recv()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return false, nil, fmt.Errorf("model express returned no terminal status for %q", modelName)
+			}
+			return false, nil, fmt.Errorf("receive model express download status for %q: %w", modelName, err)
 		}
-		return false, nil, fmt.Errorf("receive model express download status for %q: %w", modelName, err)
-	}
 
-	switch update.GetStatus() {
-	case modelpb.ModelStatus_DOWNLOADED:
-		return true, update, nil
-	case modelpb.ModelStatus_DOWNLOADING:
-		return false, update, nil
-	case modelpb.ModelStatus_ERROR:
-		message := update.GetMessage()
-		if message == "" {
-			message = "model express reported download error"
+		switch update.GetStatus() {
+		case modelpb.ModelStatus_DOWNLOADED:
+			return true, update, nil
+		case modelpb.ModelStatus_DOWNLOADING:
+			continue
+		case modelpb.ModelStatus_ERROR:
+			message := update.GetMessage()
+			if message == "" {
+				message = "model express reported download error"
+			}
+			return false, nil, fmt.Errorf("model express download failed for %q: %s", modelName, message)
+		default:
+			return false, nil, fmt.Errorf("model express returned unexpected status %s for %q", update.GetStatus(), modelName)
 		}
-		return false, nil, fmt.Errorf("model express download failed for %q: %s", modelName, message)
-	default:
-		return false, nil, fmt.Errorf("model express returned unexpected status %s for %q", update.GetStatus(), modelName)
 	}
 }
 

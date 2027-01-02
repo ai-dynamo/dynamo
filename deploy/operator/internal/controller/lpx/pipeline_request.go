@@ -51,6 +51,34 @@ func (r *graphReconciler) getPipelineRequests(ctx context.Context, pcs *grovev1a
 	return requests, nil
 }
 
+// During a compatible roll the request name survives a change of build.
+// Without a manifest, use the applied Agent template to identify current receipts.
+func appliedPipelineRequests(pcs *grovev1alpha1.PodCliqueSet, groups map[string]*grovev1alpha1.PodCliqueScalingGroup, requests map[string]*lpxv1alpha1.LPUPipelineRequest) map[string]*lpxv1alpha1.LPUPipelineRequest {
+	current := make(map[string]*lpxv1alpha1.LPUPipelineRequest)
+	for key, request := range requests {
+		ref, local := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef, request.Spec.NodeLocal
+		if ref == nil || local == nil || !request.DeletionTimestamp.IsZero() {
+			continue
+		}
+		group := groups[ref.Name]
+		if group == nil || ref.ReplicaIndex < 0 || ref.ReplicaIndex >= int64(group.Spec.Replicas) {
+			continue
+		}
+		for _, template := range pcs.Spec.Template.Cliques {
+			if template.Annotations[lpxv1alpha1.PodRoleAnnotation] != lpxv1alpha1.PodRoleAgent || !slices.Contains(group.Spec.CliqueNames, template.Name) {
+				continue
+			}
+			name := grovecommon.GeneratePodCliqueName(grovecommon.ResourceNameReplica{Name: group.Name, Replica: int(ref.ReplicaIndex)}, template.Name)
+			digest := template.Annotations[lpx.WorkloadDigestAnnotation]
+			if name == local.AgentPodCliqueRef.Name && digest != "" && digest == request.Annotations[lpx.WorkloadDigestAnnotation] {
+				current[key] = request
+				break
+			}
+		}
+	}
+	return current
+}
+
 // resolvePipelineRequests collects missing or changed intent in replica/model order.
 // Pointer inputs are non-nil; deployment has a validated DGD controller owner.
 // currentRequests contains owned observations indexed by name and may be nil.
@@ -243,6 +271,38 @@ func pipelineRequestsPendingDeletion(
 		}
 	}
 	return pending
+}
+
+// A stale digest cannot authorize deletion. Without a manifest, only
+// external scale-in can retire an excess request.
+func (r *graphReconciler) retireExternalRequests(
+	ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment,
+	pcs *grovev1alpha1.PodCliqueSet, groups map[string]*grovev1alpha1.PodCliqueScalingGroup,
+	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
+) error {
+	byComponent := scalingGroupsByComponent(pcs, groups)
+	external := make(map[string]bool)
+	for name := range lpx.ComponentGroups(dgd) {
+		if group := byComponent[name]; group != nil && dgd.GetComponentByName(name).Replicas == nil {
+			external[group.Name] = true
+		}
+	}
+	var released []*lpxv1alpha1.LPUPipelineRequest
+	for _, request := range requests {
+		if !request.DeletionTimestamp.IsZero() {
+			markRetiringRequests(deployment)
+			continue
+		}
+		ref := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef
+		if ref == nil || groups[ref.Name] == nil || ref.ReplicaIndex < int64(groups[ref.Name].Spec.Replicas) {
+			continue
+		}
+		markRetiringRequests(deployment)
+		if external[ref.Name] && !pipelineRequestCommitted(request) {
+			released = append(released, request)
+		}
+	}
+	return r.deletePipelineRequests(ctx, released)
 }
 
 // pipelineRequestCommitted blocks retirement until LPX releases the plan;
