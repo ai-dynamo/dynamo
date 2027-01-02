@@ -17,7 +17,8 @@ path = "src/main.rs"
 
 [features]
 # On for the standalone binary. The Python bindings turn them off by default and
-# forward their own opt-in `mm-routing` feature, so the default wheel stays lean.
+# forward their own opt-in `mm-routing` feature, so the default wheel has neither.
+# That wheel still links `dynamo-multimodal`: `dynamo-preprocessor` always depends on it.
 default = ["mm-routing", "jemalloc"]
 # Resolve the image placeholder token for exact multimodal KV routing.
 mm-routing = ["dynamo-vllm/mm-routing"]
