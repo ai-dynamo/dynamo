@@ -733,6 +733,12 @@ async def get_runtime_config(
         dynamo_args.enable_local_indexer and not is_decode_worker
     )
     runtime_config.kv_event_publishing_enabled = dynamo_args.use_kv_events
+    # Recorded by the KV event publisher when it was set up; see recurrent_kv.
+    recurrent_layout = getattr(dynamo_args, "recurrent_kv_layout", None)
+    if isinstance(recurrent_layout, dict):
+        runtime_config.set_engine_specific(
+            "kv_cache_group_layout_v1", json.dumps(recurrent_layout)
+        )
 
     start_dp_rank, end_dp_rank = model_card_dp_rank_bounds(server_args)
     registered_dp_size = end_dp_rank - start_dp_rank
