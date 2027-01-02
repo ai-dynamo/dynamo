@@ -536,7 +536,7 @@ jobs:
       run: cargo test --locked --no-run
     - name: Run Doc Tests
       working-directory: ${{ matrix.dir }}
-      run: cargo doc --no-deps && cargo test --locked --doc
+      run: cargo test --locked --doc
     - name: Run Unit Tests
       working-directory: ${{ matrix.dir }}
       run: cargo test --locked --lib --bins --tests --examples
@@ -568,6 +568,12 @@ jobs:
       if: matrix.dir == 'lib/bindings/python'
       working-directory: ${{ matrix.dir }}
       run: cargo test --locked --features ais-forward-pass -- --nocapture
+    # Pull requests skip the HTML build, which nothing uploads. Pushes still
+    # build it so a rustdoc error shows on the commit that caused it.
+    - name: Build Rust HTML documentation
+      if: github.event_name == 'push'
+      working-directory: ${{ matrix.dir }}
+      run: cargo doc --no-deps
 
   rust-feature-builds:
     needs: changed-files

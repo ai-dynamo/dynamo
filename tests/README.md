@@ -6,7 +6,7 @@ Dynamo has three areas of tests and checks:
 
 1. **[Rust Testing](#rust-testing)** -- Covers the Rust crates under `lib/`. Has unit and integration tests. CI also enforces format, lint, and license checks before merge.
 2. **[Python Testing (pytest)](#python-testing-pytest)** -- Covers Python components and cross-component workflows. Has unit, integration, and E2E tests. Uses pytest markers to select tests by lifecycle stage, hardware, and framework.
-3. **Miscellaneous checks** -- Format (`cargo fmt`, `ruff`), lint (`clippy`, `pre-commit`), license (`cargo-deny`), unused dependencies (`cargo machete`), doc build (`cargo doc`). These run as part of CI and are documented in [Running Rust Checks and Tests](#running-rust-checks-and-tests).
+3. **Miscellaneous checks** -- Format (`cargo fmt`, `ruff`), lint (`clippy`, `pre-commit`), license (`cargo-deny`), unused dependencies (`cargo machete`), doc build (`cargo doc`, on pushes to `main` and release branches only). These run as part of CI and are documented in [Running Rust Checks and Tests](#running-rust-checks-and-tests).
 
 All tests run inside containers. See the [Container Development Guide](../container/README.md) for how to build and launch one.
 
@@ -310,8 +310,11 @@ cargo machete
 # Compile tests without executing (typically <5min first run; catches build errors early)
 cargo test --locked --no-run
 
-# Doc tests (typically <5min)
-cargo doc --no-deps && cargo test --locked --doc
+# Doc tests (typically <1min after the test build above)
+cargo test --locked --doc
+
+# HTML doc build (CI runs this on pushes to main and release branches only; typically <6min)
+cargo doc --no-deps
 
 # Unit tests -- most important for code correctness (typically <5min)
 cargo test --locked --all-targets
