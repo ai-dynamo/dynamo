@@ -1443,7 +1443,7 @@ worker responses as Server-Sent Events (SSE).
 with HTTP 400 before dispatching generation. Send each field once, including
 fields inside nested objects.
 
-For text-only conversations served by the Rust chat processor, set
+For text-only conversations served by the Rust or built-in Python chat processors, set
 `truncation: "auto"` to allow Dynamo to drop older turns when the rendered
 prompt and the requested `max_output_tokens` exceed the model's token budget.
 Dynamo retains the leading instructions, the last user message, and any plain

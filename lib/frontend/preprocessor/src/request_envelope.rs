@@ -63,6 +63,51 @@ impl RequestEnvelope {
         }
     }
 
+    /// Start a Python chat request and pass eligible Responses cutoffs to its renderer.
+    pub fn begin_chat_with_truncation(
+        &self,
+        request: &Context<NvCreateChatCompletionRequest>,
+    ) -> (RequestScope, Option<serde_json::Value>) {
+        use crate::responses_truncation::{
+            RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY, older_text_turns,
+        };
+
+        let mut scope = self.begin_chat(request);
+        let Some(budget) = self
+            .token_budget
+            .filter(|budget| budget.reject_prompt_overflow)
+        else {
+            return (scope, None);
+        };
+        if request.responses_tools.is_none()
+            || !request
+                .get_optional::<bool>(RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY)
+                .ok()
+                .flatten()
+                .is_some_and(|enabled| *enabled)
+        {
+            return (scope, None);
+        }
+        let Some(retries) = older_text_turns(request) else {
+            return (scope, None);
+        };
+
+        // Match the Rust processor even when no shorter history fits.
+        let output = request.inner.max_completion_tokens;
+        scope.reserve_output = output.is_some();
+        let input_limit = budget
+            .combined_limit
+            .saturating_sub(output.unwrap_or(1).max(1));
+        let plan = (input_limit > 0 && !retries.is_empty()).then(|| {
+            serde_json::json!({
+                "input_limit": input_limit,
+                "message_count": request.inner.messages.len(),
+                "retries": retries,
+            })
+        });
+        (scope, plan)
+    }
+
     /// Start a chat request whose processor renders the prompt itself.
     ///
     /// The scope keeps what the request and its context say about routing, sampling and
@@ -111,16 +156,16 @@ impl RequestEnvelope {
         scope: Option<&RequestScope>,
         request: &mut PreprocessedRequest,
     ) -> anyhow::Result<()> {
+        let mut budget = self.token_budget;
         if let Some(scope) = scope {
             scope.complete_request(request);
+            if scope.reserve_output
+                && let Some(budget) = &mut budget
+            {
+                budget.reject_total_overflow = true;
+            }
         }
-        self.validate_token_budget(request)
-    }
-
-    /// Apply the engine-published token budget to the request as it will reach the worker.
-    fn validate_token_budget(&self, request: &PreprocessedRequest) -> anyhow::Result<()> {
-        OpenAIPreprocessor::validate_preprocessed_token_budget(request, self.token_budget.as_ref())
-            .map(drop)
+        OpenAIPreprocessor::validate_preprocessed_token_budget(request, budget.as_ref()).map(drop)
     }
 }
 
@@ -236,6 +281,7 @@ struct RequestFacts {
 /// One request's engine-agnostic facts, read when the request arrives.
 #[derive(Debug, Clone, Default)]
 pub struct RequestScope {
+    reserve_output: bool,
     agent_context: Option<Arc<AgentContext>>,
     session_affinity: Option<Arc<SessionAffinityId>>,
     upstream_elapsed: Option<Duration>,
@@ -268,6 +314,7 @@ impl RequestScope {
     /// What the HTTP layer put on the request's context.
     pub fn from_context<T: Send + Sync + 'static>(context: &Context<T>) -> Self {
         Self {
+            reserve_output: false,
             agent_context: context
                 .get_optional(AGENT_CONTEXT_CONTEXT_KEY)
                 .ok()
@@ -726,6 +773,49 @@ mod tests {
         assert!(error.to_string().contains("asks for 1000 output tokens"));
         let error = check(serde_json::json!({"max_tokens": 8}), None).unwrap_err();
         assert!(error.to_string().contains("asks for 8 output tokens"));
+    }
+
+    #[test]
+    fn responses_truncation_reserves_output_after_rendering() {
+        use dynamo_frontend_protocols::openai::responses::NvCreateResponse;
+        let envelope = envelope(Some(TokenBudget {
+            combined_limit: 10,
+            reject_prompt_overflow: true,
+            reject_total_overflow: false,
+        }));
+        let response: NvCreateResponse = serde_json::from_value(serde_json::json!({
+            "model": "m", "instructions": "keep", "max_output_tokens": 8,
+            "input": [{"role":"user","content":"old"}, {"role":"user","content":"latest"}]
+        }))
+        .unwrap();
+        let mut request = Context::new(NvCreateChatCompletionRequest::try_from(response).unwrap());
+        let (scope, plan) = envelope.begin_chat_with_truncation(&request);
+        assert!(plan.is_none());
+        envelope
+            .prepare_for_routing(Some(&scope), &mut rendered_request())
+            .unwrap();
+
+        request.insert(
+            crate::responses_truncation::RESPONSES_AUTO_TRUNCATION_CONTEXT_KEY,
+            true,
+        );
+        let (scope, plan) = envelope.begin_chat_with_truncation(&request);
+        assert_eq!(
+            plan.unwrap(),
+            serde_json::json!({
+                "input_limit": 2, "message_count": 3, "retries": [{"start": 1, "end": 2}]
+            })
+        );
+        let mut rendered = rendered_request();
+        assert!(
+            envelope
+                .prepare_for_routing(Some(&scope), &mut rendered)
+                .is_err()
+        );
+        Arc::make_mut(&mut rendered.token_ids).truncate(2);
+        envelope
+            .prepare_for_routing(Some(&scope), &mut rendered)
+            .unwrap();
     }
 
     /// Preparing a request records no prompt, whether the budget rejects it or not, so the
