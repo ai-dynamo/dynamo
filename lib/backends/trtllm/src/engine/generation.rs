@@ -78,6 +78,11 @@ impl TrtllmEngine {
             .filter(|_| self.started.initialized())
             .ok_or_else(|| client::engine_shutdown("TensorRT-LLM sidecar is not started"))?;
         let request_id = ctx.id().to_string();
+        let native_model = if self.model.metadata_directory.is_some() {
+            &info.served_model_name
+        } else {
+            &self.model.source
+        };
         if self.mode.is_encode()
             && request.is_encoder_result_release()
             && let Some(result) = request.encoder_result.as_ref()
@@ -95,7 +100,7 @@ impl TrtllmEngine {
         }
         if self.mode.is_encode() {
             let client = client.clone();
-            let model = self.model.source.clone();
+            let model = native_model.clone();
             let limits = info.limits;
             let shutdown = self.cancel.child_token();
             let probe = request.is_probe;
@@ -235,7 +240,7 @@ impl TrtllmEngine {
                 let proto_request = build_generate_request_with_routing(
                     request,
                     &request_id,
-                    &self.model.source,
+                    native_model,
                     Some(info.limits),
                     self.mode,
                     use_dp_targeting,
