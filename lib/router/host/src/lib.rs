@@ -1748,6 +1748,7 @@ impl KvRouter {
             dynamo_telemetry::request_trace::emit_router_selection(
                 request_id,
                 self.worker_type(),
+                response.best_worker,
                 trace,
             );
         }

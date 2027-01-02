@@ -147,20 +147,23 @@ before fan-out to the configured sinks.
 
 ### `router_selection`
 
-Opt-in with `DYN_REQUEST_TRACE_RECORDS=request_end,router_selection`. The KV router emits one row
-per scheduler selection with the final per-candidate cost of every eligible worker the policy
-scored, so a routing decision can be audited without debug logging. Disaggregated serving emits one
-row per phase, distinguished by `worker_type`. The row is captured by the process that runs the
-router scheduler, published from the routing task after the scheduler answers, and never retained
-for the request lifetime. Only a process that initialized request tracing captures it; today that is
-the frontend, not a standalone Python router.
+To capture routing decisions, set `DYN_REQUEST_TRACE_RECORDS=request_end,router_selection`.
+The KV router emits one row per scheduler selection with the final cost of each retained
+candidate. In disaggregated serving, `worker_type` distinguishes prefill from decode.
+The routing task publishes the row after the scheduler answers. Capture requires request
+tracing in the scheduler process. The frontend initializes it, but a standalone Python router
+does not.
 
 Each candidate is a `[worker_id, dp_rank, cost]` triple, and candidates are sorted by ascending
-cost. By default each row keeps the 16 lowest-cost candidates plus the dispatched worker;
+cost. By default each row keeps the 16 lowest-cost candidates plus the selected worker.
 `DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K` changes that count and `0` keeps every candidate.
-`candidate_count` is the number of workers scored before truncation. The dispatched worker is always
-among the candidates; locate it by joining the `request_end` row's worker id on `request_id`. Costs
-are in the policy's units (scheduler-tracked KV blocks for the builtin policy) at full precision.
+`candidate_count` is the number of workers scored before truncation. Costs are in the policy's
+units (scheduler-tracked KV blocks for the builtin policy) at full precision.
+
+`selected` identifies the `[worker_id, dp_rank]` the scheduler chose for this attempt.
+Use it to distinguish picks when a retry produces several rows with the same `request_id` and
+`worker_type`, even if you capture only `router_selection`. Older rows omit `selected`.
+For those rows, `request_end` can identify the final worker but cannot recover earlier picks.
 
 Two optional arrays, aligned with `candidates`, carry two of the scorers' inputs for each retained candidate: `candidate_overlap_blocks` is the effective cached prefix the router credited, in blocks (lower-tier matches use the host's cache weights), and `candidate_active_prefill_tokens` is the prefill tokens the router had already booked on that worker. Each array is present only when the policy's scorers declared its input, the cache input for `candidate_overlap_blocks` and the load input for `candidate_active_prefill_tokens`; an input only the picker declared is not recorded, so a picker-only policy records neither. `candidate_active_prefill_tokens` is also omitted when the request does not track prefill tokens, as on the decode pass of disaggregated serving, where the builtin policy reads decode load instead; decode load is not recorded. An entry in `candidate_active_prefill_tokens` is `null` when the router had no load observation for that worker: `null` means not observed, not zero load. The array is omitted when no candidate's load was observed. Together with the cost they show why a selection skipped the worker with the most cached prefix. The record does not include the rest of the cost formula; custom policies own their formula. For ad-hoc inspection without tracing,
 `DYN_LOG='info,dynamo_scheduler::selector=trace'` logs the same per-candidate costs as
@@ -224,6 +227,7 @@ forty:
     "worker_type": "decode",
     "pinned": false,
     "candidate_count": 40,
+    "selected": [9, 1],
     "candidates": [[7, 0, 1.5], [9, 1, 1.5], [3, 0, 2.25]],
     "candidate_overlap_blocks": [12.0, 0.0, 30.0],
     "candidate_active_prefill_tokens": [0, 512, 8192]
