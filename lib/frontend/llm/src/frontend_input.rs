@@ -186,6 +186,7 @@ impl InputSetup {
 /// Host services handed to [`FrontendInput::run`].
 pub(crate) struct InputHost {
     frontend: Arc<FrontendHandle>,
+    engine_requirements: EngineRequirements,
     config: Box<LocalModel>,
     tls: Option<Arc<ServerConfig>>,
     embedded_system_routes: Option<SystemRoutes>,
@@ -195,6 +196,10 @@ pub(crate) struct InputHost {
 impl InputHost {
     pub(crate) fn frontend(&self) -> Arc<FrontendHandle> {
         self.frontend.clone()
+    }
+
+    pub(crate) fn engine_requirements(&self) -> &EngineRequirements {
+        &self.engine_requirements
     }
 
     pub(crate) fn catalog(&self) -> &Arc<ModelManager> {
@@ -667,6 +672,7 @@ async fn host_and_run(
     tracing::debug!(input = input_name, "Starting frontend input");
     let host = InputHost {
         frontend: frontend.clone(),
+        engine_requirements: setup.engine_requirements,
         config: Box::new(model.clone()),
         tls,
         embedded_system_routes,
