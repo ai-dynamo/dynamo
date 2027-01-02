@@ -625,6 +625,16 @@ The extension is specific to vLLM; it is not part of the OpenAI Chat Completions
 API and is not supported by Dynamo's other backends. Dynamo's SGLang and
 TensorRT-LLM backends reject cache UUIDs rather than silently ignoring them.
 
+<Warning>
+Use cryptographically random UUIDs, such as UUIDv4 values, and keep them private
+to the client that owns the media. Bind each UUID to one media item and never
+reuse it for different content. Avoid filenames, catalog IDs, or counters.
+Generate your own UUIDs; the values below are examples.
+vLLM uses the client UUID as the processor cache identity. Dynamo's
+`DYN_MM_IMAGE_CACHE_SESSION_SCOPED` setting partitions the image download cache;
+it does not scope client UUIDs in vLLM's processor cache.
+</Warning>
+
 To enable the cache, pass a nonzero `--mm-processor-cache-gb` value to the vLLM
 worker.
 
@@ -659,7 +669,7 @@ Populate an entry by adding `uuid` beside the media field:
   "image_url": {
     "url": "https://example.com/image.png"
   },
-  "uuid": "catalog-image-42"
+  "uuid": "3f9c2b1e-8a4d-4c7e-9b21-6d0f5a7e8c13"
 }
 ```
 
@@ -672,7 +682,7 @@ provides a stable identity for the corresponding vLLM cache entry:
   "video_url": {
     "url": "https://example.com/video.mp4"
   },
-  "uuid": "catalog-video-42"
+  "uuid": "b7e4d2a9-1c6f-4e83-a5d0-2f9b8c71e604"
 }
 ```
 
@@ -683,7 +693,7 @@ sending the same top-level UUID:
 {
   "type": "image_url",
   "image_url": null,
-  "uuid": "catalog-image-42"
+  "uuid": "3f9c2b1e-8a4d-4c7e-9b21-6d0f5a7e8c13"
 }
 ```
 
