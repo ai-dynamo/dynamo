@@ -1491,6 +1491,9 @@ fn bootstrap_handoff_is_a_server_error() {
         DisaggregationMode::Aggregated,
     )
     .expect_err("vLLM requires a NIXL handoff");
-    assert_eq!(error.error_type(), ErrorType::Backend(BackendError::Unknown));
+    assert_eq!(
+        error.error_type(),
+        ErrorType::Backend(BackendError::Unknown)
+    );
     assert!(error.to_string().contains("bootstrap handoff"));
 }
