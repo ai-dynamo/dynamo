@@ -207,7 +207,15 @@ class VideoLoader:
         # able to decode it. Reading is gated by the same url policy the vLLM
         # connector below uses, so this adds no local-read surface.
         if is_local_media_url(normalized_url):
-            content = await read_local_media_bytes(normalized_url, self._url_policy)
+            try:
+                content = await read_local_media_bytes(normalized_url, self._url_policy)
+            except (RuntimeError, OSError, MemoryError) as exc:
+                if urlparse(normalized_url).scheme != "data":
+                    raise
+                source = describe_media_source(normalized_url)
+                raise HttpStatusError(
+                    500, f"Failed to read video ({source}): {exc}", source
+                ) from exc
             return await self._decode_video_bytes(content, media_io, normalized_url)
 
         connector = self._get_vllm_media_connector()
@@ -307,13 +315,19 @@ class VideoLoader:
         except FileNotFoundError:
             raise
         except HttpStatusError as exc:
-            # A 415 is the payload, not the URL. Other statuses are the URL.
-            action = (
-                "Unsupported video loading"
-                if exc.status == 415
-                else "URL rejected loading video"
-            )
-            logger.error("%s: '%s'", action, describe_media_source(video_url))
+            if exc.status >= 500:
+                logger.error(
+                    "Server error loading video from %s: %s",
+                    describe_media_source(video_url),
+                    exc.message,
+                )
+            else:
+                action = (
+                    "Unsupported video loading"
+                    if exc.status == 415
+                    else "URL rejected loading video"
+                )
+                logger.error("%s: '%s'", action, describe_media_source(video_url))
             raise
         except (UrlValidationError, HttpConfigurationError):
             # UrlValidationError is a ValueError, so the generic handler below

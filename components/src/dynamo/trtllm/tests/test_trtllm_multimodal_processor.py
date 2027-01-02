@@ -40,6 +40,7 @@ from dynamo.common.http import HttpConfigurationError, HttpStatusError, HttpTime
 from dynamo.common.http.aiohttp_client import AiohttpClient
 from dynamo.common.http.base import HttpClient
 from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPolicy
+from dynamo.common.multimodal import media_source
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.trtllm import audio_loader as trt_audio
 from dynamo.trtllm import multimodal_processor as mmp
@@ -148,6 +149,42 @@ async def test_audio_is_forwarded_to_trtllm_processor(
             )
             for url in urls
         ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("frames", [16, 40000], ids=["short", "long"])
+async def test_audio_data_uri_decode_thread_and_limits(frames, monkeypatch) -> None:
+    samples = np.full(frames, 0.25, dtype=np.float32)
+    clip = io.BytesIO()
+    sf.write(clip, samples, 16000, format="WAV", subtype="PCM_16")
+    raw = clip.getvalue()
+    uri = "data:audio/wav;base64," + base64.b64encode(raw).decode()
+    loader = trt_audio.AudioLoader(len(raw), UrlValidationPolicy.from_env())
+    seen = []
+    real_decode = trt_audio.decode_data_uri
+
+    def record_decode(url, **kwargs):
+        seen.append((threading.current_thread().name, kwargs["max_bytes"]))
+        return real_decode(url, **kwargs)
+
+    monkeypatch.setattr(trt_audio, "decode_data_uri", record_decode)
+    [(waveform, rate)] = await loader.load_audio_batch([{"Url": uri}])
+    np.testing.assert_array_equal(waveform, samples)
+    assert rate == 16000
+    thread, max_bytes = seen[0]
+    assert max_bytes == len(raw)
+    if len(uri) <= media_source._INLINE_DATA_URL_CHARS:
+        assert thread == threading.current_thread().name
+    else:
+        assert thread.startswith("mm-data-url")
+
+    with pytest.raises(HttpStatusError, match="Malformed base64") as excinfo:
+        await loader.load_audio_batch([{"Url": uri[:-4] + "!" + uri[-3:]}])
+    assert excinfo.value.status == 400
+    oversized = "data:audio/wav;base64," + base64.b64encode(raw + b"x").decode()
+    with pytest.raises(HttpStatusError, match="maximum allowed size") as excinfo:
+        await loader.load_audio_batch([{"Url": oversized}])
+    assert excinfo.value.status == 400
 
 
 @pytest.mark.asyncio
@@ -1024,6 +1061,97 @@ async def test_image_and_video_request_after_single_modality_requests_passes_trt
     inputs.pop("mm_item_order")
     with pytest.raises(ValueError, match="require prompt-ordered item metadata"):
         hashed(inputs, SamplingParams())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [16, 64 * 1024], ids=["short", "long"])
+async def test_video_data_uri_decode_thread_and_limits(size, monkeypatch) -> None:
+    processor = MultimodalRequestProcessor(
+        model_type="multimodal",
+        model_dir="unused",
+        max_file_size_mb=1,
+        tokenizer=MagicMock(),
+    )
+    raw = b"x" * size
+    processor.max_file_size_bytes = len(raw)
+    uri = "data:video/mp4;base64," + base64.b64encode(raw).decode()
+    monkeypatch.setattr(mmp, "probe_video_codec", lambda content: "h264")
+    monkeypatch.setattr(mmp, "should_use_nvdec", lambda codec: True)
+    video = object()
+    nvdec = MagicMock(return_value=video)
+    monkeypatch.setattr(mmp, "_nvdec_video_data", nvdec)
+    seen = []
+    real_decode = mmp.decode_data_uri
+
+    def record_decode(url, **kwargs):
+        seen.append((threading.current_thread().name, kwargs["max_bytes"]))
+        return real_decode(url, **kwargs)
+
+    monkeypatch.setattr(mmp, "decode_data_uri", record_decode)
+    result = await processor.process_openai_request(
+        {"multi_modal_data": {"video_url": [{"Url": uri}]}, "token_ids": [1]},
+        embeddings=None,
+        ep_disaggregated_params=None,
+    )
+    assert result["multi_modal_data"]["video"] == [video]
+    assert nvdec.call_args.args[0] == raw
+    thread, max_bytes = seen[0]
+    assert max_bytes == len(raw)
+    if len(uri) <= media_source._INLINE_DATA_URL_CHARS:
+        assert thread == threading.current_thread().name
+    else:
+        assert thread.startswith("mm-data-url")
+
+    oversized = "data:video/mp4;base64," + base64.b64encode(raw + b"x").decode()
+    for invalid_uri, message in [
+        (uri[:-4] + "!" + uri[-3:], "Malformed base64"),
+        (oversized, "maximum allowed size"),
+    ]:
+        with pytest.raises(HttpStatusError, match=message) as excinfo:
+            await processor.process_openai_request(
+                {
+                    "multi_modal_data": {"video_url": [{"Url": invalid_uri}]},
+                    "token_ids": [1],
+                },
+                embeddings=None,
+                ep_disaggregated_params=None,
+            )
+        assert excinfo.value.status == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("can't start new thread"),
+        OSError("Resource temporarily unavailable"),
+        MemoryError("Out of memory"),
+    ],
+    ids=["thread-start", "os-resource", "memory"],
+)
+async def test_video_data_uri_executor_failure_is_a_server_error(error, monkeypatch):
+    processor = MultimodalRequestProcessor(
+        model_type="multimodal",
+        model_dir="unused",
+        max_file_size_mb=1,
+        tokenizer=MagicMock(),
+    )
+    uri = "data:video/mp4;base64," + base64.b64encode(b"x" * (64 * 1024)).decode()
+    submit = MagicMock(side_effect=error)
+    monkeypatch.setattr(media_source._DATA_URL_EXECUTOR, "submit", submit)
+
+    with pytest.raises(HttpStatusError) as excinfo:
+        await processor.process_openai_request(
+            {"multi_modal_data": {"video_url": [{"Url": uri}]}, "token_ids": [1]},
+            embeddings=None,
+            ep_disaggregated_params=None,
+        )
+
+    submit.assert_called_once()
+    assert excinfo.value.status == 500
+    assert excinfo.value.__cause__ is error
+    assert str(error) in str(excinfo.value)
+    assert uri not in str(excinfo.value)
 
 
 @pytest.mark.asyncio
