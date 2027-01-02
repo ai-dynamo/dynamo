@@ -193,6 +193,125 @@ def _strip_unsupported_patterns(schema: Any) -> str | None:
     return None
 
 
+_SCHEMA_COMBINATORS = frozenset({"$ref", "const", "enum", "anyOf", "oneOf", "allOf"})
+_OBJECT_SHAPE_KEYS = (
+    "properties",
+    "patternProperties",
+    "additionalProperties",
+    "unevaluatedProperties",
+)
+_ARRAY_SHAPE_KEYS = ("items", "prefixItems", "unevaluatedItems")
+_SCHEMA_CHILD_KEYS = frozenset(
+    {
+        "items",
+        "prefixItems",
+        "additionalItems",
+        "contains",
+        "additionalProperties",
+        "unevaluatedProperties",
+        "unevaluatedItems",
+        "propertyNames",
+        "allOf",
+        "anyOf",
+        "oneOf",
+        "not",
+        "if",
+        "then",
+        "else",
+        "contentSchema",
+    }
+)
+
+
+def _schema_type_includes(schema: dict[str, Any], expected: str) -> bool:
+    schema_type = schema.get("type")
+    if isinstance(schema_type, str):
+        return schema_type == expected
+    if isinstance(schema_type, list):
+        return expected in schema_type
+    return False
+
+
+def _is_object_schema(schema: dict[str, Any]) -> bool:
+    if "type" in schema:
+        return _schema_type_includes(schema, "object")
+    return any(key in schema for key in _OBJECT_SHAPE_KEYS)
+
+
+def _is_array_schema(schema: dict[str, Any]) -> bool:
+    if "type" in schema:
+        return _schema_type_includes(schema, "array")
+    return any(key in schema for key in _ARRAY_SHAPE_KEYS)
+
+
+def _needs_open_schema_rewrite(schema: Any) -> bool:
+    if isinstance(schema, list):
+        return any(_needs_open_schema_rewrite(item) for item in schema)
+    if not isinstance(schema, dict):
+        return False
+    if not any(key in schema for key in _SCHEMA_COMBINATORS):
+        if (
+            _is_object_schema(schema)
+            and "additionalProperties" not in schema
+            and "unevaluatedProperties" not in schema
+        ):
+            return True
+        if (
+            _is_array_schema(schema)
+            and "items" not in schema
+            and "unevaluatedItems" not in schema
+        ):
+            return True
+    for key, value in schema.items():
+        if key in _INSTANCE_KEYWORDS:
+            continue
+        if key in _SUBSCHEMA_MAPS and isinstance(value, dict):
+            if any(_needs_open_schema_rewrite(sub) for sub in value.values()):
+                return True
+        elif key in _SCHEMA_CHILD_KEYS:
+            if _needs_open_schema_rewrite(value):
+                return True
+    return False
+
+
+def _preserve_open_schema_semantics(schema: Any) -> None:
+    """Keep XGrammar's strict JSON-schema mode from closing open shapes.
+
+    Structural-tag conversion compiles every JSON schema in strict mode, where an
+    object without ``additionalProperties`` or properties becomes only ``{}`` and
+    an array without ``items`` becomes only ``[]``. Non-strict schemas (the
+    default for omitted ``strict``) allow arbitrary members/items, so spell out
+    those defaults in the guidance copy.
+    """
+    if isinstance(schema, list):
+        for item in schema:
+            _preserve_open_schema_semantics(item)
+        return
+    if not isinstance(schema, dict):
+        return
+    if not any(key in schema for key in _SCHEMA_COMBINATORS):
+        if (
+            _is_object_schema(schema)
+            and "additionalProperties" not in schema
+            and "unevaluatedProperties" not in schema
+        ):
+            schema["additionalProperties"] = True
+        if (
+            _is_array_schema(schema)
+            and "items" not in schema
+            and "unevaluatedItems" not in schema
+        ):
+            schema["items"] = {}
+    for key, value in list(schema.items()):
+        if key in _INSTANCE_KEYWORDS:
+            continue
+        if key in _SUBSCHEMA_MAPS and isinstance(value, dict):
+            for sub in value.values():
+                _preserve_open_schema_semantics(sub)
+        elif key in _SCHEMA_CHILD_KEYS:
+            _preserve_open_schema_semantics(value)
+
+
 def effective_tool_strict(request_strict: bool | None, schema_mode: str) -> bool:
     """Resolve request strictness for grammar construction.
 
@@ -212,19 +331,24 @@ def guidance_tool_schema(
 ) -> tuple[Any, bool]:
     """Return the argument schema and strictness to build a tool's grammar from.
 
-    Leaves regexes XGrammar cannot compile out of schemas Dynamo enforces on its
-    own: omitted ``strict`` under schema mode ``auto``, which OpenAI treats as
-    non-strict. Otherwise one bad ``pattern`` fails the whole request. Explicit
-    ``strict`` and schema mode ``strict`` are left for the backend to reject.
+    Adapts schemas Dynamo enforces on its own: omitted ``strict`` under schema
+    mode ``auto``, which OpenAI treats as non-strict. Leaves out regexes XGrammar
+    cannot compile and keeps open objects/arrays from becoming only ``{}``/``[]``
+    under XGrammar's strict structural-tag conversion. Otherwise one bad
+    ``pattern`` fails the whole request. Explicit ``strict`` and schema mode
+    ``strict`` are left for the backend to reject.
     """
     strict = effective_tool_strict(request_strict, schema_mode)
     if schema_mode == "strict" or request_strict is not None:
         return parameters, strict
     construct = unsupported_schema_construct(parameters)
-    if construct is None:
+    needs_open_rewrite = _needs_open_schema_rewrite(parameters)
+    if construct is None and not needs_open_rewrite:
         return parameters, strict
     stripped = copy.deepcopy(parameters)
-    if property_name_construct := _strip_unsupported_patterns(stripped):
+    if construct is not None and (
+        property_name_construct := _strip_unsupported_patterns(stripped)
+    ):
         logger.debug(
             "Tool %r: the grammar backend cannot compile a patternProperties "
             "key (%s); not enforcing its arguments",
@@ -232,12 +356,15 @@ def guidance_tool_schema(
             property_name_construct,
         )
         return parameters, False
-    logger.debug(
-        "Tool %r: leaving a pattern the grammar backend cannot compile (%s) "
-        "out of its argument grammar",
-        tool_name,
-        construct,
-    )
+    if needs_open_rewrite:
+        _preserve_open_schema_semantics(stripped)
+    if construct is not None:
+        logger.debug(
+            "Tool %r: leaving a pattern the grammar backend cannot compile (%s) "
+            "out of its argument grammar",
+            tool_name,
+            construct,
+        )
     return stripped, strict
 
 

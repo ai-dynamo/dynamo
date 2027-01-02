@@ -926,6 +926,7 @@ class TestConvertTools:  # FRONTEND.3 — OpenAI tool schema → SGLang Tool/Fun
             "type": "object",
             "properties": {"value": {"type": "string"}},
             "required": ["value"],
+            "additionalProperties": True,
         }
         assert guided[0].function.strict is True
         # Prompt and parser copies keep the client's schema.
