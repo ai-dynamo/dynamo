@@ -3,6 +3,7 @@
 
 mod crd;
 mod daemon;
+mod health_metrics;
 mod utils;
 
 pub use crd::DynamoWorkerMetadata;
@@ -22,10 +23,7 @@ use crate::discovery::{
 };
 use anyhow::Result;
 use async_trait::async_trait;
-use kube::{
-    Api, Client as KubeClient,
-    api::{DeleteParams, ListParams},
-};
+use kube::{Api, Client as KubeClient, api::DeleteParams};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
@@ -214,6 +212,14 @@ impl KubeDiscoveryClient {
         metadata: Arc<RwLock<DiscoveryMetadata>>,
         cancel_token: CancellationToken,
     ) -> Result<Self> {
+        Self::new_with_metrics(metadata, cancel_token, None).await
+    }
+
+    pub(crate) async fn new_with_metrics(
+        metadata: Arc<RwLock<DiscoveryMetadata>>,
+        cancel_token: CancellationToken,
+        registry: Option<&crate::MetricsRegistry>,
+    ) -> Result<Self> {
         let pod_info = PodInfo::from_env()?;
         let instance_id = pod_info.target.instance_id();
         let cr_name = pod_info.target.cr_name();
@@ -264,11 +270,12 @@ impl KubeDiscoveryClient {
             cancel_token,
             starting_model_cards_rx,
         )?;
-        tokio::spawn(daemon.run(DaemonOutputs {
+        let outputs = DaemonOutputs {
             list_state: list_state.clone(),
             event_tx: event_tx.clone(),
             state_tx,
-        }));
+        };
+        tokio::spawn(daemon.run(outputs, health_metrics::HealthMetrics::new(registry)));
 
         tracing::info!("Discovery daemon started");
 
@@ -289,14 +296,8 @@ impl KubeDiscoveryClient {
 #[async_trait]
 impl Discovery for KubeDiscoveryClient {
     async fn check_connection(&self) -> Result<()> {
-        // Check Kubernetes API connectivity and permission to list DynamoWorkerMetadata.
-        // Request metadata for at most one object to keep the response small.
-        // An empty collection is valid before registration; API errors propagate.
-        // This does not verify discovery watch health or local cache synchronization.
-        let api: Api<DynamoWorkerMetadata> =
-            Api::namespaced(self.kube_client.clone(), &self.pod_info.pod_namespace);
-        api.list_metadata(&ListParams::default().limit(1)).await?;
-        Ok(())
+        let api = Api::namespaced(self.kube_client.clone(), &self.pod_info.pod_namespace);
+        health_metrics::check_connection(&api).await
     }
 
     fn instance_id(&self) -> u64 {

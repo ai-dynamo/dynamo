@@ -16,6 +16,7 @@ use std::sync::Arc;
 use tokio::sync::{RwLock, broadcast, mpsc, watch};
 
 use super::crd::DynamoWorkerMetadata;
+use super::health_metrics::HealthMetrics;
 use super::utils::{KubeDiscoveryMode, PodInfo, extract_endpoint_info, extract_ready_containers};
 
 mod state;
@@ -147,6 +148,7 @@ impl DiscoverySource {
         pod_info: &PodInfo,
         kube_client: KubeClient,
         events: mpsc::Sender<ReadinessEvent>,
+        metrics: &HealthMetrics,
     ) -> Self {
         // One selector with both labels: a second `Config::labels` call would replace the first.
         let labels = Config::default().labels(
@@ -156,6 +158,7 @@ impl DiscoverySource {
         match pod_info.mode {
             KubeDiscoveryMode::Pod => {
                 let api: Api<EndpointSlice> = Api::namespaced(kube_client, &pod_info.pod_namespace);
+                let errors = metrics.endpoint_slice_errors.clone();
                 let (reader, writer) = reflector::store();
                 tracing::info!("Daemon watching EndpointSlices (pod mode)");
 
@@ -172,6 +175,7 @@ impl DiscoverySource {
                                 }
                             }
                             Err(e) => {
+                                errors.inc();
                                 tracing::warn!("EndpointSlice reflector error: {e}");
                             }
                         }
@@ -182,6 +186,7 @@ impl DiscoverySource {
             }
             KubeDiscoveryMode::Container => {
                 let api: Api<Pod> = Api::namespaced(kube_client, &pod_info.pod_namespace);
+                let errors = metrics.pod_errors.clone();
                 let (reader, writer) = reflector::store();
                 tracing::info!("Daemon watching Pods (container mode)");
 
@@ -198,6 +203,7 @@ impl DiscoverySource {
                                 }
                             }
                             Err(e) => {
+                                errors.inc();
                                 tracing::warn!("Pod reflector error: {e}");
                             }
                         }
@@ -258,14 +264,20 @@ impl DiscoveryDaemon {
 
     /// Reports `Ready` once both reflectors completed their initial list and `list_state` holds
     /// the result, and the terminal state when it ends.
-    pub async fn run(self, outputs: DaemonOutputs) {
+    pub async fn run(self, outputs: DaemonOutputs, metrics: HealthMetrics) {
         tracing::info!("Discovery daemon starting");
 
         let (readiness_tx, readiness_rx) = mpsc::channel(SOURCE_CHANNEL_CAPACITY);
-        let source = DiscoverySource::new(&self.pod_info, self.kube_client.clone(), readiness_tx);
+        let source = DiscoverySource::new(
+            &self.pod_info,
+            self.kube_client.clone(),
+            readiness_tx,
+            &metrics,
+        );
 
         let metadata_crs: Api<DynamoWorkerMetadata> =
             Api::namespaced(self.kube_client.clone(), &self.pod_info.pod_namespace);
+        let _probe = metrics.spawn_probe(&metadata_crs, &self.cancel_token);
         let (cr_reader, cr_writer) = reflector::store();
         let (cr_tx, cr_rx) = mpsc::channel(SOURCE_CHANNEL_CAPACITY);
 
@@ -288,6 +300,7 @@ impl DiscoveryDaemon {
                         }
                     }
                     Err(e) => {
+                        metrics.metadata_errors.inc();
                         tracing::warn!("DynamoWorkerMetadata CR reflector error: {e}");
                     }
                 }
