@@ -798,3 +798,23 @@ def test_recipe_returns_tool_images_in_prompt_order(tokenizer, tool_image_reques
     image_id = tokenizer.backend_tokenizer.token_to_id("<｜deepseek_image｜>")
     assert rendered.token_ids.count(image_id) == len(expected)
     assert request == original
+
+
+@pytest.mark.parametrize("empty_finish", [False, True])
+@pytest.mark.parametrize("filtered", [False, True])
+def test_recipe_discard_pending_on_filter(tokenizer, empty_finish, filtered):
+    post = output_processor(
+        tokenizer, {"stop": "STOP", "chat_template_kwargs": {"thinking": False}}
+    )
+    ids = tokenizer.backend_tokenizer.encode("abc").ids
+    if empty_finish:
+        assert post.process_output({"token_ids": ids}) is None
+        ids = []
+    choice = post.process_output(
+        {"token_ids": ids, "finish_reason": "stop", "stop_terminated": not filtered}
+    )
+    assert choice["finish_reason"] == "stop"
+    assert choice["delta"].get("content", "") == ("" if filtered else "abc")
+    assert (
+        post.process_output({"token_ids": [], "finish_reason": "stop"})["delta"] == {}
+    )

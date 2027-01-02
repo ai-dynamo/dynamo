@@ -400,15 +400,21 @@ def create_parsers(
     if reasoning_parser_name and (not guided_decoding_active or force_reasoning):
         reasoning_parser_name = _normalize_sglang_parser_name(reasoning_parser_name)
         reasoning_kwargs: dict[str, Any] = {}
+        # Replaying reasoning as an answer can fabricate a JSON tool call
+        # or duplicate text already streamed as content.
+        suppress_promotion = isinstance(
+            tool_call_parser, JsonArrayParser
+        ) or not _client_wants_separate_reasoning(request)
         if reasoning_parser_name == "glm45":
             template_kwargs = dict(
                 request.get("chat_template_kwargs")
                 or request.get("chat_template_args")
                 or {}
             )
-            # The XPU SGLang 0.5.11 detector lacks this parser option.
-            if template_kwargs.get("force_nonempty_content") is True and not (
-                _callable_accepts_kwarg(
+            # The XPU SGLang 0.5.11 detector also lacks this parser option.
+            if template_kwargs.get("force_nonempty_content") is True and (
+                suppress_promotion
+                or not _callable_accepts_kwarg(
                     ReasoningParser.DetectorMap["glm45"], "force_nonempty_content"
                 )
             ):
@@ -431,6 +437,16 @@ def create_parsers(
             **reasoning_kwargs,
             **_parser_tokenizer_kwargs(ReasoningParser, tokenizer),
         )
+        if suppress_promotion and reasoning_parser_name.lower() in ("ling3", "xing4_0"):
+            # Both detectors promote unfinished reasoning to content by default.
+            # SGLang only forwards true, so opt out on this request's detector.
+            detector = type(reasoning_parser.detector)
+            if _callable_accepts_kwarg(detector, "force_nonempty_content"):
+                reasoning_parser.detector = detector(
+                    stream_reasoning=True,
+                    force_reasoning=force_reasoning,
+                    force_nonempty_content=False,
+                )
 
     return tool_call_parser, reasoning_parser
 
@@ -1315,6 +1331,7 @@ class SglangStreamingPostProcessor:
         # prefix; it keeps its identity when the text is released.
         self._pending_stop_markers: list[tuple[int, str]] = []
         self._locally_finished = False
+        self._parsers_finished = False
         self._local_stop_reason: str | None = None
         # Decode context, decoded IDs, stop text and hidden stop-token count.
         self._local_stop_boundary: tuple[list[int], list[int], str, int] | None = None
@@ -1818,9 +1835,22 @@ class SglangStreamingPostProcessor:
         raw_ids = engine_response.get("token_ids")
         token_ids = raw_ids if isinstance(raw_ids, list) else list(raw_ids or [])
         finish_reason = engine_response.get("finish_reason")
-        if self._recipe_parser is not None and engine_response.get("aborted"):
-            # Already streamed deltas stay visible; do not flush a partial call
-            # or turn an engine cancellation into successful tool completion.
+        stop_terminated = engine_response.get(
+            "stop_terminated", finish_reason == "stop"
+        )
+        # Cancellation and filtering can also be projected to "stop".
+        if engine_response.get("aborted") or (
+            finish_reason and finish_reason != "length" and not stop_terminated
+        ):
+            self._parsers_finished = True
+        # These paths finalize outside the generic parse_stream_end guard.
+        # Keep streamed deltas, but never turn buffered output into a call
+        # on an interrupted frame or on subsequent terminal metadata.
+        if self._parsers_finished and (
+            self._recipe_parser is not None
+            or self._glm_output is not None
+            or self._is_json_array_parser
+        ):
             self._recipe_pending_ids.clear()
             return {
                 "index": 0,
@@ -1831,9 +1861,6 @@ class SglangStreamingPostProcessor:
         stop_reason = engine_response.get("stop_reason")
         log_probs = engine_response.get("log_probs")
         top_logprobs = engine_response.get("top_logprobs")
-        stop_terminated = engine_response.get(
-            "stop_terminated", finish_reason == "stop"
-        )
         generated_ids = token_ids
         if stop_terminated:
             token_ids = self._strip_matched_stop_token_ids(list(token_ids), stop_reason)
@@ -2160,6 +2187,8 @@ class SglangStreamingPostProcessor:
                     )
                     offset += len(text)
                 delta_text = "".join(text for text, _ in glm_parts)
+            if finish_reason:
+                self._parsers_finished = True
             glm_deltas = self._glm_output.parse(
                 delta_text,
                 finish_reason,
@@ -2260,6 +2289,12 @@ class SglangStreamingPostProcessor:
                 }
             return None
 
+        # Drain the parsers in order, once. The reasoning tail can itself
+        # be a partial tool delimiter, even on a finish with no new tokens.
+        finish_parsers = bool(finish_reason) and not self._parsers_finished
+        if finish_parsers:
+            self._parsers_finished = True
+
         # -- Reasoning parsing --
         reasoning_text = None
         normal_text = delta_text
@@ -2268,6 +2303,12 @@ class SglangStreamingPostProcessor:
             reasoning_text, normal_text = self._parse_reasoning_delta(
                 delta_text, finish_reason
             )
+            if finish_parsers and (
+                flush := getattr(self.reasoning_parser, "parse_stream_end", None)
+            ):
+                last_reasoning, last_text = flush()
+                reasoning_text = (reasoning_text or "") + (last_reasoning or "")
+                normal_text += last_text or ""
 
         # -- Tool call parsing (accumulate deltas) --
         content_text = normal_text
@@ -2277,6 +2318,7 @@ class SglangStreamingPostProcessor:
                 normal_text, markers, finish_reason
             )
 
+        tool_calls: list[ToolCallItem] = []
         if self.tool_call_parser and parser_text:
             # Accumulate raw text for finish-time re-parse.
             self._tool_text_parts.append(parser_text)
@@ -2294,14 +2336,25 @@ class SglangStreamingPostProcessor:
                 # enforced. Hold it for finish-time recovery, not answer text.
                 content_text = ""
 
-            for tc in tool_calls:
-                idx = tc.tool_index
-                if idx not in self._tool_call_ids:
-                    self._tool_call_ids[idx] = self._tool_call_id(tc.name or "", idx)
-                if tc.name:
-                    self._tool_call_names[idx] = tc.name
-                if tc.parameters:
-                    self._tool_call_args.setdefault(idx, []).append(tc.parameters)
+        if (
+            finish_parsers
+            and self.tool_call_parser
+            and not self._is_json_array_parser
+            and self._tool_text_parts
+            and hasattr(self.tool_call_parser, "parse_stream_end")
+        ):
+            tail, calls = self.tool_call_parser.parse_stream_end()
+            content_text += tail
+            tool_calls.extend(calls)
+
+        for tc in tool_calls:
+            idx = tc.tool_index
+            if idx not in self._tool_call_ids:
+                self._tool_call_ids[idx] = self._tool_call_id(tc.name or "", idx)
+            if tc.name:
+                self._tool_call_names[idx] = tc.name
+            if tc.parameters:
+                self._tool_call_args.setdefault(idx, []).append(tc.parameters)
 
         # -- Assemble delta --
         delta: dict[str, Any] = {}
@@ -2331,7 +2384,7 @@ class SglangStreamingPostProcessor:
         # _buffer, which is consumed during streaming) and assigns
         # sequential indices to match the OpenAI API convention.
         if (
-            finish_reason
+            finish_parsers
             and self.tool_call_parser is not None
             and self._tool_text_parts
         ):
@@ -2508,7 +2561,7 @@ class SglangStreamingPostProcessor:
                     delta["content"] = (delta.get("content") or "") + full_text
                     has_content = True
 
-        if finish_reason and self._tool_call_names:
+        if finish_parsers and self._tool_call_names:
             tool_calls_out: list[dict[str, Any]] = []
             for output_index, idx in enumerate(sorted(self._tool_call_names)):
                 tool_calls_out.append(
@@ -2528,7 +2581,7 @@ class SglangStreamingPostProcessor:
         # Rewrite finish_reason "stop" → "tool_calls" when tool calls were
         # detected, matching the OpenAI API spec and official SGLang behaviour.
         effective_finish = finish_reason
-        if finish_reason == "stop" and self._tool_call_names:
+        if finish_reason == "stop" and "tool_calls" in delta:
             effective_finish = "tool_calls"
 
         if has_content or effective_finish:

@@ -1883,12 +1883,56 @@ class _InlineSglangPreprocessPool:
 
 @pytest.mark.core
 @pytest.mark.timeout(60)
-@pytest.mark.parametrize("separate_reasoning", [False, True])
-@pytest.mark.parametrize("combined_chunk", [False, True], ids=["split", "combined"])
-@pytest.mark.parametrize("use_pool", [False, True], ids=["inline", "pool"])
-@pytest.mark.parametrize(
-    ("scenario", "tool_choice", "arguments", "reasoning", "bare_json", "expect_call"),
-    [
+@pytest.mark.parametrize("parser", ["ling3", "xing4_0", "glm45"])
+@pytest.mark.parametrize("empty_finish", [False, True])
+def test_structural_tag_unfinished_reasoning_emitted_once(
+    tokenizer, parser, empty_finish
+):
+    request = _glm_request(
+        {"tool_choice": "required", "separate_reasoning": False},
+        {"force_nonempty_content": True} if parser == "glm45" else {},
+    )
+    tokenizer = _glm_tokenizer(tokenizer, _GLM_OPEN_GENERATION)
+    pieces = ["<think>draft</thi"]
+    if empty_finish:
+        pieces.append("")
+    engine = FakeRoutedEngine(
+        items=[
+            {
+                "token_ids": tokenizer.encode(piece, add_special_tokens=False),
+                "finish_reason": "length" if i == len(pieces) - 1 else None,
+            }
+            for i, piece in enumerate(pieces)
+        ]
+    )
+    processor = SglangProcessor(
+        tokenizer=tokenizer,
+        routed_engine=engine,
+        tool_call_parser_name="xing4_0",
+        reasoning_parser_name=parser,
+        eos_token_ids=None,
+        structural_tag_mode="on",
+        structural_tag_scope="always",
+    )
+
+    async def collect():
+        return [item async for item in processor.generator(request)]
+
+    output = asyncio.run(collect())
+    assert not any(item.get("event") == "error" for item in output), output
+    assert "structural_tag" in engine.requests[0]["sampling_options"]["guided_decoding"]
+    choices = _delta_steps(output)
+    assert choices[-1]["finish_reason"] == "length"
+    deltas = [choice["delta"] for choice in choices]
+    assert "".join(delta.get("content", "") for delta in deltas) == "draft</thi"
+    assert not any(
+        delta.get("reasoning_content") or delta.get("tool_calls") for delta in deltas
+    )
+
+
+def _guided_tool_cases():
+    for case in [
+        ("unfinished-named", "named", {}, "{}", False, False),
         ("named-empty", "named", {}, "plan", False, True),
         ("named-refusal", "named", {}, "plan", False, False),
         ("named-incomplete-json", "named", {}, "plan", False, False),
@@ -1913,8 +1957,37 @@ class _InlineSglangPreprocessPool:
             False,
             False,
         ),
+    ]:
+        scenario, _, _, _, bare_json, _ = case
+        for combined in (True,) if bare_json else (False, True):
+            timing = "combined" if combined else "split"
+            yield pytest.param(*case, combined, id=f"{scenario}-{timing}")
+
+
+@pytest.mark.core
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    ("tool_parser", "reasoning_parser", "force_nonempty_content"),
+    [
+        ("glm47", "glm45", False),
+        ("glm47", "glm45", True),
+        ("ling3", "ling3", False),
+        ("xing4_0", "xing4_0", False),
     ],
-    ids=lambda value: value if isinstance(value, str) else None,
+)
+@pytest.mark.parametrize("separate_reasoning", [False, True])
+@pytest.mark.parametrize("use_pool", [False, True], ids=["inline", "pool"])
+@pytest.mark.parametrize(
+    (
+        "scenario",
+        "tool_choice",
+        "arguments",
+        "reasoning",
+        "bare_json",
+        "expect_call",
+        "combined_chunk",
+    ),
+    _guided_tool_cases(),
 )
 def test_glm_tool_decoder_only_receives_answer(
     tokenizer,
@@ -1926,11 +1999,18 @@ def test_glm_tool_decoder_only_receives_answer(
     bare_json,
     expect_call,
     separate_reasoning,
+    tool_parser,
+    reasoning_parser,
+    force_nonempty_content,
     combined_chunk,
     use_pool,
 ):
     """Reasoning and literal markers must not create or erase forced tool calls."""
-    request = _glm_request({}, {"enable_thinking": False})
+    # GLM infers thinking from the rendered prompt. Other parsers use the template default.
+    template_force = reasoning_parser != "glm45"
+    request = _glm_request({}, {} if template_force else {"enable_thinking": False})
+    if force_nonempty_content:
+        request["chat_template_kwargs"]["force_nonempty_content"] = True
     request["tool_choice"] = (
         "required"
         if tool_choice == "required"
@@ -1953,8 +2033,13 @@ def test_glm_tool_decoder_only_receives_answer(
         else json.dumps([{"name": "get_weather", "parameters": arguments}])
     )
     pieces = [answer] if bare_json else [reasoning, "</think>", answer]
-    if scenario == "unfinished-reasoning":
-        pieces = [reasoning]
+    finish_reason = "stop"
+    if scenario.startswith("unfinished-"):
+        # Bare JSON is a valid answer. An explicit opener disambiguates reasoning.
+        text = "<think>" + reasoning if tool_choice == "named" else reasoning
+        pieces = [text, ""]
+        if force_nonempty_content or template_force:
+            finish_reason = "length"
     if combined_chunk:
         pieces = ["".join(pieces)]
     glm_tokenizer = _glm_tokenizer(tokenizer, _GLM_OPEN_GENERATION)
@@ -1962,7 +2047,7 @@ def test_glm_tool_decoder_only_receives_answer(
         items=[
             {
                 "token_ids": glm_tokenizer.encode(piece, add_special_tokens=False),
-                "finish_reason": "stop" if index == len(pieces) - 1 else None,
+                "finish_reason": finish_reason if index == len(pieces) - 1 else None,
             }
             for index, piece in enumerate(pieces)
         ]
@@ -1970,10 +2055,10 @@ def test_glm_tool_decoder_only_receives_answer(
     if use_pool:
         for name, value in {
             "_w_tokenizer": glm_tokenizer,
-            "_w_tool_call_parser_name": "glm47",
-            "_w_reasoning_parser_name": "glm45",
+            "_w_tool_call_parser_name": tool_parser,
+            "_w_reasoning_parser_name": reasoning_parser,
             "_w_exclude_tools_when_tool_choice_none": True,
-            "_w_template_force_reasoning": False,
+            "_w_template_force_reasoning": template_force,
             "_w_default_thinking_mode": None,
             "_w_prompt_renderer": None,
             "_w_structural_tag_mode": "off",
@@ -1982,8 +2067,8 @@ def test_glm_tool_decoder_only_receives_answer(
     processor = SglangProcessor(
         tokenizer=glm_tokenizer,
         routed_engine=engine,
-        tool_call_parser_name="glm47",
-        reasoning_parser_name="glm45",
+        tool_call_parser_name=tool_parser,
+        reasoning_parser_name=reasoning_parser,
         eos_token_ids=None,
         preprocess_pool=_InlineSglangPreprocessPool() if use_pool else None,
     )
@@ -2001,7 +2086,10 @@ def test_glm_tool_decoder_only_receives_answer(
         assert calls[0]["function"]["name"] == "get_weather"
         assert json.loads(calls[0]["function"]["arguments"]) == arguments
     # The engine's reason; Dynamo reports `tool_calls` for a choice that called a tool.
-    assert choices[-1]["finish_reason"] in ("eos", "stop")
+    if finish_reason == "length":
+        assert choices[-1]["finish_reason"] == "length"
+    else:
+        assert choices[-1]["finish_reason"] in ("eos", "stop")
     visible_reasoning = "".join(delta.get("reasoning_content", "") for delta in deltas)
     content = "".join(delta.get("content", "") for delta in deltas)
     assert visible_reasoning == (reasoning if separate_reasoning else "")
@@ -7812,6 +7900,127 @@ class TestFastPlainTextPath:  # FRONTEND.6 — fast path that skips parser when 
 class TestReasoningParsing:  # FRONTEND.9 — reasoning ↔ tool-call orchestration
     """Test reasoning content extraction via post-processor."""
 
+    @pytest.mark.parametrize(
+        ("parser", "raw", "terminal", "reasoning", "content"),
+        [
+            ("muse", " to=user<|message|>a <", {"finish_reason": "length"}, "", "a <"),
+            ("muse", " to=self<|message|>r<", {"finish_reason": "stop"}, "r<", ""),
+            ("qwen3", "<think>r</thi", {"finish_reason": "length"}, "r</thi", ""),
+            (
+                "muse",
+                " to=user<|message|>a<",
+                {"finish_reason": "stop", "aborted": True},
+                "",
+                "a",
+            ),
+            (
+                "muse",
+                " to=user<|message|>a<",
+                {"finish_reason": "stop", "stop_terminated": False},
+                "",
+                "a",
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("empty_finish", [False, True])
+    def test_reasoning_parser_terminal_tail(
+        self, parser, raw, terminal, reasoning, content, empty_finish
+    ):
+        _, rp = create_parsers(
+            {}, tool_call_parser_name=None, reasoning_parser_name=parser
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=_ByteTokenizer(), tool_call_parser=None, reasoning_parser=rp
+        )
+        ids = list(raw.encode())
+        choices = []
+        if empty_finish:
+            choices.append(post.process_output({"token_ids": ids}))
+            ids = []
+        choices.append(post.process_output({"token_ids": ids, **terminal}))
+        assert choices[-1]["finish_reason"] == terminal["finish_reason"]
+        deltas = [choice["delta"] for choice in choices if choice]
+        assert "".join(d.get("reasoning_content", "") for d in deltas) == reasoning
+        assert "".join(d.get("content", "") for d in deltas) == content
+        later = post.process_output({"token_ids": [], "finish_reason": "stop"})
+        assert later["delta"] == {}
+
+    @pytest.mark.parametrize("empty_finish", [False, True])
+    @pytest.mark.parametrize(
+        ("terminal", "expected"),
+        [
+            ({"finish_reason": "length"}, "a <"),
+            ({"finish_reason": "stop"}, "a <"),
+            ({"finish_reason": "stop", "aborted": True}, "a "),
+            ({"finish_reason": "stop", "stop_terminated": False}, "a "),
+        ],
+    )
+    def test_reasoning_parser_terminal_tail_through_muse_tools(
+        self, empty_finish, terminal, expected
+    ):
+        tcp, rp = create_parsers(
+            {"tools": [parity_tool()]},
+            tool_call_parser_name="muse",
+            reasoning_parser_name="muse",
+        )
+        assert tcp is not None
+        post = SglangStreamingPostProcessor(
+            tokenizer=_ByteTokenizer(), tool_call_parser=tcp, reasoning_parser=rp
+        )
+        ids = list(b" to=user<|message|>a <")
+        choices = []
+        if empty_finish:
+            choices.append(post.process_output({"token_ids": ids}))
+            ids = []
+        choices.append(post.process_output({"token_ids": ids, **terminal}))
+        assert choices[-1]["finish_reason"] == terminal["finish_reason"]
+        deltas = [choice["delta"] for choice in choices if choice]
+        assert "".join(d.get("content", "") for d in deltas) == expected
+        assert not any(
+            d.get("reasoning_content") or d.get("tool_calls") for d in deltas
+        )
+        later = post.process_output({"token_ids": [], "finish_reason": "stop"})
+        assert later["delta"] == {}
+
+    @pytest.mark.parametrize("empty_finish", [False, True])
+    def test_reasoning_parser_terminal_tail_with_tools(self, empty_finish):
+        tcp, rp = create_parsers(
+            {"tools": [parity_tool()]},
+            tool_call_parser_name="qwen",
+            reasoning_parser_name="qwen3",
+        )
+        assert tcp is not None
+        post = SglangStreamingPostProcessor(
+            tokenizer=_ByteTokenizer(), tool_call_parser=tcp, reasoning_parser=rp
+        )
+        ids = list(b"<think>r</thi")
+        if empty_finish:
+            first = post.process_output({"token_ids": ids})
+            assert first["delta"] == {"role": "assistant", "reasoning_content": "r"}
+            ids = []
+        last = post.process_output({"token_ids": ids, "finish_reason": "length"})
+        assert last["finish_reason"] == "length"
+        assert last["delta"].get("reasoning_content") == (
+            "</thi" if empty_finish else "r</thi"
+        )
+        assert not last["delta"].get("content")
+        assert not last["delta"].get("tool_calls")
+
+    def test_reasoning_tail_before_local_stop(self):
+        _, rp = create_parsers(
+            {}, tool_call_parser_name=None, reasoning_parser_name="muse"
+        )
+        post = SglangStreamingPostProcessor(
+            tokenizer=_ByteTokenizer(),
+            tool_call_parser=None,
+            reasoning_parser=rp,
+            stop_strings={"END"},
+        )
+        ids = list(b" to=user<|message|>a<ENDhidden")
+        choice = post.process_output({"token_ids": ids})
+        assert choice["finish_reason"] == "stop"
+        assert choice["delta"]["content"] == "a<"
+
     def test_reasoning_separated(self, tokenizer):
         """<think>...</think> content goes to reasoning_content field."""
         from sglang.srt.parser.reasoning_parser import ReasoningParser
@@ -8719,6 +8928,9 @@ class TestGlmNativeOutput:
             json.loads(call["arguments"])["city"] for call in assembled.values()
         ] == list(calls)
         assert choices[-1]["finish_reason"] == ("tool_calls" if calls else "stop")
+        later = post.process_output({"token_ids": [], "finish_reason": "stop"})
+        assert later["delta"] == {}
+        assert later["finish_reason"] == "stop"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("delimiter_gate", [True, False])
@@ -8951,3 +9163,99 @@ class TestGlmNativeOutput:
         delta = output.parse("<tool_call>unoffered</tool_call>", "stop")
         assert not any(item.get("tool_calls") for item in delta)
         assert not output.has_calls
+
+
+@pytest.mark.core
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("empty_finish", [False, True])
+@pytest.mark.parametrize("terminal", ["cancelled", "content_filter", "stop"])
+@pytest.mark.parametrize(
+    ("tool_choice", "text"),
+    [
+        ({"type": "function", "function": {"name": "get_weather"}}, "{}"),
+        ("required", '[{"name":"get_weather","parameters":{}}]'),
+        ("auto", '<tool_call>\n{"name":"get_weather","arguments":{}}\n</tool_call>'),
+    ],
+)
+def test_discard_pending_tool_call_on_interruption(
+    tokenizer, terminal, empty_finish, tool_choice, text
+):
+    request = _glm_request({"tool_choice": tool_choice}, {"enable_thinking": False})
+    request["tools"][0]["function"]["parameters"] = {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    }
+    tokenizer = _glm_tokenizer(tokenizer, _GLM_OPEN_GENERATION)
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    chunks = [{"token_ids": ids}]
+    if empty_finish:
+        chunks.append({"token_ids": []})
+    chunks[-1]["finish_reason"] = terminal
+    processor = SglangProcessor(
+        tokenizer=tokenizer,
+        routed_engine=FakeRoutedEngine(items=chunks),
+        tool_call_parser_name="qwen25" if tool_choice == "auto" else "glm47",
+        reasoning_parser_name=None if tool_choice == "auto" else "glm45",
+        eos_token_ids=None,
+    )
+
+    async def collect():
+        return [item async for item in processor.generator(request)]
+
+    steps = asyncio.run(collect())
+    assert [token for step in steps for token in step.get("token_ids", [])] == ids
+    choices = _delta_steps(steps)
+    assert choices[-1]["finish_reason"] == terminal
+    calls = [
+        call for choice in choices for call in choice["delta"].get("tool_calls", [])
+    ]
+    if terminal == "stop":
+        assert len(calls) == 1
+        assert calls[0]["function"]["name"] == "get_weather"
+        assert json.loads(calls[0]["function"]["arguments"]) == {}
+    else:
+        assert not calls
+        assert not any(choice["delta"].get("content") for choice in choices)
+
+
+@pytest.mark.core
+@pytest.mark.parametrize("empty_finish", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("terminal", "drain"),
+    [
+        ({"finish_reason": "stop", "aborted": True}, False),
+        ({"finish_reason": "stop", "stop_terminated": False}, False),
+        ({"finish_reason": "stop"}, True),
+        ({"finish_reason": "length"}, True),
+    ],
+)
+def test_native_glm_discard_pending_on_interruption(
+    stream, empty_finish, terminal, drain
+):
+    _, rp = create_parsers(
+        {},
+        tool_call_parser_name=None,
+        reasoning_parser_name="glm45",
+        force_reasoning=True,
+    )
+    post = SglangStreamingPostProcessor(
+        tokenizer=_ByteTokenizer(),
+        tool_call_parser=None,
+        reasoning_parser=rp,
+        native_glm_stream=stream,
+    )
+    ids = list(b"r</thi")
+    if empty_finish:
+        prefix = post.process_output({"token_ids": ids})
+        if stream:
+            assert prefix["delta"]["reasoning_content"] == "r"
+        ids = []
+    choice = post.process_output({"token_ids": ids, **terminal})
+    assert choice["finish_reason"] == terminal["finish_reason"]
+    tail = "</thi" if stream and empty_finish else "r</thi"
+    assert choice["delta"].get("reasoning_content", "") == (tail if drain else "")
+    assert not choice["delta"].get("content")
+    later = post.process_output({"token_ids": [], "finish_reason": "stop"})
+    assert later["delta"] == {}
