@@ -43,12 +43,22 @@ async fn selected_deployment_controls_late_plaintext_reasoning() {
         let terminal = &mut script[2].data.as_mut().unwrap().inner.choices[0];
         terminal.delta.reasoning_content = Some("late reasoning".into());
 
-        for emit_raw_reasoning in [false, true] {
+        // An explicit policy wins; without one, a configured reasoning parser
+        // returns the reasoning.
+        for (policy, reasoning_parser, emit_raw_reasoning) in [
+            (Some(false), Some("qwen3"), false),
+            (Some(true), None, true),
+            (None, Some("qwen3"), true),
+            (None, None, false),
+        ] {
             let mut card = ModelDeploymentCard::with_name_only(MODEL);
-            card.runtime_config.runtime_data.insert(
-                RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY.into(),
-                json!(emit_raw_reasoning),
-            );
+            card.runtime_config.reasoning_parser = reasoning_parser.map(Into::into);
+            if let Some(policy) = policy {
+                card.runtime_config.runtime_data.insert(
+                    RESPONSES_EMIT_RAW_REASONING_RUNTIME_KEY.into(),
+                    json!(policy),
+                );
+            }
             let engine = Arc::new(scripted_chat_engine::ScriptedChatEngine::new([Ok(
                 script.clone()
             )]));

@@ -2468,6 +2468,17 @@ class ResponsesPayload(BasePayload):
     endpoint: str = "/v1/responses"
 
     @staticmethod
+    def message_item(result: dict[str, Any]) -> dict[str, Any]:
+        """Return the message output item; a reasoning item may precede it."""
+        output = result.get("output", [])
+        assert len(output) > 0, "Response output is empty"
+        messages = [item for item in output if item.get("type") == "message"]
+        assert (
+            messages
+        ), f"No message item in output types {[i.get('type') for i in output]}"
+        return messages[0]
+
+    @staticmethod
     def extract_content(response):
         """Extract text content from a Responses API response."""
         response.raise_for_status()
@@ -2483,13 +2494,7 @@ class ResponsesPayload(BasePayload):
             result.get("status") == "completed"
         ), f"Expected status='completed', got {result.get('status')}"
 
-        output = result.get("output", [])
-        assert len(output) > 0, "Response output is empty"
-
-        msg = output[0]
-        assert (
-            msg.get("type") == "message"
-        ), f"Expected output[0].type='message', got {msg.get('type')}"
+        msg = ResponsesPayload.message_item(result)
         assert (
             msg.get("role") == "assistant"
         ), f"Expected role='assistant', got {msg.get('role')}"
@@ -2613,7 +2618,7 @@ class ResponsesPayloadWithLogprobs(ResponsesPayload):
         assert (
             result.get("top_logprobs") == top_logprobs
         ), f"top_logprobs echo mismatch: {result.get('top_logprobs')} != {top_logprobs}"
-        text_part = result["output"][0]["content"][0]
+        text_part = ResponsesPayload.message_item(result)["content"][0]
         entries = text_part.get("logprobs")
         _validate_responses_logprobs(entries, top_logprobs)
         output_tokens = result["usage"]["output_tokens"]
@@ -2676,7 +2681,7 @@ class ResponsesStreamPayloadWithLogprobs(ResponsesStreamPayload):
         ), f"Expected 1 response.completed, got {len(completed)}"
         final = completed[0]["response"]
         assert final.get("top_logprobs") == top_logprobs, "top_logprobs echo mismatch"
-        final_entries = final["output"][0]["content"][0]["logprobs"]
+        final_entries = ResponsesPayload.message_item(final)["content"][0]["logprobs"]
         assert [lp["token"] for lp in final_entries] == done_tokens
         output_tokens = final["usage"]["output_tokens"]
         assert (
