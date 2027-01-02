@@ -9,6 +9,7 @@ the media loaders, so they run quickly with no network and no vLLM imports.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 import re
@@ -784,3 +785,76 @@ def test_presigned_url_with_brackets_stays_out_of_http_errors(url) -> None:
     ):
         assert "0123456789abcdef" not in text
         assert "X-Amz" not in text
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://localhost./secret",
+        "https://LOCALHOST./secret",
+        "https://metadata.google.internal./computeMetadata/v1/",
+        "https://kubernetes.default.svc./api",
+    ],
+)
+async def test_validate_url_blocks_trailing_dot_fqdn_before_dns(
+    url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Trailing-dot FQDNs must match _BLOCKED_HOSTS without reaching DNS."""
+    loop = asyncio.get_running_loop()
+
+    async def fail_if_called(host, port):
+        raise AssertionError(f"DNS lookup should not run for blocked host {host!r}")
+
+    monkeypatch.setattr(loop, "getaddrinfo", fail_if_called)
+
+    with pytest.raises(UrlValidationError, match="blocked"):
+        await validate_url(url, UrlValidationPolicy())
+
+
+async def test_validate_url_preserves_trailing_dot_for_dns_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Permitted trailing-dot FQDNs must reach getaddrinfo unchanged."""
+    loop = asyncio.get_running_loop()
+    seen_hosts: list[str] = []
+
+    async def fake_getaddrinfo(host, port):
+        seen_hosts.append(host)
+        ip = "93.184.216.34" if host.endswith(".") else "10.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))]
+
+    monkeypatch.setattr(loop, "getaddrinfo", fake_getaddrinfo)
+
+    url = "https://example.com./image.png"
+    assert await validate_url(url, UrlValidationPolicy()) == url
+    assert seen_hosts == ["example.com."]
+
+
+async def test_validate_url_rejects_dot_only_host() -> None:
+    with pytest.raises(UrlValidationError, match="no host component"):
+        await validate_url("https://./img.png", UrlValidationPolicy())
+
+
+@pytest.mark.parametrize("malformed", ["https://[::1", "https://[invalid"])
+async def test_malformed_url_raises_url_validation_error_not_bare_value_error(
+    malformed: str,
+) -> None:
+    policy = UrlValidationPolicy()
+    for fn in (validate_url, validate_media_url, validate_media_reference):
+        with pytest.raises(UrlValidationError, match="Invalid URL"):
+            await fn(malformed, policy)
+
+
+async def test_malformed_url_error_omits_credentials_and_stays_bounded() -> None:
+    """NFKC netloc ValueError embeds raw authority; keep it out of public errors."""
+    secret = "super-secret-token"
+    malformed = f"https://user:{secret}@{'a' * 200_000}\uff0f.example/image.png"
+    policy = UrlValidationPolicy()
+
+    with pytest.raises(UrlValidationError) as excinfo:
+        await validate_url(malformed, policy)
+
+    message = str(excinfo.value)
+    assert secret not in message
+    assert len(message) < 500
+    assert isinstance(excinfo.value.__cause__, ValueError)
