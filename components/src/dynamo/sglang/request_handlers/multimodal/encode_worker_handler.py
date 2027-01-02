@@ -6,7 +6,7 @@ import importlib
 import json
 import logging
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterator, Awaitable, Dict, Optional
 from urllib.parse import urlparse
 
 import numpy as np
@@ -48,6 +48,7 @@ from dynamo.common.multimodal.media_source import (
     is_local_media_url,
     read_local_media_bytes,
 )
+from dynamo.common.multimodal.mm_kwargs_transfer import MM_NIXL_CLEANUP_TIMEOUT_S
 from dynamo.common.multimodal.nvdec_decoder import (
     DISABLE_ENV,
     nvdec_available,
@@ -82,6 +83,10 @@ from dynamo.sglang.request_handlers.multimodal.nvdec_video_decoder import (
 )
 
 logger = logging.getLogger(__name__)
+
+# How long a request waits for the embedding read once the worker's stream has
+# ended. The read is normally done by then, so this only covers a late notification.
+UNREAD_EMBEDDINGS_TIMEOUT_S = 5.0
 
 try:
     import cupy as array_module
@@ -360,6 +365,8 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 f"{config.dynamo_args.embedding_transfer_mode}"
             )
         self.embedding_sender = sender()
+        # Strong references: the event loop keeps only weak ones to tasks.
+        self._held_transfers: set[asyncio.Task[None]] = set()
 
         # Optional CPU-side LRU embedding cache
         self._embedding_cache: MultimodalEmbeddingCacheManager | None = None
@@ -1030,6 +1037,54 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
 
         return encoder_inputs, cache_keys, prechecked_entries
 
+    async def _finish_transfer(
+        self, transfer_future: Awaitable[None], request_id: Optional[str]
+    ) -> None:
+        """Wait briefly for the embedding read, then let the request end.
+
+        The worker reports a failure as a normal response, so its stream can end
+        without a read, and a nixl-read transfer completes only when it is read.
+        The sender cannot see whether a read has started, so an unread buffer
+        stays registered in the background instead of being released here.
+        """
+        transfer = asyncio.ensure_future(transfer_future)
+        try:
+            await asyncio.wait({transfer}, timeout=UNREAD_EMBEDDINGS_TIMEOUT_S)
+        finally:
+            if not transfer.done():
+                hold = asyncio.create_task(self._hold_until_read(transfer, request_id))
+                self._held_transfers.add(hold)
+                hold.add_done_callback(self._held_transfers.discard)
+        if transfer.done():
+            await transfer  # Raises the transfer's own error, if any.
+
+    async def _hold_until_read(
+        self, transfer: asyncio.Future[None], request_id: Optional[str]
+    ) -> None:
+        """Keep unread embeddings registered until they are read or time runs out.
+
+        Without the limit, embeddings that no worker ever reads would leak.
+        Cancelling the transfer drops the operation, which deregisters the buffer.
+        """
+        logger.warning(
+            "Request %s ended before its embeddings were read; "
+            "keeping them for up to %.1fs",
+            request_id,
+            MM_NIXL_CLEANUP_TIMEOUT_S,
+        )
+        await asyncio.wait({transfer}, timeout=MM_NIXL_CLEANUP_TIMEOUT_S)
+        if not transfer.done():
+            transfer.cancel()
+            logger.warning(
+                "Request %s: embeddings still not read after %.1fs; releasing them",
+                request_id,
+                MM_NIXL_CLEANUP_TIMEOUT_S,
+            )
+        elif error := transfer.exception():
+            logger.warning(
+                "Request %s: embedding transfer failed: %r", request_id, error
+            )
+
     @_nvtx.range_decorator("mm:enc:generate", color="blue")
     async def generate(
         self, raw_request: Dict[str, Any], context: Context
@@ -1292,7 +1347,9 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 yield data
 
             if transfer_future is not None:
-                await transfer_future
+                await self._finish_transfer(
+                    transfer_future, context.id() if context else None
+                )
 
         except Exception as e:
             logger.error(f"Error processing request: {e}")

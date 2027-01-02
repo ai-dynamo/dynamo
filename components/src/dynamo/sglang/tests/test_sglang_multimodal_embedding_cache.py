@@ -118,6 +118,7 @@ def cache_handler(monkeypatch) -> MultimodalEncodeWorkerHandler:
     # video paths read it, so a handler built with __new__ needs it too.
     handler._url_policy = UrlValidationPolicy()
     handler.encoder = _DummyEncoder()
+    handler._held_transfers = set()
     return handler
 
 
@@ -1097,3 +1098,123 @@ def test_load_video_passthrough_patches_the_encoder_binding() -> None:
 
     _install_load_video_passthrough()  # idempotent
     assert encoder_preprocessor.load_video is patched
+
+
+async def _generate_with_transfer(
+    handler: MultimodalEncodeWorkerHandler, transfer, worker_output: dict
+) -> list:
+    """Run one image request whose embeddings are handed over by ``transfer``."""
+    handler._embedding_cache = None
+    handler.encoder.encode_mock.return_value = (
+        torch.tensor([[1, 2, 3]]),
+        torch.ones(6, 4),
+        {},
+    )
+
+    class _Sender:
+        async def send_embeddings(self, embeddings):
+            request = TransferRequest(
+                embeddings_shape=list(embeddings.shape),
+                embedding_dtype_str=str(embeddings.dtype),
+                serialized_request={"kind": "mock-transfer"},
+            )
+            return request, transfer
+
+    class _Worker:
+        async def round_robin(self, _request_json, context=None):
+            async def _responses():
+                yield json.dumps(worker_output)
+
+            return _responses()
+
+    handler.embedding_sender = _Sender()
+    handler.pd_worker_client = _Worker()
+    request = {
+        "token_ids": [101, handler.image_token_id, 102],
+        "stop_conditions": {"max_tokens": 8},
+        "sampling_options": {"temperature": 0.0},
+        "multi_modal_data": {"image_url": [{"Url": "https://example.com/a.png"}]},
+    }
+
+    async def run():
+        return [item async for item in handler.generate(request, context=None)]
+
+    return await asyncio.wait_for(run(), timeout=5)
+
+
+class _ReadTransfer:
+    """Like ReadableOperation.wait_for_completion(): only a read completes it."""
+
+    def __init__(self) -> None:
+        self.was_read = asyncio.Event()
+        self.outcome: str | None = None
+
+    async def wait(self) -> None:
+        try:
+            await self.was_read.wait()
+            self.outcome = "read"
+        except asyncio.CancelledError:
+            self.outcome = "released"
+            raise
+
+
+_WORKER_OK = {"token_ids": [7], "finished": True}
+_WORKER_FAILED = {"token_ids": [], "finish_reason": "error", "error": "failed"}
+
+
+@pytest.mark.asyncio
+async def test_request_waits_for_a_late_read_notification(
+    cache_handler: MultimodalEncodeWorkerHandler,
+) -> None:
+    """The notification may arrive just after the worker's stream ends."""
+    transfer = _ReadTransfer()
+    asyncio.get_running_loop().call_later(0.05, transfer.was_read.set)
+
+    outputs = await _generate_with_transfer(cache_handler, transfer.wait(), _WORKER_OK)
+
+    assert outputs == [{"token_ids": [7]}]
+    assert transfer.outcome == "read"
+    assert not cache_handler._held_transfers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_later", [True, False])
+async def test_unread_embeddings_outlive_a_failed_request(
+    cache_handler: MultimodalEncodeWorkerHandler, monkeypatch, read_later
+) -> None:
+    """The request ends, but a read that may still be running keeps its buffer."""
+    monkeypatch.setattr(f"{_HANDLER_MOD}.UNREAD_EMBEDDINGS_TIMEOUT_S", 0.01)
+    if not read_later:
+        monkeypatch.setattr(f"{_HANDLER_MOD}.MM_NIXL_CLEANUP_TIMEOUT_S", 0.01)
+    transfer = _ReadTransfer()
+
+    outputs = await _generate_with_transfer(
+        cache_handler, transfer.wait(), _WORKER_FAILED
+    )
+
+    assert outputs == [_WORKER_FAILED]
+    assert transfer.outcome is None
+    (hold,) = cache_handler._held_transfers
+
+    if read_later:
+        transfer.was_read.set()
+    await asyncio.wait_for(hold, timeout=5)
+    await asyncio.sleep(0)
+
+    assert transfer.outcome == ("read" if read_later else "released")
+    assert not cache_handler._held_transfers
+
+
+@pytest.mark.asyncio
+async def test_transfer_timeout_error_fails_the_request(
+    cache_handler: MultimodalEncodeWorkerHandler,
+) -> None:
+    """A TimeoutError of the transfer itself is not an unread buffer."""
+
+    async def fail():
+        raise TimeoutError("transfer failed")
+
+    with pytest.raises(TimeoutError, match="transfer failed"):
+        await _generate_with_transfer(cache_handler, fail(), _WORKER_OK)
+
+    assert not cache_handler._held_transfers
