@@ -2267,15 +2267,15 @@ class TestGenerateLocally:
         prompt_logprob = MagicMock(
             logprob=-0.25,
             rank=1,
-            decoded_token="two",
+            decoded_token="generated",
         )
-        generation_result = self._make_mock_generation_result(
-            prompt_logprobs=[None, {2: prompt_logprob}]
+        generation_result = self._make_mock_generation_result_sequence(
+            [[{42: prompt_logprob}]], prompt_token_ids=(1,)
         )
         handler.engine.llm.generate_async = MagicMock(return_value=generation_result)
 
         request = {
-            "token_ids": [1, 2, 3],
+            "token_ids": [1],
             "stop_conditions": {"max_tokens": 10},
             "sampling_options": {},
             "output_options": {"prompt_logprobs": 0},
@@ -2289,16 +2289,7 @@ class TestGenerateLocally:
 
         _, kwargs = handler.engine.llm.generate_async.call_args
         assert kwargs["sampling_params"].prompt_logprobs == 0
-        assert chunks[-1]["engine_data"]["prompt_logprobs"] == [
-            None,
-            {
-                "2": {
-                    "logprob": -0.25,
-                    "rank": 1,
-                    "decoded_token": "two",
-                }
-            },
-        ]
+        assert chunks[-1]["engine_data"]["prompt_logprobs"] == [None]
 
     @pytest.mark.asyncio
     async def test_empty_prompt_logprobs_is_not_returned(self):
@@ -2327,13 +2318,15 @@ class TestGenerateLocally:
             rank=1,
             decoded_token="two",
         )
+        generated_logprob = MagicMock(logprob=-0.5, rank=1, decoded_token="generated")
         generation_result = self._make_mock_generation_result_sequence(
-            [[], [None, {2: prompt_logprob}]]
+            [[], [{2: prompt_logprob}, {42: generated_logprob}]],
+            prompt_token_ids=(1, 2),
         )
         handler.engine.llm.generate_async = MagicMock(return_value=generation_result)
 
         request = {
-            "token_ids": [1, 2, 3],
+            "token_ids": [1, 2],
             "stop_conditions": {"max_tokens": 10},
             "sampling_options": {},
             "output_options": {"prompt_logprobs": 0},
