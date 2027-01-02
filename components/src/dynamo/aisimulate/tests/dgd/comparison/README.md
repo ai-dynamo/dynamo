@@ -16,7 +16,7 @@ historical entries remain diagnostic and fail closed. A missing generated varian
 golden.
 
 This is a manual corpus-generation tool. Automatic Recommend-to-DGD coverage runs in the
-[DGD CLI E2E table](../e2e/test_dgd_cli.py) with small deterministic
+[DGD CLI E2E table](../e2e/test_cases.py) with small deterministic
 searches. The runner does not deploy generated manifests or recipes.
 
 The portable runner and comparison-corpus direction build on Ashna Mehrotra's work in
