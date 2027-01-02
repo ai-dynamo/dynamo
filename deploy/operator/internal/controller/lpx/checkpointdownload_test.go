@@ -265,6 +265,11 @@ func TestPartialCheckpointDiscovery(t *testing.T) {
 			status := child.Status.CheckpointDownload
 			require.Equal(t, []string{checkpointTestOtherKey, checkpointTestKey}, status.Checkpoints)
 			require.Equal(t, pin.completed, status.LastCheckedAt.Time)
+			pin.completed = time.Now().Add(-modelDownloadRefreshInterval - time.Minute)
+			_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
+			require.ErrorIs(t, err, lpx.ErrBuildSnapshotAcquisition)
+			require.Equal(t, []string{checkpointTestOtherKey}, child.Status.CheckpointDownload.Checkpoints)
+			require.Same(t, pin, r.downloads.jobs[checkpointTestKey])
 			dgd.Spec.Components[1].LPX.BuildID = filepath.Join(root, "unavailable")
 			_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
 			require.ErrorIs(t, err, lpx.ErrBuildSnapshotAcquisition)

@@ -89,7 +89,7 @@ type workloadRequests struct {
 
 func (w workloadRequests) forStatus(appliedRequests map[string]*lpxv1alpha1.LPUPipelineRequest, group *grovev1alpha1.PodCliqueScalingGroup, pcs *grovev1alpha1.PodCliqueSet, dgd *v1beta1.DynamoGraphDeployment, name string, members int, applied bool) (map[string]*lpxv1alpha1.LPUPipelineRequest, bool) {
 	if w.workload != nil && len(w.workload.ComponentNames()) == members {
-		return w.retained, w.matches(pcs, group) && len(w.missing) == 0
+		return w.retained, w.matches(pcs, group)
 	}
 	if !applied {
 		return w.retained, false
@@ -110,7 +110,16 @@ func (w workloadRequests) forStatus(appliedRequests map[string]*lpxv1alpha1.LPUP
 		}
 		requests[key] = request
 	}
-	return requests, len(w.missing) == 0
+	if w.workload != nil {
+		for _, projection := range w.workload.ModelProjections() {
+			if !slices.ContainsFunc(pcs.Spec.Template.Cliques, func(template *grovev1alpha1.PodCliqueTemplateSpec) bool {
+				return slices.Contains(group.Spec.CliqueNames, template.Name) && template.Annotations[lpxv1alpha1.PodModelAnnotation] == projection.Model() && template.Annotations[lpx.WorkloadDigestAnnotation] == projection.Digest().String() && template.Annotations[lpxv1alpha1.CompilerSnapshotDigestAnnotation] == projection.CompilerSnapshotDigest()
+			}) {
+				return requests, false
+			}
+		}
+	}
+	return requests, true
 }
 
 func (w workloadRequests) matches(pcs *grovev1alpha1.PodCliqueSet, group *grovev1alpha1.PodCliqueScalingGroup) bool {
