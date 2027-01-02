@@ -334,11 +334,24 @@ budget and pairing behavior above is unchanged.
   must report the corresponding NPU count in `gpusPerReplica`. The existing
   GPU budget fields then count NPUs across all pools. Every pool must use
   the same key, even when different keys represent the same number of devices.
+  Remove other accelerator keys, including zero-valued placeholders.
   The planner checks DGD templates and live Pods, including injected containers.
   Prefixes, wildcards, virtual devices and shared or partitioned units are
   unsupported. Verify that the plugin allocates one whole device per unit.
   Aggregated/composite workers, Grove, multinode, DRA, GPU-free mockers and
   changing shapes are unsupported.
+- **HAMi admission.** If HAMi adds `<resource>-memory` to whole-device Pods,
+  set `managed_allocation.hami_memory_per_device` to the plugin's exact
+  `memoryAllocatable` integer. Use the value for one device, even for a
+  multi-device replica. Declare only the device count in the DGD. Each live
+  container requesting NPUs must then have the matching memory value in
+  both requests and limits. Leave the setting unset for plugins that do
+  not inject memory. Verify this value against the installed plugin before
+  enabling scaling. A smaller value could admit a partition as a whole card.
+  The planner rejects explicit MindCluster sharing labels and annotations,
+  HAMi soft-slice modes, ENPU policies and core requests.
+  When HAMi pairs Ascend910C devices in SuperPod mode, request an even
+  number of devices. Admission changes to the device count block scaling.
 - **Positive minimum.** Every pool keeps at least one replica: existing
   Planner permissions cannot prove that a zero-target Deployment released its
   GPUs.
@@ -358,8 +371,9 @@ priority or GPU-cost settings, or `no_operation`.
 ```yaml
 # Start with two ready replicas in each pool: 8 + 8 GPUs.
 managed_allocation:
-  # For a pool of Ascend 310P workers, uncomment the following setting.
-  # accelerator_resource: huawei.com/Ascend310P
+  # Example for HAMi with memoryAllocatable set to 65536 on all pools.
+  # accelerator_resource: huawei.com/Ascend910B4-1
+  # hami_memory_per_device: 65536
   poll_interval_seconds: 2
   operation_timeout_seconds: 1800
   caller_namespaces:          # pool ID -> Local Planner Dynamo namespace

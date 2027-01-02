@@ -645,6 +645,13 @@ def start_entrypoint(
         ({"accelerator_resource": "huawei.com/Ascend310P"}, "huawei.com/Ascend310P"),
         ({"accelerator_resource": "huawei.com/ascend-1980"}, "huawei.com/ascend-1980"),
         ({"accelerator_resource": "huawei.com/Ascend950DT"}, "huawei.com/Ascend950DT"),
+        (
+            {
+                "accelerator_resource": "huawei.com/Ascend910B4-1",
+                "hami_memory_per_device": 65536,
+            },
+            "huawei.com/Ascend910B4-1",
+        ),
     ],
 )
 async def test_managed_entrypoint_serves_status_while_controller_runs(
@@ -659,7 +666,10 @@ async def test_managed_entrypoint_serves_status_while_controller_runs(
     try:
         await asyncio.wait_for(runtime.registered.wait(), 2)
         gp_main.ManagedKubernetesCapacity.assert_called_once_with(
-            policy, "prod", accelerator_resource=expected_resource
+            policy,
+            "prod",
+            accelerator_resource=expected_resource,
+            hami_memory_per_device=settings.get("hami_memory_per_device"),
         )
         assert set(runtime.endpoints) == {
             f"global-infra.GlobalPlanner.{name}"
@@ -861,4 +871,22 @@ def test_managed_budget_rejects_unknown_resource(policy, resource):
             policy=policy,
             caller_namespaces={"interactive": "chat", "batch": "jobs"},
             accelerator_resource=resource,
+        )
+
+
+@pytest.mark.parametrize(
+    "resource, memory",
+    [
+        ("nvidia.com/gpu", 65536),
+        ("huawei.com/Ascend910", 0),
+        ("huawei.com/Ascend910", True),
+    ],
+)
+def test_hami_memory_requires_ascend_and_positive_integer(policy, resource, memory):
+    with pytest.raises(ValueError, match="hami_memory_per_device"):
+        ManagedAllocationConfig(
+            policy=policy,
+            caller_namespaces={"interactive": "chat", "batch": "jobs"},
+            accelerator_resource=resource,
+            hami_memory_per_device=memory,
         )

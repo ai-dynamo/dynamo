@@ -92,6 +92,7 @@ async def main(runtime: DistributedRuntime, config: GlobalPlannerConfig):
                 managed.policy,
                 k8s_namespace,
                 accelerator_resource=managed.accelerator_resource,
+                hami_memory_per_device=managed.hami_memory_per_device,
             ),
             poll_interval_seconds=managed.poll_interval_seconds,
             operation_timeout_seconds=managed.operation_timeout_seconds,
