@@ -100,6 +100,34 @@ impl std::str::FromStr for SessionAffinityMode {
     }
 }
 
+/// Per-role session affinity override for decode worker sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DecodeSessionAffinityMode {
+    /// Disable session affinity on decode worker sets so decode routes purely
+    /// by its worker-selection policy (for example `least-loaded`).
+    None,
+    /// Hard session pinning on decode worker sets.
+    Hard,
+    /// Soft session preference on decode worker sets.
+    Soft,
+}
+
+impl std::str::FromStr for DecodeSessionAffinityMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "none" => Ok(Self::None),
+            "hard" => Ok(Self::Hard),
+            "soft" => Ok(Self::Soft),
+            _ => Err(format!(
+                "invalid decode session affinity mode {value:?}; expected 'none', 'hard', or 'soft'"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum AffinityError {
     #[error("{0}")]

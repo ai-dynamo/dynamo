@@ -14,16 +14,15 @@ use std::time::Duration;
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_runtime::pipeline::RouterMode;
 
-use crate::session_affinity::SessionAffinityMode;
+use crate::session_affinity::{DecodeSessionAffinityMode, SessionAffinityMode};
 use dynamo_model_card::router_config::RouterConfig;
 use dynamo_router_protocol::worker_type::WorkerType;
 
 /// Resolve the routing settings of a serving worker set (aggregated or decode).
 ///
 /// A set that advertises a `router_config` replaces the frontend's configuration whole; it
-/// does not merge with it. Two settings stay the frontend's: its worker-selection policy
-/// overrides, which are process-local and never travel on a card, and the session-affinity
-/// mode.
+/// does not merge with it. Process-local frontend settings stay the frontend's: worker-selection
+/// policy overrides and session-affinity modes.
 pub fn serving_set_routing<'a>(
     advertised: Option<&'a RouterConfig>,
     frontend: &'a RouterConfig,
@@ -38,7 +37,32 @@ pub fn serving_set_routing<'a>(
     routing.kv_router_config.router_decode_policy =
         frontend.kv_router_config.router_decode_policy.clone();
     routing.session_affinity_mode = frontend.session_affinity_mode;
+    routing.decode_session_affinity_mode = frontend.decode_session_affinity_mode;
     Cow::Owned(routing)
+}
+
+/// Resolve the effective `(session_affinity_ttl_secs, session_affinity_mode)` for a
+/// serving worker set, or `None` when session affinity is disabled for that set.
+///
+/// When `worker_type == WorkerType::Decode`, `routing.decode_session_affinity_mode`
+/// overrides the global session affinity setting (`DecodeSessionAffinityMode::None`
+/// disables decode session affinity completely so decode worker selection such as
+/// `least-loaded` is never masked by multi-turn pinning). Prefill and aggregated
+/// worker sets are unaffected.
+pub fn serving_set_session_affinity(
+    routing: &RouterConfig,
+    worker_type: WorkerType,
+) -> Option<(u64, SessionAffinityMode)> {
+    let ttl_secs = routing.session_affinity_ttl_secs?;
+    if worker_type != WorkerType::Decode {
+        return Some((ttl_secs, routing.session_affinity_mode));
+    }
+    match routing.decode_session_affinity_mode {
+        None => Some((ttl_secs, routing.session_affinity_mode)),
+        Some(DecodeSessionAffinityMode::None) => None,
+        Some(DecodeSessionAffinityMode::Hard) => Some((ttl_secs, SessionAffinityMode::Hard)),
+        Some(DecodeSessionAffinityMode::Soft) => Some((ttl_secs, SessionAffinityMode::Soft)),
+    }
 }
 
 /// What the prefill hop inherits from the decode set it fronts.
@@ -141,14 +165,15 @@ pub fn log_serving_set_routing(
     advertised: bool,
     routing: &RouterConfig,
 ) {
+    let session_affinity = serving_set_session_affinity(routing, worker_type);
     tracing::info!(
         model_name,
         group = %group,
         ?worker_type,
         router_mode = ?routing.router_mode,
         advertised,
-        session_affinity_ttl = ?routing.session_affinity_ttl_secs.map(Duration::from_secs),
-        session_affinity_mode = ?routing.session_affinity_mode,
+        session_affinity_ttl = ?session_affinity.map(|(ttl, _)| Duration::from_secs(ttl)),
+        session_affinity_mode = ?session_affinity.map(|(_, mode)| mode),
         busy_thresholds = ?routing.load_threshold_config,
         kv_tuning = ?routing
             .router_mode
@@ -349,5 +374,67 @@ policy_classes:
             assert!(!resolved.router_track_active_blocks, "{case}");
             assert!(!resolved.router_track_output_blocks, "{case}");
         }
+    }
+
+    #[test]
+    fn decode_session_affinity_none_decouples_decode_from_prefill_hard_affinity() {
+        let mut frontend = RouterConfig {
+            router_mode: RouterMode::KV,
+            session_affinity_ttl_secs: Some(14_400),
+            session_affinity_mode: SessionAffinityMode::Hard,
+            decode_session_affinity_mode: Some(DecodeSessionAffinityMode::None),
+            ..Default::default()
+        };
+        frontend.kv_router_config.router_decode_policy = Some("least-loaded".to_string());
+
+        let worker = RouterConfig {
+            router_mode: RouterMode::KV,
+            session_affinity_ttl_secs: Some(14_400),
+            ..Default::default()
+        };
+        let effective = serving_set_routing(Some(&worker), &frontend);
+
+        assert_eq!(
+            effective.kv_router_config.router_decode_policy.as_deref(),
+            Some("least-loaded")
+        );
+        // Decode disables session affinity completely so least-loaded is never masked.
+        assert_eq!(
+            serving_set_session_affinity(&effective, WorkerType::Decode),
+            None
+        );
+        assert_eq!(
+            serving_set_session_affinity(&effective, WorkerType::Aggregated),
+            Some((14_400, SessionAffinityMode::Hard))
+        );
+        let prefill = prefill_routing(
+            None,
+            DecodeRouting {
+                router_mode: effective.router_mode,
+                kv_router_config: Some(effective.kv_router_config.clone()),
+                session_affinity_ttl: effective.session_affinity_ttl_secs.map(Duration::from_secs),
+                session_affinity_mode: effective.session_affinity_mode,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            prefill.session_affinity_ttl,
+            Some(Duration::from_secs(14_400))
+        );
+        assert_eq!(prefill.session_affinity_mode, SessionAffinityMode::Hard);
+
+        let mut soft_decode = effective.into_owned();
+        soft_decode.decode_session_affinity_mode = Some(DecodeSessionAffinityMode::Soft);
+        assert_eq!(
+            serving_set_session_affinity(&soft_decode, WorkerType::Decode),
+            Some((14_400, SessionAffinityMode::Soft))
+        );
+
+        // Hard/Soft override stays disabled when global session affinity TTL is unset.
+        soft_decode.session_affinity_ttl_secs = None;
+        assert_eq!(
+            serving_set_session_affinity(&soft_decode, WorkerType::Decode),
+            None
+        );
     }
 }

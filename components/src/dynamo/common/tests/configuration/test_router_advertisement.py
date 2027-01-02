@@ -67,10 +67,19 @@ def test_frontend_only_arguments_are_not_offered_to_workers():
     assert "--enforce-disagg" not in flags
     assert "--admission-control" not in flags
     assert "--router-session-affinity-max-entries" not in flags
+    assert "--router-decode-session-affinity-mode" not in flags
     # ... while the ones a worker set genuinely advertises are present.
     assert "--router-mode" in flags
     assert "--router-session-affinity-ttl-secs" in flags
     assert "--router-kv-events" in flags
+
+
+def test_worker_leaves_decode_affinity_flag_for_engine_parser(monkeypatch):
+    monkeypatch.setenv("DYN_ROUTER_DECODE_SESSION_AFFINITY_MODE", "hard")
+    argv = ["--router-decode-session-affinity-mode", "none"]
+    config, remainder = parse_worker_router_config(argv)
+    assert remainder == argv
+    assert config.router_kwargs()["decode_session_affinity_mode"] is None
 
 
 def test_router_arg_group_refuses_to_guess_its_caller():
