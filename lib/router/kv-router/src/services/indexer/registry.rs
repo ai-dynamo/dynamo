@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
@@ -160,6 +160,7 @@ pub struct ListenerRecord {
     pub(super) checkpoint_block_ids: AtomicBool,
     pub(super) idempotent_stores: bool,
     pub(super) block_size: u32,
+    pub(super) hash_lookahead_tokens: Option<u32>,
     indexer: Indexer,
     pub(super) watermark: Arc<AtomicU64>,
     pub(super) ingest: Arc<tokio::sync::Mutex<ListenerIngestState>>,
@@ -184,6 +185,7 @@ impl ListenerRecord {
         block_size: u32,
         indexer: Indexer,
         watermark: Arc<AtomicU64>,
+        hash_lookahead_tokens: Option<u32>,
     ) -> Self {
         Self {
             endpoint,
@@ -193,12 +195,14 @@ impl ListenerRecord {
             checkpoint_block_ids: AtomicBool::new(mm_request_cache_scope),
             idempotent_stores,
             block_size,
+            hash_lookahead_tokens,
             indexer,
             watermark,
             ingest: Arc::new(tokio::sync::Mutex::new(ListenerIngestState::new(
                 block_size,
                 engine_owned_mm_identity,
                 mm_request_cache_scope,
+                hash_lookahead_tokens,
             ))),
             runtime: Mutex::new(ListenerRuntime {
                 status: ListenerStatus::Pending,
@@ -700,6 +704,37 @@ impl WorkerRegistry {
         mm_request_cache_scope: bool,
         idempotent_stores: bool,
     ) -> Result<()> {
+        self.register_with_hash_lookahead(
+            instance_id,
+            endpoint,
+            dp_rank,
+            model_name,
+            routing_group,
+            block_size,
+            replay_endpoint,
+            engine_owned_mm_identity,
+            mm_request_cache_scope,
+            idempotent_stores,
+            None,
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub async fn register_with_hash_lookahead(
+        &self,
+        instance_id: WorkerId,
+        endpoint: String,
+        dp_rank: u32,
+        model_name: String,
+        routing_group: String,
+        block_size: u32,
+        replay_endpoint: Option<String>,
+        engine_owned_mm_identity: bool,
+        mm_request_cache_scope: bool,
+        idempotent_stores: bool,
+        hash_lookahead_tokens: Option<u32>,
+    ) -> Result<()> {
         let _worker = self.lock_worker_operation(instance_id).await;
         let key = RoutingPartitionId::new(model_name, routing_group);
         let registration = self.index.lock_lifecycle().await;
@@ -718,7 +753,12 @@ impl WorkerRegistry {
             }
         }
 
-        let indexer = self.index.claim(&registration, &key, block_size)?;
+        let indexer = self.index.claim_with_hash_lookahead(
+            &registration,
+            &key,
+            block_size,
+            hash_lookahead_tokens.unwrap_or(0),
+        )?;
         let record = Arc::new(ListenerRecord::new(
             endpoint,
             replay_endpoint,
@@ -728,6 +768,7 @@ impl WorkerRegistry {
             block_size,
             indexer,
             Arc::new(AtomicU64::new(u64::MAX)),
+            hash_lookahead_tokens,
         ));
         self.restore_listener(&key, instance_id, dp_rank, &record)
             .await?;
@@ -1098,6 +1139,16 @@ impl WorkerRegistry {
         if let Some(mut entry) = self.workers.get_mut(&instance_id) {
             entry.listeners.remove(&dp_rank);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn listener_hash_lookahead_for_test(
+        &self,
+        instance_id: WorkerId,
+        dp_rank: u32,
+    ) -> Option<u32> {
+        self.record_for_test(instance_id, dp_rank)
+            .and_then(|record| record.hash_lookahead_tokens)
     }
 
     #[cfg(test)]

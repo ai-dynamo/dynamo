@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Selection-core tests that need the ZMQ ingress, the service builder, or the flat
@@ -344,6 +344,7 @@ async fn shutdown_cancels_listeners_but_keeps_parent_alive() {
 async fn upsert_carries_engine_owned_mm_identity_to_the_listener() {
     let (core, ingress) = local_core_with_ingress(test_config(true), 1, CancellationToken::new());
     core.upsert_worker(WorkerRequest {
+        lookahead_tokens: Some(3),
         engine_owned_mm_identity: Some(true),
         mm_request_cache_scope: Some(true),
         ..worker_with_kv_events(1)
@@ -351,6 +352,15 @@ async fn upsert_carries_engine_owned_mm_identity_to_the_listener() {
     .await
     .expect("worker upsert");
 
+    let registry = ingress.listeners().expect("attached");
+    assert_eq!(registry.listener_hash_lookahead_for_test(1, 0), Some(3));
+    assert_eq!(
+        registry
+            .get_indexer(&default_key())
+            .unwrap()
+            .hash_lookahead_tokens,
+        Some(3)
+    );
     let listed = serde_json::to_value(ingress.listeners().expect("attached").list()).unwrap();
     assert_eq!(
         listed[0]["listeners"]["0"]["engine_owned_mm_identity"],
@@ -395,6 +405,39 @@ async fn upsert_and_patch_carry_idempotent_stores_to_the_listener() {
         .expect("worker patch");
     core.patch_worker(1, patch).await.expect("patch worker");
     assert_eq!(listener()["idempotent_stores"], false);
+    core.shutdown();
+}
+
+#[tokio::test]
+async fn explicit_zero_lookahead_patch_preserves_listener_and_cached_blocks() {
+    let (core, ingress) = local_core_with_ingress(test_config(true), 1, CancellationToken::new());
+    core.upsert_worker(worker_with_kv_events(1)).await.unwrap();
+    let registry = ingress.listeners().expect("attached");
+    let before = registry.record_for_test(1, 0).unwrap();
+    let indexer = registry
+        .get_indexer(&default_key())
+        .unwrap()
+        .indexer
+        .clone();
+    indexer
+        .apply_event_routed(store_event(1, 0, 1, &[], &[11], StorageTier::Device))
+        .await
+        .unwrap();
+    indexer.dump_events().await.unwrap();
+    core.patch_worker(
+        1,
+        serde_json::from_value(serde_json::json!({
+            "lookahead_tokens": 0,
+        }))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(Arc::ptr_eq(
+        &before,
+        &registry.record_for_test(1, 0).unwrap()
+    ));
+    assert!(!indexer.dump_events().await.unwrap().is_empty());
     core.shutdown();
 }
 

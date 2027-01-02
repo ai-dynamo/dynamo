@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -341,6 +341,7 @@ struct PrefillBinding {
     /// `PrefillRouter` because it is unknowable until a target is discovered,
     /// and changes when the binding is rebuilt.
     prefill_router_mode: RouterMode,
+    hash_geometry: (usize, u32),
     encoder_result_requires_prefill: bool,
     /// The request classifier is installed on this binding's router, so the prefill hop
     /// classifies, queues and gates each request. Fixed when the binding is built.
@@ -561,6 +562,12 @@ impl
                         .decode_routing_host
                         .get()
                         .expect("conditional plan requires a decode RoutingHost");
+                    if let Some(router) = decode_host.kv_router_if_enabled() {
+                        Self::record_request_trace_hash_geometry(
+                            &conditional_request,
+                            (router.block_size() as usize, router.lookahead_tokens()),
+                        );
+                    }
                     let tracker = conditional_request.tracker.clone();
                     let encoder_binding = decision.encoder_binding;
                     let response_stream = decode_host
@@ -669,6 +676,28 @@ impl PrefillRouter {
             ))
             .build()
             .into())
+    }
+
+    pub fn request_trace_hash_geometry(&self, fallback: (usize, u32)) -> Option<(usize, u32)> {
+        match self.activation_snapshot() {
+            ActivationSnapshot::Untargeted => Some(fallback),
+            ActivationSnapshot::Pending => None,
+            ActivationSnapshot::Active(binding) => Some(binding.hash_geometry),
+        }
+    }
+
+    fn record_request_trace_hash_geometry(
+        context: &Context<impl Send + Sync + 'static>,
+        geometry: (usize, u32),
+    ) {
+        use dynamo_telemetry::request_trace::{
+            REQUEST_TRACE_HASH_GEOMETRY_CONTEXT_KEY, RequestTraceHashGeometry,
+        };
+        if let Ok(Some(handle)) = context
+            .get_optional::<RequestTraceHashGeometry>(REQUEST_TRACE_HASH_GEOMETRY_CONTEXT_KEY)
+        {
+            handle.set(geometry);
+        }
     }
 
     pub fn conditional_disagg_enabled(&self) -> bool {
@@ -996,6 +1025,14 @@ impl PrefillRouter {
         next: ServerStreamingEngine<PreprocessedRequest, Annotated<LLMEngineOutput>>,
         request: SingleIn<PreprocessedRequest>,
     ) -> Result<ManyOut<Annotated<LLMEngineOutput>>> {
+        use dynamo_telemetry::request_trace::{
+            REQUEST_TRACE_HASH_GEOMETRY_CONTEXT_KEY, RequestTraceHashGeometry,
+        };
+        if let Ok(Some(geometry)) = request
+            .get_optional::<RequestTraceHashGeometry>(REQUEST_TRACE_HASH_GEOMETRY_CONTEXT_KEY)
+        {
+            geometry.reset();
+        }
         let Some(mut lifecycle) = self.take_parked_lifecycle(&request) else {
             return next.generate(request).await;
         };
@@ -1063,6 +1100,8 @@ impl PrefillRouter {
                  Expected prefill_worker_id to be set via x-dynamo-prefill-instance-id header by external router (e.g., EPP)."
             );
         }
+
+        Self::record_request_trace_hash_geometry(&context, binding.hash_geometry);
 
         // Only a binding whose router has the classifier classifies the request, so only
         // such a binding starts a lifecycle for it and reports its prefill worker. A
@@ -1655,6 +1694,7 @@ mod tests {
         let binding = epd::local_prefill_binding("phase-succession").await;
         *router.target.lock() = Some(binding.target_id.clone());
         router.set_test_binding(Some(binding));
+        assert_eq!(router.request_trace_hash_geometry((64, 3)), Some((16, 0)));
         // Park the request after the lifecycle gate and bypass decision, before
         // the binding is loaded for the Prefill hop.
         tokio::time::pause();
@@ -2153,10 +2193,17 @@ mod tests {
             } else {
                 Vec::new()
             };
+            let mut request = SingleIn::new(request);
+            let geometry = dynamo_telemetry::request_trace::RequestTraceHashGeometry::new((64, 3));
+            request.insert(
+                dynamo_telemetry::request_trace::REQUEST_TRACE_HASH_GEOMETRY_CONTEXT_KEY,
+                geometry.clone(),
+            );
             let mut stream = router
-                .generate(SingleIn::new(request), downstream.clone())
+                .generate(request, downstream.clone())
                 .await
                 .expect("conditional disagg should bypass to the decode host");
+            assert_eq!(geometry.get(), (16, 0));
             let first = stream.next().await.expect("first frame");
             if opted_in {
                 assert_eq!(

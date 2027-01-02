@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 #[cfg(any(feature = "http", feature = "peer-recovery"))]
@@ -22,6 +22,8 @@ pub(super) struct ListenerSnapshot {
     pub(super) dp_rank: u32,
     endpoint: String,
     block_size: u32,
+    #[serde(default)]
+    hash_lookahead_tokens: Option<u32>,
     engine_owned_mm_identity: bool,
     #[serde(default)]
     mm_request_cache_scope: bool,
@@ -49,6 +51,7 @@ impl ListenerCheckpoint {
             dp_rank: self.dp_rank,
             endpoint: self.record.endpoint.clone(),
             block_size: self.record.block_size,
+            hash_lookahead_tokens: self.record.hash_lookahead_tokens,
             engine_owned_mm_identity: self.record.engine_owned_mm_identity,
             mm_request_cache_scope: self.record.mm_request_cache_scope,
             idempotent_stores: self.record.idempotent_stores,
@@ -61,9 +64,12 @@ impl ListenerCheckpoint {
 
 impl ListenerSnapshot {
     #[cfg(feature = "peer-recovery")]
-    pub(super) fn validate(&self, block_size: u32) -> Result<()> {
+    pub(super) fn validate(&self, block_size: u32, hash_lookahead_tokens: u32) -> Result<()> {
         if self.block_size != block_size {
             anyhow::bail!("listener snapshot block size does not match its partition");
+        }
+        if self.hash_lookahead_tokens.unwrap_or(0) != hash_lookahead_tokens {
+            anyhow::bail!("listener snapshot hash lookahead does not match its partition");
         }
         self.decode().map(drop)
     }
@@ -76,7 +82,8 @@ impl ListenerSnapshot {
                 self.engine_owned_mm_identity,
                 self.mm_request_cache_scope,
             )
-            .map_err(anyhow::Error::msg)?,
+            .map_err(anyhow::Error::msg)?
+            .with_hash_lookahead_tokens(self.hash_lookahead_tokens),
             dedup: rmp_serde::from_slice(&self.dedup)
                 .context("invalid peer listener dedup state")?,
         })
@@ -85,6 +92,7 @@ impl ListenerSnapshot {
     fn matches(&self, record: &ListenerRecord) -> bool {
         self.endpoint == record.endpoint
             && self.block_size == record.block_size
+            && self.hash_lookahead_tokens.unwrap_or(0) == record.hash_lookahead_tokens.unwrap_or(0)
             && self.engine_owned_mm_identity == record.engine_owned_mm_identity
             && self.mm_request_cache_scope == record.mm_request_cache_scope
             && self.idempotent_stores == record.idempotent_stores
@@ -130,7 +138,10 @@ impl WorkerRegistry {
             .as_ref()
             .filter(|snapshot| snapshot.matches(record))
         {
-            let state = snapshot.decode()?;
+            let mut state = snapshot.decode()?;
+            state.normalizer = state
+                .normalizer
+                .with_hash_lookahead_tokens(record.hash_lookahead_tokens);
             let routing_ids = state.normalizer.uses_routing_block_ids();
             record
                 .checkpoint_block_ids
@@ -272,7 +283,7 @@ impl WorkerRegistry {
             }
         }
         let mut captures = tokio::task::JoinSet::new();
-        for (key, indexer, block_size) in self.index.all_indexers_with_block_size() {
+        for (key, indexer, block_size, lookahead) in self.index.all_indexers_with_geometry() {
             let sources = records.remove(&key).unwrap_or_default();
             captures.spawn(async move {
                 let mut guards = Vec::with_capacity(sources.len());
@@ -282,7 +293,8 @@ impl WorkerRegistry {
                 }
                 // The dump drains this partition's admissions while each listener
                 // is between batches. Other partitions can continue ingesting.
-                let partition = super::server::capture_partition(&indexer, block_size).await;
+                let partition =
+                    super::server::capture_partition(&indexer, block_size, lookahead).await;
                 let checkpoints: Vec<_> = guards
                     .into_iter()
                     .map(|(worker_id, dp_rank, record, guard)| ListenerCheckpoint {
@@ -323,5 +335,152 @@ impl WorkerRegistry {
             }
         }
         Ok(serde_json::Value::Object(dump))
+    }
+}
+
+#[cfg(all(test, feature = "http"))]
+mod tests {
+    use super::*;
+    use dynamo_kv_events::zmq_wire::{RawKvEvent, ZmqEventFilterReason};
+
+    #[tokio::test]
+    async fn live_and_restored_listeners_filter_the_registered_lookahead() {
+        let worker = WorkerWithDpRank::new(7, 0);
+        let plain = || -> RawKvEvent {
+            serde_json::from_value(serde_json::json!({
+                "type": "BlockStored", "block_hashes": [11], "parent_block_hash": null,
+                "token_ids": [10, 11], "block_size": 2,
+            }))
+            .unwrap()
+        };
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let registry = WorkerRegistry::new_with_cancel_token(1, cancel.clone());
+        registry
+            .register_with_hash_lookahead(
+                7,
+                "tcp://127.0.0.1:5557".into(),
+                0,
+                "model".into(),
+                "default".into(),
+                2,
+                None,
+                false,
+                false,
+                false,
+                Some(1),
+            )
+            .await
+            .unwrap();
+        let record = registry.record_for_test(7, 0).unwrap();
+        assert_eq!(
+            record
+                .ingest
+                .lock()
+                .await
+                .normalizer
+                .preprocess_with_reason(plain(), worker)
+                .err(),
+            Some(ZmqEventFilterReason::LookaheadMismatch)
+        );
+        let snapshot = ListenerCheckpoint {
+            worker_id: 7,
+            dp_rank: 0,
+            record: record.clone(),
+            watermark: 42,
+            state: ListenerIngestState::new(2, false, false, Some(1)),
+        }
+        .encode()
+        .unwrap();
+        let bytes = rmp_serde::to_vec_named(&snapshot).unwrap();
+        let restored: ListenerSnapshot = rmp_serde::from_slice(&bytes).unwrap();
+        let key = RoutingPartitionId::new("model", "default");
+        registry
+            .recovered
+            .lock()
+            .insert((key.clone(), worker), Arc::new(restored));
+        registry
+            .restore_listener(&key, 7, 0, &record)
+            .await
+            .unwrap();
+        assert_eq!(record.watermark.load(Ordering::Acquire), 42);
+        assert_eq!(
+            record
+                .ingest
+                .lock()
+                .await
+                .normalizer
+                .preprocess_with_reason(plain(), worker)
+                .err(),
+            Some(ZmqEventFilterReason::LookaheadMismatch)
+        );
+        cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn legacy_zero_lookahead_checkpoint_keeps_the_cursor_and_validates_events() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let registry = WorkerRegistry::new_with_cancel_token(1, cancel.clone());
+        registry
+            .register_with_hash_lookahead(
+                7,
+                "tcp://127.0.0.1:5557".into(),
+                0,
+                "model".into(),
+                "default".into(),
+                2,
+                None,
+                false,
+                false,
+                false,
+                Some(0),
+            )
+            .await
+            .unwrap();
+        let record = registry.record_for_test(7, 0).unwrap();
+        let snapshot = ListenerCheckpoint {
+            worker_id: 7,
+            dp_rank: 0,
+            record: record.clone(),
+            watermark: 42,
+            state: ListenerIngestState::new(2, false, false, None),
+        }
+        .encode()
+        .unwrap();
+        let mut legacy = serde_json::to_value(&snapshot).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("hash_lookahead_tokens");
+        let legacy: ListenerSnapshot = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.matches(&record));
+        let mut mismatch = legacy.clone();
+        mismatch.hash_lookahead_tokens = Some(1);
+        assert!(!mismatch.matches(&record));
+        let key = RoutingPartitionId::new("model", "default");
+        registry
+            .recovered
+            .lock()
+            .insert((key.clone(), WorkerWithDpRank::new(7, 0)), Arc::new(legacy));
+        registry
+            .restore_listener(&key, 7, 0, &record)
+            .await
+            .unwrap();
+        assert_eq!(record.watermark.load(Ordering::Acquire), 42);
+        let wide = serde_json::from_value(serde_json::json!({
+            "type": "BlockStored", "block_hashes": [11], "parent_block_hash": null,
+            "token_ids": [10, 11], "block_size": 2, "lookahead_token_ids": [[12]],
+        }))
+        .unwrap();
+        assert_eq!(
+            record
+                .ingest
+                .lock()
+                .await
+                .normalizer
+                .preprocess_with_reason(wide, WorkerWithDpRank::new(7, 0),)
+                .err(),
+            Some(ZmqEventFilterReason::LookaheadMismatch),
+        );
+        cancel.cancel();
     }
 }

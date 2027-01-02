@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Node-local telemetry without model registration or inference ingress.
@@ -177,7 +177,7 @@ pub(crate) async fn relay(
                     mm_request_cache_scope: false,
                     idempotent_stores,
                     recurrent_groups: None,
-                    hash_lookahead_tokens: None,
+                    hash_lookahead_tokens: Some(leader_config.hash_lookahead_tokens()),
                     recovery: None,
                 }),
                 leader_config.enable_local_indexer,
@@ -257,7 +257,8 @@ async fn monitor_leader(
                 && current.enable_local_indexer == original.enable_local_indexer
                 && current.kv_state_endpoint == original.kv_state_endpoint
                 && current.data_parallel_size == original.data_parallel_size
-                && current.data_parallel_start_rank == original.data_parallel_start_rank,
+                && current.data_parallel_start_rank == original.data_parallel_start_rank
+                && current.hash_lookahead_tokens() == original.hash_lookahead_tokens(),
             "Engine leader changed; restart engine and sidecars together"
         );
         configs.changed().await.context("Leader discovery closed")?;

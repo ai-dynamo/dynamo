@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
@@ -103,6 +103,8 @@ struct AttachmentDescriptorInput {
     #[serde(default)]
     image_token_id: Option<u32>,
     #[serde(default)]
+    hash_lookahead_tokens: Option<u32>,
+    #[serde(default)]
     video_token_id: Option<u32>,
     #[serde(default)]
     engine_owned_mm_identity: bool,
@@ -146,6 +148,7 @@ impl KvStateAttachmentOwner {
                     raw_zmq_endpoint: input.raw_zmq_endpoint,
                     raw_topic: input.raw_topic,
                     image_token_id: input.image_token_id,
+                    hash_lookahead_tokens: input.hash_lookahead_tokens,
                     video_token_id: input.video_token_id,
                     engine_owned_mm_identity: input.engine_owned_mm_identity,
                     mm_request_cache_scope: input.mm_request_cache_scope,

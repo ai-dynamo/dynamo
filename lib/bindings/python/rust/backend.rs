@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! PyO3 bridge for `dynamo_backend_common::Worker`.
@@ -236,6 +236,7 @@ impl LlmRegistration {
         bootstrap_port = None,
         enable_eagle = false,
         max_gpu_lora_count = None,
+        hash_lookahead_tokens = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -250,6 +251,7 @@ impl LlmRegistration {
         bootstrap_port: Option<u16>,
         enable_eagle: bool,
         max_gpu_lora_count: Option<u32>,
+        hash_lookahead_tokens: Option<u32>,
     ) -> Self {
         Self {
             inner: RsLlmRegistration {
@@ -261,7 +263,7 @@ impl LlmRegistration {
                 max_gpu_lora_count,
                 data_parallel_size,
                 data_parallel_start_rank,
-                enable_eagle,
+                hash_lookahead_tokens: hash_lookahead_tokens.unwrap_or(u32::from(enable_eagle)),
                 bootstrap_host,
                 bootstrap_port,
             },
@@ -309,9 +311,14 @@ impl LlmRegistration {
         self.inner.bootstrap_port
     }
 
+    /// The older spelling of `hash_lookahead_tokens == 1`.
     #[getter]
     fn enable_eagle(&self) -> bool {
-        self.inner.enable_eagle
+        self.inner.hash_lookahead_tokens == 1
+    }
+    #[getter]
+    fn hash_lookahead_tokens(&self) -> u32 {
+        self.inner.hash_lookahead_tokens
     }
 }
 
@@ -908,7 +915,10 @@ impl PyEngineCore {
                     max_gpu_lora_count: opt_attr::<u32>(&v, "max_gpu_lora_count")?,
                     data_parallel_size: opt_attr::<u32>(&v, "data_parallel_size")?,
                     data_parallel_start_rank: opt_attr::<u32>(&v, "data_parallel_start_rank")?,
-                    enable_eagle: opt_attr::<bool>(&v, "enable_eagle")?.unwrap_or(false),
+                    hash_lookahead_tokens: match opt_attr::<u32>(&v, "hash_lookahead_tokens")? {
+                        Some(tokens) => tokens,
+                        None => u32::from(opt_attr::<bool>(&v, "enable_eagle")?.unwrap_or(false)),
+                    },
                     bootstrap_host: opt_attr::<String>(&v, "bootstrap_host")?,
                     bootstrap_port: opt_attr::<u16>(&v, "bootstrap_port")?,
                 }),

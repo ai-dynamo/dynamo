@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Standalone multi-slot host for persistent KV state agents.
@@ -756,6 +756,7 @@ async fn reconcile_owner(
                 endpoint: intent.raw_zmq_endpoint.clone(),
                 topic: intent.raw_topic.clone(),
                 image_token_id: intent.image_token_id,
+                hash_lookahead_tokens: intent.hash_lookahead_tokens,
                 video_token_id: intent.video_token_id,
                 engine_owned_mm_identity: intent.engine_owned_mm_identity,
                 mm_request_cache_scope: intent.mm_request_cache_scope,
@@ -1129,6 +1130,7 @@ mod tests {
             raw_zmq_endpoint: format!("tcp://127.0.0.1:{}", 20_000 + worker.dp_rank),
             raw_topic: "kv-events-residency-v1".to_string(),
             image_token_id: None,
+            hash_lookahead_tokens: None,
             video_token_id: None,
             engine_owned_mm_identity: false,
             mm_request_cache_scope: false,

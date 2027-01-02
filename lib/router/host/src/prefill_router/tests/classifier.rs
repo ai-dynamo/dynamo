@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
@@ -516,6 +516,7 @@ impl DisaggFixture {
             endpoint_id: prefill_ep.id(),
             router: prefill_host,
             prefill_router_mode: prefill_mode,
+            hash_geometry: (16, 0),
             encoder_result_requires_prefill: false,
             owns_request_classifier,
         })));

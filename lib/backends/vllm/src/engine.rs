@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use tonic_v14 as tonic;
@@ -53,6 +53,9 @@ pub struct VllmEngine {
     /// vLLM's reasoning parser decides when Dynamo's tool grammars apply, so
     /// they exclude the reasoning phase; set by `from_discovered`.
     engine_gates_reasoning: bool,
+    hash_lookahead_tokens: Option<u32>,
+    /// Gates the missing-lookahead warning on the worker’s effective routing setting.
+    kv_routing: bool,
 }
 
 fn cancelled(state: &ResponseState) -> LLMEngineOutput {
@@ -74,6 +77,9 @@ pub struct VllmEngineOptions {
     /// metadata. It includes tensor, pipeline, prefill-context, and data
     /// parallelism.
     pub rl_world_size: Option<NonZeroU32>,
+    /// KV hash lookahead to register when vLLM does not report one in gRPC
+    /// metadata. A value vLLM reports wins.
+    pub hash_lookahead_tokens: Option<u32>,
     /// An explicit structural-tag setting. When unset, structural tags are on
     /// for vLLM versions that compile them.
     pub structural_tag: Option<StructuralTagFlag>,
@@ -96,6 +102,7 @@ impl VllmEngineOptions {
             transport: GrpcTransportConfig::default(),
             http_endpoint: None,
             rl_world_size: None,
+            hash_lookahead_tokens: None,
             structural_tag: None,
             worker: WorkerConfig::default(),
         }
@@ -148,6 +155,8 @@ impl VllmEngine {
             lost_reason: Arc::default(),
             readiness: std::sync::OnceLock::new(),
             engine_gates_reasoning: false,
+            hash_lookahead_tokens: None,
+            kv_routing: false,
         }
     }
 
@@ -175,6 +184,7 @@ impl VllmEngine {
             transport,
             http_endpoint: _,
             rl_world_size,
+            hash_lookahead_tokens,
             structural_tag,
             worker,
         } = options;
@@ -231,6 +241,7 @@ impl VllmEngine {
         let mut engine = Self::new(endpoint, model.clone(), mode, transport);
         engine.engine_gates_reasoning =
             model.reports_proto_0_6() && model.reasoning_parser().is_some();
+        engine.hash_lookahead_tokens = hash_lookahead_tokens;
         // TODO: Remove this version check and default to `true` once the sidecar drops vLLM < 0.33.
         let structural_tag =
             resolve_structural_tag(structural_tag.as_ref(), model.compiles_structural_tags());
@@ -246,6 +257,7 @@ impl VllmEngine {
             rl_metadata,
             ..worker
         };
+        engine.kv_routing = config.enable_kv_routing;
         Ok((engine, config))
     }
 
@@ -780,7 +792,8 @@ impl LLMEngine for VllmEngine {
         let (model, server) = client.discover(startup_deadline).await?;
         let observed = DiscoveredModel::from_proto(model, server)?;
         self.model.ensure_startup_compatible(&observed)?;
-        let mut engine_config = observed.engine_config(!self.mode.is_encode())?;
+        let hash_lookahead = observed.hash_lookahead(self.hash_lookahead_tokens, self.kv_routing);
+        let mut engine_config = observed.engine_config(!self.mode.is_encode(), hash_lookahead)?;
         if self.engine_gates_reasoning {
             // vLLM applies the tool grammar after reasoning ends, so the
             // frontend must not include a second reasoning phase in it.
@@ -1626,12 +1639,13 @@ mod tests {
                 let mut info = model_info();
                 info.supports_multimodal = true;
                 let model = DiscoveredModel::from_proto(info, server_info()).unwrap();
-                let (_, config) = VllmEngine::from_discovered(options, model).unwrap();
+                let (engine, config) = VllmEngine::from_discovered(options, model).unwrap();
                 assert_eq!(
                     config.enable_kv_routing,
                     enabled && mode != "encode",
                     "{mode}, caller set {enabled}"
                 );
+                assert_eq!(engine.kv_routing, config.enable_kv_routing, "{mode}");
             }
         }
     }

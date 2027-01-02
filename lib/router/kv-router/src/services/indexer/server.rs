@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
@@ -94,6 +94,7 @@ struct RegisterRequest {
     _tenant_id: String,
     block_size: u32,
     dp_rank: Option<u32>,
+    hash_lookahead_tokens: Option<u32>,
     replay_endpoint: Option<String>,
     /// The source derives multimodal pad values from engine identities (SGLang
     /// after sgl-project/sglang#43043): exclude every event token at or above
@@ -185,7 +186,7 @@ async fn register(
 
     let resp = match state
         .registry
-        .register(
+        .register_with_hash_lookahead(
             req.instance_id,
             req.endpoint,
             req.dp_rank.unwrap_or(0),
@@ -196,6 +197,7 @@ async fn register(
             req.engine_owned_mm_identity,
             req.mm_request_cache_scope,
             req.idempotent_stores,
+            req.hash_lookahead_tokens,
         )
         .await
     {
@@ -353,15 +355,16 @@ async fn query(State(state): State<Arc<AppState>>, Json(req): Json<QueryRequest>
         return resp;
     };
     let block_size = ie.block_size;
+    let hash_lookahead_tokens = ie.hash_lookahead_tokens.unwrap_or(0);
     let indexer = ie.indexer.clone();
     drop(ie);
-
     let block_hashes = compute_block_hash_for_seq(
         &req.token_ids,
         block_size,
         BlockHashOptions {
             lora_name: req.lora_name.as_deref(),
             cache_namespace: req.cache_salt.as_deref(),
+            lookahead_tokens: Some(hash_lookahead_tokens),
             ..Default::default()
         },
     );
@@ -520,6 +523,7 @@ async fn dump_events(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 pub(crate) enum PartitionDump {
     Events {
         block_size: u32,
+        hash_lookahead_tokens: u32,
         events: Vec<dynamo_kv_events::event::RouterEvent>,
     },
     Error {
@@ -527,9 +531,17 @@ pub(crate) enum PartitionDump {
     },
 }
 
-pub(crate) async fn capture_partition(indexer: &Indexer, block_size: u32) -> PartitionDump {
+pub(crate) async fn capture_partition(
+    indexer: &Indexer,
+    block_size: u32,
+    hash_lookahead_tokens: u32,
+) -> PartitionDump {
     match indexer.dump_events().await {
-        Ok(events) => PartitionDump::Events { block_size, events },
+        Ok(events) => PartitionDump::Events {
+            block_size,
+            hash_lookahead_tokens,
+            events,
+        },
         Err(error) => PartitionDump::Error {
             error: error.to_string(),
         },
@@ -538,9 +550,12 @@ pub(crate) async fn capture_partition(indexer: &Indexer, block_size: u32) -> Par
 
 pub(crate) async fn dump_registry(registry: &IndexRegistry) -> serde_json::Value {
     let mut handles = Vec::new();
-    for (key, indexer, block_size) in registry.all_indexers_with_block_size() {
+    for (key, indexer, block_size, lookahead) in registry.all_indexers_with_geometry() {
         handles.push(tokio::spawn(async move {
-            (key, capture_partition(&indexer, block_size).await)
+            (
+                key,
+                capture_partition(&indexer, block_size, lookahead).await,
+            )
         }));
     }
     let mut result = HashMap::new();
@@ -920,6 +935,78 @@ mod tests {
             .unwrap();
         let empty: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
         assert!(empty.is_empty());
+    }
+
+    #[cfg(feature = "peer-recovery")]
+    #[tokio::test]
+    async fn recovered_partition_queries_keep_the_hash_lookahead_without_listeners() {
+        use dynamo_kv_events::residency::StorageTier;
+        use dynamo_kv_indexer::testing::store_event;
+
+        let key = RoutingPartitionId::new("model", "default");
+        let peer = WorkerRegistry::new(1);
+        peer.get_or_create_indexer(key.clone(), 4);
+        let lifecycle = peer.index().lock_lifecycle().await;
+        let indexer = peer
+            .index()
+            .claim_with_hash_lookahead(&lifecycle, &key, 4, 3)
+            .unwrap();
+        drop(lifecycle);
+        let tokens = (1..=13).collect::<Vec<u32>>();
+        let hashes = compute_block_hash_for_seq(
+            &tokens,
+            4,
+            BlockHashOptions {
+                lookahead_tokens: Some(3),
+                ..Default::default()
+            },
+        )
+        .iter()
+        .map(|hash| hash.0)
+        .collect::<Vec<_>>();
+        indexer
+            .apply_event_routed(store_event(7, 0, 1, &[], &hashes, StorageTier::Device))
+            .await
+            .unwrap();
+        let dump = peer.dump_with_normalization().await.unwrap();
+        assert_eq!(dump["model:default"]["hash_lookahead_tokens"], 3);
+        let registry = Arc::new(WorkerRegistry::new(1));
+        super::super::recovery::apply_dump_json(dump, &registry)
+            .await
+            .unwrap();
+        assert!(registry.list_filtered(None, None).is_empty());
+        registry.signal_ready();
+        let app = create_router(Arc::new(AppState {
+            registry: registry.clone(),
+            access_log_sink: None,
+            #[cfg(feature = "metrics")]
+            prom_registry: prometheus::Registry::new(),
+        }));
+        let body = serde_json::json!({"token_ids": tokens, "model_name": "model"});
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/query")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["scores"]["7"]["0"], (hashes.len() * 4) as u64);
+        let lifecycle = registry.index().lock_lifecycle().await;
+        assert!(
+            registry
+                .index()
+                .claim_with_hash_lookahead(&lifecycle, &key, 4, 0)
+                .is_err()
+        );
     }
 
     #[tokio::test]

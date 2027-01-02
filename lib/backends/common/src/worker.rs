@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! `Worker` — runtime lifecycle driver for an [`LLMEngine`].
@@ -1008,6 +1008,10 @@ impl Worker {
             .llm
             .as_ref()
             .and_then(|l| l.kv_cache_block_size);
+        let hash_lookahead_tokens = engine_config
+            .llm
+            .as_ref()
+            .map_or(0, |l| l.hash_lookahead_tokens);
         tracing::debug!(
             kv_sources = kv_sources.len(),
             snapshot_dp_ranks = bindings.dp_ranks.len(),
@@ -1034,6 +1038,7 @@ impl Worker {
             bindings.dp_ranks,
             bindings.on_publisher_ready,
             kv_cache_block_size,
+            hash_lookahead_tokens,
             enable_local_indexer,
             first_token_source,
         )
@@ -2790,7 +2795,6 @@ pub(crate) async fn build_local_model(
         max_gpu_lora_count: llm.max_gpu_lora_count,
         data_parallel_size: llm.data_parallel_size.unwrap_or(1),
         data_parallel_start_rank: llm.data_parallel_start_rank.unwrap_or(0),
-        enable_eagle: llm.enable_eagle,
         tool_call_parser: config.tool_call_parser.clone(),
         reasoning_parser: config.reasoning_parser.clone(),
         exclude_tools_when_tool_choice_none: config.exclude_tools_when_tool_choice_none,
@@ -2801,6 +2805,7 @@ pub(crate) async fn build_local_model(
         runtime_data,
         ..ModelRuntimeConfig::default()
     };
+    rt_cfg.set_hash_lookahead_tokens(llm.hash_lookahead_tokens);
 
     crate::topology::apply_topology_config(&mut rt_cfg).await?;
 
@@ -3193,7 +3198,6 @@ mod tests {
                 max_num_seqs: Some(16),
                 max_num_batched_tokens: Some(8192),
                 max_gpu_lora_count: Some(8),
-                enable_eagle: true,
                 ..Default::default()
             }),
             ..EngineConfig::default()
@@ -3209,7 +3213,6 @@ mod tests {
         assert_eq!(runtime_config.max_num_seqs, Some(16));
         assert_eq!(runtime_config.max_num_batched_tokens, Some(8192));
         assert_eq!(runtime_config.max_gpu_lora_count, Some(8));
-        assert!(runtime_config.enable_eagle);
         assert_eq!(runtime_config.tool_call_parser.as_deref(), Some("kimi_k2"));
         assert_eq!(runtime_config.reasoning_parser.as_deref(), Some("kimi_k25"));
         assert_eq!(
@@ -3239,6 +3242,38 @@ mod tests {
                 .and_then(|value| value.as_str()),
             Some("group-a")
         );
+    }
+
+    #[tokio::test]
+    async fn build_local_model_publishes_registered_hash_lookahead() {
+        for (registered, enable_eagle, kv_hash_lookahead_tokens) in
+            [(0, false, None), (1, true, None), (3, false, Some(3))]
+        {
+            let engine_config = EngineConfig {
+                model: "test-model".to_string(),
+                llm: Some(crate::engine::LlmRegistration {
+                    hash_lookahead_tokens: registered,
+                    ..Default::default()
+                }),
+                ..EngineConfig::default()
+            };
+            let local_model = temp_env::async_with_vars(
+                [("DYN_TOPOLOGY_ENABLED", Some("false"))],
+                build_local_model(&WorkerConfig::default(), &engine_config, false, None),
+            )
+            .await
+            .unwrap();
+            let runtime_config = local_model.runtime_config();
+            assert_eq!(
+                runtime_config.enable_eagle, enable_eagle,
+                "L = {registered}"
+            );
+            assert_eq!(
+                runtime_config.kv_hash_lookahead_tokens, kv_hash_lookahead_tokens,
+                "L = {registered}"
+            );
+            assert_eq!(runtime_config.hash_lookahead_tokens(), registered);
+        }
     }
 
     #[tokio::test]

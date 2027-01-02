@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
@@ -83,10 +83,16 @@ def fixture():
 
 
 @pytest.mark.parametrize(
-    "wide_pad_values, request_scope", [(False, False), (True, False), (True, True)]
+    "wide_pad_values, request_scope, speculative_algorithm, hash_lookahead",
+    [
+        (False, False, None, 0),
+        (True, False, None, 0),
+        (True, True, None, 0),
+        (False, False, "EAGLE", 1),
+    ],
 )
 def test_descriptors_use_only_reported_sources(
-    monkeypatch, wide_pad_values, request_scope
+    monkeypatch, wide_pad_values, request_scope, speculative_algorithm, hash_lookahead
 ):
     monkeypatch.setattr(
         _compat, "sglang_has_wide_mm_pad_values", lambda: wide_pad_values
@@ -98,6 +104,7 @@ def test_descriptors_use_only_reported_sources(
         _compat, "BlockStored", SimpleNamespace(__struct_fields__=fields)
     )
     config.server_args.kv_events_config = '{"format": "dynamo"}'
+    config.server_args.speculative_algorithm = speculative_algorithm
     engine.async_generate = lambda mm_routing_labels=None: None
     engine.tokenizer_manager = SimpleNamespace(
         mm_processor=object() if request_scope else None
@@ -112,6 +119,7 @@ def test_descriptors_use_only_reported_sources(
     assert result["kv_state_endpoint"] == "ns/backend/generate"
     assert result["engine_owned_mm_identity"] is wide_pad_values
     assert result["mm_request_cache_scope"] is request_scope
+    assert result["hash_lookahead_tokens"] == hash_lookahead
     source["capabilities"] = ["router_hint"]
     assert state_agent_descriptors(engine, config) == []
 

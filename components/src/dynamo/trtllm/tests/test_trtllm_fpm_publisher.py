@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """
 Unit tests for the TRT-LLM adapter's ForwardPassMetrics wiring.
@@ -397,6 +397,7 @@ def test_streaming_kv_events_create_direct_subscribers_without_engine_polling(
     pub.initialize()
 
     calls = module.KvEventPublisher.call_args_list
+    assert [call.kwargs["hash_lookahead_tokens"] for call in calls] == [0, 0]
     assert [call.kwargs["zmq_endpoint"] for call in calls] == [
         "tcp://worker01:5557",
         "tcp://worker02:5558",

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{HashMap, HashSet};
@@ -17,6 +17,8 @@ use dynamo_router_protocol::worker::WorkerWithDpRank;
 #[derive(Deserialize)]
 struct DumpEntry {
     block_size: u32,
+    #[serde(default)]
+    hash_lookahead_tokens: u32,
     events: Vec<RouterEvent>,
     #[serde(default)]
     normalization_state: Vec<ListenerSnapshot>,
@@ -119,7 +121,7 @@ async fn apply_dump_inner(
         for entry in dump.values() {
             let mut seen = std::collections::HashSet::new();
             for snapshot in &entry.normalization_state {
-                snapshot.validate(entry.block_size)?;
+                snapshot.validate(entry.block_size, entry.hash_lookahead_tokens)?;
                 if !seen.insert((snapshot.worker_id, snapshot.dp_rank)) {
                     anyhow::bail!("peer returned duplicate listener snapshots");
                 }
@@ -156,10 +158,10 @@ async fn apply_dump_inner(
     before_claim();
     let partitions: Vec<_> = dump
         .iter()
-        .map(|(key, entry)| (key.clone(), entry.block_size))
+        .map(|(key, entry)| (key.clone(), entry.block_size, entry.hash_lookahead_tokens))
         .collect();
     let indexers = registry
-        .claim_all(&registration, &partitions)
+        .claim_all_with_hash_lookahead(&registration, &partitions)
         .map_err(|error| anyhow::anyhow!("peer block size mismatch: {error}"))?;
     let mut total_events = 0usize;
     for ((key, mut entry), indexer) in dump.into_iter().zip(indexers) {
@@ -246,6 +248,7 @@ mod tests {
     ) -> HashMap<String, DumpEntry> {
         let entry = |events| DumpEntry {
             block_size,
+            hash_lookahead_tokens: 0,
             events,
             normalization_state: vec![],
         };

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """
@@ -686,6 +686,7 @@ class Publisher:
                     dp_rank=rank,
                     kv_state_endpoint=self.kv_state_endpoint,
                     image_token_id=self.image_token_id,
+                    hash_lookahead_tokens=0,
                 )
             logging.info(
                 "Streaming TRT-LLM KV events enabled with %d direct subscriber(s); "

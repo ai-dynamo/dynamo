@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashSet;
@@ -357,6 +357,7 @@ mod tests {
             },
             router: shared.clone(),
             prefill_router_mode: mode,
+            hash_geometry: (16, 0),
             encoder_result_requires_prefill: false,
             owns_request_classifier: false,
         })));
@@ -423,6 +424,7 @@ mod tests {
             endpoint_id,
             router: Arc::new(router),
             prefill_router_mode: RouterMode::KV,
+            hash_geometry: (16, 0),
             encoder_result_requires_prefill: false,
             owns_request_classifier: false,
         });

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Externalizable vLLM KV state agent.
@@ -108,6 +108,7 @@ pub struct KvStateAgentVllmSource {
     pub endpoint: String,
     pub topic: String,
     pub image_token_id: Option<u32>,
+    pub hash_lookahead_tokens: Option<u32>,
     pub video_token_id: Option<u32>,
     pub engine_owned_mm_identity: bool,
     pub mm_request_cache_scope: bool,
@@ -118,6 +119,7 @@ impl KvStateAgentVllmSource {
     fn normalizer(&self, kv_block_size: u32) -> ZmqEventNormalizer {
         ZmqEventNormalizer::new(kv_block_size)
             .with_image_token_id(self.image_token_id)
+            .with_hash_lookahead_tokens(self.hash_lookahead_tokens)
             .with_video_token_id(self.video_token_id)
             .with_engine_owned_mm_identity(self.engine_owned_mm_identity)
             .with_mm_request_cache_scope(self.mm_request_cache_scope)
@@ -1837,6 +1839,7 @@ fn normalize_raw_batch(
                 ZmqEventFilterReason::NonMainAttentionKind
                 | ZmqEventFilterReason::NonMainAttentionGroup
                 | ZmqEventFilterReason::UnscopedMultimodalRequest
+                | ZmqEventFilterReason::LookaheadMismatch
                 | ZmqEventFilterReason::CheckpointUnchanged
                 | ZmqEventFilterReason::RecurrentPlaceholder
                 | ZmqEventFilterReason::RecurrentBlockSize
@@ -2108,6 +2111,57 @@ mod tests {
     }
 
     #[test]
+    fn source_applies_registered_lookahead_to_framework_and_cache_owner() {
+        let worker = WorkerWithDpRank::new(17, 0);
+        for (hash_lookahead_tokens, event_lookahead, expected_events) in [
+            (None, 0, 2),
+            (Some(0), 0, 2),
+            (Some(2), 0, 0),
+            (None, 2, 2),
+            (Some(0), 2, 0),
+            (Some(2), 2, 2),
+        ] {
+            let source = KvStateAgentVllmSource {
+                endpoint: String::new(),
+                topic: String::new(),
+                image_token_id: None,
+                hash_lookahead_tokens,
+                video_token_id: None,
+                engine_owned_mm_identity: false,
+                mm_request_cache_scope: false,
+                ingress_protocol: KvStateIngressProtocol::VllmResidencyV1,
+            };
+            let events = [
+                raw_store(None, None, 101),
+                raw_store(Some("CPU"), Some("kvcr"), 102),
+            ]
+            .map(|mut event| {
+                if let RawKvEvent::BlockStored {
+                    lookahead_tokens,
+                    token_ids,
+                    ..
+                } = &mut event
+                {
+                    *lookahead_tokens = Some(event_lookahead);
+                    token_ids.extend(14..14 + event_lookahead);
+                }
+                event
+            });
+            let normalized = normalize_raw_batch(
+                events.into(),
+                worker,
+                4,
+                source.ingress_protocol,
+                &mut source.normalizer(4),
+                &mut source.normalizer(4),
+            );
+            assert_eq!(normalized.source_fault, None);
+            assert_eq!(normalized.cache_owner_fault, None);
+            assert_eq!(normalized.events.len(), expected_events);
+        }
+    }
+
+    #[test]
     fn sglang_source_applies_mm_exclusion_to_framework_and_cache_owner() {
         let worker = WorkerWithDpRank::new(17, 0);
         for (engine_owned_mm_identity, mm_request_cache_scope) in
@@ -2117,6 +2171,7 @@ mod tests {
                 endpoint: String::new(),
                 topic: String::new(),
                 image_token_id: None,
+                hash_lookahead_tokens: None,
                 video_token_id: None,
                 engine_owned_mm_identity,
                 mm_request_cache_scope,

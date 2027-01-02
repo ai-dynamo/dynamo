@@ -1,5 +1,5 @@
 ---
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Standalone KV Indexer
 subtitle: Run the KV cache indexer as an independent HTTP service for querying block state
@@ -134,12 +134,13 @@ This keeps the default `kv-indexer` build lean while still allowing Prometheus m
 ## CLI
 
 ```bash
-python -m dynamo.indexer --port 8090 [--threads 4] [--block-size 16 --model-name my-model --routing-group default --workers "1=tcp://host:5557,2:1=tcp://host:5558"] [--peers "http://peer1:8090,http://peer2:8091"]
+python -m dynamo.indexer --port 8090 [--threads 4] [--block-size 16 --hash-lookahead-tokens 0 --model-name my-model --routing-group default --workers "1=tcp://host:5557,2:1=tcp://host:5558"] [--peers "http://peer1:8090,http://peer2:8091"]
 ```
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--block-size` | (none) | KV cache block size for initial `--workers` (required when `--workers` is set) |
+| `--hash-lookahead-tokens` | (none; queries use `0`) | Hash lookahead for initial `--workers`; must match their engine settings |
 | `--port` | `8090` | HTTP server listen port |
 | `--threads` | `4` | Number of indexer threads (1 = single-threaded, >1 = thread pool) |
 | `--workers` | (none) | Initial workers as `instance_id[:dp_rank]=zmq_address,...` pairs (dp_rank defaults to 0) |
@@ -255,6 +256,7 @@ curl -X POST http://localhost:8090/register \
 | `endpoint` | yes | — | ZMQ PUB address to subscribe to |
 | `model_name` | yes | — | Model name (used to select the indexer) |
 | `block_size` | yes | — | KV cache block size (must match the engine) |
+| `hash_lookahead_tokens` | no | `0` for queries | Tokens beyond each KV block included in its hash; must match the engine |
 | `routing_group` | no | `"default"` | Worker routing group |
 | `dp_rank` | no | `0` | Data parallel rank |
 | `replay_endpoint` | no | — | ZMQ ROUTER address for gap replay (e.g. `tcp://host:5560`) |
@@ -262,6 +264,8 @@ curl -X POST http://localhost:8090/register \
 | `mm_request_cache_scope` | no | `false` | Boolean: enable canonical IDs and routing-label translation for a source meeting the [routing-label prerequisites](../backends/multimodal.mdx#routing-labels). |
 | `idempotent_stores` | no | `false` | Boolean: do not count [repeated block stores](#repeated-block-stores) for this source. Set it to `true` for SGLang sources. |
 | `additional_salt` | no | — | Per-tenant salt (Mooncake RFC #1403 `additionalsalt`, alias accepted). Currently parsed for forward compatibility — engines apply their own salting today. |
+
+Set `--hash-lookahead-tokens` for initial workers, or `hash_lookahead_tokens` in each HTTP registration, to the engine’s hash lookahead. Use `0` for plain hashes. All workers in a `(model_name, routing_group)` partition must agree on block size and lookahead; a conflicting registration is rejected. Token queries use the partition’s registered geometry.
 
 For transition compatibility, indexer HTTP inputs also accept a string `tenant_id`, and the
 CLI accepts the hidden `--tenant-id` flag. These values are ignored. `routing_group` always

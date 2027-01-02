@@ -30,6 +30,7 @@ pub struct VllmParameters {
     /// vLLM's HTTP base URL, for RL compatibility operations.
     pub http_endpoint: Option<String>,
     pub rl_world_size: Option<NonZeroU32>,
+    pub hash_lookahead_tokens: Option<u32>,
     pub structural_tag: Option<StructuralTagFlag>,
 }
 
@@ -43,6 +44,7 @@ impl VllmParameters {
             transport,
             http_endpoint,
             rl_world_size,
+            hash_lookahead_tokens,
             structural_tag,
             worker: _,
         } = options;
@@ -52,6 +54,7 @@ impl VllmParameters {
                 .as_ref()
                 .map(|endpoint| endpoint.as_str().to_string()),
             rl_world_size: *rl_world_size,
+            hash_lookahead_tokens: *hash_lookahead_tokens,
             structural_tag: structural_tag.clone(),
         }
     }
@@ -62,6 +65,7 @@ impl VllmParameters {
             transport,
             http_endpoint,
             rl_world_size,
+            hash_lookahead_tokens,
             structural_tag,
         } = self;
         options.transport = transport;
@@ -69,6 +73,7 @@ impl VllmParameters {
             .map(|endpoint| HttpEndpoint::parse(&endpoint, "--vllm-http-endpoint"))
             .transpose()?;
         options.rl_world_size = rl_world_size;
+        options.hash_lookahead_tokens = hash_lookahead_tokens;
         options.structural_tag = structural_tag;
         Ok(())
     }
@@ -143,6 +148,7 @@ mod tests {
             HttpEndpoint::parse("http://worker.example:8000", "--vllm-http-endpoint").unwrap(),
         );
         options.rl_world_size = NonZeroU32::new(8);
+        options.hash_lookahead_tokens = Some(2);
         options.structural_tag = Some(StructuralTagFlag(None));
         options
     }
@@ -157,6 +163,7 @@ mod tests {
         assert_eq!(rebuilt.transport, expected.transport);
         assert_eq!(rebuilt.http_endpoint, expected.http_endpoint);
         assert_eq!(rebuilt.rl_world_size, expected.rl_world_size);
+        assert_eq!(rebuilt.hash_lookahead_tokens, Some(2));
         assert_eq!(rebuilt.structural_tag, expected.structural_tag);
     }
 
@@ -170,6 +177,7 @@ mod tests {
         assert_eq!(rebuilt.transport, defaults.transport);
         assert_eq!(rebuilt.http_endpoint, None);
         assert_eq!(rebuilt.rl_world_size, None);
+        assert_eq!(rebuilt.hash_lookahead_tokens, None);
         assert_eq!(rebuilt.structural_tag, None);
     }
 

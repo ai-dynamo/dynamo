@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 mod agent_context;
@@ -37,8 +37,10 @@ pub use config::{
     is_enabled, policy,
 };
 pub use integration::{
-    RequestEndTraceState, build_request_end_trace_state, finish_reason_metadata_handle,
-    wrap_chat_request_end_stream, wrap_completion_request_end_stream,
+    REQUEST_TRACE_HASH_GEOMETRY_CONTEXT_KEY, RequestEndTraceState, RequestTraceHashGeometry,
+    build_request_end_trace_state, build_request_end_trace_state_with_hash_lookahead,
+    finish_reason_metadata_handle, wrap_chat_request_end_stream,
+    wrap_completion_request_end_stream,
 };
 pub use record::emit_router_selection;
 pub(crate) use record::{publish_tool_record, validate_tool_record};

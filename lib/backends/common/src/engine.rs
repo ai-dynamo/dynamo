@@ -151,10 +151,10 @@ pub struct LlmRegistration {
     /// owns a sub-range; the router enumerates
     /// `[start, start + data_parallel_size)`.
     pub data_parallel_start_rank: Option<u32>,
-    /// Engine emits bigram-keyed KV events (Eagle speculative decoding).
-    /// Published as `ModelRuntimeConfig::enable_eagle` so the router hashes
-    /// prompts the same way.
-    pub enable_eagle: bool,
+    /// Tokens past each KV block that its hash also covers: 0 plain, 1 for
+    /// Eagle bigram keys, or vLLM's `num_hash_lookahead_tokens`. Published so
+    /// the router hashes prompts the same way.
+    pub hash_lookahead_tokens: u32,
     /// Bootstrap host advertised to decode peers. Backends with an internal
     /// KV-transport handshake leave it `None`. When host+port are set, `Worker`
     /// publishes them for the frontend's `PrefillRouter` bootstrap path.

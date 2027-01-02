@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! The frontend's request preprocessor: [`OpenAIPreprocessor`] applies model defaults and the
@@ -2358,6 +2358,8 @@ impl EmbeddingTokenizerState {
     }
 }
 
+pub type RequestTraceHashGeometryProvider = dyn Fn() -> Option<(usize, u32)> + Send + Sync;
+
 pub struct OpenAIPreprocessor {
     envelope: RequestEnvelope,
     /// Vocabulary ID of a standalone reasoning opener, when the model has one.
@@ -2380,6 +2382,7 @@ pub struct OpenAIPreprocessor {
     structural_tag_reasoning_boundary: structural_tag::ResolvedReasoningBoundary,
     /// KV cache block size published in the model deployment card.
     kv_cache_block_size: usize,
+    request_trace_hash_geometry: OnceLock<Arc<RequestTraceHashGeometryProvider>>,
     tool_call_parser: Option<String>,
     // Resolved at model setup so requests do not construct parsers to inspect their grammar.
     parser_requires_special_tokens: bool,
@@ -3141,6 +3144,55 @@ impl OpenAIPreprocessor {
         )
     }
 
+    pub fn set_request_trace_hash_geometry(
+        &self,
+        provider: Arc<RequestTraceHashGeometryProvider>,
+    ) -> Result<()> {
+        self.request_trace_hash_geometry
+            .set(provider)
+            .map_err(|_| anyhow::anyhow!("request trace hash geometry is already configured"))
+    }
+
+    fn request_trace_hash_geometry(&self) -> (usize, u32) {
+        self.request_trace_hash_geometry.get().map_or_else(
+            || {
+                (
+                    self.kv_cache_block_size,
+                    self.runtime_config.hash_lookahead_tokens(),
+                )
+            },
+            |provider| provider().unwrap_or((0, 0)),
+        )
+    }
+
+    fn build_request_end_trace_state(
+        &self,
+        request: &PreprocessedRequest,
+        tracker: &Option<Arc<RequestTracker>>,
+        context: &mut dynamo_runtime::pipeline::Context<()>,
+    ) -> Option<dynamo_telemetry::request_trace::RequestEndTraceState> {
+        use dynamo_telemetry::request_trace::{
+            REQUEST_TRACE_HASH_GEOMETRY_CONTEXT_KEY, RequestTraceHashGeometry,
+            build_request_end_trace_state_with_hash_lookahead, policy,
+        };
+
+        if !policy().emit_request_end_records() {
+            return None;
+        }
+        let (block_size, lookahead_tokens) = self.request_trace_hash_geometry();
+        context.insert(
+            REQUEST_TRACE_HASH_GEOMETRY_CONTEXT_KEY,
+            RequestTraceHashGeometry::new((block_size, lookahead_tokens)),
+        );
+        build_request_end_trace_state_with_hash_lookahead(
+            request,
+            tracker,
+            context,
+            block_size,
+            lookahead_tokens,
+        )
+    }
+
     /// Assemble preprocessing state for the requested OpenAI surface.
     ///
     /// Embedding and completion constructors skip chat-parser validation while
@@ -3541,6 +3593,7 @@ impl OpenAIPreprocessor {
             runtime_configs,
             structural_tag_reasoning_boundary,
             kv_cache_block_size,
+            request_trace_hash_geometry: OnceLock::new(),
             tool_call_parser,
             parser_requires_special_tokens,
             beam_route,
@@ -8938,7 +8991,7 @@ impl
         >,
     ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
         // unpack the request
-        let (mut request, context) = request.into_parts();
+        let (mut request, mut context) = request.into_parts();
         let lifecycle = preprocessing_lifecycle(&context);
         let preprocessing = lifecycle.start(LifecycleStage::RequestPreprocessing);
 
@@ -9055,8 +9108,8 @@ impl
                 reject_total_overflow: true,
                 ..budget
             });
-        let check_cancelled = || {
-            if context.controller().is_killed() {
+        let check_cancelled = |is_killed: bool| {
+            if is_killed {
                 Err(DynamoError::builder()
                     .error_type(ErrorType::Cancelled)
                     .message("Request cancelled during preprocessing")
@@ -9067,7 +9120,7 @@ impl
         };
         let mut older_turns = None;
         let (mut common_request, annotations, prompt_injected_reasoning, image_tokens) = loop {
-            check_cancelled()?;
+            check_cancelled(context.controller().is_killed())?;
             let result = self
                 .preprocess_request_with_options(
                     &request,
@@ -9079,7 +9132,7 @@ impl
                 )
                 .instrument(preprocessing.clone())
                 .await;
-            check_cancelled()?;
+            check_cancelled(context.controller().is_killed())?;
             let cutoffs = || responses_truncation::older_text_turns(&request).map(Vec::into_iter);
             let result = result.and_then(|render| {
                 if let Some(budget) = output_reservation.as_ref()
@@ -9164,12 +9217,8 @@ impl
         )?;
 
         tracing::trace!(model = %common_request.model, token_count = common_request.token_ids.len(), ?prompt_injected_reasoning, "Pre-processed request");
-        let trace_state = dynamo_telemetry::request_trace::build_request_end_trace_state(
-            &common_request,
-            &tracker,
-            &context,
-            self.kv_cache_block_size,
-        );
+        let trace_state =
+            self.build_request_end_trace_state(&common_request, &tracker, &mut context);
         let trace_tokens_enabled = trace_state.is_some();
         let trace_finish_reason_metadata =
             dynamo_telemetry::request_trace::finish_reason_metadata_handle(&trace_state);
@@ -9211,7 +9260,7 @@ impl
         }
 
         // forward the common completion request to the next operator
-        check_cancelled()?;
+        check_cancelled(context.controller().is_killed())?;
         let common_request = context.map(|_| common_request);
         let response_stream = next.generate(common_request).await?;
         // Extract context once
@@ -9328,7 +9377,7 @@ impl
         let _stage_guard = StageGuard::new(STAGE_PREPROCESS, "");
 
         // unpack the request
-        let (mut request, context) = request.into_parts();
+        let (mut request, mut context) = request.into_parts();
         let request_id = context.id().to_string();
 
         // Preserve original streaming flag
@@ -9398,12 +9447,8 @@ impl
         }
         scope.complete_request(&mut common_request);
 
-        let trace_state = dynamo_telemetry::request_trace::build_request_end_trace_state(
-            &common_request,
-            &tracker,
-            &context,
-            self.kv_cache_block_size,
-        );
+        let trace_state =
+            self.build_request_end_trace_state(&common_request, &tracker, &mut context);
         let trace_tokens_enabled = trace_state.is_some();
         let trace_finish_reason_metadata =
             dynamo_telemetry::request_trace::finish_reason_metadata_handle(&trace_state);
@@ -18137,6 +18182,31 @@ mod tests {
         )
         .unwrap();
         OpenAIPreprocessor::new(mdc).unwrap()
+    }
+
+    #[test]
+    fn request_trace_uses_current_router_geometry() {
+        let mut card = ModelDeploymentCard::load_from_disk(
+            "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
+            None,
+        )
+        .unwrap();
+        card.kv_cache_block_size = 128;
+        card.runtime_config.set_hash_lookahead_tokens(2);
+        let preprocessor = OpenAIPreprocessor::new(card).unwrap();
+        assert_eq!(preprocessor.request_trace_hash_geometry(), (128, 2));
+        let geometry = Arc::new(Mutex::new(Some((64, 0))));
+        preprocessor
+            .set_request_trace_hash_geometry(Arc::new({
+                let geometry = geometry.clone();
+                move || *geometry.lock().unwrap()
+            }))
+            .unwrap();
+        assert_eq!(preprocessor.request_trace_hash_geometry(), (64, 0));
+        *geometry.lock().unwrap() = Some((32, 3));
+        assert_eq!(preprocessor.request_trace_hash_geometry(), (32, 3));
+        *geometry.lock().unwrap() = None;
+        assert_eq!(preprocessor.request_trace_hash_geometry(), (0, 0));
     }
 
     #[tokio::test]

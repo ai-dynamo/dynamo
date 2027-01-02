@@ -1,8 +1,10 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::pin::Pin;
 use std::sync::Arc;
+
+use parking_lot::RwLock;
 
 use dynamo_runtime::engine::{AsyncEngineContext, AsyncEngineContextProvider};
 use dynamo_runtime::pipeline::Context;
@@ -18,9 +20,62 @@ use dynamo_frontend_protocols::openai::{
 use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 use dynamo_frontend_protocols::worker::preprocessor::PreprocessedRequest;
 
+pub const REQUEST_TRACE_HASH_GEOMETRY_CONTEXT_KEY: &str = "request_trace.hash_geometry";
+
+/// The serving route updates this request's geometry before dispatch.
+#[derive(Clone)]
+pub struct RequestTraceHashGeometry {
+    initial: (usize, u32),
+    current: Arc<RwLock<(usize, u32)>>,
+}
+
+impl RequestTraceHashGeometry {
+    pub fn new(geometry: (usize, u32)) -> Self {
+        Self {
+            initial: geometry,
+            current: Arc::new(RwLock::new(geometry)),
+        }
+    }
+
+    pub fn set(&self, geometry: (usize, u32)) {
+        *self.current.write() = geometry;
+    }
+
+    pub fn reset(&self) {
+        self.set(self.initial);
+    }
+
+    pub fn get(&self) -> (usize, u32) {
+        *self.current.read()
+    }
+}
+
+enum ReplayCapture {
+    Fixed(Arc<RequestReplayMetrics>),
+    Routed {
+        token_ids: Arc<Vec<dynamo_frontend_protocols::TokenIdType>>,
+        geometry: Arc<RequestTraceHashGeometry>,
+    },
+}
+
+impl ReplayCapture {
+    fn finish(self, request_id: &str) -> Option<Arc<RequestReplayMetrics>> {
+        match self {
+            Self::Fixed(metrics) => Some(metrics),
+            Self::Routed {
+                token_ids,
+                geometry,
+            } => {
+                let (block_size, lookahead) = geometry.get();
+                shared_replay_metrics(&token_ids, block_size, lookahead, request_id)
+            }
+        }
+    }
+}
+
 struct RequestTraceRequestEndState {
     request_tracker: Arc<RequestTracker>,
-    replay_metrics: Arc<RequestReplayMetrics>,
+    replay_metrics: ReplayCapture,
     model: String,
     x_request_id: Option<String>,
 }
@@ -51,11 +106,19 @@ fn request_trace_rejection(common_request: &PreprocessedRequest) -> Option<&'sta
 fn shared_replay_metrics(
     token_ids: &[dynamo_frontend_protocols::TokenIdType],
     trace_block_size: usize,
+    hash_lookahead_tokens: u32,
+    request_id: &str,
 ) -> Option<Arc<RequestReplayMetrics>> {
     if trace_block_size == 0 {
         return None;
     }
-    super::replay_metrics(token_ids, trace_block_size).map(Arc::new)
+    super::replay_metrics(
+        token_ids,
+        trace_block_size,
+        hash_lookahead_tokens,
+        request_id,
+    )
+    .map(Arc::new)
 }
 
 pub fn build_request_end_trace_state(
@@ -64,11 +127,28 @@ pub fn build_request_end_trace_state(
     context: &Context<()>,
     trace_block_size: usize,
 ) -> Option<RequestEndTraceState> {
+    build_request_end_trace_state_with_hash_lookahead(
+        common_request,
+        tracker,
+        context,
+        trace_block_size,
+        0,
+    )
+}
+
+pub fn build_request_end_trace_state_with_hash_lookahead(
+    common_request: &PreprocessedRequest,
+    tracker: &Option<Arc<RequestTracker>>,
+    context: &Context<()>,
+    trace_block_size: usize,
+    hash_lookahead_tokens: u32,
+) -> Option<RequestEndTraceState> {
     build_request_end_trace_state_for_policy(
         common_request,
         tracker,
         context,
         trace_block_size,
+        hash_lookahead_tokens,
         super::policy().emit_request_end_records(),
     )
 }
@@ -78,6 +158,7 @@ fn build_request_end_trace_state_for_policy(
     tracker: &Option<Arc<RequestTracker>>,
     context: &Context<()>,
     trace_block_size: usize,
+    hash_lookahead_tokens: u32,
     request_trace_enabled: bool,
 ) -> Option<RequestEndTraceState> {
     let has_agent_context = common_request.agent_context.is_some();
@@ -107,15 +188,29 @@ fn build_request_end_trace_state_for_policy(
         }
     };
 
-    let replay_metrics = match shared_replay_metrics(&common_request.token_ids, trace_block_size) {
-        Some(metrics) => metrics,
-        None => {
+    let geometry = context
+        .get_optional::<RequestTraceHashGeometry>(REQUEST_TRACE_HASH_GEOMETRY_CONTEXT_KEY)
+        .ok()
+        .flatten();
+    let replay_metrics = if let Some(geometry) = geometry {
+        ReplayCapture::Routed {
+            token_ids: common_request.token_ids.clone(),
+            geometry,
+        }
+    } else {
+        let Some(metrics) = shared_replay_metrics(
+            &common_request.token_ids,
+            trace_block_size,
+            hash_lookahead_tokens,
+            request_id,
+        ) else {
             tracing::warn!(
                 %request_id,
                 "request trace skipped because the KV cache block size is unavailable"
             );
             return None;
-        }
+        };
+        ReplayCapture::Fixed(metrics)
     };
 
     let model = common_request.model.clone();
@@ -152,12 +247,15 @@ impl RequestEndTraceState {
         let Some(request_state) = self.request.take() else {
             return;
         };
+        let Some(replay_metrics) = request_state.replay_metrics.finish(&self.request_id) else {
+            tracing::warn!(request_id = %self.request_id,
+                "request trace skipped because the serving route's KV cache block size is unavailable");
+            return;
+        };
         if let Some(agent_state) = self.agent.take() {
             let (agent_context, mut metrics) =
                 super::request_metrics_from_agent_state(agent_state, self.request_id.clone());
-            metrics.replay = Some(super::into_owned_replay_metrics(
-                request_state.replay_metrics,
-            ));
+            metrics.replay = Some(super::into_owned_replay_metrics(replay_metrics));
             super::record::emit_agent_request_end(agent_context, metrics);
         } else {
             super::record::emit_request_end(
@@ -165,7 +263,7 @@ impl RequestEndTraceState {
                 request_state.x_request_id,
                 request_state.model,
                 &request_state.request_tracker,
-                super::into_owned_replay_metrics(request_state.replay_metrics),
+                super::into_owned_replay_metrics(replay_metrics),
             );
         }
     }
@@ -300,11 +398,11 @@ mod tests {
                 agent: None,
                 request: Some(RequestTraceRequestEndState {
                     request_tracker: tracker,
-                    replay_metrics: Arc::new(RequestReplayMetrics {
+                    replay_metrics: ReplayCapture::Fixed(Arc::new(RequestReplayMetrics {
                         trace_block_size: 2,
                         input_length: 2,
                         input_sequence_hashes: vec![11],
-                    }),
+                    })),
                     model: "test-model".to_string(),
                     x_request_id: None,
                 }),
@@ -373,10 +471,47 @@ mod tests {
 
     #[test]
     fn replay_hashing_requires_block_size() {
-        assert!(shared_replay_metrics(&[1, 2, 3], 0).is_none());
+        assert!(shared_replay_metrics(&[1, 2, 3], 0, 0, "first").is_none());
 
-        let replay = shared_replay_metrics(&[1, 2, 3], 2).unwrap();
+        let replay = shared_replay_metrics(&[1, 2, 3], 2, 0, "first").unwrap();
         assert_eq!(replay.input_sequence_hashes.len(), 2);
+    }
+
+    #[test]
+    fn request_trace_waits_for_the_serving_geometry_and_keeps_original_tokens() {
+        let mut receiver = BUS.subscribe();
+        let mut request = preprocessed_request(SamplingOptions::default());
+        let mut context = Context::new(());
+        let geometry = RequestTraceHashGeometry::new((0, 0));
+        context.insert(REQUEST_TRACE_HASH_GEOMETRY_CONTEXT_KEY, geometry.clone());
+        let tracker = Arc::new(RequestTracker::new());
+        let mut state = build_request_end_trace_state_for_policy(
+            &request,
+            &Some(tracker.clone()),
+            &context,
+            0,
+            0,
+            true,
+        )
+        .expect("capture survives a pending prefill target");
+        Arc::make_mut(&mut request.token_ids).push(99);
+        geometry.set((2, 1));
+        tracker.record_finish();
+        state.emit();
+        let records = drain_request_records(&mut receiver, context.id());
+        let replay = records[0]
+            .request
+            .as_ref()
+            .unwrap()
+            .replay
+            .as_ref()
+            .unwrap();
+        assert_eq!(replay.trace_block_size, 2);
+        assert_eq!(replay.input_length, 3);
+        assert_eq!(
+            replay.input_sequence_hashes,
+            super::super::replay::input_sequence_hashes(&[1, 2, 3], 2, 1, context.id())
+        );
     }
 
     #[test]
@@ -384,11 +519,11 @@ mod tests {
         let token_ids = (0..131_072_u32).collect::<Vec<_>>();
 
         let started = Instant::now();
-        let request_only = shared_replay_metrics(&token_ids, 64).unwrap();
+        let request_only = shared_replay_metrics(&token_ids, 64, 0, "first").unwrap();
         let request_elapsed = started.elapsed();
 
         let started = Instant::now();
-        let repeated = shared_replay_metrics(&token_ids, 64).unwrap();
+        let repeated = shared_replay_metrics(&token_ids, 64, 0, "first").unwrap();
         let repeated_elapsed = started.elapsed();
 
         eprintln!(
@@ -560,6 +695,7 @@ mod tests {
             &Some(tracker.clone()),
             &context,
             2,
+            0,
             true,
         )
         .unwrap();
@@ -625,6 +761,7 @@ mod tests {
             &Some(tracker.clone()),
             &context,
             2,
+            0,
             true,
         )
         .unwrap();
@@ -654,7 +791,8 @@ mod tests {
 
         let plain = Context::new(());
         let state =
-            build_request_end_trace_state_for_policy(&request, &tracker, &plain, 2, true).unwrap();
+            build_request_end_trace_state_for_policy(&request, &tracker, &plain, 2, 0, true)
+                .unwrap();
         assert!(state.agent.as_ref().unwrap().client_tool_names.is_none());
 
         let mut context = Context::new(());
@@ -662,8 +800,9 @@ mod tests {
             crate::request_trace::CLIENT_TOOL_NAMES_CONTEXT_KEY,
             crate::request_trace::ClientToolNames(Arc::new(Default::default())),
         );
-        let state = build_request_end_trace_state_for_policy(&request, &tracker, &context, 2, true)
-            .unwrap();
+        let state =
+            build_request_end_trace_state_for_policy(&request, &tracker, &context, 2, 0, true)
+                .unwrap();
         assert!(state.agent.as_ref().unwrap().client_tool_names.is_some());
     }
 
@@ -683,7 +822,8 @@ mod tests {
         let tracker = Some(Arc::new(RequestTracker::new()));
         let context = Context::new(());
 
-        let state = build_request_end_trace_state_for_policy(&request, &tracker, &context, 2, true);
+        let state =
+            build_request_end_trace_state_for_policy(&request, &tracker, &context, 2, 0, true);
 
         assert!(state.is_none());
     }

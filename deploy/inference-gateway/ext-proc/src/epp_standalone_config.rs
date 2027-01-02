@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Standalone EPP mode configuration.
@@ -146,6 +146,8 @@ pub struct EppStandaloneConfig {
     /// KV-cache block size; MUST equal the inference engine block size.
     #[validate(range(min = 1, message = "DYN_KV_CACHE_BLOCK_SIZE must be >= 1"))]
     pub block_size: u32,
+    /// Hash lookahead must equal the inference engine's block hash lookahead.
+    pub hash_lookahead_tokens: Option<u32>,
     /// Data-parallel ranks per worker pod. Only `1` is accepted: the EPP routes
     /// by worker and cannot convey the selected rank to the pod.
     #[validate(range(
@@ -242,6 +244,7 @@ impl EppStandaloneConfig {
             )?
             .unwrap_or(DEFAULT_TOKENIZER_MAX_RESPONSE_BYTES),
             block_size: opt_parse::<u32>(get, "DYN_KV_CACHE_BLOCK_SIZE")?.unwrap_or(0),
+            hash_lookahead_tokens: opt_parse::<u32>(get, "DYN_EPP_HASH_LOOKAHEAD_TOKENS")?,
             data_parallel_size: opt_parse::<u32>(get, "DYN_EPP_DATA_PARALLEL_SIZE")?.unwrap_or(1),
             kv_event_port_stride: opt_parse::<u16>(get, "DYN_EPP_KV_EVENT_PORT_STRIDE")?
                 .unwrap_or(1),
@@ -433,10 +436,28 @@ mod tests {
             DEFAULT_TOKENIZER_MAX_RESPONSE_BYTES
         );
         assert_eq!(cfg.block_size, 16);
+        assert!(cfg.hash_lookahead_tokens.is_none());
         assert_eq!(cfg.kv_event_port, DEFAULT_KV_EVENT_PORT);
         assert!(cfg.replay_port.is_none());
         assert!(cfg.total_kv_blocks.is_none());
         assert_eq!(cfg.max_inflight_requests, DEFAULT_MAX_INFLIGHT_REQUESTS);
+    }
+
+    #[test]
+    fn parses_hash_lookahead() {
+        for value in ["0", "3"] {
+            let cfg = parse_cfg(&[
+                ("DYN_EPP_INFERENCE_POOL_NAME", "vllm-qwen-pool"),
+                ("POD_NAMESPACE", "inference"),
+                ("DYN_MODEL_NAME", "Qwen/Qwen3-0.6B"),
+                ("DYN_EPP_TOKENIZER_SERVICE_URL", "http://vllm-render:8000"),
+                ("DYN_EPP_TOKENIZER_PROTOCOL", "vllm-render"),
+                ("DYN_KV_CACHE_BLOCK_SIZE", "16"),
+                ("DYN_EPP_HASH_LOOKAHEAD_TOKENS", value),
+            ])
+            .unwrap();
+            assert_eq!(cfg.hash_lookahead_tokens, Some(value.parse().unwrap()));
+        }
     }
 
     #[test]

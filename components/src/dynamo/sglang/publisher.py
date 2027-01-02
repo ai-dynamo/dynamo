@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -55,6 +55,7 @@ from dynamo.sglang.gateway import (
     owns_engine_metrics,
 )
 from dynamo.sglang.nixl_telemetry import scheduler_metrics_ipc_name
+from dynamo.sglang.register import _eagle_enabled_for
 from dynamo.sglang.state_agent import inventory_sources
 
 
@@ -468,6 +469,11 @@ class DynamoSglangPublisher:
                     engine_owned_mm_identity=mm_routing.engine_owned_mm_identity,
                     mm_request_cache_scope=mm_routing.request_cache_scope,
                     idempotent_stores=True,
+                    hash_lookahead_tokens=int(
+                        _eagle_enabled_for(
+                            getattr(self.server_args, "speculative_algorithm", None)
+                        )
+                    ),
                 )
                 self.kv_publishers.append(publisher)
 
