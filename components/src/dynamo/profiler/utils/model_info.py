@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import importlib
@@ -62,10 +62,6 @@ CONTEXT_LENGTH_ATTRS = [
 MOE_ARCHITECTURES = {
     "DeepseekV3ForCausalLM",
     "DeepseekV32ForCausalLM",  # MLA + MoE
-    "Qwen3MoeForCausalLM",  # GQA + MoE
-}
-# MoE architectures that sweeps TP additionally to TEP/DEP
-MOE_ADDITIONAL_TP_ARCHITECTURES = {
     "Qwen3MoeForCausalLM",  # GQA + MoE
 }
 
