@@ -222,10 +222,7 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 	var pendingPlacement map[string]bool
 	var applied bool
 	if pcs != nil {
-		if dynamo.LPXRestartRevision(deployment.Annotations) != "" && dynamo.LPXLegacyRestart(dgd, deployment, pcs) {
-			deployment.Annotations = maps.Clone(deployment.Annotations)
-			delete(deployment.Annotations, dynamo.LPXRestartRevisionAnnotation)
-		}
+		adoptCompletedRestart(deployment, dgd, pcs)
 		if !pcs.DeletionTimestamp.IsZero() {
 			r.waitForGrove(deployment, dgd, pcs)
 			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for PodCliqueSet garbage collection")
@@ -1036,6 +1033,14 @@ func placementWidthPending(pcs *grovev1alpha1.PodCliqueSet, w *lpx.Workload) boo
 		}
 	}
 	return false
+}
+
+// Use the legacy template while the parent persists the delivery marker.
+func adoptCompletedRestart(deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet) {
+	if dynamo.LPXRestartRevision(deployment.Annotations) != "" && dynamo.LPXLegacyRestart(dgd, deployment, pcs) {
+		deployment.Annotations = maps.Clone(deployment.Annotations)
+		delete(deployment.Annotations, dynamo.LPXRestartRevisionAnnotation)
+	}
 }
 
 func clearUpdatedReplicas(deployment *v1alpha1.LPXGraphDeployment) bool {

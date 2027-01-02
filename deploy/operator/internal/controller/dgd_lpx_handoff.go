@@ -47,20 +47,9 @@ func (r *dgdLPXHandoff) Reconcile(ctx context.Context, source *v1beta1.DynamoGra
 		return nil, err
 	}
 	selection := dynamo.LPXRestartPending(source, child)
-	legacy := false
-	if exists && restart != "" && child.Annotations[dynamo.LPXRestartAnnotation] == restart && (selection != 0 || dynamo.LPXRestartRevision(child.Annotations) != "") && source.Status.Restart != nil {
-		pcs, err := restartTemplates(ctx, r.client, child)
-		if err != nil {
-			return nil, err
-		}
-		legacy = pcs != nil && dynamo.LPXLegacyRestart(source, child, pcs)
-		if legacy && r.reader != nil {
-			live, err := restartTemplates(ctx, r.reader, child)
-			if err != nil {
-				return nil, err
-			}
-			legacy = live != nil && dynamo.LPXLegacyRestart(source, child, live)
-		}
+	legacy, err := r.legacyRestart(ctx, source, child, restart, selection)
+	if err != nil {
+		return nil, err
 	}
 	if exists && !legacy && selection == 0 && child.Spec.InputRevision == revision &&
 		child.Annotations[dynamo.LPXRestartAnnotation] == restart {
@@ -142,4 +131,20 @@ func (r *dgdLPXHandoff) recordRestartSelection(ctx context.Context, source *v1be
 	}
 	meta.SetStatusCondition(&status.Conditions, condition)
 	return nil
+}
+
+func (r *dgdLPXHandoff) legacyRestart(ctx context.Context, source *v1beta1.DynamoGraphDeployment, child *v1alpha1.LPXGraphDeployment, restart string, selection int64) (bool, error) {
+	if restart == "" || child.Annotations[dynamo.LPXRestartAnnotation] != restart || source.Status.Restart == nil || selection == 0 && dynamo.LPXRestartRevision(child.Annotations) == "" {
+		return false, nil
+	}
+	for _, reader := range []client.Reader{r.client, r.reader} {
+		if reader == nil {
+			continue
+		}
+		pcs, err := restartTemplates(ctx, reader, child)
+		if err != nil || pcs == nil || !dynamo.LPXLegacyRestart(source, child, pcs) {
+			return false, err
+		}
+	}
+	return true, nil
 }
