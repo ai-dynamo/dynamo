@@ -43,7 +43,8 @@ use dynamo_preprocessor::parsing_options::apply_request_tool_call_parsing_option
 use super::{
     RouteDoc,
     disconnect::{
-        StreamErrorSignal, monitor_for_disconnects_with_activity_and_error_signal,
+        FrontendShutdownTimeout, StreamErrorSignal,
+        monitor_for_disconnects_with_activity_and_error_signal,
         monitor_for_disconnects_with_error_signal, monitor_for_responses_disconnects,
     },
     error::invalid_argument,
@@ -4999,14 +5000,28 @@ async fn chat_completions(
         let (activity_tx, activity_rx) = tokio::sync::mpsc::unbounded_channel();
         let error_signal = StreamErrorSignal::default();
         let producer_error_signal = error_signal.clone();
+        let producer_ctx = ctx.clone();
+        let drain_expiry = state.service_observer().subscribe_drain_expiry();
         let stream = async_stream::stream! {
             let mut stream = Box::pin(stream);
+            let drain_deadline = drain_expiry.expired();
+            tokio::pin!(drain_deadline);
             let mut events: Vec<Result<Event, axum::Error>> = Vec::with_capacity(4);
             // Starts false when NVTX is off, so the first-token check below never
             // runs; with the feature compiled out this is a constant.
             let mut first_chunk = dynamo_runtime::nvtx::enabled();
 
-            while let Some(mut response) = stream.next().await {
+            loop {
+                let response = tokio::select! {
+                    biased;
+                    _ = &mut drain_deadline => {
+                        producer_ctx.kill();
+                        yield Err(axum::Error::new(FrontendShutdownTimeout));
+                        break;
+                    }
+                    response = stream.next() => response,
+                };
+                let Some(mut response) = response else { break };
                 // Frontend-side SSE conversion for one chunk. The gaps *between*
                 // consecutive `sse_chunk` ranges cover both the worker producing
                 // the next token and the frontend's own receive/decode path,
