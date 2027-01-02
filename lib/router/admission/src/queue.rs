@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cmp::Ordering;
@@ -1554,12 +1554,32 @@ impl<T> PolicyQueue<T> {
     /// An expired entry spends no DRR credit.
     ///
     /// With head expiry they leave from the lane roots, earliest first, in O(log n) each.
-    /// Otherwise they are the class's explicit deadlines, removed with one scan of the class
-    /// and a rebuild of each heap that held one; explicit deadlines are expected to stay rare.
+    /// Otherwise a lone expired shared root can leave in O(log n). General explicit
+    /// expiry scans the class and rebuilds each heap that held an expired entry.
     pub fn take_expired(&mut self, class_index: usize, now: Instant) -> Vec<PolicyQueueEntry<T>> {
         let now_key = DueKey::new(self.deadline_origin, now);
         let class = &mut self.classes[class_index];
         if !class.head_expiry {
+            // Only the shared heap changes. Keep the general rebuild when it needs to
+            // re-arm a promoted stand-in, or another deadline also expires on this tick.
+            if class.promoted_shared.is_none()
+                && let Some(root) = class.pending.peek()
+                && root.expiry_key().is_some_and(|due| due <= now_key)
+                && class
+                    .due_entries
+                    .iter()
+                    .nth(1)
+                    .is_none_or(|&(due, _)| due > now_key)
+            {
+                let entry = class.pop_lane(None);
+                remove_due_time(&mut class.due_entries, &entry);
+                subtract_stats(&class.stats.0, entry.snapshot());
+                self.pending_count -= 1;
+                if class.ready_is_empty() {
+                    class.deficit = 0;
+                }
+                return vec![entry];
+            }
             let expired = class
                 .due_entries
                 .range(..=(now_key, u64::MAX))
@@ -2068,6 +2088,57 @@ mod tests {
             );
         }
         assert_eq!(DueKey::NONE.due_at(origin), None);
+    }
+
+    #[test]
+    fn shared_expiry_preserves_future_deadlines_and_expires_ties_across_lanes() {
+        let mut queue = PolicyQueue::new(&PolicyProfile::synthetic(None, RouterQueuePolicy::Fcfs));
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let worker = QueueLane::Exact(WorkerWithDpRank::new(7, 0));
+        for (id, lane, due_at) in [
+            (0, QueueLane::Shared, Some(now)),
+            (1, QueueLane::Shared, Some(later)),
+            (2, worker, Some(later)),
+            (3, worker, None),
+        ] {
+            queue
+                .enqueue_with_due_at(
+                    QueueMetadata {
+                        class_index: 0,
+                        snapshot: QueueSnapshot::new(8, 2),
+                        due_at,
+                        class_due_at: None,
+                        arrival_offset_secs: 0.0,
+                        lane_key: None,
+                    },
+                    1,
+                    0.0,
+                    0,
+                    lane,
+                    id,
+                )
+                .unwrap();
+        }
+        assert!(queue.pop_next(|_, _, _| false).is_none());
+        let expired = queue.take_expired(0, now);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].payload(), &0);
+        assert_eq!(queue.next_due_at(0), Some(later));
+        queue.assert_indexes_match_entries();
+        let mut expired = queue.take_expired(0, later);
+        expired.sort_by_key(|entry| *entry.payload());
+        assert_eq!(
+            expired
+                .iter()
+                .map(|entry| *entry.payload())
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(queue.next_due_at(0), None);
+        queue.assert_indexes_match_entries();
+        assert_eq!(queue.pop_next(|_, _, _| true).unwrap().into_payload(), 3);
+        queue.assert_indexes_match_entries();
     }
 
     #[test]
