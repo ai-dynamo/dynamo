@@ -283,6 +283,14 @@ def adapt_engine_generate_request(
         except HttpError as exc:
             raise ValueError(str(exc)) from exc
 
+    # Full mode repeats BlockStored events for cached blocks, which the router would
+    # count as extra copies.
+    if sampling_params.extra_args:
+        sampling_params.extra_args = {
+            key: value
+            for key, value in sampling_params.extra_args.items()
+            if key != "kv_cache_report_mode"
+        }
     if native_request.kv_transfer_params is not None:
         sampling_params.extra_args = {
             **(sampling_params.extra_args or {}),
