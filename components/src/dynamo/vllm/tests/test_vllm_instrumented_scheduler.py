@@ -11651,17 +11651,17 @@ def test_prefill_power_window_prepares_the_next_repeat_while_one_runs(monkeypatc
     assert result["window_s"] == pytest.approx(1.6)
 
 
-def _prebuild_stub(monkeypatch, *, latency_s, build_s=0.5, kv_read=0):
+def _prebuild_stub(monkeypatch, *, latency_s, build_s=0.5):
     """Scheduler stub whose prefill repeats each take ``build_s`` to build."""
     point = BenchmarkPoint(
-        point_type="prefill", total_prefill_tokens=16, total_kv_read_tokens=kv_read
+        point_type="prefill", total_prefill_tokens=16, total_kv_read_tokens=0
     )
     stub, clock = _power_window_stub(monkeypatch, point)
     stub._bench_current_fpms = [{"wall_time": latency_s}]
     stub._bench_last_output_arrival = clock.now
     stub.requests = {}
     stub._bench_active_req_ids = set()
-    stub._bench_last_prefill = ([[1] * (16 + kv_read)], None)
+    stub._bench_last_prefill = ([[1] * 16], None)
     stub._bench_seq = 7
     stub.deferred_frees = deque()
     built = []
@@ -11678,7 +11678,7 @@ def _prebuild_stub(monkeypatch, *, latency_s, build_s=0.5, kv_read=0):
     return stub, clock, built
 
 
-def _run_prefill_repeats(stub, clock, *, step_s, kv_reads=None):
+def _run_prefill_repeats(stub, clock, *, step_s):
     """Play the engine without async scheduling; the IDs run, in order."""
     ran = []
     stub._bench_power_window_step()
@@ -11686,9 +11686,7 @@ def _run_prefill_repeats(stub, clock, *, step_s, kv_reads=None):
         ran.extend(stub.requests)
         clock.now += step_s
         stub.requests.clear()
-        point = stub._bench_current_point
-        kv_read = (kv_reads or {}).get(len(ran), point.total_kv_read_tokens)
-        stub._bench_power_step_completed(clock.now, kv_read)
+        stub._bench_power_step_completed(clock.now)
         stub._bench_power_window_step()
         assert len(ran) < 50
     return ran
@@ -11721,13 +11719,35 @@ def test_prefill_power_window_builds_more_when_steps_run_fast(monkeypatch):
     assert len(ran) > 2 and len(set(ran)) == len(ran)
 
 
+def test_prefill_power_prebuild_stops_in_time_for_the_group_round(monkeypatch):
+    """A rank with nothing to build already waits in the opening round."""
+    stub, clock, built = _prebuild_stub(monkeypatch, latency_s=0.01, build_s=1.0)
+    stub._bench_synchronizer = object()
+    started = clock.now
+
+    repeats = stub._bench_power_prebuild(stub._bench_current_point)
+
+    # The stub's budget is 8 s, below the 10 s round timeout.
+    assert len(repeats) == len(built) == 8
+    assert clock.now - started == pytest.approx(8.0)
+
+
 def test_prefill_power_repeat_that_lost_its_prefix_is_unpowered(monkeypatch):
-    """A prefix evicted after the repeats were built changes the step's shape."""
-    stub, clock, _ = _prebuild_stub(monkeypatch, latency_s=0.25, kv_read=64)
+    """A prefix can be evicted after the repeats that read it were built."""
+    stub, clock, _ = _prebuild_stub(monkeypatch, latency_s=0.25)
+    stub._bench_current_point.total_kv_read_tokens = 64
+    stub._bench_sync_pending = False
+    stub._extract_scheduled = (
+        lambda _: instrumented_scheduler_module.ScheduledRequestMetrics(
+            num_prefill_requests=1, sum_prefill_tokens=80, sum_prefill_kv_tokens=0
+        )
+    )
+    stub._bench_power_window_step()
 
-    _run_prefill_repeats(stub, clock, step_s=0.25, kv_reads={3: 0})
+    stub._bench_synchronize_output(SimpleNamespace(total_num_scheduled_tokens=80))
+    _run_prefill_repeats(stub, clock, step_s=0.25)
 
-    assert stub._bench_power_result == _unavailable("prefill_cache_mismatch")
+    assert stub._bench_power_result == _unavailable("window_shape_mismatch")
 
 
 def test_power_window_extends_a_kvwarm_shadow_past_its_headroom():
