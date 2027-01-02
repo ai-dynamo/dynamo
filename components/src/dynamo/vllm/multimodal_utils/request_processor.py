@@ -16,8 +16,11 @@ import functools
 import logging
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any, Optional
+from queue import Empty, SimpleQueue
+from typing import TYPE_CHECKING, Any, Optional
+from weakref import WeakKeyDictionary
 
 import torch
 from vllm.config import ModelConfig
@@ -63,6 +66,15 @@ from .models.qwen import (
 )
 from .prefill_worker_utils import parse_image_item
 
+if TYPE_CHECKING:
+    from vllm.multimodal.cache.base import (
+        MultiModalProcessorCacheInItem,
+        MultiModalProcessorCacheItemMetadata,
+        MultiModalProcessorCacheOutItem,
+    )
+
+    _MmKwargsHandoff = SimpleQueue[dict[str, list[MultiModalKwargsItem]]]
+
 logger = logging.getLogger(__name__)
 
 IMAGE_URL_KEY = "image_url"
@@ -75,9 +87,106 @@ MmUuids = dict[str, list[str | None]]
 # executor, which media loading and other to_thread callers share.
 _MM_UUID_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mm-uuid")
 
-# Size at which the record of injected sender-cache hashes drops the hashes
-# vLLM has already evicted.
-_INJECTED_MM_HASHES_PRUNE_AT = 4096
+_MAX_MM_RECEIVES = 8
+
+
+@dataclass(slots=True)
+class _CacheInjection:
+    # Set on the event loop only after the executor result reaches its caller.
+    accepted: bool = False
+    # A cancelled hit may have promoted a key only on the sender. Retain a
+    # replay tensor only while its raw metadata is still in the sender LRU.
+    raw_hits: (
+        WeakKeyDictionary[MultiModalProcessorCacheItemMetadata, MultiModalKwargsItem]
+        | None
+    ) = None
+
+    def remember_hit(
+        self, metadata: MultiModalProcessorCacheItemMetadata, item: MultiModalKwargsItem
+    ) -> None:
+        if self.raw_hits is None:
+            self.raw_hits = WeakKeyDictionary()
+        self.raw_hits[metadata] = item
+
+    def accept(self) -> None:
+        self.accepted = True
+        self.raw_hits = None
+
+
+class _TransferAwareSenderCache(LruKeyReplicatedSenderCache):
+    """Share vLLM's LRU between raw renders and preprocessed transfers.
+
+    Raw rendering requires prompt updates. Transfers already expanded their
+    tokens and can still reuse a tensor that has no updates. Both paths run
+    on the renderer's single multimodal worker.
+    """
+
+    def __init__(self, sender: LruKeyReplicatedSenderCache) -> None:
+        # Preserve the renderer's existing metadata, order and hit counters.
+        self._cache = sender._cache
+        self._injected: WeakKeyDictionary[
+            MultiModalProcessorCacheItemMetadata, _CacheInjection
+        ] = WeakKeyDictionary()
+        self.injecting: _CacheInjection | None = None
+
+    def is_cached(self, mm_hashes: list[str]) -> list[bool]:
+        # Only raw processing probes for missing items. By now vLLM has
+        # resolved native hashes and added any UUID prefixes.
+        return [self._can_render(h) for h in mm_hashes]
+
+    def _can_render(self, mm_hash: str) -> bool:
+        metadata = self._cache.peek(mm_hash)
+        return metadata is not None and (
+            metadata not in self._injected or bool(metadata.prompt_updates)
+        )
+
+    def get_cached_item(self, mm_hash: str) -> MultiModalProcessorCacheInItem:
+        # vLLM snapshots hits before earlier misses in a large request can
+        # evict them. Only unconfirmed raw hits have a local payload.
+        metadata = self._cache.peek(mm_hash)
+        if metadata is not None:
+            transfer = self._injected.get(metadata)
+            pending = transfer.raw_hits if transfer is not None else None
+            if pending is not None and metadata in pending:
+                return pending[metadata], metadata.prompt_updates
+        return None
+
+    def get_and_update_item(
+        self, mm_item: MultiModalProcessorCacheInItem, mm_hash: str
+    ) -> MultiModalProcessorCacheOutItem:
+        metadata = self._cache.peek(mm_hash)
+        previous = self._injected.get(metadata) if metadata is not None else None
+        if (
+            self.injecting is None
+            and mm_item is not None
+            and metadata is not None
+            and previous is not None
+            and not metadata.prompt_updates
+        ):
+            # Replace the transfer only once raw processing succeeds. A
+            # failed probe must leave both caches' eviction order untouched.
+            self.invalidate(mm_hash)
+        item, updates = super().get_and_update_item(mm_item, mm_hash)
+        if self.injecting is None:
+            # Prompt expansion can still fail after merge. Raw hits cannot
+            # confirm receiver admission, so leave replay available until
+            # an accepted transfer supersedes it or the metadata is evicted.
+            pending = previous.raw_hits if previous is not None else None
+            if item is None and pending is not None and metadata is not None:
+                item = pending.get(metadata)
+        elif mm_item is not None:
+            metadata = self._cache.peek(mm_hash)
+            if metadata is not None:
+                if item is None and updates:
+                    self.injecting.remember_hit(metadata, mm_item[0])
+                if (
+                    previous is not None
+                    and previous is not self.injecting
+                    and not previous.accepted
+                ):
+                    item = mm_item[0]
+                self._injected[metadata] = self.injecting
+        return item, updates
 
 
 def mark_forwarded_mm_hashes_for_routing(
@@ -425,6 +534,9 @@ class VllmMultimodalRequestProcessor:
         """Bind the engine client, loaders, and model-specific multimodal policy."""
         self.model = model
         self.engine_client = engine_client
+        # Bound decoded payloads queued behind the single renderer worker.
+        # Raw preprocessing never acquires a receive slot.
+        self._mm_receive_slots = asyncio.Semaphore(_MAX_MM_RECEIVES)
         self.enable_multimodal = enable_multimodal
         self.enable_frontend_decoding = enable_frontend_decoding
         self.trust_remote_code = trust_remote_code
@@ -457,10 +569,6 @@ class VllmMultimodalRequestProcessor:
         self._inkling2_placeholders_cached = False
         self._mistral_placeholders: Optional[MistralImagePlaceholders] = None
         self._mistral_placeholders_cached = False
-        # Hashes a transfer injected with empty prompt_updates, mapped to whether
-        # each is vLLM's native hash. Raw-media renders must not read them.
-        self._injected_mm_hashes: dict[str, bool] = {}
-        self._injected_mm_hashes_prune_at = _INJECTED_MM_HASHES_PRUNE_AT
 
         if use_unified_vision_chunk is None:
             use_unified_vision_chunk = bool(
@@ -979,6 +1087,18 @@ class VllmMultimodalRequestProcessor:
         receiver: MmKwargsReceiver,
         metadata: MmKwargsShmTransferMetadata | MmKwargsTransferMetadata,
     ) -> dict[str, Any]:
+        async with self._mm_receive_slots:
+            return await self._receive_and_inject_mm_kwargs(
+                extra_args, transport, receiver, metadata
+            )
+
+    async def _receive_and_inject_mm_kwargs(
+        self,
+        extra_args: dict[str, Any],
+        transport: str,
+        receiver: MmKwargsReceiver,
+        metadata: MmKwargsShmTransferMetadata | MmKwargsTransferMetadata,
+    ) -> dict[str, Any]:
         color = "magenta" if transport == "nixl" else "cyan"
         rng = _nvtx.start_range(f"mm_backend:{transport}_receive", color=color)
         try:
@@ -1060,47 +1180,31 @@ class VllmMultimodalRequestProcessor:
             }
 
             input_processor = getattr(self.engine_client, "input_processor", None)
-            cache = getattr(
-                getattr(self.engine_client, "renderer", None),
-                "mm_processor_cache",
-                None,
-            )
-            # LRU injection keeps the sender cache in sync with the engine's
-            # receiver cache, which stores every transferred item. Skipping it
-            # lets the caches drift and can cause MultiModalCacheMissError.
-            # Entries injected into shm or processor_only cannot be invalidated.
+            renderer = getattr(self.engine_client, "renderer", None)
+            cache = getattr(renderer, "mm_processor_cache", None)
+            # Keep sender and receiver evictions in sync. Submitting to the
+            # same executor as raw renders also covers the window between
+            # draining pending invalidations and probing the cache.
             if input_processor is not None and isinstance(
                 cache, LruKeyReplicatedSenderCache
             ):
+                transfer = _CacheInjection()
+                handoff: _MmKwargsHandoff = SimpleQueue()
+                handoff.put(mm_kwargs_dict)
                 try:
-                    input_processor.inject_into_mm_cache(mm_hashes_dict, mm_kwargs_dict)
-                except Exception:
-                    logger.debug(
-                        "Failed to inject transferred mm_kwargs into vLLM cache",
-                        exc_info=True,
+                    await asyncio.get_running_loop().run_in_executor(
+                        renderer._mm_executor,
+                        self._inject_mm_kwargs,
+                        mm_hashes_dict,
+                        handoff,
+                        transfer,
                     )
-                else:
-                    # vLLM replaces a hit with None in place. A remaining item
-                    # was a miss, now cached with empty prompt_updates.
-                    native = not forwarded_mm_hashes
-                    self._injected_mm_hashes.update(
-                        (mm_hash, native)
-                        for mm_hash, item in zip(feature_hashes, kwargs_items)
-                        if item is not None and mm_hash is not None
-                    )
-                    if (
-                        len(self._injected_mm_hashes)
-                        > self._injected_mm_hashes_prune_at
-                    ):
-                        self._injected_mm_hashes = {
-                            mm_hash: native
-                            for mm_hash, native in self._injected_mm_hashes.items()
-                            if cache.is_cached_item(mm_hash)
-                        }
-                        self._injected_mm_hashes_prune_at = max(
-                            _INJECTED_MM_HASHES_PRUNE_AT,
-                            2 * len(self._injected_mm_hashes),
-                        )
+                except asyncio.CancelledError:
+                    # Cancelled work items keep their arguments until dequeued.
+                    with suppress(Empty):
+                        handoff.get_nowait()
+                    raise
+                transfer.accept()
             return engine_input
         except MultimodalTransferError:
             raise
@@ -1112,46 +1216,32 @@ class VllmMultimodalRequestProcessor:
         finally:
             _nvtx.end_range(rng)
 
-    def _invalidate_injected_mm_hashes(
+    def _inject_mm_kwargs(
         self,
-        multi_modal_data: Optional[dict[str, Any]],
-        mm_uuids: Optional[MmUuids],
+        mm_hashes: dict[str, list[str]],
+        handoff: _MmKwargsHandoff,
+        transfer: _CacheInjection,
     ) -> None:
-        """Make vLLM drop injected sender-cache entries this raw render could hit.
-
-        An injected entry has empty prompt_updates, so vLLM cannot expand the
-        placeholders of a raw-media request that hits it. vLLM drains the queue
-        before this request's render, which then misses, runs the HF processor,
-        and caches the real prompt_updates.
-
-        Concurrent transfers can still inject after this check, including while
-        the raw request waits for vLLM's executor. See follow-up #20550.
-        """
-        if not self._injected_mm_hashes or not multi_modal_data:
+        try:
+            mm_kwargs = handoff.get_nowait()
+        except Empty:
             return
-        uuids = mm_uuids or {}
-        stale = {
-            mm_hash
-            for hashes in uuids.values()
-            for mm_hash in hashes
-            if mm_hash in self._injected_mm_hashes
-        }
-        if any(
-            modality not in uuids or None in uuids[modality]
-            for modality in multi_modal_data
-        ):
-            # vLLM hashes these items itself, so they can only hit a native-hash
-            # entry, and that hash is not known here.
-            stale.update(
-                mm_hash
-                for mm_hash, native in self._injected_mm_hashes.items()
-                if native
+        renderer = self.engine_client.renderer
+        # Honor queued receiver misses before deciding to send data=None.
+        renderer._drain_mm_cache_invalidations()
+        cache = renderer.mm_processor_cache
+        if not isinstance(cache, _TransferAwareSenderCache):
+            # Install once on the worker. vLLM reads this slot for every
+            # render and exposes only a read-only property.
+            cache = _TransferAwareSenderCache(cache)
+            renderer._mm_processor_cache = cache
+        cache.injecting = transfer
+        try:
+            self.engine_client.input_processor.inject_into_mm_cache(
+                mm_hashes, mm_kwargs
             )
-        if not stale:
-            return
-        for mm_hash in stale:
-            del self._injected_mm_hashes[mm_hash]
-        self.engine_client.renderer.queue_mm_cache_invalidations(list(stale))
+        finally:
+            cache.injecting = None
 
     async def resolve_mm_uuids(
         self,
@@ -1390,7 +1480,6 @@ class VllmMultimodalRequestProcessor:
             mm_uuids = await self.resolve_mm_uuids(
                 request_for_prompt, multi_modal_data, mm_processor_kwargs
             )
-            self._invalidate_injected_mm_hashes(multi_modal_data, mm_uuids)
 
         return PreparedMultimodalInput(
             request=request_for_prompt,
