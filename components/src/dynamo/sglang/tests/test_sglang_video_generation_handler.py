@@ -10,7 +10,7 @@ alone and every test would still pass.
 """
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
@@ -38,6 +38,20 @@ def handler():
     )
     handler._frames_to_video = AsyncMock(return_value=b"mp4-bytes")
     return handler
+
+
+def test_cleanup_releases_initialized_npu_once(handler):
+    with (
+        patch("torch.npu", create=True) as npu,
+        patch("torch.cuda.is_initialized", return_value=False),
+        patch("torch.cuda.empty_cache") as cuda,
+    ):
+        npu.is_initialized.return_value = True
+        handler.cleanup()
+        handler.cleanup()
+        assert handler.generator is None
+        npu.empty_cache.assert_called_once()
+        cuda.assert_not_called()
 
 
 def _generate_video(handler, **overrides):
