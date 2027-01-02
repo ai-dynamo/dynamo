@@ -45,7 +45,11 @@ from dynamo.common.multimodal.image_loader import (
     image_cache_scope_from_request,
 )
 from dynamo.common.multimodal.media_source import decode_data_uri, describe_media_source
-from dynamo.common.multimodal.nvdec_decoder import probe_video_codec, should_use_nvdec
+from dynamo.common.multimodal.nvdec_decoder import (
+    _reject_incomplete_mp4,
+    probe_video_codec,
+    should_use_nvdec,
+)
 from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.utils.token_ids import token_ids_to_list
 from dynamo.llm.exceptions import InvalidArgument
@@ -767,6 +771,7 @@ class MultimodalRequestProcessor:
                                 policy=self._url_policy,
                                 max_bytes=self.max_file_size_bytes,
                             )
+                        await asyncio.to_thread(_reject_incomplete_mp4, content)
                         # Dual decode path: H.264/H.265 via NVDEC (hardware); other
                         # codecs via the vendor cv2 loader. NVDEC failure falls back.
                         nvdec_video = None

@@ -16,6 +16,7 @@ Usage:
 """
 
 import asyncio
+import copy
 import functools
 import logging
 import os
@@ -44,6 +45,7 @@ from dynamo.common.multimodal.image_loader import (
     inkling2_rgb,
 )
 from dynamo.common.multimodal.media_source import decode_data_uri_head
+from dynamo.common.multimodal.nvdec_decoder import _reject_incomplete_mp4
 
 logger = logging.getLogger(__name__)
 
@@ -108,11 +110,28 @@ def configure_vllm_media_connector(model_config: Any = None) -> None:
 # Lazy registration — only register if vLLM is available.
 try:
     from urllib3.util import parse_url
-    from vllm.multimodal.media import MEDIA_CONNECTOR_REGISTRY, MediaConnector
+    from vllm.multimodal.media import (
+        MEDIA_CONNECTOR_REGISTRY,
+        MediaConnector,
+        VideoMediaIO,
+    )
     from vllm.multimodal.media.audio import AudioMediaIO
     from vllm.multimodal.media.image import ImageMediaIO
 
     from dynamo.common.multimodal.vllm_image import vllm_rgb
+
+    def _checked_video_io(media_io: Any) -> Any:
+        if not isinstance(media_io, VideoMediaIO):
+            return media_io
+
+        def load_bytes(data: bytes) -> Any:
+            _reject_incomplete_mp4(data)
+            return media_io.load_bytes(data)
+
+        # Keep the caller's decoder unchanged if another load uses it concurrently.
+        checked_io = copy.copy(media_io)
+        checked_io.load_bytes = load_bytes
+        return checked_io
 
     @MEDIA_CONNECTOR_REGISTRY.register("dynamo")
     class DynamoMediaConnector(MediaConnector):
@@ -178,7 +197,7 @@ try:
         # checked before it.
         def load_from_url(self, url: str, media_io: Any, **kwargs: Any) -> Any:
             check_remote_url_allowed(url, UrlValidationPolicy.from_env())
-            return super().load_from_url(url, media_io, **kwargs)
+            return super().load_from_url(url, _checked_video_io(media_io), **kwargs)
 
         async def load_from_url_async(
             self,
@@ -201,6 +220,7 @@ try:
             """
             policy = UrlValidationPolicy.from_env()
             await validate_media_url(url, policy)
+            media_io = _checked_video_io(media_io)
             if url[:5].lower() == "data:":
                 try:
                     return await super().load_from_url_async(

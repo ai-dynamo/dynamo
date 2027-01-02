@@ -50,6 +50,7 @@ from dynamo.common.multimodal.media_source import (
 )
 from dynamo.common.multimodal.nvdec_decoder import (
     DISABLE_ENV,
+    _reject_incomplete_mp4,
     nvdec_available,
     probe_video_codec,
     should_use_nvdec,
@@ -636,6 +637,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
             # If nothing is fetched and no error occurs, the caller retains the URL.
             return None
 
+        await asyncio.to_thread(_reject_incomplete_mp4, content)
         codec: str | None = None
         try:
             codec = probe_video_codec(content)
