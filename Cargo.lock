@@ -3340,6 +3340,7 @@ dependencies = [
  "async-trait",
  "dynamo-backend-common",
  "dynamo-model-card",
+ "dynamo-parsers",
  "dynamo-runtime",
  "dynamo-trtllm",
  "futures",

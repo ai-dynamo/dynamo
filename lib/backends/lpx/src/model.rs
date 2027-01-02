@@ -46,6 +46,8 @@ pub(crate) struct DiscoveredEngine {
     pub(crate) served_model_aliases: Vec<String>,
     pub(crate) context_length: u32,
     pub(crate) supports_json_object: bool,
+    pub(crate) supports_json_schema: bool,
+    pub(crate) supports_structural_tag: bool,
     pub(crate) kv_block_size: Option<u32>,
     pub(crate) total_kv_blocks: Option<u64>,
     pub(crate) max_running_requests: Option<u64>,
@@ -107,6 +109,12 @@ impl DiscoveredEngine {
         }
 
         let generation = model.generation.unwrap_or_default();
+        let supports = |mode| {
+            generation.guided_decoding.as_ref().is_some_and(|guided| {
+                guided.supported == Some(true)
+                    && guided.modes().any(|advertised| advertised == mode)
+            })
+        };
         let capacity = server.capacity.unwrap_or_default();
         let kv_block_size = capacity.kv_block_size.filter(|size| *size > 0);
         Ok(Self {
@@ -122,12 +130,9 @@ impl DiscoveredEngine {
                 .filter(|alias| !alias.is_empty())
                 .collect(),
             context_length,
-            supports_json_object: generation.guided_decoding.is_some_and(|guided| {
-                guided.supported == Some(true)
-                    && guided
-                        .modes()
-                        .any(|mode| mode == pb::GuidedDecodingMode::JsonObject)
-            }),
+            supports_json_object: supports(pb::GuidedDecodingMode::JsonObject),
+            supports_json_schema: supports(pb::GuidedDecodingMode::JsonSchema),
+            supports_structural_tag: supports(pb::GuidedDecodingMode::StructuralTag),
             kv_block_size,
             // Counted in `kv_block_size` blocks, so meaningless without one.
             total_kv_blocks: kv_block_size.and(capacity.total_kv_blocks.filter(|count| *count > 0)),
@@ -189,7 +194,7 @@ impl DiscoveredEngine {
             "grpc_service".to_string(),
             serde_json::Value::String("openengine.v1.Inference".to_string()),
         )]);
-        if self.supports_json_object {
+        if self.supports_json_object || self.supports_json_schema || self.supports_structural_tag {
             // The mask applies to the first token, even when the chat prompt opens a thought.
             runtime_data.insert(
                 TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY.to_owned(),

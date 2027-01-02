@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
@@ -74,16 +74,19 @@ pub const SPEC_DECODE_RUNTIME_KEY: &str = "spec_decode";
 /// compatibility with workers that expect the frontend's structural tag to
 /// model an already-opened reasoning block.
 ///
-/// For bare JSON responses, this key supplies no grammar timing information
-/// when absent. Inferring immediate grammar from this key requires an
-/// explicit `false`.
+/// For bare JSON, `false` means the grammar starts at the first token.
+/// With `true`, only the effective GPT-OSS (Harmony) parser assumes that
+/// timing. It expects the engine to use the same GPT-OSS reasoner, which
+/// always reports that reasoning has ended.
 pub const TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY: &str =
     "tool_call_structural_tag_excludes_reasoning";
 
 /// A backend consumes the reasoning prefix only when `require_reasoning` is true
 /// on the request. An explicit `false` means no engine-side reasoning gate.
-/// Missing metadata leaves reasoning in the frontend grammar and does not prove
-/// immediate activation for bare structured responses.
+/// This request gate also applies to GPT-OSS.
+///
+/// For bare JSON, grammar timing is unknown if neither gate is present,
+/// both gates are present, or either value is invalid.
 pub const TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY: &str =
     "tool_call_structural_tag_reasoning_gate";
 

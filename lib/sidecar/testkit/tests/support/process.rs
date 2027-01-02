@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::path::PathBuf;
@@ -254,6 +254,7 @@ impl Frontend {
             .host("127.0.0.1")
             .port(address.port())
             .enable_cmpl_endpoints(true)
+            .enable_chat_endpoints(true)
             .build()
             .unwrap();
         let watcher = Arc::new(ModelWatcher::new(
@@ -292,6 +293,13 @@ impl Frontend {
             service,
             watcher: watcher_task,
         }
+    }
+
+    #[allow(dead_code)] // only the router suite sends chat requests
+    pub fn chat(&self, body: &serde_json::Value) -> reqwest::RequestBuilder {
+        self.client
+            .post(self.url.replace("/v1/completions", "/v1/chat/completions"))
+            .json(body)
     }
 
     pub fn generate(&self, model: &str, is_streaming: bool) -> reqwest::RequestBuilder {

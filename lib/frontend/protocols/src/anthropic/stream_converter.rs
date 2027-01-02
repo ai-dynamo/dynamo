@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Converts a stream of chat completion SSE chunks into Anthropic Messages API SSE events.
@@ -1180,6 +1180,7 @@ pub mod test_fixtures {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            immediate_json: false,
         }
     }
 
@@ -1254,6 +1255,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            immediate_json: false,
         }
     }
 
@@ -2108,6 +2110,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            immediate_json: false,
         }
     }
 
@@ -3030,6 +3033,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            immediate_json: false,
         }
     }
 

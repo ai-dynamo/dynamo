@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{HashMap, HashSet, hash_map::Entry};
@@ -128,6 +128,11 @@ impl AllowedToolsRequest {
 }
 
 impl ToolAllowlist {
+    /// A native structural tag can require one specific function name.
+    pub fn named(name: String) -> Self {
+        Self(HashSet::from([name]))
+    }
+
     #[allow(deprecated)]
     pub fn validate_response(
         &self,

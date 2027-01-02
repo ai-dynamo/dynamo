@@ -1,5 +1,5 @@
 ---
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: Structural Tag (Guided Decoding for Tool Calls)
 subtitle: Constrain model output to valid tool call format using xgrammar structural tags
@@ -377,7 +377,43 @@ and the engine version. Versions below are the ones Dynamo's images pin.
 | vLLM sidecar (`dynamo-vllm-sidecar`) | On for vLLM 0.33 or later, including release candidates and development builds; off for older vLLM | Older vLLM gRPC servers reject these tags. |
 | SGLang sidecar (`dynamo-sglang-sidecar`) | On | |
 | TensorRT-LLM sidecar (`dynamo-trtllm-sidecar`) | Off | Enable with `--dyn-structural-tag` or `DYN_STRUCTURAL_TAG=true`. |
-| LPX sidecar (`dynamo-lpx-sidecar`) | Not supported | Rejects any `--dyn-structural-tag` value other than `false`. |
+| LPX sidecar (`dynamo-lpx-sidecar`) | Off | The engine must advertise structural tags. For Hermes, use `--dyn-tool-call-parser hermes --dyn-structural-tag '{"scope":"always"}'`. Guidance starts at the first token. LPX rejects `reasoning_boundary=backend`. |
+
+For LPX, send a JSON object in `guided_json`. The frontend also sends
+the generated structural tag as an object. LPX rejects strings that
+contain serialized JSON. The engine must advertise the selected mode.
+LPX can use object mode for `{"type":"object"}`. Other schemas need
+JSON Schema support. For split serving, check both workers. Restart the
+sidecar after an engine capability change.
+
+Omit `guided_decoding_backend` and `guided_whitespace_pattern` with LPX.
+LPX rejects either modifier on a guide it receives. In the Rust frontend,
+a modifier applies to an explicit constraint or a response format in use.
+It does not create a guide or modify a tool guide by itself. When a forced
+tool call replaces a response format, it also replaces its modifiers.
+The Python frontends can forward modifiers from an ignored format.
+
+LPX applies the grammar from the first token. For required and named
+Hermes calls, the Rust frontend decides whether to include a reasoning
+prefix before it selects a worker. Use the same tag policy, parsers and
+grammar timing for all token chat workers on a route. Discovery compares
+the normalized tag policy and parser settings. A worker with incompatible
+settings must wait for the last old registration to expire. A stopped
+process can still have a live registration.
+
+Give each replacement a new instance ID or wait for the old registration
+to disappear before you reuse its ID. To change the guide modes that
+the engine supports, drain the route first. Use separate namespaces to
+serve both configurations at the same time.
+
+The Rust frontend records the decoder's grammar timing for each request
+attempt. Discovery publishes each decoder's settings before admission.
+A standalone router can report the decoder ID in routing metadata. The
+report fills an empty record. It cannot replace an earlier record for a
+forwarding endpoint. If the frontend loses its configuration watch or
+has no timing for the recorded worker, it uses the configured parser. At the token limit, a literal reasoning marker in
+an unfinished JSON string can then split the answer. Check the finish
+reason and discard partial JSON.
 
 The `vllm` and `sglang` chat processors apply the same scope and schema policy,
 with these differences:

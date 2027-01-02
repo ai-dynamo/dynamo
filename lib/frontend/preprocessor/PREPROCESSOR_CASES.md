@@ -104,11 +104,55 @@ can seed `<think>` after a merged tool result; see
 
 ### JSON answers with an open reasoning prompt
 
-For a JSON response format or a top-level `guided_json` without a tool
-envelope, use the selected decode worker's grammar timing. When JSON must
-start at the first token, pass the answer through unchanged. A reasoning
-marker inside a string is part of the answer. For unknown or deferred
-timing, keep the reasoning parser. A JSON object can be a private thought.
+Use the final guide and the selected decode worker's grammar timing.
+If a JSON guide starts at the first token, skip reasoning parsing. For a
+forced JSON call, keep tool extraction. For a JSON answer, pass the text
+through unchanged, even if automatic tools are available. A reasoning
+or tool marker inside a string is part of the answer. Keep reasoning
+usage accounting. Preserve a positive count from the engine.
+
+The collector keeps the immediate JSON decision for each choice.
+Preserve the exact content and finish reason, even for an unfinished
+document at the token limit. A field named `name` can be answer data.
+A standalone parser without a final guide must still extract native calls
+when tools are allowed. For a conditional gate, both paths use the
+rendered MiniMax M3 or GLM prompt when it sets the reasoning state.
+
+Select Harmony stop visibility after tool selection. Keep a matched
+model stop hidden for immediate JSON, including a forced tool schema.
+A native frame or commentary before a delayed grammar needs the call
+terminator. Keep literal stop text in JSON strings in both cases.
+With only a GPT-OSS reasoning parser, promote native call stops only
+if the selected unified family handles Harmony tools.
+
+The GPT-OSS native reasoner in vLLM immediately reports the end of
+reasoning. Start a bare JSON answer in the response state even if the
+prompt ends in an assistant header. A per-request reasoning gate can
+still defer JSON when the request requires reasoning.
+
+A named tool with only empty arguments can use an exact regex for
+`{}`. Apply the JSON rule to this forced tool. Keep normal parsing for
+other regular expressions and for structural tags. A forced tool name
+alone does not specify the guide. With unknown or deferred timing, the
+configured parser still selects the reasoning boundary. With only a
+Qwen3 reasoning parser and a JSON object response format, automatic
+selection uses the legacy parser. A leading brace can cause the whole
+thought, closing marker and answer to appear in content. The v2 parser
+separates a complete thought at the marker. Without a marker it can
+also show a thought that starts with a brace as an answer.
+
+Use the decoder's timing at dispatch for the full attempt. Do not use
+the prefill worker's timing. If the decoder leaves or another worker
+takes its ID, keep the original timing for the open response. Reset the
+decision for a new attempt. Migration stays disabled for guided output.
+With a standalone router the first worker report
+identifies the decoder. Unknown timing keeps parser recovery active.
+
+A closed worker configuration watch makes timing unknown. For example,
+with `qwen3_coder` and `qwen3` under automatic selection, an immediate
+worker with a live watch keeps the unfinished `{"draft":"plan</think>{}`
+as content. With a closed watch, the parser puts `{"draft":"plan` in
+reasoning and `{}` in content. Both outputs keep the length stop.
 
 ## PRE.4 — `tool_choice` forcing guided JSON
 

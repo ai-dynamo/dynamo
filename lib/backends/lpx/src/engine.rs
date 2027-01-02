@@ -62,7 +62,8 @@ pub struct LpxEngineOptions {
     /// worker's `component` with the decode role's, and sets the KV-routing,
     /// indexer and metrics-label settings from what the engine reports. A
     /// parser the caller set is kept; one left unset is the engine's.
-    /// `route_to_encoder` and `structural_tag` are not supported.
+    /// Structural tags require a capable engine and a frontend-owned reasoning
+    /// boundary. Route-to-encoder requests are unsupported.
     pub worker: WorkerConfig,
 }
 
@@ -93,9 +94,12 @@ impl LpxEngineOptions {
                 "route-to-encoder is not supported by the LPX sidecar",
             ));
         }
-        if worker.structural_tag.is_some() {
+        use dynamo_model_card::local_model::runtime_config::StructuralTagReasoningBoundary;
+        if worker.structural_tag.as_ref().is_some_and(|config| {
+            config.reasoning_boundary == StructuralTagReasoningBoundary::Backend
+        }) {
             return Err(invalid_argument(
-                "--dyn-structural-tag is not supported by the LPX sidecar",
+                "LPX applies guides at the first token and cannot use reasoning_boundary=backend",
             ));
         }
         Ok(())
@@ -184,6 +188,11 @@ async fn discover(options: LpxEngineOptions) -> Result<(LpxEngine, WorkerConfig)
     let server_info = probe.server_info(deadline).await?;
     let discovered = DiscoveredEngine::check(server_info, model_info, mode)?;
     discovered.check_served_name(options.served_model_name.as_deref())?;
+    if options.worker.structural_tag.is_some() && !discovered.supports_structural_tag {
+        return Err(invalid_argument(
+            "--dyn-structural-tag requires engine support for GUIDED_DECODING_MODE_STRUCTURAL_TAG",
+        ));
+    }
     let load = probe
         .load(deadline.min(Instant::now() + load::GET_LOAD_TIMEOUT))
         .await?;
@@ -231,6 +240,8 @@ impl LLMEngine for LpxEngine {
             reports_load = discovered.load.is_some(),
             supports_cache_salt = discovered.supports_cache_salt,
             supports_json_object = discovered.supports_json_object,
+            supports_json_schema = discovered.supports_json_schema,
+            supports_structural_tag = discovered.supports_structural_tag,
             connections,
             "LPX OpenEngine server identified"
         );
@@ -239,7 +250,7 @@ impl LLMEngine for LpxEngine {
 
     async fn generate(
         &self,
-        request: PreprocessedRequest,
+        mut request: PreprocessedRequest,
         ctx: GenerateContext,
     ) -> Result<OutputStream, DynamoError> {
         let client = self.connected()?;
@@ -256,6 +267,15 @@ impl LLMEngine for LpxEngine {
                 Ok(proto)
             },
         );
+        let mut state = ResponseState::new(&request, &self.discovered);
+        // The RPC owns the serialized guide. A stop can arrive while we free a
+        // large JSON tree, so sample cancellation after that work.
+        request.sampling_options.guided_decoding = None;
+        // Release template metadata before checking for a stop. Keep nvext
+        // for the second cache salt check on a staged handoff.
+        if let Some(serde_json::Value::Object(extra)) = &mut request.extra_args {
+            extra.remove("reasoning_parser_kwargs");
+        }
         let (proto_request, rejection, is_cleanup) = match prepared {
             Ok(proto_request) => {
                 if let Some(prefill) = &request.prefill_result
@@ -297,13 +317,13 @@ impl LLMEngine for LpxEngine {
                 }
             }
         };
-        let mut state = ResponseState::new(&request, &self.discovered);
-        // A decode leg must dispatch even after cancellation to release staged
-        // prefill KV. Cancellation known before dispatch uses a one-token cleanup,
+        // A decode leg must dispatch even after cancellation to try to release
+        // staged prefill KV. Cancellation known before dispatch uses a one-token cleanup,
         // and every cleanup dispatch is abandoned after RPC_TIMEOUT.
         // Dropping a hybrid engine's stream only detaches delivery; a request
         // already dispatched runs until its own stopping conditions are met.
         let needs_handoff_dispatch = request.prefill_result.is_some();
+        drop(request);
         let stopped_ctx = ctx.inner_arc();
         // Hoisted so the loop below does not rebuild the boxed future per token.
         let mut request_cancellation = Box::pin(async move { stopped_ctx.stopped().await });
@@ -320,13 +340,15 @@ impl LLMEngine for LpxEngine {
                     %request_id,
                     engine = &*self.discovered.engine_name,
                     timeout = ?client::RPC_TIMEOUT,
-                    "Decode handoff cleanup attempt abandoned after timeout; prefill blocks stay held until their lease expires"
+                    "Decode handoff cleanup timed out; unclaimed prefill blocks remain until lease expiry"
                 );
                 None
             },
             result = client.generate(proto_request, trace_headers()) => Some(result),
         };
-        if let Some(error) = rejection {
+        // A failed cleanup can already have claimed the session. Never turn
+        // cancellation or local rejection into a retryable dispatch error.
+        if is_cleanup {
             if let Some(Err(status)) = &dispatched {
                 tracing::warn!(
                     %request_id,
@@ -336,7 +358,10 @@ impl LLMEngine for LpxEngine {
                 );
             }
             drop(dispatched);
-            return Ok(single(Err(error)));
+            return Ok(single(match rejection {
+                Some(error) => Err(error),
+                None => Ok(cancelled(&state)),
+            }));
         }
         let mut stream = match dispatched {
             None => return Ok(single(Ok(cancelled(&state)))),

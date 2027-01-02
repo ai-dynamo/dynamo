@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! # Model Deployment Card
@@ -1554,6 +1554,39 @@ impl ModelDeploymentCard {
                     &self.runtime_config,
                     crate::local_model::runtime_config::GENERATE_ENGINE_INFO_RUNTIME_KEY,
                 );
+
+                // A token chat route builds one preprocessor from the first card.
+                // Discovery normalizes legacy tag settings before this check. A
+                // parser can also require tags without an explicit tag policy.
+                if self.requires_preprocessing() && self.model_type.supports_chat() {
+                    let config = &self.runtime_config;
+                    use crate::local_model::runtime_config::{
+                        TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+                        TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+                    };
+                    if config.structural_tag.is_some()
+                        || !config.exclude_tools_when_tool_choice_none
+                        || config.tool_call_parser.is_some()
+                        || config.reasoning_parser.is_some()
+                    {
+                        append_contract_checksum(&mut bytes_to_hash, "structural_tag", &serde_json::json!({
+                            "config": config.structural_tag,
+                            "tool_call_parser": config.tool_call_parser,
+                            "reasoning_parser": config.reasoning_parser,
+                            "exclude_tools_when_tool_choice_none": config.exclude_tools_when_tool_choice_none,
+                        }));
+                    }
+                    // Parser overrides apply later, so isolate active grammar
+                    // gates even on cards without parsers. Missing equals false.
+                    for key in [
+                        TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY,
+                        TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY,
+                    ] {
+                        if config.runtime_flag_enabled(key) {
+                            append_runtime_contract_checksum(&mut bytes_to_hash, config, key);
+                        }
+                    }
+                }
 
                 // Tower/connector LoRA changes vLLM's multimodal cache identity.
                 // Isolate such workers from the default/missing=false WorkerSet
@@ -4502,6 +4535,109 @@ mod ownership_tests {
             nemotron.mdcsum(),
             "88381ff5b5f10389bacc63e1e2bac947a76ffc5b32c4864b7499f0d10928a96e"
         );
+    }
+
+    #[test]
+    fn token_chat_workers_isolate_structural_tag_policy() {
+        for (input, model, separate) in [
+            (ModelInput::Tokens, ModelType::Chat, true),
+            (ModelInput::Text, ModelType::Chat, false),
+            (ModelInput::Tokens, ModelType::Completions, false),
+        ] {
+            let checksum = |configure: fn(&mut ModelRuntimeConfig)| {
+                let mut card = ModelDeploymentCard::with_name_only("model");
+                card.model_input = input;
+                card.model_type = model;
+                configure(&mut card.runtime_config);
+                card.mdcsum().to_owned()
+            };
+            let disabled = checksum(|_| {});
+            let enabled = checksum(|config| config.structural_tag = Some(Default::default()));
+            let strict = checksum(|config| {
+                config.structural_tag = Some(StructuralTagConfig {
+                    schema: StructuralTagSchemaMode::Strict,
+                    ..Default::default()
+                });
+            });
+            assert_eq!(disabled != enabled, separate);
+            assert_eq!(enabled != strict, separate);
+
+            // Some parser families require tags even without operator opt-in.
+            let intrinsic = checksum(|config| config.tool_call_parser = Some("kimi_k2".into()));
+            assert_eq!(disabled != intrinsic, separate);
+            let reasoning = checksum(|config| config.reasoning_parser = Some("qwen3".into()));
+            assert_eq!(disabled != reasoning, separate);
+            let keep_tools = checksum(|config| {
+                config.structural_tag = Some(Default::default());
+                config.exclude_tools_when_tool_choice_none = false;
+            });
+            assert_eq!(enabled != keep_tools, separate);
+            let bare = checksum(|config| config.exclude_tools_when_tool_choice_none = false);
+            assert_eq!(disabled != bare, separate);
+        }
+    }
+
+    #[test]
+    fn token_chat_workers_keep_grammar_timing_across_parser_overrides() {
+        use crate::local_model::runtime_config::{
+            TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY as NATIVE,
+            TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY as GATE,
+        };
+
+        for (input, model, parser, tags, separate) in [
+            (ModelInput::Tokens, ModelType::Chat, None, true, true),
+            (ModelInput::Tokens, ModelType::Chat, None, false, true),
+            (
+                ModelInput::Tokens,
+                ModelType::Chat,
+                Some("hermes"),
+                false,
+                true,
+            ),
+            (
+                ModelInput::Tokens,
+                ModelType::Chat,
+                Some("gpt_oss"),
+                false,
+                true,
+            ),
+            (
+                ModelInput::Tokens,
+                ModelType::Chat,
+                Some("kimi_k2"),
+                false,
+                true,
+            ),
+            (ModelInput::Text, ModelType::Chat, None, true, false),
+            (
+                ModelInput::Tokens,
+                ModelType::Completions,
+                None,
+                true,
+                false,
+            ),
+        ] {
+            let checksum = |flags: &[(&str, bool)]| {
+                let mut card = ModelDeploymentCard::with_name_only("model");
+                card.model_input = input;
+                card.model_type = model;
+                card.runtime_config.tool_call_parser = parser.map(str::to_owned);
+                card.runtime_config.structural_tag = tags.then(Default::default);
+                for &(key, enabled) in flags {
+                    card.runtime_config
+                        .runtime_data
+                        .insert(key.into(), enabled.into());
+                }
+                card.mdcsum().to_owned()
+            };
+            assert_eq!(checksum(&[]), checksum(&[(GATE, false)]));
+            assert_eq!(checksum(&[]), checksum(&[(NATIVE, false)]));
+            let request = checksum(&[(GATE, true)]);
+            let always = checksum(&[(NATIVE, true)]);
+            assert_eq!(request != checksum(&[]), separate);
+            assert_eq!(always != checksum(&[]), separate);
+            assert_eq!(always != request, separate);
+        }
     }
 
     #[test]

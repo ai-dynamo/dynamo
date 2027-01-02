@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Tool-choice guided decoding policy for OpenAI chat requests.
@@ -89,12 +89,24 @@ impl OpenAIPreprocessor {
         let tools = request
             .validated_effective_tools()
             .map_err(|error| invalid_argument(error.to_string(), None))?;
+        let deferred_stops =
+            Self::defer_tool_parser_stops(request, &common_request.sampling_options);
         let constraint = self.try_apply_tool_choice_guided_decoding(
             request,
             common_request,
             prompt_prefill.into(),
             tools.as_ref(),
         )?;
+        // A delayed worker can emit native tool calls before grammar activation.
+        if deferred_stops
+            && (!crate::ResponseGrammarContext::has_bare_json(
+                &common_request.sampling_options,
+                constraint.installs_guided_json(),
+            ) || self.delayed_harmony_json(common_request.require_reasoning))
+        {
+            self.expose_tool_parser_stops(request, &mut common_request.stop_conditions)
+                .map_err(|err| invalid_argument(err.to_string(), None))?;
+        }
         // Beam: a forced choice, an applicable `strict` tool, or explicit single-call mode
         // promises enforcement. When preprocessing could not install a tool grammar (the
         // prompt left the final channel open, the schema is outside the grammar, explicit
@@ -151,6 +163,30 @@ impl OpenAIPreprocessor {
         let parser_tool_choice = convert_tool_choice(tool_choice);
 
         self.validate_structured_output_composition(request, tool_choice, tools)?;
+
+        // The tool parser expects a JSON object for each function's arguments.
+        // This restriction does not apply to an assistant's own JSON answer.
+        if is_forced_tool_choice {
+            for tool in tools {
+                if let ChatCompletionToolChoiceOption::Named(named) = tool_choice
+                    && named.function.name != tool.function.name
+                {
+                    continue;
+                }
+                let Some(schema) = &tool.function.parameters else {
+                    continue;
+                };
+                let excludes_object = match schema.get("type") {
+                    Some(Value::String(kind)) => kind != "object",
+                    Some(Value::Array(kinds)) => !kinds.iter().any(|kind| kind == "object"),
+                    _ => schema == &Value::Bool(false),
+                };
+                if excludes_object {
+                    const MESSAGE: &str = "Forced tool arguments must allow a JSON object. Put arrays and scalars in object properties.";
+                    return Err(invalid_argument(MESSAGE, Some(MESSAGE)));
+                }
+            }
+        }
 
         if is_forced_tool_choice && has_explicit_guided_decoding {
             return Err(invalid_argument(
@@ -224,12 +260,10 @@ impl OpenAIPreprocessor {
             return Ok(GuidedToolConstraint::None);
         }
 
-        if is_forced_tool_choice
-            && has_response_format_constraint
-            && let Some(gd) = common_request.sampling_options.guided_decoding.as_mut()
-        {
-            // OpenAI `response_format` applies to assistant content, not tool calls.
-            gd.json = None;
+        if is_forced_tool_choice && has_response_format_constraint {
+            // A forced tool replaces the content format. Discard its modifiers
+            // too, even when the native tool parser installs no guide.
+            common_request.sampling_options.guided_decoding = None;
         }
 
         // Beam's grammar is built here, BEFORE the generic structural-tag path, and the
@@ -2787,6 +2821,72 @@ mod tests {
     }
 
     #[test]
+    fn grammar_policy_modifiers_stay_with_the_content_constraint() {
+        use dynamo_model_card::local_model::runtime_config::StructuralTagScope;
+        let hermes = preprocessor("hermes", StructuralTagMode::Off);
+        let mut tagged = preprocessor("hermes", StructuralTagMode::On);
+        Arc::get_mut(&mut tagged)
+            .unwrap()
+            .runtime_config
+            .structural_tag
+            .as_mut()
+            .unwrap()
+            .scope = StructuralTagScope::Always;
+        let kimi = preprocessor("kimi_k3", StructuralTagMode::Off);
+        let named = json!({"type":"function","function":{"name":"get_weather"}});
+        for (backend, pattern) in [
+            (Some("xgrammar"), None),
+            (None, Some("[ ]?")),
+            (Some(""), None),
+            (None, None),
+        ] {
+            let guide = |processor: &OpenAIPreprocessor, mut req: NvCreateChatCompletionRequest| {
+                req.common.guided_decoding_backend = backend.map(String::from);
+                req.common.guided_whitespace_pattern = pattern.map(String::from);
+                let mut common = processor
+                    .builder(&req)
+                    .unwrap()
+                    .token_ids(vec![1])
+                    .build()
+                    .unwrap();
+                processor
+                    .apply_tool_choice_guided_decoding(&req, &mut common, false)
+                    .unwrap();
+                common.sampling_options.guided_decoding
+            };
+            assert!(guide(&hermes, request(json!({}))).is_none());
+            let auto = guide(&tagged, request(json!({"tools":tools()}))).unwrap();
+            assert!(auto.structural_tag.is_some());
+            assert!(auto.backend.is_none());
+            assert!(auto.whitespace_pattern.is_none());
+            let format = json!({"type":"json_object"});
+            for content in [
+                json!({"guided_json":{"type":"object"}}),
+                json!({"response_format":format}),
+            ] {
+                let installed = guide(&hermes, request(content)).unwrap();
+                assert!(installed.json.is_some());
+                assert_eq!(installed.backend.as_deref(), backend);
+                assert_eq!(installed.whitespace_pattern.as_deref(), pattern);
+            }
+            for ignored in [None, Some(&format)] {
+                let forced = |choice: &Value| {
+                    request(json!({"tools":tools(),"tool_choice":choice,"response_format":ignored}))
+                };
+                let schema = guide(&hermes, forced(&named)).unwrap();
+                assert!(schema.json.is_some());
+                let tag = guide(&tagged, forced(&named)).unwrap();
+                assert!(tag.structural_tag.is_some());
+                for generated in [schema, tag] {
+                    assert!(generated.backend.is_none());
+                    assert!(generated.whitespace_pattern.is_none());
+                }
+                assert!(guide(&kimi, forced(&json!("required"))).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn structural_tag_off_preserves_kimi_k2_required_native_tag() {
         let request = request(json!({
             "tools": tools(),
@@ -2834,6 +2934,48 @@ mod tests {
                 .as_ref()
                 .and_then(|guided| guided.structural_tag.as_ref())
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn forced_tool_arguments_must_allow_an_object() {
+        let preprocessor = preprocessor("hermes", StructuralTagMode::Off);
+        let apply = |fields| {
+            preprocessor.apply_tool_choice_guided_decoding(
+                &request(fields),
+                &mut preprocessed_request(),
+                false,
+            )
+        };
+        let named = json!({"type":"function","function":{"name":"f"}});
+        let array = json!({"type":"array","items":{"type":"integer"}});
+        let wrapper = json!({"type":"object","properties":{"xs":array},"required":["xs"]});
+        for choice in [json!("required"), named.clone()] {
+            for schema in [array.clone(), json!({"type":["integer","string"]})] {
+                let error = apply(json!({"tools":[{"type":"function",
+                    "function":{"name":"f","parameters":schema}}],"tool_choice":choice}))
+                .unwrap_err();
+                assert!(
+                    error.to_string().contains("must allow a JSON object"),
+                    "{error}"
+                );
+            }
+            assert!(
+                apply(json!({"tools":[{"type":"function",
+                "function":{"name":"f","parameters":wrapper}}],"tool_choice":choice}))
+                .is_ok()
+            );
+        }
+        assert!(
+            apply(json!({"tools":[
+            {"type":"function","function":{"name":"other","parameters":array}},
+            {"type":"function","function":{"name":"f","parameters":wrapper}}
+        ],"tool_choice":named}))
+            .is_ok()
+        );
+        assert_eq!(
+            apply(json!({"guided_json":array})).unwrap(),
+            GuidedToolConstraint::None
         );
     }
 
@@ -3216,7 +3358,12 @@ mod tests {
                 grammar.render(CallMode::Auto, tool_definitions.clone(), true, Some(&event)),
             ),
             (
-                json!({"tools": tools(), "tool_choice": "required", "response_format": schema_format}),
+                json!({
+                    "tools": tools(),
+                    "tool_choice": "required",
+                    "response_format": schema_format,
+                    "guided_decoding_backend": "guidance"
+                }),
                 grammar.render(
                     CallMode::Required,
                     tool_definitions.clone(),
@@ -3235,8 +3382,12 @@ mod tests {
             ),
         ] {
             let request = request(extra.clone());
-            let mut common_request = preprocessed_request();
-            common_request.sampling_options.guided_decoding = guided_json(&event);
+            let mut common_request = preprocessor
+                .builder(&request)
+                .unwrap()
+                .token_ids(vec![1])
+                .build()
+                .unwrap();
 
             let applied = preprocessor
                 .apply_tool_choice_guided_decoding(&request, &mut common_request, false)
@@ -3245,6 +3396,11 @@ mod tests {
             assert_eq!(applied, GuidedToolConstraint::None, "{extra}");
             let guided = common_request.sampling_options.guided_decoding.unwrap();
             assert!(guided.json.is_none(), "{extra}");
+            assert_eq!(
+                guided.backend.as_deref(),
+                extra.get("guided_decoding_backend").and_then(Value::as_str),
+                "{extra}"
+            );
             assert_eq!(
                 guided.grammar.as_deref(),
                 Some(expected.as_str()),

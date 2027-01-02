@@ -14,8 +14,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use dynamo_backend_common::{
-    BackendError, CompletionUsage, DynamoError, ErrorType, FinishReason, GuidedDecodingOptions,
-    LLMEngineOutput, PrefillResult, PreprocessedRequest, PromptTokensDetails, StopReason, usage,
+    BackendError, DynamoError, ErrorType, FinishReason, GuidedDecodingOptions, LLMEngineOutput,
+    PrefillResult, PreprocessedRequest, PromptTokensDetails, StopReason, usage,
 };
 
 use crate::client::{
@@ -241,36 +241,72 @@ fn guided_decoding(
         ));
     }
 
-    if guided.choice.is_some()
+    use pb::guided_decoding::Guide;
+    // The common validator counts only nonempty lists as constraints.
+    if guided
+        .choice
+        .as_ref()
+        .is_some_and(|values| !values.is_empty())
         || guided.regex.is_some()
         || guided.grammar.is_some()
-        || guided.structural_tag.is_some()
     {
         return Err(invalid_argument(
-            "LPX guided decoding does not support choice, regex, grammar or structural_tag",
+            "LPX guided decoding does not support choice, regex or grammar",
         ));
     }
-    let Some(json) = &guided.json else {
-        return Ok(None);
+    // Only the exact object sentinel can use JsonObject. Preserve every
+    // additional field and let the engine check the requested schema or tag.
+    let guide = match (&guided.json, &guided.structural_tag) {
+        (None, None) => return Ok(None),
+        (Some(_), Some(_)) => {
+            return Err(invalid_argument(
+                "LPX guided decoding cannot combine JSON Schema and structural_tag",
+            ));
+        }
+        (Some(json), None)
+            if json.as_object().is_some_and(|schema| {
+                schema.len() == 1 && schema.get("type").is_some_and(|kind| kind == "object")
+            }) =>
+        {
+            if engine.supports_json_object {
+                Guide::JsonObject(pb::JsonObjectConstraint {})
+            } else if engine.supports_json_schema {
+                Guide::JsonSchema(json.to_string())
+            } else {
+                return Err(invalid_argument(
+                    "engine does not advertise guided decoding mode GUIDED_DECODING_MODE_JSON_OBJECT",
+                ));
+            }
+        }
+        (Some(schema), None) => {
+            if !engine.supports_json_schema {
+                return Err(invalid_argument(
+                    "engine does not advertise guided decoding mode GUIDED_DECODING_MODE_JSON_SCHEMA (JSON Schema)",
+                ));
+            }
+            if !schema.is_object() {
+                return Err(invalid_argument(
+                    "LPX guided decoding requires a JSON Schema object",
+                ));
+            }
+            Guide::JsonSchema(schema.to_string())
+        }
+        (None, Some(tag)) => {
+            if !engine.supports_structural_tag {
+                return Err(invalid_argument(
+                    "engine does not advertise guided decoding mode GUIDED_DECODING_MODE_STRUCTURAL_TAG (structural_tag)",
+                ));
+            }
+            if !tag.is_object() {
+                return Err(invalid_argument(
+                    "LPX guided decoding requires a structural_tag object",
+                ));
+            }
+            Guide::StructuralTag(tag.to_string())
+        }
     };
-    // The frontend uses this exact value for object mode. Dropping any
-    // additional key could weaken the requested schema.
-    if !json.as_object().is_some_and(|schema| {
-        schema.len() == 1 && schema.get("type").is_some_and(|kind| kind == "object")
-    }) {
-        return Err(invalid_argument(
-            "LPX guided decoding does not support JSON Schema",
-        ));
-    }
-    if !engine.supports_json_object {
-        return Err(invalid_argument(
-            "engine does not advertise guided decoding mode GUIDED_DECODING_MODE_JSON_OBJECT",
-        ));
-    }
     Ok(Some(pb::GuidedDecoding {
-        guide: Some(pb::guided_decoding::Guide::JsonObject(
-            pb::JsonObjectConstraint {},
-        )),
+        guide: Some(guide),
         backend: String::new(),
     }))
 }
@@ -444,7 +480,7 @@ impl ResponseState {
                     .and_then(|details| details.cached_tokens)
             }),
             kept_stops: KeptStops::new(request),
-            // LPX accepts only bare JSON objects and starts them at token zero.
+            // Bare JSON starts at token zero. Tags keep their reasoning and tool parsers.
             immediate_json: request
                 .sampling_options
                 .guided_decoding
@@ -563,7 +599,7 @@ impl ResponseState {
         // The final usage is authoritative over the streamed counts, but never
         // counts fewer tokens than the output carries: the hybrid engine counts
         // the stop token it withholds and the LPU-only engine does not.
-        if let Some(reported) = reported {
+        if let Some(reported) = &reported {
             if reported.prompt_tokens != 0 {
                 self.prompt_tokens = reported.prompt_tokens;
             }
@@ -573,6 +609,23 @@ impl ResponseState {
             if self.handoff_cached_tokens.is_none() {
                 cached_tokens = reported.cached_prompt_tokens;
             }
+        }
+        let mut completion_usage = usage(self.prompt_tokens, self.completion_tokens);
+        completion_usage.prompt_tokens_details = cached_tokens.map(|cached| PromptTokensDetails {
+            cached_tokens: Some(cached.min(self.prompt_tokens)),
+            ..Default::default()
+        });
+        // Reasoning tokens are part of completion usage. Leave a missing or
+        // zero count to the frontend estimator.
+        let reasoning_tokens = reported
+            .and_then(|usage| usage.reasoning_tokens)
+            .unwrap_or_default()
+            .min(self.completion_tokens);
+        if reasoning_tokens > 0 {
+            completion_usage
+                .completion_tokens_details
+                .get_or_insert_default()
+                .reasoning_tokens = Some(reasoning_tokens);
         }
         Ok(LLMEngineOutput {
             token_ids,
@@ -585,13 +638,7 @@ impl ResponseState {
                 }
                 pb::stop_match::Match::StopText(text) => StopReason::String(text),
             }),
-            completion_usage: Some(CompletionUsage {
-                prompt_tokens_details: cached_tokens.map(|cached| PromptTokensDetails {
-                    cached_tokens: Some(cached.min(self.prompt_tokens)),
-                    ..Default::default()
-                }),
-                ..usage(self.prompt_tokens, self.completion_tokens)
-            }),
+            completion_usage: Some(completion_usage),
             ..Default::default()
         })
     }

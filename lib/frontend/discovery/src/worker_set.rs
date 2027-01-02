@@ -1,10 +1,11 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! A WorkerSet represents a group of workers behind one serving endpoint. Each
 //! WorkerSet owns a complete pipeline (engines, KV router, prefill router) built
 //! from its specific ModelDeploymentCard.
 
+use std::collections::HashMap;
 use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
@@ -33,6 +34,7 @@ use crate::types::{
     },
 };
 use crate::{allocator::AllocatorTrimOnDrop, chat_input::ChatInputPolicy};
+use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_model_card::{
     decision::DecisionExecution, model_card::ModelDeploymentCard, model_type::ModelType,
 };
@@ -256,6 +258,9 @@ pub struct WorkerSet {
 
     runtime_configs: Option<RuntimeConfigWatch>,
 
+    /// The chat parser must see the same registration as worker admission.
+    pub(crate) chat_configs: Option<watch::Sender<HashMap<u64, ModelRuntimeConfig>>>,
+
     /// Cancels background work created while materializing this WorkerSet.
     lifecycle_cancellation: Option<CancellationToken>,
 
@@ -312,6 +317,7 @@ impl WorkerSet {
             encoder_router: None,
             instance_count_rx: None,
             runtime_configs: None,
+            chat_configs: None,
             lifecycle_cancellation: None,
             allocator_trim: None,
             allocator_trim_wrapped: false,
@@ -810,6 +816,7 @@ impl WorkerSet {
             encoder_router: self.encoder_router.clone(),
             instance_count_rx: self.instance_count_rx.clone(),
             runtime_configs: self.runtime_configs.clone(),
+            chat_configs: self.chat_configs.clone(),
             lifecycle_cancellation: self
                 .lifecycle_cancellation
                 .as_ref()

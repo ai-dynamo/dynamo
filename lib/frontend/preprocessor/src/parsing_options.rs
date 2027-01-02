@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! The request-level tool-call and reasoning gates that the frontend's HTTP handlers apply to a
@@ -49,19 +49,23 @@ pub fn apply_request_tool_call_parsing_options(
         .response_format
         .as_ref()
         .is_some_and(|format| !matches!(format, dynamo_protocols::types::ResponseFormat::Text));
-    let mut uses_structural_tag = crate::structural_tag::structural_tag_decision(
-        (
-            parsing_options.tool_call_parser.as_deref(),
-            parsing_options.reasoning_parser.as_deref(),
-        ),
-        &converted_tool_choice,
-        &converted_tools,
-        request.inner.parallel_tool_calls,
-        structural_tag_config,
-        has_structured_output,
-        parsing_options.exclude_tools_when_tool_choice_none,
-    )?
-    .is_required();
+    // Match apply_tool_choice_guided_decoding. An explicit guide controls
+    // the answer even if the operator enables tags for automatic tools.
+    let explicit_guide = crate::tool_choice::has_explicit_guided_decoding(request);
+    let mut uses_structural_tag = !explicit_guide
+        && crate::structural_tag::structural_tag_decision(
+            (
+                parsing_options.tool_call_parser.as_deref(),
+                parsing_options.reasoning_parser.as_deref(),
+            ),
+            &converted_tool_choice,
+            &converted_tools,
+            request.inner.parallel_tool_calls,
+            structural_tag_config,
+            has_structured_output,
+            parsing_options.exclude_tools_when_tool_choice_none,
+        )?
+        .is_required();
     let is_forced_tool_choice = matches!(
         tool_choice,
         ChatCompletionToolChoiceOption::Required | ChatCompletionToolChoiceOption::Named(_)
@@ -69,7 +73,7 @@ pub fn apply_request_tool_call_parsing_options(
     if !uses_structural_tag
         && !is_forced_tool_choice
         && has_structured_output
-        && !crate::tool_choice::has_explicit_guided_decoding(request)
+        && !explicit_guide
         && let Some((parser_name, _)) =
             crate::structural_tag::SelectedStructuralTagBuilder::for_unified_parser(
                 parsing_options.tool_call_parser.as_deref(),
@@ -456,6 +460,27 @@ mod tests {
             result.guided_tool_constraint,
             GuidedToolConstraint::GuidedJsonRequired
         );
+    }
+
+    #[test]
+    fn explicit_json_answer_precedes_automatic_hermes_tags() {
+        use dynamo_model_card::local_model::runtime_config::{
+            StructuralTagConfig, StructuralTagScope,
+        };
+        let options = ParsingOptions {
+            tool_call_parser: Some("hermes".into()),
+            reasoning_parser: Some("qwen3".into()),
+            structural_tag: Some(StructuralTagConfig {
+                scope: StructuralTagScope::Always,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut request = request(json!("auto"));
+        request.common.guided_json = Some(json!({"type":"object"}));
+        let result = apply_request_tool_call_parsing_options(options, &request).unwrap();
+        assert!(result.json_answer);
+        assert_eq!(result.guided_tool_constraint, GuidedToolConstraint::None);
     }
 
     // The registry-builder gap this test suite exists to close: a non-Kimi parser

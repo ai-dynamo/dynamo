@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use dynamo_frontend_protocols::worker;
@@ -48,6 +48,7 @@ fn drive_moved_jail(
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                immediate_json: false,
             })
         })
 }
@@ -534,6 +535,7 @@ fn make_text_chunk(
         llm_metrics: None,
         tool_call_completion: Vec::new(),
         model_eos: Vec::new(),
+        immediate_json: false,
     }
 }
 
@@ -684,6 +686,7 @@ async fn apply_structural_tag_jail_with_parser_and_choice(
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            immediate_json: false,
         })
     })
     .collect()

@@ -10,6 +10,10 @@ use std::sync::atomic::Ordering;
 
 use dynamo_backend_common::transport::startup_deadline;
 use dynamo_backend_common::{FinishReason, GuidedDecodingOptions};
+use dynamo_parsers::tool_calling::{
+    StructuralTagSchemaMode, ToolCallFormatBuildContext, ToolChoice, ToolDefinition,
+    parsers::get_tool_parser_map,
+};
 use tracing::Instrument;
 use tracing_subscriber::{Layer, layer::SubscriberExt};
 
@@ -139,14 +143,27 @@ async fn the_bootstrap_rejects_a_served_model_name_the_engine_does_not_report() 
 #[tokio::test]
 async fn an_in_band_error_ends_the_stream() {
     let fake = FakeEngine::new(AGG).with_behavior(Behavior::ErrorAfterFirstToken);
+    *fake.0.model_info.lock().unwrap() =
+        model_with_guide_and_cache_salt(pb::GuidedDecodingMode::StructuralTag);
     let server = FakeServer::start(fake).await;
-    let engine = started(&server, AGG).await;
-    let outputs = collect(&engine, request()).await;
-    let [Ok(token), Err(error)] = outputs.as_slice() else {
-        panic!("one token, then the error, then nothing: {outputs:?}");
-    };
-    assert!(token.finish_reason.is_none());
-    assert_backend(error, BackendError::EngineShutdown);
+    let engine = discover_and_start(&server, AGG).await;
+    for guide in [
+        None,
+        Some(GuidedDecodingOptions {
+            structural_tag: Some(hermes_tag(&ToolChoice::Auto, false, "Rome")),
+            ..Default::default()
+        }),
+    ] {
+        let mut request = request();
+        request.sampling_options.guided_decoding = guide;
+        let outputs = collect(&engine, request).await;
+        let [Ok(token), Err(error)] = outputs.as_slice() else {
+            panic!("one token, then the error, then nothing: {outputs:?}");
+        };
+        assert_eq!(token.token_ids, [fake::FIRST_TOKEN]);
+        assert!(token.finish_reason.is_none());
+        assert_backend(error, BackendError::EngineShutdown);
+    }
 }
 
 #[tokio::test]
@@ -187,8 +204,131 @@ fn model_with_guide_and_cache_salt(mode: pb::GuidedDecodingMode) -> pb::ModelInf
     model
 }
 
+fn hermes_tag(choice: &ToolChoice, starts_in_reasoning: bool, city: &str) -> Value {
+    let tools = [ToolDefinition {
+        name: "weather".into(),
+        parameters: Some(json!({
+            "type":"object", "properties":{"city":{"type":"string","enum":[city]}},
+            "required":["city"], "additionalProperties":false
+        })),
+        strict: Some(true),
+    }];
+    get_tool_parser_map()["hermes"]
+        .structural_tag_builder
+        .as_ref()
+        .unwrap()
+        .build_tool_call_format(&ToolCallFormatBuildContext {
+            tool_choice: choice,
+            tools: &tools,
+            parallel_tool_calls: Some(false),
+            schema_mode: StructuralTagSchemaMode::Auto,
+            starts_in_reasoning,
+        })
+        .unwrap()
+        .unwrap()
+}
+
 #[tokio::test]
-async fn only_object_mode_reaches_an_engine_that_also_offers_choices_schema_and_regex() {
+async fn structural_tag_registration_requires_explicit_support() {
+    use pb::GuidedDecodingMode::{JsonSchema, StructuralTag};
+    for (mode, supported) in [
+        (JsonSchema, Some(true)),
+        (StructuralTag, None),
+        (StructuralTag, Some(false)),
+        (StructuralTag, Some(true)),
+    ] {
+        let fake = FakeEngine::new(AGG);
+        let mut model = model_with_guide_and_cache_salt(mode);
+        model
+            .generation
+            .as_mut()
+            .unwrap()
+            .guided_decoding
+            .as_mut()
+            .unwrap()
+            .supported = supported;
+        *fake.0.model_info.lock().unwrap() = model;
+        let server = FakeServer::start(fake).await;
+        let mut config = options(&server.endpoint);
+        config.worker.structural_tag = Some(Default::default());
+        let result = discover(config).await;
+        if mode == StructuralTag && supported == Some(true) {
+            let (engine, worker) = result.unwrap();
+            assert!(worker.structural_tag.is_some());
+            engine.start(0).await.unwrap();
+            for choice in [
+                ToolChoice::Auto,
+                ToolChoice::Required,
+                ToolChoice::Named("weather".into()),
+            ] {
+                for open in [false, true] {
+                    let tag = hermes_tag(&choice, open, "Rome");
+                    assert_eq!(
+                        tag["format"]["type"],
+                        if open && !matches!(choice, ToolChoice::Auto) {
+                            "sequence"
+                        } else {
+                            "triggered_tags"
+                        }
+                    );
+                    let mut request = request();
+                    request.require_reasoning = open;
+                    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+                        structural_tag: Some(tag.clone()),
+                        ..Default::default()
+                    });
+                    let outputs =
+                        tokio::time::timeout(Duration::from_secs(5), collect(&engine, request))
+                            .await
+                            .unwrap();
+                    let [Ok(first), Ok(last)] = outputs.as_slice() else {
+                        panic!("expected one token and a stop, got {outputs:?}");
+                    };
+                    assert_eq!(first.token_ids, [fake::FIRST_TOKEN]);
+                    assert!(first.extra_args.is_none());
+                    assert!(first.finish_reason.is_none());
+                    assert_eq!(last.token_ids, [fake::EOS_TOKEN]);
+                    assert_eq!(last.finish_reason, Some(FinishReason::Stop));
+                    let sent = std::mem::take(&mut *server.fake.0.requests.lock().unwrap());
+                    assert_eq!(sent.len(), 1);
+                    assert_eq!(
+                        sent[0].guided.as_ref().unwrap().guide,
+                        Some(pb::guided_decoding::Guide::StructuralTag(tag.to_string()))
+                    );
+                }
+            }
+            engine.cleanup().await.unwrap();
+        } else {
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("GUIDED_DECODING_MODE_STRUCTURAL_TAG")
+            );
+
+            // Plain registration is valid, but a tag must still fail before Generate.
+            let engine = discover_and_start(&server, AGG).await;
+            let mut request = request();
+            request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+                structural_tag: Some(hermes_tag(&ToolChoice::Auto, true, "Rome")),
+                ..Default::default()
+            });
+            let outputs = tokio::time::timeout(Duration::from_secs(5), collect(&engine, request))
+                .await
+                .unwrap();
+            assert_backend(
+                outputs[0].as_ref().expect_err("unavailable structural tag"),
+                BackendError::InvalidArgument,
+            );
+            assert!(server.fake.requests().is_empty());
+            engine.cleanup().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn json_guides_reach_the_engine_but_backend_overrides_choices_and_regex_do_not() {
     use pb::GuidedDecodingMode::{Choice, JsonObject, JsonSchema, Regex};
     let fake = FakeEngine::new(AGG);
     let mut model = model_with_guide_and_cache_salt(JsonObject);
@@ -218,10 +358,6 @@ async fn only_object_mode_reaches_an_engine_that_also_offers_choices_schema_and_
             ..Default::default()
         },
         GuidedDecodingOptions {
-            json: Some(serde_json::json!({"type":"object","required":["answer"]})),
-            ..Default::default()
-        },
-        GuidedDecodingOptions {
             regex: Some("A+".into()),
             ..Default::default()
         },
@@ -234,6 +370,20 @@ async fn only_object_mode_reaches_an_engine_that_also_offers_choices_schema_and_
         );
     }
     assert!(server.fake.requests().is_empty());
+    let schema = json!({"type":"object","required":["answer"]});
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(schema.clone()),
+        ..Default::default()
+    });
+    let outputs = send(request.clone()).await.expect("schema");
+    assert_eq!(
+        outputs[0].as_ref().unwrap().extra_args.as_deref(),
+        Some(&json!({"immediate_json":true}))
+    );
+    assert_eq!(
+        outputs.last().unwrap().as_ref().unwrap().finish_reason,
+        Some(FinishReason::Stop)
+    );
     request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
         json: Some(serde_json::json!({"type":"object"})),
         ..Default::default()
@@ -244,13 +394,20 @@ async fn only_object_mode_reaches_an_engine_that_also_offers_choices_schema_and_
         Some(FinishReason::Stop)
     );
     let sent = server.fake.requests();
-    assert_eq!(sent.len(), 1);
+    assert_eq!(sent.len(), 2);
     assert_eq!(
-        sent[0].kv.as_ref().unwrap().cache_salt.as_deref(),
-        Some("tenant")
+        sent[0].guided.as_ref().unwrap().guide,
+        Some(pb::guided_decoding::Guide::JsonSchema(schema.to_string()))
     );
+    for rpc in &sent {
+        assert_eq!(
+            rpc.kv.as_ref().unwrap().cache_salt.as_deref(),
+            Some("tenant")
+        );
+        assert!(rpc.guided.as_ref().unwrap().backend.is_empty());
+    }
     assert_eq!(
-        sent[0].guided,
+        sent[1].guided,
         Some(pb::GuidedDecoding {
             guide: Some(pb::guided_decoding::Guide::JsonObject(
                 pb::JsonObjectConstraint {}
@@ -307,6 +464,73 @@ async fn a_guided_decode_preserves_the_session_and_salt_even_on_rejection() {
             );
             assert_eq!(budget, Some(1));
             assert!(sent[0].guided.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn split_schema_and_tag_rejections_send_one_cleanup_for_the_original_session() {
+    use pb::GuidedDecodingMode::{Choice, JsonSchema, StructuralTag};
+    use pb::guided_decoding::Guide;
+    for mode in [JsonSchema, StructuralTag] {
+        for supported in [true, false] {
+            let fake = FakeEngine::new(DECODE);
+            *fake.0.model_info.lock().unwrap() =
+                model_with_guide_and_cache_salt(if supported { mode } else { Choice });
+            let server = FakeServer::start(fake).await;
+            let mut config = options(&server.endpoint);
+            config.worker.disaggregation_mode = DECODE;
+            config.transport = transport();
+            config.transport.max_message_size_bytes = NonZeroUsize::new(4096).unwrap();
+            let (engine, _) = discover(config).await.unwrap();
+            engine.start(0).await.unwrap();
+
+            // Only the enum value changes across the transport size limit.
+            for city in ["Rome", &"x".repeat(5000)] {
+                let (mut request, kv) = namespaced_decode_request(Some("tenant"));
+                request.stop_conditions.max_tokens = Some(7);
+                let mut guided = GuidedDecodingOptions::default();
+                let expected = if mode == JsonSchema {
+                    let schema = json!({"type":"string","enum":[city]});
+                    guided.json = Some(schema.clone());
+                    Guide::JsonSchema(schema.to_string())
+                } else {
+                    let tag = hermes_tag(&ToolChoice::Required, false, city);
+                    guided.structural_tag = Some(tag.clone());
+                    Guide::StructuralTag(tag.to_string())
+                };
+                request.sampling_options.guided_decoding = Some(guided);
+                let outputs =
+                    tokio::time::timeout(Duration::from_secs(5), collect(&engine, request))
+                        .await
+                        .expect("decode or cleanup");
+                let sent = std::mem::take(&mut *server.fake.0.requests.lock().unwrap());
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0].kv, Some(kv));
+                let budget = sent[0].stopping.as_ref().unwrap().max_tokens;
+                if supported && city == "Rome" {
+                    assert_eq!(
+                        outputs.last().unwrap().as_ref().unwrap().finish_reason,
+                        Some(FinishReason::Stop)
+                    );
+                    assert_eq!(budget, Some(7));
+                    assert_eq!(sent[0].guided.as_ref().unwrap().guide, Some(expected));
+                } else {
+                    let [Err(error)] = outputs.as_slice() else {
+                        panic!("expected only the local rejection, got {outputs:?}");
+                    };
+                    assert_backend(error, BackendError::InvalidArgument);
+                    let reason = if supported {
+                        "exceeds the 4096-byte limit"
+                    } else {
+                        mode.as_str_name()
+                    };
+                    assert!(error.message().contains(reason), "{error}");
+                    assert_eq!(budget, Some(1));
+                    assert!(sent[0].guided.is_none());
+                }
+            }
+            engine.cleanup().await.unwrap();
         }
     }
 }
@@ -380,9 +604,69 @@ async fn an_oversized_json_request_attempts_cleanup_once_and_returns_the_size_er
     assert_eq!(server.fake.requests().len(), 2);
 }
 
+/// The client sees a failed RPC both before and after the server claims
+/// the session. Neither case permits a second handoff.
+#[tokio::test]
+async fn a_failed_cleanup_preserves_cancellation_or_rejection_without_replay() {
+    for behavior in [
+        Behavior::RefuseHandoff,
+        Behavior::LoseHandoffReply,
+        Behavior::ExpiredHandoff,
+    ] {
+        for cancelled in [false, true] {
+            let fake = FakeEngine::new(DECODE).with_behavior(behavior);
+            *fake.0.model_info.lock().unwrap() =
+                model_with_guide_and_cache_salt(pb::GuidedDecodingMode::JsonObject);
+            let server = FakeServer::start(fake).await;
+            let engine = discover_and_start(&server, DECODE).await;
+            let (mut request, kv) = namespaced_decode_request(Some("tenant"));
+            let context = dynamo_backend_common::testing::mock_context();
+            let mut guide = GuidedDecodingOptions::default();
+            if cancelled {
+                context.stop_generating();
+                guide.json = Some(json!({"type":"object"}));
+            } else {
+                guide.structural_tag = Some(hermes_tag(&ToolChoice::Required, false, "Rome"));
+            }
+            request.sampling_options.guided_decoding = Some(guide);
+            let mut stream =
+                tokio::time::timeout(Duration::from_secs(5), open(&engine, request, context))
+                    .await
+                    .expect("cleanup dispatch");
+            let terminal = next_within(&mut stream).await;
+            if cancelled {
+                assert_eq!(
+                    terminal.unwrap().finish_reason,
+                    Some(FinishReason::Cancelled)
+                );
+            } else {
+                let error = terminal.expect_err("local rejection");
+                assert_backend(&error, BackendError::InvalidArgument);
+                assert!(
+                    error
+                        .message()
+                        .contains("GUIDED_DECODING_MODE_STRUCTURAL_TAG")
+                );
+            }
+            assert!(stream.next().await.is_none());
+            let sent = server.fake.requests();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].stopping.as_ref().unwrap().max_tokens, Some(1));
+            assert!(sent[0].guided.is_none());
+            assert_eq!(sent[0].kv, Some(kv.clone()));
+            let claimed = server.fake.0.claimed_sessions.lock().unwrap();
+            if matches!(behavior, Behavior::LoseHandoffReply) {
+                assert_eq!(*claimed, [kv.session.unwrap().session_id]);
+            } else {
+                assert!(claimed.is_empty());
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_ambiguous_guided_dispatch_never_sends_a_second_handoff() {
-    let fake = FakeEngine::new(DECODE).with_behavior(Behavior::Unavailable);
+    let fake = FakeEngine::new(DECODE).with_behavior(Behavior::LoseHandoffReply);
     *fake.0.model_info.lock().unwrap() =
         model_with_guide_and_cache_salt(pb::GuidedDecodingMode::JsonObject);
     let server = FakeServer::start(fake).await;
@@ -544,6 +828,9 @@ async fn a_cancelled_decode_leg_finishes_when_cleanup_dispatch_times_out() {
     let terminal = next_within(&mut stream).await.expect("terminal");
     assert_eq!(terminal.finish_reason, Some(FinishReason::Cancelled));
     assert!(stream.next().await.is_none());
+    let sent = server.fake.requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].stopping.as_ref().unwrap().max_tokens, Some(1));
 }
 
 // ---------------------------------------------------------------------------
@@ -603,32 +890,49 @@ async fn cancelled_decode_case(namespace: Option<&str>) {
 /// a decode leg the engine may already hold. Shutdown still wins.
 #[tokio::test]
 async fn a_cancelled_decode_dispatch_is_not_abandoned_mid_flight() {
-    let fake = FakeEngine::new(DECODE).with_behavior(Behavior::NeverOpens);
-    let server = FakeServer::start(fake).await;
-    let engine = Arc::new(started(&server, DECODE).await);
-    let context = dynamo_backend_common::testing::mock_context();
-    let dispatch = tokio::spawn({
-        let engine = Arc::clone(&engine);
-        let context = context.clone();
-        async move {
-            engine
-                .generate(decode_request(), GenerateContext::new(context, None))
-                .await
+    for guided in [false, true] {
+        let fake = FakeEngine::new(DECODE).with_behavior(Behavior::NeverOpens);
+        *fake.0.model_info.lock().unwrap() =
+            model_with_guide_and_cache_salt(pb::GuidedDecodingMode::JsonObject);
+        let server = FakeServer::start(fake).await;
+        let engine = Arc::new(discover_and_start(&server, DECODE).await);
+        let context = dynamo_backend_common::testing::mock_context();
+        let mut request = decode_request();
+        if guided {
+            request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+                json: Some(json!({"type":"object"})),
+                ..Default::default()
+            });
         }
-    });
-    while server.fake.requests().is_empty() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    context.stop_generating();
+        let mut dispatch = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let context = context.clone();
+            async move {
+                engine
+                    .generate(request, GenerateContext::new(context, None))
+                    .await
+            }
+        });
+        while server.fake.requests().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        context.stop_generating();
 
-    engine.cleanup().await.expect("cleanup");
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), dispatch)
-        .await
-        .expect("shutdown releases the dispatch")
-        .expect("dispatch task")
-        .expect("generate");
-    let terminal = next_within(&mut stream).await.expect("terminal");
-    assert_eq!(terminal.finish_reason, Some(FinishReason::Cancelled));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut dispatch)
+                .await
+                .is_err(),
+            "cancellation must leave the handoff pending until shutdown"
+        );
+        engine.cleanup().await.expect("cleanup");
+        let mut stream = tokio::time::timeout(Duration::from_secs(5), dispatch)
+            .await
+            .expect("shutdown releases the dispatch")
+            .expect("dispatch task")
+            .expect("generate");
+        let terminal = next_within(&mut stream).await.expect("terminal");
+        assert_eq!(terminal.finish_reason, Some(FinishReason::Cancelled));
+    }
 }
 
 // ---------------------------------------------------------------------------

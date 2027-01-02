@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
@@ -2617,6 +2617,164 @@ mod tests {
         );
         assert_eq!(*host.admissions.lock().unwrap()[0].borrow(), vec![1, 3]);
         assert_eq!(host.starts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn hermes_tag_policy_changes_rebuild_the_route_after_the_last_lease() {
+        use dynamo_model_card::local_model::runtime_config::{
+            StructuralTagConfig,
+            StructuralTagScope::{self, Always, Auto},
+        };
+        use dynamo_model_card::model_type::{ModelInput, ModelType};
+
+        fn worker(id: u64, scope: Option<StructuralTagScope>) -> DesiredInstance {
+            let mut card = ModelDeploymentCard::with_name_only("model");
+            card.model_type = ModelType::Chat;
+            card.model_input = ModelInput::Tokens;
+            card.runtime_config.tool_call_parser = Some("hermes".into());
+            card.runtime_config.structural_tag = scope.map(|scope| StructuralTagConfig {
+                scope,
+                ..Default::default()
+            });
+            // FakeHost reads the checksum from source_path for list snapshots.
+            let mut desired = instance(id, card.mdcsum());
+            card.source_path = desired.card.source_path.take();
+            desired.card = card;
+            desired
+        }
+
+        for (before, after) in [
+            (Some(Always), None),
+            (None, Some(Always)),
+            (Some(Always), Some(Auto)),
+            (Some(Auto), Some(Always)),
+        ] {
+            for overlap in [false, true] {
+                let (host, mut starts) = FakeHost::new();
+                let mut controller = ModelDiscoveryController::new(host.clone());
+                let old = worker(1, before);
+                let new = worker(2, after);
+                controller.apply_added(old.clone());
+                controller.start_queued_builds();
+                host.release.add_permits(1);
+                finish_build(&mut controller).await;
+                starts.try_recv().unwrap();
+                let admitted = host.admissions.lock().unwrap()[0].clone();
+
+                if overlap {
+                    // The old process has exited but its lease is still live.
+                    controller.apply_added(new.clone());
+                    assert_eq!(*admitted.borrow(), vec![1]);
+                    controller.apply_removed(&old.key);
+                } else {
+                    // A new-only list overtakes the watch and adds before removing.
+                    controller.apply_reconciliation(
+                        ReconciliationResult {
+                            revision: controller.revision,
+                            instances: Ok(vec![discovery_instance(&new)]),
+                        },
+                        &NamespaceFilter::Global,
+                    );
+                }
+                assert!(admitted.borrow().is_empty());
+                assert!(admitted.has_changed().is_err());
+                controller.start_queued_builds();
+                host.release.add_permits(1);
+                finish_build(&mut controller).await;
+                let successor = starts.try_recv().unwrap().representative;
+                assert_eq!(
+                    successor.card.runtime_config.structural_tag,
+                    new.card.runtime_config.structural_tag
+                );
+                assert_eq!(*host.admissions.lock().unwrap()[1].borrow(), vec![2]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hermes_timing_stays_with_the_admitted_generation() {
+        use dynamo_model_card::local_model::runtime_config::{
+            TOOL_CALL_STRUCTURAL_TAG_EXCLUDES_REASONING_RUNTIME_KEY as NATIVE,
+            TOOL_CALL_STRUCTURAL_TAG_REASONING_GATE_RUNTIME_KEY as GATE,
+        };
+
+        use dynamo_model_card::model_type::{ModelInput, ModelType};
+
+        fn worker(
+            id: u64,
+            key: &str,
+            delayed: bool,
+            context: u32,
+            override_parser: bool,
+        ) -> DesiredInstance {
+            let mut desired = instance(id, "same");
+            let mut card = ModelDeploymentCard::with_name_only("model");
+            card.model_type = ModelType::Chat;
+            card.model_input = ModelInput::Tokens;
+            card.runtime_config.reasoning_parser = Some("qwen3".into());
+            if !override_parser {
+                card.runtime_config.tool_call_parser = Some("hermes".into());
+            }
+            // Discovery computes the checksum before the frontend override.
+            // Keep the tag policy equal so only timing separates these workers.
+            if override_parser {
+                card.runtime_config.structural_tag = Some(Default::default());
+            }
+            card.runtime_config.context_length = Some(context);
+            card.runtime_config
+                .runtime_data
+                .insert(key.into(), delayed.into());
+            desired.mdc_checksum = card.mdcsum().to_owned();
+            desired.card = card;
+            desired
+        }
+
+        for delayed_key in [NATIVE, GATE] {
+            for (delayed_first, override_parser) in
+                [(true, true), (false, true), (true, false), (false, false)]
+            {
+                let (host, mut starts) = FakeHost::new();
+                let mut controller = ModelDiscoveryController::new(host.clone());
+                let member = |id, delay, ctx| {
+                    worker(
+                        id,
+                        if delay { delayed_key } else { GATE },
+                        delay,
+                        ctx,
+                        override_parser,
+                    )
+                };
+                let a = member(1, delayed_first, 4096);
+                controller.apply_added(a.clone());
+                controller.start_queued_builds();
+                starts.recv().await.unwrap();
+                host.release.add_permits(1);
+                finish_build(&mut controller).await;
+                let old = host.admissions.lock().unwrap()[0].clone();
+                let b = member(2, !delayed_first, 4096);
+                let c = member(3, delayed_first, 4096);
+                let other_context = member(4, !delayed_first, 8192);
+                controller.apply_added(b);
+                controller.apply_added(c.clone());
+                controller.apply_added(other_context);
+                assert_eq!(*old.borrow(), vec![1, 3]);
+                assert_eq!(host.starts.load(Ordering::SeqCst), 1);
+
+                controller.apply_removed(&a.key);
+                assert_eq!(*old.borrow(), vec![3]);
+                controller.apply_removed(&c.key);
+                // A request that is still in prefill cannot dispatch its old
+                // tag to a decoder in the next generation.
+                assert!(old.borrow().is_empty());
+                assert!(old.has_changed().is_err());
+                controller.start_queued_builds();
+                starts.recv().await.unwrap();
+                host.release.add_permits(1);
+                finish_build(&mut controller).await;
+                assert_eq!(*host.admissions.lock().unwrap()[1].borrow(), vec![2]);
+                assert!(old.borrow().is_empty());
+            }
+        }
     }
 
     #[tokio::test]

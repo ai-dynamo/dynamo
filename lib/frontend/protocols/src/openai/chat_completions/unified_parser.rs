@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Ordered reasoning, text, and tool-call parsing through one state machine.
@@ -5706,6 +5706,7 @@ pub(crate) mod tests {
             prompt_logprobs: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            immediate_json: false,
         };
         Annotated::from_data(response)
     }
@@ -10860,6 +10861,7 @@ pub(crate) mod tests {
                 prompt_logprobs: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                immediate_json: false,
             };
             Annotated::from_data(response)
         }
@@ -12459,6 +12461,7 @@ pub(crate) mod tests {
                 prompt_logprobs: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                immediate_json: false,
             };
             Annotated::from_data(response)
         }

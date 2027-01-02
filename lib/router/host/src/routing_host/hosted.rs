@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use dynamo_worker_selection::host::HostedSelectionRequest;
@@ -221,6 +221,16 @@ impl RoutingHost {
         // Stamped after selection, so a session-affinity wait counts too.
         request.stamp_elapsed_since_arrival();
         guard.begin_dispatch(&phase_label, request.content());
+        // Transport fallback can change the worker. Read its policy after
+        // fallback but before the first await on that worker's response.
+        let prepare = |request: &mut PreprocessedRequest, target: AffinityTarget| {
+            let metadata = prepare(request, target)?;
+            let immediate = phase != RequestPhase::Prefill
+                && tracker
+                    .as_ref()
+                    .is_some_and(|t| t.is_json_immediate(target.worker_id));
+            Ok::<_, Error>((metadata, immediate))
+        };
         let dispatch_result = if is_direct && !has_affinity_session {
             let target = target_constraint.expect("Direct routing requires an explicit target");
             await_with_cleanup_policy(
@@ -320,7 +330,7 @@ impl RoutingHost {
             .map(|((metadata, target, occupancy), stream)| (metadata, target, occupancy, stream))
         };
 
-        let (metadata, target, final_occupancy, response_stream) = match dispatch_result {
+        let (prepared, target, final_occupancy, response_stream) = match dispatch_result {
             Ok(result) => result,
             Err(error) => {
                 let expected_target =
@@ -339,6 +349,7 @@ impl RoutingHost {
                 return Err(error);
             }
         };
+        let (metadata, immediate) = prepared;
         guard.retarget_worker(target.worker_id);
         if uses_occupancy {
             tracing::info!(
@@ -365,7 +376,12 @@ impl RoutingHost {
             } else {
                 WORKER_TYPE_DECODE
             };
-            tracker.record_worker(target.worker_id, target.dp_rank, worker_type);
+            tracker.record_dispatched_worker(
+                target.worker_id,
+                target.dp_rank,
+                worker_type,
+                Some(immediate),
+            );
         }
         self.accept_dispatch(
             &mut guard,

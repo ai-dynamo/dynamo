@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
@@ -402,7 +402,7 @@ async fn builtin_direct_uses_bound_soft_affinity_as_exact_target() {
     runtime.shutdown();
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct CompletedBuiltinDispatch {
     worker_ids: Mutex<Vec<u64>>,
     dp_ranks: Mutex<Vec<Option<u32>>>,
@@ -1005,7 +1005,18 @@ async fn builtin_soft_affinity_clears_dp_rank_after_worker_fallback() {
         )
         .await;
 
+        #[derive(Debug)]
+        struct ImmediateOnFallback;
+        impl dynamo_frontend_protocols::request_state::tracker::DecodeGrammarTiming
+            for ImmediateOnFallback
+        {
+            fn is_immediate(&self, id: u64) -> bool {
+                id == 202
+            }
+        }
         let mut first = affinity_request("rank-fallback", Some(101));
+        let first_tracker = Arc::clone(first.ensure_tracker());
+        first_tracker.set_decode_grammar(ImmediateOnFallback);
         first.routing_mut().dp_rank = Some(1);
         let mut stream = host.generate(first).await.unwrap();
         while stream.next().await.is_some() {}
@@ -1014,6 +1025,7 @@ async fn builtin_soft_affinity_clears_dp_rank_after_worker_fallback() {
             .await
             .unwrap();
         while stream.next().await.is_some() {}
+        assert!(!first_tracker.workers().immediate_json);
         assert_eq!(dispatch.dp_ranks.lock().unwrap().as_slice(), &[Some(1); 2]);
 
         if transport_fallback {
@@ -1024,11 +1036,12 @@ async fn builtin_soft_affinity_clears_dp_rank_after_worker_fallback() {
         } else {
             client.set_overloaded_instances(&[101]);
         }
-        let mut stream = host
-            .generate(affinity_request("rank-fallback", None))
-            .await
-            .unwrap();
+        let mut fallback = affinity_request("rank-fallback", None);
+        let tracker = Arc::clone(fallback.ensure_tracker());
+        tracker.set_decode_grammar(ImmediateOnFallback);
+        let mut stream = host.generate(fallback).await.unwrap();
         while stream.next().await.is_some() {}
+        assert!(tracker.workers().immediate_json);
         assert_eq!(
             dispatch.dp_ranks.lock().unwrap().as_slice(),
             &[Some(1), Some(1), None],
@@ -5931,6 +5944,53 @@ async fn kv_stopped_decode_request_without_staged_kv_never_reaches_a_worker() {
     );
 
     drop(router);
+    runtime.shutdown();
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn builtin_binds_decoder_timing_before_dispatch() {
+    #[derive(Debug)]
+    struct RegisteredUntilDispatch(u64, Arc<CompletedBuiltinDispatch>);
+    impl dynamo_frontend_protocols::request_state::tracker::DecodeGrammarTiming
+        for RegisteredUntilDispatch
+    {
+        fn is_immediate(&self, worker_id: u64) -> bool {
+            worker_id == self.0 && self.1.worker_ids.lock().unwrap().is_empty()
+        }
+    }
+
+    let runtime = Runtime::from_current().unwrap();
+    let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let endpoint = distributed
+        .namespace("builtin-decode-timing")
+        .unwrap()
+        .component("workers")
+        .unwrap()
+        .endpoint("generate");
+    let client = endpoint.client().await.unwrap();
+    let load_context = test_load_context(&client).await;
+    endpoint.register_endpoint_instance().await.unwrap();
+    let worker = client.wait_for_instances().await.unwrap()[0].id();
+    let dispatch = Arc::new(CompletedBuiltinDispatch::default());
+    let host = RoutingHost::builder(client, RouterMode::RoundRobin)
+        .load_context(load_context)
+        .dispatch(Arc::clone(&dispatch) as Arc<dyn StreamingDispatch<_, _>>)
+        .build()
+        .await
+        .unwrap();
+    let tracker = Arc::new(RequestTracker::new());
+    tracker.set_decode_grammar(RegisteredUntilDispatch(worker, dispatch));
+    let mut input = request();
+    input.tracker = Some(tracker.clone());
+    let mut stream = host.generate(Context::new(input)).await.unwrap();
+    while stream.next().await.is_some() {}
+    assert!(!tracker.is_json_immediate(worker));
+    assert_eq!(tracker.decode_worker_id(), Some(worker));
+    assert!(tracker.workers().immediate_json);
+    drop(host);
     runtime.shutdown();
 }
 

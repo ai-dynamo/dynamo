@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::io::{ErrorKind, Read, Write};
@@ -49,11 +49,11 @@ fn unsupported_arguments_fail_before_runtime_configuration() {
         ),
         (
             &["--model-path", "model", "--dyn-structural-tag", "true"][..],
-            "--dyn-structural-tag is not supported",
+            "num_worker_threads: Validation error",
         ),
         (
             &["--model-path", "model", "--dyn-structural-tag", "{}"][..],
-            "--dyn-structural-tag is not supported",
+            "num_worker_threads: Validation error",
         ),
         (
             &["--model-path", "model"][..],
@@ -62,6 +62,15 @@ fn unsupported_arguments_fail_before_runtime_configuration() {
         (
             &["--model-path", "model", "--dyn-structural-tag", "false"][..],
             "num_worker_threads: Validation error",
+        ),
+        (
+            &[
+                "--model-path",
+                "model",
+                "--dyn-structural-tag",
+                r#"{"reasoning_boundary":"backend"}"#,
+            ][..],
+            "cannot use reasoning_boundary=backend",
         ),
         (&["--model-path", " "][..], "model-path must not be empty"),
     ] {

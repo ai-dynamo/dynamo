@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use futures::{Stream, StreamExt, TryStreamExt};
@@ -186,6 +186,7 @@ struct DeltaChoice {
     /// The reason the completion was finished (if applicable).
     finish_reason: Option<dynamo_protocols::types::FinishReason>,
     model_eos: bool,
+    immediate_json: bool,
     /// Optional log probabilities for the chat choice.
     logprobs: Option<dynamo_protocols::types::ChatChoiceLogprobs>,
     // Tool-call chunks accumulated in the order they arrived from the stream,
@@ -591,6 +592,7 @@ impl DeltaAggregator {
                                     role: choice_role,
                                     finish_reason: None,
                                     model_eos: false,
+                                    immediate_json: false,
                                     logprobs: None,
                                     tool_call_chunks: BTreeMap::new(),
                                     parser_call_completion: HashMap::new(),
@@ -601,6 +603,7 @@ impl DeltaAggregator {
                                     content_parts: Vec::new(),
                                 });
 
+                        state_choice.immediate_json |= delta.immediate_json;
                         if state_choice.role.is_none() {
                             state_choice.role = choice_role;
                         }
@@ -781,7 +784,8 @@ impl DeltaAggregator {
         }
         if let Some(family) = selected_unified_family {
             for choice in aggregator.choices.values_mut() {
-                if choice.text.is_empty()
+                if choice.immediate_json
+                    || choice.text.is_empty()
                     || choice
                         .tool_calls
                         .as_ref()
@@ -877,11 +881,24 @@ impl DeltaAggregator {
             && parsing_options.tool_call_parser.is_some()
         {
             for choice in aggregator.choices.values_mut() {
-                if choice
-                    .tool_calls
-                    .as_ref()
-                    .is_some_and(|calls| !calls.is_empty())
+                if choice.immediate_json
                     || choice.text.is_empty()
+                    || choice
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|calls| !calls.is_empty())
+                {
+                    continue;
+                }
+
+                // Raw or deferred streams have no immediate timing evidence.
+                // Preserve complete JSON answers that resemble a tool call.
+                if parsing_options.json_answer
+                    && matches!(
+                        parsing_options.guided_tool_constraint,
+                        crate::openai::GuidedToolConstraint::None
+                    )
+                    && serde_json::from_str::<&serde_json::value::RawValue>(&choice.text).is_ok()
                 {
                     continue;
                 }
@@ -953,6 +970,25 @@ impl DeltaAggregator {
             for choice in aggregator.choices.values_mut() {
                 suppress_tool_call_output(choice);
             }
+        }
+
+        // Whole-response recovery can create a new native call after the
+        // stream policy ran. A structural tag still binds the requested name.
+        if parsing_options.guided_tool_constraint.uses_structural_tag()
+            && let Some(dynamo_protocols::types::ChatCompletionToolChoiceOption::Named(named)) =
+                parsing_options.tool_choice.as_ref()
+            && aggregator.choices.values().any(|choice| {
+                choice
+                    .tool_calls
+                    .iter()
+                    .flatten()
+                    .any(|call| call.function.name != named.function.name)
+            })
+        {
+            return Err(DynamoError::builder()
+                .class(dynamo_error::ErrorClass::Internal)
+                .diagnostic("The model returned a different tool than the named choice".to_string())
+                .build());
         }
 
         // Enforce parallel_tool_calls == false as a universal post-parse fallback,
@@ -1658,6 +1694,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            immediate_json: false,
         };
 
         Annotated {
@@ -1711,6 +1748,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            immediate_json: false,
         };
         Annotated {
             data: Some(data),
@@ -1837,6 +1875,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            immediate_json: false,
         };
         let annotated = Annotated {
             data: Some(data),
@@ -1900,6 +1939,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            immediate_json: false,
         };
         Annotated {
             data: Some(data),
@@ -2562,6 +2602,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            immediate_json: false,
         };
 
         // Wrap it in Annotated and create a stream
@@ -4050,6 +4091,206 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unified_json_cutoff_only_bypasses_recovery_for_the_marked_choice() {
+        use dynamo_protocols::types::{FinishReason, Role};
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::unified_json_cutoff_only_bypasses_recovery_for_the_marked_choice"
+            ),
+            &[(dynamo_env_names::llm::DYN_PARSER_VERSION, "auto")],
+        ) {
+            return;
+        }
+        let mut options = ParsingOptions::new(Some("qwen3_coder".into()), Some("qwen3".into()));
+        options.structured_response = true;
+        options.json_answer = true;
+        let prefix = r#"{"draft":"plan</think>{}"#;
+        let deltas = [true, false]
+            .into_iter()
+            .enumerate()
+            .map(|(index, marked)| {
+                let mut delta = create_test_delta(
+                    index as u32,
+                    prefix,
+                    Some(Role::Assistant),
+                    Some(FinishReason::Length),
+                    None,
+                    None,
+                );
+                delta.data.as_mut().unwrap().immediate_json = marked;
+                delta
+            });
+        let result =
+            DeltaAggregator::apply_for_selected_unified_parser(stream::iter(deltas), options)
+                .await
+                .unwrap();
+        let choices = &result.inner.choices;
+        assert_eq!(choices.len(), 2);
+        for choice in choices {
+            assert_eq!(choice.finish_reason, Some(FinishReason::Length));
+            assert!(choice.message.tool_calls.is_none());
+        }
+        assert_eq!(
+            choices[0].message.content,
+            Some(ChatCompletionMessageContent::Text(prefix.into()))
+        );
+        assert!(choices[0].message.reasoning_content.is_none());
+        assert_eq!(
+            choices[1].message.content,
+            Some(ChatCompletionMessageContent::Text("{}".into()))
+        );
+        assert_eq!(
+            choices[1].message.reasoning_content.as_deref(),
+            Some(r#"{"draft":"plan"#)
+        );
+    }
+
+    fn assert_rome_call(calls: &[dynamo_protocols::types::ChatCompletionMessageToolCall]) {
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].id.is_empty());
+        assert_eq!(calls[0].function.name, "weather");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[0].function.arguments).unwrap(),
+            serde_json::json!({"city": "Rome"})
+        );
+    }
+
+    async fn truncated_json_is_preserved_per_choice() {
+        use dynamo_protocols::types::{FinishReason, Role};
+        let mut options = ParsingOptions::new(Some("hermes".into()), Some("qwen3".into()));
+        options.json_answer = true;
+        let mut deltas = vec![];
+        let prefixes = [
+            r#"{"name":"Alice""#,
+            r#"{"text":"start<tool_call>partial"#,
+            r#"{"draft":"plan</think>{}"#,
+        ];
+        for (index, text) in prefixes.iter().enumerate() {
+            let mut delta =
+                create_test_delta(index as u32, text, Some(Role::Assistant), None, None, None);
+            delta.data.as_mut().unwrap().immediate_json = true;
+            let wire = serde_json::to_value(&delta).unwrap();
+            assert!(wire["data"].get("immediate_json").is_none());
+            deltas.push(delta);
+            deltas.push(create_test_delta(
+                index as u32,
+                "",
+                None,
+                Some(FinishReason::Length),
+                None,
+                None,
+            ));
+        }
+        // A different worker can emit a native call for a different choice.
+        deltas.push(create_test_delta(
+            3,
+            r#"<tool_call>{"name":"weather","arguments":{"city":"Rome"}}</tool_call>"#,
+            Some(Role::Assistant),
+            Some(FinishReason::Stop),
+            None,
+            None,
+        ));
+        let response = DeltaAggregator::apply(Box::pin(stream::iter(deltas)), options)
+            .await
+            .unwrap();
+        let choices = &response.inner.choices;
+        assert_eq!(choices.len(), 4);
+        for (choice, prefix) in choices.iter().zip(prefixes) {
+            assert_eq!(
+                choice.message.content,
+                Some(ChatCompletionMessageContent::Text(prefix.into()))
+            );
+            assert!(choice.message.reasoning_content.is_none());
+            assert!(choice.message.tool_calls.is_none());
+            assert_eq!(choice.finish_reason, Some(FinishReason::Length));
+        }
+        assert_rome_call(choices[3].message.tool_calls.as_deref().unwrap());
+        assert_eq!(choices[3].finish_reason, Some(FinishReason::ToolCalls));
+    }
+
+    #[tokio::test]
+    async fn json_answers_survive_tool_recovery() {
+        use crate::openai::GuidedToolConstraint;
+        use dynamo_protocols::types::{ChatCompletionToolChoiceOption, FinishReason, Role};
+        const CHILD: &str = "DYNAMO_JSON_ANSWER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            for version in ["auto", "1"] {
+                let output = crate::test_utils::isolated_command(
+                    "openai::chat_completions::aggregator::tests::json_answers_survive_tool_recovery",
+                )
+                .env(CHILD, version)
+                .env(dynamo_env_names::llm::DYN_PARSER_VERSION, version)
+                .output()
+                .unwrap();
+                crate::test_utils::assert_isolated_success(&output);
+            }
+            return;
+        }
+        truncated_json_is_preserved_per_choice().await;
+        let collect = |text: &str, constraint: GuidedToolConstraint| {
+            let mut options = ParsingOptions::new(Some("hermes".into()), Some("qwen3".into()));
+            options.json_answer = true;
+            options.structured_response = constraint.installs_guided_json();
+            options.tool_choice = Some(match &constraint {
+                GuidedToolConstraint::GuidedJsonNamed { tool_name } => serde_json::from_value(
+                    serde_json::json!({"type":"function","function":{"name":tool_name}}),
+                )
+                .unwrap(),
+                GuidedToolConstraint::GuidedJsonRequired => {
+                    ChatCompletionToolChoiceOption::Required
+                }
+                _ => ChatCompletionToolChoiceOption::Auto,
+            });
+            options.guided_tool_constraint = constraint;
+            let delta = create_test_delta(
+                0,
+                text,
+                Some(Role::Assistant),
+                Some(FinishReason::Stop),
+                None,
+                None,
+            );
+            DeltaAggregator::apply(Box::pin(stream::iter([delta])), options)
+        };
+        for text in [
+            r#"{"name":"Alice","age":30}"#,
+            r#"{"name":"Alice","text":"<tool_call>{\"name\":\"weather\",\"arguments\":{}}</tool_call>"}"#,
+            r#""<tool_call>literal</tool_call>""#,
+        ] {
+            let response = collect(text, GuidedToolConstraint::None).await.unwrap();
+            let choice = &response.inner.choices[0];
+            assert_eq!(
+                choice.message.content,
+                Some(ChatCompletionMessageContent::Text(text.into()))
+            );
+            assert!(choice.message.tool_calls.is_none());
+            assert_eq!(choice.finish_reason, Some(FinishReason::Stop));
+        }
+        for (text, constraint) in [
+            (
+                r#"<tool_call>{"name":"weather","arguments":{"city":"Rome"}}</tool_call>"#,
+                GuidedToolConstraint::None,
+            ),
+            (
+                r#"[{"name":"weather","parameters":{"city":"Rome"}}]"#,
+                GuidedToolConstraint::GuidedJsonRequired,
+            ),
+            (
+                r#"{"city":"Rome"}"#,
+                GuidedToolConstraint::GuidedJsonNamed {
+                    tool_name: "weather".into(),
+                },
+            ),
+        ] {
+            let response = collect(text, constraint).await.unwrap();
+            let choice = &response.inner.choices[0];
+            assert_rome_call(choice.message.tool_calls.as_deref().unwrap());
+            assert_eq!(choice.finish_reason, Some(FinishReason::ToolCalls));
+        }
+    }
+
+    #[tokio::test]
     async fn test_parses_aggregated_tool_call_text_into_tool_calls() {
         let annotated_delta = create_test_delta(
             0,
@@ -4502,6 +4743,7 @@ mod tests {
             tool_call_chunks: BTreeMap::new(),
             parser_call_completion: HashMap::new(),
             model_eos: false,
+            immediate_json: false,
             parser_confirmed_call_ids: HashSet::new(),
             tool_calls: None,
             reasoning_content: Some("Analyzing the question.".to_string()),

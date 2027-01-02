@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use axum::response::sse::Event;
@@ -565,6 +565,7 @@ mod tests {
                 llm_metrics: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                immediate_json: false,
             };
             let annotated = dynamo_runtime::protocols::annotated::Annotated::from_data(data);
             process_chat_response_and_observe_metrics(&annotated, &mut collector, &mut queue_guard);
@@ -614,6 +615,7 @@ mod tests {
             llm_metrics: None,
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            immediate_json: false,
         };
         let event = process_chat_response_using_event_converter_and_observe_metrics(
             EventConverter::from(dynamo_runtime::protocols::annotated::Annotated::from_data(
@@ -682,6 +684,7 @@ mod tests {
             }),
             tool_call_completion: Vec::new(),
             model_eos: Vec::new(),
+            immediate_json: false,
         };
         let annotated = dynamo_frontend_protocols::types::Annotated::from_data(data);
 
@@ -1394,6 +1397,7 @@ mod tests {
                     llm_metrics: None,
                     tool_call_completion: Vec::new(),
                     model_eos: Vec::new(),
+                    immediate_json: false,
                 },
             ),
             event: None,
@@ -1714,6 +1718,7 @@ mod tests {
                 prompt_logprobs: None,
                 tool_call_completion: Vec::new(),
                 model_eos: Vec::new(),
+                immediate_json: false,
             };
             Annotated {
                 data: Some(response),

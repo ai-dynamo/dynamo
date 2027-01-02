@@ -35,7 +35,7 @@ fn json_object_requires_explicit_support_and_keeps_the_output_budget() {
     for unsupported in [
         engine(None, vec![JsonObject as i32]),
         engine(Some(false), vec![JsonObject as i32]),
-        engine(Some(true), vec![Choice as i32, JsonSchema as i32]),
+        engine(Some(true), vec![Choice as i32]),
     ] {
         assert!(!unsupported.supports_json_object);
         assert!(build_generate_request(&request, "test", &unsupported).is_err());
@@ -46,6 +46,21 @@ fn json_object_requires_explicit_support_and_keeps_the_output_budget() {
                 .contains_key("tool_call_structural_tag_reasoning_gate")
         );
     }
+    let tags_only = engine(
+        Some(true),
+        vec![pb::GuidedDecodingMode::StructuralTag as i32],
+    );
+    assert_eq!(
+        tags_only.engine_config().runtime_data["tool_call_structural_tag_reasoning_gate"],
+        false
+    );
+    let schema_only = engine(Some(true), vec![JsonSchema as i32]);
+    let sent = build_generate_request(&request, "test", &schema_only).unwrap();
+    assert_eq!(sent.stopping.unwrap().max_tokens, Some(1));
+    assert_eq!(
+        schema_only.engine_config().runtime_data["tool_call_structural_tag_reasoning_gate"],
+        false
+    );
     let supported = engine(
         Some(true),
         vec![0, Choice as i32, i32::MAX, JsonObject as i32],
@@ -510,6 +525,60 @@ fn engine_usage(prompt: u32, completion: u32, cached: Option<u32>) -> pb::Usage 
 }
 
 #[test]
+fn a_schema_only_worker_requires_explicit_support_and_ignores_an_empty_choice() {
+    for supported in [None, Some(false), Some(true)] {
+        let mut model = model_with_cache_salt(true);
+        model.generation.as_mut().unwrap().guided_decoding = Some(pb::GuidedDecodingCapabilities {
+            supported,
+            modes: vec![pb::GuidedDecodingMode::JsonSchema as i32],
+        });
+        let engine = DiscoveredEngine::check(fake::server_info(AGG), model, AGG).unwrap();
+        for json in [
+            None,
+            Some(json!({"type":"object"})),
+            Some(json!({"type":"string"})),
+        ] {
+            let mut req = request();
+            req.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+                choice: Some(Vec::new()),
+                json: json.clone(),
+                ..Default::default()
+            });
+            let result = build_generate_request(&req, "id", &engine);
+            if supported != Some(true) && json.is_some() {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(
+                    result.unwrap().guided.and_then(|g| g.guide),
+                    json.map(|s| pb::guided_decoding::Guide::JsonSchema(s.to_string()))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn advertised_modes_do_not_allow_conflicting_or_serialized_guides() {
+    let mut engine = discovered(AGG);
+    engine.supports_json_schema = true;
+    engine.supports_json_object = true;
+    engine.supports_structural_tag = true;
+    for (json, structural_tag) in [
+        (Some(json!({"type":"object"})), Some(json!({}))),
+        (Some(json!("{}")), None),
+        (None, Some(json!("{}"))),
+    ] {
+        let mut request = request();
+        request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+            json,
+            structural_tag,
+            ..Default::default()
+        });
+        assert!(build_generate_request(&request, "test", &engine).is_err());
+    }
+}
+
+#[test]
 fn only_the_first_nonempty_json_delta_marks_the_answer_boundary() {
     let mut request = request();
     request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
@@ -531,6 +600,43 @@ fn only_the_first_nonempty_json_delta_marks_the_answer_boundary() {
             .extra_args
             .is_none()
     );
+}
+
+// Match the Harmony decoder fixture. The argument is one token containing
+// a literal return marker. The engine withholds the next, actual return.
+#[test]
+fn forced_schema_counts_a_separate_return_without_decoding_it() {
+    let mut engine = discovered(AGG);
+    engine.supports_json_schema = true;
+    let mut request = request();
+    request.stop_conditions.stop_token_ids_hidden = Some(vec![42, 43]);
+    request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+        json: Some(
+            json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}),
+        ),
+        ..Default::default()
+    });
+    let sent = build_generate_request(&request, "r", &engine).unwrap();
+    assert!(matches!(
+        sent.guided.unwrap().guide,
+        Some(pb::guided_decoding::Guide::JsonSchema(_))
+    ));
+    let mut state = ResponseState::new(&request, &engine);
+    let args = state.convert(token(&[4], Some(0))).unwrap().unwrap();
+    assert_eq!(args.token_ids, [4]);
+    assert_eq!(args.text, None);
+    let stop = state
+        .convert(finished(
+            pb::FinishReason::Stop,
+            Some(pb::stop_match::Match::StopTokenId(43)),
+            None,
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stop.token_ids, [43]);
+    assert_eq!(stop.text.as_deref(), Some(""));
+    assert_eq!(stop.finish_reason, Some(FinishReason::Stop));
+    assert_eq!(stop.completion_usage.unwrap().completion_tokens, 2);
 }
 
 #[test]
@@ -569,6 +675,38 @@ fn tokens_stream_and_the_terminal_carries_authoritative_usage() {
             .and_then(|details| details.cached_tokens),
         Some(2)
     );
+}
+
+#[test]
+fn reported_reasoning_tokens_are_a_subset_of_the_completion() {
+    for (reported, expected) in [
+        (None, None),
+        (Some(0), None),
+        (Some(2), Some(2)),
+        (Some(9), Some(8)),
+    ] {
+        let mut state = ResponseState::new(&request(), &discovered(AGG));
+        let usage = state
+            .convert(finished(
+                pb::FinishReason::Stop,
+                None,
+                Some(pb::Usage {
+                    reasoning_tokens: reported,
+                    ..engine_usage(5, 8, None)
+                }),
+            ))
+            .expect("finished")
+            .expect("terminal")
+            .completion_usage
+            .expect("usage");
+        assert_eq!((usage.completion_tokens, usage.total_tokens), (8, 13));
+        assert_eq!(
+            usage
+                .completion_tokens_details
+                .and_then(|details| details.reasoning_tokens),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -875,16 +1013,14 @@ fn json_object_rejects_unsupported_constraints_and_modifiers() {
         );
     }
     for json in [None, Some(json!({"type":"object"}))] {
-        for choice in [vec![], vec!["A".into(), "B".into()]] {
-            reject(
-                GuidedDecodingOptions {
-                    choice: Some(choice),
-                    json: json.clone(),
-                    ..Default::default()
-                },
-                "choice",
-            );
-        }
+        reject(
+            GuidedDecodingOptions {
+                choice: Some(vec!["A".into(), "B".into()]),
+                json: json.clone(),
+                ..Default::default()
+            },
+            "choice",
+        );
         reject(
             GuidedDecodingOptions {
                 regex: Some("A+".into()),
