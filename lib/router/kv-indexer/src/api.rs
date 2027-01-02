@@ -119,10 +119,10 @@ pub enum WorkerKvQueryResponse {
     },
     /// Events served from the circular buffer with original event IDs. The batch
     /// is recovery-equivalent to replaying the requested `start_event_id` through
-    /// the current buffered tail. If the rank stream contains one or more `Cleared`
-    /// all-domain `Cleared` events, the source may omit events before the latest such
-    /// clear while preserving that clear event and all following events. Domain-scoped
-    /// clears remain ordinary ordered events. `last_event_id` is taken from the same
+    /// the current buffered tail. If the rank stream contains one or more all-domain
+    /// `Cleared` events that name no tier, the source may omit events before the latest
+    /// such clear while preserving that clear event and all following events. Domain-scoped
+    /// and tier-scoped clears remain ordinary ordered events. `last_event_id` is taken from the same
     /// buffer snapshot and should be used as the recovery watermark after applying the
     /// batch.
     Events {

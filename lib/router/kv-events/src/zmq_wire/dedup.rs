@@ -24,7 +24,7 @@ pub enum EventDedupPolicy {
 /// `RefCounted` Stores increment a refcount and Removes pass only when it
 /// reaches zero. `SetLike` events bypass bookkeeping when their producer
 /// guarantees at most one logical residency per owner, tier, and block hash.
-/// Clears reset refcounts for the emitting rank across storage tiers.
+/// Clears reset refcounts for the emitting rank, in the tier they name or across storage tiers.
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EventDedupFilter {
     /// Per-(dp_rank, storage_tier, residency_domain) refcounts.
@@ -107,7 +107,7 @@ impl EventDedupFilter {
                 self.filter_remove_in_domain(dp_rank, tier, domain, policy, data)?,
             ),
             KvCacheEventData::Cleared => {
-                self.clear_rank_domain(dp_rank, domain, policy);
+                self.clear_rank_domain(dp_rank, domain, event.placement.clear_tier, policy);
                 KvCacheEventData::Cleared
             }
         };
@@ -177,19 +177,23 @@ impl EventDedupFilter {
         }
     }
 
-    /// Clear refcounts for one DP rank and residency domain across storage tiers.
+    /// Clear refcounts for one DP rank and residency domain, in `clear_tier` or, when it
+    /// is `None`, across storage tiers.
     pub fn clear_rank_domain(
         &mut self,
         dp_rank: u32,
         domain: ResidencyDomain,
+        clear_tier: Option<StorageTier>,
         policy: EventDedupPolicy,
     ) {
         if policy == EventDedupPolicy::SetLike {
             return;
         }
         self.per_rank_tier
-            .retain(|(tracked_dp_rank, _, tracked_domain), _| {
-                *tracked_dp_rank != dp_rank || *tracked_domain != domain
+            .retain(|(tracked_dp_rank, tracked_tier, tracked_domain), _| {
+                *tracked_dp_rank != dp_rank
+                    || *tracked_domain != domain
+                    || clear_tier.is_some_and(|tier| tier != *tracked_tier)
             });
     }
 

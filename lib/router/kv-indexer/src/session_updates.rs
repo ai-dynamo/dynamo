@@ -31,6 +31,7 @@ struct ResidencyVersions {
     next: AtomicU64,
     by_rank: DashMap<WorkerWithDpRank, AtomicU64>,
     lifecycle_by_rank: DashMap<WorkerWithDpRank, AtomicU64>,
+    lifecycle_by_rank_tier: DashMap<(WorkerWithDpRank, StorageTier), AtomicU64>,
     lifecycle_by_worker_id: DashMap<WorkerId, AtomicU64>,
 }
 
@@ -59,21 +60,37 @@ impl ResidencyVersions {
         }
     }
 
-    fn current_lifecycle(&self, worker: WorkerWithDpRank) -> u64 {
+    fn current_lifecycle(&self, worker: WorkerWithDpRank, tier: StorageTier) -> u64 {
         let rank_version = self
             .lifecycle_by_rank
             .get(&worker)
+            .map_or(0, |version| version.load(Ordering::Acquire));
+        let tier_version = self
+            .lifecycle_by_rank_tier
+            .get(&(worker, tier))
             .map_or(0, |version| version.load(Ordering::Acquire));
         let worker_version = self
             .lifecycle_by_worker_id
             .get(&worker.worker_id)
             .map_or(0, |version| version.load(Ordering::Acquire));
-        rank_version.max(worker_version)
+        rank_version.max(tier_version).max(worker_version)
     }
 
     fn advance_rank_lifecycle(&self, worker: WorkerWithDpRank) {
         let next_version = self.next.fetch_add(1, Ordering::AcqRel) + 1;
         match self.lifecycle_by_rank.entry(worker) {
+            Entry::Occupied(entry) => {
+                entry.get().store(next_version, Ordering::Release);
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(AtomicU64::new(next_version));
+            }
+        }
+    }
+
+    fn advance_rank_tier_lifecycle(&self, worker: WorkerWithDpRank, tier: StorageTier) {
+        let next_version = self.next.fetch_add(1, Ordering::AcqRel) + 1;
+        match self.lifecycle_by_rank_tier.entry((worker, tier)) {
             Entry::Occupied(entry) => {
                 entry.get().store(next_version, Ordering::Release);
             }
@@ -129,8 +146,10 @@ pub(super) enum SessionMutation {
         tier: StorageTier,
         block_hashes: Vec<ExternalSequenceBlockHash>,
     },
+    /// `tier` is the one tier a scoped clear resets; `None` resets every tier.
     Cleared {
         worker: WorkerWithDpRank,
+        tier: Option<StorageTier>,
     },
     WorkerRemoved {
         worker_id: WorkerId,
@@ -175,7 +194,10 @@ impl SessionMutation {
                 tier,
                 block_hashes: removed.block_hashes.clone(),
             }),
-            KvCacheEventData::Cleared => Some(Self::Cleared { worker }),
+            KvCacheEventData::Cleared => Some(Self::Cleared {
+                worker,
+                tier: event.clear_tier,
+            }),
         }
     }
 
@@ -185,7 +207,7 @@ impl SessionMutation {
             | Self::Stored { worker, .. }
             | Self::Inherited { worker, .. }
             | Self::Removed { worker, .. }
-            | Self::Cleared { worker } => Some(*worker),
+            | Self::Cleared { worker, .. } => Some(*worker),
             Self::WorkerRemoved { .. } => None,
         }
     }
@@ -244,7 +266,7 @@ impl SessionMutation {
                 block_hashes,
                 lifecycle_version,
             } => {
-                if residency_versions.current_lifecycle(worker) != lifecycle_version {
+                if residency_versions.current_lifecycle(worker, tier) != lifecycle_version {
                     return;
                 }
                 if let Err(error) = index.update_session_from_stored_blocks_in_tier(
@@ -263,7 +285,7 @@ impl SessionMutation {
                 block_hashes,
                 lifecycle_version,
             } => {
-                if residency_versions.current_lifecycle(worker) != lifecycle_version {
+                if residency_versions.current_lifecycle(worker, tier) != lifecycle_version {
                     return;
                 }
                 index.inherit_stored_blocks(
@@ -287,9 +309,16 @@ impl SessionMutation {
                     &block_hashes,
                 );
             }
-            Self::Cleared { worker } => {
-                residency_versions.advance(worker);
-                index.clear_owner_frontiers(SessionResidencyOwner::Worker(worker));
+            Self::Cleared { worker, tier } => {
+                let owner = SessionResidencyOwner::Worker(worker);
+                // Versions guard route-time device matches only.
+                if tier.is_none_or(StorageTier::is_gpu) {
+                    residency_versions.advance(worker);
+                }
+                match tier {
+                    Some(tier) => index.clear_owner_frontiers_in_tier(owner, tier),
+                    None => index.clear_owner_frontiers(owner),
+                };
             }
             Self::WorkerRemoved { worker_id } => {
                 index.clear_worker_id_frontiers(worker_id);
@@ -443,7 +472,8 @@ impl SessionUpdateSender {
         SessionMutation::from_event(
             event,
             targets_primary,
-            self.residency_versions.current_lifecycle(worker),
+            self.residency_versions
+                .current_lifecycle(worker, event.storage_tier),
         )
     }
 
@@ -451,8 +481,15 @@ impl SessionUpdateSender {
         // Lifecycle generations advance in ingestion order, so a store ingested after a
         // clear carries the new generation even before the clear itself is applied.
         match &mutation {
-            SessionMutation::Cleared { worker } => {
+            SessionMutation::Cleared { worker, tier: None } => {
                 self.residency_versions.advance_rank_lifecycle(*worker);
+            }
+            SessionMutation::Cleared {
+                worker,
+                tier: Some(tier),
+            } => {
+                self.residency_versions
+                    .advance_rank_tier_lifecycle(*worker, *tier);
             }
             SessionMutation::WorkerRemoved { worker_id } => {
                 self.residency_versions.advance_worker_lifecycle(*worker_id);

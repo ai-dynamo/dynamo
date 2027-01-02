@@ -40,7 +40,8 @@ use tokio_util::sync::CancellationToken;
 use crate::approximate_lru::await_lane_reply;
 use crate::kv_cache_groups::{cleared_owners, presence_owner};
 use crate::prelude::{
-    KvCacheEventData, ResidencyOwner, ResidencyOwnerKeyExt, RouterEvent, WorkerId, WorkerWithDpRank,
+    KvCacheEventData, ResidencyOwner, ResidencyOwnerKeyExt, RouterEvent, StorageTier, WorkerId,
+    WorkerWithDpRank,
 };
 use crate::{KvCacheGroupResidency, KvRouterError, panic_payload_message};
 
@@ -50,6 +51,7 @@ enum Task {
     /// The owners of one call that take this lane.
     Declare(Vec<ResidencyOwner>),
     Clear(ResidencyOwner),
+    ClearTier(ResidencyOwner, StorageTier),
     RemoveWorker(WorkerId),
     RemoveWorkerRank(WorkerWithDpRank),
     /// Answered once the lane has applied everything queued before it.
@@ -128,6 +130,7 @@ fn apply_queued(table: &KvCacheGroupResidency, queued: &flume::Receiver<Task>) {
             }
             Task::Declare(owners) => table.declare_layouts(&owners),
             Task::Clear(owner) => table.clear_checkpoints(owner),
+            Task::ClearTier(owner, tier) => table.clear_checkpoints_in_tier(owner, tier),
             Task::RemoveWorker(worker_id) => table.remove_worker(worker_id),
             Task::RemoveWorkerRank(worker) => table.remove_worker_rank(worker),
             Task::Barrier(applied) => {
@@ -322,7 +325,10 @@ impl CheckpointLanes {
         };
         for owner in cleared_owners(event).into_iter().flatten() {
             let lane = self.lane(lanes, owner);
-            lane.send(Task::Clear(owner))?;
+            lane.send(match event.clear_tier {
+                Some(tier) => Task::ClearTier(owner, tier),
+                None => Task::Clear(owner),
+            })?;
             barrier.after(lane)?;
         }
         Ok(barrier)
@@ -585,6 +591,19 @@ mod tests {
         assert!(has_checkpoint(&lanes, worker, 2_000));
         assert!(has_checkpoint(&lanes, sibling, 5));
         assert!(lanes.table().is_hybrid(other));
+    }
+
+    #[tokio::test]
+    async fn a_tier_scoped_clear_leaves_the_owner_s_other_tiers() {
+        let lanes = lanes(2);
+        let worker = WorkerWithDpRank::new(7, 0);
+        consume(&lanes, tagged(event(worker, stored(11))));
+        for (tier, kept) in [(StorageTier::HostPinned, true), (DEVICE, false)] {
+            let mut clear = event(worker, KvCacheEventData::Cleared);
+            clear.clear_tier = Some(tier);
+            pass_on(&lanes, clear).wait().await.unwrap();
+            assert_eq!(has_checkpoint(&lanes, worker, 11), kept, "{tier:?}");
+        }
     }
 
     /// One call declares a fleet: each lane takes its owners as one task,

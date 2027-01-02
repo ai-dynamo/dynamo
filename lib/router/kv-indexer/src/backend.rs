@@ -589,7 +589,7 @@ impl Indexer {
                         tracing::warn!(%error, "Failed to reset primary residency");
                         reset_error.get_or_insert(error);
                     }
-                    for indexer in lower_tier.all() {
+                    for indexer in lower_tier.for_clear(event.clear_tier) {
                         if let Err(error) = indexer.apply_event_and_wait(event.clone()).await {
                             tracing::warn!(%error, "Failed to reset lower-tier residency");
                             reset_error.get_or_insert(error);
@@ -619,7 +619,7 @@ impl Indexer {
                         tracing::warn!(%error, "Failed to reset primary residency");
                         reset_error.get_or_insert(error);
                     }
-                    for indexer in lower_tier.all() {
+                    for indexer in lower_tier.for_clear(event.clear_tier) {
                         if let Err(error) = indexer.apply_event_and_wait(event.clone()).await {
                             tracing::warn!(%error, "Failed to reset lower-tier residency");
                             reset_error.get_or_insert(error);
@@ -794,7 +794,7 @@ impl Indexer {
                     if targets_primary {
                         primary.apply_event_and_wait(event.clone()).await?;
                     }
-                    for indexer in lower_tier.all() {
+                    for indexer in lower_tier.for_clear(event.clear_tier) {
                         indexer.apply_event_and_wait(event.clone()).await?;
                     }
                 } else if targets_primary {
@@ -818,7 +818,7 @@ impl Indexer {
                     if targets_primary {
                         primary.apply_event_and_wait(event.clone()).await?;
                     }
-                    for indexer in lower_tier.all() {
+                    for indexer in lower_tier.for_clear(event.clear_tier) {
                         indexer.apply_event_and_wait(event.clone()).await?;
                     }
                 } else if targets_primary {
@@ -1069,6 +1069,7 @@ impl Indexer {
         }
         self.enqueue_session_update_and_wait(SessionMutation::Cleared {
             worker: WorkerWithDpRank::new(worker_id, dp_rank),
+            tier: None,
         })
         .await?;
         Ok(())
@@ -1191,6 +1192,7 @@ impl Indexer {
         if let Err(error) = self
             .enqueue_session_update_and_wait(SessionMutation::Cleared {
                 worker: WorkerWithDpRank::new(worker_id, dp_rank),
+                tier: None,
             })
             .await
         {
@@ -2141,6 +2143,72 @@ mod tests {
             Some(1),
             "disk should report 1 additional block after replay"
         );
+    }
+
+    /// Blocks left per tier after a clear of `clear_tier`, with four blocks stored in each of
+    /// device and host memory beforehand.
+    async fn blocks_left_after_clear(
+        num_threads: usize,
+        routed: bool,
+        clear_tier: Option<StorageTier>,
+    ) -> (usize, usize) {
+        let indexer = create_indexer(4, num_threads);
+        let mut events = vec![
+            store_event(7, 0, 1, &[], &[11, 12, 13, 14], StorageTier::Device),
+            store_event(7, 0, 2, &[], &[11, 12, 13, 14], StorageTier::HostPinned),
+            RouterEvent::new(
+                7,
+                KvCacheEvent {
+                    event_id: 3,
+                    data: KvCacheEventData::Cleared,
+                    dp_rank: 0,
+                },
+            ),
+        ];
+        events[2].clear_tier = clear_tier;
+        for event in events {
+            if routed {
+                indexer.apply_event_routed(event).await.unwrap();
+            } else {
+                indexer.try_apply_event(event).await.unwrap();
+            }
+        }
+        indexer.flush_residency_events().await.unwrap();
+
+        let dump = indexer.dump_events().await.unwrap();
+        let blocks_in = |tier: StorageTier| {
+            dump.iter()
+                .filter(|event| event.storage_tier == tier)
+                .map(|event| match &event.event.data {
+                    KvCacheEventData::Stored(data) => data.blocks.len(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+        };
+        (
+            blocks_in(StorageTier::Device),
+            blocks_in(StorageTier::HostPinned),
+        )
+    }
+
+    #[tokio::test]
+    async fn tier_scoped_clear_leaves_the_other_tiers_alone() {
+        for num_threads in [1, 2] {
+            for routed in [true, false] {
+                for (clear_tier, expected) in [
+                    (None, (0, 0)),
+                    (Some(StorageTier::Device), (0, 4)),
+                    (Some(StorageTier::HostPinned), (4, 0)),
+                    (Some(StorageTier::Disk), (4, 4)),
+                ] {
+                    assert_eq!(
+                        blocks_left_after_clear(num_threads, routed, clear_tier).await,
+                        expected,
+                        "threads {num_threads}, routed {routed}, clear of {clear_tier:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -3822,6 +3890,50 @@ mod session_tests {
             };
             assert_eq!(lineage(StorageTier::Device), vec![block_hashes.clone()]);
             assert_eq!(lineage(StorageTier::HostPinned), vec![block_hashes.clone()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tier_scoped_clear_keeps_the_session_lineage_of_the_other_tier() {
+        let worker = WorkerWithDpRank::new(7, 0);
+        let owner = SessionResidencyOwner::Worker(worker);
+        let tiers = [StorageTier::Device, StorageTier::HostPinned];
+        for make_indexer in [
+            make_session_test_indexer,
+            make_concurrent_session_test_indexer,
+        ] {
+            for (cleared, kept) in [(tiers[0], tiers[1]), (tiers[1], tiers[0])] {
+                let (indexer, session_prefix_index) = make_indexer();
+                indexer
+                    .try_apply_event(
+                        store_event(7, 0, 1, &[], &[41], StorageTier::Device)
+                            .with_session_id("session-1"),
+                    )
+                    .await
+                    .unwrap();
+                indexer.flush_session_updates().await.unwrap();
+                // The host copy is still queued when the clear is admitted.
+                indexer
+                    .try_apply_event(store_event(7, 0, 2, &[], &[41], StorageTier::HostPinned))
+                    .await
+                    .unwrap();
+                let mut clear = clear_event(7, 0, 3);
+                clear.clear_tier = Some(cleared);
+                indexer.try_apply_event(clear).await.unwrap();
+                indexer.flush_session_updates().await.unwrap();
+
+                let lineage = |tier| {
+                    session_prefix_index
+                        .get_session_block_lineage_in_tier("session-1", owner, tier, None)
+                        .unwrap()
+                };
+                assert!(lineage(cleared).is_empty(), "clear of {cleared:?}");
+                assert_eq!(
+                    lineage(kept),
+                    vec![vec![ExternalSequenceBlockHash(41)]],
+                    "clear of {cleared:?}"
+                );
+            }
         }
     }
 

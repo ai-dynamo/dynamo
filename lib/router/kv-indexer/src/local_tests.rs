@@ -55,12 +55,51 @@ mod local_indexer_tests {
         )
     }
 
+    #[tokio::test]
+    async fn a_tier_scoped_clear_keeps_the_other_tiers_and_the_history_before_it() {
+        let indexer = LocalKvIndexer::new(
+            CancellationToken::new(),
+            4,
+            Arc::new(KvIndexerMetrics::new_unregistered()),
+            16,
+        );
+        let mut host_store = make_local_store_event(10, 10);
+        host_store.storage_tier = StorageTier::HostPinned;
+        let mut device_clear = make_local_clear_event(12);
+        device_clear.clear_tier = Some(StorageTier::Device);
+        for event in [host_store, make_local_store_event(11, 11), device_clear] {
+            indexer.apply_event_with_buffer(event).await.unwrap();
+        }
+        indexer.flush().await;
+
+        match indexer.get_events_in_id_range(Some(10), None).await {
+            WorkerKvQueryResponse::Events { events, .. } => assert_eq!(
+                events
+                    .iter()
+                    .map(|event| event.event.event_id)
+                    .collect::<Vec<_>>(),
+                vec![10, 11, 12]
+            ),
+            other => panic!("expected Events, got {other:?}"),
+        }
+        let held: Vec<_> = indexer
+            .dump_events()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|event| matches!(event.event.data, KvCacheEventData::Stored(_)))
+            .map(|event| event.storage_tier)
+            .collect();
+        assert_eq!(held, vec![StorageTier::HostPinned]);
+    }
+
     fn make_local_clear_event(event_id: u64) -> RouterEvent {
         RouterEvent {
             worker_id: 0,
             state_source: None,
             session_id: None,
             block_id_mapping: None,
+            clear_tier: None,
             kv_cache_group: None,
             storage_tier: StorageTier::Device,
             residency_domain: WireResidencyDomain::default(),

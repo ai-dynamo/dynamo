@@ -666,7 +666,11 @@ mod test_event_processing {
     #[test]
     fn test_convert_event_all_blocks_cleared() {
         let kv_block_size = 4;
-        let raw_evt = RawKvEvent::AllBlocksCleared { ownership: None };
+        let raw_evt = RawKvEvent::AllBlocksCleared {
+            ownership: None,
+            medium: None,
+            locality: None,
+        };
         let out = convert_event(
             raw_evt,
             1,
@@ -2731,6 +2735,51 @@ mod event_processor_tests {
             .map(|event| event.storage_tier)
             .collect();
         assert_eq!(remove_tiers, [StorageTier::HostPinned, StorageTier::Device]);
+    }
+
+    #[tokio::test]
+    async fn a_tier_scoped_clear_keeps_the_other_tiers_refcounts() {
+        let (tx, rx) = mpsc::unbounded_channel::<PublisherInput>();
+        let publisher = MockPublisher::new();
+        let handle = tokio::spawn(run_event_processor_loop(
+            publisher.clone(),
+            1,
+            CancellationToken::new(),
+            rx,
+            None,
+            None,
+            DEFAULT_MAX_BATCH_BLOCKS,
+            EventDedupPolicy::RefCounted,
+        ));
+
+        tx.send(local_host_event(stored_event(0, None, 10, 0)).into())
+            .unwrap();
+        tx.send(local_host_event(stored_event(1, None, 10, 0)).into())
+            .unwrap();
+        let mut device_clear = local_gpu_event(KvCacheEvent {
+            event_id: 2,
+            data: KvCacheEventData::Cleared,
+            dp_rank: 0,
+        });
+        device_clear[0].placement.clear_tier = Some(StorageTier::Device);
+        tx.send(device_clear.into()).unwrap();
+        // The second host copy is still held, so this removal is not published.
+        tx.send(local_host_event(removed_event(3, 10, 0)).into())
+            .unwrap();
+        drop(tx);
+        handle.await.unwrap();
+
+        let events = publisher.get_events();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.clear_tier == Some(StorageTier::Device))
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.event.data, KvCacheEventData::Removed(_)))
+        );
     }
 
     #[tokio::test]

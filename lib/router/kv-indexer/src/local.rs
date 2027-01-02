@@ -496,10 +496,12 @@ impl LocalKvIndexer {
             .iter()
             .skip(start_idx)
             .rposition(|event| {
-                matches!(
-                    event.reset_scope(),
-                    Ok(Some(crate::prelude::ResetScope::All))
-                )
+                // A clear of one tier supersedes nothing in the others.
+                event.clear_tier.is_none()
+                    && matches!(
+                        event.reset_scope(),
+                        Ok(Some(crate::prelude::ResetScope::All))
+                    )
             })
             .map_or(start_idx, |idx| start_idx + idx)
     }
@@ -683,8 +685,12 @@ impl LocalKvIndexer {
             if targets_primary {
                 self.indexer.apply_event_and_wait(event.clone()).await?;
             }
-            for indexer in self.all_lower_tier_indexers() {
-                indexer.apply_event_and_wait(event.clone()).await?;
+            // Copied out: the registry lock is not held across the waits below.
+            let lower_tiers = self.lower_tier_indexers.lock().unwrap().clone();
+            for (tier, indexer) in lower_tiers {
+                if event.clears_tier(tier) {
+                    indexer.apply_event_and_wait(event.clone()).await?;
+                }
             }
             Ok(())
         } else if targets_primary {

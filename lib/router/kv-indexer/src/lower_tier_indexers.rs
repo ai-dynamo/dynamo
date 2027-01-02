@@ -148,6 +148,18 @@ impl LowerTierIndexers {
         self.indexers.read().unwrap().values().cloned().collect()
     }
 
+    /// The lower-tier indexers a clear resets: the one of `clear_tier`, if it is allocated,
+    /// or all of them for an unscoped clear.
+    pub fn for_clear(
+        &self,
+        clear_tier: Option<StorageTier>,
+    ) -> Vec<Arc<ThreadPoolIndexer<LowerTierIndexer>>> {
+        match clear_tier {
+            Some(tier) => self.get(tier).into_iter().collect(),
+            None => self.all(),
+        }
+    }
+
     /// All currently allocated lower-tier indexers paired with the
     /// [`StorageTier`] each one indexes. Used by callers that need to retag
     /// per-tier dumps (e.g. peer-recovery).
