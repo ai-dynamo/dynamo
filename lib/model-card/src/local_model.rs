@@ -588,25 +588,53 @@ fn model_card_spec(
     )
 }
 
+fn base_model_card_id(endpoint: &Endpoint) -> ModelCardInstanceId {
+    let endpoint_id = endpoint.id();
+    ModelCardInstanceId {
+        namespace: endpoint_id.namespace,
+        component: endpoint_id.component,
+        endpoint: endpoint_id.name,
+        instance_id: endpoint.drt().connection_id(),
+        model_suffix: None,
+    }
+}
+
 /// Replace the caller-managed taints on this worker's existing model card.
 pub async fn update_model_taints(
     endpoint: &Endpoint,
     taints: HashSet<String>,
 ) -> anyhow::Result<()> {
-    let endpoint_id = endpoint.id();
-    let instance_id = endpoint.drt().connection_id();
-    let discovery = endpoint.drt().discovery();
-    discovery
-        .update_model_taints(
-            ModelCardInstanceId {
-                namespace: endpoint_id.namespace,
-                component: endpoint_id.component,
-                endpoint: endpoint_id.name,
-                instance_id,
-                model_suffix: None,
-            },
-            taints,
-        )
+    endpoint
+        .drt()
+        .discovery()
+        .update_model_taints(base_model_card_id(endpoint), taints)
+        .await
+}
+
+/// Checks a new rank range against the limits startup registration applies, so routers
+/// do not drop a worker whose update they would reject.
+pub fn validate_data_parallel_range(start_rank: u32, size: u32) -> anyhow::Result<()> {
+    ModelRuntimeConfig {
+        data_parallel_start_rank: start_rank,
+        data_parallel_size: size,
+        ..Default::default()
+    }
+    .data_parallel_rank_range()
+    .map(|_| ())
+    .map_err(anyhow::Error::msg)
+}
+
+/// Replace the data-parallel rank range advertised by this worker's existing model card.
+pub async fn update_model_data_parallel_range(
+    endpoint: &Endpoint,
+    start_rank: u32,
+    size: u32,
+) -> anyhow::Result<()> {
+    validate_data_parallel_range(start_rank, size)?;
+    endpoint
+        .drt()
+        .discovery()
+        .update_model_data_parallel_range(base_model_card_id(endpoint), start_rank, size)
         .await
 }
 
@@ -1159,6 +1187,30 @@ mod local_source_tests {
                 .clone();
             original.set_name(name.as_deref().unwrap_or(&path_name));
             assert_eq!(model.card().mdcsum(), original.mdcsum());
+        }
+    }
+}
+
+#[cfg(test)]
+mod data_parallel_range_update_tests {
+    use super::*;
+    use dynamo_slot_tracker::host::MAX_DATA_PARALLEL_RANKS_PER_WORKER;
+
+    #[test]
+    fn rejects_ranges_startup_registration_rejects() {
+        validate_data_parallel_range(4, 2).unwrap();
+        validate_data_parallel_range(0, MAX_DATA_PARALLEL_RANKS_PER_WORKER).unwrap();
+        for (start_rank, size, expected_error) in [
+            (0, 0, "data_parallel_size must be at least 1"),
+            (
+                0,
+                MAX_DATA_PARALLEL_RANKS_PER_WORKER + 1,
+                "exceeds the supported maximum",
+            ),
+            (u32::MAX, 1, "data-parallel rank range overflows u32"),
+        ] {
+            let error = validate_data_parallel_range(start_rank, size).unwrap_err();
+            assert!(error.to_string().contains(expected_error), "{error}");
         }
     }
 }

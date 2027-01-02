@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import time
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
@@ -686,18 +687,22 @@ def setup_kv_event_publisher(
     config: Config,
     generate_endpoint: Endpoint,
     vllm_config: VllmConfig,
-) -> Optional[list[KvEventPublisher]]:
+    dp_ranks: Optional[Sequence[int]] = None,
+    publisher_endpoints: Optional[dict[int, str]] = None,
+) -> Optional[dict[int, KvEventPublisher]]:
     """
-    list[KvEventPublisher] | None
     Set up KV event publishers for prefix caching if enabled.
     Creates one publisher per dp_rank since each dp_rank publishes to a different port.
     Args:
         config: Worker configuration
         generate_endpoint: Endpoint for worker ID
         vllm_config: vLLM configuration
+        dp_ranks: Ranks to publish for; defaults to every rank this worker serves.
+            An Elastic EP scale passes the ranks it added.
+        publisher_endpoints: Bound engine endpoints, already offset for each rank.
 
     Returns:
-        List of KvEventPublisher instances (one per dp_rank) if prefix caching is enabled, None otherwise.
+        KvEventPublisher instances keyed by dp_rank if prefix caching is enabled, None otherwise.
     """
     recurrent_layout = recurrent_kv_layout(
         vllm_config, enabled=env_bool("DYN_VLLM_RECURRENT_KV_EVENTS")
@@ -713,8 +718,10 @@ def setup_kv_event_publisher(
 
     # Get DP rank range managed by this worker to create publishers for corresponding dp_ranks,
     # all served workers should cover all ranks.
-    dp_start, dp_size = get_dp_range_for_worker(vllm_config)
-    kv_publishers = []
+    if dp_ranks is None:
+        dp_start, dp_size = get_dp_range_for_worker(vllm_config)
+        dp_ranks = range(dp_start, dp_start + dp_size)
+    kv_publishers: dict[int, KvEventPublisher] = {}
     kv_event_block_size = get_configured_kv_event_block_size(vllm_config)
     # Placeholder token ids the frontend substitutes pad_value over. Pass them
     # to the KV publisher so the router-side normalizer rewrites image and
@@ -723,12 +730,14 @@ def setup_kv_event_publisher(
     image_token_id = _resolve_image_token_id(config, vllm_config)
     video_token_id = _resolve_video_token_id(vllm_config)
 
-    for dp_rank in range(dp_start, dp_start + dp_size):
-        # Each dp_rank publishes to a different port
-        zmq_endpoint = ZmqEventPublisher.offset_endpoint_port(
-            config.engine_args.kv_events_config.endpoint,
-            data_parallel_rank=dp_rank,
-        ).replace("*", "127.0.0.1")
+    for dp_rank in dp_ranks:
+        if publisher_endpoints is None:
+            zmq_endpoint = ZmqEventPublisher.offset_endpoint_port(
+                config.engine_args.kv_events_config.endpoint,
+                data_parallel_rank=dp_rank,
+            ).replace("*", "127.0.0.1")
+        else:
+            zmq_endpoint = publisher_endpoints[dp_rank]
         logger.info(
             f"KV event publisher for dp_rank={dp_rank} subscribing to vLLM at {zmq_endpoint}"
         )
@@ -752,7 +761,7 @@ def setup_kv_event_publisher(
             # dropped, because the router cannot match them.
             hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
         )
-        kv_publishers.append(kv_publisher)
+        kv_publishers[dp_rank] = kv_publisher
 
         logger.info(
             f"Worker reading KV events for dp_rank={dp_rank} from {zmq_endpoint}"
@@ -800,6 +809,8 @@ def setup_fpm_relay(
     config: Config,
     generate_endpoint: Endpoint,
     vllm_config: VllmConfig,
+    *,
+    publisher_endpoints: Mapping[int, str] | None = None,
 ) -> Optional[list]:
     """
     Set up forward pass metrics relays for the event plane.
@@ -825,7 +836,11 @@ def setup_fpm_relay(
     dp_start, dp_size = get_dp_range_for_worker(vllm_config)
     base_port = envs.DYN_FORWARDPASS_METRIC_PORT
     sockets = [
-        f"tcp://127.0.0.1:{base_port + rank}"
+        (
+            publisher_endpoints[rank]
+            if publisher_endpoints is not None
+            else f"tcp://127.0.0.1:{base_port + rank}"
+        )
         for rank in range(dp_start, dp_start + dp_size)
     ]
     if not sockets:

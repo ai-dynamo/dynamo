@@ -39,13 +39,20 @@ mod test_event_processing {
                 worker_id: 7,
                 tx,
                 next_event_id: Arc::new(AtomicU64::new(0)),
-                startup: Some(startup),
+                startup: tokio::sync::Mutex::new(Some(startup)),
                 processor_handle: parking_lot::Mutex::new(Some(processor_task)),
             };
             let result = tokio::time::timeout(Duration::from_secs(1), publisher.ready())
                 .await
                 .expect("readiness must complete without data events");
             assert_eq!(result.is_ok(), startup_succeeds);
+            assert!(publisher.startup.lock().await.is_none());
+            if !startup_succeeds {
+                let result = tokio::time::timeout(Duration::from_secs(1), publisher.ready_shared())
+                    .await
+                    .expect("a second readiness wait must complete after initialization fails");
+                assert!(result.is_err());
+            }
             drop(finish_tx);
             tokio::time::timeout(Duration::from_secs(1), publisher.terminated())
                 .await
@@ -63,7 +70,7 @@ mod test_event_processing {
             worker_id: 7,
             tx,
             next_event_id: Arc::new(AtomicU64::new(0)),
-            startup: None,
+            startup: tokio::sync::Mutex::new(None),
             processor_handle: parking_lot::Mutex::new(None),
         };
         publisher
@@ -110,7 +117,7 @@ mod test_event_processing {
             worker_id: 7,
             tx,
             next_event_id: Arc::new(AtomicU64::new(0)),
-            startup: None,
+            startup: tokio::sync::Mutex::new(None),
             processor_handle: parking_lot::Mutex::new(None),
         };
 
@@ -152,7 +159,7 @@ mod test_event_processing {
             worker_id: 7,
             tx,
             next_event_id: Arc::new(AtomicU64::new(0)),
-            startup: None,
+            startup: tokio::sync::Mutex::new(None),
             processor_handle: parking_lot::Mutex::new(None),
         };
         drop(rx);
@@ -189,7 +196,7 @@ mod test_event_processing {
             worker_id: 7,
             tx,
             next_event_id: Arc::new(AtomicU64::new(0)),
-            startup: None,
+            startup: tokio::sync::Mutex::new(None),
             processor_handle: parking_lot::Mutex::new(None),
         };
 

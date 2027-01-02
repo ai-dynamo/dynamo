@@ -1406,6 +1406,10 @@ class KvEventPublisher:
 
     ...
 
+    async def ready(self) -> None:
+        """Wait for local publication and discovery initialization."""
+        ...
+
     def __init__(
         self,
         endpoint: Endpoint,
@@ -2475,6 +2479,20 @@ async def update_model_taints(
 
     Reserved 'dynamo.topology/' taints are derived from the model's topology
     metadata and cannot be supplied by callers.
+    """
+    ...
+
+async def update_model_data_parallel_range(
+    endpoint: Endpoint,
+    start_rank: int,
+    size: int,
+) -> None:
+    """Replace the data-parallel rank range advertised by this worker's registered
+    base model, after the engine has changed the ranks it serves.
+
+    Routers drop removed ranks and add new ones without unregistering the worker.
+    The worker's admission gate takes the new range first, so it holds even when
+    the discovery update fails.
     """
     ...
 

@@ -1625,6 +1625,13 @@ impl KvEventPublisher {
         })
     }
 
+    fn ready<'p>(&self, py: Python<'p>) -> PyResult<Bound<'p, PyAny>> {
+        let publisher = self.inner.clone();
+        crate::future_into_py(py, async move {
+            publisher.ready_shared().await.map_err(to_pyerr)
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (token_ids, num_block_tokens, block_hashes, parent_hash=None, block_mm_infos=None, lora_name=None, is_eagle=None, cache_salt=None, lookahead_tokens=None))]
     fn publish_stored(

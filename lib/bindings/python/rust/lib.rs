@@ -4,7 +4,9 @@
 use dynamo_backend_common::admission_gate::WorkerAdmissionGate;
 use dynamo_frontend_protocols::worker::llm_backend::LLMEngineOutput;
 use dynamo_model_card::local_model::{
-    LocalModel, register_model_card, update_model_taints as update_model_taints_rs,
+    LocalModel, register_model_card,
+    update_model_data_parallel_range as update_model_data_parallel_range_rs,
+    update_model_taints as update_model_taints_rs, validate_data_parallel_range,
 };
 use dynamo_runtime::discovery::EventTransportKind;
 use dynamo_runtime::distributed::{DiscoveryBackend, DistributedConfig, RequestPlaneMode};
@@ -446,6 +448,7 @@ fn register_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(register_model, m)?)?;
     m.add_function(wrap_pyfunction!(unregister_model, m)?)?;
     m.add_function(wrap_pyfunction!(update_model_taints, m)?)?;
+    m.add_function(wrap_pyfunction!(update_model_data_parallel_range, m)?)?;
     m.add_function(wrap_pyfunction!(fetch_model, m)?)?;
     m.add_function(wrap_pyfunction!(run_kv_indexer, m)?)?;
     m.add_function(wrap_pyfunction!(run_slot_tracker, m)?)?;
@@ -1222,6 +1225,30 @@ fn update_model_taints<'p>(
 ) -> PyResult<Bound<'p, PyAny>> {
     crate::future_into_py(py, async move {
         update_model_taints_rs(&endpoint.inner, taints)
+            .await
+            .map_err(to_pyerr)
+    })
+}
+
+/// Replace the data-parallel rank range advertised by this worker's registered model.
+#[pyfunction]
+#[pyo3(signature = (endpoint, start_rank, size))]
+fn update_model_data_parallel_range<'p>(
+    py: Python<'p>,
+    endpoint: Endpoint,
+    start_rank: u32,
+    size: u32,
+) -> PyResult<Bound<'p, PyAny>> {
+    validate_data_parallel_range(start_rank, size).map_err(to_pyerr)?;
+    // The engine already serves the new range, so the gate follows it even
+    // when the discovery update below fails.
+    endpoint
+        .admission_gate
+        .get()
+        .map_err(to_pyerr)?
+        .record_engine_capacity(None, start_rank, size);
+    crate::future_into_py(py, async move {
+        update_model_data_parallel_range_rs(&endpoint.inner, start_rank, size)
             .await
             .map_err(to_pyerr)
     })

@@ -252,7 +252,7 @@ impl NamespaceMembership {
                                 self.watches.remove(&namespace);
                                 status.send_modify(|s| s.last_error = Some("Sources discovery watch closed; retrying".into()));
                                 None
-                            } else if let Some(event @ DiscoveryEvent::ModelTaintsUpdated(_)) = event {
+                            } else if let Some(event @ DiscoveryEvent::ModelRuntimeUpdated(_)) = event {
                                 // Taints are runtime updates, not namespace selection changes.
                                 if self.state.apply(event, &self.filter) {
                                     publish_membership_if_changed(&self.sender, self.state.view(&self.filter));

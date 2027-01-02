@@ -8,7 +8,7 @@ import copy
 import json
 import logging
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock, Mock, patch
+from unittest.mock import ANY, AsyncMock, Mock, call, patch
 
 import pytest
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -73,6 +73,7 @@ def _make_config(**overrides) -> Mock:
         "gms_shadow_mode": False,
         "realtime": False,
         "classify_worker": False,
+        "fpm_trace": False,
     }
     defaults.update(overrides)
     return Mock(**defaults)
@@ -319,6 +320,7 @@ async def test_state_agent_setup_failure_never_falls_back_to_legacy(monkeypatch)
     )
 
     result = await factory._setup_kv_routing(
+        Mock(),
         Mock(),
         Mock(),
         Mock(),
@@ -1574,6 +1576,7 @@ async def _enter_restore_path(
     setup_vllm_engine: Mock | None = None,
     factory: WorkerFactory | None = None,
     gms_shadow_mode: bool = False,
+    engine_args=None,
 ) -> None:
     """Run one worker-creation path; it ends in ``register`` or the error under test."""
     method_name, mode = _RESTORE_PATHS[path]
@@ -1595,7 +1598,7 @@ async def _enter_restore_path(
         enable_multimodal=False,
         frontend_decoding=False,
         use_vllm_tokenizer=False,
-        engine_args=SimpleNamespace(enable_lora=False),
+        engine_args=engine_args or SimpleNamespace(enable_lora=False),
         endpoint_types="chat,completions",
         gms_shadow_mode=gms_shadow_mode,
     )
@@ -1658,6 +1661,64 @@ def _assert_not_served(endpoint: Mock) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["decode", "prefill"])
+@pytest.mark.parametrize("startup", ["cold", "snapshot"])
+async def test_ray_startup_uses_remote_kv_publisher_endpoints(
+    path, startup, restore_path_stubs, monkeypatch
+):
+    monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
+    snapshot, engine_client = _restore_snapshot_engine()
+    engine_setup, _stat_logger = snapshot
+    vllm_config = engine_setup[1]
+    parallel = vllm_config.parallel_config
+    parallel.data_parallel_backend = "ray"
+    parallel.data_parallel_external_lb = False
+    parallel.data_parallel_hybrid_lb = False
+    parallel.data_parallel_size = 2
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.get_dp_range_for_worker", lambda _config: (0, 2)
+    )
+    publisher_endpoints = {0: "tcp://node-0:5557", 1: "tcp://remote-node:5558"}
+    engine_client.engine_core.call_utility_all_async = AsyncMock(
+        return_value=list(publisher_endpoints.items())
+    )
+    setup_publishers = Mock(return_value={0: Mock(), 1: Mock()})
+    register = AsyncMock(side_effect=_ReachedRegistration)
+    factory = _make_factory(
+        setup_vllm_engine_fn=Mock(return_value=engine_setup),
+        setup_kv_event_publisher_fn=setup_publishers,
+        register_vllm_model_fn=register,
+    )
+    endpoint = _restored_endpoint()
+    with pytest.raises(_ReachedRegistration):
+        await asyncio.wait_for(
+            _enter_restore_path(
+                path,
+                snapshot if startup == "snapshot" else None,
+                register,
+                endpoint,
+                factory=factory,
+                engine_args=SimpleNamespace(
+                    enable_lora=False,
+                    enable_prefix_caching=True,
+                    kv_events_config=SimpleNamespace(enable_kv_cache_events=True),
+                ),
+            ),
+            timeout=5,
+        )
+
+    engine_client.engine_core.call_utility_all_async.assert_awaited_once_with(
+        "get_dynamo_kv_event_source"
+    )
+    setup_publishers.assert_called_once_with(
+        register.call_args.args[3],
+        endpoint,
+        vllm_config,
+        publisher_endpoints=publisher_endpoints,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["decode", "prefill"])
 @pytest.mark.parametrize("startup", ["shadow", "cold", "snapshot"])
 async def test_fpm_relay_starts_only_after_shadow_election(
     path, startup, restore_path_stubs, monkeypatch
@@ -1666,6 +1727,22 @@ async def test_fpm_relay_starts_only_after_shadow_election(
     engine_setup, _stat_logger = snapshot
     vllm_config = engine_setup[1]
     vllm_config.additional_config["benchmark"] = {"enabled": True}
+    parallel = vllm_config.parallel_config
+    parallel.data_parallel_backend = "ray"
+    parallel.data_parallel_external_lb = False
+    parallel.data_parallel_hybrid_lb = False
+    parallel.data_parallel_size = 2
+    publisher_endpoints = {0: "tcp://node-0:20380", 1: "tcp://remote-node:20381"}
+    engine_client.engine_core.call_utility_all_async = AsyncMock(
+        return_value=list(publisher_endpoints.items())
+    )
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.envs.is_set",
+        lambda name: name == "DYN_FORWARDPASS_METRIC_PORT",
+    )
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.get_dp_range_for_worker", lambda _config: (0, 2)
+    )
     relay = Mock(return_value=[object()])
     register = AsyncMock(side_effect=_ReachedRegistration)
     factory = _make_factory(
@@ -1701,14 +1778,16 @@ async def test_fpm_relay_starts_only_after_shadow_election(
         "dynamo.vllm.worker_factory._await_benchmark_then_restore_workers",
         benchmark_wait,
     )
+    endpoint = _restored_endpoint()
     task = asyncio.create_task(
         _enter_restore_path(
             path,
             snapshot if startup == "snapshot" else None,
             register,
-            _restored_endpoint(),
+            endpoint,
             factory=factory,
             gms_shadow_mode=startup == "shadow",
+            engine_args=SimpleNamespace(enable_lora=False, enable_prefix_caching=False),
         )
     )
     try:
@@ -1718,6 +1797,7 @@ async def test_fpm_relay_starts_only_after_shadow_election(
             # shadow must not publish an undiscovered worker's idle heartbeats.
             assert not task.done()
             relay.assert_not_called()
+            engine_client.engine_core.call_utility_all_async.assert_not_awaited()
             register.assert_not_awaited()
             benchmark_wait.assert_not_awaited()
             handler._pause_controller.pause.assert_awaited_once_with(1)
@@ -1729,6 +1809,25 @@ async def test_fpm_relay_starts_only_after_shadow_election(
         await asyncio.gather(task, return_exceptions=True)
 
     relay.assert_called_once()
+    # An Elastic EP scale starts its relays through the same setup.
+    worker_config = register.call_args.args[3]
+    scaled_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(data_parallel_size=2)
+    )
+    assert scaled_config is not vllm_config
+    handler.start_fpm_relays(scaled_config)
+    assert relay.call_args_list == [
+        call(
+            worker_config,
+            endpoint,
+            vllm_config,
+            publisher_endpoints=publisher_endpoints,
+        ),
+        call(worker_config, endpoint, scaled_config),
+    ]
+    engine_client.engine_core.call_utility_all_async.assert_awaited_once_with(
+        "get_dynamo_fpm_source"
+    )
     benchmark_wait.assert_awaited_once()
     register.assert_awaited_once()
     if startup != "shadow":
@@ -1737,6 +1836,37 @@ async def test_fpm_relay_starts_only_after_shadow_election(
         engine_client.engine_core.call_utility_async.assert_awaited_once_with(
             FPM_SET_WORKER_ID_METHOD_NAME, _RESTORED_ENDPOINT_ID
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_ranks", [[0], [0, 1, 1]])
+async def test_ray_startup_rejects_incomplete_fpm_sources(source_ranks, monkeypatch):
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.envs.is_set",
+        lambda name: name == "DYN_FORWARDPASS_METRIC_PORT",
+    )
+    snapshot, engine_client = _restore_snapshot_engine()
+    vllm_config = snapshot[0][1]
+    parallel = vllm_config.parallel_config
+    parallel.data_parallel_backend = "ray"
+    parallel.data_parallel_external_lb = False
+    parallel.data_parallel_hybrid_lb = False
+    parallel.data_parallel_size = 2
+    monkeypatch.setattr(
+        "dynamo.vllm.worker_factory.get_dp_range_for_worker", lambda _config: (0, 2)
+    )
+    engine_client.engine_core.call_utility_all_async = AsyncMock(
+        return_value=[(rank, f"tcp://node-{rank}:20380") for rank in source_ranks]
+    )
+    relay = Mock()
+    factory = _make_factory(setup_fpm_relay_fn=relay)
+
+    with pytest.raises(RuntimeError, match="FPM publisher addresses do not cover"):
+        await factory._setup_fpm_routing(
+            SimpleNamespace(), _restored_endpoint(), vllm_config, engine_client
+        )
+
+    relay.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -2543,6 +2673,7 @@ def _decode_benchmark_factory(monkeypatch, tmp_path, register_fn):
         },
         cache_config=SimpleNamespace(num_gpu_blocks=1),
         model_config=SimpleNamespace(max_model_len=1024),
+        parallel_config=SimpleNamespace(data_parallel_backend="mp"),
         shutdown_timeout=5.0,
     )
     engine_setup: EngineSetupResult = (

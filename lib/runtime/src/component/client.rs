@@ -1063,7 +1063,7 @@ impl Client {
                         map.insert(instance.instance_id, instance);
                     }
                     DiscoveryEvent::Added(_) => {}
-                    DiscoveryEvent::ModelTaintsUpdated(_) => {}
+                    DiscoveryEvent::ModelRuntimeUpdated(_) => {}
                     DiscoveryEvent::Resync(instances) => {
                         map = instances
                             .into_iter()

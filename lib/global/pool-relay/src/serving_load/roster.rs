@@ -190,7 +190,7 @@ fn watch_publishers(
                             }
                             yield RosterEvent::Resync(instances.iter().filter_map(event_channel_id).collect());
                         }
-                        DiscoveryEvent::ModelTaintsUpdated(_) => {}
+                        DiscoveryEvent::ModelRuntimeUpdated(_) => {}
                     }
                 },
                 Err(error) => error,

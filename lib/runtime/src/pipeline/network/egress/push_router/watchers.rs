@@ -173,7 +173,7 @@ pub(super) fn spawn_instance_removal_watcher<T, U>(
                     }
                     DiscoveryEvent::Added(_)
                     | DiscoveryEvent::Removed(_)
-                    | DiscoveryEvent::ModelTaintsUpdated(_)
+                    | DiscoveryEvent::ModelRuntimeUpdated(_)
                     | DiscoveryEvent::Resync(_) => {}
                 }
             }

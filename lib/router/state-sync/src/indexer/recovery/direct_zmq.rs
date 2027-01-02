@@ -467,7 +467,7 @@ async fn consume_scope(
                         }
                     }
                     Ok(DiscoveryEvent::Added(_))
-                    | Ok(DiscoveryEvent::ModelTaintsUpdated(_))
+                    | Ok(DiscoveryEvent::ModelRuntimeUpdated(_))
                     | Ok(DiscoveryEvent::Removed(_))
                     | Ok(DiscoveryEvent::Resync(_)) => {}
                     Err(error) => {

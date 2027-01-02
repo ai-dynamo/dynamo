@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use dynamo_router_protocol::worker::WorkerId;
 use dynamo_runtime::discovery::DiscoveryEvent;
-use dynamo_runtime::discovery::{DiscoveryInstance, DiscoveryInstanceId, ModelCardInstanceId};
+use dynamo_runtime::discovery::{
+    DiscoveryInstance, DiscoveryInstanceId, ModelCardInstanceId, ModelRuntimeUpdate,
+};
 use dynamo_runtime::protocols::EndpointId;
 
 use super::identity::{
@@ -215,12 +217,18 @@ impl PartialEq for StoredModelCard {
 }
 
 impl StoredModelCard {
-    fn update_taints(&mut self, taints: Vec<String>) -> bool {
-        let normalized = taints.iter().cloned().collect();
-        if self.card.runtime_config.taints == normalized {
+    fn update_runtime(&mut self, update: ModelRuntimeUpdate) -> bool {
+        let normalized = update.taints.iter().cloned().collect();
+        let config = &mut self.card.runtime_config;
+        if config.taints == normalized
+            && config.data_parallel_start_rank == update.data_parallel_start_rank
+            && config.data_parallel_size == update.data_parallel_size
+        {
             return false;
         }
-        self.card.runtime_config.taints = normalized;
+        config.taints = normalized;
+        config.data_parallel_start_rank = update.data_parallel_start_rank;
+        config.data_parallel_size = update.data_parallel_size;
 
         if let Some(runtime_config) = self
             .serialized
@@ -230,8 +238,20 @@ impl StoredModelCard {
             runtime_config.insert(
                 "taints".to_string(),
                 serde_json::Value::Array(
-                    taints.into_iter().map(serde_json::Value::String).collect(),
+                    update
+                        .taints
+                        .into_iter()
+                        .map(serde_json::Value::String)
+                        .collect(),
                 ),
+            );
+            runtime_config.insert(
+                "data_parallel_start_rank".to_string(),
+                update.data_parallel_start_rank.into(),
+            );
+            runtime_config.insert(
+                "data_parallel_size".to_string(),
+                update.data_parallel_size.into(),
             );
         } else {
             self.serialized = serde_json::to_value(&self.card)
@@ -390,18 +410,18 @@ impl MembershipState {
                 }
                 false
             }
-            DiscoveryEvent::ModelTaintsUpdated(update) => {
+            DiscoveryEvent::ModelRuntimeUpdated(update) => {
                 if !filter.matches(&endpoint_id(&update.id)) {
                     return false;
                 }
                 let Some(card) = self.cards.get_mut(&update.id) else {
                     tracing::warn!(
                         instance_id = update.id.instance_id,
-                        "Ignoring taint update for an unknown cross-DC model card"
+                        "Ignoring runtime update for an unknown cross-DC model card"
                     );
                     return false;
                 };
-                card.update_taints(update.taints)
+                card.update_runtime(update)
             }
             DiscoveryEvent::Removed(DiscoveryInstanceId::Model(id)) => {
                 self.cards.remove(&id).is_some()
@@ -956,7 +976,6 @@ mod tests {
     use super::*;
     use dynamo_model_card::model_card::LoraInfo;
     use dynamo_router_protocol::worker_type::WorkerType;
-    use dynamo_runtime::discovery::ModelTaintsUpdate;
 
     fn card(name: &str, artifact: &str, block_size: u32) -> ModelDeploymentCard {
         let mut card = ModelDeploymentCard::with_name_only(name);
@@ -1307,9 +1326,11 @@ mod tests {
         assert!(state.apply(DiscoveryEvent::Added(base_instance), &filter));
 
         assert!(state.apply(
-            DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                 id: id.clone(),
                 taints: vec!["blue".to_string(), "gpu".to_string()],
+                data_parallel_start_rank: 0,
+                data_parallel_size: 1,
             }),
             &filter,
         ));
@@ -1322,19 +1343,42 @@ mod tests {
         );
 
         assert!(!state.apply(
-            DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                 id: id.clone(),
                 taints: vec!["blue".to_string(), "gpu".to_string()],
+                data_parallel_start_rank: 0,
+                data_parallel_size: 1,
             }),
             &filter,
         ));
+        assert!(state.apply(
+            DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
+                id: id.clone(),
+                taints: vec!["blue".to_string(), "gpu".to_string()],
+                data_parallel_start_rank: 0,
+                data_parallel_size: 2,
+            }),
+            &filter,
+        ));
+        let view = state.view(&filter);
+        let membership = membership_for_endpoint(&view, &endpoint);
+        assert_eq!(
+            membership
+                .runtime_configs
+                .get(&1)
+                .unwrap()
+                .data_parallel_rank_range(),
+            Ok(0..2)
+        );
         assert!(!state.apply(
-            DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                 id: ModelCardInstanceId {
                     instance_id: 99,
                     ..id
                 },
                 taints: vec!["unknown".to_string()],
+                data_parallel_start_rank: 0,
+                data_parallel_size: 1,
             }),
             &filter,
         ));

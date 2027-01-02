@@ -293,7 +293,7 @@ pub struct KvEventPublisher {
     /// Internal monotonic event ID counter. Shared with the ZMQ listener if present.
     next_event_id: Arc<AtomicU64>,
     /// Local pipeline initialization, independent of remote source activity.
-    startup: Option<oneshot::Receiver<()>>,
+    startup: tokio::sync::Mutex<Option<oneshot::Receiver<()>>>,
     /// Locked only because `stop_and_wait` runs through shared `Arc` handles.
     processor_handle: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -689,22 +689,35 @@ impl KvEventPublisher {
             worker_id,
             tx,
             next_event_id,
-            startup: Some(startup),
+            startup: tokio::sync::Mutex::new(Some(startup)),
             processor_handle: parking_lot::Mutex::new(Some(processor_handle)),
         })
     }
 
     /// Wait for local publication and discovery initialization, not a remote event.
     pub async fn ready(&mut self) -> Result<()> {
-        if let Some(startup) = self.startup.take() {
+        self.ready_shared().await
+    }
+
+    /// Wait for initialization through a shared publisher handle.
+    pub async fn ready_shared(&self) -> Result<()> {
+        let mut startup = self.startup.lock().await;
+        if let Some(receiver) = startup.as_mut() {
             tokio::select! {
-                result = startup => result.map_err(|_| anyhow::anyhow!("KV event publisher initialization failed"))?,
+                result = receiver => {
+                    startup.take();
+                    if result.is_err() {
+                        self.cancellation_token.cancel();
+                        anyhow::bail!("KV event publisher initialization failed");
+                    }
+                },
                 _ = self.cancellation_token.cancelled() => anyhow::bail!("KV event listener stopped during initialization"),
             }
         }
+        drop(startup);
         let is_stopped = self
             .processor_handle
-            .get_mut()
+            .lock()
             .as_ref()
             .is_none_or(|handle| handle.is_finished());
         anyhow::ensure!(

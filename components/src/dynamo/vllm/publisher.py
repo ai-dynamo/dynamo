@@ -7,7 +7,7 @@ from typing import Optional
 
 from prometheus_client import CollectorRegistry
 from vllm.config import VllmConfig
-from vllm.v1.metrics.loggers import StatLoggerBase
+from vllm.v1.metrics.loggers import PerEngineStatLoggerAdapter, StatLoggerBase
 from vllm.v1.metrics.stats import IterationStats, SchedulerStats
 
 from dynamo.common.utils.prometheus import LLMBackendMetrics
@@ -153,6 +153,7 @@ class StatLoggerFactory:
         self.component_gauges = component_gauges
         self.embedding_worker = embedding_worker
         self.created_loggers: dict[int, DynamoStatLoggerPublisher] = {}
+        self.num_gpu_blocks: int | None = None
 
     def create_stat_logger(self, dp_rank: int) -> StatLoggerBase:
         # Embedding workers have no KV cache and no scheduler stats worth
@@ -170,6 +171,8 @@ class StatLoggerFactory:
             dp_rank=dp_rank,
             component_gauges=self.component_gauges,
         )
+        if self.num_gpu_blocks is not None:
+            logger.set_num_gpu_block(self.num_gpu_blocks)
         self.created_loggers[dp_rank] = logger
 
         return logger
@@ -186,9 +189,27 @@ class StatLoggerFactory:
 
     # TODO Remove once we publish metadata to shared storage
     def set_num_gpu_blocks_all(self, num_blocks: int) -> None:
+        self.num_gpu_blocks = num_blocks
         for logger in self.created_loggers.values():
             logger.set_num_gpu_block(num_blocks)
 
     def init_publish(self) -> None:
         for logger in self.created_loggers.values():
+            logger.init_publish()
+
+    def restore_after_scale(self, engine) -> None:
+        if not engine.log_stats:
+            return
+        manager = engine.logger_manager
+        adapter = PerEngineStatLoggerAdapter(
+            vllm_config=engine.vllm_config,
+            engine_indexes=manager.engine_indexes,
+            per_engine_stat_logger_factory=lambda _config, rank: (
+                self.created_loggers[rank]
+                if rank in self.created_loggers
+                else self.create_stat_logger(rank)
+            ),
+        )
+        manager.stat_loggers.append(adapter)
+        for logger in adapter.per_engine_stat_loggers.values():
             logger.init_publish()

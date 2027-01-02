@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{
-    DiscoveryInstance, DiscoveryInstanceId, DiscoveryQuery, ModelCardInstanceId,
-    model_with_updated_taints, validate_event_source_reregistration, validate_model_reregistration,
+    DiscoveryInstance, DiscoveryInstanceId, DiscoveryQuery, ModelCardInstanceId, ModelCardUpdate,
+    validate_event_source_reregistration, validate_model_reregistration,
 };
 
 /// Deserializes a JSON `null` or missing field as `T::default()`.
@@ -109,17 +109,17 @@ impl DiscoveryMetadata {
     }
 
     /// Update one authoritative model card while the caller holds the metadata lock.
-    pub fn update_model_taints(
+    pub fn update_model_card(
         &mut self,
         id: &ModelCardInstanceId,
-        taints: HashSet<String>,
+        update: &ModelCardUpdate,
     ) -> Result<bool> {
         let path = id.to_path();
         let existing = self
             .model_cards
             .get_mut(&path)
             .ok_or_else(|| anyhow::anyhow!("model discovery record {path} is not registered"))?;
-        let candidate = model_with_updated_taints(existing, taints)?;
+        let candidate = update.apply(existing)?;
         if candidate == *existing {
             return Ok(false);
         }
@@ -426,12 +426,18 @@ mod tests {
 
         assert!(
             metadata
-                .update_model_taints(&id, HashSet::from(["b".to_string()]))
+                .update_model_card(
+                    &id,
+                    &ModelCardUpdate::Taints(HashSet::from(["b".to_string()]))
+                )
                 .unwrap()
         );
         assert!(
             metadata
-                .update_model_taints(&id, HashSet::from(["a".to_string()]))
+                .update_model_card(
+                    &id,
+                    &ModelCardUpdate::Taints(HashSet::from(["a".to_string()]))
+                )
                 .unwrap()
         );
 
@@ -446,7 +452,10 @@ mod tests {
 
         metadata.unregister_model_card(&model).unwrap();
         let error = metadata
-            .update_model_taints(&id, HashSet::from(["b".to_string()]))
+            .update_model_card(
+                &id,
+                &ModelCardUpdate::Taints(HashSet::from(["b".to_string()])),
+            )
             .unwrap_err();
         assert!(error.to_string().contains("is not registered"));
     }
@@ -470,7 +479,10 @@ mod tests {
         };
         metadata.register_model_card(model.clone()).unwrap();
         metadata
-            .update_model_taints(&id, HashSet::from(["updated".to_string()]))
+            .update_model_card(
+                &id,
+                &ModelCardUpdate::Taints(HashSet::from(["updated".to_string()])),
+            )
             .unwrap();
 
         let replayed = metadata.register_model_card(model).unwrap();

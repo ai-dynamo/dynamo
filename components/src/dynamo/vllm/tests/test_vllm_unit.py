@@ -964,9 +964,25 @@ def test_kv_event_publisher_receives_video_token_id(monkeypatch):
         config, SimpleNamespace(), SimpleNamespace(num_hash_lookahead_tokens=0)
     )
 
-    assert publishers is not None and len(publishers) == 1
+    assert publishers is not None and list(publishers) == [0]
     assert publisher.call_args.kwargs["image_token_id"] == 100
     assert publisher.call_args.kwargs["video_token_id"] == 200
+
+    # An Elastic EP scale-up starts publishers for the ranks it added only.
+    publishers = vllm_main.setup_kv_event_publisher(
+        config,
+        SimpleNamespace(),
+        SimpleNamespace(num_hash_lookahead_tokens=0),
+        dp_ranks=[2, 3],
+        publisher_endpoints={2: "tcp://remote-2:7701", 3: "tcp://remote-3:8801"},
+    )
+
+    assert publishers is not None and list(publishers) == [2, 3]
+    assert [call.kwargs["dp_rank"] for call in publisher.call_args_list[-2:]] == [2, 3]
+    assert [call.kwargs["zmq_endpoint"] for call in publisher.call_args_list[-2:]] == [
+        "tcp://remote-2:7701",
+        "tcp://remote-3:8801",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -2893,7 +2909,13 @@ class TestForwardPassMetricsActivation:
         assert engine_cfg.scheduler_cls == "example.CustomScheduler"
         assert "InstrumentedScheduler will NOT be injected" in caplog.text
 
-    def test_trace_only_groups_worker_ranks_on_default_ports(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "publisher_endpoints",
+        [None, {4: "tcp://127.0.0.1:24004", 5: "tcp://10.0.0.5:25005"}],
+    )
+    def test_trace_only_groups_worker_ranks_on_default_ports(
+        self, monkeypatch, publisher_endpoints
+    ):
         vllm_main = _load_vllm_main()
         monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
         monkeypatch.setattr(
@@ -2912,13 +2934,21 @@ class TestForwardPassMetricsActivation:
         dynamo_cfg = _make_dynamo_config(fpm_trace=True)
         endpoint = SimpleNamespace()
 
-        relays = vllm_main.setup_fpm_relay(dynamo_cfg, endpoint, SimpleNamespace())
+        relays = vllm_main.setup_fpm_relay(
+            dynamo_cfg,
+            endpoint,
+            SimpleNamespace(),
+            publisher_endpoints=publisher_endpoints,
+        )
 
         assert relays is not None
         assert len(relays) == 1
-        assert constructed == [
-            (endpoint, 4, ["tcp://127.0.0.1:20384", "tcp://127.0.0.1:20385"])
-        ]
+        expected_sockets = (
+            ["tcp://127.0.0.1:20384", "tcp://127.0.0.1:20385"]
+            if publisher_endpoints is None
+            else [publisher_endpoints[4], publisher_endpoints[5]]
+        )
+        assert constructed == [(endpoint, 4, expected_sockets)]
 
     @pytest.mark.parametrize(
         ("overrides", "role"),

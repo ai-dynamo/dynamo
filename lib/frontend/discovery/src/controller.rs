@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use dynamo_runtime::{
     discovery::{
         DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId, DiscoveryQuery, DiscoveryStream,
-        ModelCardInstanceId,
+        ModelCardInstanceId, ModelRuntimeUpdate,
     },
     protocols::EndpointId,
 };
@@ -464,13 +464,7 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                     }
                 }
             }
-            DiscoveryEvent::ModelTaintsUpdated(update) => {
-                tracing::debug!(
-                    instance_id = update.id.instance_id,
-                    "Ignoring model taint update in structural model discovery"
-                );
-                false
-            }
+            DiscoveryEvent::ModelRuntimeUpdated(update) => self.apply_runtime_update(update),
             DiscoveryEvent::Removed(DiscoveryInstanceId::Model(mcid)) => {
                 self.apply_removed(&mcid.to_path())
             }
@@ -496,6 +490,32 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
         };
     }
 
+    fn apply_runtime_update(&mut self, update: ModelRuntimeUpdate) -> bool {
+        if update.id.model_suffix.is_some() {
+            return false;
+        }
+        let key = update.id.to_path();
+        let Some(instance) = self.desired.get_mut(&key) else {
+            return false;
+        };
+        let runtime = &mut instance.card.runtime_config;
+        let taints = update.taints.into_iter().collect();
+        if runtime.taints == taints
+            && runtime.data_parallel_start_rank == update.data_parallel_start_rank
+            && runtime.data_parallel_size == update.data_parallel_size
+        {
+            self.record_mutation(key);
+            return false;
+        }
+        runtime.taints = taints;
+        runtime.data_parallel_start_rank = update.data_parallel_start_rank;
+        runtime.data_parallel_size = update.data_parallel_size;
+        let group_key = instance.group_key.clone();
+        self.record_mutation(key);
+        self.publish_group_observation(&group_key);
+        true
+    }
+
     /// Reconcile registrations without changing an existing worker incarnation.
     /// Capability-only updates still refresh the incumbent cohort.
     fn apply_added(&mut self, instance: DesiredInstance) -> bool {
@@ -509,6 +529,17 @@ impl<H: ControllerHost> ModelDiscoveryController<H> {
                 && super::image_edits::advertised_limit(&existing.card)
                     == super::image_edits::advertised_limit(&instance.card)
             {
+                if existing.materializes_worker_set() {
+                    return self.apply_runtime_update(ModelRuntimeUpdate {
+                        id: instance.mcid,
+                        taints: instance.card.runtime_config.taints.into_iter().collect(),
+                        data_parallel_start_rank: instance
+                            .card
+                            .runtime_config
+                            .data_parallel_start_rank,
+                        data_parallel_size: instance.card.runtime_config.data_parallel_size,
+                    });
+                }
                 // A repeated registration still confirms liveness after an older snapshot.
                 self.record_mutation(instance.key.clone());
                 return false;
@@ -3061,6 +3092,81 @@ mod tests {
             &NamespaceFilter::Global,
         );
         assert_eq!(host.members(&group_key()), BTreeSet::from([first.key]));
+    }
+
+    #[tokio::test]
+    async fn inventory_tracks_runtime_updates_without_rebuilding() {
+        let (host, mut starts) = FakeHost::new();
+        let mut controller = ModelDiscoveryController::new(host.clone());
+        let worker = instance(1, "first");
+        controller.apply_event(
+            DiscoveryEvent::Added(discovery_instance(&worker)),
+            &NamespaceFilter::Global,
+        );
+        let worker = controller.desired[&worker.key].clone();
+        controller.start_queued_builds();
+        starts.recv().await.unwrap();
+        host.release.add_permits(1);
+        finish_build(&mut controller).await;
+        let mut adapter = worker.clone();
+        adapter.mcid.model_suffix = Some("adapter".to_string());
+        adapter.key = adapter.mcid.to_path();
+        controller.apply_added(adapter.clone());
+        for (start, size) in [(0, 3), (1, 1)] {
+            let update = ModelRuntimeUpdate {
+                id: worker.mcid.clone(),
+                taints: vec!["draining".to_string()],
+                data_parallel_start_rank: start,
+                data_parallel_size: size,
+            };
+            controller.apply_event(
+                DiscoveryEvent::ModelRuntimeUpdated(update.clone()),
+                &NamespaceFilter::Global,
+            );
+            controller.apply_event(
+                DiscoveryEvent::ModelRuntimeUpdated(update.clone()),
+                &NamespaceFilter::Global,
+            );
+            controller.start_queued_builds();
+            assert!(starts.try_recv().is_err());
+            let observation = host.inventory.snapshot().pop().unwrap().1;
+            assert_eq!(
+                observation.workers[&1].data_parallel_rank_range(),
+                Ok(start..start + size)
+            );
+            assert_eq!(
+                observation.workers[&1].taints,
+                HashSet::from(["draining".to_string()])
+            );
+            assert_eq!(observation.state, WorkerGroupState::Ready);
+            let mut ignored = update.clone();
+            ignored.id.instance_id = 99;
+            assert!(!controller.apply_runtime_update(ignored));
+            let mut ignored = update;
+            ignored.id.model_suffix = Some("adapter".to_string());
+            let original_adapter = controller.desired[&adapter.key].card.clone();
+            controller.apply_event(
+                DiscoveryEvent::ModelRuntimeUpdated(ignored),
+                &NamespaceFilter::Global,
+            );
+            assert_eq!(
+                controller.desired[&adapter.key].card.runtime_config,
+                original_adapter.runtime_config
+            );
+        }
+
+        let mut current = worker.clone();
+        current.card.runtime_config.data_parallel_size = 2;
+        controller.apply_event(
+            DiscoveryEvent::Resync(vec![discovery_instance(&current)]),
+            &NamespaceFilter::Global,
+        );
+        controller.start_queued_builds();
+        assert!(starts.try_recv().is_err());
+        let observation = host.inventory.snapshot().pop().unwrap().1;
+        assert_eq!(observation.workers[&1].data_parallel_rank_range(), Ok(0..2));
+        assert_eq!(host.starts.load(Ordering::SeqCst), 1);
+        assert_eq!(host.removed_groups.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

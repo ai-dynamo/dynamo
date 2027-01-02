@@ -3,13 +3,13 @@
 
 use super::{
     Discovery, DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId, DiscoveryQuery,
-    DiscoverySpec, DiscoveryStream, ModelCardInstanceId, model_with_updated_taints,
+    DiscoverySpec, DiscoveryStream, ModelCardInstanceId, ModelCardUpdate,
     reconcile_discovery_snapshot, validate_event_source_reregistration,
     validate_model_reregistration,
 };
 use anyhow::Result;
 use async_trait::async_trait;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
@@ -249,10 +249,10 @@ impl Discovery for MockDiscovery {
         Ok(instance)
     }
 
-    async fn update_model_taints_internal(
+    async fn update_model_card_internal(
         &self,
         id: ModelCardInstanceId,
-        taints: HashSet<String>,
+        update: ModelCardUpdate,
     ) -> Result<()> {
         let target_id = DiscoveryInstanceId::Model(id);
         let mut state = self.registry.state.lock().unwrap();
@@ -263,7 +263,7 @@ impl Discovery for MockDiscovery {
             .ok_or_else(|| {
                 anyhow::anyhow!("model discovery record {target_id:?} is not registered")
             })?;
-        *existing = model_with_updated_taints(existing, taints)?;
+        *existing = update.apply(existing)?;
         state.publish();
         Ok(())
     }
@@ -332,6 +332,7 @@ mod tests {
     use crate::component::TransportType;
     use crate::discovery::startup_contract as contract;
     use futures::StreamExt;
+    use std::collections::HashSet;
     use tokio::time::{Duration, timeout};
 
     #[tokio::test]
@@ -525,6 +526,10 @@ mod tests {
             .update_model_taints(id.clone(), HashSet::from(["a".to_string()]))
             .await
             .unwrap();
+        client
+            .update_model_data_parallel_range(id.clone(), 2, 4)
+            .await
+            .unwrap();
 
         let stored = client
             .list(DiscoveryQuery::EndpointModels {
@@ -543,6 +548,8 @@ mod tests {
             card_json["runtime_config"]["taints"],
             serde_json::json!(["a"])
         );
+        assert_eq!(card_json["runtime_config"]["data_parallel_start_rank"], 2);
+        assert_eq!(card_json["runtime_config"]["data_parallel_size"], 4);
 
         client.unregister(model).await.unwrap();
         assert!(

@@ -124,6 +124,7 @@ docs = { requires-python = ">=3.11" }
 
 [project.entry-points."vllm.general_plugins"]
 dynamo_nixl_telemetry = "dynamo.vllm.nixl_telemetry:allow_nixl_telemetry_capture"
+dynamo_kv_event_sources = "dynamo.vllm.engine_core_extension:install_kv_event_source_utility"
 
 [project.entry-points.pytest11]
 vllm_tests = "dynamo.vllm.tests.conftest"

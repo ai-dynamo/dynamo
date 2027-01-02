@@ -331,6 +331,7 @@ STUB_MODULES = [
     "vllm.utils.argparse_utils",
     "vllm.utils.async_utils",
     "vllm.utils.hashing",
+    "vllm.utils.network_utils",
     "vllm.utils.system_utils",
     "vllm.v1",
     "vllm.v1.serial_utils",

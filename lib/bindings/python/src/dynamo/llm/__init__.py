@@ -52,6 +52,9 @@ from dynamo._core import run_kv_indexer as run_kv_indexer
 from dynamo._core import run_select_service as run_select_service
 from dynamo._core import run_slot_tracker as run_slot_tracker
 from dynamo._core import unregister_model as unregister_model
+from dynamo._core import (
+    update_model_data_parallel_range as update_model_data_parallel_range,
+)
 from dynamo._core import update_model_taints as update_model_taints
 
 try:

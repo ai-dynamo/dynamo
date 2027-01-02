@@ -553,7 +553,7 @@ fn reconcile_intent_event(
         }
         DiscoveryEvent::Added(_)
         | DiscoveryEvent::Removed(_)
-        | DiscoveryEvent::ModelTaintsUpdated(_)
+        | DiscoveryEvent::ModelRuntimeUpdated(_)
         | DiscoveryEvent::Resync(_) => return Ok(None),
     };
     if scope

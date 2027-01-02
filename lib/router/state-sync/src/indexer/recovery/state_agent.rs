@@ -1416,7 +1416,7 @@ fn update_advertisements<T: Advertisement>(
         }
         DiscoveryEvent::Added(_)
         | DiscoveryEvent::Removed(_)
-        | DiscoveryEvent::ModelTaintsUpdated(_)
+        | DiscoveryEvent::ModelRuntimeUpdated(_)
         | DiscoveryEvent::Resync(_) => Ok(None),
     }
 }

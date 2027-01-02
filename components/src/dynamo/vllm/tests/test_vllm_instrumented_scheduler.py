@@ -10667,6 +10667,8 @@ def test_fpm_utility_installed_on_engine_core_base_class():
 
     assert FPM_UTILITY_NAME in vars(EngineCore)
     assert hasattr(EngineCoreProc, FPM_UTILITY_NAME)
+    assert "get_dynamo_fpm_source" in vars(EngineCore)
+    assert hasattr(EngineCoreProc, "get_dynamo_fpm_source")
 
 
 def test_fpm_utility_install_is_idempotent():
@@ -10676,6 +10678,53 @@ def test_fpm_utility_install_is_idempotent():
     instrumented_scheduler_module._install_fpm_worker_id_utility()
 
     assert _fpm_utility() is before
+
+    source_before = instrumented_scheduler_module.EngineCore.get_dynamo_fpm_source
+    instrumented_scheduler_module._install_fpm_source_utility()
+    assert (
+        instrumented_scheduler_module.EngineCore.get_dynamo_fpm_source is source_before
+    )
+
+
+@pytest.mark.parametrize(
+    ("bound_endpoint", "node_ip", "expected_endpoint"),
+    [
+        ("tcp://*:24007", "10.0.0.7", "tcp://10.0.0.7:24007"),
+        ("tcp://0.0.0.0:25007", "10.0.0.7", "tcp://10.0.0.7:25007"),
+        ("tcp://[::]:26007", "2001:db8::7", "tcp://[2001:db8::7]:26007"),
+        ("tcp://127.0.0.1:27007", None, "tcp://127.0.0.1:27007"),
+    ],
+)
+def test_fpm_source_reports_rank_and_bound_port(
+    monkeypatch, bound_endpoint, node_ip, expected_endpoint
+):
+    scheduler = _fpm_scheduler_stub()
+    scheduler._fpm_dp_rank = 7
+    scheduler._publisher.endpoint = bound_endpoint
+
+    def node_address():
+        assert node_ip is not None, "an explicit publisher host must be preserved"
+        return node_ip
+
+    monkeypatch.setattr(instrumented_scheduler_module, "get_ip", node_address)
+    source = instrumented_scheduler_module.EngineCore.get_dynamo_fpm_source(
+        SimpleNamespace(scheduler=scheduler)
+    )
+
+    assert source == (7, expected_endpoint)
+
+
+@pytest.mark.parametrize("node_ip", ["0.0.0.0", "::", "*"])
+def test_fpm_source_rejects_unknown_node_address(monkeypatch, node_ip):
+    scheduler = _fpm_scheduler_stub()
+    scheduler._fpm_dp_rank = 7
+    scheduler._publisher.endpoint = "tcp://0.0.0.0:24007"
+    monkeypatch.setattr(instrumented_scheduler_module, "get_ip", lambda: node_ip)
+
+    with pytest.raises(RuntimeError, match="reachable node IP"):
+        instrumented_scheduler_module.EngineCore.get_dynamo_fpm_source(
+            SimpleNamespace(scheduler=scheduler)
+        )
 
 
 def test_fpm_utility_updates_scheduler_and_publisher():
@@ -10709,6 +10758,8 @@ def test_fpm_utility_rejects_non_instrumented_scheduler(scheduler):
 
     with pytest.raises(RuntimeError, match="not InstrumentedScheduler"):
         _fpm_utility()(engine_core, "8465209922961459")
+    with pytest.raises(RuntimeError, match="not InstrumentedScheduler"):
+        instrumented_scheduler_module.EngineCore.get_dynamo_fpm_source(engine_core)
 
 
 def test_fpm_utility_argument_is_not_msgspec_converted():
@@ -10745,6 +10796,9 @@ def test_scheduler_cls_resolution_installs_the_patch():
         assert resolved.__name__ == "InstrumentedScheduler"
         assert hasattr(EngineCore, "set_fpm_worker_id"), (
             "resolving scheduler_cls did not install the FPM worker_id utility"
+        )
+        assert hasattr(EngineCore, "get_dynamo_fpm_source"), (
+            "resolving scheduler_cls did not install the FPM source utility"
         )
         """
     )
@@ -10798,6 +10852,13 @@ def test_fpm_utility_via_vllm_dispatch_retargets_active_and_heartbeat_ids():
 
         _client, outputs = engine.output_queue.get_nowait()
         assert outputs.utility_output.failure_message is None
+        engine._handle_client_request(
+            EngineCoreRequestType.UTILITY,
+            (0, 8, "get_dynamo_fpm_source", ()),
+        )
+        _client, source_outputs = engine.output_queue.get_nowait()
+        assert source_outputs.utility_output.failure_message is None
+        assert source_outputs.utility_output.result.result == (0, publisher.endpoint)
         active = InstrumentedScheduler._extract_metrics(
             scheduler,
             None,

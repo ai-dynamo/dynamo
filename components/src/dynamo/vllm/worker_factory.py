@@ -5,6 +5,7 @@
 
 import asyncio
 import copy
+import functools
 import json
 import logging
 import math
@@ -34,6 +35,7 @@ from dynamo.frontend.thinking import apply_default_thinking_mode_to_template_kwa
 from dynamo.llm import ModelInput, ModelType, WorkerType, register_model
 from dynamo.runtime import DistributedRuntime, Endpoint
 
+from . import envs
 from .args import Config
 from .benchmark_additional_config import get_benchmark_config
 from .cache_info import configure_kv_event_block_size
@@ -1793,8 +1795,38 @@ class WorkerFactory:
         config: Config,
         generate_endpoint: Endpoint,
         vllm_config: VllmConfig,
+        engine_client: AsyncLLM,
     ) -> Optional[Any]:
         if state_agent_settings(config) is None:
+            parallel = vllm_config.parallel_config
+            if (
+                parallel.data_parallel_backend == "ray"
+                and not parallel.data_parallel_external_lb
+                and not parallel.data_parallel_hybrid_lb
+                and config.engine_args.enable_prefix_caching
+                and config.engine_args.kv_events_config is not None
+                and config.engine_args.kv_events_config.enable_kv_cache_events
+            ):
+                sources = await asyncio.wait_for(
+                    engine_client.engine_core.call_utility_all_async(
+                        "get_dynamo_kv_event_source"
+                    ),
+                    timeout=30,
+                )
+                publisher_endpoints = dict(sources)
+                start, size = get_dp_range_for_worker(vllm_config)
+                if len(publisher_endpoints) != len(sources) or set(
+                    publisher_endpoints
+                ) != set(range(start, start + size)):
+                    raise RuntimeError(
+                        "KV publisher addresses do not cover the current DP ranks"
+                    )
+                return self.setup_kv_event_publisher(
+                    config,
+                    generate_endpoint,
+                    vllm_config,
+                    publisher_endpoints=publisher_endpoints,
+                )
             return self.setup_kv_event_publisher(
                 config,
                 generate_endpoint,
@@ -1817,6 +1849,42 @@ class WorkerFactory:
                 "KV state-agent attachment setup failed; KV routing remains disabled"
             )
         return None
+
+    async def _setup_fpm_routing(
+        self,
+        config: Config,
+        generate_endpoint: Endpoint,
+        vllm_config: VllmConfig,
+        engine_client: AsyncLLM,
+    ) -> Optional[list]:
+        parallel = vllm_config.parallel_config
+        if (
+            parallel.data_parallel_backend == "ray"
+            and not parallel.data_parallel_external_lb
+            and not parallel.data_parallel_hybrid_lb
+            and (envs.is_set("DYN_FORWARDPASS_METRIC_PORT") or config.fpm_trace)
+        ):
+            sources = await asyncio.wait_for(
+                engine_client.engine_core.call_utility_all_async(
+                    "get_dynamo_fpm_source"
+                ),
+                timeout=30,
+            )
+            publisher_endpoints = dict(sources)
+            start, size = get_dp_range_for_worker(vllm_config)
+            if len(publisher_endpoints) != len(sources) or set(
+                publisher_endpoints
+            ) != set(range(start, start + size)):
+                raise RuntimeError(
+                    "FPM publisher addresses do not cover the current DP ranks"
+                )
+            return self.setup_fpm_relay(
+                config,
+                generate_endpoint,
+                vllm_config,
+                publisher_endpoints=publisher_endpoints,
+            )
+        return self.setup_fpm_relay(config, generate_endpoint, vllm_config)
 
     async def create(
         self,
@@ -2632,15 +2700,20 @@ class WorkerFactory:
         )
         lifecycle.handler = handler
         handler.add_temp_dir(prometheus_temp_dir)
+        handler.restore_stat_loggers = factory.restore_after_scale
 
         # Set up KV event publisher for prefix caching if enabled
         kv_publishers = await self._setup_kv_routing(
             config,
             generate_endpoint,
             vllm_config,
+            engine_client,
         )
         if kv_publishers:
             handler.kv_publishers = kv_publishers
+            handler.start_kv_publishers = functools.partial(
+                self.setup_kv_event_publisher, config, generate_endpoint
+            )
 
         self.setup_metrics_collection(config, generate_endpoint, logger)
 
@@ -2677,9 +2750,14 @@ class WorkerFactory:
 
         # A sleeping shadow has no discovery card; relay only after it is elected.
         # Snapshot restore already elected and synchronized the child's worker ID.
-        fpm_relays = self.setup_fpm_relay(config, generate_endpoint, vllm_config)
+        fpm_relays = await self._setup_fpm_routing(
+            config, generate_endpoint, vllm_config, engine_client
+        )
         if fpm_relays:
             handler.fpm_relays = fpm_relays
+            handler.start_fpm_relays = functools.partial(
+                self.setup_fpm_relay, config, generate_endpoint
+            )
 
         # Wait for self-benchmark to complete before registering.
         bench_cfg = get_benchmark_config(vllm_config.additional_config)
@@ -2917,15 +2995,20 @@ class WorkerFactory:
         )
         lifecycle.handler = handler
         handler.add_temp_dir(prometheus_temp_dir)
+        handler.restore_stat_loggers = factory.restore_after_scale
 
         # Set up KV event publishers for prefix caching if enabled (one per dp_rank)
         kv_publishers = await self._setup_kv_routing(
             config,
             generate_endpoint,
             vllm_config,
+            engine_client,
         )
         if kv_publishers:
             handler.kv_publishers = kv_publishers
+            handler.start_kv_publishers = functools.partial(
+                self.setup_kv_event_publisher, config, generate_endpoint
+            )
 
         self.setup_metrics_collection(config, generate_endpoint, logger)
 
@@ -2947,9 +3030,14 @@ class WorkerFactory:
 
         # A sleeping shadow has no discovery card; relay only after it is elected.
         # Snapshot restore already elected and synchronized the child's worker ID.
-        fpm_relays = self.setup_fpm_relay(config, generate_endpoint, vllm_config)
+        fpm_relays = await self._setup_fpm_routing(
+            config, generate_endpoint, vllm_config, engine_client
+        )
         if fpm_relays:
             handler.fpm_relays = fpm_relays
+            handler.start_fpm_relays = functools.partial(
+                self.setup_fpm_relay, config, generate_endpoint
+            )
 
         # Wait for self-benchmark to complete before registering.
         bench_cfg = get_benchmark_config(vllm_config.additional_config)

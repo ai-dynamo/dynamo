@@ -31,7 +31,7 @@ use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_runtime::component::Endpoint as RuntimeEndpoint;
 use dynamo_runtime::discovery::{
     DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId, DiscoveryQuery, ModelCardInstanceId,
-    ModelTaintsUpdate,
+    ModelRuntimeUpdate,
 };
 use dynamo_runtime::traits::DistributedRuntimeProvider;
 use dynamo_runtime::transports::event_plane::EventSubscriber;
@@ -854,15 +854,15 @@ fn insert_worker_model_card(
     worker.reconcile_ranks(previous);
 }
 
-fn update_worker_model_card_taints(
+fn update_worker_model_card_runtime(
     workers: &DashMap<String, WorkerFpm>,
-    update: &ModelTaintsUpdate,
+    update: &ModelRuntimeUpdate,
 ) -> anyhow::Result<bool> {
     let worker_id = update.id.instance_id.to_string();
     let Some(mut worker) = workers.get_mut(&worker_id) else {
         return Ok(false);
     };
-    let Some(indexed) = worker.model_cards.cards.get_mut(&update.id) else {
+    let Some(indexed) = worker.model_cards.cards.get(&update.id) else {
         return Ok(false);
     };
     let mut card: serde_json::Value = serde_json::from_str(&indexed.card)?;
@@ -878,11 +878,26 @@ fn update_worker_model_card_taints(
             .map(serde_json::Value::String)
             .collect(),
     );
-    if runtime_config.get("taints") == Some(&taints) {
+    let ranks = update.data_parallel_start_rank
+        ..update
+            .data_parallel_start_rank
+            .saturating_add(update.data_parallel_size);
+    if runtime_config.get("taints") == Some(&taints) && indexed.dp_ranks.as_ref() == Some(&ranks) {
         return Ok(false);
     }
     runtime_config.insert("taints".to_string(), taints);
-    indexed.card = serde_json::to_string(&card)?;
+    runtime_config.insert(
+        "data_parallel_start_rank".to_string(),
+        update.data_parallel_start_rank.into(),
+    );
+    runtime_config.insert(
+        "data_parallel_size".to_string(),
+        update.data_parallel_size.into(),
+    );
+    let card = serde_json::to_string(&card)?;
+    let previous = worker.model_cards.selected_ranks().cloned();
+    worker.model_cards.insert(update.id.clone(), card);
+    worker.reconcile_ranks(previous);
     Ok(true)
 }
 
@@ -1146,20 +1161,20 @@ impl FpmEventSubscriber {
                                     }
                                     tracing::debug!(worker_id = %wid, "FPM tracker: model card added");
                                 }
-                                Some(Ok(DiscoveryEvent::ModelTaintsUpdated(update))) => {
-                                    match update_worker_model_card_taints(&workers, &update) {
+                                Some(Ok(DiscoveryEvent::ModelRuntimeUpdated(update))) => {
+                                    match update_worker_model_card_runtime(&workers, &update) {
                                         Ok(true) => tracing::debug!(
                                             instance_id = update.id.instance_id,
-                                            "FPM tracker: model-card taints updated"
+                                            "FPM tracker: model-card runtime config updated"
                                         ),
                                         Ok(false) => tracing::debug!(
                                             instance_id = update.id.instance_id,
-                                            "FPM tracker: ignored unknown or duplicate taint update"
+                                            "FPM tracker: ignored unknown or duplicate runtime update"
                                         ),
                                         Err(error) => tracing::warn!(
                                             instance_id = update.id.instance_id,
                                             %error,
-                                            "FPM tracker: failed to update model-card taints"
+                                            "FPM tracker: failed to update model-card runtime config"
                                         ),
                                     }
                                 }
@@ -1767,7 +1782,7 @@ mod tests {
     }
 
     #[test]
-    fn scoped_taint_update_refreshes_retained_base_card() {
+    fn scoped_runtime_update_refreshes_retained_base_card() {
         let cards = DashMap::new();
         let id = card_id(42, None);
         insert_worker_model_card(
@@ -1778,11 +1793,13 @@ mod tests {
         );
 
         assert!(
-            update_worker_model_card_taints(
+            update_worker_model_card_runtime(
                 &cards,
-                &ModelTaintsUpdate {
+                &ModelRuntimeUpdate {
                     id: id.clone(),
                     taints: vec!["blue".to_string(), "gpu".to_string()],
+                    data_parallel_start_rank: 0,
+                    data_parallel_size: 1,
                 },
             )
             .unwrap()
@@ -1802,11 +1819,30 @@ mod tests {
         );
 
         assert!(
-            !update_worker_model_card_taints(
+            update_worker_model_card_runtime(
                 &cards,
-                &ModelTaintsUpdate {
+                &ModelRuntimeUpdate {
+                    id: id.clone(),
+                    taints: vec!["blue".to_string(), "gpu".to_string()],
+                    data_parallel_start_rank: 0,
+                    data_parallel_size: 2,
+                },
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            cards.get("42").unwrap().model_cards.selected_ranks(),
+            Some(&(0..2))
+        );
+
+        assert!(
+            !update_worker_model_card_runtime(
+                &cards,
+                &ModelRuntimeUpdate {
                     id: card_id(99, None),
                     taints: vec!["unknown".to_string()],
+                    data_parallel_start_rank: 0,
+                    data_parallel_size: 1,
                 },
             )
             .unwrap()

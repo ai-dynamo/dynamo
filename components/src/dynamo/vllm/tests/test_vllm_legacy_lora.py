@@ -69,6 +69,7 @@ def _make_prefill_handler():
 
     handler.engine_args = handler.config.engine_args
     handler.dp_range = (0, 1)
+    handler.launch_dp_range = handler.dp_range
     handler._served_model_name = "llama2-7b"
     handler._served_model_aliases = ("llama2-7b-alias",)
     handler._lora_state = LoRAState()
@@ -133,6 +134,7 @@ async def test_prefill_lora_registration_preserves_worker_dp_range(monkeypatch):
     # global endpoints as {"4": "tcp://...:24000", "5": "tcp://...:24001"}.
     handler = _make_prefill_handler()
     handler.dp_range = (4, 2)
+    handler.launch_dp_range = handler.dp_range
     handler.config.engine_args.kv_transfer_config = SimpleNamespace(
         kv_connector_extra_config={
             "secondary_tiers": [

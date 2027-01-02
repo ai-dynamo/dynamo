@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -11,8 +11,8 @@ use tokio_util::sync::CancellationToken;
 use super::{
     Discovery, DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId, DiscoveryQuery,
     DiscoverySpec, DiscoveryStream, EndpointInstanceId, EventChannelInstanceId, EventScope,
-    EventSourceInstanceId, ModelCardInstanceId, classify_discovery_change, encode_event_segment,
-    model_with_updated_taints, resync_discovery_events, validate_event_source_reregistration,
+    EventSourceInstanceId, ModelCardInstanceId, ModelCardUpdate, classify_discovery_change,
+    encode_event_segment, resync_discovery_events, validate_event_source_reregistration,
     validate_model_reregistration,
 };
 use crate::storage::kv;
@@ -21,15 +21,15 @@ const INSTANCES_BUCKET: &str = "v1/instances";
 const MODELS_BUCKET: &str = "v1/mdc";
 const EVENT_CHANNELS_BUCKET: &str = "v1/event_channels";
 const EVENT_SOURCES_BUCKET: &str = "v1/event_sources";
-const UPDATE_MODEL_TAINTS_MAX_ATTEMPTS: usize = 8;
+const UPDATE_MODEL_CARD_MAX_ATTEMPTS: usize = 8;
 
-async fn update_model_taints_in_bucket(
+async fn update_model_card_in_bucket(
     bucket: &dyn kv::Bucket,
     key: &kv::Key,
     target_id: &DiscoveryInstanceId,
-    taints: &HashSet<String>,
+    update: &ModelCardUpdate,
 ) -> Result<()> {
-    for _ in 0..UPDATE_MODEL_TAINTS_MAX_ATTEMPTS {
+    for _ in 0..UPDATE_MODEL_CARD_MAX_ATTEMPTS {
         let existing_json = bucket
             .get(key)
             .await?
@@ -41,7 +41,7 @@ async fn update_model_taints_in_bucket(
                 existing.id()
             )
         }
-        let candidate = model_with_updated_taints(&existing, taints.clone())?;
+        let candidate = update.apply(&existing)?;
         if candidate == existing {
             return Ok(());
         }
@@ -566,10 +566,10 @@ impl Discovery for KVStoreDiscovery {
         Ok(instance)
     }
 
-    async fn update_model_taints_internal(
+    async fn update_model_card_internal(
         &self,
         id: ModelCardInstanceId,
-        taints: HashSet<String>,
+        update: ModelCardUpdate,
     ) -> Result<()> {
         let bucket = self
             .store
@@ -579,7 +579,7 @@ impl Discovery for KVStoreDiscovery {
         let key = kv::Key::new(id.to_path());
         let target_id = DiscoveryInstanceId::Model(id);
 
-        update_model_taints_in_bucket(bucket.as_ref(), &key, &target_id, &taints).await
+        update_model_card_in_bucket(bucket.as_ref(), &key, &target_id, &update).await
     }
 
     async fn unregister(&self, instance: DiscoveryInstance) -> Result<()> {
@@ -796,7 +796,7 @@ mod tests {
     use crate::component::TransportType;
     use crate::discovery::startup_contract as contract;
     use crate::discovery::{
-        EventChannelQuery, EventSourceQuery, EventTransport, ModelTaintsUpdate,
+        EventChannelQuery, EventSourceQuery, EventTransport, ModelRuntimeUpdate,
     };
     use crate::protocols::EndpointId;
     use futures::StreamExt;
@@ -936,12 +936,14 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(
             events[0],
-            DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                 id: id.clone(),
                 taints: vec![
                     "dynamo.topology/zone=west".to_string(),
                     "second".to_string(),
                 ],
+                data_parallel_start_rank: 0,
+                data_parallel_size: 1,
             })
         );
         assert_eq!(
@@ -1445,11 +1447,11 @@ mod tests {
             compare_attempts: AtomicUsize::new(0),
         };
 
-        let error = update_model_taints_in_bucket(
+        let error = update_model_card_in_bucket(
             &bucket,
             &key,
             &target_id,
-            &HashSet::from(["second".to_string()]),
+            &ModelCardUpdate::Taints(HashSet::from(["second".to_string()])),
         )
         .await
         .unwrap_err();
@@ -1460,7 +1462,7 @@ mod tests {
         ));
         assert_eq!(
             bucket.compare_attempts.load(Ordering::Relaxed),
-            UPDATE_MODEL_TAINTS_MAX_ATTEMPTS
+            UPDATE_MODEL_CARD_MAX_ATTEMPTS
         );
     }
 
@@ -1495,12 +1497,33 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 event,
-                DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+                DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                     id: id.clone(),
                     taints: vec!["dynamo.topology/zone=west".to_string(), taint.to_string(),],
+                    data_parallel_start_rank: 0,
+                    data_parallel_size: 1,
                 })
             );
         }
+
+        client
+            .update_model_data_parallel_range(id.clone(), 0, 2)
+            .await
+            .unwrap();
+        let event = tokio::time::timeout(tokio::time::Duration::from_secs(1), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event,
+            DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
+                id: id.clone(),
+                taints: vec!["dynamo.topology/zone=west".to_string(), "third".to_string()],
+                data_parallel_start_rank: 0,
+                data_parallel_size: 2,
+            })
+        );
 
         let replayed = client.register(model_spec("first")).await.unwrap();
         let DiscoveryInstance::Model { card_json, .. } = &replayed else {
@@ -1509,6 +1532,7 @@ mod tests {
         let replayed_taints = card_json["runtime_config"]["taints"].as_array().unwrap();
         assert!(replayed_taints.contains(&serde_json::json!("third")));
         assert!(!replayed_taints.contains(&serde_json::json!("first")));
+        assert_eq!(card_json["runtime_config"]["data_parallel_size"], 2);
         assert!(
             tokio::time::timeout(tokio::time::Duration::from_millis(50), stream.next())
                 .await

@@ -1052,8 +1052,8 @@ pub enum DiscoveryEvent {
     /// Endpoint watches also emit this event when the endpoint data changes without changing its
     /// [`DiscoveryInstanceId`]. Consumers of endpoint watches must replace the previous value.
     Added(DiscoveryInstance),
-    /// The complete normalized taint set for an existing model card changed.
-    ModelTaintsUpdated(ModelTaintsUpdate),
+    /// The routing taints or the data-parallel rank range of an existing model card changed.
+    ModelRuntimeUpdated(ModelRuntimeUpdate),
     /// An instance was removed (identified by its unique ID)
     Removed(DiscoveryInstanceId),
     /// The full set of instances that match the query at one moment.
@@ -1065,11 +1065,40 @@ pub enum DiscoveryEvent {
     Resync(Vec<DiscoveryInstance>),
 }
 
-/// A scoped, idempotent update to an existing model card's routing taints.
+/// A scoped, idempotent update to the mutable runtime fields of an existing model card.
+///
+/// Carries the card's complete normalized taint set and its data-parallel rank range after
+/// the change, whichever of them changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelTaintsUpdate {
+pub struct ModelRuntimeUpdate {
     pub id: ModelCardInstanceId,
     pub taints: Vec<String>,
+    pub data_parallel_start_rank: u32,
+    pub data_parallel_size: u32,
+}
+
+/// An in-place change to a worker's own registered model card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelCardUpdate {
+    /// Replace the caller-managed routing taints.
+    Taints(HashSet<String>),
+    /// Replace the data-parallel rank range the worker serves.
+    DataParallelRange { start_rank: u32, size: u32 },
+}
+
+impl ModelCardUpdate {
+    fn apply(&self, existing: &DiscoveryInstance) -> Result<DiscoveryInstance> {
+        match self {
+            Self::Taints(taints) => model_with_updated_taints(existing, taints.clone()),
+            Self::DataParallelRange { start_rank, size } => model_with_updated_data_parallel_range(
+                existing,
+                DataParallelRange {
+                    start_rank: *start_rank,
+                    size: *size,
+                },
+            ),
+        }
+    }
 }
 
 /// Stream type for discovery events
@@ -1175,9 +1204,42 @@ fn find_conflicting_model_name(
 
 const TOPOLOGY_TAINT_PREFIX: &str = "dynamo.topology/";
 
-fn model_card_without_taints(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DataParallelRange {
+    start_rank: u32,
+    size: u32,
+}
+
+impl DataParallelRange {
+    fn validate(self) -> Result<()> {
+        if self.size == 0 {
+            anyhow::bail!("data_parallel_size must be at least 1")
+        }
+        self.start_rank
+            .checked_add(self.size)
+            .context("data-parallel rank range overflows u32")?;
+        Ok(())
+    }
+}
+
+fn take_data_parallel_field(
+    runtime_config: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    default: u32,
+) -> Result<u32> {
+    let Some(value) = runtime_config.remove(key) else {
+        return Ok(default);
+    };
+    value
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .with_context(|| format!("model card runtime_config.{key} must be a u32"))
+}
+
+/// Splits a model card into its immutable part, its taints and its data-parallel rank range.
+fn model_card_without_mutable_fields(
     instance: &DiscoveryInstance,
-) -> Result<(serde_json::Value, HashSet<String>)> {
+) -> Result<(serde_json::Value, HashSet<String>, DataParallelRange)> {
     let DiscoveryInstance::Model { card_json, .. } = instance else {
         anyhow::bail!("model update requires a model discovery instance")
     };
@@ -1201,8 +1263,14 @@ fn model_card_without_taints(
                 .context("model card runtime_config.taints entries must be strings")
         })
         .collect::<Result<HashSet<_>>>()?;
+    // The defaults match `ModelRuntimeConfig`'s serde defaults, so a card that omits a field
+    // compares equal to one that spells out the default.
+    let data_parallel_range = DataParallelRange {
+        start_rank: take_data_parallel_field(runtime_config, "data_parallel_start_rank", 0)?,
+        size: take_data_parallel_field(runtime_config, "data_parallel_size", 1)?,
+    };
 
-    Ok((card, taints))
+    Ok((card, taints, data_parallel_range))
 }
 
 fn expected_topology_taints(card: &serde_json::Value) -> Result<HashSet<String>> {
@@ -1231,26 +1299,37 @@ fn expected_topology_taints(card: &serde_json::Value) -> Result<HashSet<String>>
 /// Validate the discovery-layer mutable boundary for model-card updates.
 ///
 /// Model cards remain immutable after registration except for worker-managed
-/// `runtime_config.taints`. Reserved topology taints are derived from the
+/// `runtime_config.taints` and the data-parallel rank range
+/// (`runtime_config.data_parallel_start_rank` and `data_parallel_size`), which an
+/// Elastic EP scale changes. Reserved topology taints are derived from the
 /// immutable `topology_domains` map and must stay canonical.
 #[derive(Debug)]
-struct ValidatedModelTaintUpdate {
+struct ValidatedModelUpdate {
     existing_taints: HashSet<String>,
     candidate_taints: HashSet<String>,
+    existing_range: DataParallelRange,
+    candidate_range: DataParallelRange,
 }
 
-fn validate_model_taint_update(
+fn validate_model_update(
     existing: &DiscoveryInstance,
     candidate: &DiscoveryInstance,
-) -> Result<ValidatedModelTaintUpdate> {
+) -> Result<ValidatedModelUpdate> {
     if existing.id() != candidate.id() {
         anyhow::bail!("model update cannot change discovery identity")
     }
 
-    let (existing_card, existing_taints) = model_card_without_taints(existing)?;
-    let (candidate_card, candidate_taints) = model_card_without_taints(candidate)?;
+    let (existing_card, existing_taints, existing_range) =
+        model_card_without_mutable_fields(existing)?;
+    let (candidate_card, candidate_taints, candidate_range) =
+        model_card_without_mutable_fields(candidate)?;
     if existing_card != candidate_card {
-        anyhow::bail!("model update can only change runtime_config.taints")
+        anyhow::bail!(
+            "model update can only change runtime_config.taints and the data-parallel rank range"
+        )
+    }
+    if candidate_range != existing_range {
+        candidate_range.validate()?;
     }
 
     let expected_topology = expected_topology_taints(&candidate_card)?;
@@ -1265,18 +1344,21 @@ fn validate_model_taint_update(
         )
     }
 
-    Ok(ValidatedModelTaintUpdate {
+    Ok(ValidatedModelUpdate {
         existing_taints,
         candidate_taints,
+        existing_range,
+        candidate_range,
     })
 }
 
-/// Validate a same-ID model registration replay without replacing authoritative taints.
+/// Validate a same-ID model registration replay without replacing the authoritative
+/// taints or data-parallel rank range.
 pub(crate) fn validate_model_reregistration(
     existing: &DiscoveryInstance,
     candidate: &DiscoveryInstance,
 ) -> Result<()> {
-    validate_model_taint_update(existing, candidate).map(|_| ())
+    validate_model_update(existing, candidate).map(|_| ())
 }
 
 fn sorted_taints(taints: HashSet<String>) -> Vec<String> {
@@ -1287,9 +1369,9 @@ fn sorted_taints(taints: HashSet<String>) -> Vec<String> {
 
 /// Classify a discovery value transition without widening `Added` into an upsert.
 ///
-/// Model cards are immutable after registration except for `runtime_config.taints`.
-/// Endpoints retain their existing replacement-as-Added behavior. Same-ID changes
-/// to other discovery object types remain ignored.
+/// Model cards are immutable after registration except for `runtime_config.taints` and the
+/// data-parallel rank range. Endpoints retain their existing replacement-as-Added behavior.
+/// Same-ID changes to other discovery object types remain ignored.
 pub(crate) fn classify_discovery_change(
     existing: Option<&DiscoveryInstance>,
     candidate: &DiscoveryInstance,
@@ -1305,21 +1387,25 @@ pub(crate) fn classify_discovery_change(
     if matches!(existing, DiscoveryInstance::Model { .. })
         && matches!(candidate, DiscoveryInstance::Model { .. })
     {
-        let ValidatedModelTaintUpdate {
+        let ValidatedModelUpdate {
             existing_taints,
             candidate_taints,
-        } = validate_model_taint_update(existing, candidate)?;
-        if existing_taints == candidate_taints {
+            existing_range,
+            candidate_range,
+        } = validate_model_update(existing, candidate)?;
+        if existing_taints == candidate_taints && existing_range == candidate_range {
             return Ok(None);
         }
 
         let DiscoveryInstanceId::Model(id) = candidate.id() else {
             unreachable!("model discovery instance must have a model id")
         };
-        return Ok(Some(DiscoveryEvent::ModelTaintsUpdated(
-            ModelTaintsUpdate {
+        return Ok(Some(DiscoveryEvent::ModelRuntimeUpdated(
+            ModelRuntimeUpdate {
                 id,
                 taints: sorted_taints(candidate_taints),
+                data_parallel_start_rank: candidate_range.start_rank,
+                data_parallel_size: candidate_range.size,
             },
         )));
     }
@@ -1399,7 +1485,7 @@ fn model_with_updated_taints(
         anyhow::bail!("taint '{taint}' uses reserved prefix '{TOPOLOGY_TAINT_PREFIX}'")
     }
 
-    let (card_without_taints, existing_taints) = model_card_without_taints(existing)?;
+    let (card_without_taints, existing_taints, _) = model_card_without_mutable_fields(existing)?;
     taints.extend(expected_topology_taints(&card_without_taints)?);
     if taints == existing_taints {
         return Ok(existing.clone());
@@ -1423,6 +1509,50 @@ fn model_with_updated_taints(
         ),
     );
     Ok(candidate)
+}
+
+fn model_with_updated_data_parallel_range(
+    existing: &DiscoveryInstance,
+    range: DataParallelRange,
+) -> Result<DiscoveryInstance> {
+    range.validate()?;
+    let mut candidate = existing.clone();
+    let DiscoveryInstance::Model { card_json, .. } = &mut candidate else {
+        anyhow::bail!("model data-parallel range update requires a model discovery instance")
+    };
+    let runtime_config = card_json
+        .get_mut("runtime_config")
+        .and_then(serde_json::Value::as_object_mut)
+        .context("model card is missing runtime_config")?;
+    let current_start = take_data_parallel_field(runtime_config, "data_parallel_start_rank", 0)?;
+    let current_size = take_data_parallel_field(runtime_config, "data_parallel_size", 1)?;
+    if range
+        == (DataParallelRange {
+            start_rank: current_start,
+            size: current_size,
+        })
+    {
+        return Ok(existing.clone());
+    }
+    runtime_config.insert(
+        "data_parallel_start_rank".to_string(),
+        range.start_rank.into(),
+    );
+    runtime_config.insert("data_parallel_size".to_string(), range.size.into());
+    Ok(candidate)
+}
+
+fn ensure_own_base_model_card(owner: u64, id: &ModelCardInstanceId) -> Result<()> {
+    if id.instance_id != owner {
+        anyhow::bail!(
+            "cannot update the model card of worker {}; this discovery client owns worker {owner}",
+            id.instance_id
+        )
+    }
+    if id.model_suffix.is_some() {
+        anyhow::bail!("model card updates are supported only for base model cards")
+    }
+    Ok(())
 }
 
 /// Discovery trait for service discovery across different backends
@@ -1518,26 +1648,31 @@ pub trait Discovery: Send + Sync {
         id: ModelCardInstanceId,
         taints: HashSet<String>,
     ) -> Result<()> {
-        if id.instance_id != self.instance_id() {
-            anyhow::bail!(
-                "cannot update model taints for worker {}; this discovery client owns worker {}",
-                id.instance_id,
-                self.instance_id()
-            )
-        }
-        if id.model_suffix.is_some() {
-            anyhow::bail!("model taint updates are supported only for base model cards")
-        }
-        self.update_model_taints_internal(id, taints).await
+        ensure_own_base_model_card(self.instance_id(), &id)?;
+        self.update_model_card_internal(id, ModelCardUpdate::Taints(taints))
+            .await
     }
 
-    /// Backend-specific authoritative read, taint-only mutation, and persistence.
-    async fn update_model_taints_internal(
+    /// Replace the data-parallel rank range advertised by this worker's existing base model
+    /// card, after the engine has changed the ranks it serves.
+    async fn update_model_data_parallel_range(
+        &self,
+        id: ModelCardInstanceId,
+        start_rank: u32,
+        size: u32,
+    ) -> Result<()> {
+        ensure_own_base_model_card(self.instance_id(), &id)?;
+        self.update_model_card_internal(id, ModelCardUpdate::DataParallelRange { start_rank, size })
+            .await
+    }
+
+    /// Backend-specific authoritative read, in-place model-card mutation, and persistence.
+    async fn update_model_card_internal(
         &self,
         _id: ModelCardInstanceId,
-        _taints: HashSet<String>,
+        _update: ModelCardUpdate,
     ) -> Result<()> {
-        anyhow::bail!("model taint updates are not supported by this discovery backend")
+        anyhow::bail!("model card updates are not supported by this discovery backend")
     }
 
     /// Unregisters an instance from the discovery plane
@@ -1692,9 +1827,11 @@ pub(crate) mod startup_contract {
         ];
         let expected = [
             DiscoveryEvent::Added(third),
-            DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                 id: second_id,
                 taints: vec!["updated".to_string()],
+                data_parallel_start_rank: 0,
+                data_parallel_size: 1,
             }),
             DiscoveryEvent::Removed(first.id()),
         ];
@@ -1868,7 +2005,7 @@ mod model_taint_update_tests {
         let existing = model_instance(&["old", "dynamo.topology/zone=west"]);
         let candidate = model_instance(&["new", "dynamo.topology/zone=west"]);
 
-        validate_model_taint_update(&existing, &candidate).unwrap();
+        validate_model_update(&existing, &candidate).unwrap();
     }
 
     #[test]
@@ -1880,11 +2017,11 @@ mod model_taint_update_tests {
         };
         card_json["display_name"] = serde_json::json!("other-model");
 
-        let error = validate_model_taint_update(&existing, &candidate).unwrap_err();
+        let error = validate_model_update(&existing, &candidate).unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("can only change runtime_config.taints")
+                .contains("can only change runtime_config.taints and the data-parallel rank range")
         );
     }
 
@@ -1893,7 +2030,7 @@ mod model_taint_update_tests {
         let existing = model_instance(&["dynamo.topology/zone=west"]);
         let candidate = model_instance(&["dynamo.topology/zone=east"]);
 
-        let error = validate_model_taint_update(&existing, &candidate).unwrap_err();
+        let error = validate_model_update(&existing, &candidate).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -1911,15 +2048,79 @@ mod model_taint_update_tests {
 
         assert_eq!(
             classify_discovery_change(Some(&existing), &candidate).unwrap(),
-            Some(DiscoveryEvent::ModelTaintsUpdated(ModelTaintsUpdate {
+            Some(DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
                 id,
                 taints: vec![
                     "blue".to_string(),
                     "dynamo.topology/zone=west".to_string(),
                     "gpu".to_string(),
                 ],
+                data_parallel_start_rank: 0,
+                data_parallel_size: 1,
             }))
         );
+    }
+
+    #[test]
+    fn data_parallel_range_changes_are_classified_as_a_scoped_event() {
+        let existing = model_instance(&["gpu", "dynamo.topology/zone=west"]);
+        let candidate = model_with_updated_data_parallel_range(
+            &existing,
+            DataParallelRange {
+                start_rank: 0,
+                size: 2,
+            },
+        )
+        .unwrap();
+        let DiscoveryInstanceId::Model(id) = candidate.id() else {
+            unreachable!()
+        };
+
+        assert_eq!(
+            classify_discovery_change(Some(&existing), &candidate).unwrap(),
+            Some(DiscoveryEvent::ModelRuntimeUpdated(ModelRuntimeUpdate {
+                id,
+                taints: vec!["dynamo.topology/zone=west".to_string(), "gpu".to_string()],
+                data_parallel_start_rank: 0,
+                data_parallel_size: 2,
+            }))
+        );
+        assert_eq!(
+            model_with_updated_data_parallel_range(
+                &candidate,
+                DataParallelRange {
+                    start_rank: 0,
+                    size: 2,
+                },
+            )
+            .unwrap(),
+            candidate
+        );
+    }
+
+    #[test]
+    fn model_update_rejects_invalid_data_parallel_ranges() {
+        let existing = model_instance(&["dynamo.topology/zone=west"]);
+        for (start_rank, size, message) in [
+            (0, 0, "data_parallel_size must be at least 1"),
+            (u32::MAX, 2, "data-parallel rank range overflows u32"),
+        ] {
+            let error = model_with_updated_data_parallel_range(
+                &existing,
+                DataParallelRange { start_rank, size },
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+
+            let mut candidate = existing.clone();
+            let DiscoveryInstance::Model { card_json, .. } = &mut candidate else {
+                unreachable!()
+            };
+            card_json["runtime_config"]["data_parallel_start_rank"] = start_rank.into();
+            card_json["runtime_config"]["data_parallel_size"] = size.into();
+            let error = classify_discovery_change(Some(&existing), &candidate).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
     }
 
     #[test]
@@ -1938,7 +2139,7 @@ mod model_taint_update_tests {
         let existing = model_instance(&["old", "dynamo.topology/zone=west"]);
         let updated =
             model_with_updated_taints(&existing, HashSet::from(["new".to_string()])).unwrap();
-        let (_, taints) = model_card_without_taints(&updated).unwrap();
+        let (_, taints, _) = model_card_without_mutable_fields(&updated).unwrap();
         assert_eq!(
             taints,
             HashSet::from(["new".to_string(), "dynamo.topology/zone=west".to_string()])
