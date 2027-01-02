@@ -105,4 +105,14 @@ var (
 		Name:             "GraphWideBackendInheritance",
 		MinOriginVersion: *semver.MustParse("1.8.0"),
 	}
+
+	// RolloutStrategyAnnotationsInPlace excludes deployment rollout strategy
+	// annotations from worker generation hashing and rendered pod templates so
+	// strategy-only edits preserve the active worker generation and pods.
+	// Enabled for resources created by operator >= 1.9.0 so an operator-only
+	// upgrade preserves worker hashes and pod templates for existing workloads.
+	RolloutStrategyAnnotationsInPlace = Gate{
+		Name:             "RolloutStrategyAnnotationsInPlace",
+		MinOriginVersion: *semver.MustParse("1.9.0"),
+	}
 )

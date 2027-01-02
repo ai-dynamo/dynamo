@@ -3418,6 +3418,9 @@ func generatePodMetadata(
 	}
 	maps.Copy(labels, GetPodTemplateLabels(component))
 	maps.Copy(annotations, GetPodTemplateAnnotations(component))
+	if compatibility.RolloutStrategyAnnotationsInPlace.Enabled(dynamoDeployment.Annotations) {
+		StripDeploymentStrategyAnnotations(annotations)
+	}
 	// Apply system labels after user merge to prevent override
 	labels[commonconsts.KubeLabelDynamoComponent] = componentName
 	if component.ComponentType != "" {

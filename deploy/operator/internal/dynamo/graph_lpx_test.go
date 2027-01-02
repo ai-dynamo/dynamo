@@ -5,6 +5,7 @@ package dynamo
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -607,4 +608,248 @@ func TestLPXInputRevisionIgnoresUnrelatedConvertedMetadata(t *testing.T) {
 	after, err = LPXInputRevision(converted, "")
 	require.NoError(t, err)
 	require.Equal(t, before, after)
+}
+
+func TestLPXInputRevision_RolloutStrategyAnnotations(t *testing.T) {
+	t.Log("Build a 1.9.0-origin LPX DGD with an ordinary prefill worker and hybrid LPX roles")
+	source := &v1beta1.DynamoGraphDeployment{
+		Name:      "hybrid",
+		Namespace: "test",
+		UID:       "source",
+		Annotations: map[string]string{
+			commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.9.0",
+		},
+		Spec: v1beta1.DynamoGraphDeploymentSpec{
+			Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
+				{
+					ComponentName: "prefill",
+					ComponentType: v1beta1.ComponentTypePrefill,
+					Replicas:      new(int32(1)),
+					PodTemplate: &corev1.PodTemplateSpec{
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: commonconsts.MainContainerName, Image: "prefill:1.8.0"}},
+						},
+					},
+				},
+				{
+					ComponentName: "decode",
+					ComponentType: v1beta1.ComponentTypeLPX,
+					Replicas:      new(int32(2)),
+					LPX:           &v1beta1.LPXConfig{BuildID: "hybrid-build"},
+					Roles: []v1beta1.ComponentRoleSpec{
+						{
+							Name: v1beta1.ComponentRoleLPXAgent,
+							PodTemplate: &corev1.PodTemplateSpec{
+								Annotations: map[string]string{"example.com/keep": "agent"},
+							},
+						},
+						{
+							Name: v1beta1.ComponentRoleLPXConductor,
+							PodTemplate: &corev1.PodTemplateSpec{
+								Annotations: map[string]string{"example.com/keep": "conductor"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	baseline, err := LPXInputRevision(source, "")
+	require.NoError(t, err)
+
+	t.Log("Rollout strategy edits across LPX roles, component template, spec.annotations, alpha annotations, and ordinary workers preserve 1.9.0 LPXInputRevision")
+	strategyAnnotations := map[string]string{
+		commonconsts.KubeAnnotationDeploymentStrategy:                    "RollingUpdate",
+		commonconsts.KubeAnnotationDeploymentRollingUpdateMaxSurge:       "0",
+		commonconsts.KubeAnnotationDeploymentRollingUpdateMaxUnavailable: "1",
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*v1beta1.DynamoGraphDeployment)
+	}{
+		{
+			name: "agent role strategy annotations",
+			mutate: func(d *v1beta1.DynamoGraphDeployment) {
+				anns := d.GetComponentByName("decode").ComponentRole(v1beta1.ComponentRoleLPXAgent).PodTemplate.Annotations
+				anns[commonconsts.KubeAnnotationDeploymentStrategy] = "Recreate"
+				anns[commonconsts.KubeAnnotationDeploymentRollingUpdateMaxSurge] = "1"
+				anns[commonconsts.KubeAnnotationDeploymentRollingUpdateMaxUnavailable] = "2"
+			},
+		},
+		{
+			name: "conductor role strategy annotations",
+			mutate: func(d *v1beta1.DynamoGraphDeployment) {
+				anns := d.GetComponentByName("decode").ComponentRole(v1beta1.ComponentRoleLPXConductor).PodTemplate.Annotations
+				anns[commonconsts.KubeAnnotationDeploymentStrategy] = "RollingUpdate"
+				anns[commonconsts.KubeAnnotationDeploymentRollingUpdateMaxSurge] = "0"
+				anns[commonconsts.KubeAnnotationDeploymentRollingUpdateMaxUnavailable] = "2"
+			},
+		},
+		{
+			name: "graph-wide spec.annotations strategy-only from nil",
+			mutate: func(d *v1beta1.DynamoGraphDeployment) {
+				d.Spec.Annotations = map[string]string{
+					commonconsts.KubeAnnotationDeploymentStrategy:                    "Recreate",
+					commonconsts.KubeAnnotationDeploymentRollingUpdateMaxSurge:       "1",
+					commonconsts.KubeAnnotationDeploymentRollingUpdateMaxUnavailable: "2",
+				}
+			},
+		},
+		{
+			name: "graph-wide spec.annotations empty map matches nil",
+			mutate: func(d *v1beta1.DynamoGraphDeployment) {
+				d.Spec.Annotations = map[string]string{}
+			},
+		},
+		{
+			name: "preserved alpha annotations strategy-only",
+			mutate: func(d *v1beta1.DynamoGraphDeployment) {
+				alpha := &v1alpha1.DynamoGraphDeployment{}
+				require.NoError(t, alpha.ConvertFrom(d))
+				alpha.Spec.Services["decode"].Annotations = map[string]string{
+					commonconsts.KubeAnnotationDeploymentStrategy:                    "RollingUpdate",
+					commonconsts.KubeAnnotationDeploymentRollingUpdateMaxSurge:       "0",
+					commonconsts.KubeAnnotationDeploymentRollingUpdateMaxUnavailable: "1",
+				}
+				converted := &v1beta1.DynamoGraphDeployment{}
+				require.NoError(t, alpha.ConvertTo(converted))
+				*d = *converted
+			},
+		},
+		{
+			name: "cooperating ordinary prefill worker strategy annotations",
+			mutate: func(d *v1beta1.DynamoGraphDeployment) {
+				d.GetComponentByName("prefill").PodTemplate.Annotations = map[string]string{
+					commonconsts.KubeAnnotationDeploymentStrategy:                    "Recreate",
+					commonconsts.KubeAnnotationDeploymentRollingUpdateMaxUnavailable: "2",
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			edited := source.DeepCopy()
+			tc.mutate(edited)
+			original := edited.DeepCopy()
+
+			got, err := LPXInputRevision(edited, "")
+			require.NoError(t, err)
+			require.Equal(t, baseline, got)
+			require.Equal(t, original, edited, "LPXInputRevision must not mutate input DGD")
+		})
+	}
+
+	t.Log("Component-level PodTemplate, nil role annotations, and mixed spec/alpha annotations strip only rollout strategy keys without mutating input")
+	withComponentTemplate := source.DeepCopy()
+	withComponentTemplate.GetComponentByName("decode").PodTemplate = &corev1.PodTemplateSpec{
+		Annotations: map[string]string{"example.com/keep": "component"},
+	}
+	withComponentTemplate.GetComponentByName("decode").ComponentRole(v1beta1.ComponentRoleLPXAgent).PodTemplate.Annotations = nil
+	withComponentTemplate.Spec.Annotations = map[string]string{"example.com/graph": "keep"}
+	alphaBase := &v1alpha1.DynamoGraphDeployment{}
+	require.NoError(t, alphaBase.ConvertFrom(withComponentTemplate))
+	alphaBase.Spec.Services["decode"].Annotations = map[string]string{"example.com/alpha": "keep"}
+	withMixedBase := &v1beta1.DynamoGraphDeployment{}
+	require.NoError(t, alphaBase.ConvertTo(withMixedBase))
+	componentBaseline, err := LPXInputRevision(withMixedBase, "")
+	require.NoError(t, err)
+
+	alphaEdited := &v1alpha1.DynamoGraphDeployment{}
+	require.NoError(t, alphaEdited.ConvertFrom(withMixedBase))
+	maps.Copy(alphaEdited.Spec.Services["decode"].Annotations, strategyAnnotations)
+	withAllStrategy := &v1beta1.DynamoGraphDeployment{}
+	require.NoError(t, alphaEdited.ConvertTo(withAllStrategy))
+	withAllStrategy.GetComponentByName("decode").ComponentRole(v1beta1.ComponentRoleLPXAgent).PodTemplate.Annotations = map[string]string{}
+	maps.Copy(withAllStrategy.Spec.Annotations, strategyAnnotations)
+	maps.Copy(withAllStrategy.GetComponentByName("decode").PodTemplate.Annotations, strategyAnnotations)
+	maps.Copy(withAllStrategy.GetComponentByName("decode").ComponentRole(v1beta1.ComponentRoleLPXAgent).PodTemplate.Annotations, strategyAnnotations)
+	maps.Copy(withAllStrategy.GetComponentByName("decode").ComponentRole(v1beta1.ComponentRoleLPXConductor).PodTemplate.Annotations, strategyAnnotations)
+	withAllStrategyOriginal := withAllStrategy.DeepCopy()
+	got, err := LPXInputRevision(withAllStrategy, "")
+	require.NoError(t, err)
+	require.Equal(t, componentBaseline, got)
+	require.Equal(t, withAllStrategyOriginal, withAllStrategy, "LPXInputRevision must not mutate input DGD")
+
+	t.Log("Rendered LPX role pod metadata omits rollout strategy annotations for 1.9.0 origins")
+	decodeComponent := withAllStrategy.GetComponentByName("decode")
+	conductorRole := lpxRoleComponent(decodeComponent, decodeComponent.ComponentRole(v1beta1.ComponentRoleLPXConductor).PodTemplate, withAllStrategy, "")
+	renderedMetadata := generatePodMetadata(conductorRole, withAllStrategy, getDGDAlphaComponent(withAllStrategy, decodeComponent.ComponentName), decodeComponent.ComponentName, DiscoveryContext{})
+	require.Equal(t, "conductor", renderedMetadata.Annotations["example.com/keep"])
+	require.Equal(t, "keep", renderedMetadata.Annotations["example.com/graph"])
+	require.Equal(t, "keep", renderedMetadata.Annotations["example.com/alpha"])
+	for _, key := range commonconsts.KubeDeploymentStrategyAnnotationKeys() {
+		require.NotContains(t, renderedMetadata.Annotations, key)
+	}
+
+	t.Log("Unrelated annotations on LPX roles, spec.annotations, and alpha annotations still advance LPXInputRevision")
+	for _, tc := range []struct {
+		name   string
+		mutate func(*v1beta1.DynamoGraphDeployment)
+	}{
+		{
+			name: "agent role unrelated annotation",
+			mutate: func(d *v1beta1.DynamoGraphDeployment) {
+				d.GetComponentByName("decode").ComponentRole(v1beta1.ComponentRoleLPXAgent).PodTemplate.Annotations["example.com/keep"] = "changed"
+			},
+		},
+		{
+			name: "spec.annotations unrelated annotation",
+			mutate: func(d *v1beta1.DynamoGraphDeployment) {
+				d.Spec.Annotations = map[string]string{"example.com/other": "changed"}
+			},
+		},
+		{
+			name: "alpha annotations unrelated annotation",
+			mutate: func(d *v1beta1.DynamoGraphDeployment) {
+				alpha := &v1alpha1.DynamoGraphDeployment{}
+				require.NoError(t, alpha.ConvertFrom(d))
+				alpha.Spec.Services["decode"].Annotations = map[string]string{"example.com/alpha": "changed"}
+				converted := &v1beta1.DynamoGraphDeployment{}
+				require.NoError(t, alpha.ConvertTo(converted))
+				*d = *converted
+			},
+		},
+	} {
+		t.Run("unrelated/"+tc.name, func(t *testing.T) {
+			edited := source.DeepCopy()
+			tc.mutate(edited)
+			got, err := LPXInputRevision(edited, "")
+			require.NoError(t, err)
+			require.NotEqual(t, baseline, got)
+		})
+	}
+
+	t.Log("Pre-1.9.0 and unannotated LPX graphs keep rollout strategy annotations in LPXInputRevision for upgrade compatibility")
+	for _, origin := range []string{"1.8.0", ""} {
+		t.Run("pre-1.9.0/origin="+origin, func(t *testing.T) {
+			legacy := source.DeepCopy()
+			if origin == "" {
+				legacy.Annotations = nil
+			} else {
+				legacy.Annotations = map[string]string{commonconsts.KubeAnnotationDynamoOperatorOriginVersion: origin}
+			}
+			legacyBaseline, err := LPXInputRevision(legacy, "")
+			require.NoError(t, err)
+
+			roleEdited := legacy.DeepCopy()
+			roleEdited.GetComponentByName("decode").ComponentRole(v1beta1.ComponentRoleLPXAgent).PodTemplate.Annotations[commonconsts.KubeAnnotationDeploymentRollingUpdateMaxUnavailable] = "2"
+			roleRevision, err := LPXInputRevision(roleEdited, "")
+			require.NoError(t, err)
+			require.NotEqual(t, legacyBaseline, roleRevision)
+
+			specEdited := legacy.DeepCopy()
+			specEdited.Spec.Annotations = map[string]string{commonconsts.KubeAnnotationDeploymentStrategy: "Recreate"}
+			specRevision, err := LPXInputRevision(specEdited, "")
+			require.NoError(t, err)
+			require.NotEqual(t, legacyBaseline, specRevision)
+
+			alpha := &v1alpha1.DynamoGraphDeployment{}
+			require.NoError(t, alpha.ConvertFrom(legacy))
+			alpha.Spec.Services["decode"].Annotations = map[string]string{commonconsts.KubeAnnotationDeploymentRollingUpdateMaxSurge: "1"}
+			alphaEdited := &v1beta1.DynamoGraphDeployment{}
+			require.NoError(t, alpha.ConvertTo(alphaEdited))
+			alphaRevision, err := LPXInputRevision(alphaEdited, "")
+			require.NoError(t, err)
+			require.NotEqual(t, legacyBaseline, alphaRevision)
+		})
+	}
 }

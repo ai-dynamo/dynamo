@@ -322,6 +322,80 @@ func (r *dgdWorkerRolloutReconciler) initializeWorkerHashIfNeeded(
 	return nil
 }
 
+// migrateRolloutStrategyWorkerHashIfNeeded moves a DGD from an operator older
+// than 1.9.0 to the worker hash without rollout strategy annotations. It acts
+// only when the stored v2 hash is the legacy hash of the current spec and no
+// old worker generation exists. It keeps the active DCD suffix as v1 and
+// stores the new hash as v2, so the DCD names stay the same and no worker
+// rolls. Requires a Deployment-backed DGD.
+func (r *dgdWorkerRolloutReconciler) migrateRolloutStrategyWorkerHashIfNeeded(
+	ctx context.Context,
+	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
+) error {
+	// LPX revisions and multinode render paths are out of scope here.
+	if dynamo.WorkerHashExcludesRolloutStrategy(dgd) || isRollingUpdateInProgress(&dgd.Status) ||
+		dgd.HasLPXComponent() || dgd.HasAnyMultinodeComponent() {
+		return nil
+	}
+	current := r.currentWorkerHashes(dgd)
+	if current.v2 == "" || current.v1 == consts.LegacyWorkerHash {
+		return nil
+	}
+	legacy, err := dynamo.ComputeDGDWorkersSpecHash(dgd)
+	if err != nil {
+		return err
+	}
+	// A pending worker change rolls with the legacy hash. Migrate after it completes.
+	if legacy != current.v2 {
+		return nil
+	}
+	suffix := current.v1
+	if suffix == "" {
+		suffix = current.v2
+	}
+	// Old worker generations still exist. Migrate after their cleanup.
+	otherGenerations, err := r.hasWorkerDCDsWithOtherHash(ctx, dgd, suffix)
+	if err != nil || otherGenerations {
+		return err
+	}
+	migrated := dgd.DeepCopy()
+	migrated.Annotations[consts.AnnotationWorkerHashExcludesRolloutStrategy] = consts.KubeLabelValueTrue
+	next, err := dynamo.ComputeDGDWorkersSpecHash(migrated)
+	if err != nil {
+		return err
+	}
+	dgd.Annotations[consts.AnnotationWorkerHashExcludesRolloutStrategy] = consts.KubeLabelValueTrue
+	r.setCurrentWorkerHashes(dgd, workerGenerationHashes{v1: suffix, v2: next})
+	if err := r.Update(ctx, dgd); err != nil {
+		return fmt.Errorf("failed to migrate worker hash to exclude rollout strategy: %w", err)
+	}
+	log.FromContext(ctx).Info("Migrated worker hash to exclude rollout strategy annotations",
+		"activeSuffix", suffix, "v2Hash", next)
+	return nil
+}
+
+// hasWorkerDCDsWithOtherHash tells if a worker DCD of dgd has a worker hash
+// label other than hash.
+func (r *dgdWorkerRolloutReconciler) hasWorkerDCDsWithOtherHash(
+	ctx context.Context,
+	dgd *nvidiacomv1beta1.DynamoGraphDeployment,
+	hash string,
+) (bool, error) {
+	dcdList := &nvidiacomv1beta1.DynamoComponentDeploymentList{}
+	if err := r.List(ctx, dcdList, client.InNamespace(dgd.Namespace),
+		client.MatchingLabels{consts.KubeLabelDynamoGraphDeploymentName: dgd.Name}); err != nil {
+		return false, fmt.Errorf("failed to list DCDs for DGD %s: %w", dgd.Name, err)
+	}
+	for i := range dcdList.Items {
+		dcd := &dcdList.Items[i]
+		if metav1.IsControlledBy(dcd, dgd) && dynamo.IsWorkerComponent(string(dcd.Spec.ComponentType)) &&
+			dcd.Labels[consts.KubeLabelDynamoWorkerHash] != hash {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // migrateCurrentWorkerHashIfNeeded fills in additive v2 worker-hash state while
 // the v1 hash still represents the active worker generation.
 func (r *dgdWorkerRolloutReconciler) migrateCurrentWorkerHashIfNeeded(

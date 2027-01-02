@@ -5000,6 +5000,9 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	t.Log("Check MPI SSH key provisioning metadata through both served APIs")
 	tests = append(tests, mpiSSHKeyDGDAdmissionCases(t)...)
 
+	t.Log("Check the rollout strategy migration marker through the served API")
+	tests = append(tests, rolloutStrategyMarkerDGDAdmissionCases(t)...)
+
 	t.Log("Own one topology fixture for all DGD admission scenarios")
 	createTestClusterTopology(t, admissionEnv.ForTest(t))
 

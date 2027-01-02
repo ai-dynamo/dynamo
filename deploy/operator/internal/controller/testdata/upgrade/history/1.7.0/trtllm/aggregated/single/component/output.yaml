@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 apiVersion: apps/v1
 kind: Deployment
@@ -474,10 +474,12 @@ apiVersion: nvidia.com/v1beta1
 kind: DynamoGraphDeployment
 metadata:
   annotations:
+    nvidia.com/current-worker-hash: 9546ce61
     nvidia.com/current-worker-hash-v2: 9546ce61
     nvidia.com/dynamo-operator-origin-version: 1.7.0
     nvidia.com/enable-grove: 'false'
     nvidia.com/workload-provider: component
+    nvidia.com/worker-hash-excludes-rollout-strategy: 'true'
   creationTimestamp: $ignore
   finalizers:
   - nvidia.com/finalizer

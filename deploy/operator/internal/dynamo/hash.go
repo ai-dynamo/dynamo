@@ -25,6 +25,7 @@ import (
 	"sort"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	dynamolpx "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features/compatibility"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/provideroverride"
@@ -82,9 +83,14 @@ func ComputeDGDWorkersSpecHash(dgd *v1beta1.DynamoGraphDeployment) (string, erro
 			if compatibility.OrderedEnvironmentVariables.Enabled(dgd.Annotations) && !spec.IsLPX() {
 				spec.Env = workerHashGeneralEnvironment(&spec)
 			}
+			annotations := GetDCDKubeAnnotations(dcd)
+			if WorkerHashExcludesRolloutStrategy(dgd) {
+				StripDeploymentStrategyAnnotations(annotations)
+				stripWorkerHashDeploymentStrategyAnnotations(&spec)
+			}
 			workerDCDs[componentName] = workerTemplate{
 				Labels:              GetDCDKubeLabels(dcd),
-				Annotations:         GetDCDKubeAnnotations(dcd),
+				Annotations:         annotations,
 				RuntimeVersion:      resolvedRuntimeVersionForHash(&dcd.Spec.DynamoComponentDeploymentSharedSpec),
 				RoleRuntimeVersions: resolvedRoleRuntimeVersionsForHash(&dcd.Spec.DynamoComponentDeploymentSharedSpec),
 				Spec:                spec,
@@ -99,6 +105,26 @@ func ComputeDGDWorkersSpecHash(dgd *v1beta1.DynamoGraphDeployment) (string, erro
 
 	hash := sha256.Sum256(data)
 	return hex.EncodeToString(hash[:])[:8], nil
+}
+
+// WorkerHashExcludesRolloutStrategy tells if the worker hash of dgd omits the
+// rollout strategy annotations. This is true for a 1.9.0+ origin, and for an
+// older DGD after the controller migrates its stored hash.
+func WorkerHashExcludesRolloutStrategy(dgd *v1beta1.DynamoGraphDeployment) bool {
+	return compatibility.RolloutStrategyAnnotationsInPlace.Enabled(dgd.Annotations) ||
+		dgd.Annotations[commonconsts.AnnotationWorkerHashExcludesRolloutStrategy] == commonconsts.KubeLabelValueTrue
+}
+
+// stripWorkerHashDeploymentStrategyAnnotations removes rollout strategy keys
+// from every generated component template. Callers only invoke it when
+// RolloutStrategyAnnotationsInPlace is enabled, after
+// GenerateDynamoComponentsDeployments has propagated the operator origin
+// annotation onto every template, so template.Annotations remains non-empty.
+// spec must not be nil.
+func stripWorkerHashDeploymentStrategyAnnotations(spec *v1beta1.DynamoComponentDeploymentSpec) {
+	for _, template := range ComponentPodTemplates(&spec.DynamoComponentDeploymentSharedSpec) {
+		StripDeploymentStrategyAnnotations(template.Annotations)
+	}
 }
 
 func workerHashSpec(dcd *v1beta1.DynamoComponentDeployment) v1beta1.DynamoComponentDeploymentSpec {

@@ -1069,6 +1069,9 @@ func (r *dgdCheckpointsReconciler) buildCheckpointJobPodTemplate(
 		maps.Copy(podLabels, componentForJob.PodTemplate.Labels)
 		maps.Copy(podAnnotations, componentForJob.PodTemplate.Annotations)
 	}
+	if compatibility.RolloutStrategyAnnotationsInPlace.Enabled(dynamoDeployment.Annotations) {
+		dynamo.StripDeploymentStrategyAnnotations(podAnnotations)
+	}
 	podLabels[consts.KubeLabelDynamoComponent] = componentName
 
 	podTemplate := corev1.PodTemplateSpec{

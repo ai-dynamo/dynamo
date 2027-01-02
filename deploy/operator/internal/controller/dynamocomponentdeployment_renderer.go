@@ -168,6 +168,9 @@ func (r *dcdWorkloadRenderer) renderMultinodePodTemplateSpecsForDGDComponent(
 			dgd,
 			effective,
 		)
+		if compatibility.RolloutStrategyAnnotationsInPlace.Enabled(dgd.Annotations) {
+			dynamo.StripDeploymentStrategyAnnotations(podAnnotations)
+		}
 
 		// Legacy normalization already merged graph env and removed absent policy settings.
 		environmentOptions := dynamo.GenerateBasePodSpecOptions{}
@@ -347,6 +350,9 @@ func (r *dcdWorkloadRenderer) generatePodTemplateSpec(
 	}
 	podLabels := getDCDWorkloadPodLabels(dcd, component, componentType)
 	podAnnotations := dynamo.GetDCDKubeAnnotationsForComponent(dcd, component)
+	if compatibility.RolloutStrategyAnnotationsInPlace.Enabled(dynamo.DCDOriginAnnotations(dcd, component)) {
+		dynamo.StripDeploymentStrategyAnnotations(podAnnotations)
+	}
 	if parentName := dcd.GetParentGraphDeploymentName(); podLabels[commonconsts.KubeLabelDynamoGraphDeploymentName] == "" && parentName != "" {
 		podLabels[commonconsts.KubeLabelDynamoGraphDeploymentName] = parentName
 	}

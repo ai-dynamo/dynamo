@@ -153,3 +153,25 @@ func TestGateDifferentThresholds(t *testing.T) {
 		})
 	}
 }
+
+func TestRolloutStrategyAnnotationsInPlaceOriginBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		origin  string
+		enabled bool
+	}{
+		{origin: "1.8.0"},
+		{origin: "1.8.99"},
+		{origin: "1.9.0-rc.1"},
+		{origin: "1.9.0", enabled: true},
+		{origin: "v1.9", enabled: true},
+		{origin: "1.9.1", enabled: true},
+		{origin: "2.0.0", enabled: true},
+	} {
+		t.Run(tc.origin, func(t *testing.T) {
+			annotations := map[string]string{consts.KubeAnnotationDynamoOperatorOriginVersion: tc.origin}
+			if got := RolloutStrategyAnnotationsInPlace.Enabled(annotations); got != tc.enabled {
+				t.Errorf("RolloutStrategyAnnotationsInPlace.Enabled(%q) = %v, want %v", tc.origin, got, tc.enabled)
+			}
+		})
+	}
+}
