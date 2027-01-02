@@ -367,6 +367,48 @@ class MissingMultimodalHandoffError(ValueError):
     """Prefill did not provide metadata required by multimodal decode."""
 
 
+def _handoff_expected_image_tokens(
+    embedding_params: Optional[dict[str, Any]],
+) -> Optional[int]:
+    """Extract expected image token count from ``embeddings_shape`` if valid."""
+    if not embedding_params:
+        return None
+    shape = embedding_params.get("embeddings_shape")
+    # Shapes are [tokens, dim] or [1, tokens, dim]; token count is shape[-2].
+    if not isinstance(shape, (list, tuple)) or len(shape) < 2:
+        return None
+    expected_tokens = shape[-2]
+    if not isinstance(expected_tokens, int) or isinstance(expected_tokens, bool):
+        return None
+    return expected_tokens
+
+
+def _check_image_token_count_match(
+    expected_tokens: int,
+    actual_tokens: int,
+    request_id: Optional[str] = None,
+) -> None:
+    """Raise a server error on prefill when image token counts disagree.
+
+    ``actual_tokens`` comes from prefill's expanded ``prompt_token_ids`` and
+    ``expected_tokens`` from the handoff's predicted grid. Raises ``RuntimeError``
+    (not ``ValueError``) so callers surface a 5xx server error, not a client 400.
+    """
+    if expected_tokens != actual_tokens:
+        logger.error(
+            "Prefill handoff image token mismatch (request_id=%s): prompt has "
+            "%d image tokens but handoff metadata expects %d",
+            request_id,
+            actual_tokens,
+            expected_tokens,
+        )
+        raise RuntimeError(
+            f"Prefill prompt has {actual_tokens} image tokens but handoff "
+            f"metadata expects {expected_tokens}; refusing to send "
+            f"mismatched image metadata to decode"
+        )
+
+
 class MultimodalTransferError(RuntimeError):
     """Processed multimodal inputs could not reach the selected worker."""
 
@@ -451,6 +493,8 @@ class VllmMultimodalRequestProcessor:
         self._cached_supported_modalities: Optional[frozenset[str]] = None
         self._model_family = resolve_model_family(model)
         self._qwen_grid_params: Optional[QwenGridParams] = None
+        self._qwen_image_token_id: Optional[int] = None
+        self._qwen_image_token_id_cached = False
         self._k3_expansion: Optional[tuple[int, list[int]]] = None
         self._k3_expansion_cached = False
         self._inkling2_placeholders: Optional[Inkling2ImagePlaceholders] = None
@@ -780,17 +824,58 @@ class VllmMultimodalRequestProcessor:
         multi_modal_data: Optional[dict[str, Any]],
         prompt_token_ids: list[int],
         mm_processor_kwargs: Optional[dict[str, Any]] = None,
+        request_id: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
         """Build the model-specific multimodal portion of a P/D handoff."""
         if not multi_modal_data:
             return None
         if self._model_family is ModelFamily.QWEN_VL:
-            return build_qwen_embedding_params(
+            embedding_params = build_qwen_embedding_params(
                 multi_modal_data,
                 self._qwen_grid_params,
                 mm_processor_kwargs,
             )
+            expected_tokens = _handoff_expected_image_tokens(embedding_params)
+            actual_tokens = (
+                self._count_prompt_image_tokens(prompt_token_ids)
+                if expected_tokens is not None and prompt_token_ids
+                else None
+            )
+            if expected_tokens is not None and actual_tokens is not None:
+                _check_image_token_count_match(
+                    expected_tokens, actual_tokens, request_id
+                )
+            return embedding_params
         return {"expanded_prompt_token_ids": prompt_token_ids}
+
+    def _qwen_handoff_image_token_id(self) -> Optional[int]:
+        """Cached ``<|image_pad|>`` token id, or None when tokenizer is disabled."""
+        if self._qwen_image_token_id_cached:
+            return self._qwen_image_token_id
+        if self.engine_client is None:
+            self._qwen_image_token_id_cached = True
+            return None
+        try:
+            tokenizer = self.engine_client.get_tokenizer()
+        except ValueError:
+            # get_tokenizer() raises ValueError when skip_tokenizer_init=True
+            # (a fixed startup setting, safe to cache as unavailable).
+            self._qwen_image_token_id_cached = True
+            return None
+        # Only mark cached after a completed lookup. Unexpected lookup errors
+        # leave _cached False so the next request retries rather than skips.
+        token_id = tokenizer.convert_tokens_to_ids("<|image_pad|>")
+        if isinstance(token_id, int) and not isinstance(token_id, bool):
+            self._qwen_image_token_id = token_id
+        self._qwen_image_token_id_cached = True
+        return self._qwen_image_token_id
+
+    def _count_prompt_image_tokens(self, prompt_token_ids: list[int]) -> Optional[int]:
+        """Count Qwen image placeholder tokens in an expanded prompt."""
+        image_token_id = self._qwen_handoff_image_token_id()
+        if image_token_id is None:
+            return None
+        return prompt_token_ids.count(image_token_id)
 
     async def extract_multimodal_data(
         self,

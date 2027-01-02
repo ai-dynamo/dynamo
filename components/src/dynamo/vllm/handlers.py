@@ -4526,6 +4526,7 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             multi_modal_data=multi_modal_data,
             prompt_token_ids=list(res.prompt_token_ids or []),
             mm_processor_kwargs=mm_processor_kwargs,
+            request_id=res.request_id,
         )
         return self._build_disaggregated_params(
             kv_protocol.decode_request_kv_transfer_params(res),
