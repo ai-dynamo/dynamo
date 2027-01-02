@@ -5,6 +5,7 @@ use std::io::{ErrorKind, Write};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use dynamo_discovery::EngineRequirements;
 use dynamo_discovery::types::openai::chat_completions::{
     NvCreateChatCompletionRequest, OpenAIChatCompletionsStreamingEngine,
 };
@@ -72,6 +73,7 @@ impl FrontendInput for TextInput {
 
     fn configure(&self, _config: &LocalModel, setup: &mut InputSetup) -> anyhow::Result<()> {
         setup
+            .require_engines(EngineRequirements::standard())
             .in_process_model_name(InProcessModelName::Service)
             .disable_graceful_shutdown()
             .disable_frontend_load_publishing()

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use async_trait::async_trait;
+use dynamo_discovery::EngineRequirements;
 use dynamo_kv_router::plugins::host::RouterPlugins;
 use dynamo_model_card::local_model::LocalModel;
 use dynamo_runtime::DistributedRuntime;
@@ -64,6 +65,7 @@ impl FrontendInput for GrpcInput {
         );
         let template = config.request_template();
         setup
+            .require_engines(EngineRequirements::standard())
             .host_system_routes(
                 "0.0.0.0",
                 config

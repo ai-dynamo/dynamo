@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use async_trait::async_trait;
+use dynamo_discovery::{EngineKind, EngineRequirements};
 use dynamo_kv_router::plugins::host::RouterPlugins;
 use dynamo_kv_router::plugins::request_classifier::RequestClassifierFactory;
 use dynamo_model_card::{local_model::LocalModel, model_type::ModelType};
@@ -84,11 +85,15 @@ impl FrontendInput for HttpInput {
     }
 
     fn configure(&self, config: &LocalModel, setup: &mut InputSetup) -> anyhow::Result<()> {
+        let mut requirements = EngineRequirements::standard();
+        if config.frontend_api_config().systemone_enabled() {
+            requirements.insert(EngineKind::Decision);
+        }
+        for kind in service_v2::generate_engine_requirements(ENABLE_ENGINE_APIS)? {
+            requirements.insert(kind);
+        }
         setup
-            .require_generate_capabilities(service_v2::generate_engine_capabilities(
-                ENABLE_ENGINE_APIS,
-            )?)
-            .enable_systemone(config.frontend_api_config().systemone_enabled())
+            .require_engines(requirements)
             .enable_chat_engine_factory()
             .embed_system_routes();
         Ok(())

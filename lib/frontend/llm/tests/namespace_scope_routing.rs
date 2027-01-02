@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use dynamo_decisions::{Distribution, QuestionKind, QuestionOutcome, Usage};
-use dynamo_discovery::{ModelManager, ModelWatcher};
+use dynamo_discovery::{EngineKind, EngineRequirements, ModelManager, ModelWatcher};
 use dynamo_error::{DynamoError, ErrorClass, MaybeError};
 use dynamo_frontend_protocols::Annotated;
 use dynamo_frontend_protocols::openai::chat_completions::{
@@ -240,7 +240,11 @@ impl Frontend {
             service.state().metrics_clone(),
         );
         watcher.set_namespace_prefix_mode(prefix_mode);
-        watcher.set_systemone_enabled(decisions_enabled);
+        let mut requirements = EngineRequirements::standard();
+        if decisions_enabled {
+            requirements.insert(EngineKind::Decision);
+        }
+        watcher.set_engine_requirements(requirements);
         let watcher = Arc::new(watcher);
         let watch = tokio::spawn(watcher.watch(stream, scope));
         let http = service.spawn_with_listener(cancel.clone(), listener).await;

@@ -21,8 +21,9 @@ use super::frontend_extension::{
 };
 use crate::frontend_input::{
     FrontendCore, FrontendCoreConfig, FrontendHandle, SystemRoutes, admin_api_enabled_from_env,
-    default_admin_host, default_admin_port, default_rl_port, log_http_response, rl_routes,
-    spawn_admin_listener, spawn_admin_on_listener, spawn_rl_listener, system_trace_layer,
+    admit_inference, default_admin_host, default_admin_port, default_rl_port, log_http_response,
+    rl_routes, spawn_admin_listener, spawn_admin_on_listener, spawn_rl_listener,
+    system_trace_layer,
 };
 use crate::grpc::service::kserve::{
     has_kserve_ready_model, is_kserve_model_ready, is_named_kserve_model_ready,
@@ -30,7 +31,9 @@ use crate::grpc::service::kserve::{
 };
 use anyhow::Result;
 use derive_builder::Builder;
-use dynamo_discovery::{CommittedCatalog, Model, ModelManager, ModelReadiness, WorkerSet};
+use dynamo_discovery::{
+    CommittedCatalog, EngineKind, Model, ModelManager, ModelReadiness, WorkerSet,
+};
 use dynamo_http_server::lifecycle::{
     InflightPermit, ServiceObserver, ServiceStage, echo_request_id_header, track_inflight_response,
 };
@@ -251,20 +254,9 @@ async fn track_inflight_inference(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let state = &readiness.state;
-
-    // Requests rejected during draining should not extend the drain window.
-    if !state.is_ready() {
+    let Some(permit) = admit_inference(&readiness.state.service_observer) else {
         return readiness.rejection(&request);
-    }
-
-    let permit = state.acquire_inflight();
-    // Close the race where shutdown starts after the readiness check but
-    // before this request is counted as inflight.
-    if !state.is_ready() {
-        drop(permit);
-        return readiness.rejection(&request);
-    }
+    };
 
     let response = next.run(request).await;
     track_inflight_response(response, permit)
@@ -1441,10 +1433,10 @@ pub(super) static HTTP_SVC_SGLANG_GENERATE_PATH_ENV: &str = "DYN_HTTP_SVC_SGLANG
 pub(super) static HTTP_SVC_SYSTEMONE_PATH_ENV: &str = "DYN_HTTP_SVC_SYSTEMONE_PATH";
 /// The engine-native generate capabilities enabled by environment switches or
 /// `enable_engine_apis`.
-pub(crate) fn generate_engine_capabilities(enable_engine_apis: bool) -> Result<Vec<&'static str>> {
+pub(crate) fn generate_engine_requirements(enable_engine_apis: bool) -> Result<Vec<EngineKind>> {
     Ok(configured_generate_routes(enable_engine_apis)?
         .iter()
-        .map(|(_, format)| format.capability())
+        .map(|(_, format)| EngineKind::Generate(format.capability()))
         .collect())
 }
 
@@ -1485,7 +1477,7 @@ fn sync_model_endpoints_for_state(state: &State, served: &mut ModelType) -> Resu
     Ok(())
 }
 
-/// Resolve the legacy backend switches. Readiness ([`generate_engine_capabilities`])
+/// Resolve the legacy backend switches. Catalog setup ([`generate_engine_requirements`])
 /// and routing both call this with the same `enable_engine_apis`, so they use the
 /// same formats.
 fn configured_generate_routes(
@@ -4619,12 +4611,12 @@ mod tests {
                 (SGLANG_ENABLE_GENERATE_ENV, None),
             ],
             || {
-                assert!(generate_engine_capabilities(false).unwrap().is_empty());
+                assert!(generate_engine_requirements(false).unwrap().is_empty());
                 assert_eq!(
-                    generate_engine_capabilities(true).unwrap(),
+                    generate_engine_requirements(true).unwrap(),
                     vec![
-                        VLLM_INFERENCE_V1_GENERATE_CAPABILITY,
-                        SGLANG_GENERATE_CAPABILITY
+                        EngineKind::Generate(VLLM_INFERENCE_V1_GENERATE_CAPABILITY),
+                        EngineKind::Generate(SGLANG_GENERATE_CAPABILITY)
                     ]
                 );
 
@@ -4637,8 +4629,8 @@ mod tests {
                 ] {
                     temp_env::with_var(variable, Some("1"), || {
                         assert_eq!(
-                            generate_engine_capabilities(false).unwrap(),
-                            vec![capability]
+                            generate_engine_requirements(false).unwrap(),
+                            vec![EngineKind::Generate(capability)]
                         );
                     });
                 }
@@ -4664,7 +4656,7 @@ mod tests {
                     .build()
                     .unwrap();
 
-                assert!(generate_engine_capabilities(false).unwrap().is_empty());
+                assert!(generate_engine_requirements(false).unwrap().is_empty());
                 assert!(service.model_endpoint_enabled(EndpointType::SystemOne));
                 assert!(!service.model_endpoint_enabled(EndpointType::Generate));
                 let routes = service

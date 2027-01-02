@@ -4,12 +4,12 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use crate::frontend_input::{FrontendHandle, InputLifecycle};
+use crate::frontend_input::{FrontendHandle, InputLifecycle, admit_inference};
 use crate::grpc::service::kserve::inference::DataType;
 use crate::grpc::service::kserve::inference::ModelInput;
 use crate::grpc::service::kserve::inference::ModelOutput;
 use crate::http::service::service_v2 as http_service;
-use dynamo_http_server::lifecycle::{InflightPermit, ServiceObserver};
+use dynamo_http_server::lifecycle::ServiceObserver;
 use dynamo_metrics::request::Metrics;
 
 use anyhow::Result;
@@ -195,13 +195,6 @@ impl TransportLifecycle {
 
     fn is_ready(&self) -> bool {
         self.observer().is_ready()
-    }
-
-    fn acquire_inflight(&self) -> InflightPermit {
-        match self {
-            Self::Hosted { lifecycle, .. } => lifecycle.acquire_inflight(),
-            Self::Standalone(observer) => observer.acquire_inflight(),
-        }
     }
 
     /// A token for one RPC that fires when the host starts draining. It is a child
@@ -840,13 +833,9 @@ impl GrpcInferenceService for KserveTransport {
         &self,
         request: Request<ModelInferRequest>,
     ) -> Result<Response<ModelInferResponse>, Status> {
-        if !self.lifecycle.is_ready() {
+        let Some(_permit) = admit_inference(self.lifecycle.observer()) else {
             return Err(Status::unavailable("Service is not ready"));
-        }
-        let _permit = self.lifecycle.acquire_inflight();
-        if !self.lifecycle.is_ready() {
-            return Err(Status::unavailable("Service is not ready"));
-        }
+        };
 
         let (metadata, _extensions, request) = request.into_parts();
         let request_id = request.id.clone();
@@ -872,13 +861,9 @@ impl GrpcInferenceService for KserveTransport {
         &self,
         request: Request<tonic::Streaming<ModelInferRequest>>,
     ) -> Result<Response<Self::ModelStreamInferStream>, Status> {
-        if !self.lifecycle.is_ready() {
+        let Some(permit) = admit_inference(self.lifecycle.observer()) else {
             return Err(Status::unavailable("Service is not ready"));
-        }
-        let permit = self.lifecycle.acquire_inflight();
-        if !self.lifecycle.is_ready() {
-            return Err(Status::unavailable("Service is not ready"));
-        }
+        };
 
         let (metadata, _extensions, request_stream) = request.into_parts();
         let mut request_stream = request_stream;
