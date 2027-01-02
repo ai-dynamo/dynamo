@@ -4,11 +4,14 @@
 """Unit tests for DynamoMediaConnector and its ImageLoader integration."""
 
 import base64
+import pickle
 import sys
 import wave
 from io import BytesIO
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
+import numpy as np
 import pytest
 from PIL import Image
 
@@ -16,16 +19,28 @@ import dynamo.common.multimodal.media_connector as media_connector_module
 from dynamo.common.http import HttpStatusError
 from dynamo.common.http.url_validator import MediaSizeError, UrlValidationError
 from dynamo.common.multimodal.audio_loader import AudioLoader
-from dynamo.common.multimodal.image_loader import ImageLoader
+from dynamo.common.multimodal.image_loader import ImageLoader, LoadedImage
 
 try:
     import vllm.multimodal.media.audio as vllm_audio_module
+    import vllm.multimodal.parse as vllm_parse_module
+    from vllm.multimodal.hasher import MultiModalHasher
+    from vllm.multimodal.media import MediaWithBytes
     from vllm.multimodal.media.audio import AudioMediaIO
     from vllm.multimodal.media.image import ImageMediaIO
+    from vllm.multimodal.parse import MultiModalDataParser
     from vllm.utils.import_utils import PlaceholderModule
+
+    from dynamo.common.multimodal.vllm_image import to_vllm_media, vllm_rgb
 except ImportError:  # vLLM is optional here; the vllm-marked tests skip without it
+    vllm_parse_module = None  # type: ignore[assignment]
+    MultiModalHasher = None  # type: ignore[assignment,misc]
+    MediaWithBytes = None  # type: ignore[assignment,misc]
     AudioMediaIO = None  # type: ignore[assignment,misc]
     ImageMediaIO = None  # type: ignore[assignment,misc]
+    MultiModalDataParser = None  # type: ignore[assignment,misc]
+    to_vllm_media = None  # type: ignore[assignment]
+    vllm_rgb = None  # type: ignore[assignment]
 
 pytestmark = [
     pytest.mark.unit,
@@ -538,16 +553,13 @@ async def test_connector_keeps_rgb_when_options_set_image_mode(monkeypatch):
 async def test_connector_uses_inkling2_checkerboard_without_exif_rotation(
     model_type, monkeypatch
 ):
-    from types import SimpleNamespace
-
-    import numpy as np
-
     connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
     if connector_class is None:
         pytest.skip("vLLM is not installed")
 
     monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
     monkeypatch.setattr(media_connector_module, "_shared_inkling2_image_loader", None)
+    monkeypatch.setenv("VLLM_MEDIA_CONNECTOR", "dynamo")
 
     model_config = SimpleNamespace(
         hf_config=SimpleNamespace(model_type=model_type),
@@ -639,3 +651,502 @@ class TestImageLoaderCache:
         loader._cache_put("url2", _make_pil_image())
 
         assert len(loader._image_cache) == 0
+
+
+# --- MediaWithBytes parity, parser copy elimination, and exclusions ---
+
+
+def _asymmetric_image(mode: str = "RGB") -> Image.Image:
+    """Asymmetric 4x2 image so every EXIF orientation (2..8) yields unique pixels."""
+    img = Image.new(mode, (4, 2))
+    palette_pixels = [
+        (255, 0, 0),
+        (0, 255, 0),
+        (0, 0, 255),
+        (255, 255, 0),
+        (255, 0, 255),
+        (0, 255, 255),
+        (128, 64, 32),
+        (16, 32, 64),
+    ]
+    if mode == "RGB":
+        img.putdata(palette_pixels)
+    elif mode == "RGBA":
+        img.putdata(
+            [
+                (r, g, b, 255 if i % 2 == 0 else 64)
+                for i, (r, g, b) in enumerate(palette_pixels)
+            ]
+        )
+    elif mode == "CMYK":
+        img.putdata([(10 + i * 20, 40, 80, 10) for i in range(8)])
+    elif mode == "LA":
+        img.putdata([(20 + i * 25, 255 if i % 2 == 0 else 0) for i in range(8)])
+    return img
+
+
+def _build_format_sample(kind: str) -> bytes:
+    buf = BytesIO()
+    if kind == "jpeg_rgb":
+        _asymmetric_image("RGB").save(buf, format="JPEG")
+    elif kind == "jpeg_cmyk":
+        _asymmetric_image("CMYK").save(buf, format="JPEG")
+    elif kind == "mpo_rgb":
+        _asymmetric_image("RGB").save(
+            buf,
+            format="MPO",
+            save_all=True,
+            append_images=[Image.new("RGB", (2, 2), color="blue")],
+        )
+    elif kind == "png_rgb_opaque":
+        _asymmetric_image("RGB").save(buf, format="PNG")
+    elif kind == "png_rgba":
+        _asymmetric_image("RGBA").save(buf, format="PNG")
+    elif kind == "png_rgba_all_opaque":
+        img = Image.new("RGBA", (4, 2), (10, 20, 30, 255))
+        img.save(buf, format="PNG")
+    elif kind == "png_la":
+        _asymmetric_image("LA").save(buf, format="PNG")
+    elif kind == "png_palette_trns":
+        img = Image.new("P", (4, 2))
+        img.putpalette([0, 0, 0, 255, 0, 0, 0, 255, 0])
+        img.putdata([0, 1, 2, 0, 1, 2, 0, 1])
+        img.save(buf, format="PNG", transparency=0)
+    elif kind == "png_rgb_trns":
+        img = _asymmetric_image("RGB")
+        img.save(buf, format="PNG", transparency=(255, 0, 0))
+    elif kind == "apng_rgba":
+        _asymmetric_image("RGBA").save(
+            buf,
+            format="PNG",
+            save_all=True,
+            append_images=[Image.new("RGBA", (4, 2), (0, 255, 0, 255))],
+        )
+    elif kind == "webp_rgb":
+        _asymmetric_image("RGB").save(buf, format="WEBP", lossless=True)
+    elif kind == "webp_rgba":
+        _asymmetric_image("RGBA").save(buf, format="WEBP", lossless=True)
+    elif kind == "webp_animated_rgba":
+        _asymmetric_image("RGBA").save(
+            buf,
+            format="WEBP",
+            save_all=True,
+            append_images=[Image.new("RGBA", (4, 2), (0, 255, 0, 255))],
+        )
+    else:
+        raise ValueError(f"Unknown sample kind: {kind}")
+    return buf.getvalue()
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "jpeg_rgb",
+        "jpeg_cmyk",
+        "mpo_rgb",
+        "png_rgb_opaque",
+        "png_rgba",
+        "png_rgba_all_opaque",
+        "png_la",
+        "png_palette_trns",
+        "png_rgb_trns",
+        "apng_rgba",
+        "webp_rgb",
+        "webp_rgba",
+        "webp_animated_rgba",
+    ],
+)
+@pytest.mark.parametrize(
+    "background",
+    [(255, 255, 255), (0, 0, 0)],
+    ids=["white_bg", "black_bg"],
+)
+async def test_connector_media_with_bytes_parity_across_formats(
+    kind, background, monkeypatch
+):
+    """Wrapped MediaWithBytes matches native ImageMediaIO.load_bytes in pixels,
+    original_bytes, io_config, EXIF orientation state, and MultiModalHasher key."""
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
+    raw = _build_format_sample(kind)
+    url = "data:image/png;base64," + base64.b64encode(raw).decode()
+    media_io_kwargs = (
+        None
+        if background == (255, 255, 255)
+        else {"image": {"rgba_background_color": list(background)}}
+    )
+
+    loaded = await connector_class(media_io_kwargs=media_io_kwargs).fetch_image_async(
+        url
+    )
+    native = ImageMediaIO(
+        image_mode="RGB", rgba_background_color=background
+    ).load_bytes(raw)
+
+    assert isinstance(loaded, MediaWithBytes)
+    assert loaded.original_bytes == native.original_bytes == raw
+    assert loaded.io_config == native.io_config
+    assert loaded.media.mode == native.media.mode == "RGB"
+    assert loaded.media.size == native.media.size
+    assert loaded.media.tobytes() == native.media.tobytes()
+    assert loaded.media.getexif().get(0x0112) == native.media.getexif().get(0x0112)
+    assert MultiModalHasher.hash_kwargs(
+        "blake3", image=loaded
+    ) == MultiModalHasher.hash_kwargs("blake3", image=native)
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+@pytest.mark.parametrize("orientation", [1, 2, 3, 4, 5, 6, 7, 8])
+async def test_connector_media_with_bytes_parity_across_all_exif_orientations(
+    orientation, monkeypatch
+):
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
+    buf = BytesIO()
+    exif = Image.Exif()
+    exif[0x0112] = orientation
+    _asymmetric_image("RGB").save(buf, format="PNG", exif=exif.tobytes())
+    raw = buf.getvalue()
+    url = "data:image/png;base64," + base64.b64encode(raw).decode()
+
+    loaded = await connector_class().fetch_image_async(url)
+    native = ImageMediaIO(image_mode="RGB").load_bytes(raw)
+
+    assert isinstance(loaded, MediaWithBytes)
+    assert loaded.io_config is None
+    assert native.io_config is None
+    assert loaded.media.size == native.media.size
+    assert loaded.media.tobytes() == native.media.tobytes()
+    assert loaded.media.getexif().get(0x0112) == native.media.getexif().get(0x0112)
+    assert MultiModalHasher.hash_kwargs(
+        "blake3", image=loaded
+    ) == MultiModalHasher.hash_kwargs("blake3", image=native)
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+async def test_connector_hash_sensitivity_to_background_and_encoding(monkeypatch):
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
+
+    # Transparent PNG: black vs white background must yield distinct native hashes.
+    rgba_raw = _build_format_sample("png_rgba")
+    rgba_url = "data:image/png;base64," + base64.b64encode(rgba_raw).decode()
+    white_rgba = await connector_class().fetch_image_async(rgba_url)
+    black_rgba = await connector_class(
+        media_io_kwargs={"image": {"rgba_background_color": [0, 0, 0]}}
+    ).fetch_image_async(rgba_url)
+    assert white_rgba.io_config == {
+        "image_mode": "RGB",
+        "rgba_background_color": (255, 255, 255),
+    }
+    assert black_rgba.io_config == {
+        "image_mode": "RGB",
+        "rgba_background_color": (0, 0, 0),
+    }
+    assert MultiModalHasher.hash_kwargs(
+        "blake3", image=white_rgba
+    ) != MultiModalHasher.hash_kwargs("blake3", image=black_rgba)
+
+    # Opaque RGB PNG: io_config stays None, so hash is identical across backgrounds.
+    rgb_png = _build_format_sample("png_rgb_opaque")
+    rgb_png_url = "data:image/png;base64," + base64.b64encode(rgb_png).decode()
+    white_rgb = await connector_class().fetch_image_async(rgb_png_url)
+    black_rgb = await connector_class(
+        media_io_kwargs={"image": {"rgba_background_color": [0, 0, 0]}}
+    ).fetch_image_async(rgb_png_url)
+    assert white_rgb.io_config is None
+    assert black_rgb.io_config is None
+    assert MultiModalHasher.hash_kwargs(
+        "blake3", image=white_rgb
+    ) == MultiModalHasher.hash_kwargs("blake3", image=black_rgb)
+
+    # Differently encoded files with identical RGB pixels have distinct byte hashes,
+    # matching native ImageMediaIO.load_bytes.
+    rgb_webp = _build_format_sample("webp_rgb")
+    rgb_webp_url = "data:image/webp;base64," + base64.b64encode(rgb_webp).decode()
+    webp_loaded = await connector_class().fetch_image_async(rgb_webp_url)
+    assert white_rgb.media.tobytes() == webp_loaded.media.tobytes()
+    assert MultiModalHasher.hash_kwargs(
+        "blake3", image=white_rgb
+    ) != MultiModalHasher.hash_kwargs("blake3", image=webp_loaded)
+    assert MultiModalHasher.hash_kwargs(
+        "blake3", image=webp_loaded
+    ) == MultiModalHasher.hash_kwargs(
+        "blake3", image=ImageMediaIO(image_mode="RGB").load_bytes(rgb_webp)
+    )
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+async def test_parser_skips_second_normalize_image_for_wrapped_media(monkeypatch):
+    """Real MultiModalDataParser skips normalize_image for Dynamo's MediaWithBytes
+    while still calling it for bare PIL images (negative control)."""
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
+    buf = BytesIO()
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    _asymmetric_image("RGB").save(buf, format="PNG", exif=exif.tobytes())
+    raw = buf.getvalue()
+    url = "data:image/png;base64," + base64.b64encode(raw).decode()
+
+    wrapped = await connector_class().fetch_image_async(url)
+    assert isinstance(wrapped, MediaWithBytes)
+
+    calls = 0
+    real_normalize = vllm_parse_module.normalize_image
+
+    def spy_normalize(img):
+        nonlocal calls
+        calls += 1
+        return real_normalize(img)
+
+    monkeypatch.setattr(vllm_parse_module, "normalize_image", spy_normalize)
+
+    parser = MultiModalDataParser()
+    parsed = parser.parse_mm_data({"image": wrapped})
+    image_items = parsed["image"]
+
+    assert calls == 0
+    assert image_items.get_item_for_hash(0) is wrapped
+    unwrapped = image_items.get(0)
+    assert isinstance(unwrapped, Image.Image)
+    assert not isinstance(unwrapped, MediaWithBytes)
+    assert unwrapped.tobytes() == wrapped.media.tobytes()
+    processor_data = image_items.get_processor_data()
+    assert processor_data["images"] == [unwrapped]
+
+    # Negative control: bare PIL must still go through normalize_image in the parser.
+    bare_parsed = parser.parse_mm_data({"image": wrapped.media})
+    assert calls == 1
+    assert bare_parsed["image"].get(0).tobytes() == wrapped.media.tobytes()
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+@pytest.mark.parametrize("explicit_mode", ["L", "RGBA", None])
+async def test_connector_explicit_non_rgb_modes_stay_bare_pil(
+    explicit_mode, monkeypatch
+):
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
+    raw = _build_format_sample("png_rgba")
+    url = "data:image/png;base64," + base64.b64encode(raw).decode()
+
+    result = await connector_class().fetch_image_async(url, image_mode=explicit_mode)
+
+    assert isinstance(result, Image.Image)
+    assert not isinstance(result, MediaWithBytes)
+    assert getattr(result, "media", result) is result
+    expected_mode = "RGB" if explicit_mode is None else explicit_mode
+    assert result.mode == expected_mode
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+async def test_connector_kimi_config_none_wraps_with_rgb_io_config(monkeypatch):
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
+    raw = _build_format_sample("png_rgba")
+    url = "data:image/png;base64," + base64.b64encode(raw).decode()
+    connector = connector_class(media_io_kwargs={"image": {"image_mode": None}})
+
+    loaded = await connector.fetch_image_async(url)
+
+    assert isinstance(loaded, MediaWithBytes)
+    assert loaded.media.mode == "RGB"
+    assert loaded.io_config == {
+        "image_mode": "RGB",
+        "rgba_background_color": (255, 255, 255),
+    }
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_type", ["inkling2", "inkling2_loop"])
+@pytest.mark.parametrize(
+    "background_override", [None, [0, 0, 0]], ids=["default", "black_bg"]
+)
+async def test_connector_inkling2_stays_bare_pil(
+    model_type, background_override, monkeypatch
+):
+    """Inkling2 must stay bare PIL: vLLM's Inkling2 processor already skips
+    generic normalization and re-decodes MediaWithBytes.original_bytes."""
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
+    monkeypatch.setattr(media_connector_module, "_shared_inkling2_image_loader", None)
+    monkeypatch.setenv("VLLM_MEDIA_CONNECTOR", "dynamo")
+
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(model_type=model_type),
+        multimodal_config=SimpleNamespace(media_io_kwargs=None),
+    )
+    media_connector_module.configure_vllm_media_connector(model_config)
+    media_io_kwargs = dict(model_config.multimodal_config.media_io_kwargs)
+    if background_override is not None:
+        image_opts = dict(media_io_kwargs["image"])
+        image_opts["rgba_background_color"] = background_override
+        media_io_kwargs["image"] = image_opts
+
+    raw = _build_format_sample("png_rgba")
+    url = "data:image/png;base64," + base64.b64encode(raw).decode()
+    connector = connector_class(media_io_kwargs=media_io_kwargs)
+
+    loaded = await connector.fetch_image_async(url)
+
+    assert isinstance(loaded, Image.Image)
+    assert not isinstance(loaded, MediaWithBytes)
+    assert connector._image_loader.retain_bytes is False
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["mpo_rgb", "jpeg_rgb", "png_rgba"])
+async def test_connector_wrapped_media_pickle_and_cached_image_unchanged(
+    kind, monkeypatch
+):
+    """Wrapped media survives pickle round-trip after source stream closes, and
+    the LRU-cached PIL image stays intact across repeated parser consumption."""
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
+    raw = _build_format_sample(kind)
+    url = "data:image/png;base64," + base64.b64encode(raw).decode()
+
+    connector = connector_class()
+    first = await connector.fetch_image_async(url)
+    expected_pixels = first.media.tobytes()
+
+    roundtripped = pickle.loads(pickle.dumps(first))
+    assert isinstance(roundtripped, MediaWithBytes)
+    assert roundtripped.original_bytes == raw
+    assert roundtripped.io_config == first.io_config
+    assert roundtripped.media.mode == "RGB"
+    assert roundtripped.media.size == first.media.size
+    assert roundtripped.media.tobytes() == expected_pixels
+
+    parser = MultiModalDataParser()
+    for _ in range(2):
+        hit = await connector.fetch_image_async(url)
+        items = parser.parse_mm_data({"image": hit})["image"]
+        pil_img = items.get(0)
+        arr = np.asarray(pil_img)
+        assert arr.shape == (first.media.height, first.media.width, 3)
+
+    assert first.media.tobytes() == expected_pixels
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+def test_to_vllm_media_stays_bare_pil_when_source_mode_missing():
+    if MediaWithBytes is None:
+        pytest.skip("vLLM is not installed")
+
+    img = _make_pil_image()
+    raw = _build_format_sample("png_rgb_opaque")
+    result = to_vllm_media(LoadedImage(image=img, original_bytes=raw, source_mode=None))
+    assert result is img
+    assert not isinstance(result, MediaWithBytes)
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+async def test_connector_delegating_open_image_hook_stays_bare_pil(monkeypatch):
+    """A delegating _open_image hook cannot supply pre-conversion metadata, so
+    the connector returns bare PIL instead of emitting a mismatched io_config."""
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
+    raw = _build_format_sample("png_rgb_opaque")
+    url = "data:image/png;base64," + base64.b64encode(raw).decode()
+    connector = connector_class()
+    hook_calls = 0
+
+    async def delegating_open(image_data, max_pixels=None, to_rgb=None):
+        nonlocal hook_calls
+        hook_calls += 1
+        return await ImageLoader._open_image(
+            image_data,
+            max_pixels,
+            to_rgb or connector._image_loader.to_rgb,
+        )
+
+    connector._image_loader._open_image = delegating_open  # type: ignore[method-assign]
+    result = await connector.fetch_image_async(url)
+
+    assert hook_calls == 1
+    assert isinstance(result, Image.Image)
+    assert not isinstance(result, MediaWithBytes)
+
+
+@pytest.mark.vllm
+@pytest.mark.multimodal
+@pytest.mark.asyncio
+async def test_connector_respects_custom_loader_subclass_and_instance_override(
+    monkeypatch,
+):
+    connector_class = getattr(media_connector_module, "DynamoMediaConnector", None)
+    if connector_class is None:
+        pytest.skip("vLLM is not installed")
+
+    monkeypatch.setattr(media_connector_module, "_shared_image_loader", None)
+    blue_buf = BytesIO()
+    Image.new("RGB", (4, 4), color=(0, 0, 255)).save(blue_buf, format="PNG")
+    url = "data:image/png;base64," + base64.b64encode(blue_buf.getvalue()).decode()
+    red_img = Image.new("RGB", (4, 4), color=(255, 0, 0))
+
+    class CustomImageLoader(ImageLoader):
+        async def load_image(self, image_url, **kwargs):
+            return red_img
+
+    connector = connector_class()
+    connector._image_loader = CustomImageLoader(to_rgb=vllm_rgb, retain_bytes=True)
+    sub_result = await connector.fetch_image_async(url)
+    assert sub_result is red_img
+    assert not isinstance(sub_result, MediaWithBytes)
+
+    base_loader = ImageLoader(to_rgb=vllm_rgb, retain_bytes=True)
+    base_loader.load_image = AsyncMock(return_value=red_img)  # type: ignore[method-assign]
+    connector._image_loader = base_loader
+    inst_result = await connector.fetch_image_async(url)
+    assert inst_result is red_img
+    assert not isinstance(inst_result, MediaWithBytes)
+    base_loader.load_image.assert_awaited_once()

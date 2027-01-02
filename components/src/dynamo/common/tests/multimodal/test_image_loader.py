@@ -43,8 +43,10 @@ from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPo
 from dynamo.common.multimodal import image_loader as il_mod
 from dynamo.common.multimodal import media_source
 from dynamo.common.multimodal.image_loader import (
+    DECODED_VARIANT_KEY,
     URL_VARIANT_KEY,
     ImageLoader,
+    LoadedImage,
     image_cache_scope_from_request,
     read_decoded_media_via_nixl,
 )
@@ -152,9 +154,10 @@ async def test_pillow_soft_pixel_warning_keeps_decoding(monkeypatch) -> None:
     "error", [RuntimeError("decoder fault"), MemoryError("host exhaustion")]
 )
 async def test_image_open_preserves_unexpected_faults(monkeypatch, error) -> None:
-    with patch.object(Image, "open", side_effect=error), pytest.raises(
-        type(error)
-    ) as caught:
+    with (
+        patch.object(Image, "open", side_effect=error),
+        pytest.raises(type(error)) as caught,
+    ):
         await ImageLoader._open_image(BytesIO(PNG_BYTES))
     assert caught.value is error
 
@@ -1751,3 +1754,295 @@ async def test_data_url_leaves_the_loop_only_when_large() -> None:
     for small_thread, large_thread in seen.values():
         assert small_thread == caller_thread
         assert large_thread.startswith("mm-data-url")
+
+
+# --- LoadedImage and retain_bytes ---
+
+
+async def test_retain_bytes_false_does_not_store_bytes_in_lru() -> None:
+    """Default loaders keep bare PIL images in the LRU without retaining bytes."""
+    loader = ImageLoader(
+        cache_size=4,
+        session_scoped_cache=False,
+        url_policy=_permissive_policy(),
+    )
+    assert loader.retain_bytes is False
+    url = "https://example.com/opaque.png"
+
+    with patch(_FETCH_BYTES_PATH, _mock_fetch_bytes(PNG_BYTES)) as mock_fetch:
+        img = await loader.load_image(url)
+        assert isinstance(img, Image.Image)
+        cached_entry = loader._image_cache[url]
+        assert isinstance(cached_entry, Image.Image)
+        assert not isinstance(cached_entry, LoadedImage)
+
+        warm = await loader.load_image_with_bytes(url)
+        assert warm.image is img
+        assert warm.original_bytes is None
+        assert mock_fetch.await_count == 1
+
+        # A miss via load_image_with_bytes returns bytes to that caller, but
+        # still does not retain them in a retain_bytes=False LRU cache.
+        url2 = "https://example.com/opaque2.png"
+        miss = await loader.load_image_with_bytes(url2)
+        assert miss.original_bytes == PNG_BYTES
+        assert miss.source_mode == "RGB"
+        assert miss.has_transparency is False
+        assert isinstance(loader._image_cache[url2], Image.Image)
+        assert not isinstance(loader._image_cache[url2], LoadedImage)
+
+
+async def test_load_image_with_bytes_origin_lru_hit_and_eviction() -> None:
+    loader = ImageLoader(
+        cache_size=2,
+        session_scoped_cache=False,
+        url_policy=_permissive_policy(),
+        retain_bytes=True,
+    )
+    rgba_bytes = _rgba_png_bytes()
+
+    with patch(_FETCH_BYTES_PATH, _mock_fetch_bytes(rgba_bytes)) as mock_fetch:
+        first = await loader.load_image_with_bytes("https://example.com/a.png")
+        second = await loader.load_image_with_bytes("https://example.com/a.png")
+        assert mock_fetch.await_count == 1
+
+    assert first is second
+    assert first.original_bytes == rgba_bytes
+    assert first.source_mode == "RGBA"
+    assert first.has_transparency is True
+    assert first.image.mode == "RGB"
+
+    with patch(_FETCH_BYTES_PATH, _mock_fetch_bytes(PNG_BYTES)):
+        await loader.load_image_with_bytes("https://example.com/b.png")
+        await loader.load_image_with_bytes("https://example.com/c.png")
+
+    assert len(loader._image_cache) == 2
+    assert "https://example.com/a.png" not in loader._image_cache
+    assert "https://example.com/c.png" in loader._image_cache
+
+
+async def test_load_image_with_bytes_shared_cache_hit(monkeypatch) -> None:
+    _enable_shared_image_cache(monkeypatch)
+    rgba_bytes = _rgba_png_bytes()
+    client = AsyncMock()
+    client.get.return_value = rgba_bytes
+    origin_fetch = _mock_fetch_bytes(PNG_BYTES)
+
+    with (
+        patch(_REDIS_CLUSTER_FACTORY_PATH, return_value=client),
+        patch(_FETCH_BYTES_PATH, origin_fetch),
+    ):
+        loader = ImageLoader(
+            cache_size=4,
+            session_scoped_cache=False,
+            url_policy=_permissive_policy(),
+            retain_bytes=True,
+        )
+        loaded = await loader.load_image_with_bytes("https://example.com/shared.png")
+
+    origin_fetch.assert_not_awaited()
+    assert loaded.original_bytes == rgba_bytes
+    assert loaded.source_mode == "RGBA"
+    assert loaded.has_transparency is True
+
+
+async def test_load_image_with_bytes_inline_data_url_and_lru_hit() -> None:
+    loader = ImageLoader(
+        cache_size=4,
+        session_scoped_cache=False,
+        retain_bytes=True,
+    )
+    rgba_bytes = _rgba_png_bytes()
+    data_url = "data:image/png;base64," + base64.b64encode(rgba_bytes).decode()
+
+    first = await loader.load_image_with_bytes(data_url)
+    second = await loader.load_image_with_bytes(data_url)
+
+    assert first is second
+    assert first.original_bytes == rgba_bytes
+    assert first.source_mode == "RGBA"
+    assert first.has_transparency is True
+
+
+async def test_concurrent_plain_and_with_bytes_share_single_fetch() -> None:
+    loader = ImageLoader(
+        cache_size=4,
+        session_scoped_cache=False,
+        url_policy=_permissive_policy(),
+        retain_bytes=True,
+    )
+    fetch_started = asyncio.Event()
+    release_fetch = asyncio.Event()
+
+    async def gated_fetch(*args, **kwargs):
+        fetch_started.set()
+        await release_fetch.wait()
+        return PNG_BYTES
+
+    mock_fetch = AsyncMock(side_effect=gated_fetch)
+
+    with patch(_FETCH_BYTES_PATH, mock_fetch):
+        plain_task = asyncio.create_task(
+            loader.load_image("https://example.com/shared.png")
+        )
+        await fetch_started.wait()
+        record_task = asyncio.create_task(
+            loader.load_image_with_bytes("https://example.com/shared.png")
+        )
+        await asyncio.sleep(0)
+        release_fetch.set()
+        plain, record = await asyncio.gather(plain_task, record_task)
+
+    assert mock_fetch.await_count == 1
+    assert plain is record.image
+    assert record.original_bytes == PNG_BYTES
+    assert record.source_mode == "RGB"
+    assert record.has_transparency is False
+
+
+async def test_load_image_with_bytes_to_rgb_override_bypasses_lru_and_inflight(
+    monkeypatch,
+) -> None:
+    _enable_shared_image_cache(monkeypatch)
+    rgba_bytes = _rgba_png_bytes()
+    client = AsyncMock()
+    client.get.return_value = rgba_bytes
+
+    def white_bg(image: Image.Image) -> Image.Image:
+        out = Image.new("RGB", image.size, (255, 255, 255))
+        out.paste(image, mask=image.split()[3])
+        return out
+
+    def green_bg(image: Image.Image) -> Image.Image:
+        out = Image.new("RGB", image.size, (0, 255, 0))
+        out.paste(image, mask=image.split()[3])
+        return out
+
+    with (
+        patch(_REDIS_CLUSTER_FACTORY_PATH, return_value=client),
+        patch(_FETCH_BYTES_PATH, _mock_fetch_bytes(rgba_bytes)) as origin_fetch,
+    ):
+        loader = ImageLoader(
+            cache_size=4,
+            session_scoped_cache=False,
+            url_policy=_permissive_policy(),
+            to_rgb=white_bg,
+            retain_bytes=True,
+        )
+        url = "https://example.com/logo.png"
+        default_loaded = await loader.load_image_with_bytes(url)
+        override_loaded = await loader.load_image_with_bytes(url, to_rgb=green_bg)
+        after_override = await loader.load_image_with_bytes(url)
+
+    origin_fetch.assert_not_awaited()
+    assert default_loaded.image.getpixel((1, 0)) == (255, 255, 255)
+    assert override_loaded.image.getpixel((1, 0)) == (0, 255, 0)
+    assert override_loaded.original_bytes == rgba_bytes
+    assert override_loaded.source_mode == "RGBA"
+    assert override_loaded.has_transparency is True
+    assert after_override is default_loaded
+
+    # Same bypass for inline data: URLs
+    data_url = "data:image/png;base64," + base64.b64encode(rgba_bytes).decode()
+    data_default = await loader.load_image_with_bytes(data_url)
+    data_override = await loader.load_image_with_bytes(data_url, to_rgb=green_bg)
+    data_after = await loader.load_image_with_bytes(data_url)
+    assert data_default.image.getpixel((1, 0)) == (255, 255, 255)
+    assert data_override.image.getpixel((1, 0)) == (0, 255, 0)
+    assert data_override.original_bytes == rgba_bytes
+    assert data_after is data_default
+
+
+async def test_load_image_with_bytes_session_scope_isolation() -> None:
+    loader = ImageLoader(
+        cache_size=4,
+        session_scoped_cache=True,
+        url_policy=_permissive_policy(),
+        retain_bytes=True,
+    )
+    url = "https://example.com/scoped.png"
+    bytes_a = PNG_BYTES
+    bytes_b = _rgba_png_bytes()
+
+    with patch(_FETCH_BYTES_PATH, _mock_fetch_bytes(bytes_a)) as fetch_a:
+        rec_a = await loader.load_image_with_bytes(url, cache_scope="session-a")
+        rec_a_hit = await loader.load_image_with_bytes(url, cache_scope="session-a")
+        assert fetch_a.await_count == 1
+
+    with patch(_FETCH_BYTES_PATH, _mock_fetch_bytes(bytes_b)) as fetch_b:
+        rec_b = await loader.load_image_with_bytes(url, cache_scope="session-b")
+        rec_unscoped = await loader.load_image_with_bytes(url, cache_scope=None)
+        assert fetch_b.await_count == 2
+
+    assert rec_a is rec_a_hit
+    assert rec_a.original_bytes == bytes_a
+    assert rec_b.original_bytes == bytes_b
+    assert rec_unscoped.original_bytes == bytes_b
+    assert len(loader._image_cache) == 2
+
+
+async def test_load_image_batch_with_bytes_preserves_mixed_slots() -> None:
+    loader = ImageLoader(
+        cache_size=4,
+        session_scoped_cache=False,
+        enable_frontend_decoding=False,
+        url_policy=_permissive_policy(),
+        retain_bytes=True,
+    )
+    loader._enable_frontend_decoding = True
+    loader._nixl_connector = object()
+    decoded_arr = np.full((2, 3, 3), 42, dtype=np.uint8)
+    data_url = "data:image/png;base64," + base64.b64encode(PNG_BYTES).decode()
+
+    with patch(
+        "dynamo.common.multimodal.image_loader.read_decoded_media_via_nixl",
+        new=AsyncMock(return_value=decoded_arr),
+    ):
+        results = await loader.load_image_batch_with_bytes(
+            [
+                {URL_VARIANT_KEY: data_url},
+                {DECODED_VARIANT_KEY: {"shape": [2, 3, 3]}},
+                {"UuidOnly": "cached-slot"},
+            ],
+            preserve_uuid_slots=True,
+        )
+
+    assert len(results) == 3
+    assert isinstance(results[0], LoadedImage)
+    assert results[0].original_bytes == PNG_BYTES
+    assert results[0].source_mode == "RGB"
+    assert results[0].has_transparency is False
+
+    assert isinstance(results[1], LoadedImage)
+    assert results[1].original_bytes is None
+    assert results[1].image.size == (3, 2)
+    assert results[1].image.getpixel((0, 0)) == (42, 42, 42)
+
+    assert results[2] is None
+
+
+async def test_delegating_open_image_hook_omits_original_bytes() -> None:
+    """A custom _open_image hook does not supply source_mode/transparency, so
+    original_bytes stays None instead of enabling an untrusted io_config."""
+    loader = ImageLoader(
+        cache_size=4,
+        session_scoped_cache=False,
+        url_policy=_permissive_policy(),
+        retain_bytes=True,
+    )
+    hook_calls = 0
+
+    async def delegating_open(image_data, max_pixels=None, to_rgb=il_mod._pillow_rgb):
+        nonlocal hook_calls
+        hook_calls += 1
+        return await ImageLoader._open_image(image_data, max_pixels, to_rgb)
+
+    loader._open_image = delegating_open  # type: ignore[method-assign]
+    data_url = "data:image/png;base64," + base64.b64encode(PNG_BYTES).decode()
+
+    loaded = await loader.load_image_with_bytes(data_url)
+
+    assert hook_calls == 1
+    assert loaded.image.mode == "RGB"
+    assert loaded.original_bytes is None
+    assert loaded.source_mode is None

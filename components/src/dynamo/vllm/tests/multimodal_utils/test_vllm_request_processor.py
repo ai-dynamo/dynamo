@@ -17,6 +17,7 @@ from vllm.multimodal.cache import (
     LruKeyReplicatedSenderCache,
     MultiModalProcessorOnlyCache,
 )
+from vllm.multimodal.media import MediaWithBytes
 from vllm.multimodal.media.image import ImageMediaIO
 from vllm.multimodal.parse import (
     MultiModalDataItems,
@@ -33,7 +34,9 @@ from vllm.v1.engine.input_processor import InputProcessor
 
 import dynamo.common.multimodal.video_loader as video_loader_module
 from dynamo.common.constants import DisaggregationMode
+from dynamo.common.multimodal.image_loader import ImageLoader
 from dynamo.common.multimodal.video_loader import VideoLoader
+from dynamo.common.multimodal.vllm_image import vllm_rgb
 from dynamo.common.utils.video_utils import encode_to_video_bytes
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.vllm.handlers import _translate_vllm_client_errors
@@ -3427,3 +3430,231 @@ async def test_inkling2_image_loader_composites_transparency_on_checkerboard():
         (120 * 128 + 153 * 127 + 127) // 255,
         (230 * 128 + 153 * 127 + 127) // 255,
     )
+
+
+# --- Worker MediaWithBytes wrapping, UUID unwrapping, and Qwen handoff ---
+
+
+@pytest.mark.asyncio
+async def test_extract_multimodal_data_wraps_rgb_and_preserves_mixed_slots(monkeypatch):
+    processor = _processor(real_image_loader=True)
+    assert processor.image_loader.retain_bytes is True
+
+    opaque_png = _encode_image(Image.new("RGB", (4, 2), (10, 20, 30)))
+    rgba_png = _rgba_ink_png()
+    opaque_url = "data:image/png;base64," + base64.b64encode(opaque_png).decode()
+    rgba_url = "data:image/png;base64," + base64.b64encode(rgba_png).decode()
+
+    # Single URL -> single MediaWithBytes
+    single = await processor.extract_multimodal_data(
+        {"multi_modal_data": {"image_url": [{"Url": opaque_url}]}},
+        "req-single",
+        None,
+    )
+    assert isinstance(single["image"], MediaWithBytes)
+    assert single["image"].original_bytes == opaque_png
+    assert single["image"].io_config is None
+
+    # List of URLs with custom background -> list[MediaWithBytes] with matching io_config
+    multi = await processor.extract_multimodal_data(
+        {
+            "multi_modal_data": {"image_url": [{"Url": opaque_url}, {"Url": rgba_url}]},
+            "media_io_kwargs": {"image": {"rgba_background_color": [0, 0, 0]}},
+        },
+        "req-multi",
+        None,
+    )
+    assert isinstance(multi["image"], list)
+    assert len(multi["image"]) == 2
+    assert isinstance(multi["image"][0], MediaWithBytes)
+    assert multi["image"][0].io_config is None
+    assert isinstance(multi["image"][1], MediaWithBytes)
+    assert multi["image"][1].original_bytes == rgba_png
+    assert multi["image"][1].io_config == {
+        "image_mode": "RGB",
+        "rgba_background_color": (0, 0, 0),
+    }
+
+    # Single UUID-only slot stays a list [None]
+    uuid_only = await processor.extract_multimodal_data(
+        {"multi_modal_data": {"image_url": [{"UuidOnly": "cached-id"}]}},
+        "req-uuid-only",
+        None,
+    )
+    assert uuid_only["image"] == [None]
+
+    # Mixed [Url, Decoded (NIXL), UuidOnly] -> [MediaWithBytes, bare PIL, None]
+    processor.enable_frontend_decoding = True
+    processor.image_loader._enable_frontend_decoding = True
+    processor.image_loader._nixl_connector = object()
+    decoded_arr = np.full((2, 4, 3), 77, dtype=np.uint8)
+    monkeypatch.setattr(
+        "dynamo.common.multimodal.image_loader.read_decoded_media_via_nixl",
+        AsyncMock(return_value=decoded_arr),
+    )
+    mixed = await processor.extract_multimodal_data(
+        {
+            "multi_modal_data": {
+                "image_url": [
+                    {"Url": rgba_url},
+                    {"Decoded": {"shape": [2, 4, 3]}},
+                    {"UuidOnly": "slot-2"},
+                ]
+            }
+        },
+        "req-mixed",
+        None,
+    )
+    assert isinstance(mixed["image"], list)
+    assert len(mixed["image"]) == 3
+    assert isinstance(mixed["image"][0], MediaWithBytes)
+    assert mixed["image"][0].original_bytes == rgba_png
+    assert isinstance(mixed["image"][1], Image.Image)
+    assert not isinstance(mixed["image"][1], MediaWithBytes)
+    assert mixed["image"][2] is None
+
+
+@pytest.mark.asyncio
+async def test_compute_mm_uuids_unwraps_media_with_bytes_to_match_bare_pil():
+    img_a = Image.new("RGB", (4, 3), (10, 20, 30))
+    img_b = Image.new("RGB", (5, 2), (40, 50, 60))
+    wrap_a = MediaWithBytes(img_a, _encode_image(img_a))
+    wrap_b = MediaWithBytes(img_b, _encode_image(img_b))
+
+    assert mod.compute_mm_uuids({"image": wrap_a}) == mod.compute_mm_uuids(
+        {"image": img_a}
+    )
+    assert mod.compute_mm_uuids({"image": [wrap_a, wrap_b]}) == mod.compute_mm_uuids(
+        {"image": [img_a, img_b]}
+    )
+    assert mod.compute_mm_uuids({"image": [wrap_a, img_b]}) == mod.compute_mm_uuids(
+        {"image": [img_a, img_b]}
+    )
+
+    # Supplied multi_modal_uuids skip fallback UUID hashing.
+    processor = _processor(real_image_loader=True)
+    resolved = await processor.resolve_mm_uuids(
+        {"multi_modal_uuids": {"image": ["user-uuid-1"]}},
+        {"image": wrap_a},
+        None,
+    )
+    assert resolved == {"image": ["user-uuid-1"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_type", ["inkling2", "inkling2_loop"])
+async def test_extract_multimodal_data_keeps_inkling2_bare_pil(model_type):
+    processor, _ = _inkling2_processor(model_type=model_type, real_image_loader=True)
+    assert processor.image_loader.retain_bytes is False
+
+    result = await processor.extract_multimodal_data(
+        _image_request(_rgba_ink_png()), "req-inkling2", None
+    )
+    assert isinstance(result["image"], Image.Image)
+    assert not isinstance(result["image"], MediaWithBytes)
+
+
+@pytest.mark.asyncio
+async def test_extract_multimodal_data_keeps_vision_chunk_bare_pil():
+    processor = _processor(unified_vision_chunk=True, real_image_loader=True)
+    assert processor.image_loader.retain_bytes is False
+
+    result = await processor.extract_multimodal_data(
+        _image_request(_rgba_ink_png()), "req-vision-chunk", None
+    )
+    chunk = result["vision_chunk"]
+    assert isinstance(chunk, dict)
+    assert isinstance(chunk["image"], Image.Image)
+    assert not isinstance(chunk["image"], MediaWithBytes)
+
+
+def test_qwen_handoff_unwraps_media_with_bytes():
+    params = qwen_mod.QwenGridParams(
+        patch_size=16,
+        merge_size=2,
+        factor=32,
+        min_pixels=65536,
+        max_pixels=16777216,
+        vision_hidden_dim=2048,
+        decode_embedding_dim=8192,
+    )
+    pil_a = Image.new("RGB", (640, 480), (1, 2, 3))
+    pil_b = Image.new("RGB", (320, 240), (4, 5, 6))
+    wrap_a = MediaWithBytes(pil_a, _encode_image(pil_a))
+    wrap_b = MediaWithBytes(pil_b, _encode_image(pil_b))
+
+    expected_single = qwen_mod.build_qwen_embedding_params({"image": pil_a}, params)
+    expected_pair = qwen_mod.build_qwen_embedding_params(
+        {"image": [pil_a, pil_b]}, params
+    )
+
+    assert (
+        qwen_mod.build_qwen_embedding_params({"image": wrap_a}, params)
+        == expected_single
+    )
+    assert (
+        qwen_mod.build_qwen_embedding_params({"image": [wrap_a, wrap_b]}, params)
+        == expected_pair
+    )
+    assert (
+        qwen_mod.build_qwen_embedding_params({"image": [wrap_a, pil_b]}, params)
+        == expected_pair
+    )
+    assert len(expected_pair["image_grid_thw"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_extract_multimodal_data_respects_injected_loader_and_overrides():
+    blue_png = _encode_image(Image.new("RGB", (4, 4), color=(0, 0, 255)))
+    red_img = Image.new("RGB", (4, 4), color=(255, 0, 0))
+    request = _image_request(blue_png)
+
+    # 1. Injected ImageLoader subclass overriding load_image_batch must be honored.
+    class CustomImageLoader(ImageLoader):
+        async def load_image_batch(self, image_mm_items, **kwargs):
+            return [red_img]
+
+    subclass_processor = mod.VllmMultimodalRequestProcessor(
+        model="Qwen/Qwen2.5-VL-7B-Instruct",
+        enable_multimodal=True,
+        image_loader=CustomImageLoader(to_rgb=vllm_rgb, retain_bytes=True),
+        video_loader=SimpleNamespace(load_video_batch=AsyncMock(return_value=[])),
+        audio_loader=SimpleNamespace(
+            load_audio_batch=AsyncMock(return_value=[]),
+            load_audio=AsyncMock(return_value=None),
+        ),
+    )
+    sub_result = await subclass_processor.extract_multimodal_data(
+        request, "req-sub", None
+    )
+    assert sub_result["image"] is red_img
+    assert not isinstance(sub_result["image"], MediaWithBytes)
+
+    # 2. Plain injected ImageLoader stays on the bare-PIL path.
+    injected_processor = mod.VllmMultimodalRequestProcessor(
+        model="Qwen/Qwen2.5-VL-7B-Instruct",
+        enable_multimodal=True,
+        image_loader=ImageLoader(to_rgb=vllm_rgb, retain_bytes=True),
+        video_loader=SimpleNamespace(load_video_batch=AsyncMock(return_value=[])),
+        audio_loader=SimpleNamespace(
+            load_audio_batch=AsyncMock(return_value=[]),
+            load_audio=AsyncMock(return_value=None),
+        ),
+    )
+    inj_result = await injected_processor.extract_multimodal_data(
+        request, "req-inj", None
+    )
+    assert isinstance(inj_result["image"], Image.Image)
+    assert not isinstance(inj_result["image"], MediaWithBytes)
+
+    # 3. Instance-level override on the default ImageLoader must also be honored.
+    default_processor = _processor(real_image_loader=True)
+    default_processor.image_loader.load_image_batch = AsyncMock(  # type: ignore[method-assign]
+        return_value=[red_img]
+    )
+    inst_result = await default_processor.extract_multimodal_data(
+        request, "req-inst", None
+    )
+    assert inst_result["image"] is red_img
+    assert not isinstance(inst_result["image"], MediaWithBytes)
+    default_processor.image_loader.load_image_batch.assert_awaited_once()
