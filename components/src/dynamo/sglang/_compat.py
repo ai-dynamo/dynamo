@@ -21,6 +21,8 @@ Runtime data-contract notes (not code-level shims):
 """
 
 import argparse
+import asyncio
+import copy
 import importlib
 import importlib.util
 import inspect
@@ -38,6 +40,12 @@ from sglang.srt.disaggregation.kv_events import BlockStored
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform as sglang_get_platform
 
+from dynamo.common.utils.token_ids import (
+    control_tokens_gained_by_engine,
+    gained_control_tokens_check_enabled,
+    gained_control_tokens_message,
+    hf_added_tokens,
+)
 from dynamo.llm.exceptions import InvalidArgument
 
 try:
@@ -675,6 +683,103 @@ def supports_external_mm_hashes(engine: Any) -> bool:
     return True
 
 
+def _cancel_cuda_ipc_features(tokenizer_manager: Any, tokenized: Any) -> None:
+    """Return the CUDA IPC feature slices of a request SGLang does not dispatch."""
+    cancel = getattr(tokenizer_manager, "_cancel_cuda_ipc_features", None)
+    if cancel is not None:
+        cancel((tokenized,))
+        return
+    # Fallback for SGLang 0.5.23, whose tokenizer manager has no such method:
+    # what 1.0.0's does. Remove when min supported version is 1.0.0+.
+    pool = getattr(tokenizer_manager.mm_processor, "cudaipc_mmfeature_pool", None)
+    if pool is None:
+        return
+    from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
+
+    for item in tokenized.mm_inputs.mm_items:
+        for tensor in (item.feature, item.precomputed_embeddings):
+            if isinstance(tensor, CudaIpcTensorTransportProxy):
+                pool.cancel_proxy(tensor)
+
+
+def reject_control_tokens_gained_by_engine(engine: Any) -> None:
+    """Make SGLang refuse a media prompt that gained control tokens.
+
+    For a request with media, SGLang's multimodal processor may decode the
+    caller's ids and tokenize the text again (see
+    ``dynamo.common.utils.token_ids``). Whether it does depends on the model's
+    processor, the modality and ``SGLANG_MM_AVOID_RETOKENIZE``, so compare
+    what SGLang built with what the caller sent, after tokenization and before
+    the request is scheduled.
+
+    A request that fails the comparison is not dispatched, so the CUDA IPC
+    feature slices SGLang published for it are handed back.
+
+    Does nothing when ``DYN_REQUEST_CONTROL_TOKENS_AS_TEXT`` is off for this
+    worker, and nothing but a warning when the processor's tokenizer lists no
+    added tokens to compare by.
+    """
+    if not gained_control_tokens_check_enabled():
+        return
+    tokenizer_manager = getattr(engine, "tokenizer_manager", None)
+    tokenize_one = getattr(tokenizer_manager, "_tokenize_one_request", None)
+    # The tokenizer the multimodal processor decodes and tokenizes with. The
+    # manager's own tokenizer is None under --skip-tokenizer-init.
+    mm_processor = getattr(tokenizer_manager, "mm_processor", None)
+    tokenizer = getattr(mm_processor, "_tokenizer", None)
+    if getattr(tokenizer_manager, "_dynamo_keeps_caller_control_tokens", False):
+        return
+    if tokenize_one is None or hf_added_tokens(tokenizer) is None:
+        # A text-only model has no multimodal processor and nothing to compare.
+        if mm_processor is not None:
+            logger.warning(
+                "Media prompts are not checked for control tokens gained from "
+                "request text: SGLang's tokenizer manager has no "
+                "_tokenize_one_request, or its multimodal processor has no "
+                "_tokenizer that lists added tokens (a mistral-common one lists none)"
+            )
+        return
+    # SGLang sets padding on its tokenizer while it processes a request, which
+    # a concurrent encode on the same object cannot tolerate.
+    tokenizer = copy.deepcopy(tokenizer)
+
+    async def tokenize_and_keep_caller_control_tokens(obj):
+        tokenized = await tokenize_one(obj)
+        caller_ids = getattr(obj, "input_ids", None)
+        if caller_ids and getattr(tokenized, "mm_inputs", None) is not None:
+            try:
+                # May tokenize the whole prompt: keep it off the event loop.
+                gained = await asyncio.to_thread(
+                    control_tokens_gained_by_engine,
+                    tokenizer,
+                    caller_ids,
+                    tokenized.input_ids,
+                )
+                if gained:
+                    raise InvalidArgument(
+                        gained_control_tokens_message("SGLang", gained)
+                    )
+            except BaseException:
+                # Also on cancellation: SGLang never gets `tokenized` to
+                # dispatch. With --mm-feature-transport cuda_ipc, tokenizing
+                # published its media features in slices that only a scheduler
+                # gives back.
+                try:
+                    _cancel_cuda_ipc_features(tokenizer_manager, tokenized)
+                except Exception:
+                    # The request's own error goes to the client, not this one.
+                    logger.exception(
+                        "Failed to return the CUDA IPC feature slices of a "
+                        "request SGLang does not dispatch"
+                    )
+                raise
+        return tokenized
+
+    assert tokenizer_manager is not None
+    tokenizer_manager._tokenize_one_request = tokenize_and_keep_caller_control_tokens
+    tokenizer_manager._dynamo_keeps_caller_control_tokens = True
+
+
 def cache_salt_kwargs(engine: Any, cache_salt: str | None) -> dict[str, Any]:
     """Preserve cache isolation, rejecting salts an older engine cannot honor."""
     if not cache_salt:
@@ -876,6 +981,7 @@ __all__ = [
     "mm_encode",
     "override_server_args",
     "publish_server_args",
+    "reject_control_tokens_gained_by_engine",
     "require_reasoning_kwargs",
     "resolved_server_args",
     "sglang_default_mla_attention_backend",
