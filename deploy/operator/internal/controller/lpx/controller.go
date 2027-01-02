@@ -220,6 +220,7 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 	)
 
 	var capacityErr error
+	var pendingPlacement map[string]bool
 	var applied bool
 	if pcs != nil {
 		if !pcs.DeletionTimestamp.IsZero() {
@@ -254,7 +255,7 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 		// gate for a download. A placement error must not stop the PodCliqueSet write that
 		// corrects it.
 		if capacityErr == nil {
-			refused, stepErr = r.reconcileCyborgPlacement(ctx, pcs, pcsgs, pclqs, requests)
+			pendingPlacement, refused, stepErr = r.reconcileCyborgPlacement(ctx, pcs, pcsgs, pclqs, requests)
 		}
 	}
 
@@ -264,19 +265,20 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 	stepErr = errors.Join(stepErr, r.removeReleasedAgentPods(ctx, pcsgs, requests))
 
 	workloads, progress, err := r.prepareWorkloads(ctx, deployment, dgd, pcs != nil)
+	var external map[string]bool
 	var byComponent map[string]*grovev1alpha1.PodCliqueScalingGroup
 	intent := requestsByGroup(deployment, dgd, pcsgs, requests, workloads)
 	if pcs != nil {
 		appliedRequests := appliedPipelineRequests(pcs, pcsgs, requests)
-		byComponent = r.reconcileReadiness(ctx, deployment, dgd, pcs, pcsgs, pclqs, appliedRequests, intent, applied)
+		byComponent, external = r.reconcileReadiness(ctx, deployment, dgd, pcs, pcsgs, pclqs, appliedRequests, intent, pendingPlacement, applied)
 	}
 	if capacityErr != nil {
 		return ctrl.Result{}, errors.Join(capacityErr, err)
 	}
-	workerErr := validateWorkers(deployment, dgd, pcs, byComponent, pclqs, intent, applied)
+	workerErr := validateWorkers(deployment, dgd, pcs, byComponent, pclqs, intent, applied, progress.incomplete)
 	stepErr = errors.Join(stepErr, workerErr)
 	if workloads != nil && !progress.incomplete {
-		result, err = r.reconcileWorkloads(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests, workloads, byComponent, intent, progress.waiting, applied, workerErr != nil)
+		result, err = r.reconcileWorkloads(ctx, deployment, dgd, pcs, pcsgs, pclqs, requests, workloads, external, intent, progress.waiting, applied, workerErr != nil)
 	} else if pcs != nil {
 		if applied && errors.Is(err, lpx.ErrBuildSnapshotAcquisition) {
 			// Retry an unavailable manifest without changing the observed workload status.
@@ -284,7 +286,7 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 		} else if !applied && err == nil {
 			setWorkloadPending(deployment, modelDownloadPendingMessage)
 		}
-		stepErr = errors.Join(stepErr, r.retireExternalRequests(ctx, deployment, dgd, byComponent, pcsgs, requests))
+		stepErr = errors.Join(stepErr, r.retireExternalRequests(ctx, deployment, external, pcsgs, requests))
 	}
 	if isSchedulingFailedConditionCurrent(deployment) {
 		setSchedulingFailedCondition(deployment, false)
@@ -363,22 +365,20 @@ func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1al
 	if len(builds) > 0 {
 		deployment.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: confirmed, LastCheckedAt: oldest}
 	}
-	if err != nil {
-		return nil, progress, err
-	}
-	if progress.waiting && !existing {
+	if err == nil && progress.waiting && !existing {
 		setReadyCondition(deployment, v1beta1.DGDStatePending, modelDownloadPendingMessage)
 		return nil, progress, nil
 	}
 	workloads, failures := lpx.ResolveWorkloadGroups(ctx, r.Client, dgd, dynamo.PCSNameForLPX(deployment), r.workloadRegistry(deployment))
-	progress.incomplete = len(failures) > 0
+	progress.incomplete = err != nil || len(failures) > 0
 	if !progress.incomplete {
 		clear(progress.checkpointSources)
 	}
 	checkpoints := workloadCheckpoints(byComponent, workloads, progress.checkpointSources)
 	confirmed, pending, oldest := checkDownloads(r.downloads, dgd, &progress, checkpoints, (*lpx.Checkpoint).Key, r.modelRegistry.EnsureCheckpointDownloaded)
 	if progress.incomplete {
-		var unavailable, invalid error
+		var unavailable error
+		invalid := err
 		for _, failure := range failures {
 			if snapshot, ok := errors.AsType[*lpx.BuildSnapshotError](failure); !ok {
 				invalid = errors.Join(invalid, failure)
@@ -416,14 +416,14 @@ func (r *graphReconciler) reconcileWorkloads(
 	pclqs map[string]*grovev1alpha1.PodClique,
 	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
 	workloads []*lpx.Workload,
-	byComponent map[string]*grovev1alpha1.PodCliqueScalingGroup,
+	external map[string]bool,
 	intent map[string]workloadRequests,
 	waiting, applied, invalidWorkers bool,
 ) (result ctrl.Result, err error) {
 	// Share the rendered identities with capacity management and request publication.
 	desiredPCS, resources, err := r.renderDesiredPodCliqueSet(ctx, deployment, dgd, workloads, pcs, !waiting)
 	if err != nil {
-		return ctrl.Result{}, errors.Join(err, r.retireExternalRequests(ctx, deployment, dgd, byComponent, pcsgs, requests))
+		return ctrl.Result{}, errors.Join(err, r.retireExternalRequests(ctx, deployment, external, pcsgs, requests))
 	}
 
 	layoutMatches := pcs == nil || desiredPCS != nil && podCliqueSetLayoutMatches(pcs, desiredPCS)
@@ -491,7 +491,7 @@ func (r *graphReconciler) reconcileWorkloads(
 		if !applied {
 			setWorkloadPending(deployment, modelDownloadPendingMessage)
 		}
-		return ctrl.Result{}, r.retireExternalRequests(ctx, deployment, dgd, byComponent, pcsgs, requests)
+		return ctrl.Result{}, r.retireExternalRequests(ctx, deployment, external, pcsgs, requests)
 	}
 	if !waiting {
 		if pcs == nil {
@@ -627,7 +627,7 @@ func validateGroupReplicas(groups map[string]*grovev1alpha1.PodCliqueScalingGrou
 	return nil
 }
 
-func validateWorkers(deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet, byComponent map[string]*grovev1alpha1.PodCliqueScalingGroup, pclqs map[string]*grovev1alpha1.PodClique, intent map[string]workloadRequests, applied bool) error {
+func validateWorkers(deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet, byComponent map[string]*grovev1alpha1.PodCliqueScalingGroup, pclqs map[string]*grovev1alpha1.PodClique, intent map[string]workloadRequests, applied, incomplete bool) error {
 	var failures error
 	for _, name := range slices.Sorted(maps.Keys(byComponent)) {
 		component := dgd.GetComponentByName(name)
@@ -668,7 +668,10 @@ func validateWorkers(deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.Dynam
 				meta.SetStatusCondition(&status.Conditions, readyCondition(deployment.Generation, v1beta1.DGDStateFailed, err.Error()))
 				deployment.Status.Components[name] = status
 			}
-			failures = errors.Join(failures, err)
+			// A full render returns the explicit count error itself.
+			if role.Replicas == nil || incomplete {
+				failures = errors.Join(failures, err)
+			}
 		}
 	}
 	return failures
@@ -838,8 +841,10 @@ func (r *graphReconciler) reconcileReadiness(
 	pclqs map[string]*grovev1alpha1.PodClique,
 	appliedRequests map[string]*lpxv1alpha1.LPUPipelineRequest,
 	intent map[string]workloadRequests,
+	pendingPlacement map[string]bool,
 	applied bool,
-) map[string]*grovev1alpha1.PodCliqueScalingGroup {
+) (map[string]*grovev1alpha1.PodCliqueScalingGroup, map[string]bool) {
+	external := make(map[string]bool)
 	if !dynamo.GroveScalingBlocked(pcs) {
 		setScalingDeferredCondition(deployment, false)
 	}
@@ -862,6 +867,7 @@ func (r *graphReconciler) reconcileReadiness(
 		if name == "" {
 			continue
 		}
+		external[pcsg.Name] = externallyScaled(dgd, groups, name, members, len(pcsgs))
 		observed := dynamo.EvaluateLPXGroveReadiness(ctx, dgd, name, members, pcs, pcsg, pclqs, appliedRequests)
 		for _, member := range members {
 			if slices.Contains(groups[name], member) {
@@ -872,13 +878,10 @@ func (r *graphReconciler) reconcileReadiness(
 		if selected.workload != nil && selected.workload.ServingComponentName() != name {
 			selected = workloadRequests{}
 		}
-		groupRequests, matching := selected.forStatus(appliedRequests, pcsg, pcs, dgd, name, len(groups[name]), applied)
+		groupRequests, matching, verified := selected.forStatus(appliedRequests, pcsg, pcs, dgd, name, len(groups[name]), applied)
 		maps.Copy(applicable, groupRequests)
 		current = current && matching && slices.Equal(members, groups[name])
-		if observed.Ready && (!current || len(selected.missing) > 0) {
-			observed.Ready = false
-			observed.Message = "Waiting for the requested LPX workload for " + name
-		}
+		checkConvergence(&observed, name, pendingPlacement[pcsg.Name], current && verified && len(selected.missing) == 0)
 		state := v1beta1.DGDStatePending
 		if observed.Ready {
 			state = v1beta1.DGDStateSuccessful
@@ -927,16 +930,16 @@ func (r *graphReconciler) reconcileReadiness(
 		}
 	}
 	if !setPipelineRequestReadyCondition(&deployment.Status.Conditions, deployment.Generation, applicable) {
-		return byComponent
+		return byComponent, external
 	}
 
 	if !readiness.Ready {
 		setReadyCondition(deployment, v1beta1.DGDStatePending, readiness.Message)
-		return byComponent
+		return byComponent, external
 	}
 
 	setReadyCondition(deployment, v1beta1.DGDStateSuccessful, readiness.Message)
-	return byComponent
+	return byComponent, external
 }
 
 // podCliqueSetLayoutMatches compares the variable immutable fields emitted by LPX.
@@ -957,4 +960,28 @@ func podCliqueSetLayoutMatches(observed, desired *grovev1alpha1.PodCliqueSet) bo
 		return result
 	}
 	return apiequality.Semantic.DeepEqual(layout(observed), layout(desired))
+}
+
+func checkConvergence(observed *dynamo.GroveReadiness, name string, placing, matched bool) {
+	if observed.Ready && placing {
+		observed.Ready = false
+		observed.Message = "Waiting for per-fabric Cyborg capacity for " + name
+	}
+	if observed.Ready && !matched {
+		observed.Ready = false
+		observed.Message = "Waiting for the requested LPX workload for " + name
+	}
+}
+
+func externallyScaled(dgd *v1beta1.DynamoGraphDeployment, groups map[string][]string, owner string, members []string, observed int) bool {
+	if _, ok := groups[owner]; ok {
+		return dgd.GetComponentByName(owner).Replicas == nil
+	}
+	// A target swap can preserve the same external group without transferring readiness.
+	if observed == 1 && len(groups) == 1 {
+		for name, desired := range groups {
+			return slices.Equal(members, desired) && dgd.GetComponentByName(name).Replicas == nil
+		}
+	}
+	return false
 }

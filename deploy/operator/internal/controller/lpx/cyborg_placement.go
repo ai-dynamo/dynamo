@@ -121,14 +121,15 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 	pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup,
 	pclqs map[string]*grovev1alpha1.PodClique,
 	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
-) (refused, err error) {
+) (pending map[string]bool, refused, err error) {
 	if !slices.ContainsFunc(slices.Collect(maps.Values(pclqs)), func(clique *grovev1alpha1.PodClique) bool { return hasCyborgPlacement(clique) }) {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	// nodes has the Nodes with a fabric pod. The pass tries the read one time, for
 	// the first PodClique whose plans are not final: a read that fails gives one
 	// error, and each later PodClique that needs the Nodes waits for the next pass.
+	pending = make(map[string]bool)
 	var (
 		errs, refusals []error
 		nodes          *metav1.PartialObjectMetadataList
@@ -204,13 +205,16 @@ func (r *graphReconciler) reconcileCyborgPlacement(
 						continue
 					}
 				}
+				if clique.Spec.Replicas != int32(len(fabricPods))*template.Spec.Replicas {
+					pending[pcsg.Name] = true
+				}
 				if err := r.placeCyborgPods(ctx, clique, fabricPods, template.Spec.Replicas, pipeline); err != nil {
 					errs = append(errs, err)
 				}
 			}
 		}
 	}
-	return errors.Join(refusals...), errors.Join(errs...)
+	return pending, errors.Join(refusals...), errors.Join(errs...)
 }
 
 // finalNodeLocalPlan returns the partitions of the committed NodeLocal plan of

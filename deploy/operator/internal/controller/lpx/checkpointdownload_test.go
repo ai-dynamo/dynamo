@@ -195,8 +195,13 @@ func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
 			pin := r.downloads.jobs[checkpointTestKey]
 			dgd.Spec.Components[0].LPX.BuildID = filepath.Join(root, "second")
 			sibling := dgd.Spec.Components[0].DeepCopy()
-			sibling.LPX.BuildID = filepath.Join(root, "unreadable")
+			sibling.ComponentName = "a"
+			sibling.LPX.BuildID = "relative-without-registry"
 			dgd.Spec.Components = append(dgd.Spec.Components, *sibling)
+			_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
+			require.Error(t, err)
+			require.Same(t, pin, r.downloads.jobs[checkpointTestKey])
+			dgd.Spec.Components[1].LPX.BuildID = filepath.Join(root, "unreadable")
 			for _, name := range []string{"a", "z"} {
 				dgd.Spec.Components[1].ComponentName = name
 				resolved, _, err := r.prepareWorkloads(t.Context(), child, dgd, true)

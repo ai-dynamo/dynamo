@@ -58,11 +58,8 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 			status.AvailableReplicas = new(min(*status.AvailableReplicas, verifiedAvailable))
 		}
 		statuses[component.ComponentName] = status
-		for name, memberStatus := range statuses {
-			if clique := grovePodCliqueSetCliqueForComponent(pcs, name); completed && clique != nil {
-				memberStatus.RuntimeNamespace = clique.Labels[commonconsts.KubeLabelDynamoNamespace] + "-" + clique.Labels[commonconsts.KubeLabelDynamoWorkerHash]
-			}
-			statuses[name] = memberStatus
+		if completed {
+			setLPXRuntimeNamespaces(pcs, statuses)
 		}
 		return GroveReadiness{Ready: ready, Message: message, ComponentStatuses: statuses}
 	}
@@ -80,26 +77,24 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 		return pending("Waiting for the LPX scaling group")
 	}
 	status.ComponentNames = []string{pcsg.Name}
-	status.Replicas, status.UpdatedReplicas = pcsg.Status.Replicas, pcsg.Status.UpdatedReplicas
+	status.Replicas = pcsg.Status.Replicas
 	status.AvailableReplicas = new(pcsg.Status.AvailableReplicas)
 	if pcsg.Status.ObservedGeneration == nil || *pcsg.Status.ObservedGeneration != pcsg.Generation {
 		return pending("Waiting for the exact observed LPX scaling group")
 	}
 	status.ScheduledReplicas = new(pcsg.Status.ScheduledReplicas)
 	replicas := pcsg.Spec.Replicas
-	if pcsg.Status.CurrentPodCliqueSetGenerationHash == nil || *pcsg.Status.CurrentPodCliqueSetGenerationHash != *hash {
-		return pending("LPX scaling group has not applied the desired revision and capacity")
-	}
+	groupCurrent := ptr.Deref(pcsg.Status.CurrentPodCliqueSetGenerationHash, "") == *hash
 	if err := lpx.ValidateReplicas(replicas); err != nil {
 		return pending(err.Error())
 	}
 	// Observe every member before returning so partial draft readiness remains visible.
 	capacityMatches := ptr.Deref(component.Replicas, replicas) == replicas
-	completed = capacityMatches && pcsg.Status.Replicas == replicas && pcsg.Status.UpdatedReplicas == replicas
+	completed = groupCurrent && capacityMatches && pcsg.Status.Replicas == replicas && pcsg.Status.UpdatedReplicas == replicas
 	conductor := component.ComponentRole(v1beta1.ComponentRoleLPXConductor)
 	var unreadyMessage, resizeMessage string
 	for replica := range replicas {
-		replicaReady := true
+		replicaReady, updated := groupCurrent, true
 		for _, template := range pcs.Spec.Template.Cliques {
 			if !slices.Contains(pcsg.Spec.CliqueNames, template.Name) {
 				continue
@@ -117,7 +112,7 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 				readiness.ready = false
 				readiness.reason = fmt.Sprintf("Waiting for the LPUPipelineRequest for %s", name)
 			}
-			completed = completed && readiness.revision.hasCompletedAcceptedPCSRevision(hash)
+			updated = updated && readiness.revision.hasCompletedAcceptedPCSRevision(hash)
 			// Sum complete model instances, never physical Agent Pod counts.
 			if isDraft {
 				draft.ComponentNames = append(draft.ComponentNames, name)
@@ -134,9 +129,17 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 				replicaReady = false
 			}
 		}
+		completed = completed && updated
+		if updated {
+			status.UpdatedReplicas++
+		}
 		if replicaReady {
 			verifiedAvailable++
 		}
+	}
+	status.UpdatedReplicas = min(status.UpdatedReplicas, pcsg.Status.UpdatedReplicas)
+	if !groupCurrent {
+		return pending("LPX scaling group has not applied the desired revision and capacity")
 	}
 	if unreadyMessage = cmp.Or(unreadyMessage, resizeMessage); unreadyMessage != "" {
 		return pending(unreadyMessage)
@@ -222,4 +225,13 @@ func pcsgStatusReady(pcsg *grovev1alpha1.PodCliqueScalingGroup, desiredReplicas 
 		return false, fmt.Sprintf("performing rolling update: desired=%d, replicas=%d", desiredReplicas, pcsg.Status.Replicas)
 	}
 	return false, fmt.Sprintf("scheduled but available=%d/%d", pcsg.Status.AvailableReplicas, desiredReplicas)
+}
+
+func setLPXRuntimeNamespaces(pcs *grovev1alpha1.PodCliqueSet, statuses map[string]v1beta1.ComponentReplicaStatus) {
+	for name, memberStatus := range statuses {
+		if clique := grovePodCliqueSetCliqueForComponent(pcs, name); clique != nil {
+			memberStatus.RuntimeNamespace = clique.Labels[commonconsts.KubeLabelDynamoNamespace] + "-" + clique.Labels[commonconsts.KubeLabelDynamoWorkerHash]
+		}
+		statuses[name] = memberStatus
+	}
 }

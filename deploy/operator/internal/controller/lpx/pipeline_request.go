@@ -87,15 +87,15 @@ type workloadRequests struct {
 	missing  []*lpxv1alpha1.LPUPipelineRequest
 }
 
-func (w workloadRequests) forStatus(appliedRequests map[string]*lpxv1alpha1.LPUPipelineRequest, group *grovev1alpha1.PodCliqueScalingGroup, pcs *grovev1alpha1.PodCliqueSet, dgd *v1beta1.DynamoGraphDeployment, name string, members int, applied bool) (map[string]*lpxv1alpha1.LPUPipelineRequest, bool) {
+func (w workloadRequests) forStatus(appliedRequests map[string]*lpxv1alpha1.LPUPipelineRequest, group *grovev1alpha1.PodCliqueScalingGroup, pcs *grovev1alpha1.PodCliqueSet, dgd *v1beta1.DynamoGraphDeployment, name string, members int, applied bool) (requests map[string]*lpxv1alpha1.LPUPipelineRequest, matching, verified bool) {
 	if w.workload != nil && len(w.workload.ComponentNames()) == members {
-		return w.retained, w.matches(pcs, group)
+		return w.retained, w.matches(pcs, group), true
 	}
 	if !applied {
-		return w.retained, false
+		return w.retained, w.projectionsMatch(pcs, group), false
 	}
 	// Only an unresolved model can borrow a receipt from the applied template.
-	requests := make(map[string]*lpxv1alpha1.LPUPipelineRequest)
+	requests = make(map[string]*lpxv1alpha1.LPUPipelineRequest)
 	maps.Copy(requests, w.retained)
 	replicas := ptr.Deref(dgd.GetComponentByName(name).Replicas, group.Spec.Replicas)
 	for key, request := range appliedRequests {
@@ -110,16 +110,20 @@ func (w workloadRequests) forStatus(appliedRequests map[string]*lpxv1alpha1.LPUP
 		}
 		requests[key] = request
 	}
+	return requests, w.projectionsMatch(pcs, group), true
+}
+
+func (w workloadRequests) projectionsMatch(pcs *grovev1alpha1.PodCliqueSet, group *grovev1alpha1.PodCliqueScalingGroup) bool {
 	if w.workload != nil {
 		for _, projection := range w.workload.ModelProjections() {
 			if !slices.ContainsFunc(pcs.Spec.Template.Cliques, func(template *grovev1alpha1.PodCliqueTemplateSpec) bool {
 				return slices.Contains(group.Spec.CliqueNames, template.Name) && template.Annotations[lpxv1alpha1.PodModelAnnotation] == projection.Model() && template.Annotations[lpx.WorkloadDigestAnnotation] == projection.Digest().String() && template.Annotations[lpxv1alpha1.CompilerSnapshotDigestAnnotation] == projection.CompilerSnapshotDigest()
 			}) {
-				return requests, false
+				return false
 			}
 		}
 	}
-	return requests, true
+	return true
 }
 
 func (w workloadRequests) matches(pcs *grovev1alpha1.PodCliqueSet, group *grovev1alpha1.PodCliqueScalingGroup) bool {
@@ -391,16 +395,10 @@ func pipelineRequestsPendingDeletion(
 // A stale digest cannot authorize deletion. Without a manifest, only
 // external scale-in can retire an excess request.
 func (r *graphReconciler) retireExternalRequests(
-	ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment,
-	byComponent, groups map[string]*grovev1alpha1.PodCliqueScalingGroup,
+	ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, external map[string]bool,
+	groups map[string]*grovev1alpha1.PodCliqueScalingGroup,
 	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
 ) error {
-	external := make(map[string]bool)
-	for name := range lpx.ComponentGroups(dgd) {
-		if group := byComponent[name]; group != nil && dgd.GetComponentByName(name).Replicas == nil {
-			external[group.Name] = true
-		}
-	}
 	var released []*lpxv1alpha1.LPUPipelineRequest
 	for _, request := range requests {
 		if !request.DeletionTimestamp.IsZero() {

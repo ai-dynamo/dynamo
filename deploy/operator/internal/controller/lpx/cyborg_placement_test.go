@@ -910,7 +910,7 @@ func TestLPXCyborgPlacementOfPods(t *testing.T) {
 			})}
 
 			t.Log("When the controller reconciles the placement")
-			refused, err := r.reconcileCyborgPlacement(ctx,
+			_, refused, err := r.reconcileCyborgPlacement(ctx,
 				pcs, map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg}, map[string]*grovev1alpha1.PodClique{observed.Name: observed}, requests)
 			if tc.wantRefused == "" {
 				require.NoError(t, refused)
@@ -1074,7 +1074,7 @@ func TestLPXCyborgPlacementContinuesPastOnePodClique(t *testing.T) {
 	}
 
 	t.Log("Name the PodClique without a Node, report its refused plan, and still pin the Pod of the other PodClique")
-	refused, err := r.reconcileCyborgPlacement(ctx, pcs,
+	_, refused, err := r.reconcileCyborgPlacement(ctx, pcs,
 		map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg},
 		map[string]*grovev1alpha1.PodClique{unselectable.Name: unselectable, selectable.Name: selectable}, unnamed)
 	require.ErrorContains(t, err, unselectable.Name)
@@ -1092,7 +1092,7 @@ func TestLPXCyborgPlacementContinuesPastOnePodClique(t *testing.T) {
 			return delegated.List(ctx, list, opts...)
 		},
 	})
-	refused, err = r.reconcileCyborgPlacement(ctx, pcs,
+	_, refused, err = r.reconcileCyborgPlacement(ctx, pcs,
 		map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg},
 		map[string]*grovev1alpha1.PodClique{unselectable.Name: unselectable, selectable.Name: selectable}, unnamed)
 	require.Equal(t, 1, strings.Count(refused.Error(), rowRefusal), "a failed Node list does not hide the refusal: %v", refused)
@@ -1126,7 +1126,7 @@ func TestLPXCyborgPlacementSelectsOnlyCyborgPodCliques(t *testing.T) {
 	}
 
 	t.Log("The placement changes no Pod and no capacity of these PodCliques")
-	refused, err := r.reconcileCyborgPlacement(ctx, pcs,
+	_, refused, err := r.reconcileCyborgPlacement(ctx, pcs,
 		map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg}, map[string]*grovev1alpha1.PodClique{agent.Name: agent, otherMode.Name: otherMode}, nil)
 	require.NoError(t, refused)
 	require.NoError(t, err)
@@ -1163,7 +1163,7 @@ func TestLPXCyborgPlacementDoesNotScaleFromAnOldObservation(t *testing.T) {
 	require.NoError(t, r.Update(ctx, current))
 
 	t.Log("The placement does not scale the PodClique that it no longer owns, and the conflict starts a new pass")
-	_, err := r.reconcileCyborgPlacement(ctx, pcs,
+	_, _, err := r.reconcileCyborgPlacement(ctx, pcs,
 		map[string]*grovev1alpha1.PodCliqueScalingGroup{pcsg.Name: pcsg}, map[string]*grovev1alpha1.PodClique{observed.Name: observed}, nil)
 	require.True(t, apierrors.IsConflict(err), "%v", err)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(current), current))
@@ -1363,4 +1363,32 @@ func testCyborgFabricPods(pods []*corev1.Pod) []string {
 		fabricPods = append(fabricPods, pod.Labels[cyborgFabricPodLabel])
 	}
 	return fabricPods
+}
+
+func TestLPXCyborgObservedFabricWidth(t *testing.T) {
+	ctx := t.Context()
+	child, dgd, registry := newLPXTestDGD(t, lpx.PipelineHybrid)
+	conductor := dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXConductor)
+	conductor.PodTemplate.Annotations = map[string]string{cyborgPlacementAnnotation: cyborgPlacementPerFabricPod}
+	conductor.Replicas = new(int32(2))
+	r := newLPXTestReconciler(t, registry, child, dgd, newTestFabricPodNode("gpu-a", "a"), newTestFabricPodNode("gpu-b", "b"))
+	selected := resolveLPXTestWorkload(t, r, ctx, child, dgd)
+	objects := lpxMaterializedObjects(t, r, child, dgd, selected)
+	clique := getResource[*grovev1alpha1.PodClique](t, objects, selected.workload.ConductorCliqueName(0))
+	clique.Annotations[cyborgPartitionsAnnotation] = "1,1,0"
+	clique.Spec.Replicas = 2
+	markLPXTestObjectsReady(objects)
+	createLPXTestObjects(t, ctx, r.Client, objects...)
+	publishSelectedLPXForTest(t, ctx, r, child, selected)
+	placeTestPipelineRequests(t, ctx, r, findLPXTestPodCliqueSet(t, objects), selected.workload.ScalingGroup(), lpxv1alpha1.RequestPhaseBound, "a", "b")
+	reconcileAndReload(t, r, child)
+	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason, child.Status.Conditions)
+	require.EqualValues(t, 1, child.Status.Components["lpx"].UpdatedReplicas)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(clique), clique))
+	require.EqualValues(t, 4, clique.Spec.Replicas)
+	clique.Status.ObservedGeneration = new(clique.Generation)
+	markLPXTestObjectsReady([]client.Object{clique})
+	require.NoError(t, r.Update(ctx, clique))
+	reconcileAndReload(t, r, child)
+	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, v1alpha1.LPXReadyCondition), child.Status.Conditions)
 }

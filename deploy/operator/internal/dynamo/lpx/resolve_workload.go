@@ -67,12 +67,24 @@ func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynam
 		)}
 	}
 
-	// Sorted serving-component names fix the workload order for every caller.
+	type snapshotResult struct {
+		build *Build
+		err   error
+	}
+	snapshots := make(map[string]snapshotResult)
+	acquire := func(id string) (*Build, error) {
+		result, ok := snapshots[id]
+		if !ok {
+			result.build, result.err = registry.AcquireBuild(ctx, id)
+			snapshots[id] = result
+		}
+		return result.build, result.err
+	}
 	var failures []error
 	groups := ComponentGroups(dgd)
 	workloads := make([]*Workload, 0, len(groups))
 	for _, name := range slices.Sorted(maps.Keys(groups)) {
-		workload, errs := resolveWorkload(ctx, reader, dgd, groups[name], registry, pcsName, len(groups) > 1)
+		workload, errs := resolveWorkload(ctx, reader, dgd, groups[name], acquire, pcsName, len(groups) > 1)
 		failures = append(failures, errs...)
 		if workload == nil {
 			continue
@@ -100,7 +112,7 @@ func resolveWorkload(
 	reader client.Reader,
 	dgd *dynamov1beta1.DynamoGraphDeployment,
 	componentNames []string,
-	registry ModelRegistry,
+	acquire func(string) (*Build, error),
 	pcsName string,
 	shared bool,
 ) (*Workload, []error) {
@@ -128,26 +140,16 @@ func resolveWorkload(
 		model := stage.LPX
 		configuredModel := stage.ComponentName
 
-		// An admitted group has at most two components, so only its preceding component can share a build.
-		if len(projections) == 0 || projections[len(projections)-1].runtimeBuildRef != model.BuildID {
-			acquired, acquireErr := registry.AcquireBuild(ctx, model.BuildID)
-			if acquireErr != nil {
-				// Keep compiler validation failures distinct from retryable acquisition failures.
-				if errors.Is(acquireErr, errInvalidBuildManifest) {
-					return nil, append(failures, fmt.Errorf("invalid LPX build for model %q build %q: %w", configuredModel, model.BuildID, acquireErr))
-				}
-
-				failures = append(failures, &BuildSnapshotError{Component: configuredModel, Err: fmt.Errorf(
-					"%w for model %q build %q: %w",
-					ErrBuildSnapshotAcquisition,
-					configuredModel,
-					model.BuildID,
-					acquireErr,
-				)})
-				continue
+		acquired, err := acquire(model.BuildID)
+		if err != nil {
+			if errors.Is(err, errInvalidBuildManifest) {
+				failures = append(failures, fmt.Errorf("invalid LPX build for model %q build %q: %w", configuredModel, model.BuildID, err))
+			} else {
+				failures = append(failures, &BuildSnapshotError{Component: configuredModel, Err: fmt.Errorf("%w for model %q build %q: %w", ErrBuildSnapshotAcquisition, configuredModel, model.BuildID, err)})
 			}
-			snapshot = acquired
+			continue
 		}
+		snapshot = acquired
 
 		// Validated model cardinality fixes one runtime shape for the selected workload.
 		if pipeline == "" {
@@ -160,7 +162,8 @@ func resolveWorkload(
 		}
 
 		if err := validateWorkloadConductor(ctx, reader, dgd.Namespace, stage, pipeline, snapshot.hasCUDAPartitions); err != nil {
-			return nil, append(failures, err)
+			failures = append(failures, err)
+			continue
 		}
 
 		// Project the component's models from its build once.
@@ -175,12 +178,14 @@ func resolveWorkload(
 		}
 		projected, err := projectModels(intent)
 		if err != nil {
-			return nil, append(failures, fmt.Errorf("project LPX model %q from build %q: %w", modelNames[0], model.BuildID, err))
+			failures = append(failures, fmt.Errorf("project LPX model %q from build %q: %w", modelNames[0], model.BuildID, err))
+			continue
 		}
 
 		// Component geometry fixes the Agent count independently of draft fanout.
 		if count := stage.ComponentRole(dynamov1beta1.ComponentRoleLPXAgent).Replicas; count != nil && int(*count) != projected[0].agentReplicas {
-			return nil, append(failures, fmt.Errorf("component %q agent replicas %d must match the compiled count %d", configuredModel, *count, projected[0].agentReplicas))
+			failures = append(failures, fmt.Errorf("component %q agent replicas %d must match the compiled count %d", configuredModel, *count, projected[0].agentReplicas))
+			continue
 		}
 		projections = append(projections, projected...)
 	}
