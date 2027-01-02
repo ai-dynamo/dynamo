@@ -111,6 +111,21 @@ class _ManifestHeader(msgspec.Struct):
     version: int
 
 
+def _is_layout_only(
+    manifest: WeightArtifactManifest | _LegacyWeightArtifactManifest,
+) -> bool:
+    """Whether the artifact records allocation IDs and sizes but no bytes.
+
+    Such an artifact suits only a backend that takes the bytes from elsewhere
+    (``mx``). An allocation that names a shard keeps it a full artifact.
+    """
+    return (
+        isinstance(manifest, WeightArtifactManifest)
+        and not manifest.shards
+        and not any(allocation.shard for allocation in manifest.allocations)
+    )
+
+
 class _LegacyWeightArtifactManifest(
     msgspec.Struct, frozen=True, forbid_unknown_fields=True
 ):
@@ -128,14 +143,21 @@ def save_weights(
     connect_timeout: float | None = 30 * 60,
     admission_timeout: float | None = None,
     sharded_ssd_roots: Sequence[str] | None = None,
+    layout_only: bool = False,
 ) -> WeightArtifactManifest:
-    """Save committed V1 weight bytes with exact allocation IDs and sizes."""
+    """Save committed V1 weight bytes with exact allocation IDs and sizes.
+
+    With ``layout_only`` it saves the IDs and sizes without the bytes, for
+    restores that fill the weights from a peer with the ``mx`` backend.
+    """
     started_at = monotonic()
     if shard_size_bytes <= 0:
         raise ValueError("shard_size_bytes must be positive")
     if max_workers <= 0:
         raise ValueError("max_workers must be positive")
     roots = _normalize_roots(sharded_ssd_roots)
+    if layout_only and roots:
+        raise ValueError("a layout-only save writes no shards to sharded SSD roots")
     artifact_path = Path(artifact_dir).expanduser().resolve()
     artifact_path.parent.mkdir(parents=True, exist_ok=True)
     if artifact_path.exists():
@@ -167,56 +189,65 @@ def save_weights(
             if not records:
                 raise RuntimeError("GMS V1 weights server has no committed allocations")
 
-            mappings: list[tuple[LocalMapping, int]] = []
-            for record in records:
-                mapping = _map_export(
-                    session,
-                    record,
-                    vmm,
-                    device,
-                    granularity,
-                    GrantedLockType.RO,
-                )
-                mappings.append(mapping)
-                resources.callback(_release_mapping, vmm, mapping)
+            if layout_only:
+                allocations = [
+                    WeightArtifactAllocation(
+                        record.allocation_id, record.aligned_size, "", 0
+                    )
+                    for record in records
+                ]
+                shards: tuple[WeightArtifactShard, ...] = ()
+            else:
+                mappings: list[tuple[LocalMapping, int]] = []
+                for record in records:
+                    mapping = _map_export(
+                        session,
+                        record,
+                        vmm,
+                        device,
+                        granularity,
+                        GrantedLockType.RO,
+                    )
+                    mappings.append(mapping)
+                    resources.callback(_release_mapping, vmm, mapping)
 
-            shard_roots = tuple(external_attempts) or (staging_path,)
-            placements, shard_digests = write_device_shards(
-                [
-                    (mapping.base, record.aligned_size)
-                    for record, (mapping, _handle) in zip(
+                shard_roots = tuple(external_attempts) or (staging_path,)
+                placements, shard_digests = write_device_shards(
+                    [
+                        (mapping.base, record.aligned_size)
+                        for record, (mapping, _handle) in zip(
+                            records,
+                            mappings,
+                            strict=True,
+                        )
+                    ],
+                    [str(root / _SHARDS_DIR) for root in shard_roots],
+                    device=device,
+                    shard_size_bytes=shard_size_bytes,
+                    max_workers=max_workers,
+                    relative_to=None if external_attempts else str(staging_path),
+                    blake3=True,
+                )
+                allocations = [
+                    WeightArtifactAllocation(
+                        record.allocation_id,
+                        record.aligned_size,
+                        path,
+                        offset,
+                    )
+                    for record, (path, offset) in zip(
                         records,
-                        mappings,
+                        placements,
                         strict=True,
                     )
-                ],
-                [str(root / _SHARDS_DIR) for root in shard_roots],
-                device=device,
-                shard_size_bytes=shard_size_bytes,
-                max_workers=max_workers,
-                relative_to=None if external_attempts else str(staging_path),
-                blake3=True,
-            )
-            allocations = [
-                WeightArtifactAllocation(
-                    record.allocation_id,
-                    record.aligned_size,
-                    path,
-                    offset,
+                ]
+                shard_sizes: dict[str, int] = defaultdict(int)
+                for allocation in allocations:
+                    shard_sizes[allocation.shard] += allocation.aligned_size
+                shards = tuple(
+                    WeightArtifactShard(path, shard_sizes[path], digest)
+                    for path, digest in sorted(shard_digests.items())
                 )
-                for record, (path, offset) in zip(
-                    records,
-                    placements,
-                    strict=True,
-                )
-            ]
-            shard_sizes: dict[str, int] = defaultdict(int)
-            for allocation in allocations:
-                shard_sizes[allocation.shard] += allocation.aligned_size
-            shards = tuple(
-                WeightArtifactShard(path, shard_sizes[path], digest)
-                for path, digest in sorted(shard_digests.items())
-            )
             vmm.synchronize()
 
         manifest = WeightArtifactManifest(
@@ -272,6 +303,11 @@ def load_weights(
         granularity,
         roots,
     )
+    if _is_layout_only(manifest) and transfer_backend != TransferBackendKind.MX.value:
+        raise RuntimeError(
+            f"GMS V1 weight artifact {artifact_dir} holds no weight bytes; "
+            f"restore it with the {TransferBackendKind.MX.value} transfer backend"
+        )
     backend = create_transfer_backend(
         transfer_backend,
         GMSSnapshotConfig(
@@ -419,7 +455,8 @@ def _load_manifest(
     if not manifest.allocations:
         raise RuntimeError("GMS V1 weight artifact has no allocations")
     shards = manifest.shards if header.version != 1 else ()
-    if header.version == _MANIFEST_VERSION and not shards:
+    layout_only = _is_layout_only(manifest)
+    if header.version == _MANIFEST_VERSION and not shards and not layout_only:
         raise RuntimeError("GMS V1 weight artifact has no shard integrity records")
 
     shard_records: dict[str, WeightArtifactShard] = {}
@@ -456,6 +493,16 @@ def _load_manifest(
             raise RuntimeError(
                 f"GMS V1 allocation {allocation.allocation_id!r} has invalid offset"
             )
+        if layout_only:
+            sources.append(
+                FileTransferSource(
+                    allocation_id=allocation.allocation_id,
+                    file_path="",
+                    file_offset=0,
+                    byte_count=allocation.aligned_size,
+                )
+            )
+            continue
         shard_path = _resolve_shard_path(root, allocation.shard, allowed_roots)
         extents[shard_path].append(allocation)
         sources.append(
@@ -466,6 +513,8 @@ def _load_manifest(
                 byte_count=allocation.aligned_size,
             )
         )
+    if layout_only:
+        return manifest, sources, {}
     _validate_file_extents(extents)
     if header.version == 1:
         logger.warning(

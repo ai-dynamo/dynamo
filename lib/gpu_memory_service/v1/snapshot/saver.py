@@ -21,6 +21,14 @@ def _build_parser():
     parser = _build_v0_parser()
     parser.description = "Save exact committed GMS V1 weight allocations."
     parser.set_defaults(device=0)
+    parser.add_argument(
+        "--layout-only",
+        action="store_true",
+        help=(
+            "Save allocation IDs and sizes without the weight bytes. Only the "
+            "mx transfer backend can restore such an artifact."
+        ),
+    )
     return parser
 
 
@@ -51,6 +59,7 @@ def main(argv: list[str] | None = None) -> None:
         max_workers=args.max_workers,
         admission_timeout=args.save_lock_timeout_ms / 1000,
         sharded_ssd_roots=roots,
+        layout_only=args.layout_only,
     )
 
 

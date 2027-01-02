@@ -7,6 +7,7 @@ import os
 import threading
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from _deps import HAS_GMS
@@ -718,6 +719,90 @@ def test_public_loader_rejects_structural_damage_before_backend_or_session(
             str(tmp_path / "unused.sock"),
             0,
         )
+
+
+class _PeerTransfer:
+    """Stands in for mx: fills each allocation from a peer, reading no file."""
+
+    def __init__(self, vmm, sources, peer):
+        self._vmm, self._sources, self._peer = vmm, sources, peer
+
+    def restore(self, targets):
+        for source in self._sources:
+            assert source.file_path == ""
+            self._vmm.write(
+                targets[source.allocation_id].va, self._peer[source.allocation_id]
+            )
+
+    def close(self):
+        pass
+
+
+def test_layout_only_artifact_restores_only_from_a_peer(tmp_path, monkeypatch):
+    socket_path = str(tmp_path / "weights.sock")
+    artifact = tmp_path / "artifact"
+    records = (AllocationRecord("weight-0", 64), AllocationRecord("weight-1", 128))
+    peer = {
+        "weight-0": bytes(range(64)),
+        "weight-1": bytes(range(128, 256)),
+    }
+
+    source_vmm = _ByteVMM()
+    _configure_device(monkeypatch, source_vmm)
+    with _server(socket_path, source_vmm):
+        writer = _GMSClientSession(socket_path, RequestedLockType.RW)
+        for record in records:
+            writer.allocate(record.allocation_id, record.aligned_size)
+        writer.commit()
+        manifest = weight_artifact.save_weights(
+            str(artifact), socket_path, 0, layout_only=True
+        )
+        writer.close()
+
+    assert manifest.shards == ()
+    assert [
+        (allocation.allocation_id, allocation.aligned_size, allocation.shard)
+        for allocation in manifest.allocations
+    ] == [(record.allocation_id, record.aligned_size, "") for record in records]
+    assert sorted(path.name for path in artifact.iterdir()) == ["manifest.json"]
+
+    target_vmm = _ByteVMM()
+    _configure_device(monkeypatch, target_vmm)
+    backends = []
+
+    def create_backend(name, _config):
+        backends.append(name)
+        return SimpleNamespace(
+            start_restore=lambda sources, _integrity=None: _PeerTransfer(
+                target_vmm, sources, peer
+            ),
+            close=lambda: None,
+        )
+
+    monkeypatch.setattr(weight_artifact, "create_transfer_backend", create_backend)
+    with _server(socket_path, target_vmm):
+        with pytest.raises(RuntimeError, match="holds no weight bytes"):
+            weight_artifact.load_weights(
+                str(artifact),
+                socket_path,
+                0,
+                transfer_backend=TransferBackendKind.NIXL.value,
+            )
+        weight_artifact.load_weights(
+            str(artifact), socket_path, 0, transfer_backend=TransferBackendKind.MX.value
+        )
+        reader = _GMSClientSession(socket_path, RequestedLockType.RO)
+        restored = [
+            _map(reader, record, target_vmm, GrantedLockType.RO) for record in records
+        ]
+        assert {
+            mapping.allocation_id: target_vmm.read(mapping.base, mapping.aligned_size)
+            for mapping, _handle in restored
+        } == peer
+        for mapping in reversed(restored):
+            weight_artifact._release_mapping(target_vmm, mapping)
+        reader.close()
+    assert backends == [TransferBackendKind.MX.value]
 
 
 @pytest.mark.parametrize("version", [0, 3])
