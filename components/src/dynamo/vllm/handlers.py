@@ -88,7 +88,11 @@ from dynamo.common.utils.structural_tag import (
     structural_tag_backend_error,
 )
 from dynamo.common.utils.time_section import time_and_log_code_section
-from dynamo.common.utils.token_ids import normalize_request_token_ids
+from dynamo.common.utils.token_ids import (
+    normalize_request_token_ids,
+    token_ids_len,
+    token_ids_to_list,
+)
 from dynamo.llm import (
     KvEventPublisher,
     ModelInput,
@@ -494,7 +498,9 @@ def _prompt_token_ids_for_engine_data(
         if isinstance(prompt, dict)
         else request.get("token_ids")
     )
-    return list(prompt_token_ids or [])
+    # The packed int32 form and numpy arrays both need the shared decoder; a
+    # bare list(ndarray) leaves numpy scalars that do not survive JSON.
+    return token_ids_to_list(prompt_token_ids or [])
 
 
 def _flatten_logprobs(
@@ -808,8 +814,8 @@ def build_sampling_params(
     if provided_max_tokens is not None:
         # Clamp before validation so an oversized budget is capped, not rejected.
         provided_max_tokens = cap_output_tokens(provided_max_tokens, max_output_tokens)
-    token_ids = request.get("token_ids", [])
-    input_length = len(token_ids)
+    # Counts the packed int32 form (DYN_TOKEN_IDS_AS_BYTES) without decoding it.
+    input_length = token_ids_len(request.get("token_ids"))
     if model_max_len is not None:
         # vLLM caps prompt + output but rejects output alone above the model length.
         if provided_max_tokens is not None and provided_max_tokens > model_max_len:
