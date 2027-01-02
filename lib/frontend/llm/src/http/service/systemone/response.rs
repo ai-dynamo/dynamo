@@ -12,6 +12,10 @@ pub(super) fn decision_error(error: DecisionError) -> Response {
 }
 
 pub(super) fn error(dialect: Dialect, status: StatusCode, message: impl Into<String>) -> Response {
+    let message = message.into();
+    if status == StatusCode::SERVICE_UNAVAILABLE {
+        tracing::warn!(status = %status.as_u16(), error_message = %message, "Decision service unavailable");
+    }
     let status = if status == StatusCode::UNPROCESSABLE_ENTITY && dialect != Dialect::Jev {
         StatusCode::BAD_REQUEST
     } else {
@@ -32,6 +36,8 @@ pub(super) fn capacity_error(
     status: StatusCode,
     message: impl Into<String>,
 ) -> Response {
+    let message = message.into();
+    tracing::warn!(status = %status.as_u16(), error_message = %message, "Decision capacity exhausted");
     let mut response = decision_error(DecisionError::new(
         dialect,
         status.as_u16(),

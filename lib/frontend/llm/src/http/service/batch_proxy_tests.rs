@@ -270,6 +270,53 @@ async fn failed_requests_log_bounded_classification_without_client_values() {
             assert!(recorded.len() < 256);
             assert_eq!(*log_length.get_or_insert(recorded.len()), recorded.len());
         }
+        let upstream = Server::start(Router::new().fallback(|| async {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [("retry-after", "7")],
+                "UPSTREAM_PRIVATE",
+            )
+        }))
+        .await;
+        let mut state = state;
+        state.gateway = Url::parse(&upstream.origin).unwrap();
+        logs.0.lock().unwrap().clear();
+        let span = tracing::dispatcher::with_default(&subscriber, || {
+            tracing::warn_span!("batch-request", x_request_id = "batch-upstream-503")
+        });
+        let response = {
+            use tracing::Instrument;
+            forward(
+                State(state),
+                Request::builder()
+                    .uri("/v1/batches")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .instrument(span)
+            .with_subscriber(subscriber)
+            .await
+        };
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["retry-after"], "7");
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap(),
+            "UPSTREAM_PRIVATE"
+        );
+        let recorded = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            recorded
+                .matches("Batch gateway returned service unavailable")
+                .count(),
+            1
+        );
+        assert!(recorded.contains("WARN"));
+        assert!(recorded.contains("status=503"));
+        assert!(recorded.contains("batch-upstream-503"));
+        assert!(!recorded.contains("UPSTREAM_PRIVATE"));
+        upstream.stop().await;
     })
     .await
     .unwrap();

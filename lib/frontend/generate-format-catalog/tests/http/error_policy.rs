@@ -39,6 +39,113 @@ impl AsyncEngine<Input, Output, Error> for ErrorEngine {
     }
 }
 
+#[tokio::test]
+async fn unary_stream_503_logs_numeric_status() {
+    if crate::test_utils::run_isolated(
+        concat!(module_path!(), "::unary_stream_503_logs_numeric_status"),
+        &[("DYN_HTTP_OVERLOAD_STATUS_CODE", "503")],
+    ) {
+        return;
+    }
+
+    use std::io::{Read, Seek, SeekFrom};
+    use std::time::Duration;
+
+    let mut output = tempfile::tempfile().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_current_span(true)
+        .with_writer(output.try_clone().unwrap())
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+
+    for (kind, status, level, message) in [
+        (
+            Backend::WorkerOverloaded,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WARN",
+            "Service temporarily overloaded",
+        ),
+        (
+            Backend::WorkerUnavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "WARN",
+            "Service temporarily unavailable",
+        ),
+        (Backend::Cancelled, CANCELLED, "DEBUG", "Request cancelled"),
+        (
+            Backend::DeadlineExceeded,
+            CANCELLED,
+            "DEBUG",
+            "request deadline exceeded",
+        ),
+        (
+            Backend::Internal,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "ERROR",
+            "Internal server error",
+        ),
+    ] {
+        let error = ErrorEngine(vec![kind], true).error();
+        let public_id = uuid::Uuid::new_v4().to_string();
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            respond(
+                state(),
+                sglang(),
+                Arc::new(ErrorEngine(vec![kind], true)),
+                serde_json::json!({"input_ids": [1], "stream": false, "rid": public_id}),
+                HeaderMap::new(),
+            ),
+        )
+        .await
+        .expect("Generate unary error did not finish");
+        assert_eq!(response.status(), status);
+        let body = tokio::time::timeout(Duration::from_secs(5), json(response))
+            .await
+            .expect("Generate error body did not finish");
+        assert_eq!(body["error"]["message"], message);
+
+        output.seek(SeekFrom::Start(0)).unwrap();
+        let mut logs = String::new();
+        output.read_to_string(&mut logs).unwrap();
+        let records: Vec<Value> = logs
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .filter(|record: &Value| record["span"]["x_request_id"] == public_id)
+            .collect();
+        let completion = records
+            .iter()
+            .find(|record| record["fields"]["message"] == "request completed")
+            .unwrap_or_else(|| panic!("missing completion for {public_id}: {logs}"));
+        assert_eq!(completion["level"], level);
+        assert_eq!(completion["fields"]["class"], error.class().as_str());
+        assert_eq!(completion["fields"]["reason"], error.reason().as_str());
+        assert_eq!(
+            completion["fields"]["request_id"],
+            completion["span"]["request_id"]
+        );
+        let errors: Vec<_> = records
+            .iter()
+            .filter(|record| record["level"] == "ERROR")
+            .collect();
+        assert_eq!(
+            errors.len(),
+            usize::from(kind == Backend::Internal),
+            "{logs}"
+        );
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            let cause = records
+                .iter()
+                .find(|record| record["fields"]["message"] == "generate stream failed")
+                .unwrap_or_else(|| panic!("missing Generate cause for {public_id}: {logs}"));
+            assert_eq!(cause["level"], "WARN");
+            assert_eq!(cause["fields"]["status"], "503");
+        }
+    }
+}
+
 // Literal outcomes from the two handlers at 5235cfc93d. Each row gives
 // dispatch, SGLang response-stream, and vLLM response-stream outcomes.
 #[tokio::test]

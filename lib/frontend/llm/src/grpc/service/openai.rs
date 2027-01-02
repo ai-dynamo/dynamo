@@ -98,7 +98,7 @@ pub async fn completion_response_stream(
 
     let http_queue_guard = state.metrics_clone().create_http_queue_guard(model);
 
-    let inflight_guard = state.metrics_clone().create_inflight_guard(
+    let mut inflight_guard = state.metrics_clone().create_inflight_guard(
         model,
         Endpoint::Completions,
         streaming,
@@ -113,6 +113,11 @@ pub async fn completion_response_stream(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
+        let error = dynamo_error::DynamoError::from(e.as_ref());
+        inflight_guard.mark_failure(
+            dynamo_metrics::request::metric_error_type_for_class(error.class()),
+            dynamo_metrics::request::RequestFailure::from_error(&error),
+        );
         // Deadline is checked before overload so a chain carrying both markers
         // keeps the deadline outcome. RESOURCE_EXHAUSTED mirrors the HTTP
         // surfaces' 429: the deadline elapsed waiting for capacity, so it is
