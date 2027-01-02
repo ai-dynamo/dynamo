@@ -401,6 +401,27 @@ class TestImageDiffusionWorkerHandler:
         handler.generator.generate.assert_not_called()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("user", ["a/b", "..", "a\\b"])
+    async def test_generate_rejects_user_that_is_not_a_single_path_component(
+        self, handler, mock_context, user
+    ):
+        """A user id that cannot be one directory name is a 400 for a URL
+        response, before generation."""
+        request = {
+            "prompt": "A red square",
+            "model": "test-model",
+            "response_format": "url",
+            "user": user,
+        }
+
+        with pytest.raises(InvalidArgument, match="single path component"):
+            async for _ in handler.generate(request, mock_context):
+                pass
+
+        handler.generator.generate.assert_not_called()
+        handler.fs.pipe.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_upload_to_fs(self, handler):
         """Test _upload_to_fs method."""
         image_bytes = b"test image data"

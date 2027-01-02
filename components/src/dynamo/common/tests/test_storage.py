@@ -148,6 +148,38 @@ class TestUploadToFs:
         return fs
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "storage_path",
+        [
+            "users/../../sibling/x/generations/req/img.png",
+            "/abs/generations/req/img.png",
+        ],
+    )
+    async def test_upload_rejects_user_path_outside_root(self, tmp_path, storage_path):
+        """A path that leaves the root is rejected before anything is written."""
+        (tmp_path / "media").mkdir()
+        (tmp_path / "sibling").mkdir()
+        fs = get_fs((tmp_path / "media").as_uri())
+
+        with pytest.raises(ValueError):
+            await upload_to_fs(fs, storage_path, b"data")
+
+        assert sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*")) == [
+            "media",
+            "sibling",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_upload_writes_user_path_inside_root(self, tmp_path):
+        fs = get_fs((tmp_path / "media").as_uri())
+        storage_path = "users/user123/generations/req/img.png"
+
+        url = await upload_to_fs(fs, storage_path, b"image bytes")
+
+        assert (tmp_path / "media" / storage_path).read_bytes() == b"image bytes"
+        assert url.endswith("/" + storage_path)
+
+    @pytest.mark.asyncio
     async def test_calls_pipe_with_correct_args(self):
         """Test that fs.pipe is called with storage_path and data."""
         fs = self._make_fs()

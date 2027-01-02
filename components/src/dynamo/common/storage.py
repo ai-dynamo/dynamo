@@ -101,6 +101,27 @@ def get_media_url(
     return f"{protocol}://{fs.path}/{storage_path}"
 
 
+def _check_inside_root(storage_path: str) -> None:
+    # Checked on the path text, so the result does not depend on the fsspec
+    # version or the storage backend, and nothing is created before it runs.
+    inside = (
+        bool(storage_path)
+        and not storage_path.startswith(("/", "\\"))
+        and storage_path[1:2] != ":"
+    )
+    depth = 0
+    for part in storage_path.split("/"):
+        if part == "..":
+            depth -= 1
+            inside = inside and depth >= 0
+        elif part not in ("", "."):
+            depth += 1
+    if not inside:
+        raise ValueError(
+            f"storage path {storage_path!r} must be a relative path inside the storage root"
+        )
+
+
 async def upload_to_fs(
     fs: DirFileSystem,
     storage_path: str,
@@ -120,6 +141,10 @@ async def upload_to_fs(
 
     Returns:
         Public URL string for the uploaded file.
+
+    Raises:
+        ValueError: If ``storage_path`` is empty, absolute, or leaves the root.
     """
+    _check_inside_root(storage_path)
     await asyncio.to_thread(fs.pipe, storage_path, data)
     return get_media_url(fs, storage_path, base_url)

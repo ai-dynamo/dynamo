@@ -135,6 +135,18 @@ class ImageDiffusionWorkerHandler(BaseGenerativeHandler):
 
         width, height = self._parse_size(req.size)
 
+        # URL responses are stored under users/<user>/, so the user id must be
+        # one path component; check before generation so a refusal skips the GPU.
+        if (
+            req.response_format == "url"
+            and req.user
+            and (req.user in (".", "..") or any(c in req.user for c in "/\\\0"))
+        ):
+            raise InvalidArgument(
+                "user must be a single path component: no '/', '\\' or NUL, "
+                "and not '.' or '..'"
+            )
+
         num_images = req.n
 
         # The engine produces one image per call, so serve OpenAI `n`
