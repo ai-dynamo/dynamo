@@ -67,7 +67,7 @@ use tracing_subscriber::layer::Filter;
 use tracing_subscriber::registry::SpanData;
 use uuid::Uuid;
 
-use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
+use opentelemetry::propagation::{Extractor, TextMapPropagator};
 use opentelemetry::trace::TraceContextExt;
 use opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge;
 use opentelemetry_otlp::{WithExportConfig, WithTonicConfig};
@@ -888,30 +888,6 @@ pub fn extract_otel_context_from_nats_headers(
 ) {
     let (trace_parent, context) = extract_trace_parent(headers);
     (context, trace_parent.trace_id, trace_parent.parent_id)
-}
-
-/// Inject OpenTelemetry trace context into NATS headers using W3C Trace Context propagation
-pub fn inject_otel_context_into_nats_headers(
-    headers: &mut async_nats::HeaderMap,
-    context: Option<opentelemetry::Context>,
-) {
-    let otel_context = context.unwrap_or_else(|| Span::current().context());
-
-    struct NatsHeaderInjector<'a>(&'a mut async_nats::HeaderMap);
-
-    impl<'a> Injector for NatsHeaderInjector<'a> {
-        fn set(&mut self, key: &str, value: String) {
-            self.0.insert(key, value);
-        }
-    }
-
-    let mut injector = NatsHeaderInjector(headers);
-    TRACE_PROPAGATOR.inject_context(&otel_context, &mut injector);
-}
-
-/// Inject trace context from current span into NATS headers
-pub fn inject_current_trace_into_nats_headers(headers: &mut async_nats::HeaderMap) {
-    inject_otel_context_into_nats_headers(headers, None);
 }
 
 // Inject trace headers into a generic HashMap for HTTP/TCP transports

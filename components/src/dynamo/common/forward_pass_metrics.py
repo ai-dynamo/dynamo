@@ -218,10 +218,6 @@ def encode(metrics: ForwardPassMetrics) -> bytes:
     return _encoder.encode(metrics)
 
 
-class UnsupportedFpmVersionError(Exception):
-    """Raised when a ForwardPassMetrics message has an unrecognised version."""
-
-
 def decode(data: bytes) -> ForwardPassMetrics | None:
     """Decode a ForwardPassMetrics message, returning None for unknown versions.
 
