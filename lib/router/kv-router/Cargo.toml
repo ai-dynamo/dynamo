@@ -66,7 +66,7 @@ rustc-hash = "2.1.1"
 
 # adapters (optional)
 http = { workspace = true }
-axum = { version = "=0.8.4", default-features = false, features = [
+axum = { version = "0.8.4", default-features = false, features = [
   "http1",
   "json",
   "matched-path",
