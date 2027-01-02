@@ -125,6 +125,25 @@ class TestParseDynamicFlags:
             "tensor_parallel_size": 4,
         }
 
+    def test_equals_form(self):
+        result = parse_dynamic_flags(
+            [
+                "--trtllm.kv_cache_config.free_gpu_memory_fraction=0.7",
+                "--trtllm.tensor_parallel_size",
+                "4",
+                "--trtllm.scheduler_config.waiting_queue_policy=priority",
+            ]
+        )
+        assert result == {
+            "kv_cache_config": {"free_gpu_memory_fraction": 0.7},
+            "tensor_parallel_size": 4,
+            "scheduler_config": {"waiting_queue_policy": "priority"},
+        }
+
+    def test_equals_form_keeps_later_equals_in_value(self):
+        result = parse_dynamic_flags(["--trtllm.some_key=a=b"])
+        assert result == {"some_key": "a=b"}
+
     def test_bool_values(self):
         result = parse_dynamic_flags(
             ["--trtllm.some_flag", "true", "--trtllm.other_flag", "false"]
