@@ -101,23 +101,19 @@ def assemble_final_config(
     1. **TRT-LLM runtime defaults** — enable chunked prefill on generated
        TRT-LLM workers so their token budget may be smaller than the request ISL.
     2. **Mocker** — swap the base to the mocker DGD template if enabled.
-    3. **vLLM self-benchmark** — when the resolved backend is vLLM, set
-       ``DYN_BENCHMARK_MODE`` on each worker so the ``get_perf_metrics``
-       endpoint is populated at runtime. The planner consumes this as
-       priority 1 of its bootstrap chain, superseding AIC and files.
-    4. **KV router** — configure the frontend for KV-cache-aware routing when
+    3. **KV router** — configure the frontend for KV-cache-aware routing when
        ``features.kvRouter.enabled`` is true.
-    5. **Planner** — inject the Planner service + planner-config ConfigMap.
+    4. **Planner** — inject the Planner service + planner-config ConfigMap.
        When ``ais_perf_model`` is given, it is embedded so the planner can
        initialize its direct AISimulate model with native identity. When
        ``aic_spec`` is given (rapid mode), it is embedded so the planner can
-       run AIC interpolation at bootstrap if the endpoint is unavailable.
-    6. **Profile data** — attach interpolation-data ConfigMap when mocker
+       run AIC interpolation at bootstrap.
+    5. **Profile data** — attach interpolation-data ConfigMap when mocker
        or planner-thorough is enabled. The ConfigMap is only emitted when
        the picked config is disaggregated AND the interpolation NPZ files
        were produced on disk; rapid-mode deployments never emit it (the
-       planner uses AIC in-process or ``get_perf_metrics`` instead), and
-       agg picks skip interpolation entirely.
+       planner uses AIC in-process instead), and agg picks skip
+       interpolation entirely.
     """
     if not dgd_config:
         return dgd_config
@@ -151,13 +147,7 @@ def assemble_final_config(
     if kv_router:
         enable_kv_router(base)
 
-    # Step 2: for vLLM deployments, turn on the per-worker self-benchmark so
-    # the get_perf_metrics endpoint is available to the planner. Mocker
-    # workers don't use DYN_BENCHMARK_MODE, so skip when mocker is active.
-    if not mocker and resolved_backend == "vllm":
-        enable_vllm_benchmark_mode(base)
-
-    # Steps 3-4: layer features, collecting ConfigMaps
+    # Steps 2-3: layer features, collecting ConfigMaps
     config_maps: list[dict] = []
 
     if planner:
@@ -235,54 +225,6 @@ def enable_kv_router(config_dict: dict) -> None:
     if not found_frontend:
         logger.warning(
             "Skipping KV router configuration because the generated DGD has no frontend component"
-        )
-
-
-_VLLM_BENCHMARK_MODE_BY_COMPONENT_TYPE = {
-    "prefill": "prefill",
-    "decode": "decode",
-    "worker": "agg",
-}
-
-
-def enable_vllm_benchmark_mode(config_dict: dict) -> None:
-    """Set ``DYN_BENCHMARK_MODE`` on every typed vLLM worker.
-
-    The caller invokes this only for vLLM deployments. Worker roles are resolved
-    from the v1beta1 ``spec.components[].type`` field, so custom and legacy
-    component names receive the same benchmark mode as canonical names.
-
-    Mutates ``config_dict`` in place. The operation is idempotent: an existing
-    ``DYN_BENCHMARK_MODE`` entry is replaced with the role-correct value.
-    """
-    components = config_dict.get("spec", {}).get("components", [])
-    if not isinstance(components, list):
-        return
-
-    for component in components:
-        if not isinstance(component, dict):
-            continue
-        mode = _VLLM_BENCHMARK_MODE_BY_COMPONENT_TYPE.get(component.get("type"))
-        if mode is None:
-            continue
-        main_container = get_main_container_dict(component)
-        if main_container is None:
-            continue
-        env_list = main_container.get("env") or []
-        main_container["env"] = env_list
-        # Strip any existing DYN_BENCHMARK_MODE; append the type-derived value.
-        env_list[:] = [
-            entry
-            for entry in env_list
-            if not (
-                isinstance(entry, dict) and entry.get("name") == "DYN_BENCHMARK_MODE"
-            )
-        ]
-        env_list.append({"name": "DYN_BENCHMARK_MODE", "value": mode})
-        logger.info(
-            "Enabled vLLM self-benchmark on component %s (DYN_BENCHMARK_MODE=%s)",
-            component.get("name", "<unnamed>"),
-            mode,
         )
 
 
@@ -1116,8 +1058,8 @@ def build_aic_interpolation_spec(
         caller in ``profile_sla.py`` gates this on a disaggregated pick
         (``is_disagg_config``). When rapid AIC picks an aggregated config
         and the override to disagg fails, ``aic_spec`` is ``None`` and the
-        planner has no AIC fallback — it relies solely on the
-        ``get_perf_metrics`` endpoint (``DYN_BENCHMARK_MODE``).
+        planner has no AIC bootstrap data — its perf model starts from native
+        AISimulate estimates when available, or from live FPM regression.
 
         TODO: extend ``AICInterpolationSpec`` with an ``agg_pick`` so
         throughput-scaling on an aggregated deployment has a matching

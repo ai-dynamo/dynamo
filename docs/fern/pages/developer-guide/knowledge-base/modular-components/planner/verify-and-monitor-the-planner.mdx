@@ -45,7 +45,7 @@ FPM tracker started for <dynamo-namespace>.backend.generate
 - One `FPM tracker started` line per role means the Planner subscribed to forward pass metrics.
 - A line that starts with `[ADVISORY]` means `advisory: true`: the Planner computes decisions but never changes the deployment.
 
-With no profiling data and no `get_perf_metrics` endpoint on the workers, the Planner logs `No pre-deployment data for prefill; perf model will rely on native AIC or live FPM tuning`. That is expected for the `throughput`, `latency` and `load` targets, which do not use a performance model.
+With no profiling data, the Planner logs `No pre-deployment data for prefill; perf model will rely on native AIC or live FPM tuning`. That is expected for the `throughput`, `latency` and `load` targets, which do not use a performance model.
 
 </Step>
 <Step title="Read the decision log">

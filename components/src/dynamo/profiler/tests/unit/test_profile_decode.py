@@ -9,7 +9,6 @@ import pytest
 
 from dynamo.planner.config.defaults import SubComponentType
 from dynamo.planner.monitoring.perf_metrics import fetch_pre_deployment_metrics
-from dynamo.planner.monitoring.worker_info import WorkerInfo
 from dynamo.profiler.utils import profile_decode
 from dynamo.profiler.utils.dgd_generation import add_profile_data_to_config
 
@@ -81,9 +80,6 @@ def test_decode_profile_data_reaches_planner(
     )
     fpms = asyncio.run(
         fetch_pre_deployment_metrics(
-            runtime=None,
-            namespace="test",
-            worker_info=WorkerInfo(),
             profile_results_dir=str(mount_dir),
             component_type=SubComponentType.DECODE,
         )

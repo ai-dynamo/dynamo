@@ -4,14 +4,12 @@
 """Pre-deployment FPM data fetching for planner regression bootstrap.
 
 Priority chain:
-  1. Call ``get_perf_metrics`` Dynamo endpoint (PR 7779 self-benchmark)
-  2. Run AIConfigurator interpolation in-process if an ``AICInterpolationSpec``
+  1. Run AIConfigurator interpolation in-process if an ``AICInterpolationSpec``
      is supplied (rapid mode)
-  3. Convert ``profile_results_dir`` NPZ / JSON to synthetic FPMs (thorough mode)
-  4. If all three fail: raise
+  2. Convert ``profile_results_dir`` NPZ / JSON to synthetic FPMs (thorough mode)
+  3. If both fail: raise
 """
 
-import asyncio
 import json
 import logging
 import os
@@ -25,11 +23,8 @@ from dynamo.common.forward_pass_metrics import (
 )
 from dynamo.planner.config.aic_interpolation_spec import AICInterpolationSpec
 from dynamo.planner.config.defaults import SubComponentType
-from dynamo.planner.monitoring.worker_info import WorkerInfo
 
 logger = logging.getLogger(__name__)
-
-_ENDPOINT_DISCOVERY_TIMEOUT_S = 10.0
 
 
 class PreDeploymentMetricsUnavailableError(RuntimeError):
@@ -37,25 +32,18 @@ class PreDeploymentMetricsUnavailableError(RuntimeError):
 
 
 async def fetch_pre_deployment_metrics(
-    runtime: "object",  # DistributedRuntime; typed loosely to avoid hard import
-    namespace: str,
-    worker_info: WorkerInfo,
     profile_results_dir: Optional[str],
     component_type: SubComponentType,
     aic_spec: Optional[AICInterpolationSpec] = None,
 ) -> list[ForwardPassMetrics]:
     """Fetch pre-deployment engine perf data as an FPM list.
 
-    1. Try ``get_perf_metrics`` endpoint (PR 7779 self-benchmark).
-    2. If ``aic_spec`` is set, run AIC interpolation in-process (rapid mode).
-    3. Convert ``profile_results_dir`` data (NPZ or JSON) to synthetic FPMs
+    1. If ``aic_spec`` is set, run AIC interpolation in-process (rapid mode).
+    2. Convert ``profile_results_dir`` data (NPZ or JSON) to synthetic FPMs
        (thorough mode).
-    4. If all three fail: raise.
+    3. If both fail: raise.
 
     Args:
-        runtime: DistributedRuntime instance.
-        namespace: Dynamo namespace.
-        worker_info: WorkerInfo for the target component.
         profile_results_dir: Path to profiling data (last-resort fallback).
         component_type: PREFILL or DECODE.
         aic_spec: AIC interpolation spec from the profiler (rapid mode only).
@@ -63,13 +51,7 @@ async def fetch_pre_deployment_metrics(
     Returns:
         List of ForwardPassMetrics suitable for regression bootstrap.
     """
-    fpms = await _try_endpoint(runtime, namespace, worker_info, component_type)
-    if fpms:
-        logger.info(
-            f"Loaded {len(fpms)} pre-deployment FPMs from get_perf_metrics endpoint"
-        )
-        return fpms
-
+    fpms: list[ForwardPassMetrics]
     if aic_spec is not None:
         try:
             fpms = _try_aic_interpolation(aic_spec, component_type)
@@ -103,9 +85,9 @@ async def fetch_pre_deployment_metrics(
             )
 
     raise PreDeploymentMetricsUnavailableError(
-        "Failed to obtain pre-deployment performance data. Either enable the "
-        "get_perf_metrics endpoint on the worker, provide an aic_interpolation "
-        "spec (rapid mode), or supply profiling results via profile_results_dir."
+        "Failed to obtain pre-deployment performance data. Either provide an "
+        "aic_interpolation spec (rapid mode) or supply profiling results via "
+        "profile_results_dir."
     )
 
 
@@ -117,118 +99,6 @@ def _try_aic_interpolation(
     from dynamo.planner.monitoring.aic_interpolation import run_aic_interpolation
 
     return run_aic_interpolation(aic_spec, component_type)
-
-
-async def _try_endpoint(
-    runtime: "object",
-    namespace: str,
-    worker_info: WorkerInfo,
-    component_type: SubComponentType,
-) -> list[ForwardPassMetrics]:
-    """Try to fetch benchmark FPMs from the get_perf_metrics Dynamo endpoint."""
-    if not worker_info.component_name:
-        return []
-
-    try:
-        endpoint_name = f"{namespace}.{worker_info.component_name}.get_perf_metrics"
-        endpoint = runtime.endpoint(endpoint_name)  # type: ignore[attr-defined]
-        client = await endpoint.client()
-        if not await _wait_for_endpoint_instances(client, endpoint_name):
-            return []
-
-        response_stream = await client.round_robin(None)
-        benchmark_data = None
-        async for resp in response_stream:
-            benchmark_data = resp.data()
-            break
-
-        if benchmark_data is None:
-            return []
-
-        if isinstance(benchmark_data, str):
-            benchmark_data = json.loads(benchmark_data)
-
-        if isinstance(benchmark_data, dict) and benchmark_data.get("status") == "error":
-            logger.info(
-                f"get_perf_metrics returned error: {benchmark_data.get('message')}"
-            )
-            return []
-
-        fpms = _extract_fpms_from_benchmark(benchmark_data, component_type)
-        if not fpms:
-            logger.warning(
-                "get_perf_metrics returned data but no valid FPMs were extracted "
-                "(possible schema mismatch)"
-            )
-        return fpms
-    except (ConnectionError, TimeoutError, OSError) as e:
-        logger.info(f"get_perf_metrics endpoint not available: {e}")
-        return []
-    except Exception as e:
-        logger.warning(f"get_perf_metrics unexpected error: {e}")
-        return []
-
-
-async def _wait_for_endpoint_instances(
-    client: object,
-    endpoint_name: str,
-    timeout_s: float = _ENDPOINT_DISCOVERY_TIMEOUT_S,
-) -> bool:
-    """Wait for Kubernetes discovery to surface at least one endpoint instance."""
-    instance_ids = client.instance_ids()  # type: ignore[attr-defined]
-    if instance_ids:
-        return True
-
-    try:
-        instance_ids = await asyncio.wait_for(
-            client.wait_for_instances(),  # type: ignore[attr-defined]
-            timeout=timeout_s,
-        )
-    except asyncio.TimeoutError:
-        logger.info(
-            "Timed out after %.1fs waiting for get_perf_metrics endpoint instances: %s",
-            timeout_s,
-            endpoint_name,
-        )
-        return False
-
-    return bool(instance_ids or client.instance_ids())  # type: ignore[attr-defined]
-
-
-def _extract_fpms_from_benchmark(
-    benchmark_data: dict,
-    component_type: SubComponentType,
-) -> list[ForwardPassMetrics]:
-    """Extract ForwardPassMetrics from PR 7779 benchmark results dict."""
-    import msgspec
-
-    results = benchmark_data.get("results", [])
-    fpms: list[ForwardPassMetrics] = []
-
-    target_types: set[str] = set()
-    if component_type == SubComponentType.PREFILL:
-        target_types = {"prefill"}
-    elif component_type == SubComponentType.DECODE:
-        target_types = {"decode"}
-    else:
-        target_types = {"prefill", "decode"}
-
-    for result in results:
-        point = result.get("point", {})
-        point_type = point.get("point_type", "")
-        if point_type not in target_types:
-            continue
-        for fpm_dict in result.get("fpms", []):
-            try:
-                raw = json.dumps(fpm_dict).encode()
-                fpm = msgspec.json.decode(raw, type=ForwardPassMetrics)
-                if fpm.wall_time > 0:
-                    fpms.append(fpm)
-            except Exception as e:
-                logger.warning(f"Failed to decode FPM entry: {e}")
-                continue
-
-    return fpms
 
 
 def _convert_profiling_data_to_fpms(

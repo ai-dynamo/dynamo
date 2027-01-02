@@ -65,7 +65,7 @@ curl -s localhost:9090/health
 An in-process worker lists the endpoints it registered:
 
 ```json
-{"status":"ready","uptime":{"secs":162,"nanos":354274609},"endpoints":{"get_perf_metrics":"ready","clear_kv_blocks":"ready","generate":"ready"}}
+{"status":"ready","uptime":{"secs":162,"nanos":354274609},"endpoints":{"clear_kv_blocks":"ready","generate":"ready"}}
 ```
 
 A sidecar reports `{"status":"ready"}`.

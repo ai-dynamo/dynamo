@@ -267,23 +267,18 @@ WARNING_LABELS = {
     "agg": ["agg"],
     "disagg": ["prefill", "decode"],
 }
-RUNTIME_NAMESPACE = "test-runtime-namespace"
 
 
 def _make_bootstrap_planner(cls, mode, *, roles_with_info):
-    planner, environment = _make_planner(
+    planner, _environment = _make_planner(
         cls, mode, roles_with_info=roles_with_info, port=0
     )
-    environment.runtime_namespace.return_value = RUNTIME_NAMESPACE
     planner._install_benchmark_fpms = AsyncMock()
     return planner
 
 
 def _fetch_call(planner, role):
     return call(
-        runtime=planner.runtime,
-        namespace=RUNTIME_NAMESPACE,
-        worker_info=WorkerInfo(k8s_name=WORKER_NAMES[role]),
         profile_results_dir=planner.config.profile_results_dir,
         component_type=role,
         aic_spec=planner.config.aic_interpolation,

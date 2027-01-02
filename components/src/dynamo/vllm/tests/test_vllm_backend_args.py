@@ -9,7 +9,6 @@ need to add more tests to cover different code paths of DynamoVllmConfig.
 """
 
 import argparse
-import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -56,7 +55,6 @@ def create_config() -> DynamoVllmConfig:
     config.gms_shadow_mode = False
     config.enable_rl = False
     config.headless = False
-    config.benchmark_mode = None
     config.use_vllm_tokenizer = False
     config.frontend_decoding = False
     # parse_args attaches this before validate() runs, so mirror that shape
@@ -97,70 +95,6 @@ async def test_invalid_artifact_router_profile_fails_before_metadata_fetch(monke
         await args.parse_args_with_model_fetch([])
 
     fetch.assert_not_awaited()
-
-
-def write_benchmark_points(tmp_path):
-    path = tmp_path / "points.json"
-    points = {
-        "schema_version": 1,
-        "prefill": [
-            {
-                "total_prefill_tokens": 8,
-                "total_kv_read_tokens": 0,
-                "batch_size": 1,
-            }
-        ],
-        "decode": [{"total_kv_read_tokens": 32, "batch_size": 2}],
-    }
-    path.write_text(json.dumps(points), encoding="utf-8")
-    return path, points
-
-
-class TestExplicitBenchmarkPoints:
-    def test_file_is_loaded_before_workers_start(self, tmp_path):
-        path, points = write_benchmark_points(tmp_path)
-        config = create_config()
-        config.benchmark_mode = "agg"
-        config.benchmark_points_file = str(path)
-
-        config._load_explicit_benchmark_points()
-
-        assert config._benchmark_points is not None
-        # exclude_none: the v3 optional fields (partition, rows) are absent
-        # from a v1 file and must not appear in what it round-trips to.
-        assert (
-            config._benchmark_points.model_dump(mode="json", exclude_none=True)
-            == points
-        )
-
-    def test_file_requires_benchmark_mode(self, tmp_path):
-        path, _ = write_benchmark_points(tmp_path)
-        config = create_config()
-        config.benchmark_points_file = str(path)
-
-        with pytest.raises(ValueError, match="requires --benchmark-mode"):
-            config._load_explicit_benchmark_points()
-
-    def test_file_overrides_grid_controls(self, tmp_path):
-        path, points = write_benchmark_points(tmp_path)
-        config = create_config()
-        config.benchmark_mode = "agg"
-        config.benchmark_points_file = str(path)
-        config.prefill_max_new_token_samples = 1
-        config.prefill_max_new_token_samples_explicit = True
-        config.benchmark_decode_length_granularity = 0
-
-        config._load_explicit_benchmark_points()
-        config._resolve_legacy_benchmark_sampling()
-        config._validate_benchmark_sampling()
-
-        assert config._benchmark_points is not None
-        # exclude_none: the v3 optional fields (partition, rows) are absent
-        # from a v1 file and must not appear in what it round-trips to.
-        assert (
-            config._benchmark_points.model_dump(mode="json", exclude_none=True)
-            == points
-        )
 
 
 @pytest.mark.parametrize(
@@ -217,7 +151,7 @@ class TestResolveDisaggregationMode:
 
 class TestEmbeddingWorkerExclusivity:
     """--embedding-worker rejects combinations that don't make sense for a
-    pooling engine (non-aggregated disagg, multimodal, benchmark-mode).
+    pooling engine (non-aggregated disagg, multimodal).
     """
 
     def test_baseline_aggregated_is_accepted(self):
@@ -250,23 +184,12 @@ class TestEmbeddingWorkerExclusivity:
         with pytest.raises(ValueError, match="multimodal"):
             config._validate_embedding_worker_exclusivity()
 
-    def test_benchmark_mode_rejected(self):
-        # The bug surfaced by review: --embedding-worker + --benchmark-mode
-        # silently injected InstrumentedScheduler (a generation scheduler) on
-        # the pooling engine. Validation must reject the combination upfront.
-        config = create_config()
-        config.embedding_worker = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        config.benchmark_mode = "agg"
-        with pytest.raises(ValueError, match="benchmark-mode"):
-            config._validate_embedding_worker_exclusivity()
-
     def test_no_op_when_embedding_worker_disabled(self):
-        # Validator must not punish callers that have benchmark_mode set
+        # Validator must not punish callers that set a conflicting option
         # but are not running an embedding worker.
         config = create_config()
         config.embedding_worker = False
-        config.benchmark_mode = "agg"
+        config.enable_multimodal = True
         config._validate_embedding_worker_exclusivity()
 
 
@@ -402,14 +325,6 @@ class TestRealtimeWorkerExclusivity:
         with pytest.raises(ValueError, match="multimodal"):
             config._validate_realtime_worker_exclusivity()
 
-    def test_benchmark_mode_rejected(self):
-        config = create_config()
-        config.realtime = True
-        config.benchmark_mode = "agg"
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        with pytest.raises(ValueError, match="benchmark-mode"):
-            config._validate_realtime_worker_exclusivity()
-
     def test_lora_rejected(self):
         config = create_config()
         config.realtime = True
@@ -501,14 +416,6 @@ class TestClassifyWorkerExclusivity:
         with pytest.raises(ValueError, match="multimodal"):
             config._validate_classify_worker_exclusivity()
 
-    def test_benchmark_mode_rejected(self):
-        config = create_config()
-        config.classify_worker = True
-        config.disaggregation_mode = DisaggregationMode.AGGREGATED
-        config.benchmark_mode = "agg"
-        with pytest.raises(ValueError, match="benchmark-mode"):
-            config._validate_classify_worker_exclusivity()
-
     def test_headless_combination_rejected(self):
         """Headless returns from main.worker() before WorkerFactory.create(),
         so the classify/pooling endpoint would never register — the process
@@ -534,7 +441,6 @@ class TestClassifyWorkerExclusivity:
     def test_no_op_when_classify_worker_disabled(self):
         config = create_config()
         config.classify_worker = False
-        config.benchmark_mode = "agg"
         config.headless = True
         config._validate_classify_worker_exclusivity()
 

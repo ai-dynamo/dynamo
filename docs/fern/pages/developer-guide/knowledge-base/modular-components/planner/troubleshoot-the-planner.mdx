@@ -119,7 +119,7 @@ The Planner reads `dynamo_frontend_*` series by default. If Prometheus does not 
 
 ## The Performance Model Is Not Ready
 
-With `optimization_target: sla`, the Planner needs a performance model before it can turn TTFT and ITL targets into replica counts. With `pre_deployment_sweeping_mode: none`, no profiling data and no `get_perf_metrics` endpoint on the workers, it starts cold:
+With `optimization_target: sla`, the Planner needs a performance model before it can turn TTFT and ITL targets into replica counts. With `pre_deployment_sweeping_mode: none` and no profiling data, it starts cold:
 
 ```text
 WARN adapters._log_missing_pre_deployment_data: No pre-deployment data for decode; perf model will rely on native AIC or live FPM tuning when available

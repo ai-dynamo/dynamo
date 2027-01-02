@@ -2229,8 +2229,7 @@ class PlannerConfig(BaseModel):
             "AIConfigurator interpolation spec populated by the profiler in "
             "rapid mode. When set, the planner runs the AIC sweep in-process "
             "at bootstrap and uses the resulting FPMs to seed the regression "
-            "models (priority 2 between the get_perf_metrics endpoint and "
-            "the legacy profile_results_dir file loader)."
+            "models (tried before the legacy profile_results_dir file loader)."
         ),
     )
     ais_perf_model: Optional[AISPerfModelValue] = Field(
@@ -3058,8 +3057,7 @@ class PlannerConfig(BaseModel):
                 logger.warning(
                     "pre_deployment_sweeping_mode='rapid' but aic_interpolation "
                     "is not set; planner will use ais_perf_model, live FPM "
-                    "tuning, or profile_results_dir files if the "
-                    "get_perf_metrics endpoint is unavailable."
+                    "tuning, or profile_results_dir files."
                 )
 
         if self.ais_perf_model is not None:

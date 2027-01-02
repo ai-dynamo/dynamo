@@ -457,8 +457,9 @@ async def run_profile(
                 # fallback today. The NPZ sweep (thorough) and the AIC
                 # spec (rapid, see build_aic_interpolation_spec) are both
                 # shaped around prefill + decode picks. For agg picks the
-                # planner currently falls back to DYN_BENCHMARK_MODE at
-                # runtime only. Extend AICInterpolationSpec and
+                # planner gets no pre-deployment data: its perf model starts
+                # from native AISimulate estimates when available, or from
+                # live FPM regression. Extend AICInterpolationSpec and
                 # run_interpolation to carry an agg_pick so both paths
                 # work for aggregated deployments too.
                 logger.info(
