@@ -393,6 +393,13 @@ impl LLMEngine for MockerBackend {
                  expected the frontend to forward disaggregated_params from a prefill peer",
             ));
         }
+        if let Some(n) = request.sampling_options.n
+            && n != 1
+        {
+            return Err(invalid_argument(format!(
+                "n must be 1 for the mocker backend, got {n}"
+            )));
+        }
 
         let uuid = ctx.id().parse().unwrap_or_else(|_| Uuid::new_v4());
         let prompt_len = request.token_ids.len() as u32;
@@ -983,6 +990,45 @@ mod tests {
         assert_eq!(
             err.error_type(),
             ErrorType::Backend(BackendError::InvalidArgument)
+        );
+
+        engine.cleanup().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn generate_rejects_n_other_than_1() {
+        let engine = test_engine();
+        engine.start(0).await.unwrap();
+
+        for n in [0, 2] {
+            let mut req = request(Some(2));
+            req.sampling_options.n = Some(n);
+            let result = engine
+                .generate(req, gen_ctx(Context::new(()).context()))
+                .await;
+            let Err(err) = result else {
+                panic!("n = {n} must be rejected");
+            };
+            assert_eq!(
+                err.error_type(),
+                ErrorType::Backend(BackendError::InvalidArgument)
+            );
+            assert_eq!(
+                err.message(),
+                format!("n must be 1 for the mocker backend, got {n}")
+            );
+        }
+
+        let mut req = request(Some(2));
+        req.sampling_options.n = Some(1);
+        let stream = engine
+            .generate(req, gen_ctx(Context::new(()).context()))
+            .await
+            .unwrap();
+        let chunks = collect_ok(stream).await;
+        assert_eq!(
+            chunks.last().unwrap().finish_reason,
+            Some(FinishReason::Length)
         );
 
         engine.cleanup().await.unwrap();
