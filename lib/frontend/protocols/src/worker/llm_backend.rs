@@ -15,32 +15,73 @@ use dynamo_protocols::types::StopReason;
 pub type TokenType = Option<String>;
 pub type LogProbs = Vec<f64>;
 
+/// The inline-reasoning exemption phase carried by a [`DecoderCheckpoint`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ReasoningPhase {
+    in_reasoning: bool,
+    tail: String,
+}
+
 /// In-process decoder state captured on a streamed output for a possible migration retry.
 ///
 /// The checkpoint deliberately retains the historical wire representation of
 /// `jailed_text`: serializers see only the withheld string, while pending token IDs are
 /// skipped and therefore survive only when the value moves through the frontend in memory.
 /// Deserializing a legacy string restores the text and starts with no pending token IDs.
+///
+/// The exemption phase is skipped for the same reason as the token IDs: the checkpoint
+/// lives only in memory, so a legacy checkpoint deserializes it as `None`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 #[serde(transparent)]
 pub struct DecoderCheckpoint {
-    jailed_text: String,
+    jailed_text: Box<str>,
     #[serde(skip)]
     pending_token_ids: Vec<TokenIdType>,
+    #[serde(skip)]
+    reasoning_phase: Option<Box<ReasoningPhase>>,
 }
 
 impl DecoderCheckpoint {
     /// Captures withheld stop-filter text and token IDs buffered by incremental decoding.
     pub fn new(jailed_text: String, pending_token_ids: Vec<TokenIdType>) -> Self {
         Self {
-            jailed_text,
+            jailed_text: jailed_text.into(),
             pending_token_ids,
+            reasoning_phase: None,
         }
     }
 
-    /// Splits the checkpoint into its stop-filter text and incremental-decoder state.
-    pub fn into_parts(self) -> (String, Vec<TokenIdType>) {
-        (self.jailed_text, self.pending_token_ids)
+    /// Like [`Self::new`], also capturing the inline-reasoning exemption phase so a
+    /// migration retry restores it instead of restarting the exemption.
+    pub fn with_reasoning_phase(
+        jailed_text: String,
+        pending_token_ids: Vec<TokenIdType>,
+        in_reasoning: bool,
+        reasoning_tail: String,
+    ) -> Self {
+        Self {
+            jailed_text: jailed_text.into(),
+            pending_token_ids,
+            reasoning_phase: Some(Box::new(ReasoningPhase {
+                in_reasoning,
+                tail: reasoning_tail,
+            })),
+        }
+    }
+
+    /// Splits the checkpoint into its stop-filter text, incremental-decoder state, and
+    /// exemption phase.
+    pub fn into_parts(self) -> (String, Vec<TokenIdType>, Option<bool>, String) {
+        let (in_reasoning, tail) = self
+            .reasoning_phase
+            .map(|phase| (Some(phase.in_reasoning), phase.tail))
+            .unwrap_or((None, String::new()));
+        (
+            self.jailed_text.into(),
+            self.pending_token_ids,
+            in_reasoning,
+            tail,
+        )
     }
 }
 
@@ -204,7 +245,8 @@ pub struct BackendOutput {
 
     /// Frontend-only decoder checkpoint for a possible migration retry. Its serialized
     /// representation remains the historical optional `jailed_text` string; pending token
-    /// IDs are in-memory-only and let the retry reconstruct incremental decoding state.
+    /// IDs and the inline-reasoning exemption phase are in-memory-only and let the retry
+    /// reconstruct incremental decoding state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jailed_text: Option<DecoderCheckpoint>,
 }
@@ -611,6 +653,21 @@ mod tests {
         assert!(
             !populated.to_string().contains("195"),
             "pending decoder IDs must not leak onto the wire"
+        );
+
+        let phased = serde_json::to_value(checkpoint_output(Some(
+            DecoderCheckpoint::with_reasoning_phase(
+                "ST".to_string(),
+                vec![195],
+                true,
+                "tail".into(),
+            ),
+        )))
+        .unwrap();
+        assert_eq!(phased.get("jailed_text").unwrap(), "ST");
+        assert!(
+            !phased.to_string().contains("195") && !phased.to_string().contains("tail"),
+            "in-memory-only decoder state must not leak onto the wire"
         );
     }
 

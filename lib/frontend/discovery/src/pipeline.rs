@@ -292,6 +292,7 @@ pub(super) async fn build_preprocessed_routing_with_session_affinity_mode(
 
 impl PreprocessedRouting {
     /// The normal way to build an inference pipeline. Connect this directly to HTTP layer.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_pipeline<Req, Resp>(
         &self,
         card: &ModelDeploymentCard,
@@ -300,6 +301,7 @@ impl PreprocessedRouting {
         migration_limit: u32,
         migration_max_seq_len: Option<u32>,
         metrics: Arc<Metrics>,
+        worker_runtime_configs: Option<dynamo_state_sync::runtime_configs::RuntimeConfigWatch>,
     ) -> anyhow::Result<ServiceEngine<SingleIn<Req>, ManyOut<Annotated<Resp>>>>
     where
         Req: Data,
@@ -313,7 +315,12 @@ impl PreprocessedRouting {
     {
         let frontend = SegmentSource::<SingleIn<Req>, ManyOut<Annotated<Resp>>>::new();
         let preprocessor_op = preprocessor.into_operator();
-        let token_backend = Backend::from_tokenizer(tokenizer).into_operator();
+        let token_backend = Backend::from_tokenizer_with_worker_configs(
+            tokenizer,
+            card.runtime_config.clone(),
+            worker_runtime_configs,
+        )
+        .into_operator();
         let migration = Migration::from_mdc(card, migration_limit, migration_max_seq_len, metrics)
             .into_operator_for::<BackendOutput>();
         let prefill_op = self.prefill_router.into_operator();

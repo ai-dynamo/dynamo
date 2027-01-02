@@ -374,6 +374,12 @@ pub struct StopConditions {
     /// Maximum number of thinking tokens allowed.
     /// vLLM maps this to `SamplingParams.thinking_token_budget` (vLLM >= 0.20)
     pub max_thinking_tokens: Option<u32>,
+
+    /// Frontend-only: user stop strings are not matched until this marker has appeared in the decoded output. Used by parsers that
+    /// emit reasoning inline so a stop string
+    /// quoted inside reasoning does not truncate the response. Workers ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_exempt_until: Option<String>,
 }
 
 impl StopConditions {
@@ -905,6 +911,40 @@ mod tests {
             FinishReason::Error("boom".to_string()),
             FinishReason::Error(String::new()),
         ]
+    }
+
+    #[test]
+    fn test_stop_exempt_until_cross_version() {
+        #[derive(serde::Deserialize)]
+        struct LegacyStopConditions {
+            #[serde(default)]
+            max_tokens: Option<u32>,
+            #[serde(default)]
+            stop: Option<Vec<String>>,
+        }
+
+        let legacy = serde_json::json!({"max_tokens": 8, "stop": ["x"]});
+        let new: StopConditions = serde_json::from_value(legacy).unwrap();
+        assert_eq!(new.max_tokens, Some(8));
+        assert_eq!(new.stop_exempt_until, None);
+
+        let unset = serde_json::to_value(StopConditions::default()).unwrap();
+        assert!(
+            unset.get("stop_exempt_until").is_none(),
+            "unset field must not reach the wire: {unset}"
+        );
+
+        let populated = StopConditions {
+            max_tokens: Some(8),
+            stop: Some(vec!["x".to_string()]),
+            stop_exempt_until: Some("<|close|>think".to_string()),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&populated).unwrap();
+        assert!(value.get("stop_exempt_until").is_some());
+        let legacy: LegacyStopConditions = serde_json::from_value(value).unwrap();
+        assert_eq!(legacy.max_tokens, Some(8));
+        assert_eq!(legacy.stop.as_deref(), Some(&["x".to_string()][..]));
     }
 
     /// The wire form Rust producers emit must not drift: every frontend in the

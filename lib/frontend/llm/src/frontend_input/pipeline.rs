@@ -41,7 +41,7 @@ where
     )?;
     let preprocessor =
         OpenAIPreprocessor::new_with_model_formatter(card.clone(), tokenizer.clone(), None, None)?;
-    link_pipeline(engine, tokenizer, preprocessor)
+    link_pipeline(engine, tokenizer, preprocessor, card)
 }
 
 type InputFrontend<Req, Resp> = Arc<ServiceFrontend<SingleIn<Req>, ManyOut<Annotated<Resp>>>>;
@@ -52,13 +52,14 @@ pub(crate) fn build_completions_pipeline(
     tokenizer: dynamo_tokenizers::Tokenizer,
 ) -> anyhow::Result<InputFrontend<NvCreateCompletionRequest, NvCreateCompletionResponse>> {
     let preprocessor = OpenAIPreprocessor::new_for_completions(card.clone(), tokenizer.clone())?;
-    link_pipeline(engine, tokenizer, preprocessor)
+    link_pipeline(engine, tokenizer, preprocessor, card)
 }
 
 fn link_pipeline<Req, Resp>(
     engine: ExecutionContext,
     tokenizer: dynamo_tokenizers::Tokenizer,
     preprocessor: Arc<OpenAIPreprocessor>,
+    card: &ModelDeploymentCard,
 ) -> anyhow::Result<InputFrontend<Req, Resp>>
 where
     Req: Data,
@@ -72,7 +73,12 @@ where
 {
     let frontend = ServiceFrontend::<SingleIn<Req>, ManyOut<Annotated<Resp>>>::new();
     let preprocessor = preprocessor.into_operator();
-    let backend = Backend::from_tokenizer(tokenizer).into_operator();
+    let backend = Backend::from_tokenizer_with_worker_configs(
+        tokenizer.clone(),
+        card.runtime_config.clone(),
+        None,
+    )
+    .into_operator();
     let engine = ServiceBackend::from_engine(engine);
 
     Ok(frontend

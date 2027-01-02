@@ -282,6 +282,7 @@ impl<T: OpenAIStopConditionsProvider> StopConditionsProvider for T {
             stop_token_ids_hidden: None,
             ignore_eos,
             max_thinking_tokens,
+            stop_exempt_until: None,
         })
     }
 }

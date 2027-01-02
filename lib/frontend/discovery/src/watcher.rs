@@ -984,6 +984,7 @@ impl ModelWatcher {
                                 self.migration_limit,
                                 self.migration_max_seq_len,
                                 self.metrics.clone(),
+                                chat_runtime_configs.clone(),
                             )
                             .context("PreprocessedRouting::build_pipeline")?,
                         )
@@ -1023,6 +1024,7 @@ impl ModelWatcher {
                             self.migration_limit,
                             self.migration_max_seq_len,
                             self.metrics.clone(),
+                            None,
                         )
                         .context("PreprocessedRouting::build_pipeline")?;
                     worker_set.completions_engine = Some(completions_engine);
