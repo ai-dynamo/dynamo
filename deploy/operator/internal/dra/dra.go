@@ -571,30 +571,41 @@ func classifyDeviceRequest(deviceClass *resourcev1.DeviceClass, requestSelectors
 	selectors := make([]resourcev1.DeviceSelector, 0, len(deviceClass.Spec.Selectors)+len(requestSelectors))
 	selectors = append(selectors, deviceClass.Spec.Selectors...)
 	selectors = append(selectors, requestSelectors...)
-	var isGPU, hasDriver bool
+	var required string
+	var hasDriver, usesDriver bool
 	for _, selector := range selectors {
 		if selector.CEL == nil {
 			continue
 		}
-		p, err := parser.NewParser()
+		p, err := parser.NewParser(parser.EnableOptionalSyntax(true))
 		if err != nil {
 			return false, false, err
 		}
 		tree, issues := p.Parse(common.NewTextSource(selector.CEL.Expression))
 		if len(issues.GetErrors()) > 0 {
-			continue
+			return false, false, nil
 		}
+		ast.PreOrderVisit(tree.Expr(), ast.NewExprVisitor(func(e ast.Expr) {
+			if e.Kind() == ast.SelectKind && e.AsSelect().FieldName() == "driver" {
+				usesDriver = true
+			}
+		}))
 		for _, driver := range requiredDrivers(tree.Expr()) {
-			candidateIsGPU := looksLikeGPUIdentifier(driver)
-			if hasDriver && candidateIsGPU != isGPU {
+			if hasDriver && required != driver {
+				if looksLikeGPUIdentifier(required) == looksLikeGPUIdentifier(driver) {
+					return false, false, fmt.Errorf("DeviceClass %q and its request selectors require different drivers", deviceClass.Name)
+				}
 				return false, false, fmt.Errorf("DeviceClass %q and its request selectors constrain device.driver to both GPU and non-GPU drivers", deviceClass.Name)
 			}
-			isGPU = candidateIsGPU
+			required = driver
 			hasDriver = true
 		}
 	}
 	if hasDriver {
-		return isGPU, true, nil
+		return looksLikeGPUIdentifier(required), true, nil
+	}
+	if usesDriver {
+		return false, false, nil
 	}
 	if deviceClass.Spec.ExtendedResourceName != nil {
 		return isGPUResourceName(corev1.ResourceName(*deviceClass.Spec.ExtendedResourceName)), true, nil

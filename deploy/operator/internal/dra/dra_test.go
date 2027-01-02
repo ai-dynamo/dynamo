@@ -241,6 +241,8 @@ func TestExtractGPUCountFromResourceRequirements_RejectsFractionalGPU(t *testing
 }
 
 func TestDeviceDriverConstraints(t *testing.T) {
+	class := &resourcev1.DeviceClass{}
+
 	for _, tc := range []struct {
 		expression string
 		known      bool
@@ -249,13 +251,24 @@ func TestDeviceDriverConstraints(t *testing.T) {
 		{`!(device.driver == "gpu.nvidia.com")`, false},
 		{`device.driver == "gpu.nvidia.com" || device.driver == "nic.example.com"`, false},
 		{`("gpu.nvidia.com" == device.driver) && (true || false)`, true},
+		{`device.driver == "gpu.nvidia.com" && device.attributes["example.com"][?"model"].hasValue()`, true},
+		{`true && (false || true) && ("gpu.nvidia.com" == device.driver)`, true},
+		{`device.driver == "nic.example.com" ? true : false`, false},
 	} {
 		selectors := []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: tc.expression}}}
-		gpu, known, err := classifyDeviceRequest(&resourcev1.DeviceClass{}, selectors)
+		if !tc.known {
+			class.Spec.ExtendedResourceName = new("example.com/gpu")
+		} else {
+			class.Spec.ExtendedResourceName = nil
+		}
+		gpu, known, err := classifyDeviceRequest(class, selectors)
 		require.NoError(t, err)
 		require.Equal(t, tc.known, known, tc.expression)
 		require.Equal(t, tc.known, gpu, tc.expression)
 	}
+	selectors := []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == "gpu.nvidia.com" && "gpu.intel.com" == device.driver`}}}
+	_, _, err := classifyDeviceRequest(class, selectors)
+	require.ErrorContains(t, err, "different drivers")
 }
 
 func TestResolveGPUCountFromResourceClaims(t *testing.T) {
