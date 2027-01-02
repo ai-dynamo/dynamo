@@ -238,6 +238,9 @@ func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
 			dgd := loadTestDGD(t, lpx.PipelineHybrid, filepath.Join(root, "first"))
 			sibling := dgd.Spec.Components[0].DeepCopy()
 			sibling.ComponentName = "a"
+			if tc.exhausted {
+				sibling.ComponentName = "z"
+			}
 			dgd.Spec.Components = append(dgd.Spec.Components, *sibling)
 			child := newLPXTestDeployment(t, dgd)
 			registry := newModelDownloadRegistry(t)
@@ -281,13 +284,10 @@ func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
 			require.Same(t, pin, r.downloads.jobs[checkpointTestKey])
 			dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXAgent).Replicas = nil
 			dgd.Spec.Components[1].LPX.BuildID = filepath.Join(root, "unreadable")
-			for _, name := range []string{"a", "z"} {
-				dgd.Spec.Components[1].ComponentName = name
-				resolved, _, err := r.prepareWorkloads(t.Context(), child, dgd, true)
-				require.ErrorIs(t, err, lpx.ErrBuildSnapshotAcquisition)
-				require.Len(t, resolved, 1)
-				require.Same(t, pin, r.downloads.jobs[checkpointTestKey])
-			}
+			resolved, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
+			require.ErrorIs(t, err, lpx.ErrBuildSnapshotAcquisition)
+			require.Len(t, resolved, 1)
+			require.Same(t, pin, r.downloads.jobs[checkpointTestKey])
 			dgd.Spec.Components[1].LPX.BuildID = filepath.Join(root, "first")
 			_, progress, err := r.prepareWorkloads(t.Context(), child, dgd, true)
 			require.NoError(t, err)
@@ -302,6 +302,20 @@ func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
 			_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
 			require.ErrorContains(t, err, "manifest offline")
 			require.Contains(t, r.downloads.jobs, checkpointTestKey)
+			if !tc.exhausted {
+				agent := dgd.Spec.Components[1].ComponentRole(v1beta1.ComponentRoleLPXAgent)
+				agent.PodTemplate.Spec.InitContainers = nil
+				dgd.Spec.Components[1].Roles = []v1beta1.ComponentRoleSpec{*agent}
+				checked := false
+				registry.beforeAcquire = func(context.Context) {
+					checked = true
+					require.NotContains(t, r.downloads.jobs, checkpointTestKey)
+				}
+				_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
+				require.Error(t, err)
+				require.True(t, checked)
+				return
+			}
 			dgd = dgd.DeepCopy()
 			dgd.UID = "replacement"
 			_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
@@ -327,11 +341,11 @@ func TestCheckpointBuildURLAliases(t *testing.T) {
 	r := newLPXCheckpointTestReconciler(t, registry, child, dgd)
 	r.beginObservation(child)
 	var pin *download
-	for _, id := range []string{"./model", absolute.String(), absolute.String(), "./model"} {
-		dgd.Spec.Components[1].LPX.BuildID = id
+	for _, ids := range [][2]string{{"model", "./model"}, {"model", absolute.String()}, {absolute.String(), "model"}, {"model", "./model"}} {
+		dgd.Spec.Components[0].LPX.BuildID, dgd.Spec.Components[1].LPX.BuildID = ids[0], ids[1]
 		registry.acquired = nil
 		_, _, err := r.prepareWorkloads(t.Context(), child, dgd, true)
-		if id == absolute.String() {
+		if ids[0] == absolute.String() || ids[1] == absolute.String() {
 			require.ErrorContains(t, err, "must be relative")
 		} else {
 			require.NoError(t, err)
@@ -343,10 +357,19 @@ func TestCheckpointBuildURLAliases(t *testing.T) {
 			require.NotNil(t, pin)
 		}
 		require.Same(t, pin, r.downloads.jobs[checkpointTestKey])
-		dgd.Spec.Components[1].ComponentName = "z"
-		if id == "./model" {
-			dgd.Spec.Components[1].ComponentName = "a"
-		}
+	}
+	dgd.Spec.Components = dgd.Spec.Components[:1]
+	registry.ready = map[string]bool{checkpointTestKey: true}
+	processDownloads(t, r.downloads)
+	completed := pin.completed
+	require.False(t, completed.IsZero())
+	registry.ModelRegistry = &snapshotFailureRegistry{ModelRegistry: source, err: errors.New("manifest offline")}
+	for _, id := range []string{"model", "./model"} {
+		dgd.Spec.Components[0].LPX.BuildID = id
+		_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
+		require.ErrorContains(t, err, "manifest offline")
+		require.Same(t, pin, r.downloads.jobs[checkpointTestKey])
+		require.Equal(t, completed, pin.completed)
 	}
 }
 
