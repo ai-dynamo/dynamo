@@ -2184,14 +2184,20 @@ mod tests {
         let kv_endpoint = EndpointId::from("test.router.kv");
         let (_tx, rx) = watch::channel(membership_view(&serving, &kv_endpoint, std::iter::empty()));
         let transport = Arc::new(SelectiveTimeoutTransport::default());
-        let client = WorkerQueryClient::new_target_for_test_with_recovery(
-            RecordingTarget::default(),
-            rx,
-            transport.clone(),
-            Arc::new(Semaphore::new(1)),
-            Arc::new(Semaphore::new(1)),
-            Duration::from_millis(20),
-        );
+        let initial = Arc::new(Semaphore::new(1));
+        let gap_permits = Arc::new(Semaphore::new(1));
+        let pool_client = || {
+            WorkerQueryClient::new_target_for_test_with_recovery(
+                RecordingTarget::default(),
+                rx.clone(),
+                transport.clone(),
+                initial.clone(),
+                gap_permits.clone(),
+                Duration::from_millis(20),
+            )
+        };
+        let client = pool_client();
+        let other_pool = pool_client();
         let slow_target = source(&kv_endpoint, 1).recovery_target.unwrap();
         let healthy_target = source(&kv_endpoint, 2).recovery_target.unwrap();
         let slow_client = client.clone();
@@ -2205,7 +2211,7 @@ mod tests {
         // The slow gap reaches the worker while the snapshot is still in flight.
         let gap_target = source(&kv_endpoint, 1).recovery_target.unwrap();
         let mut slow_gap =
-            Box::pin(client.fetch_recovery_response((1, 1), gap_target, Some(7), None, 1));
+            Box::pin(other_pool.fetch_recovery_response((1, 1), gap_target, Some(7), None, 1));
         assert!(futures::poll!(&mut slow_gap).is_pending());
         assert!(futures::poll!(Box::pin(transport.slow_started.notified())).is_ready());
 
@@ -2215,19 +2221,19 @@ mod tests {
         drop(slow_gap);
         assert!(matches!(futures::poll!(gap), std::task::Poll::Ready(Ok(_))));
 
-        let response = tokio::time::timeout(
-            Duration::from_millis(100),
-            client.fetch_recovery_response(
-                (2, 0),
-                healthy_target,
-                None,
-                None,
-                RECOVERY_MAX_RETRIES,
-            ),
-        )
-        .await
-        .expect("healthy recovery remained blocked behind another target's retry backoff")
-        .unwrap();
+        let snapshot = other_pool.fetch_recovery_response(
+            (2, 0),
+            healthy_target,
+            None,
+            None,
+            RECOVERY_MAX_RETRIES,
+        );
+        tokio::pin!(snapshot);
+        assert!(futures::poll!(&mut snapshot).is_pending());
+        let response = tokio::time::timeout(Duration::from_millis(100), snapshot)
+            .await
+            .expect("healthy recovery remained blocked behind another target's retry backoff")
+            .unwrap();
         assert!(matches!(response, WorkerKvQueryResponse::TooNew { .. }));
         slow.abort();
     }
