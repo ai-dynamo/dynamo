@@ -673,7 +673,14 @@ class DecodeWorkerHandler(BaseWorkerHandler):
 
             _hidden = stop_conditions.get("stop_token_ids_hidden") or []
             _plain = stop_conditions.get("stop_token_ids") or []
-            _merged = list(set(_hidden).union(_plain))
+            # The Python chat processor sends the tokenizer's EOS IDs only here, and
+            # the engine's model config may not have them.
+            _eos = (
+                []
+                if stop_conditions.get("ignore_eos")
+                else request.get("eos_token_ids") or []
+            )
+            _merged = list(set(_hidden).union(_plain, _eos))
             stop_token_ids = _merged if _merged else None
 
             param_mapping = {

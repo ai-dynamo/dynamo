@@ -1870,6 +1870,21 @@ def test_build_sampling_params_forwards_min_tokens_with_the_stops(skip_tokenizer
     assert sampling_params["max_new_tokens"] == 64
 
 
+@pytest.mark.parametrize("ignore_eos, expected", [(False, [7, 248046]), (True, [7])])
+def test_build_sampling_params_stops_on_frontend_eos_ids(ignore_eos, expected):
+    handler = _new_decode_handler(use_sglang_tokenizer=False, skip_tokenizer_init=True)
+    request = {
+        "sampling_options": {},
+        "stop_conditions": {"stop_token_ids": [7], "ignore_eos": ignore_eos},
+        "eos_token_ids": [248046],
+    }
+
+    sampling_params = handler._build_sampling_params(request)
+
+    assert sorted(sampling_params["stop_token_ids"]) == expected
+    assert _user_stop_token_ids(request) == {7}
+
+
 def test_tokenizer_free_sglang_masks_stops_until_min_tokens(monkeypatch):
     import torch
     from sglang.srt.sampling import sampling_params as sglang_params
