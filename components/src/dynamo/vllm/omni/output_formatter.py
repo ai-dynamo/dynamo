@@ -555,7 +555,10 @@ class DiffusionFormatter:
             ValueError: If frames are empty, inconsistent, or use an unsupported layout.
         """
         if isinstance(video, torch.Tensor):
-            video = video.detach().float().cpu().numpy()
+            video = video.detach().cpu()
+            if video.dtype != torch.uint8:
+                video = video.float()
+            video = video.numpy()
 
         if isinstance(video, np.ndarray):
             if video.ndim == 3:
@@ -596,7 +599,10 @@ class DiffusionFormatter:
         normalized = []
         for frame in frames:
             if isinstance(frame, torch.Tensor):
-                frame = frame.detach().float().cpu().numpy()
+                frame = frame.detach().cpu()
+                if frame.dtype != torch.uint8:
+                    frame = frame.float()
+                frame = frame.numpy()
             if isinstance(frame, np.ndarray) and frame.ndim == 3:
                 if frame.shape[-1] in (1, 3, 4):
                     pass
