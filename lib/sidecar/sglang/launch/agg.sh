@@ -27,6 +27,11 @@ MODEL="${MODEL:-Qwen/Qwen3-0.6B}"
 EXTRA_ARGS=()
 while [[ $# -gt 0 ]]; do
     case $1 in
+        --model=*|--model-path=*)
+            MODEL="${1#*=}"
+            : "${MODEL:?Missing model name}"
+            shift
+            ;;
         --model|--model-path)
             if [[ $# -lt 2 || "$2" == -* ]]; then
                 echo "Missing value for $1"
@@ -62,6 +67,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 resolve_sidecar sglang SIDECAR_CMD
+sidecar_qwen3_parsers "$MODEL" sglang PARSER_ARGS "${EXTRA_ARGS[@]}"
 
 trap dynamo_exit_trap EXIT
 
@@ -92,6 +98,7 @@ CUDA_VISIBLE_DEVICES="$CUDA_VISIBLE_DEVICES" \
     --host "$SGLANG_HOST" \
     --port "$SGLANG_HTTP_PORT" \
     --grpc-port "$SGLANG_GRPC_PORT" \
+    "${PARSER_ARGS[@]}" \
     --incremental-streaming-output \
     --context-length "$MAX_MODEL_LEN" \
     --max-running-requests "$MAX_CONCURRENT_SEQS" \

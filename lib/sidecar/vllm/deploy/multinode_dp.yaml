@@ -47,6 +47,10 @@ spec:
             args:
             - --grpc-endpoint
             - 127.0.0.1:30001
+            - --dyn-reasoning-parser
+            - qwen3
+            - --dyn-tool-call-parser
+            - hermes
             restartPolicy: Always
           containers:
           - name: main
@@ -90,6 +94,8 @@ spec:
             - 0.0.0.0
             - --grpc-port
             - '30001'
+            - --reasoning-parser
+            - qwen3
             - --data-parallel-hybrid-lb
             - --data-parallel-size
             - '4'
@@ -118,6 +124,10 @@ spec:
             args:
             - --grpc-endpoint
             - 127.0.0.1:30001
+            - --dyn-reasoning-parser
+            - qwen3
+            - --dyn-tool-call-parser
+            - hermes
             restartPolicy: Always
           containers:
           - name: main
@@ -162,6 +172,8 @@ spec:
             - 0.0.0.0
             - --grpc-port
             - '30001'
+            - --reasoning-parser
+            - qwen3
             - --data-parallel-hybrid-lb
             - --data-parallel-size
             - '4'

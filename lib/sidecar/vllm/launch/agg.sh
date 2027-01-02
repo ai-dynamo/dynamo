@@ -40,8 +40,8 @@ while [[ $# -gt 0 ]]; do
             echo "  MAX_MODEL_LEN           Maximum model length (default: 4096)"
             echo "  MAX_CONCURRENT_SEQS     Maximum concurrent sequences (default: 2)"
             echo "  DEFAULT_KV_CACHE_BYTES  KV cache cap when not profiling (default: 1119388000)"
-            echo "  VLLM_REASONING_PARSER   vLLM reasoning parser (default: none); pair with DYN_REASONING_PARSER"
-            echo "  DYN_REASONING_PARSER    Dynamo frontend reasoning parser (default: unset)"
+            echo "  VLLM_REASONING_PARSER   vLLM reasoning parser (default: qwen3 for Qwen3-0.6B)"
+            echo "  DYN_REASONING_PARSER    Dynamo reasoning parser (default: qwen3 for Qwen3-0.6B)"
             echo "  DYNAMO_SIDECAR_BIN      Require this absolute native binary path (no fallback)"
             exit 0
             ;;
@@ -53,6 +53,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 resolve_sidecar vllm SIDECAR_CMD
+sidecar_qwen3_parsers "$MODEL" vllm PARSER_ARGS
 
 trap dynamo_exit_trap EXIT
 
@@ -87,7 +88,7 @@ vllm-rs serve "$MODEL" \
     --grpc-port "$VLLM_GRPC_PORT" \
     --data-parallel-size "${VLLM_DATA_PARALLEL_SIZE:-1}" \
     --max-model-len "$MAX_MODEL_LEN" \
-    --reasoning-parser "${VLLM_REASONING_PARSER:-none}" \
+    "${PARSER_ARGS[@]}" \
     -- \
     --enforce-eager \
     --max-num-seqs "$MAX_CONCURRENT_SEQS" \
