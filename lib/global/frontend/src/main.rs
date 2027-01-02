@@ -236,18 +236,22 @@ async fn run() -> Result<()> {
             dynamo_global_discovery_client::GlobalDiscoveryClient::new(url, Duration::from_secs(5))
         })
         .transpose()?;
-    let pools = if let Some(client) = &discovery {
-        discover_pools(
+    let in_flight = Arc::new(InFlightTracker::new());
+    let signals = Arc::new(PoolSignals::new(in_flight.clone()));
+    // Discovered pools take their models from their Relays' views; static
+    // pools name theirs.
+    let relay_catalog = if let Some(client) = &discovery {
+        let discovered = discover_pools(
             client.clone(),
             Duration::from_secs(5),
             shutdown.child_token(),
-        )
-    } else {
-        pools
-    };
-    let in_flight = Arc::new(InFlightTracker::new());
-    let signals = Arc::new(PoolSignals::new(in_flight.clone()));
-    let relay_catalog = if args.relay_view_port.is_some() {
+        );
+        Some(Arc::new(RelayGatedPoolCatalog::for_discovery(
+            discovered,
+            shutdown.child_token(),
+            Some(signals.clone()),
+        )))
+    } else if args.relay_view_port.is_some() {
         Some(Arc::new(RelayGatedPoolCatalog::with_signals(
             pools.clone(),
             shutdown.child_token(),
@@ -288,6 +292,7 @@ async fn run() -> Result<()> {
         .build()
         .context("build the pool HTTP client")?;
     let mut metrics = Metrics::new(args.region.clone(), in_flight.clone());
+    let relay_metrics = metrics.relay_views();
     let failover = Failover {
         max: args.max_failovers,
         overload: reqwest::StatusCode::from_u16(args.overload_status_code)
@@ -382,7 +387,8 @@ async fn run() -> Result<()> {
             Ok::<(), anyhow::Error>(())
         };
         let relay = async {
-            let result = serve_relay_views(relay_listener, catalog, shutdown.clone()).await;
+            let result =
+                serve_relay_views(relay_listener, catalog, relay_metrics, shutdown.clone()).await;
             shutdown.cancel();
             result.context("serve Relay views")
         };
