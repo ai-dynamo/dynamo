@@ -318,7 +318,7 @@ impl DistributedRuntime {
                             tracing::error!(%err, "Could not connect to etcd. Pass `--discovery-backend ..` to use a different backend or start etcd."))?;
                         kv::Manager::etcd(etcd_client)
                     }
-                    kv::Selector::File(root) => kv::Manager::file(runtime.primary_token(), root),
+                    kv::Selector::File(root) => kv::Manager::file_for_runtime(runtime_clone, root),
                     kv::Selector::Memory => kv::Manager::memory(),
                 };
                 use crate::discovery::KVStoreDiscovery;

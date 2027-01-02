@@ -9,8 +9,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 use std::{collections::HashMap, pin::Pin};
 
 use anyhow::Context as _;
@@ -45,19 +44,41 @@ pub struct FileStore {
     /// Directories we may have created files in, for shutdown cleanup and keep-alive.
     /// Arc so that we only ever have one map here after clone.
     active_dirs: Arc<Mutex<HashMap<PathBuf, Directory>>>,
+    /// Called when another process expired one of our keys. Must shut this process down.
+    on_key_lost: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl FileStore {
+    /// A lost key cancels `cancel_token`.
     pub(super) fn new<P: Into<PathBuf>>(cancel_token: CancellationToken, root_dir: P) -> Self {
-        let fs = FileStore {
+        let token = cancel_token.clone();
+        Self::with_on_key_lost(cancel_token, root_dir, move || token.cancel())
+    }
+
+    pub(super) fn with_on_key_lost<P: Into<PathBuf>>(
+        cancel_token: CancellationToken,
+        root_dir: P,
+        on_key_lost: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let fs = Self::without_expiry_thread(cancel_token, root_dir, on_key_lost);
+        let c = fs.clone();
+        thread::spawn(move || c.expiry_thread());
+        fs
+    }
+
+    /// The caller has to run the keep-alive passes.
+    fn without_expiry_thread<P: Into<PathBuf>>(
+        cancel_token: CancellationToken,
+        root_dir: P,
+        on_key_lost: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        FileStore {
             cancel_token,
             root: root_dir.into(),
             connection_id: rand::random::<u64>(),
             active_dirs: Arc::new(Mutex::new(HashMap::new())),
-        };
-        let c = fs.clone();
-        thread::spawn(move || c.expiry_thread());
-        fs
+            on_key_lost: Arc::new(on_key_lost),
+        }
     }
 
     /// Keep our files alive and delete expired keys.
@@ -66,6 +87,7 @@ impl FileStore {
     /// often exit before we detect cancellation. That's fine.
     /// We run this in a real thread so it doesn't get delayed by tokio runtime under heavy load.
     fn expiry_thread(&self) {
+        let mut stall = StallGuard::new();
         loop {
             let ttl = self.shortest_ttl();
             let keep_alive_interval = cmp::max(ttl / 3, MIN_KEEP_ALIVE);
@@ -81,11 +103,24 @@ impl FileStore {
                 break;
             }
 
-            self.keep_alive();
-            if let Err(err) = self.delete_expired_files() {
-                tracing::error!(error = %err, "FileStore delete_expired_files");
+            if !self.run_pass(&mut stall, keep_alive_interval, ttl) {
+                break;
             }
         }
+    }
+
+    /// Touch our files, then expire other processes' files unless we just stalled.
+    /// Returns false once this store must stop.
+    fn run_pass(&self, stall: &mut StallGuard, interval: Duration, ttl: Duration) -> bool {
+        if !self.keep_alive() {
+            return false;
+        }
+        if stall.may_expire(interval, ttl)
+            && let Err(err) = self.delete_expired_files()
+        {
+            tracing::error!(error = %err, "FileStore delete_expired_files");
+        }
+        true
     }
 
     /// The shortest TTL of any directory we are using.
@@ -99,11 +134,18 @@ impl FileStore {
         ttl
     }
 
-    fn keep_alive(&self) {
+    /// Returns false, after starting the shutdown, if another process expired one of our keys.
+    /// Peers have already dropped this worker, so it must not keep running unregistered.
+    fn keep_alive(&self) -> bool {
         let active_dirs = self.active_dirs.lock().clone();
         for (_, dir) in active_dirs {
-            dir.keep_alive();
+            if let Some(path) = dir.keep_alive() {
+                tracing::error!(path = %path.display(), "FileStore key was expired by another process; shutting down");
+                (self.on_key_lost)();
+                return false;
+            }
         }
+        true
     }
 
     fn delete_expired_files(&self) -> anyhow::Result<()> {
@@ -240,12 +282,22 @@ impl Directory {
         }
     }
 
-    /// touch the files we own so they don't get deleted by a different FileStore
-    fn keep_alive(&self) {
+    /// Touch the files we own so they don't get deleted by a different FileStore.
+    /// Returns the first owned file that is gone.
+    fn keep_alive(&self) -> Option<PathBuf> {
         let owned_files = self.owned_files.lock().clone();
         for path in owned_files {
             let file = match OpenOptions::new().write(true).open(&path) {
                 Ok(f) => f,
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    // We disown a file before removing it and own it only once it exists. So a
+                    // file that is owned and missing under this lock was removed by someone else.
+                    let owned_files = self.owned_files.lock();
+                    if owned_files.contains(&path) && matches!(path.try_exists(), Ok(false)) {
+                        return Some(path);
+                    }
+                    continue;
+                }
                 Err(err) => {
                     tracing::error!(path = %path.display(), error = %err, "FileStore::keep_alive failed opening owned file");
                     continue;
@@ -257,6 +309,7 @@ impl Directory {
             }
             tracing::trace!("FileStore keep_alive set {}", path.display());
         }
+        None
     }
 
     /// Remove any files not touched for longer than TTL.
@@ -666,6 +719,63 @@ impl Bucket for Directory {
     }
 }
 
+/// Holds back expiry after a stall. Peers may have stalled with us (suspended host, paused
+/// containers), so they get one TTL to touch their files first.
+struct StallGuard {
+    last_wall: SystemTime,
+    last_boot: Duration,
+    expire_from: Instant,
+}
+
+impl StallGuard {
+    fn new() -> Self {
+        Self {
+            last_wall: SystemTime::now(),
+            last_boot: time_since_boot(),
+            expire_from: Instant::now(),
+        }
+    }
+
+    /// Call once per keep-alive pass.
+    fn may_expire(&mut self, interval: Duration, ttl: Duration) -> bool {
+        let (wall, boot) = (SystemTime::now(), time_since_boot());
+        // Time since boot sees a stall even if the wall clock was set back. The wall clock sees
+        // a step forward, which makes every file look old.
+        let gap = wall
+            .duration_since(self.last_wall)
+            .unwrap_or_default()
+            .max(boot.saturating_sub(self.last_boot));
+        (self.last_wall, self.last_boot) = (wall, boot);
+        if gap > interval * 2 {
+            tracing::warn!(
+                ?gap,
+                ?ttl,
+                "FileStore stalled; not expiring keys for one TTL"
+            );
+            self.expire_from = Instant::now() + ttl;
+        }
+        Instant::now() >= self.expire_from
+    }
+}
+
+/// Monotonic time that includes system suspend, which `Instant` leaves out.
+fn time_since_boot() -> Duration {
+    #[cfg(target_os = "linux")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    // Counts suspend on macOS, unlike on Linux.
+    #[cfg(not(target_os = "linux"))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a valid, writable timespec.
+    let rc = unsafe { libc::clock_gettime(CLOCK, &mut now) };
+    debug_assert_eq!(rc, 0);
+    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
+}
+
 fn write_temp_file_at(temp_path: &Path, value: &[u8]) -> Result<bool, StoreError> {
     let mut file = match OpenOptions::new()
         .write(true)
@@ -796,6 +906,132 @@ mod tests {
         ));
 
         cancel_token.cancel();
+    }
+
+    /// A pass interval so long that a slow test machine does not count as a stall.
+    const NEVER_STALLED: Duration = Duration::from_secs(3600);
+
+    /// A store whose passes run only when the test calls them.
+    fn manual_store(cancel_token: &CancellationToken, root: &std::path::Path) -> FileStore {
+        let token = cancel_token.clone();
+        FileStore::without_expiry_thread(cancel_token.clone(), root, move || token.cancel())
+    }
+
+    /// https://github.com/ai-dynamo/dynamo/issues/18196: a peer removed our key while we were
+    /// stalled. The next keep-alive must stop the runtime, not only log an error.
+    #[tokio::test]
+    async fn keep_alive_shuts_down_when_a_peer_expired_our_key() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let owner_cancel = CancellationToken::new();
+        let peer_cancel = CancellationToken::new();
+        let owner = manual_store(&owner_cancel, temp_dir.path());
+        let peer = manual_store(&peer_cancel, temp_dir.path());
+        let owned = owner.get_or_create_bucket("v1/tests", None).await.unwrap();
+        peer.get_or_create_bucket("v1/tests", None).await.unwrap();
+        let key = Key::new("worker".to_string());
+        owned.insert(&key, "value".into(), 0).await.unwrap();
+
+        // Same state as an owner that missed every keep-alive for two TTLs.
+        let path = owned.p.join(key.url_safe().as_ref());
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - 2 * super::DEFAULT_TTL)
+            .unwrap();
+        peer.delete_expired_files().unwrap();
+        assert!(!path.exists());
+
+        assert!(!owner.keep_alive());
+        assert!(owner_cancel.is_cancelled());
+        assert!(!peer_cancel.is_cancelled());
+        peer_cancel.cancel();
+    }
+
+    /// Our own `delete` can remove a file between the keep-alive snapshot and the open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unregistering_during_keep_alive_is_not_a_lost_key() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cancel_token = CancellationToken::new();
+        let store = manual_store(&cancel_token, temp_dir.path());
+        let bucket = store.get_or_create_bucket("v1/tests", None).await.unwrap();
+
+        let done = CancellationToken::new();
+        let stop = done.clone();
+        let keep_alive = std::thread::spawn(move || {
+            while !stop.is_cancelled() {
+                assert!(store.keep_alive());
+            }
+        });
+        // Many keys, so that deletes land inside a keep-alive pass over its snapshot.
+        let keys: Vec<Key> = (0..200).map(|i| Key::new(format!("worker-{i}"))).collect();
+        for _ in 0..5 {
+            for key in &keys {
+                bucket.insert(key, "value".into(), 0).await.unwrap();
+            }
+            for key in &keys {
+                bucket.delete(key).await.unwrap();
+                // Registering again at once must not look like a lost key either.
+                bucket.insert(key, "value".into(), 0).await.unwrap();
+            }
+            for key in &keys {
+                bucket.delete(key).await.unwrap();
+            }
+        }
+        done.cancel();
+        keep_alive.join().unwrap();
+        assert!(!cancel_token.is_cancelled());
+        cancel_token.cancel();
+    }
+
+    /// Whoever resumes first must not expire peers that stalled at the same time.
+    #[tokio::test]
+    async fn stalled_store_gives_peers_one_ttl_before_expiring() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let cancel_token = CancellationToken::new();
+        let first = manual_store(&cancel_token, temp_dir.path());
+        let peer = manual_store(&cancel_token, temp_dir.path());
+        first.get_or_create_bucket("v1/tests", None).await.unwrap();
+        let bucket = peer.get_or_create_bucket("v1/tests", None).await.unwrap();
+        let key = Key::new("peer".to_string());
+        bucket.insert(&key, "value".into(), 0).await.unwrap();
+
+        let ttl = super::DEFAULT_TTL;
+        let path = bucket.p.join(key.url_safe().as_ref());
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - 2 * ttl)
+            .unwrap();
+
+        let mut stall = super::StallGuard::new();
+        stall.last_wall -= 2 * ttl;
+        assert!(first.run_pass(&mut stall, ttl / 3, ttl));
+        assert!(path.exists(), "expired a peer right after a stall");
+
+        // The TTL is over and the peer still has not touched its file.
+        stall.expire_from = std::time::Instant::now();
+        assert!(first.run_pass(&mut stall, NEVER_STALLED, ttl));
+        assert!(!path.exists(), "a dead peer was never expired");
+        cancel_token.cancel();
+    }
+
+    #[test]
+    fn stall_is_seen_by_either_clock() {
+        let (interval, ttl) = (Duration::from_secs(3), super::DEFAULT_TTL);
+        assert!(super::StallGuard::new().may_expire(NEVER_STALLED, ttl));
+
+        // Stalled for 20s while the wall clock was set back an hour.
+        let mut stall = super::StallGuard::new();
+        stall.last_wall += Duration::from_secs(3600);
+        stall.last_boot = stall.last_boot.saturating_sub(Duration::from_secs(20));
+        assert!(!stall.may_expire(interval, ttl));
+
+        // The wall clock jumped forward.
+        let mut stall = super::StallGuard::new();
+        stall.last_wall -= Duration::from_secs(20);
+        assert!(!stall.may_expire(interval, ttl));
     }
 
     #[tokio::test]

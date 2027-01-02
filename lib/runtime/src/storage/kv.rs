@@ -279,6 +279,16 @@ impl Manager {
         Self::new(KeyValueStoreEnum::File(FileStore::new(cancel_token, root)))
     }
 
+    /// Like [`Self::file`], but a lost key starts the phased [`crate::Runtime::shutdown`], as a lost
+    /// etcd lease does.
+    pub fn file_for_runtime<P: Into<PathBuf>>(runtime: crate::Runtime, root: P) -> Self {
+        Self::new(KeyValueStoreEnum::File(FileStore::with_on_key_lost(
+            runtime.primary_token(),
+            root,
+            move || runtime.shutdown(),
+        )))
+    }
+
     fn new(s: KeyValueStoreEnum) -> Manager {
         Manager(Arc::new(s))
     }
