@@ -556,6 +556,7 @@ func TestDGDCheckpointsReconciler_SnapshotJobAppliesDGDDefaults(t *testing.T) {
 	job := reconcileAutomaticSnapshotJobForTest(t, reconciler, dgd, component)
 
 	t.Log("Verify graph defaults reach the SnapshotJob")
+	assert.Empty(t, job.Spec.PodSnapshotTemplate.Containers, "combined workers use their existing file-based capture and restore protocol")
 	main := findContainer(job.Spec.PodTemplate.Spec.Containers, commonconsts.MainContainerName)
 	require.NotNil(t, main)
 	assert.Contains(t, main.Env, corev1.EnvVar{Name: "HF_HOME", Value: "/models/huggingface"})
@@ -579,6 +580,140 @@ func TestDGDCheckpointsReconciler_SnapshotJobAppliesDGDDefaults(t *testing.T) {
 		Name:      commonconsts.KubeValueNameSharedMemory,
 		MountPath: commonconsts.DefaultSharedMemoryMountPath,
 	})
+}
+
+func TestDGDCheckpointsReconciler_SnapshotJobForNativeVLLMSidecar(t *testing.T) {
+	reconciler := &DynamoGraphDeploymentReconciler{
+		Client:        fake.NewClientBuilder().WithScheme(newDynamoGraphDeploymentControllerTestScheme(t)).Build(),
+		Config:        &configv1alpha1.OperatorConfiguration{},
+		RuntimeConfig: &controller_common.RuntimeConfig{Gate: features.Gates{Checkpoint: true}},
+	}
+	dgd := &v1beta1.DynamoGraphDeployment{
+		Name: "test-dgd", Namespace: "default", UID: "dgd-uid",
+		Spec: v1beta1.DynamoGraphDeploymentSpec{BackendFramework: "vllm"},
+	}
+	servingProbe := &corev1.Probe{GRPC: &corev1.GRPCAction{Port: 30001, Service: new("readiness")}}
+	dgd.Spec.Components = []v1beta1.DynamoComponentDeploymentSharedSpec{{
+		ComponentName: "worker", ComponentType: v1beta1.ComponentTypeWorker,
+		Experimental: &v1beta1.ExperimentalSpec{Checkpoint: &v1beta1.ComponentCheckpointConfig{Enabled: true}},
+		PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			InitContainers: []corev1.Container{
+				{Name: "model-cache", Image: "model-cache:test"},
+				{Name: "runtime", Image: "dynamo-sidecar:1.7.0", Command: []string{"dynamo-vllm-sidecar"}, RestartPolicy: new(corev1.ContainerRestartPolicyAlways)},
+			},
+			Containers: []corev1.Container{{
+				Name: "main", Image: "vllm/vllm-openai:v0.34.0", Command: []string{"vllm", "serve", "Qwen/Qwen3-0.6B"},
+				Args:         []string{"--host", "0.0.0.0", "--port", "8100", "--grpc-port", "30001"},
+				Env:          []corev1.EnvVar{{Name: "VLLM_USE_RUST_FRONTEND", Value: "1"}},
+				Ports:        []corev1.ContainerPort{{Name: "http", ContainerPort: 8100}},
+				StartupProbe: servingProbe, ReadinessProbe: servingProbe, LivenessProbe: servingProbe,
+			}},
+		}},
+	}}
+	component := &dgd.Spec.Components[0]
+	serving := component.DeepCopy()
+	r := newTestDGDCheckpointsReconciler(reconciler)
+	t.Run("stored DGD cannot select an explicit snapshot", func(t *testing.T) {
+		stored := dgd.DeepCopy()
+		stored.Spec.Components[0].Experimental.Checkpoint.CheckpointRef = new("existing")
+		_, err := r.Reconcile(t.Context(), stored)
+		require.ErrorContains(t, err, "requires a DGD-managed automatic checkpoint")
+	})
+	t.Run("stored DGD must use a supported backend", func(t *testing.T) {
+		_, err := r.buildCheckpointJobPodTemplate(dgd, component, "worker", dynamo.BackendFrameworkSGLang)
+		require.ErrorContains(t, err, "single-node vLLM worker")
+	})
+	t.Run("sleep mode alias is preserved once", func(t *testing.T) {
+		source := component.DeepCopy()
+		engine := dynamo.GetMainContainer(source)
+		engine.Args = append(engine.Args, "--enable_sleep_mode")
+		template, err := r.buildCheckpointJobPodTemplate(dgd, source, "worker", dynamo.BackendFrameworkVLLM)
+		require.NoError(t, err)
+		assert.Equal(t, append(engine.Args, "--checkpoint-prepare-on-startup"), template.Spec.Containers[0].Args)
+	})
+	for _, tc := range []struct {
+		name     string
+		override corev1.Container
+		wantErr  string
+	}{
+		{"HTTP port", corev1.Container{Name: "main", Ports: []corev1.ContainerPort{{Name: "http", ContainerPort: 8200}}}, "preserve the serving HTTP port"},
+		{"gRPC port", corev1.Container{Name: "main", Args: []string{"--host", "0.0.0.0", "--port", "8100", "--grpc-port", "30002"}}, "preserve the serving image, command and args"},
+		{"image", corev1.Container{Name: "main", Image: "other:latest"}, "preserve the serving image, command and args"},
+	} {
+		t.Run("job override must preserve the engine "+tc.name, func(t *testing.T) {
+			source := component.DeepCopy()
+			source.Experimental.Checkpoint.Job = &v1beta1.ComponentCheckpointJobConfig{
+				PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{tc.override}}},
+			}
+			_, err := r.buildCheckpointJobPodTemplate(dgd, source, "worker", dynamo.BackendFrameworkVLLM)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+	job := reconcileAutomaticSnapshotJobForTest(t, reconciler, dgd, component)
+	require.Equal(t, serving, component, "capture changes must leave the serving worker intact")
+
+	source := job.Spec.PodTemplate.Spec
+	require.Nil(t, findContainer(source.InitContainers, "runtime"))
+	require.NotNil(t, findContainer(source.InitContainers, "model-cache"))
+	require.Len(t, source.Containers, 1)
+	main := source.Containers[0]
+	assert.Equal(t, "main", main.Name)
+	assert.Equal(t, serving.PodTemplate.Spec.Containers[0].Command, main.Command)
+	assert.Subset(t, main.Args, serving.PodTemplate.Spec.Containers[0].Args)
+	assert.Contains(t, main.Args, "--enable-sleep-mode")
+	assert.Contains(t, main.Args, "--checkpoint-prepare-on-startup")
+	assert.Nil(t, main.StartupProbe)
+	assert.Nil(t, main.ReadinessProbe)
+	assert.Nil(t, main.LivenessProbe)
+
+	snapshot := job.Spec.PodSnapshotTemplate
+	assert.Equal(t, []string{"main"}, snapshot.TargetContainers)
+	require.Len(t, snapshot.Containers, 1)
+	hooks := snapshot.Containers[0]
+	assert.Equal(t, "main", hooks.Name)
+	require.NotNil(t, hooks.CheckpointReadinessProbe)
+	require.NotNil(t, hooks.CheckpointReadinessProbe.HTTPGet)
+	assert.Equal(t, "/checkpoint/status", hooks.CheckpointReadinessProbe.HTTPGet.Path)
+	assert.Equal(t, "http", hooks.CheckpointReadinessProbe.HTTPGet.Port.StrVal)
+	require.NotNil(t, hooks.Lifecycle)
+	require.NotNil(t, hooks.Lifecycle.PostRestore)
+	require.NotNil(t, hooks.Lifecycle.PostRestore.HTTPPost)
+	assert.Equal(t, "/checkpoint/restore", hooks.Lifecycle.PostRestore.HTTPPost.Path)
+	assert.Equal(t, "http", hooks.Lifecycle.PostRestore.HTTPPost.Port.StrVal)
+
+	t.Log("Publish the checkpoint and render the serving Pod through the generated child DCD")
+	ctx := t.Context()
+	hash := snapshot.Metadata.Annotations[commonconsts.SnapshotCompatibilityHashAnnotation]
+	ready := dgdTestPodSnapshot(job.Name, hash, true)
+	ready.Annotations = snapshot.Metadata.Annotations
+	require.NoError(t, reconciler.Create(ctx, ready))
+	job.UID = "snapshot-job-uid"
+	job.Status.PodSnapshotName, job.Status.PodSnapshotUID = ready.Name, ready.UID
+	job.Status.Conditions = []metav1.Condition{{Type: snapshotv1alpha1.SnapshotJobConditionCompleted, Status: metav1.ConditionTrue}}
+	info, err := newTestDGDCheckpointsReconciler(reconciler).resolveAutomaticSnapshotJob(
+		ctx, job, dynamo.ToAlphaCheckpointConfig(component.Experimental.Checkpoint), hash, v1alpha1.CheckpointStartupPolicyWaitForCheckpoint,
+	)
+	require.NoError(t, err)
+	require.True(t, info.Ready)
+	children, err := dynamo.GenerateDynamoComponentsDeployments(dgd, nil, nil, dynamo.RollingUpdateContext{})
+	require.NoError(t, err)
+	child := children["worker"]
+	require.NotNil(t, child)
+	child.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(dgd, v1beta1.DynamoGraphDeploymentGVK)}
+	require.NoError(t, applyCheckpointStartupPolicy(&child.Spec.DynamoComponentDeploymentSharedSpec, info))
+	assert.Equal(t, "vllm", child.Spec.BackendFramework)
+	renderer := (&DynamoComponentDeploymentReconciler{
+		Client: reconciler.Client, Config: reconciler.Config, RuntimeConfig: reconciler.RuntimeConfig,
+	}).workloadRenderer()
+	pod, err := renderer.generatePodTemplateSpec(ctx, child, dynamo.RoleMain, noContainerGPUs())
+	require.NoError(t, err)
+	assert.Equal(t, commonconsts.RestoreCandidateSourceSnapshotJob, pod.Annotations[commonconsts.RestoreCandidateSourceKindAnnotation])
+	assert.Equal(t, string(job.UID), pod.Annotations[commonconsts.SnapshotJobCandidateUIDAnnotation])
+	assert.NotNil(t, findContainer(pod.Spec.InitContainers, "runtime"))
+	engine := findContainer(pod.Spec.Containers, "main")
+	require.NotNil(t, engine)
+	assert.Equal(t, serving.PodTemplate.Spec.Containers[0].Args, engine.Args)
+	assert.Equal(t, servingProbe, engine.ReadinessProbe)
 }
 
 func TestDGDCheckpointsReconciler_CompatibilityHashChangeRecaptures(t *testing.T) {

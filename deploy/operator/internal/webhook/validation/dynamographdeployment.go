@@ -552,7 +552,6 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 		componentFramework := opts.componentFrameworks[component.ComponentName]
 		allErrs = append(allErrs, validateElasticEPRequiresCommand(componentFramework, component, componentPath)...)
 		allErrs = append(allErrs, dynamo.ValidateSnapshotFailover(component, componentPath, componentFramework)...)
-
 		// Allow existing LPX components to survive disablement without accepting new or changed specs.
 		allErrs = append(allErrs, lpxComponentGateErrors(
 			v.ctx, component, opts.oldComponents[component.ComponentName], componentPath, v.runtimeVersionSource,
@@ -560,9 +559,12 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 
 		// Shared semantics stay on converted values; only diagnostics use the source collection.
 		sourcePath := componentPath
+		checkpointPath := componentPath.Child("experimental", "checkpoint")
 		if v.runtimeVersionSource == runtimeVersionSourceV1Alpha1 {
 			sourcePath = fldPath.Child("services").Key(component.ComponentName)
+			checkpointPath = sourcePath.Child("checkpoint")
 		}
+		allErrs = append(allErrs, dynamo.ValidateDGDSidecarCheckpointRef(component, checkpointPath)...)
 		allErrs = append(allErrs, v.validateDynamoComponentDeploymentSharedSpec(
 			component,
 			componentPath,

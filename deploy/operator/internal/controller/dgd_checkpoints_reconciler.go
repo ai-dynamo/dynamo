@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	podcontract "github.com/ai-dynamo/snapshot/api/podcontract"
@@ -35,6 +36,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -110,6 +113,10 @@ func (r *dgdCheckpointsReconciler) Reconcile(
 		}
 		if !r.runtimeConfig.Gate.Enabled(features.Checkpoint) {
 			return dgdCheckpointsResult{}, fmt.Errorf("component %s: checkpoint functionality is disabled in the operator configuration", componentName)
+		}
+
+		if errs := dynamo.ValidateDGDSidecarCheckpointRef(component, field.NewPath("spec", "components").Index(i).Child("experimental", "checkpoint")); len(errs) > 0 {
+			return dgdCheckpointsResult{}, errs.ToAggregate()
 		}
 
 		logger.Info("Reconciling checkpoint for component", "component", componentName)
@@ -410,6 +417,9 @@ func (r *dgdCheckpointsReconciler) reconcileAutomaticSnapshotJob(
 		deletionPolicy,
 		gmsMode,
 	)
+	if dynamo.GetComponentDynamoSidecar(component) != nil {
+		desired.Spec.PodSnapshotTemplate.Containers = []snapshotv1alpha1.ContainerSnapshotConfig{vllmCheckpointHooks()}
+	}
 	snapshotJob, err := r.syncAutomaticSnapshotJob(
 		ctx,
 		dynamoDeployment,
@@ -493,6 +503,22 @@ func buildAutomaticSnapshotJob(
 					Annotations: snapshotAnnotations,
 				},
 				TargetContainers: []string{targetContainerName},
+			},
+		},
+	}
+}
+
+func vllmCheckpointHooks() snapshotv1alpha1.ContainerSnapshotConfig {
+	port := intstr.FromString(consts.DynamoContainerPortName)
+	return snapshotv1alpha1.ContainerSnapshotConfig{
+		Name: consts.MainContainerName,
+		CheckpointReadinessProbe: &snapshotv1alpha1.CheckpointReadinessProbe{
+			HTTPGet: &snapshotv1alpha1.HTTPGetAction{Port: port, Path: "/checkpoint/status"},
+		},
+		Lifecycle: &snapshotv1alpha1.SnapshotLifecycle{
+			PostRestore: &snapshotv1alpha1.PostRestoreAction{
+				HTTPPost:       &snapshotv1alpha1.HTTPPostAction{Port: port, Path: "/checkpoint/restore"},
+				TimeoutSeconds: 30,
 			},
 		},
 	}
@@ -985,6 +1011,11 @@ func (r *dgdCheckpointsReconciler) buildCheckpointJobPodTemplate(
 		targetContainerName = checkpointConfig.TargetContainerName
 	}
 
+	// Validate the original component before removing experimental settings for capture.
+	if errs := dynamo.ValidateSidecarForRender(component, backendFramework, field.NewPath("spec")); len(errs) > 0 {
+		return corev1.PodTemplateSpec{}, errs.ToAggregate()
+	}
+
 	// Checkpoint jobs preserve the legacy leader/common template semantics. They
 	// materialize one engine process, not a separate multinode worker role.
 	componentForJob := component.DeepCopy()
@@ -1166,6 +1197,20 @@ func (r *dgdCheckpointsReconciler) buildCheckpointJobPodTemplate(
 				}
 			}
 		}
+	}
+
+	if dynamo.GetComponentDynamoSidecar(component) != nil {
+		engine, err := findPodTemplateContainer(&podTemplate, consts.MainContainerName)
+		if err != nil {
+			return corev1.PodTemplateSpec{}, err
+		}
+		if err := dynamo.PrepareVLLMSidecarCapture(engine, dynamo.GetMainContainer(component)); err != nil {
+			return corev1.PodTemplateSpec{}, err
+		}
+		// The capture Pod must never register a worker in discovery.
+		podTemplate.Spec.InitContainers = slices.DeleteFunc(podTemplate.Spec.InitContainers, func(c corev1.Container) bool {
+			return c.Name == consts.RuntimeContainerName
+		})
 	}
 
 	// Snapshot preloads cuInterpose by prefixing the target command with its
