@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Ubuntu packages every runtime image upgrades with `apt-get install --only-upgrade`;
+# image-specific ones stay inline in each Dockerfile. One package per line; `#` starts a comment.
+apt
+apt-utils
+dirmngr
+gnupg
+gnupg-utils
+gnupg2
+gpg
+gpg-agent
+gpgconf
+gpgsm
+gpgv
+keyboxd
+libapt-pkg6.0t64
+libglib2.0-0t64
+libgnutls30t64
+libperl5.38t64
+libssl3t64
+openssh-client
+openssh-server
+openssh-sftp-server
+openssl
+perl
+perl-base
+perl-modules-5.38
+zlib1g
+zlib1g-dev

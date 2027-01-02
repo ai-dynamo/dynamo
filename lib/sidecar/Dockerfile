@@ -177,45 +177,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # no new packages are added; versions are left unpinned so a cache-busted
 # rebuild picks up the newest patch level (BuildKit reuses this layer otherwise).
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=bind,source=./container/deps/os-upgrade-packages.txt,target=/tmp/os-upgrade-packages.txt,readonly \
     apt-get update -y \
     && apt-get install -y --no-install-recommends --only-upgrade \
-        apt \
-        apt-utils \
+        $(sed -e 's/#.*//' /tmp/os-upgrade-packages.txt) \
         dbus \
         dbus-bin \
         dbus-daemon \
         dbus-session-bus-common \
         dbus-system-bus-common \
-        dirmngr \
-        gnupg \
-        gnupg-utils \
-        gnupg2 \
-        gpg \
-        gpg-agent \
-        gpgconf \
-        gpgsm \
-        gpgv \
-        keyboxd \
-        libapt-pkg6.0t64 \
         libc-bin \
         libc-dev-bin \
         libc6 \
         libc6-dev \
         libdbus-1-3 \
-        libglib2.0-0t64 \
-        libgnutls30t64 \
-        libperl5.38t64 \
-        libssl3t64 \
         locales \
-        openssh-client \
-        openssh-server \
-        openssh-sftp-server \
-        openssl \
-        perl \
-        perl-base \
-        perl-modules-5.38 \
-        zlib1g \
-        zlib1g-dev \
     && apt-get clean \
     && update-ca-certificates \
     && rm -rf /var/lib/apt/lists/*
