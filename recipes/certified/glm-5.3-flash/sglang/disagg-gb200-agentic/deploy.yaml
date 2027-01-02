@@ -230,6 +230,8 @@ spec:
                   value: /hf-cache
                 - name: DYN_HEALTH_CHECK_REQUEST_TIMEOUT
                   value: "300"
+                - name: DYN_TCP_MAX_MESSAGE_SIZE
+                  value: "2147483648"
                 - name: NCCL_NVLS_ENABLE
                   value: "1"
                 - name: NCCL_CUMEM_ENABLE
@@ -415,6 +417,8 @@ spec:
                   value: /hf-cache
                 - name: DYN_HEALTH_CHECK_REQUEST_TIMEOUT
                   value: "300"
+                - name: DYN_TCP_MAX_MESSAGE_SIZE
+                  value: "2147483648"
                 - name: NCCL_NVLS_ENABLE
                   value: "1"
                 - name: NCCL_CUMEM_ENABLE
