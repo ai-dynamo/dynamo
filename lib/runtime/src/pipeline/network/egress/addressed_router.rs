@@ -346,9 +346,10 @@ where
                     .observe(queue_start.elapsed().as_secs_f64());
             }
             if is_complete_final {
-                let err = DynamoError::msg(
-                    "Response received after generation ended - this should never happen",
-                );
+                let err = DynamoError::builder()
+                    .class(ErrorClass::BackendProtocol)
+                    .message("Response received after generation ended - this should never happen")
+                    .build();
                 return Some(U::from_err(err));
             }
             match payload_codec.decode::<NetworkStreamWrapper<U>>(&res_bytes) {
@@ -359,8 +360,10 @@ where
                     } else if is_complete_final {
                         None
                     } else {
-                        let err =
-                            DynamoError::msg("Empty response received - this should never happen");
+                        let err = DynamoError::builder()
+                            .class(ErrorClass::BackendProtocol)
+                            .message("Empty response received - this should never happen")
+                            .build();
                         Some(U::from_err(err))
                     }
                 }
@@ -1603,46 +1606,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn malformed_response_payload_has_backend_protocol_class() {
+    async fn invalid_response_envelopes_have_backend_protocol_class() {
+        let cases = [
+            (
+                "malformed payload",
+                vec![
+                    (Some(serde_json::json!({"unexpected": "shape"})), false),
+                    (None, true),
+                ],
+            ),
+            (
+                "empty non-terminal envelope",
+                vec![(None, false), (None, true)],
+            ),
+            (
+                "envelope after completion",
+                vec![(None, true), (Some(serde_json::json!(1)), false)],
+            ),
+        ];
         for codec in [
             RequestPlanePayloadCodec::Json,
             RequestPlanePayloadCodec::Msgpack,
         ] {
-            let (tx, rx) = tokio::sync::mpsc::channel(2);
-            let malformed = super::NetworkStreamWrapper {
-                data: Some(Annotated::from_data(
-                    serde_json::json!({"unexpected": "shape"}),
-                )),
-                complete_final: false,
-            };
-            tx.send(codec.encode(&malformed).unwrap().into())
-                .await
-                .unwrap();
-            let complete = super::NetworkStreamWrapper::<Annotated<u64>> {
-                data: None,
-                complete_final: true,
-            };
-            tx.send(codec.encode(&complete).unwrap().into())
-                .await
-                .unwrap();
-            drop(tx);
+            for (name, frames) in &cases {
+                let (tx, rx) = tokio::sync::mpsc::channel(frames.len());
+                for (data, complete_final) in frames {
+                    let frame = super::NetworkStreamWrapper {
+                        data: data.clone().map(Annotated::from_data),
+                        complete_final: *complete_final,
+                    };
+                    tx.send(codec.encode(&frame).unwrap().into()).await.unwrap();
+                }
+                drop(tx);
 
-            super::REQUEST_PLANE_INFLIGHT.inc();
-            let mut response = super::decode_response_stream::<Annotated<u64>>(
-                rx.into(),
-                Context::new(()).context(),
-                std::time::Instant::now(),
-                std::time::Instant::now(),
-                super::InflightGuard::new(),
-                codec,
-            );
-            tokio::time::timeout(Duration::from_secs(1), async {
-                let error = response.next().await.unwrap().error.unwrap();
-                assert_eq!(error.class(), super::ErrorClass::BackendProtocol);
-                assert!(response.next().await.is_none());
-            })
-            .await
-            .expect("malformed response and completion must be delivered");
+                super::REQUEST_PLANE_INFLIGHT.inc();
+                let mut response = super::decode_response_stream::<Annotated<u64>>(
+                    rx.into(),
+                    Context::new(()).context(),
+                    std::time::Instant::now(),
+                    std::time::Instant::now(),
+                    super::InflightGuard::new(),
+                    codec,
+                );
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    let error = response.next().await.unwrap().error.unwrap();
+                    assert_eq!(error.class(), super::ErrorClass::BackendProtocol, "{name}");
+                    assert!(response.next().await.is_none(), "{name}");
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{name}: stream must end"));
+            }
         }
     }
 
