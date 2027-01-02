@@ -74,7 +74,7 @@ Request migration can retry a stream that closes early without an error. See the
 
 ## TensorRT-LLM
 
-The standard generation path requires one completion per request (`n=1`). It accepts images, video, and audio when the engine reports support for them. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend. The sidecar returns output logprobs (token log probabilities). It does not return prompt logprobs.
+The standard generation path requires one completion per request (`n=1`). It accepts images, video, and audio when the engine reports support for them. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend. The sidecar returns output logprobs (token log probabilities). It does not return prompt logprobs. The sidecar rejects requests with a non-empty cache salt (cache namespace), because it does not yet map the salt to the OpenEngine `kv.cache_salt` field. Requests with no salt or an empty salt are unaffected.
 
 Compatible encoder-handoff builds support experimental image E+PD and E+P+D at TP/PP/CP=1.
 Dynamo carries encoder references and KV sessions; the engines transfer tensors through NIXL.
