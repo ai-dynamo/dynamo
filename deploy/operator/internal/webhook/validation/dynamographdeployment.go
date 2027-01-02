@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
@@ -71,6 +72,8 @@ type dynamoGraphDeploymentSpecValidationOptions struct {
 	generation              int64
 	workloadProvider        string
 	componentFrameworks     map[string]string
+	oldComponentFrameworks  map[string]string
+	sameWorkerGeneration    func() bool
 	backendFrameworkErr     error
 	grovePathway            bool
 	grovePathwayRequirement string
@@ -235,34 +238,34 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 	groveEnabled := features.MustGateFrom(v.ctx).Enabled(features.Grove)
 	grovePathway, grovePathwayRequirement := grovePathwayForDynamoGraphDeployment(groveEnabled, dgd)
 	workloadProvider := dgd.Annotations[consts.KubeAnnotationWorkloadProvider]
+
+	// The backend of an unchanged component can change through a sibling.
+	componentFrameworks, frameworkErr := servingComponentFrameworks(dgd, grovePathway)
 	var oldComponents map[string]*nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec
+	var oldComponentFrameworks map[string]string
 	if oldDGD != nil {
 		oldComponents = componentsByName(oldDGD.Spec.Components)
-	}
-	// Resolve the framework the generated DCDs carry so admission matches rendering.
-	graphBackendFramework, frameworkErr := dynamo.BackendFrameworkForGeneratedDCDs(dgd)
-	if frameworkErr != nil {
-		graphBackendFramework = dgd.Spec.BackendFramework
+		for i := range dgd.Spec.Components {
+			component := &dgd.Spec.Components[i]
+			if dynamo.GetCheckpoint(component) == nil || dynamo.GetCheckpoint(oldComponents[component.ComponentName]) == nil {
+				continue
+			}
+
+			// An inconsistent old graph has no resolved backend to grandfather.
+			oldGrovePathway, _ := grovePathwayForDynamoGraphDeployment(groveEnabled, oldDGD)
+			if frameworks, err := servingComponentFrameworks(oldDGD, oldGrovePathway); err == nil {
+				oldComponentFrameworks = frameworks
+			}
+			break
+		}
 	}
 
-	// Resolve each component against the framework its serving rendering path uses.
-	var dsSelection map[string]string
-	if workloadProvider == consts.WorkloadProviderDisaggregatedSet {
-		selection, _ := disaggregatedset.Select(dgd)
-		dsSelection = selection.ComponentToRole
-	}
-	componentFrameworks := make(map[string]string, len(dgd.Spec.Components))
-	for i := range dgd.Spec.Components {
-		component := &dgd.Spec.Components[i]
-		componentFrameworks[component.ComponentName] = dynamo.ServingPathBackendFramework(
-			dgd, component, graphBackendFramework, grovePathway, dsSelection,
-		)
-	}
 	specOpts := dynamoGraphDeploymentSpecValidationOptions{
 		alphaServices:           alphaServices,
 		generation:              dgd.Generation,
 		workloadProvider:        workloadProvider,
 		componentFrameworks:     componentFrameworks,
+		oldComponentFrameworks:  oldComponentFrameworks,
 		backendFrameworkErr:     frameworkErr,
 		grovePathway:            grovePathway,
 		grovePathwayRequirement: grovePathwayRequirement,
@@ -271,6 +274,23 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeployment(
 		groveUpdateStrategy:     k8sptr.Deref(updateStrategy, grovev1alpha1.RollingRecreateStrategy),
 		oldGroveUpdateStrategy:  oldStrategy,
 	}
+
+	// A worker edit can replace every worker DCD. Compare the rendered generations
+	// once, only for otherwise eligible legacy checkpoints. A graph without a
+	// recorded provider may adopt existing DCDs even when Grove is the default.
+	if oldComponentFrameworks != nil && workloadProvider != consts.WorkloadProviderGrove {
+		specOpts.sameWorkerGeneration = sync.OnceValue(func() bool {
+			oldHash, err := dynamo.ComputeDGDWorkersSpecHash(oldDGD)
+			if err != nil {
+				return false
+			}
+
+			// Without both hashes we cannot establish that the DCD will be updated in place.
+			newHash, err := dynamo.ComputeDGDWorkersSpecHash(dgd)
+			return err == nil && newHash == oldHash
+		})
+	}
+
 	// Preserve the full old list; duplicate-name ratcheting is limited to legacy origins.
 	if oldDGD != nil {
 		specOpts.oldEnv = oldDGD.Spec.Env
@@ -549,6 +569,19 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 			}
 		}
 
+		// Preserve an empty framework for command inference only when the old graph resolved.
+		var oldComponentFramework *string
+		if framework, ok := opts.oldComponentFrameworks[component.ComponentName]; ok {
+			oldComponentFramework = &framework
+		}
+
+		// DisaggregatedSet owns its multinode roles directly. Other workers still use DCDs.
+		sameWorkerGeneration := opts.sameWorkerGeneration
+		if opts.workloadProvider == consts.WorkloadProviderDisaggregatedSet && disaggregatedset.Owns(component) {
+			sameWorkerGeneration = nil
+		}
+
+		// Apply the serving path's backend to both launch and failover checks.
 		componentFramework := opts.componentFrameworks[component.ComponentName]
 		allErrs = append(allErrs, validateElasticEPRequiresCommand(componentFramework, component, componentPath)...)
 		allErrs = append(allErrs, dynamo.ValidateSnapshotFailover(component, componentPath, componentFramework)...)
@@ -573,6 +606,8 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 				providerOverridesSupported:        true,
 				workloadProvider:                  opts.workloadProvider,
 				backendFramework:                  componentFramework,
+				oldBackendFramework:               oldComponentFramework,
+				sameWorkerGeneration:              sameWorkerGeneration,
 				oldComponent:                      opts.oldComponents[component.ComponentName],
 				groveUpdateStrategy:               opts.groveUpdateStrategy,
 				groveStrategyChanged:              opts.oldGroveUpdateStrategy != opts.groveUpdateStrategy,

@@ -129,6 +129,28 @@ Enable experimental live retune per deployment with `retune.executor: dgdr` in t
 
 #### CRD and admission breaking changes
 
+##### Snapshot requires a supported worker topology
+
+Admission rejects enabled checkpoints on multinode components and on TensorRT-LLM
+`prefill` or `decode` components in a `DynamoGraphDeployment` (DGD) or
+`DynamoComponentDeployment` (DCD). This applies to automatic capture and explicit
+`checkpointRef` restores.
+
+Before upgrading, remove the affected component's `experimental.checkpoint` block
+(`checkpoint` in v1alpha1) or set `enabled: false`. For a DGD-managed component,
+edit the parent DGD. To use Snapshot, deploy the component on one node and use an
+aggregated text worker for TensorRT-LLM.
+
+The upgrade leaves stored objects in place. Unrelated updates can retain an
+existing violation only while the resolved backend, component type, node count,
+and checkpoint configuration stay unchanged. New components and replacements
+must meet the new requirements.
+
+Changing one worker's image or environment can replace every worker DCD in the
+graph. Admission rejects the parent DGD update if a replacement would keep an
+unsupported checkpoint. You can disable the affected checkpoints in the same
+update. Replica-only changes can still proceed in place.
+
 ##### DynamoPoolRelay cluster IDs are DNS-1123 subdomains
 
 **Change:** A `DynamoPoolRelay`'s `spec.clusterId` must be a DNS-1123 subdomain of at most 128

@@ -75,6 +75,41 @@ func TestValidateCheckpointCompatibility(t *testing.T) {
 	}
 }
 
+func TestCheckpointTopology(t *testing.T) {
+	const (
+		singleNode = "Dynamo Snapshot requires a single node. Omit multinode or disable checkpointing"
+		aggregated = "TensorRT-LLM checkpointing requires an aggregated worker. Disable checkpointing for prefill and decode components"
+	)
+
+	t.Log("Cover the worker roles independently of the number of replicas and GPUs")
+	tests := []struct {
+		name     string
+		topology Topology
+		want     []string
+	}{
+		{"vLLM decode", Topology{1, nvidiacomv1beta1.ComponentTypeDecode, nvidiacomv1beta1.BackendTypeVllm}, nil},
+		{"SGLang prefill", Topology{1, nvidiacomv1beta1.ComponentTypePrefill, nvidiacomv1beta1.BackendTypeSglang}, nil},
+		{"aggregated TensorRT-LLM", Topology{1, nvidiacomv1beta1.ComponentTypeWorker, nvidiacomv1beta1.BackendTypeTrtllm}, nil},
+		{"multinode vLLM", Topology{2, nvidiacomv1beta1.ComponentTypeWorker, nvidiacomv1beta1.BackendTypeVllm}, []string{singleNode}},
+		{"multinode SGLang", Topology{4, nvidiacomv1beta1.ComponentTypeDecode, nvidiacomv1beta1.BackendTypeSglang}, []string{singleNode}},
+		{"multinode TensorRT-LLM", Topology{2, nvidiacomv1beta1.ComponentTypeWorker, nvidiacomv1beta1.BackendTypeTrtllm}, []string{singleNode}},
+		{"TensorRT-LLM prefill", Topology{1, nvidiacomv1beta1.ComponentTypePrefill, nvidiacomv1beta1.BackendTypeTrtllm}, []string{aggregated}},
+		{"TensorRT-LLM decode", Topology{1, nvidiacomv1beta1.ComponentTypeDecode, nvidiacomv1beta1.BackendTypeTrtllm}, []string{aggregated}},
+		{"both violations", Topology{2, nvidiacomv1beta1.ComponentTypePrefill, nvidiacomv1beta1.BackendTypeTrtllm}, []string{singleNode, aggregated}},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Check all independent errors in policy order")
+			got := test.topology.Validate()
+			require.Len(t, got, len(test.want))
+			for i, message := range test.want {
+				assert.EqualError(t, got[i], message)
+			}
+		})
+	}
+}
+
 func TestComputeSnapshotCompatibilityHashV3KnownAnswer(t *testing.T) {
 	t.Log("Build a representative v3 contract fixture")
 	claimName := "gpu-claim"

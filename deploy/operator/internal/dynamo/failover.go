@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/checkpoint"
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dra"
 	gmsruntime "github.com/ai-dynamo/dynamo/deploy/operator/internal/gms"
@@ -407,29 +408,45 @@ const (
 	failoverEngineCount = 2
 )
 
+// SnapshotTopology resolves the serving backend without losing the node count
+// when the backend is inconsistent. component must not be nil.
+func SnapshotTopology(component *v1beta1.DynamoComponentDeploymentSharedSpec, explicitBackendFramework string) (checkpoint.Topology, error) {
+	backend, err := DetermineBackendFrameworkForComponent(component, explicitBackendFramework)
+	return checkpoint.Topology{
+		NodeCount:     component.GetNumberOfNodes(),
+		ComponentType: component.ComponentType,
+		Backend:       v1beta1.BackendType(backend),
+	}, err
+}
+
+// UsesSnapshotFailover identifies the stricter intra-pod Snapshot contract.
+// component must not be nil.
+func UsesSnapshotFailover(component *v1beta1.DynamoComponentDeploymentSharedSpec) bool {
+	return GetCheckpoint(component) != nil && IsIntraPodFailoverEnabled(component) && !component.IsInterPodGMSEnabled()
+}
+
 // ValidateSnapshotFailover checks the requirements for snapshot-backed intra-pod
 // failover. component and fldPath must not be nil.
 func ValidateSnapshotFailover(component *v1beta1.DynamoComponentDeploymentSharedSpec, fldPath *field.Path, explicitBackendFramework string) field.ErrorList {
-	config := GetCheckpoint(component)
-
 	// Apply these checks only to snapshot-backed intra-pod failover.
-	if config == nil || !IsIntraPodFailoverEnabled(component) || component.IsInterPodGMSEnabled() {
+	if !UsesSnapshotFailover(component) {
 		return nil
 	}
 
+	config := GetCheckpoint(component)
 	var allErrs field.ErrorList
 
 	// Resolve the backend exactly as rendering does, including command inference.
 	// TRT-LLM snapshot failover is not supported yet; reject it at admission.
-	backendFramework, err := DetermineBackendFrameworkForComponent(component, explicitBackendFramework)
+	topology, err := SnapshotTopology(component, explicitBackendFramework)
 	if err != nil {
 		allErrs = append(allErrs, field.Forbidden(fldPath.Child("experimental", "failover"), "Snapshot-backed intra-pod failover requires a consistent vLLM or SGLang backend"))
-	} else if !snapshotFailoverBackendSupported(backendFramework) {
-		allErrs = append(allErrs, field.Forbidden(fldPath.Child("experimental", "failover"), fmt.Sprintf("Snapshot-backed intra-pod failover supports only vLLM and SGLang (detected: %s)", backendFramework)))
+	} else if !snapshotFailoverBackendSupported(BackendFramework(topology.Backend)) {
+		allErrs = append(allErrs, field.Forbidden(fldPath.Child("experimental", "failover"), fmt.Sprintf("Snapshot-backed intra-pod failover supports only vLLM and SGLang (detected: %s)", topology.Backend)))
 	}
 
 	// Require a single node setup.
-	if component.GetNumberOfNodes() != 1 {
+	if topology.NodeCount != 1 {
 		allErrs = append(allErrs, field.Forbidden(fldPath.Child("multinode"), "Snapshot-backed intra-pod failover requires a single node setup"))
 	}
 

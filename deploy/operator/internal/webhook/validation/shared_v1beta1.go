@@ -190,6 +190,8 @@ type dynamoComponentDeploymentSharedSpecValidationOptions struct {
 	providerOverridesSupported        bool
 	workloadProvider                  string
 	backendFramework                  string
+	oldBackendFramework               *string
+	sameWorkerGeneration              func() bool // Only DGD updates that manage worker DCDs need this check.
 	oldComponent                      *nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec
 	groveUpdateStrategy               grovev1alpha1.UpdateStrategyType
 	groveStrategyChanged              bool
@@ -393,6 +395,34 @@ func (v *sharedValidation) validateDynamoComponentDeploymentSharedSpec(
 	allErrs = append(allErrs, dynamo.ValidateComponentSidecarConfiguration(spec, fldPath)...)
 
 	allErrs = append(allErrs, v.validateSharedExperimentalSpec(spec, fldPath, options.sourcePath, options.grovePathway)...)
+
+	// Snapshot-backed failover already enforces stricter backend and node restrictions.
+	if config := dynamo.GetCheckpoint(spec); config != nil && !dynamo.UsesSnapshotFailover(spec) {
+		topology, err := dynamo.SnapshotTopology(spec, options.backendFramework)
+		violations := topology.Validate()
+
+		// Ratchet only the same resolved violation under the same checkpoint contract.
+		if len(violations) > 0 && err == nil && options.oldBackendFramework != nil &&
+			apiequality.Semantic.DeepEqual(config, dynamo.GetCheckpoint(options.oldComponent)) &&
+			!dynamo.UsesSnapshotFailover(options.oldComponent) {
+			oldTopology, oldErr := dynamo.SnapshotTopology(options.oldComponent, *options.oldBackendFramework)
+
+			// A replacement DCD must pass create validation without the old checkpoint exception.
+			if oldErr == nil && oldTopology == topology &&
+				(options.sameWorkerGeneration == nil || options.sameWorkerGeneration()) {
+				violations = nil
+			}
+		}
+
+		// Report the field in the version submitted to the webhook.
+		checkpointPath := fldPath.Child("experimental", "checkpoint")
+		if v.runtimeVersionSource == runtimeVersionSourceV1Alpha1 {
+			checkpointPath = options.sourcePath.Child("checkpoint")
+		}
+		for _, violation := range violations {
+			allErrs = append(allErrs, field.Forbidden(checkpointPath, violation.Error()))
+		}
+	}
 
 	// Validate the converted runtime contract once, regardless of the submitted version.
 	if !v.ratchetRuntimeVersion && !spec.IsLPX() {

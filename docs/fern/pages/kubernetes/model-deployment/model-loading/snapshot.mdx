@@ -15,9 +15,11 @@ sends a request through the Dynamo frontend. Choose a single-GPU Qwen3 example
 or an eight-GPU GLM 5.3 example.
 
 <Warning>
-Experimental. Consult the
-[backend compatibility matrix](../../../reference/general/compatibility.mdx) before
-using another backend or topology.
+Snapshot is experimental for TensorRT-LLM. Both examples run an aggregated
+text worker (`type: worker`) on one node. The operator rejects checkpoints on
+multinode components and on TensorRT-LLM `prefill` and `decode` components.
+Consult the [backend compatibility matrix](../../../reference/general/compatibility.mdx)
+before using another backend or topology.
 </Warning>
 
 ## Prerequisites
