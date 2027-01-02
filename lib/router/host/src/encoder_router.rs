@@ -461,7 +461,10 @@ impl
             return next.generate(context.map(|_| request)).await;
         }
         let binding = self.binding.load_full();
-        crate::lora_routing::check_stage(&request, dynamo_lora::policy::Stage::Encoder)?;
+        crate::lora_routing::check_stage(
+            request.routing.as_ref(),
+            dynamo_lora::policy::Stage::Encoder,
+        )?;
         let mut encode_request = request.clone();
         if let Some(routing) = &mut encode_request.routing {
             routing.backend_instance_id = None;

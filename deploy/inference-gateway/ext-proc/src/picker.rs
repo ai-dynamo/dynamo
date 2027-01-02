@@ -41,7 +41,8 @@ impl Endpoint {
 #[derive(Debug, Clone)]
 pub struct RequestInfo {
     /// Unique request ID (from `x-request-id` header or generated UUID).
-    /// Used for router bookkeeping (add_request / free_request).
+    /// Used for router bookkeeping: the bookings a pick keeps until its
+    /// response callbacks release them.
     pub request_id: String,
     /// HTTP request headers, preserved as ordered pairs so that repeated
     /// header keys (valid in HTTP) are not silently collapsed.
@@ -126,9 +127,11 @@ pub struct PickTimings {
     pub template: Option<Duration>,
     /// Tokenizing the prompt, unless the request carried token ids.
     pub tokenize: Option<Duration>,
-    /// Choosing the prefill and decode workers, including router queueing.
+    /// Choosing the prefill and decode workers, including router queueing and
+    /// decode admission and booking.
     pub select: Duration,
-    /// Registering the request with the router's load bookkeeping.
+    /// Handing the kept bookings to the response callbacks; near zero, since
+    /// `select` has already booked both workers.
     pub book: Duration,
 }
 

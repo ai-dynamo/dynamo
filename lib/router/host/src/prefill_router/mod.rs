@@ -56,14 +56,15 @@ mod cancellation;
 mod conditional_bypass;
 mod handoff;
 mod provider;
-mod query;
+#[cfg(test)]
+mod schedule_tests;
 mod stage;
 use activation::ActivationSnapshot;
 use handoff::PrefillTask;
 pub use provider::{PrefillEndpointProvider, PrefillKvRouterArgs, PrefillWorkerInfo};
-pub use query::PrefillReservation;
+pub use stage::PrefillPlan;
 use stage::{
-    PrefillDispatched, PrefillPlan, PrefillPreview, prefill_leg, require_direct_prefill_worker,
+    PrefillDispatched, PrefillPreview, prefill_leg, require_direct_prefill_worker,
     strip_client_bypass_marker,
 };
 
@@ -339,7 +340,9 @@ pub struct PrefillRouter {
     activation_task_state: Arc<()>,
 }
 
-pub(crate) struct PrefillBinding {
+/// The prefill worker set a `PrefillRouter` currently routes to. Opaque
+/// outside this module.
+pub struct PrefillBinding {
     target_id: WorkerSetTargetId,
     endpoint_id: EndpointId,
     router: Arc<RoutingHost>,
@@ -536,13 +539,16 @@ impl
         }
         handoff.check_cancellation(engine_ctx.as_ref())?;
         if self.lifecycle_state() != PrefillLifecycleState::Active
-            && self.binding_for_request(&req)?.is_none()
+            && self.binding_for_request(Some(&req))?.is_none()
         {
             self.validate_passthrough(&req, requires_prefill)?;
             return self.pass_through(next, context.map(|_| req)).await;
         }
 
-        crate::lora_routing::check_stage(&req, dynamo_lora::policy::Stage::Prefill)?;
+        crate::lora_routing::check_stage(
+            req.routing.as_ref(),
+            dynamo_lora::policy::Stage::Prefill,
+        )?;
         // Fail before any routing work: under a Direct prefill binding the
         // external router picks both workers, so conditional disaggregation
         // does not apply. `prefill_and_decode` checks again, since a replaced
@@ -559,7 +565,7 @@ impl
             .is_none()
             && let Some(binding) = self.binding.load().as_ref()
         {
-            require_direct_prefill_worker(binding, &req)?;
+            require_direct_prefill_worker(binding, req.routing.as_ref())?;
         }
 
         let session_affinity = context
@@ -1048,7 +1054,7 @@ impl PrefillRouter {
         let prefill_engine_ctx = prefill_context.context();
 
         // A tracker barrier may have outlived the target or its serving generation.
-        let Some(binding) = self.binding_for_request(&req)? else {
+        let Some(binding) = self.binding_for_request(Some(&req))? else {
             self.validate_passthrough(&req, requires_prefill)?;
             drop(prefill_phase_barrier);
             {
@@ -1057,7 +1063,7 @@ impl PrefillRouter {
             return self.pass_through(next, context.map(|_| req)).await;
         };
         // A replaced target can change the mode since `generate` checked it.
-        require_direct_prefill_worker(&binding, &req)?;
+        require_direct_prefill_worker(&binding, req.routing.as_ref())?;
 
         // Only a binding whose router has the classifier classifies the request, so only
         // such a binding starts a lifecycle for it and reports its prefill worker. A
@@ -2220,7 +2226,12 @@ mod tests {
         let router = media_router(true);
         let mut request = query_only_request();
         request.multi_modal_data = image_request().multi_modal_data;
-        assert!(router.binding_for_request(&request).unwrap().is_none());
+        assert!(
+            router
+                .binding_for_request(Some(&request))
+                .unwrap()
+                .is_none()
+        );
         let host = Arc::new(QueryOnlyDecodeHost::default());
         router
             .generate(SingleIn::new(request), host.clone())

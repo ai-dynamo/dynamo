@@ -119,9 +119,15 @@ pub enum Stage {
     /// [`Stage::BlockingWait`]; for a completions text prompt, including its
     /// waits for a tokenization slot and a blocking-pool thread.
     Tokenize,
-    /// Choosing the prefill and decode workers, including router queueing.
+    /// Choosing the prefill and decode workers, including router queueing and
+    /// decode admission. Planning a route admits and books its worker in one
+    /// step, so this includes registering the request with the router's load
+    /// bookkeeping.
     Select,
-    /// Registering the request with the router's load bookkeeping.
+    /// Handing the kept bookings to the response callbacks, which release them.
+    /// [`Stage::Select`] has already booked both workers, so this is near zero.
+    /// To chart the time spent registering a request with the router's load
+    /// bookkeeping, read [`Stage::Select`].
     Book,
     /// The whole `pick()` call, including waits between the steps above.
     Pick,
