@@ -220,6 +220,27 @@ fn encode_requests_accept_image_and_video_media_only() {
 }
 
 #[test]
+fn an_encoder_handoff_on_an_encode_worker_is_a_server_error() {
+    let mut request = epd_image_request();
+    request.encoder_result = Some(json!({"unexpected": "handoff"}));
+    let error = build_generate_request(
+        request,
+        "encode-with-handoff".to_string(),
+        DisaggregationMode::Encode,
+    )
+    .expect_err("encode workers must reject an encoder handoff");
+    assert_eq!(
+        error.error_type(),
+        ErrorType::Backend(BackendError::Unknown)
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("encode requests must not include encoder_result")
+    );
+}
+
+#[test]
 fn absent_and_explicit_zero_controls_preserve_native_sentinels() {
     for explicit in [false, true] {
         let mut request = crate::test_fixtures::minimal_request();

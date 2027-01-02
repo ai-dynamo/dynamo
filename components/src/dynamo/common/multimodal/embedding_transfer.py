@@ -678,9 +678,12 @@ class NixlWriteEmbeddingReceiver(AbstractEmbeddingReceiver):
             A tuple containing the tensor ID and the received embeddings as a torch.Tensor.
             Caller should invoke release_tensor(tensor_id) when the tensor is no longer needed to free up resources.
         """
-        nixl_request = NixlTransferRequest.model_validate_json(
-            request.serialized_request
-        )
+        try:
+            nixl_request = NixlTransferRequest.model_validate_json(
+                request.serialized_request
+            )
+        except (ValueError, TypeError) as e:
+            raise RuntimeError(str(e)) from e
         if nixl_request.sender_agent_id not in self.remote_agents:
             if nixl_request.agent_metadata is None:
                 raise RuntimeError(
@@ -897,9 +900,12 @@ class NixlReadEmbeddingReceiver(AbstractEmbeddingReceiver):
         # Extract dynamic shape, metadata, and auxiliary data
         embeddings_shape = request.embeddings_shape
         embeddings_dtype = torch_dtype_from_string(request.embedding_dtype_str)
-        readable_metadata = self._nixl_connect.RdmaMetadata.model_validate(
-            request.serialized_request
-        )
+        try:
+            readable_metadata = self._nixl_connect.RdmaMetadata.model_validate(
+                request.serialized_request
+            )
+        except (ValueError, TypeError) as e:
+            raise RuntimeError(str(e)) from e
         tensor_size_bytes = embeddings_dtype.itemsize * math.prod(embeddings_shape)
         # Schema validation alone accepts non-READ kinds, empty descriptors and
         # defaults. Check the READ contract before borrowing a pooled buffer.

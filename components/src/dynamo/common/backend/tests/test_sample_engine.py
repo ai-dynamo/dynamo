@@ -130,7 +130,7 @@ async def test_decode_mode_rejects_raw_multimodal_payload():
         "prefill_result": {"disaggregated_params": {"sample_handle": "from-test"}},
     }
 
-    with pytest.raises(ValueError, match="decode worker should not receive raw"):
+    with pytest.raises(RuntimeError, match="decode worker should not receive raw"):
         await _collect(engine, request)
 
 

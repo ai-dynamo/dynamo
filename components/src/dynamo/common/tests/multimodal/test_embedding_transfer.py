@@ -184,6 +184,31 @@ async def test_write_receiver_missing_sender_metadata_does_not_borrow_buffer():
     assert receiver.remote_agents == {}
 
 
+@pytest.mark.gpu_0
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "serialized_request", ["not-json", "{}", '{"tensor_size": "bad"}']
+)
+async def test_write_receiver_invalid_schema_does_not_borrow_buffer(serialized_request):
+    receiver = NixlWriteEmbeddingReceiver.__new__(NixlWriteEmbeddingReceiver)
+    receiver.remote_agents = {}
+    receiver.nixl_agent = MagicMock()
+    receiver.ring_buffer = MagicMock()
+    request = TransferRequest(
+        embeddings_shape=[2, 2],
+        embedding_dtype_str="torch.float32",
+        serialized_request=serialized_request,
+    )
+
+    with pytest.raises(RuntimeError) as error:
+        await receiver.receive_embeddings(request)
+
+    assert isinstance(error.value.__cause__, ValueError)
+    receiver.ring_buffer.get_buffer.assert_not_called()
+    receiver.nixl_agent.add_remote_agent.assert_not_called()
+    assert receiver.remote_agents == {}
+
+
 @pytest.mark.gpu_0  # Native NIXL agent is mocked; buffers are CPU tensors
 class TestNixlReadEmbeddingReceiverPreparation:
     @pytest.fixture
@@ -293,6 +318,31 @@ class TestNixlReadEmbeddingReceiverPreparation:
         nixl_connect.RdmaMetadata.model_validate(request.serialized_request)
         with pytest.raises(expected, match=error):
             await receiver.receive_embeddings(request)
+        self.assert_pool_preserved(receiver, descriptor, native, original_size)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "invalid_field, invalid_value, cause",
+        [
+            ("operation_kind", 0, TypeError),
+            ("operation_kind", 4, TypeError),
+            ("operation_kind", "not-an-integer", ValueError),
+            ("descriptors", "not-a-list", ValueError),
+            ("descriptors", [{"size": "not-an-integer"}], ValueError),
+        ],
+    )
+    async def test_invalid_read_schema_does_not_borrow_buffer(
+        self, receiver, invalid_field, invalid_value, cause
+    ):
+        receiver, descriptor, native = receiver
+        original_size = descriptor._data_size
+        request = self.request()
+        request.serialized_request[invalid_field] = invalid_value
+
+        with pytest.raises(RuntimeError) as error:
+            await receiver.receive_embeddings(request)
+
+        assert isinstance(error.value.__cause__, cause)
         self.assert_pool_preserved(receiver, descriptor, native, original_size)
 
     @pytest.mark.asyncio

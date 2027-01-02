@@ -1372,7 +1372,7 @@ fn validate_request(
         ));
     }
     if mode.is_encode() && request.encoder_result.is_some() {
-        return Err(client::invalid_argument(
+        return Err(client::protocol_error(
             "encode requests must not include encoder_result",
         ));
     }
