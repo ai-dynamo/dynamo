@@ -7,6 +7,7 @@ import copy
 import json
 import logging
 import re
+from functools import partial
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -22,6 +23,7 @@ from .prompt_token_ids import (
     apply_kimi_k3_tool_result_indices as _apply_kimi_k3_tool_result_indices,
 )
 from .prompt_token_ids import truncate_prompt_token_ids as _truncate_prompt_token_ids
+from .reasoning import normalize_reasoning_content
 from .sglang_deepseek import (
     RecipeRequestError,
     recipe_renderer,
@@ -96,6 +98,19 @@ class JinjaPromptRenderer:
         if (reasoning_effort := request.get("reasoning_effort")) is not None:
             template_kwargs["reasoning_effort"] = reasoning_effort
 
+        normalize_reasoning_content(
+            messages,
+            render_template=partial(
+                self._tokenizer.apply_chat_template,
+                **{
+                    **template_kwargs,
+                    "tokenize": False,
+                    "return_dict": False,
+                    "return_assistant_tokens_mask": False,
+                },
+            ),
+            tools=template_kwargs.get("tools"),
+        )
         template_messages = _normalize_messages_for_template(
             messages, self._tokenizer, audio_placeholder=self._audio_placeholder
         )
@@ -603,6 +618,7 @@ def _render_deepseek_prompt(
         ) from exc
 
     encoding_messages = copy.deepcopy(messages)
+    normalize_reasoning_content(encoding_messages, string_only=True)
     for msg in encoding_messages:
         content = msg.get("content")
         if content is None:
