@@ -181,6 +181,8 @@ ci: &ci
   - '.github/scripts/parse_buildkit_output.py'
   - '.github/scripts/pytest-local.sh'
   - '.github/scripts/route_buildkit.sh'
+  - '.github/scripts/buildkit_secrets.sh'
+  - '.github/scripts/test_buildkit_secrets.py'
   - 'container/Dockerfile.test'
 
 core:
