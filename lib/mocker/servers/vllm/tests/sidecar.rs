@@ -19,6 +19,9 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::TcpListenerStream;
 
+/// vLLM's health service for whether it takes new requests (vLLM 0.34.0+).
+const READINESS_SERVICE: &str = "readiness";
+
 struct RunningServer {
     endpoint: String,
     shutdown: Option<oneshot::Sender<()>>,
@@ -58,6 +61,9 @@ impl RunningServer {
             .await;
         health
             .set_serving::<InferenceServer<VllmMockerService>>()
+            .await;
+        health
+            .set_service_status(READINESS_SERVICE, tonic_health::ServingStatus::Serving)
             .await;
         tokio::spawn(async move {
             tonic::transport::Server::builder()
@@ -168,6 +174,7 @@ async fn large_inline_image_streams_through_sidecar() {
     let server = RunningServer::start(ServerMode::Aggregated, args, true).await;
     let engine = sidecar(&server.endpoint, DisaggregationMode::Aggregated).await;
     engine.start(0).await.unwrap();
+    assert_eq!(engine.readiness().map(|ready| *ready.borrow()), Some(true));
     // Exceeds Tonic's default 4 MiB limit. The mock must not decode the image.
     let req = with_image(
         request(3),
@@ -201,6 +208,8 @@ async fn prefill_handoff_round_trips_through_a_decode_server() {
         let decode = sidecar(&decode_server.endpoint, DisaggregationMode::Decode).await;
         prefill.start(0).await.unwrap();
         decode.start(1).await.unwrap();
+        assert_eq!(prefill.readiness().map(|ready| *ready.borrow()), Some(true));
+        assert_eq!(decode.readiness().map(|ready| *ready.borrow()), Some(true));
 
         let mut prefill_request = request(3);
         if image {
