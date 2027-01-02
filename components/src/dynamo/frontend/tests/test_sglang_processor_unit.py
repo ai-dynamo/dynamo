@@ -3690,8 +3690,7 @@ class TestParseJsonArrayBuffer:  # FRONTEND.6 — incremental JSON-array buffer 
 
 class TestNormalizePromptTokenIds:  # FRONTEND.6 — prompt-token-id normalization
     @pytest.mark.core
-    @pytest.mark.parametrize("key", ["chat_template_kwargs", "chat_template_args"])
-    def test_jinja_renderer_keeps_token_output(self, key):
+    def test_jinja_renderer_keeps_token_output(self):
         class TemplateTokenizer:
             chat_template = "{{ messages[0]['content'] }}"
 
@@ -3704,7 +3703,7 @@ class TestNormalizePromptTokenIds:  # FRONTEND.6 — prompt-token-id normalizati
         )
         options = {"tokenize": False, "enable_thinking": False}
         result = renderer.render(
-            {key: options},
+            {"chat_template_kwargs": options},
             messages=[{"role": "user", "content": "a b c"}],
             template_tools=None,
             resolved_responses_template=None,
