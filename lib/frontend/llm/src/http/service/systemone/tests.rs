@@ -484,6 +484,7 @@ enum EngineBehavior {
     RejectStream,
     RejectRequest {
         class: dynamo_runtime::error::ErrorClass,
+        reason: Option<&'static str>,
         branch: usize,
         in_stream: bool,
     },
@@ -594,15 +595,19 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
         }
         if let EngineBehavior::RejectRequest {
             class,
+            reason,
             branch,
             in_stream,
         } = self.behavior
             && index == branch
         {
-            let error = dynamo_runtime::error::DynamoError::builder()
+            let mut error = dynamo_runtime::error::DynamoError::builder()
                 .class(class)
-                .message("private deterministic worker detail")
-                .build();
+                .message("private deterministic worker detail");
+            if let Some(reason) = reason {
+                error = error.reason(dynamo_runtime::error::ErrorReason::new(reason).unwrap());
+            }
+            let error = error.build();
             if !in_stream {
                 return Err(error.into());
             }

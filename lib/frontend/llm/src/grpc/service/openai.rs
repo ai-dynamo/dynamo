@@ -113,11 +113,11 @@ pub async fn completion_response_stream(
 
     // issue the generate call on the engine
     let stream = engine.generate(request).await.map_err(|e| {
-        // Deadline is checked before overload so a chain carrying both markers
-        // keeps the deadline outcome. RESOURCE_EXHAUSTED mirrors the HTTP
-        // surfaces' 429: the deadline elapsed waiting for capacity, so it is
-        // backpressure rather than a gateway timeout. No rejection accounting.
-        if dynamo_error::request_deadline_exceeded(e.as_ref()) {
+        // Keep the KServe deadline message and accounting for both queue deadlines
+        // and class budget expiry, even if the chain also indicates overload.
+        if dynamo_error::request_deadline_exceeded(e.as_ref())
+            || dynamo_error::queue_budget_error(e.as_ref()).is_some()
+        {
             return Status::resource_exhausted(dynamo_error::REQUEST_DEADLINE_EXCEEDED_MESSAGE);
         }
         if dynamo_error::request_was_rejected(e.as_ref()) {
