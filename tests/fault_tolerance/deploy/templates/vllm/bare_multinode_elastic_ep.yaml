@@ -66,6 +66,10 @@ spec:
       limits:
         nvidia.com/gpu: "2"
     env:
+    # Ray 2.61.0 enables token authentication by default; both pods must
+    # agree, and the vLLM driver on the leader reads this too.
+    - name: RAY_AUTH_MODE
+      value: disabled
     - name: HF_HOME
       value: /model-cache
     - name: HF_HUB_ENABLE_HF_TRANSFER
@@ -179,6 +183,8 @@ spec:
       limits:
         nvidia.com/gpu: "2"
     env:
+    - name: RAY_AUTH_MODE
+      value: disabled
     - name: CUDA_VISIBLE_DEVICES
       value: "0,1"
     # ── NCCL cross-node configuration ──────────────────────────────────────

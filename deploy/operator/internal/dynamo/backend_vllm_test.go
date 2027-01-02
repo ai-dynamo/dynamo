@@ -1,12 +1,16 @@
 package dynamo
 
 import (
+	"context"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	configv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/config/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
@@ -50,6 +54,7 @@ func TestVLLMRenderedEnvironmentOwnership(t *testing.T) {
 				{Name: "DYN_VLLM_GMS_SHADOW_MODE", Value: "authored"}, {Name: "VLLM_NIXL_SIDE_CHANNEL_PORT", Value: "authored"}, {Name: "DYN_VLLM_KV_EVENT_PORT", Value: "authored"},
 				{Name: "DYN_KV_TRANSFER_PREFERRED_WEIGHT", Value: "authored"}, {Name: "DYN_KV_TRANSFER_DOMAIN", Value: "authored"},
 				{Name: "DYN_KV_TRANSFER_ENFORCEMENT", Value: "authored"}, {Name: "DYN_TOPOLOGY_ENABLED", Value: "authored"}, {Name: "DYN_TOPOLOGY_MOUNT_PATH", Value: "authored"},
+				{Name: "RAY_AUTH_MODE", Value: "token"},
 			}
 			if test.cycle {
 				findEnvVar(authored, commonconsts.VLLMNixlSideChannelHostEnvVar).Value = "$(USER)"
@@ -225,6 +230,7 @@ func TestVLLMBackend_UpdateContainer(t *testing.T) {
 		expectProbesRemoved bool // If true, probes should be nil
 		expectProbesKept    bool // If true, probes should survive untouched
 		expectDPMasterIPEnv bool // If true, VLLM_DP_MASTER_IP should be bound to the pod IP
+		expectRayAuthMode   bool // If true, the shell should default RAY_AUTH_MODE to disabled
 	}{
 		{
 			name:              "single node does not modify args",
@@ -421,10 +427,14 @@ func TestVLLMBackend_UpdateContainer(t *testing.T) {
 		// A single-pod elastic-EP component heads a Ray cluster that follower
 		// pods join later, so it needs the leader wiring despite nodeCount 1.
 		{
-			name:              "single node elastic EP gets a ray head",
-			numberOfNodes:     1,
-			role:              RoleMain,
-			component:         &v1alpha1.DynamoComponentDeploymentSharedSpec{},
+			name:          "single node elastic EP gets a ray head",
+			numberOfNodes: 1,
+			role:          RoleMain,
+			component: &v1alpha1.DynamoComponentDeploymentSharedSpec{
+				Annotations: map[string]string{
+					commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.8.0",
+				},
+			},
 			multinodeDeployer: &GroveMultinodeDeployer{},
 			initialContainer: &corev1.Container{
 				Command:        []string{"python3", "-m", "dynamo.vllm"},
@@ -440,6 +450,7 @@ func TestVLLMBackend_UpdateContainer(t *testing.T) {
 			)},
 			expectProbesKept:    true,
 			expectDPMasterIPEnv: true,
+			expectRayAuthMode:   true,
 		},
 		// vLLM's argparse accepts --data-parallel-backend=ray as an equivalent of
 		// the space-separated form, so the equals spelling must also start a Ray
@@ -537,10 +548,14 @@ func TestVLLMBackend_UpdateContainer(t *testing.T) {
 		// invocation intact instead of emitting a command with no executable, and
 		// it must not bind VLLM_DP_MASTER_IP for a Ray head it never started.
 		{
-			name:              "single node elastic EP with no Command preserves the ENTRYPOINT invocation",
-			numberOfNodes:     1,
-			role:              RoleMain,
-			component:         &v1alpha1.DynamoComponentDeploymentSharedSpec{},
+			name:          "single node elastic EP with no Command preserves the ENTRYPOINT invocation",
+			numberOfNodes: 1,
+			role:          RoleMain,
+			component: &v1alpha1.DynamoComponentDeploymentSharedSpec{
+				Annotations: map[string]string{
+					commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.8.0",
+				},
+			},
 			multinodeDeployer: &GroveMultinodeDeployer{},
 			initialContainer: &corev1.Container{
 				Args: []string{"--model", "test", "--data-parallel-backend", "ray", enableElasticEPFlag},
@@ -700,6 +715,85 @@ func TestVLLMBackend_UpdateContainer(t *testing.T) {
 			)},
 			expectProbesRemoved: true,
 		},
+		// New DGDs default auth in the Ray shell; older origins keep their launch.
+		{
+			name:          "new multinode ray leader disables ray token auth",
+			numberOfNodes: 2,
+			role:          RoleLeader,
+			component: &v1alpha1.DynamoComponentDeploymentSharedSpec{
+				Annotations: map[string]string{
+					commonconsts.KubeAnnotationDynamoOperatorOriginVersion:    "1.8.0",
+					commonconsts.KubeAnnotationVLLMDistributedExecutorBackend: "ray",
+				},
+			},
+			multinodeDeployer:   &GroveMultinodeDeployer{},
+			initialContainer:    &corev1.Container{Command: []string{"python3", "-m", "dynamo.vllm"}, Args: []string{"--model", "test", tensorParallelSizeFlag, "8"}},
+			containerGPUs:       4,
+			expectedArgs:        []string{fmt.Sprintf("ray start --head --port=%s && python3 -m dynamo.vllm --model test %s 8 --distributed-executor-backend ray", VLLMPort, tensorParallelSizeFlag)},
+			expectProbesRemoved: true,
+			expectRayAuthMode:   true,
+		},
+		{
+			name:          "new multinode ray worker disables ray token auth",
+			numberOfNodes: 2,
+			role:          RoleWorker,
+			component: &v1alpha1.DynamoComponentDeploymentSharedSpec{
+				Annotations: map[string]string{
+					commonconsts.KubeAnnotationDynamoOperatorOriginVersion:    "1.8.0",
+					commonconsts.KubeAnnotationVLLMDistributedExecutorBackend: "ray",
+				},
+			},
+			multinodeDeployer:   &LWSMultinodeDeployer{},
+			initialContainer:    &corev1.Container{Args: []string{"python3", "-m", "dynamo.vllm", tensorParallelSizeFlag, "8"}},
+			containerGPUs:       4,
+			expectedArgs:        []string{"ray start --address=$(LWS_LEADER_ADDRESS):6379 --block"},
+			expectProbesRemoved: true,
+			expectRayAuthMode:   true,
+		},
+		{
+			name:          "new multinode elastic EP leader disables ray token auth",
+			numberOfNodes: 2,
+			role:          RoleLeader,
+			component: &v1alpha1.DynamoComponentDeploymentSharedSpec{
+				Annotations: map[string]string{
+					commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.8.0",
+				},
+			},
+			multinodeDeployer:   &GroveMultinodeDeployer{},
+			initialContainer:    &corev1.Container{Command: []string{"python3", "-m", "dynamo.vllm"}, Args: []string{"--model", "test", "--data-parallel-backend", "ray", enableElasticEPFlag}},
+			containerGPUs:       4,
+			expectProbesRemoved: true,
+			expectRayAuthMode:   true,
+		},
+		{
+			name:          "new multinode elastic EP worker disables ray token auth",
+			numberOfNodes: 2,
+			role:          RoleWorker,
+			component: &v1alpha1.DynamoComponentDeploymentSharedSpec{
+				Annotations: map[string]string{
+					commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.8.0",
+				},
+			},
+			multinodeDeployer:   &GroveMultinodeDeployer{},
+			initialContainer:    &corev1.Container{Command: []string{"python3", "-m", "dynamo.vllm"}, Args: []string{"--model", "test", "--data-parallel-backend", "ray", enableElasticEPFlag}},
+			containerGPUs:       4,
+			expectProbesRemoved: true,
+			expectRayAuthMode:   true,
+		},
+		{
+			name:          "new multinode mp leader does not set ray auth mode",
+			numberOfNodes: 2,
+			role:          RoleLeader,
+			component: &v1alpha1.DynamoComponentDeploymentSharedSpec{
+				Annotations: map[string]string{
+					commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.8.0",
+				},
+			},
+			multinodeDeployer:   &GroveMultinodeDeployer{},
+			initialContainer:    &corev1.Container{Command: []string{"python3"}, Args: []string{"-m", "dynamo.vllm", tensorParallelSizeFlag, "16"}},
+			containerGPUs:       8,
+			expectProbesRemoved: true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -716,6 +810,9 @@ func TestVLLMBackend_UpdateContainer(t *testing.T) {
 				// Args should not have changed
 				g.Expect(tt.initialContainer.Args).To(gomega.Equal(initialContainerArgs))
 			} else if tt.expectedArgs != nil {
+				if tt.expectRayAuthMode {
+					tt.expectedArgs[0] = `export RAY_AUTH_MODE="${RAY_AUTH_MODE:-disabled}"; ` + tt.expectedArgs[0]
+				}
 				// Check exact match
 				g.Expect(tt.initialContainer.Args).To(gomega.Equal(tt.expectedArgs))
 			}
@@ -751,7 +848,82 @@ func TestVLLMBackend_UpdateContainer(t *testing.T) {
 				g.Expect(dpMasterIP).To(gomega.BeNil())
 				g.Expect(podIP).To(gomega.BeNil())
 			}
+
+			t.Log("The shell defaults auth only for new operator-managed Ray launches")
+			g.Expect(findEnvVar(tt.initialContainer.Env, commonconsts.RayAuthModeEnvVar)).To(gomega.BeNil())
+			g.Expect(strings.HasPrefix(strings.Join(tt.initialContainer.Args, " "), `export RAY_AUTH_MODE="${RAY_AUTH_MODE:-disabled}"; `)).To(gomega.Equal(tt.expectRayAuthMode))
 		})
+	}
+}
+
+func TestVLLMRayAuthRuntimeEnvironment(t *testing.T) {
+	for _, launch := range []struct {
+		name    string
+		role    Role
+		elastic bool
+	}{
+		{name: "TP leader", role: RoleLeader},
+		{name: "TP worker", role: RoleWorker},
+		{name: "elastic leader", role: RoleLeader, elastic: true},
+		{name: "elastic worker", role: RoleWorker, elastic: true},
+		{name: "single elastic head", role: RoleMain, elastic: true},
+	} {
+		for _, auth := range []struct {
+			name, inherited, explicit, want string
+		}{
+			{name: "absent", want: "disabled"},
+			{name: "inherited from envFrom or image", inherited: "token", want: "token"},
+			{name: "explicit env", inherited: "disabled", explicit: "token", want: "token"},
+		} {
+			t.Run(launch.name+"/"+auth.name, func(t *testing.T) {
+				t.Log("Render the real launcher without adding an env entry that overrides envFrom")
+				annotations := map[string]string{commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.8.0"}
+				container := &corev1.Container{Command: []string{"python3", "-m", "dynamo.vllm"}, Args: []string{"--model", "test", tensorParallelSizeFlag, "8"}, EnvFrom: []corev1.EnvFromSource{{SecretRef: &corev1.SecretEnvSource{}}}}
+				container.EnvFrom[0].SecretRef.Name = "ray-auth"
+				if launch.elastic {
+					container.Args = []string{"--model", "test", "--data-parallel-backend", "ray", enableElasticEPFlag}
+				} else {
+					annotations[commonconsts.KubeAnnotationVLLMDistributedExecutorBackend] = "ray"
+				}
+				if auth.explicit != "" {
+					container.Env = []corev1.EnvVar{{Name: commonconsts.RayAuthModeEnvVar, Value: auth.explicit}}
+				}
+				nodes := int32(2)
+				if launch.role == RoleMain {
+					nodes = 1
+				}
+				backend := &VLLMBackend{}
+				require.NoError(t, backend.UpdateContainer(container, nodes, launch.role, betaComponent(t, &v1alpha1.DynamoComponentDeploymentSharedSpec{Annotations: annotations}), "test-service", &GroveMultinodeDeployer{}, staticContainerGPUCount(4)))
+				if auth.explicit == "" {
+					require.Nil(t, findEnvVar(container.Env, commonconsts.RayAuthModeEnvVar))
+				} else {
+					require.Equal(t, "token", findEnvVar(container.Env, commonconsts.RayAuthModeEnvVar).Value)
+				}
+				require.Len(t, container.EnvFrom, 1)
+
+				t.Log("Run the generated shell with stub executables that report the mode seen by Ray and the driver")
+				bin := t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(bin, "ray"), []byte("#!/bin/sh\nprintf 'ray:%s\\n' \"$RAY_AUTH_MODE\"\n"), 0755))
+				require.NoError(t, os.WriteFile(filepath.Join(bin, "python3"), []byte("#!/bin/sh\n[ \"$1\" = -c ] && exit 0\nprintf 'driver:%s\\n' \"$RAY_AUTH_MODE\"\n"), 0755))
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, container.Command[0], append(container.Command[1:], container.Args...)...)
+				cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "POD_IP=127.0.0.1"}
+				mode := auth.inherited
+				if auth.explicit != "" {
+					mode = auth.explicit
+				}
+				if mode != "" {
+					cmd.Env = append(cmd.Env, "RAY_AUTH_MODE="+mode)
+				}
+				output, err := cmd.CombinedOutput()
+				require.NoError(t, err, string(output))
+				require.Contains(t, string(output), "ray:"+auth.want+"\n")
+				if launch.role != RoleWorker {
+					require.Contains(t, string(output), "driver:"+auth.want+"\n")
+				}
+			})
+		}
 	}
 }
 

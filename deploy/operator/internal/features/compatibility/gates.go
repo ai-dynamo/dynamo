@@ -105,4 +105,11 @@ var (
 		Name:             "GraphWideBackendInheritance",
 		MinOriginVersion: *semver.MustParse("1.8.0"),
 	}
+
+	// RayAuthModeDisabled sets RAY_AUTH_MODE=disabled on operator-generated vLLM Ray launches.
+	// Enabled for DGDs created by operator >= 1.8.0 so an upgrade does not roll Ray workloads.
+	RayAuthModeDisabled = Gate{
+		Name:             "RayAuthModeDisabled",
+		MinOriginVersion: *semver.MustParse("1.8.0"),
+	}
 )
