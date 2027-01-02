@@ -20,6 +20,7 @@ from dynamo.llm.exceptions import InvalidArgument
 from dynamo.sglang._compat import require_reasoning_kwargs
 from dynamo.sglang._disagg import validate_disagg_parallel_sampling
 from dynamo.sglang.args import Config
+from dynamo.sglang.engine_generate import new_sglang_request_id
 from dynamo.sglang.protocol import (
     DisaggSglangMultimodalRequest,
     SglangMultimodalRequest,
@@ -655,7 +656,7 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
 
         # Decode still needs the image/video grids to reconstruct M-RoPE positions.
         # Only prefill receives the encoded features through NIXL.
-        engine_rid = context.trace_id if context else None
+        engine_rid = new_sglang_request_id()
         nvtx_stages.engine_start(engine_rid)
         decode_stream = await self.engine.async_generate(
             input_ids=input_ids,
@@ -738,7 +739,7 @@ class MultimodalWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, str]):
                 "sampling_params": sampling_params,
                 "stream": True,
                 "external_trace_header": trace_header,
-                "rid": context.trace_id if context else None,
+                "rid": new_sglang_request_id(),
             }
             gen_params.update(
                 require_reasoning_kwargs(
@@ -893,7 +894,7 @@ class MultimodalPrefillWorkerHandler(
                 {"sampling_params": disagg_request.sampling_params}
             )
 
-            rid = context.trace_id or context.id()
+            rid = new_sglang_request_id()
             bootstrap_room = self._generate_bootstrap_room()
             results, tensor_id = await self._start_prefill_or_cancel(
                 disagg_request,

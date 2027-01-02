@@ -117,8 +117,22 @@ async def test_builds_pairs_sorts_scores_and_applies_top_n():
     assert raw_request is None
     assert request.text == [["query", "zero"], ["query", "one"], ["query", "two"]]
     assert request.is_cross_encoder_request is True
-    assert request.rid == ["rerank-trace-0", "rerank-trace-1", "rerank-trace-2"]
+    assert len(set(request.rid)) == 3
     assert request.external_trace_header == {"traceparent": "00-test"}
+
+
+@pytest.mark.asyncio
+async def test_requests_in_one_trace_get_different_request_ids():
+    handler, manager = _handler([0.1, 0.8])
+    for _ in range(2):
+        async for _output in handler.generate(
+            {"model": "reranker", "query": "query", "documents": ["a", "b"]},
+            _Context(),
+        ):
+            pass
+
+    (first, _), (second, _) = manager.requests
+    assert set(first.rid).isdisjoint(second.rid)
 
 
 @pytest.mark.asyncio
