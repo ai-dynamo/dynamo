@@ -32,21 +32,93 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn deserialize_typed_map<'de, D>(
+    deserializer: D,
+    field: &'static str,
+    is_expected: fn(&DiscoveryInstance) -> bool,
+) -> Result<HashMap<String, DiscoveryInstance>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let map: HashMap<String, DiscoveryInstance> = deserialize_null_default(deserializer)?;
+    if let Some((key, instance)) = map.iter().find(|(_, instance)| !is_expected(instance)) {
+        return Err(serde::de::Error::custom(format!(
+            "DiscoveryMetadata.{field} entry '{key}' has mismatched instance kind {:?}",
+            instance.id()
+        )));
+    }
+    Ok(map)
+}
+
+fn deserialize_endpoints<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, DiscoveryInstance>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_typed_map(deserializer, "endpoints", |instance| {
+        matches!(instance, DiscoveryInstance::Endpoint(_))
+    })
+}
+
+fn deserialize_model_cards<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, DiscoveryInstance>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let map = deserialize_typed_map(deserializer, "model_cards", |instance| {
+        matches!(instance, DiscoveryInstance::Model { .. })
+    })?;
+    let mut seen = HashSet::with_capacity(map.len());
+    for (key, instance) in &map {
+        if !seen.insert(instance.id()) {
+            return Err(serde::de::Error::custom(format!(
+                "DiscoveryMetadata.model_cards entry '{key}' duplicates model card {:?}",
+                instance.id()
+            )));
+        }
+    }
+    Ok(map)
+}
+
+fn deserialize_event_channels<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, DiscoveryInstance>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_typed_map(deserializer, "event_channels", |instance| {
+        matches!(instance, DiscoveryInstance::EventChannel { .. })
+    })
+}
+
+fn deserialize_event_sources<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, DiscoveryInstance>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_typed_map(deserializer, "event_sources", |instance| {
+        matches!(instance, DiscoveryInstance::EventSource { .. })
+    })
+}
+
 /// Metadata stored on each pod and exposed via HTTP endpoint
 /// This struct holds all discovery registrations for this pod instance
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DiscoveryMetadata {
     /// Registered endpoint instances (key: path string from EndpointInstanceId::to_path())
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_endpoints")]
     endpoints: HashMap<String, DiscoveryInstance>,
     /// Registered model card instances (key: path string from ModelCardInstanceId::to_path())
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_model_cards")]
     model_cards: HashMap<String, DiscoveryInstance>,
     /// Registered event channel instances (key: path string from EventChannelInstanceId::to_path())
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_event_channels")]
     event_channels: HashMap<String, DiscoveryInstance>,
     /// Registered event source instances (key: path string from EventSourceInstanceId::to_path())
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_event_sources")]
     event_sources: HashMap<String, DiscoveryInstance>,
 }
 
@@ -274,6 +346,20 @@ impl DiscoveryMetadata {
             model_cards: self.model_cards.clone(),
             ..Self::new()
         })
+    }
+
+    /// Returns a copy with any model card replaced by its accepted entry in `reconciled`.
+    pub(crate) fn with_reconciled_model_cards(
+        &self,
+        reconciled: &HashMap<DiscoveryInstanceId, DiscoveryInstance>,
+    ) -> Self {
+        let mut updated = self.clone();
+        for card in updated.model_cards.values_mut() {
+            if let Some(accepted) = reconciled.get(&card.id()) {
+                *card = accepted.clone();
+            }
+        }
+        updated
     }
 
     /// Get all registered instances (endpoints, model cards, and event channels)
@@ -665,5 +751,65 @@ mod tests {
         assert_eq!(metadata.get_all_endpoints().len(), 1);
         assert_eq!(metadata.get_all_model_cards().len(), 1);
         assert_eq!(metadata.get_all_event_channels().len(), 1);
+    }
+
+    #[test]
+    fn deserialize_rejects_mismatched_and_duplicate_model_records() {
+        use crate::discovery::{EventScope, EventTransport};
+
+        let endpoint = DiscoveryInstance::Endpoint(Instance {
+            namespace: "test".to_string(),
+            component: "comp1".to_string(),
+            endpoint: "ep1".to_string(),
+            instance_id: 1,
+            transport: TransportType::Nats("nats://localhost:4222".to_string()),
+            device_type: None,
+            request_plane_codec: None,
+        });
+        let model = DiscoveryInstance::Model {
+            namespace: "test".to_string(),
+            component: "comp1".to_string(),
+            endpoint: "ep1".to_string(),
+            instance_id: 1,
+            card_json: serde_json::json!({"runtime_config": {"total_kv_blocks": 100}}),
+            model_suffix: None,
+        };
+        let channel = DiscoveryInstance::EventChannel {
+            scope: EventScope::Component {
+                namespace: "test".to_string(),
+                component: "comp1".to_string(),
+            },
+            topic: "events".to_string(),
+            instance_id: 1,
+            transport: EventTransport::zmq("tcp://localhost:5000"),
+        };
+
+        for (field, wrong_instance) in [
+            ("endpoints", &model),
+            ("model_cards", &endpoint),
+            ("event_channels", &model),
+            ("event_sources", &channel),
+        ] {
+            let payload = serde_json::json!({
+                field: { "bad-entry": wrong_instance },
+            });
+            let err = serde_json::from_value::<DiscoveryMetadata>(payload).unwrap_err();
+            assert!(
+                err.to_string().contains(field),
+                "expected field name '{field}' in error: {err}"
+            );
+        }
+
+        let duplicate_models = serde_json::json!({
+            "model_cards": {
+                "key-a": model,
+                "key-b": model,
+            }
+        });
+        let err = serde_json::from_value::<DiscoveryMetadata>(duplicate_models).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicates model card"),
+            "unexpected error: {err}"
+        );
     }
 }

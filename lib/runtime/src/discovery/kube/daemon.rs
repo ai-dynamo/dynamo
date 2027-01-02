@@ -390,7 +390,7 @@ async fn event_loop(
             }
         }
 
-        let publication = changes.finish(&join_table);
+        let publication = changes.finish(&mut join_table);
         if !publication.state_changes.is_empty() || !publication.events.is_empty() {
             let mut state = outputs.list_state.write().await;
             for change in publication.state_changes {
@@ -912,6 +912,555 @@ mod tests {
 
         cancel_token.cancel();
         task.await.unwrap().unwrap();
+    }
+
+    struct DaemonWatchHarness {
+        client: super::super::KubeDiscoveryClient,
+        _readiness_tx: mpsc::Sender<ReadinessEvent>,
+        cr_tx: mpsc::Sender<CrEvent>,
+        event_tx: broadcast::Sender<DiscoveryEvent>,
+        cancel_token: CancellationToken,
+        task: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    impl DaemonWatchHarness {
+        async fn start(pods: &[(&str, &str)], initial_crs: Vec<DynamoWorkerMetadata>) -> Self {
+            use super::super::utils::{KubeDiscoveryTarget, test_slice};
+
+            let target = KubeDiscoveryTarget::Pod(TEST_POD_NAME.to_string());
+            let endpoints: Vec<_> = pods
+                .iter()
+                .map(|&(name, uid)| (name, uid, Some(true), Some(false)))
+                .collect();
+            let slice = test_slice("slice-a", &endpoints);
+            let (slice_reader, mut slice_writer) = reflector::store();
+            slice_writer.apply_watcher_event(&watcher::Event::Apply(slice));
+            let (cr_reader, mut cr_writer) = reflector::store();
+            for cr in initial_crs {
+                cr_writer.apply_watcher_event(&watcher::Event::Apply(cr));
+            }
+
+            let (readiness_tx, readiness_rx) = mpsc::channel(SOURCE_CHANNEL_CAPACITY);
+            let (cr_tx, cr_rx) = mpsc::channel(SOURCE_CHANNEL_CAPACITY);
+            let (state_tx, daemon_state) = watch::channel(DaemonState::Pending);
+            let (starting_model_cards, starting_model_cards_rx) = watch::channel(false);
+            let list_state: ListState = Arc::new(RwLock::new(HashMap::new()));
+            let (event_tx, _) = broadcast::channel(16);
+            let outputs = DaemonOutputs {
+                list_state: list_state.clone(),
+                event_tx: event_tx.clone(),
+                state_tx,
+            };
+            let cancel_token = CancellationToken::new();
+            let task = tokio::spawn({
+                let cancel_token = cancel_token.clone();
+                async move {
+                    event_loop(
+                        DiscoverySource::EndpointSlice(slice_reader),
+                        cr_reader,
+                        readiness_rx,
+                        cr_rx,
+                        starting_model_cards_rx,
+                        &outputs,
+                        &cancel_token,
+                    )
+                    .await
+                }
+            });
+
+            let kube_client =
+                KubeClient::try_from(kube::Config::new("http://127.0.0.1:1".parse().unwrap()))
+                    .unwrap();
+            let client = super::super::KubeDiscoveryClient {
+                instance_id: target.instance_id(),
+                metadata: Arc::new(RwLock::new(DiscoveryMetadata::new())),
+                pending: super::super::PendingUpdates::default(),
+                list_state,
+                event_tx: event_tx.clone(),
+                daemon_state,
+                starting_model_cards,
+                kube_client,
+                pod_info: PodInfo {
+                    pod_name: TEST_POD_NAME.to_string(),
+                    pod_namespace: "ns".to_string(),
+                    pod_uid: TEST_POD_UID.to_string(),
+                    mode: KubeDiscoveryMode::Pod,
+                    target,
+                },
+            };
+
+            readiness_tx.send(ReadinessEvent::Rebuild).await.unwrap();
+            cr_tx.send(CrEvent::Rebuild).await.unwrap();
+
+            Self {
+                client,
+                _readiness_tx: readiness_tx,
+                cr_tx,
+                event_tx,
+                cancel_token,
+                task,
+            }
+        }
+
+        fn overflow_broadcast(&self, base_instance_id: u64) {
+            for i in 0..=16u64 {
+                self.event_tx
+                    .send(DiscoveryEvent::Removed(
+                        DiscoveryInstance::Endpoint(Instance {
+                            namespace: "ns".to_string(),
+                            component: "comp".to_string(),
+                            endpoint: "filler".to_string(),
+                            instance_id: base_instance_id + i,
+                            transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
+                            device_type: None,
+                            request_plane_codec: None,
+                        })
+                        .id(),
+                    ))
+                    .unwrap();
+            }
+        }
+
+        async fn stop(self) {
+            self.cancel_token.cancel();
+            self.task.await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_worker_rejected_mutation_is_not_promoted_to_list_or_lagged_watch() {
+        use super::super::utils::KubeDiscoveryTarget;
+        use crate::discovery::{Discovery, DiscoveryQuery, startup_contract as contract};
+
+        let target = KubeDiscoveryTarget::Pod(TEST_POD_NAME.to_string());
+        let endpoint = |name: &str| {
+            DiscoveryInstance::Endpoint(Instance {
+                namespace: "ns".to_string(),
+                component: "comp".to_string(),
+                endpoint: name.to_string(),
+                instance_id: target.instance_id(),
+                transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
+                device_type: None,
+                request_plane_codec: None,
+            })
+        };
+        let model = |blocks: u64| DiscoveryInstance::Model {
+            namespace: "ns".to_string(),
+            component: "comp".to_string(),
+            endpoint: "ep".to_string(),
+            instance_id: target.instance_id(),
+            card_json: serde_json::json!({
+                "display_name": "model",
+                "runtime_config": {
+                    "total_kv_blocks": blocks,
+                    "taints": ["initial"]
+                }
+            }),
+            model_suffix: None,
+        };
+        let build_worker_cr = |endpoints: &[DiscoveryInstance], card: &DiscoveryInstance| {
+            let mut metadata = DiscoveryMetadata::new();
+            for ep in endpoints {
+                metadata.register_endpoint(ep.clone()).unwrap();
+            }
+            metadata.register_model_card(card.clone()).unwrap();
+            super::super::crd::build_cr(&target.cr_name(), TEST_POD_NAME, TEST_POD_UID, &metadata)
+                .unwrap()
+        };
+
+        let ep1 = endpoint("ep");
+        let ep2 = endpoint("ep-marker");
+        let original_card = model(100);
+        let mutated_card = model(98);
+
+        let harness = DaemonWatchHarness::start(
+            &[(TEST_POD_NAME, TEST_POD_UID)],
+            vec![build_worker_cr(std::slice::from_ref(&ep1), &original_card)],
+        )
+        .await;
+
+        let mut model_watch = harness
+            .client
+            .list_and_watch(DiscoveryQuery::AllModels, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            contract::next(&mut model_watch).await,
+            DiscoveryEvent::Added(original_card.clone())
+        );
+        assert_eq!(
+            contract::next(&mut model_watch).await,
+            DiscoveryEvent::Resync(vec![original_card.clone()])
+        );
+
+        let mut endpoint_watch = harness
+            .client
+            .list_and_watch(DiscoveryQuery::AllEndpoints, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            contract::next(&mut endpoint_watch).await,
+            DiscoveryEvent::Added(ep1.clone())
+        );
+        assert_eq!(
+            contract::next(&mut endpoint_watch).await,
+            DiscoveryEvent::Resync(vec![ep1.clone()])
+        );
+
+        // Attempt an immutable model-card change on the already-ready worker alongside a
+        // marker endpoint addition so we can wait deterministically for the daemon to finish.
+        harness
+            .cr_tx
+            .send(CrEvent::Apply(build_worker_cr(
+                &[ep1.clone(), ep2.clone()],
+                &mutated_card,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(
+            contract::next(&mut endpoint_watch).await,
+            DiscoveryEvent::Added(ep2.clone())
+        );
+        assert_eq!(
+            harness
+                .client
+                .list(DiscoveryQuery::AllModels)
+                .await
+                .unwrap(),
+            vec![original_card.clone()]
+        );
+
+        // Overflow the 16-slot broadcast channel without yielding so the model watch hits
+        // RecvError::Lagged and reconciles from list_state without promoting the rejected card.
+        harness.overflow_broadcast(10_000);
+        assert_eq!(
+            contract::next(&mut model_watch).await,
+            DiscoveryEvent::Resync(vec![original_card])
+        );
+
+        // Equivalent taint representation change (taints: [] -> omitted) on a ready worker emits
+        // no incremental event on the watch, while updating the JSON returned by list().
+        let ep3 = endpoint("ep-omitted-taints-marker");
+        let empty_taints_card = DiscoveryInstance::Model {
+            namespace: "ns".to_string(),
+            component: "comp".to_string(),
+            endpoint: "ep".to_string(),
+            instance_id: target.instance_id(),
+            card_json: serde_json::json!({
+                "display_name": "model",
+                "runtime_config": {
+                    "total_kv_blocks": 100,
+                    "taints": []
+                }
+            }),
+            model_suffix: None,
+        };
+        let omitted_taints_card = DiscoveryInstance::Model {
+            namespace: "ns".to_string(),
+            component: "comp".to_string(),
+            endpoint: "ep".to_string(),
+            instance_id: target.instance_id(),
+            card_json: serde_json::json!({
+                "display_name": "model",
+                "runtime_config": {
+                    "total_kv_blocks": 100
+                }
+            }),
+            model_suffix: None,
+        };
+        harness
+            .cr_tx
+            .send(CrEvent::Apply(build_worker_cr(
+                &[ep1.clone(), ep2.clone()],
+                &empty_taints_card,
+            )))
+            .await
+            .unwrap();
+        assert!(matches!(
+            contract::next(&mut model_watch).await,
+            DiscoveryEvent::ModelTaintsUpdated(update) if update.taints.is_empty()
+        ));
+        // Drain endpoint_watch's Resync from the broadcast overflow above before waiting on ep3.
+        let DiscoveryEvent::Resync(_) = contract::next(&mut endpoint_watch).await else {
+            panic!("expected endpoint_watch Resync after broadcast overflow");
+        };
+        harness
+            .cr_tx
+            .send(CrEvent::Apply(build_worker_cr(
+                &[ep1.clone(), ep2.clone(), ep3.clone()],
+                &omitted_taints_card,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(
+            contract::next(&mut endpoint_watch).await,
+            DiscoveryEvent::Added(ep3.clone())
+        );
+        assert_eq!(
+            harness
+                .client
+                .list(DiscoveryQuery::AllModels)
+                .await
+                .unwrap(),
+            vec![omitted_taints_card.clone()]
+        );
+
+        // A follow-up taint update arrives directly as the next event on model_watch,
+        // proving omitting empty taints emitted no intervening incremental model event.
+        let after_taint_card = DiscoveryInstance::Model {
+            namespace: "ns".to_string(),
+            component: "comp".to_string(),
+            endpoint: "ep".to_string(),
+            instance_id: target.instance_id(),
+            card_json: serde_json::json!({
+                "display_name": "model",
+                "runtime_config": {
+                    "total_kv_blocks": 100,
+                    "taints": ["after"]
+                }
+            }),
+            model_suffix: None,
+        };
+        harness
+            .cr_tx
+            .send(CrEvent::Apply(build_worker_cr(
+                &[ep1, ep2, ep3],
+                &after_taint_card,
+            )))
+            .await
+            .unwrap();
+        assert!(matches!(
+            contract::next(&mut model_watch).await,
+            DiscoveryEvent::ModelTaintsUpdated(update) if update.taints == vec!["after".to_string()]
+        ));
+
+        harness.stop().await;
+    }
+
+    #[tokio::test]
+    async fn malformed_cr_with_model_in_endpoints_keeps_list_and_watch_consistent() {
+        use super::super::utils::KubeDiscoveryTarget;
+        use crate::discovery::{Discovery, DiscoveryQuery, startup_contract as contract};
+
+        const MARKER_POD_NAME: &str = "marker-pod";
+        const MARKER_POD_UID: &str = "pod-uid-marker";
+
+        let worker_target = KubeDiscoveryTarget::Pod(TEST_POD_NAME.to_string());
+        let marker_target = KubeDiscoveryTarget::Pod(MARKER_POD_NAME.to_string());
+        let endpoint_for = |target: &KubeDiscoveryTarget, name: &str| {
+            DiscoveryInstance::Endpoint(Instance {
+                namespace: "ns".to_string(),
+                component: "comp".to_string(),
+                endpoint: name.to_string(),
+                instance_id: target.instance_id(),
+                transport: TransportType::Tcp("127.0.0.1:1234".to_string()),
+                device_type: None,
+                request_plane_codec: None,
+            })
+        };
+        let model = |blocks: u64| DiscoveryInstance::Model {
+            namespace: "ns".to_string(),
+            component: "comp".to_string(),
+            endpoint: "ep".to_string(),
+            instance_id: worker_target.instance_id(),
+            card_json: serde_json::json!({
+                "display_name": "model",
+                "runtime_config": {
+                    "total_kv_blocks": blocks,
+                    "taints": []
+                }
+            }),
+            model_suffix: None,
+        };
+        let build_cr = |target: &KubeDiscoveryTarget,
+                        pod_name: &str,
+                        pod_uid: &str,
+                        cr_uid: &str,
+                        rv: &str,
+                        endpoints: &[DiscoveryInstance],
+                        card: Option<&DiscoveryInstance>| {
+            let mut metadata = DiscoveryMetadata::new();
+            for ep in endpoints {
+                metadata.register_endpoint(ep.clone()).unwrap();
+            }
+            if let Some(card) = card {
+                metadata.register_model_card(card.clone()).unwrap();
+            }
+            let mut cr =
+                super::super::crd::build_cr(&target.cr_name(), pod_name, pod_uid, &metadata)
+                    .unwrap();
+            cr.metadata.uid = Some(cr_uid.to_string());
+            cr.metadata.resource_version = Some(rv.to_string());
+            cr
+        };
+
+        let ep1 = endpoint_for(&worker_target, "ep1");
+        let ep_malformed = endpoint_for(&worker_target, "ep-malformed");
+        let ep_after = endpoint_for(&worker_target, "ep-after");
+        let marker_ep = endpoint_for(&marker_target, "marker");
+        let original_card = model(100);
+        let mutated_card = model(98);
+
+        let harness = DaemonWatchHarness::start(
+            &[
+                (TEST_POD_NAME, TEST_POD_UID),
+                (MARKER_POD_NAME, MARKER_POD_UID),
+            ],
+            vec![build_cr(
+                &worker_target,
+                TEST_POD_NAME,
+                TEST_POD_UID,
+                "cr-uid-worker",
+                "1",
+                std::slice::from_ref(&ep1),
+                Some(&original_card),
+            )],
+        )
+        .await;
+
+        let mut model_watch = harness
+            .client
+            .list_and_watch(DiscoveryQuery::AllModels, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            contract::next(&mut model_watch).await,
+            DiscoveryEvent::Added(original_card.clone())
+        );
+        assert_eq!(
+            contract::next(&mut model_watch).await,
+            DiscoveryEvent::Resync(vec![original_card.clone()])
+        );
+
+        let mut endpoint_watch = harness
+            .client
+            .list_and_watch(DiscoveryQuery::AllEndpoints, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            contract::next(&mut endpoint_watch).await,
+            DiscoveryEvent::Added(ep1.clone())
+        );
+        assert_eq!(
+            contract::next(&mut endpoint_watch).await,
+            DiscoveryEvent::Resync(vec![ep1.clone()])
+        );
+
+        // Send a malformed CR placing a changed same-ID model card in `endpoints` alongside a
+        // valid new endpoint. Decoding must reject the CR and keep the last valid metadata so
+        // list() and watches stay in agreement (no Added(ep_malformed), no mutated card).
+        let mut malformed_cr = build_cr(
+            &worker_target,
+            TEST_POD_NAME,
+            TEST_POD_UID,
+            "cr-uid-worker",
+            "2",
+            &[ep1.clone(), ep_malformed.clone()],
+            None,
+        );
+        malformed_cr.spec.data["endpoints"]
+            .as_object_mut()
+            .unwrap()
+            .insert(
+                "misplaced-model".to_string(),
+                serde_json::to_value(&mutated_card).unwrap(),
+            );
+        harness
+            .cr_tx
+            .send(CrEvent::Apply(malformed_cr))
+            .await
+            .unwrap();
+
+        // Synchronize on a second ready pod's valid CR arriving over the same FIFO channel.
+        harness
+            .cr_tx
+            .send(CrEvent::Apply(build_cr(
+                &marker_target,
+                MARKER_POD_NAME,
+                MARKER_POD_UID,
+                "cr-uid-marker",
+                "1",
+                std::slice::from_ref(&marker_ep),
+                None,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(
+            contract::next(&mut endpoint_watch).await,
+            DiscoveryEvent::Added(marker_ep.clone())
+        );
+
+        let listed_endpoints = harness
+            .client
+            .list(DiscoveryQuery::AllEndpoints)
+            .await
+            .unwrap();
+        assert_eq!(listed_endpoints.len(), 2, "{listed_endpoints:?}");
+        assert!(listed_endpoints.contains(&ep1), "{listed_endpoints:?}");
+        assert!(
+            listed_endpoints.contains(&marker_ep),
+            "{listed_endpoints:?}"
+        );
+        assert!(
+            !listed_endpoints.contains(&ep_malformed),
+            "{listed_endpoints:?}"
+        );
+        assert_eq!(
+            harness
+                .client
+                .list(DiscoveryQuery::AllModels)
+                .await
+                .unwrap(),
+            vec![original_card.clone()]
+        );
+
+        // Lagging the model watch after the malformed CR still reconciles to the original card.
+        harness.overflow_broadcast(20_000);
+        assert_eq!(
+            contract::next(&mut model_watch).await,
+            DiscoveryEvent::Resync(vec![original_card.clone()])
+        );
+        let DiscoveryEvent::Resync(_) = contract::next(&mut endpoint_watch).await else {
+            panic!("expected endpoint_watch Resync after broadcast overflow");
+        };
+
+        // A subsequent valid CR on the same worker updates both watch and list() cleanly.
+        harness
+            .cr_tx
+            .send(CrEvent::Apply(build_cr(
+                &worker_target,
+                TEST_POD_NAME,
+                TEST_POD_UID,
+                "cr-uid-worker",
+                "3",
+                &[ep1.clone(), ep_after.clone()],
+                Some(&original_card),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(
+            contract::next(&mut endpoint_watch).await,
+            DiscoveryEvent::Added(ep_after.clone())
+        );
+        let listed_after = harness
+            .client
+            .list(DiscoveryQuery::AllEndpoints)
+            .await
+            .unwrap();
+        assert_eq!(listed_after.len(), 3, "{listed_after:?}");
+        assert!(listed_after.contains(&ep1), "{listed_after:?}");
+        assert!(listed_after.contains(&marker_ep), "{listed_after:?}");
+        assert!(listed_after.contains(&ep_after), "{listed_after:?}");
+        assert_eq!(
+            harness
+                .client
+                .list(DiscoveryQuery::AllModels)
+                .await
+                .unwrap(),
+            vec![original_card]
+        );
+
+        harness.stop().await;
     }
 
     fn make_cached(uid: &str) -> CachedCrMetadata {
