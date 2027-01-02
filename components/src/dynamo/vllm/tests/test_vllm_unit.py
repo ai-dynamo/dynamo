@@ -3574,7 +3574,9 @@ def _stub_register_vllm_model_deps(monkeypatch, vllm_main, dp_size=1):
     )
     monkeypatch.setattr(vllm_main, "get_spec_decode_runtime_data", lambda *_: None)
     monkeypatch.setattr(
-        vllm_main, "create_frontend_media_config", lambda _: (None, None)
+        vllm_main,
+        "create_frontend_media_config",
+        lambda _, *, media_io_kwargs: (None, None),
     )
 
 
