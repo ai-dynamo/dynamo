@@ -5,6 +5,7 @@
 
 import argparse
 import asyncio
+import gc
 import json
 import logging
 import os
@@ -13,7 +14,7 @@ import sys
 import tomllib
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 import torch
@@ -73,7 +74,8 @@ from dynamo.sglang.publisher import (
     finish_worker_teardown,
     set_forward_pass_metrics_worker_id,
 )
-from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler
+from dynamo.sglang.request_handlers import handler_base
+from dynamo.sglang.request_handlers.handler_base import BaseWorkerHandler, LoraMixin
 from dynamo.sglang.request_handlers.llm.decode_handler import DecodeWorkerHandler
 from dynamo.sglang.tests.conftest import make_cli_args_fixture
 
@@ -3054,6 +3056,220 @@ async def test_lora_registration_model_type_gate(
     assert captured["kv_cache_block_size"] == 32
     assert captured["runtime_config"] is lora_runtime_config
     assert "token_budget" in captured["runtime_config"].runtime_data
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_lora_lock_serializes_queued_load_and_subsequent_unload(
+    monkeypatch, tmp_path
+):
+    """Unloading a LoRA while a load is queued must not evict the lock entry.
+
+    Regression test for #21308: previously LoraMixin popped the lock from a
+    plain dict in finally:, letting a subsequent unload_lora acquire a second
+    lock and race with the queued load_lora during register_llm.
+    """
+    if sglang_register is None:
+        pytest.skip("dynamo.sglang.register is unavailable")
+
+    events: list[str] = []
+    unload_a_entered = asyncio.Event()
+    release_unload_a = asyncio.Event()
+    register_b_entered = asyncio.Event()
+    release_register_b = asyncio.Event()
+    unload_count = 0
+
+    async def fake_unload_lora_adapter(req):
+        nonlocal unload_count
+        unload_count += 1
+        call_num = unload_count
+        events.append(f"unload_{call_num}_start")
+        if call_num == 1:
+            unload_a_entered.set()
+            await release_unload_a.wait()
+        events.append(f"unload_{call_num}_end")
+        return SimpleNamespace(success=True, error_message=None)
+
+    async def fake_load_lora_adapter(req):
+        events.append("load_b_engine")
+        return SimpleNamespace(success=True, error_message=None)
+
+    async def fake_register_llm(**kw):
+        events.append("load_b_register_start")
+        register_b_entered.set()
+        await release_register_b.wait()
+        events.append("load_b_register_end")
+
+    async def fake_unregister_llm(**kw):
+        events.append("unregister")
+
+    async def fake_get_runtime_config(engine, server_args, dynamo_args):
+        return SimpleNamespace(runtime_data={})
+
+    fake_lora_manager = MagicMock()
+    fake_lora_manager.download_lora = AsyncMock(
+        return_value={"status": "success", "local_path": str(tmp_path / "v2")}
+    )
+
+    monkeypatch.setattr(handler_base, "register_llm", fake_register_llm)
+    monkeypatch.setattr(handler_base, "unregister_llm", fake_unregister_llm)
+    monkeypatch.setattr(handler_base, "get_lora_manager", lambda: fake_lora_manager)
+    monkeypatch.setattr(handler_base, "lora_name_to_id", lambda name: 202)
+    monkeypatch.setattr(sglang_register, "get_runtime_config", fake_get_runtime_config)
+
+    class _Host(LoraMixin):
+        pass
+
+    handler = _Host()
+    handler.engine = MagicMock()
+    handler.engine.tokenizer_manager = MagicMock()
+    handler.engine.tokenizer_manager.load_lora_adapter = AsyncMock(
+        side_effect=fake_load_lora_adapter
+    )
+    handler.engine.tokenizer_manager.unload_lora_adapter = AsyncMock(
+        side_effect=fake_unload_lora_adapter
+    )
+    handler.generate_endpoint = MagicMock()
+    config = MagicMock()
+    config.serving_mode = DisaggregationMode("agg")
+    config.server_args.model_path = "/models/base"
+    config.server_args.page_size = 16
+    config.server_args.dcp_size = 1
+    config.dynamo_args.endpoint_types = "chat"
+    handler.config = config
+    handler._init_lora_tracking()
+
+    handler.lora_id_for_name["tenant-a"] = 101
+    handler.lora_name_to_path["tenant-a"] = str(tmp_path / "v1")
+
+    async def run_unload():
+        return [c async for c in handler.unload_lora({"lora_name": "tenant-a"})]
+
+    async def run_load():
+        return [
+            c
+            async for c in handler.load_lora(
+                {"lora_name": "tenant-a", "source": {"uri": "s3://bucket/v2"}}
+            )
+        ]
+
+    # Task A starts unloading and pauses while holding the per-LoRA lock.
+    task_a = asyncio.create_task(run_unload())
+    await asyncio.wait_for(unload_a_entered.wait(), timeout=2.0)
+
+    # Task B queues behind Task A on the same lock.
+    task_b = asyncio.create_task(run_load())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    # Let Task A finish unloading; Task B wakes up and pauses inside register_llm.
+    release_unload_a.set()
+    res_a = await asyncio.wait_for(task_a, timeout=2.0)
+    assert res_a[-1]["status"] == "success"
+    await asyncio.wait_for(register_b_entered.wait(), timeout=2.0)
+
+    # Task C arrives while Task B is still holding the lock in register_llm.
+    task_c = asyncio.create_task(run_unload())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    # Task C must stay blocked until Task B finishes; no concurrent unload.
+    assert "unload_2_start" not in events, f"concurrent unload raced load: {events}"
+
+    release_register_b.set()
+    res_b = await asyncio.wait_for(task_b, timeout=2.0)
+    res_c = await asyncio.wait_for(task_c, timeout=2.0)
+
+    assert res_b[-1]["status"] == "success"
+    assert res_c[-1]["status"] == "success"
+    assert "tenant-a" not in handler.lora_id_for_name
+    assert events == [
+        "unload_1_start",
+        "unload_1_end",
+        "unregister",
+        "load_b_engine",
+        "load_b_register_start",
+        "load_b_register_end",
+        "unload_2_start",
+        "unload_2_end",
+        "unregister",
+    ]
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.asyncio
+async def test_lora_lock_survives_failed_load_with_waiter_and_reclaims_when_idle(
+    monkeypatch,
+):
+    """A failed load_lora must keep the lock shared with queued waiters, and
+    reclaim the weak entry once no coroutine holds or awaits it.
+    """
+    fail_entered = asyncio.Event()
+    release_fail = asyncio.Event()
+    second_entered = asyncio.Event()
+    release_second = asyncio.Event()
+    download_calls = 0
+
+    async def fake_download(uri):
+        nonlocal download_calls
+        download_calls += 1
+        if download_calls == 1:
+            fail_entered.set()
+            await release_fail.wait()
+            return {"status": "error", "message": "transient download error"}
+        second_entered.set()
+        await release_second.wait()
+        return {"status": "error", "message": "second failure"}
+
+    fake_lora_manager = MagicMock()
+    fake_lora_manager.download_lora = AsyncMock(side_effect=fake_download)
+    monkeypatch.setattr(handler_base, "get_lora_manager", lambda: fake_lora_manager)
+
+    class _Host(LoraMixin):
+        pass
+
+    handler = _Host()
+    handler.engine = MagicMock()
+    handler.generate_endpoint = None
+    handler.config = None
+    handler._init_lora_tracking()
+
+    async def run_load():
+        return [
+            c
+            async for c in handler.load_lora(
+                {"lora_name": "tenant-b", "source": {"uri": "s3://bucket/b"}}
+            )
+        ]
+
+    task_1 = asyncio.create_task(run_load())
+    await asyncio.wait_for(fail_entered.wait(), timeout=2.0)
+
+    # Task 2 queues on the same lock while Task 1 is failing.
+    task_2 = asyncio.create_task(run_load())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+
+    # Release Task 1 -> fails; Task 2 acquires the same lock and pauses.
+    release_fail.set()
+    res_1 = await asyncio.wait_for(task_1, timeout=2.0)
+    assert res_1[-1]["status"] == "error"
+    await asyncio.wait_for(second_entered.wait(), timeout=2.0)
+
+    # Task 3 must NOT enter download_lora concurrently with Task 2.
+    task_3 = asyncio.create_task(run_load())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert download_calls == 2
+
+    release_second.set()
+    await asyncio.wait_for(task_2, timeout=2.0)
+    await asyncio.wait_for(task_3, timeout=2.0)
+    assert download_calls == 3
+
+    del task_1, task_2, task_3
+    gc.collect()
+    assert "tenant-b" not in handler._lora_load_locks
 
 
 async def _real_shaped_metrics_task() -> asyncio.Task:
