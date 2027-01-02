@@ -411,6 +411,36 @@ func TestLPXRestartUsesPersistedSelectionAndCurrentChildStatus(t *testing.T) {
 	}
 }
 
+func TestLPXLegacyRestartDuringHandoff(t *testing.T) {
+	ctx := t.Context()
+	child, source, kube := newLPXHandoffFixture(t, "node-local-v2-lpu-only")
+	handoff := &dgdLPXHandoff{client: kube}
+	pcs := &grovev1alpha1.PodCliqueSet{Name: dynamo.PCSNameForLPX(child), Namespace: child.Namespace, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(child, v1alpha1.GroupVersion.WithKind("LPXGraphDeployment"))}}
+	pcs.Spec.Template.Cliques = []*grovev1alpha1.PodCliqueTemplateSpec{{}}
+	require.NoError(t, kube.Create(ctx, pcs))
+	source.Spec.Restart = &v1beta1.Restart{ID: "next", Strategy: &v1beta1.RestartStrategy{Type: v1beta1.RestartStrategyTypeParallel}}
+	status := source.Status.DeepCopy()
+	status.Restart = &v1beta1.RestartStatus{ObservedID: "next", Phase: v1beta1.RestartPhaseRestarting, InProgress: []string{"lpx"}}
+	require.NoError(t, handoff.recordRestartSelection(ctx, source, status))
+	source.Status = *status
+	child.Annotations[dynamo.LPXRestartAnnotation] = "next"
+	revision, err := dynamo.LPXInputRevision(source, "next")
+	require.NoError(t, err)
+	child.Spec.InputRevision = revision
+	require.NoError(t, kube.Update(ctx, child))
+	pcs.Spec.Template.Cliques[0].Annotations = map[string]string{consts.RestartAnnotation: "next"}
+	require.NoError(t, kube.Update(ctx, pcs))
+	adopted, err := handoff.Reconcile(ctx, source)
+	require.NoError(t, err)
+	require.Equal(t, child.Spec, adopted.Spec)
+	require.Equal(t, source.Generation, dynamo.LPXRestartGeneration(adopted))
+	require.Empty(t, dynamo.LPXRestartRevision(adopted.Annotations))
+	source.Status.Restart = nil
+	retry, err := handoff.Reconcile(ctx, source)
+	require.NoError(t, err)
+	require.Equal(t, adopted, retry)
+}
+
 func TestParallelRestartStartsAllLPXAndOrdinaryWorkloadsBeforeReadiness(t *testing.T) {
 	t.Log("Create two independent LPX workloads and an already-ready frontend")
 	child, source, kube := newLPXHandoffFixture(t, "node-local-v2-lpu-only")
@@ -492,12 +522,20 @@ func TestParallelRestartStartsAllLPXAndOrdinaryWorkloadsBeforeReadiness(t *testi
 	require.Equal(t, v1beta1.RestartPhaseRestarting, result.Status.Restart.Phase)
 	require.Contains(t, result.Status.Restart.InProgress, "second")
 
+	lpxSet := pcs.DeepCopy()
+	lpxSet.Name = dynamo.PCSNameForLPX(child)
+	lpxSet.ResourceVersion = ""
+	lpxSet.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(child, v1alpha1.GroupVersion.WithKind("LPXGraphDeployment"))}
+	require.NoError(t, kube.Create(t.Context(), lpxSet))
 	t.Log("Both ready LPX workloads still wait for the ordinary component")
 	child.Status.Components["second"] = child.Status.Components["lpx"]
 	meta.SetStatusCondition(&child.Status.Conditions, metav1.Condition{
 		Type: v1alpha1.LPXReadyCondition, Status: metav1.ConditionTrue, ObservedGeneration: child.Generation, Reason: "Ready",
 	})
 	require.NoError(t, kube.Status().Update(t.Context(), child))
+	require.Nil(t, program.lpxRestartProgress.observeRestart(t.Context(), source))
+	lpxSet.Spec.Template.Cliques[0].Annotations[dynamo.LPXRestartRevisionAnnotation] = dynamo.LPXRestartRevision(child.Annotations)
+	require.NoError(t, kube.Update(t.Context(), lpxSet))
 	result, err = program.Reconcile(t.Context(), workloadProgramRequest{DGD: source})
 	require.NoError(t, err)
 	require.Equal(t, v1beta1.RestartPhaseRestarting, result.Status.Restart.Phase)
@@ -542,6 +580,17 @@ func TestParallelRestartStartsAllLPXAndOrdinaryWorkloadsBeforeReadiness(t *testi
 	retry, err := program.lpx.Reconcile(t.Context(), source)
 	require.NoError(t, err)
 	require.Equal(t, child, retry)
+	child.Spec.RestartGeneration = 0
+	require.NoError(t, kube.Update(t.Context(), child))
+	retry, err = program.lpx.Reconcile(t.Context(), source)
+	require.NoError(t, err)
+	require.Equal(t, child, retry)
+	source.Generation++
+	meta.FindStatusCondition(source.Status.Conditions, dynamo.LPXRestartSelected).ObservedGeneration = source.Generation
+	next, err := program.lpx.Reconcile(t.Context(), source)
+	require.NoError(t, err)
+	require.Equal(t, source.Generation, next.Spec.RestartGeneration)
+	require.NotEqual(t, dynamo.LPXRestartRevision(child.Annotations), dynamo.LPXRestartRevision(next.Annotations))
 }
 
 func TestLPXHandoffOrdinaryScalingPreservesReadiness(t *testing.T) {

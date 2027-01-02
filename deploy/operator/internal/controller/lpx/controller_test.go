@@ -3936,18 +3936,26 @@ func TestLPXTemplateChangeDuringDownload(t *testing.T) {
 				require.EqualValues(t, 1, child.Status.Components["lpx"].UpdatedReplicas)
 				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
 				require.Equal(t, rv, pcs.ResourceVersion)
-				legacy := pcs.DeepCopy()
-				for _, template := range legacy.Spec.Template.Cliques {
-					template.Annotations[dynamo.LPXRestartRevisionAnnotation] = "tenant"
+				for _, template := range pcs.Spec.Template.Cliques {
+					delete(template.Annotations, dynamo.LPXRestartRevisionAnnotation)
 				}
+				require.NoError(t, r.Update(ctx, pcs))
+				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dgd), dgd))
 				dgd.Status.Restart = &v1beta1.RestartStatus{ObservedID: "manual", Phase: v1beta1.RestartPhaseCompleted}
-				copy := child.DeepCopy()
-				adoptCompletedRestart(copy, dgd, legacy)
-				require.Empty(t, dynamo.LPXRestartRevision(copy.Annotations))
+				require.NoError(t, r.Status().Update(ctx, dgd))
+				for range 2 {
+					reconcileAndReload(t, r, child)
+					require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
+					require.NotContains(t, pcs.Spec.Template.Cliques[0].Annotations, dynamo.LPXRestartRevisionAnnotation)
+				}
 				dgd.Status.Restart.Phase = v1beta1.RestartPhaseRestarting
+				require.NoError(t, r.Status().Update(ctx, dgd))
+				child.Annotations[dynamo.LPXRestartRevisionAnnotation] = dynamo.NewLPXRestartRevision("manual")
 				child.Generation++
-				adoptCompletedRestart(child, dgd, legacy)
-				require.NotEmpty(t, dynamo.LPXRestartRevision(child.Annotations))
+				require.NoError(t, r.Update(ctx, child))
+				reconcileAndReload(t, r, child)
+				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
+				require.Equal(t, dynamo.LPXRestartRevision(child.Annotations), pcs.Spec.Template.Cliques[0].Annotations[dynamo.LPXRestartRevisionAnnotation])
 			}
 		})
 	}

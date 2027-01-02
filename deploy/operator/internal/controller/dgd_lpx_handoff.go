@@ -9,8 +9,11 @@ import (
 
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	v1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
+	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -44,7 +47,22 @@ func (r *dgdLPXHandoff) Reconcile(ctx context.Context, source *v1beta1.DynamoGra
 		return nil, err
 	}
 	selection := dynamo.LPXRestartPending(source, child)
-	if exists && selection == 0 && child.Spec.InputRevision == revision &&
+	legacy := false
+	if exists && restart != "" && child.Annotations[dynamo.LPXRestartAnnotation] == restart && (selection != 0 || dynamo.LPXRestartRevision(child.Annotations) != "") && source.Status.Restart != nil {
+		pcs, err := restartTemplates(ctx, r.client, child)
+		if err != nil {
+			return nil, err
+		}
+		legacy = pcs != nil && dynamo.LPXLegacyRestart(source, child, pcs)
+		if legacy && r.reader != nil {
+			live, err := restartTemplates(ctx, r.reader, child)
+			if err != nil {
+				return nil, err
+			}
+			legacy = live != nil && dynamo.LPXLegacyRestart(source, child, live)
+		}
+	}
+	if exists && !legacy && selection == 0 && child.Spec.InputRevision == revision &&
 		child.Annotations[dynamo.LPXRestartAnnotation] == restart {
 		return child, nil
 	}
@@ -66,7 +84,9 @@ func (r *dgdLPXHandoff) Reconcile(ctx context.Context, source *v1beta1.DynamoGra
 		}
 	}
 	child.Spec.InputRevision = revision
-	if selection != 0 || restart != "" && restart != child.Annotations[dynamo.LPXRestartAnnotation] {
+	if legacy {
+		metav1.SetMetaDataAnnotation(&child.ObjectMeta, dynamo.LPXRestartRevisionAnnotation, fmt.Sprintf("legacy/%d", max(selection, dynamo.LPXRestartGeneration(child))))
+	} else if selection != 0 || restart != "" && restart != child.Annotations[dynamo.LPXRestartAnnotation] {
 		child.Spec.RestartGeneration = selection
 		marker := fmt.Sprintf("%s/%d", dynamo.NewLPXRestartRevision(restart), selection)
 		metav1.SetMetaDataAnnotation(&child.ObjectMeta, dynamo.LPXRestartRevisionAnnotation, marker)
@@ -78,4 +98,48 @@ func (r *dgdLPXHandoff) Reconcile(ctx context.Context, source *v1beta1.DynamoGra
 		err = r.client.Create(ctx, child)
 	}
 	return child, err
+}
+
+func restartTemplates(ctx context.Context, reader client.Reader, child *v1alpha1.LPXGraphDeployment) (*grovev1alpha1.PodCliqueSet, error) {
+	pcs := &grovev1alpha1.PodCliqueSet{}
+	err := reader.Get(ctx, client.ObjectKey{Namespace: child.Namespace, Name: dynamo.PCSNameForLPX(child)}, pcs)
+	if err != nil || !metav1.IsControlledBy(pcs, child) || !pcs.DeletionTimestamp.IsZero() {
+		return nil, client.IgnoreNotFound(err)
+	}
+	return pcs, nil
+}
+
+func (r *dgdLPXHandoff) restartReader() client.Reader {
+	if r.reader != nil {
+		return r.reader
+	}
+	return r.client
+}
+
+func (r *dgdLPXHandoff) recordRestartSelection(ctx context.Context, source *v1beta1.DynamoGraphDeployment, status *v1beta1.DynamoGraphDeploymentStatus) error {
+	previous, selected := source.Status.Restart, status.Restart
+	if !source.HasLPXComponent() || selected == nil || selected.Phase != v1beta1.RestartPhaseRestarting || previous != nil && previous.ObservedID == selected.ObservedID {
+		return nil
+	}
+	condition := metav1.Condition{Type: dynamo.LPXRestartSelected, Status: metav1.ConditionTrue, ObservedGeneration: source.Generation, Reason: "RestartSelected", Message: "Selected a restart for a graph with LPX components"}
+	reader := r.restartReader()
+	child := &v1alpha1.LPXGraphDeployment{}
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(source), child); client.IgnoreNotFound(err) != nil {
+		return err
+	} else if err == nil && metav1.IsControlledBy(child, source) && child.DeletionTimestamp.IsZero() {
+		pcs, err := restartTemplates(ctx, reader, child)
+		if err != nil {
+			return err
+		}
+		if pcs != nil {
+			for _, c := range pcs.Spec.Template.Cliques {
+				if c.Annotations[consts.RestartAnnotation] != selected.ObservedID {
+					condition.Reason = dynamo.LPXRestartTokenChanged
+					break
+				}
+			}
+		}
+	}
+	meta.SetStatusCondition(&status.Conditions, condition)
+	return nil
 }

@@ -97,6 +97,17 @@ func (r *lpxRestartProgressResolver) observeRestart(
 		return nil
 	}
 
+	if marker := dynamo.LPXRestartRevision(child.Annotations); marker != "" && dynamo.LPXRestartGeneration(child) > 0 {
+		pcs, err := restartTemplates(ctx, r.reader, child)
+		if err != nil || pcs == nil || len(pcs.Spec.Template.Cliques) == 0 {
+			return nil
+		}
+		for _, template := range pcs.Spec.Template.Cliques {
+			if template.Annotations[dynamo.LPXRestartRevisionAnnotation] != marker {
+				return nil
+			}
+		}
+	}
 	// Skip input hashing until the child reports current readiness.
 	ready := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
 	if ready == nil || ready.Status != metav1.ConditionTrue || ready.ObservedGeneration != child.Generation {

@@ -27,7 +27,7 @@ import (
 	podcontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller/pods"
 
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
-	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
+
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -195,7 +195,9 @@ func (p *groveProgram) Reconcile(
 	programResult.Status.Restart = restart.Status
 	restartChanged := !apiequality.Semantic.DeepEqual(req.DGD.Status.Restart, restart.Status)
 
-	recordLPXRestartSelection(req.DGD, &programResult.Status)
+	if err := p.lpx.recordRestartSelection(ctx, req.DGD, &programResult.Status); err != nil {
+		return programResult, err
+	}
 
 	groveResult, err := p.workloads.Reconcile(
 		ctx,
@@ -287,11 +289,4 @@ func (p *groveProgram) Reconcile(
 		programResult.RequeueAfter = time.Nanosecond
 	}
 	return programResult, nil
-}
-
-func recordLPXRestartSelection(source *nvidiacomv1beta1.DynamoGraphDeployment, status *nvidiacomv1beta1.DynamoGraphDeploymentStatus) {
-	previous, selected := source.Status.Restart, status.Restart
-	if source.HasLPXComponent() && selected != nil && selected.Phase == nvidiacomv1beta1.RestartPhaseRestarting && (previous == nil || previous.ObservedID != selected.ObservedID) {
-		meta.SetStatusCondition(&status.Conditions, metav1.Condition{Type: dynamo.LPXRestartSelected, Status: metav1.ConditionTrue, ObservedGeneration: source.Generation, Reason: "RestartSelected", Message: "Selected a restart for a graph with LPX components"})
-	}
 }

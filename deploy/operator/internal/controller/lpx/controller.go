@@ -222,7 +222,10 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 	var pendingPlacement map[string]bool
 	var applied bool
 	if pcs != nil {
-		adoptCompletedRestart(deployment, dgd, pcs)
+		if dynamo.LPXRestartRevision(deployment.Annotations) != "" && dynamo.LPXLegacyRestart(dgd, deployment, pcs) {
+			deployment.Annotations = maps.Clone(deployment.Annotations)
+			delete(deployment.Annotations, dynamo.LPXRestartRevisionAnnotation)
+		}
 		if !pcs.DeletionTimestamp.IsZero() {
 			r.waitForGrove(deployment, dgd, pcs)
 			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for PodCliqueSet garbage collection")
@@ -325,7 +328,7 @@ func (r *graphReconciler) matchingDGD(ctx context.Context, deployment *v1alpha1.
 	restartToken := dynamo.LPXRestartToken(dgd, deployment.Annotations[dynamo.LPXRestartAnnotation])
 	if revision, err := dynamo.LPXInputRevision(dgd, restartToken); err != nil {
 		return nil, fmt.Errorf("compute DynamoGraphDeployment input revision: %w", err)
-	} else if deployment.Spec.InputRevision != revision || dynamo.LPXRestartPending(dgd, deployment) != 0 {
+	} else if deployment.Spec.InputRevision != revision || dynamo.LPXRestartGeneration(deployment) > dgd.Generation || dynamo.LPXRestartPending(dgd, deployment) != 0 {
 		if deployment.Status.ObservedGeneration != deployment.Generation {
 			clearUpdatedReplicas(deployment)
 		}
@@ -1033,22 +1036,6 @@ func placementWidthPending(pcs *grovev1alpha1.PodCliqueSet, w *lpx.Workload) boo
 		}
 	}
 	return false
-}
-
-// A legacy operator can complete a restart with the bare token while leaving
-// the newer child annotation intact. Use that template for this observation.
-func adoptCompletedRestart(child *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet) {
-	restart := dgd.Status.Restart
-	if restart == nil || restart.Phase != v1beta1.RestartPhaseCompleted && (child.Status.ObservedGeneration != child.Generation || !meta.IsStatusConditionTrue(child.Status.Conditions, v1alpha1.LPXReadyCondition)) || restart.ObservedID != child.Annotations[dynamo.LPXRestartAnnotation] || dynamo.LPXRestartRevision(child.Annotations) == "" {
-		return
-	}
-	for _, template := range pcs.Spec.Template.Cliques {
-		if template.Annotations[consts.RestartAnnotation] != restart.ObservedID || template.Annotations[dynamo.LPXRestartRevisionAnnotation] == child.Annotations[dynamo.LPXRestartRevisionAnnotation] {
-			return
-		}
-	}
-	child.Annotations = maps.Clone(child.Annotations)
-	delete(child.Annotations, dynamo.LPXRestartRevisionAnnotation)
 }
 
 func clearUpdatedReplicas(deployment *v1alpha1.LPXGraphDeployment) bool {
