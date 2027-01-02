@@ -191,7 +191,8 @@ The Dynamo Frontend then forwards it to the Dynamo Triton Runtime as a single `B
 The Dynamo Triton Runtime reads the input/output tensor names from `config.pbtxt`.
 Any model, leaf or ensemble, that declares exactly one `TYPE_STRING` input and exactly one `TYPE_FP32` output serves classify unchanged.
 The `STRING` input must declare `dims: [ 1 ]` or `dims: [ -1 ]` (one string per request item); other layouts are rejected at startup.
-Every other input must set `optional: true`, because the worker sends only the `STRING` input; a model with another required input is rejected at startup.
+Every other input must set `optional: true`, because the worker sends only the `STRING` input and the [request controls](#request-controls) the client sets; a model with another required input is rejected at startup.
+When the model also declares optional `TYPE_STRING` control inputs, the text input is its one required `TYPE_STRING` input.
 An ensemble that runs tokenization inside Triton (Python-backend tokenizer plus a TensorRT plan wired through `ensemble_scheduling`) is the intended shape:
 
 ```protobuf
@@ -203,8 +204,44 @@ output [ { name: "probs" data_type: TYPE_FP32   dims: [ -1 ] } ]
 ensemble_scheduling { ... }
 ```
 
-When the model has more than one `BYTES` input or `FP32` output, disambiguate with `--classify-input-name` / `--classify-output-name`.
+When the model has several required `TYPE_STRING` inputs, several that are all optional, or more than one `FP32` output, disambiguate with `--classify-input-name` / `--classify-output-name`.
 Class labels come from Triton's own `label_filename` on the output when set; when absent, response `label` fields are `null`.
+
+### Request Controls
+
+The classify and embeddings workers read `model`, `input`, `user`, `request_id`, and `nvext` themselves, and `encoding_format` for embeddings.
+A request control, such as `truncate_prompt_tokens`, `truncation_side`, `add_special_tokens`, `use_activation`, `cache_salt`, `mm_processor_kwargs`, a non-zero `priority` (classify), or `dimensions` (embeddings), reaches the model only when the model declares an optional input with the same name and `dims: [ 1 ]`.
+Otherwise the request is rejected with HTTP 400.
+A field left unset or at its default, such as `priority: 0`, sends nothing.
+The model decides what a control means; the worker only forwards the value.
+
+The worker sends each control as a tensor in the text input's shape, one value per prompt, and checks that the JSON value fits the declared type:
+
+| JSON value      | Declared input type                                                                              |
+|-----------------|--------------------------------------------------------------------------------------------------|
+| boolean         | `TYPE_BOOL`                                                                                      |
+| integer         | `TYPE_INT8` to `TYPE_INT64`, `TYPE_UINT8` to `TYPE_UINT64`, within range; `TYPE_FP32`, `TYPE_FP64` |
+| number          | `TYPE_FP32` (finite), `TYPE_FP64`                                                                |
+| string          | `TYPE_STRING`                                                                                    |
+| object or array | `TYPE_STRING`, as its JSON text                                                                  |
+
+A value that does not fit is rejected with HTTP 400.
+In an ensemble, map each control input to the step that applies it through `ensemble_scheduling`, and declare it `optional: true` in that step too, for example the tokenizer:
+
+```protobuf
+input [
+  { name: "TEXT"                   data_type: TYPE_STRING dims: [ 1 ] },
+  { name: "truncate_prompt_tokens" data_type: TYPE_INT64  dims: [ 1 ] optional: true },
+  { name: "truncation_side"        data_type: TYPE_STRING dims: [ 1 ] optional: true }
+]
+ensemble_scheduling { step [ {
+  model_name: "tokenizer"
+  input_map { key: "TEXT" value: "TEXT" }
+  input_map { key: "truncate_prompt_tokens" value: "truncate_prompt_tokens" }
+  input_map { key: "truncation_side" value: "truncation_side" }
+  output_map { key: "input_ids" value: "input_ids" }
+}, ... ] }
+```
 
 ### Launching the Worker and Issuing a Request
 
@@ -241,10 +278,7 @@ The response shape mirrors vLLM's `/classify`:
 
 - Text input only (`"input": "..."` or `"input": ["..."]`); token-ID variants (`Tokens` / `TokenBatch`) return HTTP 400.
 - Pooling (`/v1/pooling`) is not yet served by the Dynamo Triton Runtime; requests with `encoding_format` set are rejected.
-- `use_activation`, `add_special_tokens`, `truncate_prompt_tokens`, and `truncation_side` are rejected with HTTP 400.
-  The model owns tokenization and the classify head's activation.
-  The Dynamo Triton Runtime can neither apply nor skip them.
-  A silent no-op would let clients relying on those semantics get a different classification per backend.
+- `use_activation`, `add_special_tokens`, `truncate_prompt_tokens`, `truncation_side`, `mm_processor_kwargs`, `cache_salt`, and a non-zero `priority` reach the model only as declared [request controls](#request-controls); otherwise they are rejected with HTTP 400.
 - To serve the same underlying model on both `/v2/models/{name}/infer` (tensor) and `/v1/classify`, run two Dynamo Triton Runtime processes against the same `--model-repository` — one with the default `--task=tensor` and one with `--task=classify`.
 - Model aliases (multiple served names for one card) are not honored on this path.
 
@@ -258,7 +292,8 @@ The Dynamo Frontend translates the embeddings JSON into a Dynamo tensor request,
 The Dynamo Triton Runtime auto-detects the input/output tensor names from `config.pbtxt`.
 Any model (leaf plan or ensemble) that declares exactly one `TYPE_STRING` input and exactly one `TYPE_FP32` output serves embeddings unchanged.
 The `STRING` input must declare `dims: [ 1 ]` or `dims: [ -1 ]` (one string per request item); other layouts are rejected at startup.
-Every other input must set `optional: true`, because the worker sends only the `STRING` input; a model with another required input is rejected at startup.
+Every other input must set `optional: true`, because the worker sends only the `STRING` input and the [request controls](#request-controls) the client sets; a model with another required input is rejected at startup.
+When the model also declares optional `TYPE_STRING` control inputs, the text input is its one required `TYPE_STRING` input.
 An ensemble that runs tokenization inside Triton (Python-backend tokenizer plus a TensorRT plan wired through `ensemble_scheduling`) is the intended shape:
 
 ```protobuf
@@ -270,7 +305,7 @@ output [ { name: "embedding" data_type: TYPE_FP32   dims: [ 768 ] } ]
 ensemble_scheduling { ... }
 ```
 
-When the model has more than one `BYTES` input or `FP32` output, disambiguate with `--embeddings-input-name` / `--embeddings-output-name`.
+When the model has several required `TYPE_STRING` inputs, several that are all optional, or more than one `FP32` output, disambiguate with `--embeddings-input-name` / `--embeddings-output-name`.
 The output vector length is whatever the model's `FP32` output declares; the Dynamo Triton Runtime does not reshape or truncate it.
 
 ### Model Repository Layout
@@ -316,8 +351,7 @@ The Dynamo Frontend then forwards the base64 string unchanged when the client se
 ### Notes and Limitations
 
 - Text input only (`"input": "..."` or `"input": ["..."]`); token-ID variants (`Tokens` / `TokenBatch`) return HTTP 400.
-- `dimensions` (Matryoshka truncation), `add_special_tokens`, and `truncate_prompt_tokens` are rejected with HTTP 400.
-  The model owns tokenization and the output dimension is fixed by the model; a silent no-op would let clients relying on those semantics get a different embedding per backend.
+- `dimensions` (Matryoshka truncation), `add_special_tokens`, and `truncate_prompt_tokens` reach the model only as declared [request controls](#request-controls); otherwise they are rejected with HTTP 400.
 - `encoding_format` only accepts `"float"` (default) and `"base64"`; other values return HTTP 400.
 - To serve the same underlying model on both `/v2/models/{name}/infer` (tensor) and `/v1/embeddings`, run two Dynamo Triton Runtime processes against the same `--model-repository`: one with the default `--task=tensor` and one with `--task=embeddings`.
 - Model aliases (multiple served names for one card) are not honored on this path.

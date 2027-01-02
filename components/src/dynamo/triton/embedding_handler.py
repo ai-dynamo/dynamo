@@ -32,10 +32,9 @@ class EmbeddingWorkerHandler(PoolingWorkerHandlerBase):
     cli_input_flag = "--embeddings-input-name"
     cli_output_flag = "--embeddings-output-name"
     endpoint = "/v1/embeddings"
-    # ``dimensions`` (Matryoshka truncation) and the tokenization kwargs are
-    # baked into the Triton model plan; clients relying on them get a 400 so a
-    # silent wrong-dim or wrong-tokenization vector is never possible.
-    unsupported_controls = (
+    # NvCreateEmbeddingRequest fields the model can receive as control
+    # inputs; the model decides what each one means.
+    control_fields = (
         "dimensions",
         "add_special_tokens",
         "truncate_prompt_tokens",

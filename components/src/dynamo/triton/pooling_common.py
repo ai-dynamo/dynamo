@@ -12,6 +12,7 @@ not carried on the OpenAI request.
 
 from __future__ import annotations
 
+import json
 import logging
 from abc import ABC, abstractmethod
 from typing import Any, AsyncGenerator, ClassVar, Final, Optional
@@ -30,6 +31,29 @@ logger = logging.getLogger(__name__)
 
 TYPE_STRING: Final[int] = TritonModelConfigPb.DataType.TYPE_STRING
 TYPE_FP32: Final[int] = TritonModelConfigPb.DataType.TYPE_FP32
+TYPE_FP64: Final[int] = TritonModelConfigPb.DataType.TYPE_FP64
+TYPE_BOOL: Final[int] = TritonModelConfigPb.DataType.TYPE_BOOL
+
+# Input types a JSON request field can fill, with the numpy dtype of the
+# tensor that carries it. STRING travels as an object array of bytes.
+CONTROL_DTYPES: Final[dict[int, Any]] = {
+    TYPE_BOOL: np.bool_,
+    TritonModelConfigPb.DataType.TYPE_INT8: np.int8,
+    TritonModelConfigPb.DataType.TYPE_INT16: np.int16,
+    TritonModelConfigPb.DataType.TYPE_INT32: np.int32,
+    TritonModelConfigPb.DataType.TYPE_INT64: np.int64,
+    TritonModelConfigPb.DataType.TYPE_UINT8: np.uint8,
+    TritonModelConfigPb.DataType.TYPE_UINT16: np.uint16,
+    TritonModelConfigPb.DataType.TYPE_UINT32: np.uint32,
+    TritonModelConfigPb.DataType.TYPE_UINT64: np.uint64,
+    TYPE_FP32: np.float32,
+    TYPE_FP64: np.float64,
+    TYPE_STRING: np.object_,
+}
+
+# Control fields the wire always carries, with the value that means unset:
+# serde always emits ``priority`` (``i64``, default 0).
+CONTROL_WIRE_DEFAULTS: Final[dict[str, Any]] = {"priority": 0}
 
 
 # Client-input errors are raised as plain ``ValueError``; the PyO3 binding
@@ -46,22 +70,30 @@ def resolve_string_input_name(
     task_label: str,
     cli_flag: str,
 ) -> str:
-    string_inputs = [i.name for i in config.input if i.data_type == TYPE_STRING]
+    string_inputs = [i for i in config.input if i.data_type == TYPE_STRING]
     if override is not None:
-        if override not in string_inputs:
+        names = [i.name for i in string_inputs]
+        if override not in names:
             raise ValueError(
                 f"Triton {task_label} model '{model_name}' has no "
                 f"TYPE_STRING input named '{override}'; TYPE_STRING "
-                f"inputs: {string_inputs}."
+                f"inputs: {names}."
             )
         return override
+    # Optional STRING inputs take request controls, so beside them the text
+    # input is the required one.
+    kind = "TYPE_STRING input"
+    if len(string_inputs) > 1:
+        string_inputs = [i for i in string_inputs if not i.optional]
+        if not string_inputs:
+            kind = "required TYPE_STRING input"
     if len(string_inputs) != 1:
         raise ValueError(
             f"Triton {task_label} model '{model_name}' has "
-            f"{len(string_inputs)} TYPE_STRING input tensor(s); "
+            f"{len(string_inputs)} {kind} tensor(s); "
             f"expected exactly 1. Pass {cli_flag} to disambiguate."
         )
-    return string_inputs[0]
+    return string_inputs[0].name
 
 
 def reject_required_extra_inputs(
@@ -108,6 +140,23 @@ def validate_string_input_dims(
             "layouts, or serve the model with --task tensor and "
             "address it over KServe gRPC."
         )
+
+
+def resolve_control_inputs(
+    config: TritonModelConfigPb.ModelConfig,
+    name: str,
+) -> dict[str, int]:
+    """Map each input a request field can fill to its declared type.
+
+    A control input is any input other than the text input ``name`` with
+    ``dims: [ 1 ]`` and a type in ``CONTROL_DTYPES``. Other optional inputs
+    stay allowed and are never sent.
+    """
+    return {
+        i.name: i.data_type
+        for i in config.input
+        if i.name != name and list(i.dims) == [1] and i.data_type in CONTROL_DTYPES
+    }
 
 
 def resolve_fp32_output_name(
@@ -185,28 +234,116 @@ def require_batched_or_single(
         )
 
 
-def reject_unsupported_controls(
-    request: dict,
-    unsupported: tuple[str, ...],
-    task_label: str,
-) -> None:
-    for field in unsupported:
-        if request.get(field) is not None:
-            raise ValueError(
-                f"the Triton {task_label} worker does not honor '{field}'. "
-                "Send the field unset, or run the model behind a backend "
-                "that honors it (vLLM)."
-            )
-    # priority is declared as `i64` with `#[serde(default)]` and no
-    # `skip_serializing_if`, so serde always emits it (default 0). Reject
-    # only non-default values so the always-on-wire default passes through.
-    if request.get("priority", 0) != 0:
-        raise ValueError(
-            f"the Triton {task_label} worker does not honor 'priority'; Triton's "
-            "scheduling queue is not exposed to the Python worker. Send "
-            "priority unset (0), or run the model behind a backend that "
-            "honors it (vLLM)."
+def _json_kind(value: Any) -> str:
+    """The JSON type of ``value``, for error messages."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "a boolean"
+    if isinstance(value, int):
+        return "an integer"
+    if isinstance(value, float):
+        return "a number"
+    if isinstance(value, str):
+        return "a string"
+    if isinstance(value, list):
+        return "an array"
+    return "an object"
+
+
+def _control_element(value: Any, data_type: int) -> Any:
+    """The tensor element for ``value`` in an input of ``data_type``, or
+    ``None`` when its JSON type or range does not fit."""
+    if data_type == TYPE_STRING:
+        if isinstance(value, str):
+            return value.encode()
+        if isinstance(value, (dict, list)):
+            return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()
+        return None
+    # ``bool`` is a subclass of ``int``: a boolean fills BOOL only.
+    if data_type == TYPE_BOOL:
+        return value if isinstance(value, bool) else None
+    if isinstance(value, bool):
+        return None
+    if data_type in (TYPE_FP32, TYPE_FP64):
+        if not isinstance(value, (int, float)):
+            return None
+        try:
+            number = float(value)
+        except OverflowError:
+            return None
+        if data_type == TYPE_FP32:
+            with np.errstate(over="ignore"):
+                number32 = np.float32(number)
+            return number32 if np.isfinite(number32) else None
+        return number
+    # An integer type: a JSON float such as 5.0 does not fill it.
+    if not isinstance(value, int):
+        return None
+    info = np.iinfo(CONTROL_DTYPES[data_type])
+    return value if info.min <= value <= info.max else None
+
+
+def _control_mismatch(value: Any, data_type: int) -> str:
+    """Why ``value`` does not fit an input of ``data_type``: out of its range,
+    or of another JSON type."""
+    is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    if data_type in (TYPE_FP32, TYPE_FP64):
+        in_range_type = is_number
+    else:
+        in_range_type = (
+            isinstance(value, int)
+            and not isinstance(value, bool)
+            and np.issubdtype(CONTROL_DTYPES[data_type], np.integer)
         )
+    kind = _json_kind(value)
+    if in_range_type:
+        return f"{kind} out of {TritonModelConfigPb.DataType.Name(data_type)} range"
+    return kind
+
+
+def control_tensors(
+    request: dict,
+    fields: tuple[str, ...],
+    controls: dict[str, int],
+    shape: tuple[int, ...],
+    model_name: str,
+    task_label: str,
+) -> dict[str, np.ndarray]:
+    """Build one tensor of ``shape`` per control field the request sets.
+
+    A field that is ``None`` or at its wire default is unset. A set field
+    must match a declared control input whose type can hold its value;
+    otherwise the request is rejected before inference. Keys outside
+    ``fields`` are ignored, so a field a newer frontend adds is not rejected.
+    """
+    tensors: dict[str, np.ndarray] = {}
+    for field in fields:
+        value = request.get(field)
+        if value is None or (
+            field in CONTROL_WIRE_DEFAULTS and value == CONTROL_WIRE_DEFAULTS[field]
+        ):
+            continue
+        data_type = controls.get(field)
+        if data_type is None:
+            raise ValueError(
+                f"the Triton {task_label} model '{model_name}' does not accept "
+                f"'{field}': it declares no optional '{field}' input with dims "
+                "[ 1 ] and a type a JSON value can fill (BOOL, an integer or "
+                "float type, or STRING). Send the field unset, or declare that "
+                "input in the model's config.pbtxt."
+            )
+        element = _control_element(value, data_type)
+        if element is None:
+            raise ValueError(
+                f"the Triton {task_label} model '{model_name}' declares input "
+                f"'{field}' as {TritonModelConfigPb.DataType.Name(data_type)}, "
+                f"which cannot hold '{field}' ({_control_mismatch(value, data_type)}). "
+                "Send a value of that type, or change the input's type in the "
+                "model's config.pbtxt."
+            )
+        tensors[field] = np.full(shape, element, dtype=CONTROL_DTYPES[data_type])
+    return tensors
 
 
 def extract_text_input(input_field: Any, task_label: str) -> list[str]:
@@ -258,7 +395,9 @@ class PoolingWorkerHandlerBase(ABC):
     cli_input_flag: ClassVar[str]
     cli_output_flag: ClassVar[str]
     endpoint: ClassVar[str]
-    unsupported_controls: ClassVar[tuple[str, ...]]
+    # Request fields a model can receive as control inputs. Any other key
+    # is either read by the task or ignored.
+    control_fields: ClassVar[tuple[str, ...]]
 
     # Per-instance state (assigned in ``__init__`` below).
     _server: TritonServer
@@ -267,6 +406,7 @@ class PoolingWorkerHandlerBase(ABC):
     _input_name: str
     _output_name: str
     _batched: bool
+    _controls: dict[str, int]
 
     def __init__(
         self,
@@ -300,6 +440,7 @@ class PoolingWorkerHandlerBase(ABC):
             task_label=self.task_label,
             endpoint=self.endpoint,
         )
+        self._controls = resolve_control_inputs(self._config, self._input_name)
         self._output_name = resolve_fp32_output_name(
             self._config,
             model.name,
@@ -313,12 +454,14 @@ class PoolingWorkerHandlerBase(ABC):
         # runtime config is unavailable.
         self._batched = self._config.max_batch_size > 0
         logger.info(
-            "%s worker for model '%s' initialized: input=%s, output=%s, batched=%s",
+            "%s worker for model '%s' initialized: input=%s, output=%s, "
+            "batched=%s, controls=%s",
             self.task_label.capitalize(),
             model.name,
             self._input_name,
             self._output_name,
             self._batched,
+            list(self._controls),
         )
 
     async def generate(
@@ -351,19 +494,25 @@ class PoolingWorkerHandlerBase(ABC):
             self._config.max_batch_size,
             task_label=self.task_label,
         )
-        reject_unsupported_controls(
-            request, self.unsupported_controls, task_label=self.task_label
-        )
-
-        # Send the whole batch through Triton in one InferRequest so the
-        # backend's dynamic batcher sees them together.
-        inference_request = self._model.create_request()
         # Triton BYTES input: object array of bytes-strings with shape [N, 1]
         # when the model is batchable (max_batch_size > 0), else [N].
         arr = np.array([[s.encode()] for s in prompts], dtype=object)
         if not self._batched:
             arr = arr.reshape(-1)
+        controls = control_tensors(
+            request,
+            self.control_fields,
+            self._controls,
+            arr.shape,
+            self._model.name,
+            task_label=self.task_label,
+        )
+
+        # Send the whole batch through Triton in one InferRequest so the
+        # backend's dynamic batcher sees them together.
+        inference_request = self._model.create_request()
         inference_request.inputs[self._input_name] = arr
+        inference_request.inputs.update(controls)
 
         data: list[dict[str, Any]] = []
 
