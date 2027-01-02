@@ -312,7 +312,7 @@ The request metrics below are recorded for every endpoint a process serves. vLLM
 | `dynamo_component_request_duration_seconds` | histogram | — | Time to handle a request, until its response stream ends. | |
 | `dynamo_component_requests_total` | counter | — | Total requests processed. | |
 | `dynamo_component_errors_total` | counter | `error_type` | Errors encountered while handling a request. See [Component error types](metric-labels.mdx#component-error-types). | |
-| `dynamo_component_response_bytes_total` | counter | — | Total bytes sent in responses. | |
+| `dynamo_component_response_bytes_total` | counter | — | Total bytes of encoded response frames the work handler passed to the response publisher. Counted before each send, so a frame whose send fails (see the `publish_response` and `publish_final` [component error types](metric-labels.mdx#component-error-types)) is still included. Not a count of bytes delivered to the client. | |
 | `dynamo_component_cancellation_total` | counter | — | Requests cancelled by the work handler. Counts cancellation signals received by the worker, not whether the engine actually aborted, deduplicated so a control message plus a socket close for the same request counts once. See [Request Cancellation Architecture](../../developer-guide/knowledge-base/concepts/fault-tolerance/request-cancellation-architecture.md). | |
 
 The shared TCP request plane, the default, exposes the following `dynamo_work_handler_*` metrics. They are

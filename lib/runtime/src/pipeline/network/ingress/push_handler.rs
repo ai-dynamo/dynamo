@@ -95,7 +95,7 @@ impl WorkHandlerMetrics {
 
         let response_bytes = metrics.create_intcounter(
             work_handler::RESPONSE_BYTES_TOTAL,
-            "Total number of bytes sent in responses by work handler",
+            "Total number of response bytes the work handler passed to the response publisher, counted before each send, including sends that failed",
             metrics_labels,
         )?;
 
