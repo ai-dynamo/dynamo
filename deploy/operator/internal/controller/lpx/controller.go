@@ -280,7 +280,7 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 		} else if err == nil {
 			setWorkloadPending(deployment, modelDownloadPendingMessage)
 		}
-		stepErr = errors.Join(stepErr, r.retireExternalRequests(ctx, deployment, dgd, byComponent, pcsgs, requests))
+		stepErr = errors.Join(stepErr, validateExternalWorkers(dgd, byComponent, pclqs, workloads), r.retireExternalRequests(ctx, deployment, dgd, byComponent, pcsgs, requests))
 	}
 	if isSchedulingFailedConditionCurrent(deployment) {
 		setSchedulingFailedCondition(deployment, false)
@@ -484,7 +484,7 @@ func (r *graphReconciler) reconcileWorkloads(
 		if !applied {
 			setWorkloadPending(deployment, modelDownloadPendingMessage)
 		}
-		return ctrl.Result{}, r.retireExternalRequests(ctx, deployment, dgd, byComponent, pcsgs, requests)
+		return ctrl.Result{}, errors.Join(validateExternalWorkers(dgd, byComponent, pclqs, workloads), r.retireExternalRequests(ctx, deployment, dgd, byComponent, pcsgs, requests))
 	}
 	if !waiting {
 		if pcs == nil {
@@ -545,7 +545,7 @@ func (r *graphReconciler) reconcileWorkloads(
 		return r.reconcileSchedulingFailure(ctx, deployment, pcsgs, explicitReplicas, intent, requests, expiredRequests, scalingBlocked)
 	}
 
-	if err := validateExternalWorkers(dgd, pcsgs, pclqs, workloads); err != nil {
+	if err := validateExternalWorkers(dgd, byComponent, pclqs, workloads); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -615,8 +615,8 @@ func validateGroupReplicas(groups map[string]*grovev1alpha1.PodCliqueScalingGrou
 	return nil
 }
 
-func validateExternalWorkers(dgd *v1beta1.DynamoGraphDeployment, pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup, pclqs map[string]*grovev1alpha1.PodClique, workloads []*lpx.Workload) error {
-	// Validate retained workers only after template synchronization and reductions.
+func validateExternalWorkers(dgd *v1beta1.DynamoGraphDeployment, byComponent map[string]*grovev1alpha1.PodCliqueScalingGroup, pclqs map[string]*grovev1alpha1.PodClique, workloads []*lpx.Workload) error {
+
 	for _, workload := range workloads {
 		if workload.Pipeline() != lpx.PipelineHybrid {
 			continue
@@ -625,7 +625,11 @@ func validateExternalWorkers(dgd *v1beta1.DynamoGraphDeployment, pcsgs map[strin
 		if component.ComponentRole(v1beta1.ComponentRoleLPXConductor).Replicas != nil {
 			continue
 		}
-		live := pcsgs[workload.ScalingGroup()].Spec.Replicas
+		group := byComponent[workload.ServingComponentName()]
+		if group == nil || group.Name != workload.ScalingGroup() {
+			continue
+		}
+		live := group.Spec.Replicas
 		for index := range min(live, ptr.Deref(component.Replicas, live)) {
 			clique := pclqs[workload.ConductorCliqueName(index)]
 			if !matchesConductor(clique, workload.Digest().String()) {

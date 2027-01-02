@@ -262,6 +262,9 @@ func (r *graphReconciler) stampClientIdentity(ctx context.Context, dgd *v1beta1.
 	key := client.ObjectKey{Namespace: dgd.Namespace, Name: name}
 	identity := &corev1.Secret{}
 	err := r.Get(ctx, key, identity)
+	if !create && apierrors.IsNotFound(err) {
+		err = r.apiReader.Get(ctx, key, identity)
+	}
 	if create && apierrors.IsNotFound(err) {
 		if identity, err = newClientIdentitySecret(dgd.Namespace, name); err == nil {
 			if err = controllerutil.SetControllerReference(dgd, identity, r.Scheme()); err == nil {
