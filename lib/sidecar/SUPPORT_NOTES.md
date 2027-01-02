@@ -72,6 +72,22 @@ SGLang's native gRPC server ends a stream with `DEADLINE_EXCEEDED` when it sends
 
 Request migration can retry a stream that closes early without an error. See the [shared operational limits](#operational-limits) for migration rules, observability, planning, cache offloading, and shutdown behavior.
 
+## OpenEngine
+
+`dynamo-openengine-sidecar --grpc-endpoint HOST:PORT --model-path MODEL`
+connects a Dynamo Worker to an OpenEngine v1 token server. `MODEL` is the
+local model directory or model ID the Dynamo frontend uses for tokenization.
+The generic sidecar serves one aggregated model on one data-parallel rank.
+If the server advertises multiple models and `MODEL` is not an advertised
+name, use `--served-model-name` to select one.
+It does not implement direct mode, disaggregation, multi-output generation,
+multimodal input, guided decoding, or logprobs.
+
+Fresh per-rank `GetLoad` counters enable load publication independently of
+prefix-cache routing. Prefix-cache routing consumes advertised gRPC/protobuf
+KV events for ordinary GPU token blocks. ZMQ-only sources, host tiers and
+secondary cache groups are not used by this sidecar.
+
 ## TensorRT-LLM
 
 The standard generation path requires one completion per request (`n=1`). It accepts images, video, and audio when the engine reports support for them. The sidecar provides basic structured output. It supports fewer constraint controls than the in-process backend. The sidecar returns output logprobs (token log probabilities). It does not return prompt logprobs.

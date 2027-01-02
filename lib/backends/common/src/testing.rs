@@ -35,6 +35,7 @@ use dynamo_runtime::engine::AsyncEngineContext;
 use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Context};
 use futures::StreamExt;
 
+use crate::capabilities::{CapabilityReport, Observations};
 use crate::engine::{GenerateContext, LLMEngine, RawEngine};
 use crate::metrics::{EngineMetrics, TestHierarchy};
 use ConformanceFailure::*;
@@ -231,8 +232,38 @@ where
     //
     //    Run before generate() to match Worker's actual call order
     //    (publishers wire up between start() and serve).
-    check_kv_event_sources(&engine).await?;
-    check_setup_metrics(&engine).await?;
+    let kv_event_sources = check_kv_event_sources(&engine).await?;
+    let snapshot_ranks = check_setup_metrics(&engine).await?;
+    let observed = Observations {
+        kv_event_sources,
+        snapshot_ranks,
+        health_canary: engine
+            .health_check_payload()
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|p| p.is_object()),
+        readiness: engine.readiness().is_some(),
+        controls: engine
+            .supported_controls()
+            .await
+            .is_ok_and(|names| !names.is_empty()),
+        updates: engine
+            .supported_updates()
+            .await
+            .is_ok_and(|names| !names.is_empty()),
+    };
+    let report = CapabilityReport::from_wiring(
+        true,
+        &config,
+        true,
+        crate::DisaggregationMode::Aggregated,
+        &observed,
+    );
+    eprintln!(
+        "{} conformance capabilities (aggregated sidecar): {report:?}",
+        config.model
+    );
 
     // 4. A plain generate() yields a well-formed stream ending in a terminal chunk.
     check_single_generate(&engine, &config.model).await?;
@@ -514,7 +545,7 @@ async fn check_concurrent_generates<E: LLMEngine>(
     Ok(())
 }
 
-async fn check_kv_event_sources<E: LLMEngine>(engine: &E) -> Result<(), ConformanceFailure> {
+async fn check_kv_event_sources<E: LLMEngine>(engine: &E) -> Result<bool, ConformanceFailure> {
     let first = engine
         .kv_event_sources()
         .await
@@ -528,10 +559,10 @@ async fn check_kv_event_sources<E: LLMEngine>(engine: &E) -> Result<(), Conforma
     if ranks_a != ranks_b {
         return Err(KvEventSourcesNotIdempotent);
     }
-    Ok(())
+    Ok(!ranks_a.is_empty())
 }
 
-async fn check_setup_metrics<E: LLMEngine>(engine: &E) -> Result<(), ConformanceFailure> {
+async fn check_setup_metrics<E: LLMEngine>(engine: &E) -> Result<bool, ConformanceFailure> {
     let make_ctx = |metrics: &'static EngineMetrics| crate::engine::MetricsCtx {
         model: "test-model",
         component: "test",
@@ -560,7 +591,7 @@ async fn check_setup_metrics<E: LLMEngine>(engine: &E) -> Result<(), Conformance
     // `on_publisher_ready` callbacks from both bindings are dropped without
     // invocation — they're FnOnce, so this just confirms engines aren't
     // capturing side-effects we'd inadvertently fire twice.
-    Ok(())
+    Ok(!bindings_a.dp_ranks.is_empty())
 }
 
 async fn check_cancellation<E: LLMEngine>(

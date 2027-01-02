@@ -91,6 +91,7 @@ pub(crate) async fn relay(
             .unwrap_or(1)
             .max(1);
         if !is_encoder {
+            sources.retain(|source| !dynamo_openengine::is_grpc_kv_source(source));
             node.select_local_sources(&mut sources)?;
             sources.sort_by_key(|source| source.data_parallel_rank);
             validate_local_sources(&sources, dp_size)?;
@@ -288,6 +289,7 @@ pub(crate) async fn monitor_engine(
             );
             if let Some(sources) = sources {
                 let mut current_sources = client.kv_event_sources().await?;
+                current_sources.retain(|source| !dynamo_openengine::is_grpc_kv_source(source));
                 node.select_local_sources(&mut current_sources)?;
                 current_sources.sort_by_key(|source| source.data_parallel_rank);
                 ensure!(

@@ -9,7 +9,6 @@ use tonic_v14 as tonic;
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::sync::Arc;
 use std::time::Duration;
 
 use hmac::{Hmac, Mac};
@@ -17,9 +16,11 @@ use sha2::Sha256;
 use tokio::time::{Instant, sleep_until, timeout_at};
 
 use dynamo_backend_common::error::connection_timeout;
-use dynamo_backend_common::transport::v14::{GrpcChannelPool, is_broken_stream, response_status};
+use dynamo_backend_common::transport::v14::{is_broken_stream, response_status};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{BackendError, DynamoError, ErrorType};
+use dynamo_openengine::client::Client;
+use dynamo_openengine::convert::positive_context_length;
 use tonic::transport::Channel;
 use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::{HealthCheckRequest, health_client::HealthClient};
@@ -30,9 +31,7 @@ pub(crate) use dynamo_backend_common::error::{
 pub(crate) use dynamo_backend_common::transport::cancelled;
 pub(crate) use dynamo_backend_common::transport::v14::{status_to_dynamo, stream_status_to_dynamo};
 
-use crate::convert::TokenIdsPrompt;
 use crate::proto as pb;
-use crate::proto::control_client::ControlClient;
 use crate::proto::encoder_client::EncoderClient;
 
 /// Deadline for the one-shot `Control.Abort`, so a connected-but-unresponsive
@@ -42,22 +41,6 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const LOAD_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const ENCODER_RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 const ENCODER_RELEASE_RETRY_DELAY: Duration = Duration::from_millis(50);
-
-/// Open a `Generate` stream on `channel`: `InferenceClient::generate`, with the prompt's token
-/// ids written in one pass.
-pub async fn generate_stream(
-    channel: Channel,
-    request: tonic::Request<pb::GenerateRequest>,
-    max_message_size: usize,
-) -> Result<tonic::Response<tonic::Streaming<pb::GenerateResponse>>, tonic::Status> {
-    dynamo_backend_common::transport::v14::generate_stream::<TokenIdsPrompt, _>(
-        channel,
-        request,
-        "/openengine.v1.Inference/Generate",
-        max_message_size,
-    )
-    .await
-}
 
 /// Media modalities confirmed by both OpenEngine capability signals.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -126,7 +109,7 @@ const TARGET_DP_RANK_METADATA_KEY: &str = "openengine-target-dp-rank";
 
 #[derive(Clone)]
 pub(crate) struct TrtllmClient {
-    pool: Arc<GrpcChannelPool>,
+    client: Client,
 }
 
 impl TrtllmClient {
@@ -134,39 +117,34 @@ impl TrtllmClient {
         endpoint: &GrpcEndpoint,
         transport: GrpcTransportConfig,
     ) -> Result<Self, DynamoError> {
-        // Both async sidecar bootstrap and deferred LLMEngine::start run after
-        // logging initialization. See GrpcChannelPool::connect's bootstrap flag.
-        let pool = GrpcChannelPool::connect("TensorRT-LLM", endpoint, transport, false).await?;
         Ok(Self {
-            pool: Arc::new(pool),
+            client: Client::connect("TensorRT-LLM", endpoint, transport).await?,
         })
     }
 
     pub(crate) fn connection_count(&self) -> usize {
-        self.pool.len()
+        self.client.connection_count()
+    }
+
+    pub(crate) fn openengine(&self) -> &Client {
+        &self.client
     }
 
     pub(crate) fn health_channel(&self) -> Channel {
-        self.pool.next_channel()
+        self.client.channel()
     }
 
     fn encoder_response_limit(&self) -> usize {
         // Leave room for the request ID and protobuf envelope, not image payloads.
-        self.pool
+        self.client
             .max_message_size()
             .min(crate::encoder_handoff::MAX_ENCODER_HANDOFF_BYTES * 2)
     }
 
     fn encoder(&self) -> EncoderClient<Channel> {
-        EncoderClient::new(self.pool.next_channel())
+        EncoderClient::new(self.client.channel())
             .max_decoding_message_size(self.encoder_response_limit())
-            .max_encoding_message_size(self.pool.max_message_size())
-    }
-
-    fn control(&self) -> ControlClient<Channel> {
-        ControlClient::new(self.pool.next_channel())
-            .max_decoding_message_size(self.pool.max_message_size())
-            .max_encoding_message_size(self.pool.max_message_size())
+            .max_encoding_message_size(self.client.max_message_size())
     }
 
     pub(crate) async fn generate(
@@ -228,21 +206,17 @@ impl TrtllmClient {
                     .map_err(|_| invalid_argument("invalid affinity signature"))?,
             );
         }
-        generate_stream(self.pool.next_channel(), rpc, self.pool.max_message_size())
+        self.client
+            .generate(rpc)
             .await
-            .map(tonic::Response::into_inner)
             .map_err(|status| stream_status_to_dynamo("Generate", status))
     }
 
     pub(crate) async fn supports_subagent_affinity(&self) -> Result<bool, DynamoError> {
-        let info = tokio::time::timeout(
-            RPC_TIMEOUT,
-            self.control().get_server_info(pb::GetServerInfoRequest {}),
-        )
-        .await
-        .map_err(|_| connection_timeout("GetServerInfo timed out"))?
-        .map_err(|status| status_to_dynamo("GetServerInfo", status))?
-        .into_inner();
+        let info = tokio::time::timeout(RPC_TIMEOUT, self.client.server_info())
+            .await
+            .map_err(|_| connection_timeout("GetServerInfo timed out"))?
+            .map_err(|status| status_to_dynamo("GetServerInfo", status))?;
         Ok(info
             .extra
             .as_ref()
@@ -258,13 +232,7 @@ impl TrtllmClient {
     /// against TensorRT-LLM main at 8bbaf66bd5), so `None` here means "the
     /// server did not say", and `--context-length` supplies it instead.
     async fn get_model_info(&self, model: &str) -> Result<ModelInfo, tonic::Status> {
-        let info = self
-            .control()
-            .get_model_info(pb::GetModelInfoRequest {
-                model: model.to_string(),
-            })
-            .await?
-            .into_inner();
+        let info = self.client.model_info(model.to_string()).await?;
         let supported_inputs =
             if info.supports_text_input.is_none() && info.supports_token_ids_input.is_none() {
                 None
@@ -304,8 +272,8 @@ impl TrtllmClient {
             };
         Ok(ModelInfo {
             limits: ModelLimits {
-                context_length: info.max_context_length.filter(|len| *len > 0),
-                engine_context_length: info.max_context_length.filter(|len| *len > 0),
+                context_length: positive_context_length(&info),
+                engine_context_length: positive_context_length(&info),
                 max_output_tokens: info.max_output_tokens.filter(|cap| *cap > 0),
                 supported_inputs,
                 supported_media: Some(supported_media),
@@ -317,40 +285,30 @@ impl TrtllmClient {
     }
 
     pub(crate) async fn server_info(&self) -> Result<Option<pb::ServerInfo>, DynamoError> {
-        let response = tokio::time::timeout(
-            RPC_TIMEOUT,
-            self.control().get_server_info(pb::GetServerInfoRequest {}),
-        )
-        .await
-        .map_err(|_| {
-            connection_timeout(format!(
-                "GetServerInfo did not respond within {RPC_TIMEOUT:?}"
-            ))
-        })?;
+        let response = tokio::time::timeout(RPC_TIMEOUT, self.client.server_info())
+            .await
+            .map_err(|_| {
+                connection_timeout(format!(
+                    "GetServerInfo did not respond within {RPC_TIMEOUT:?}"
+                ))
+            })?;
         match response {
-            Ok(response) => Ok(Some(response.into_inner())),
+            Ok(response) => Ok(Some(response)),
             Err(status) if status.code() == tonic::Code::Unimplemented => Ok(None),
             Err(status) => Err(metadata_status_to_dynamo("GetServerInfo", status)),
         }
     }
 
     pub(crate) async fn kv_event_sources(&self) -> Result<Vec<pb::KvEventSource>, DynamoError> {
-        let response = tokio::time::timeout(
-            RPC_TIMEOUT,
-            self.control()
-                .get_kv_event_sources(pb::GetKvEventSourcesRequest {
-                    data_parallel_ranks: Vec::new(),
-                }),
-        )
-        .await
-        .map_err(|_| {
-            connection_timeout(format!(
-                "GetKvEventSources did not respond within {RPC_TIMEOUT:?}"
-            ))
-        })?
-        .map(tonic::Response::into_inner);
+        let response = tokio::time::timeout(RPC_TIMEOUT, self.client.kv_event_sources())
+            .await
+            .map_err(|_| {
+                connection_timeout(format!(
+                    "GetKvEventSources did not respond within {RPC_TIMEOUT:?}"
+                ))
+            })?;
         match response {
-            Ok(response) => Ok(response.sources),
+            Ok(response) => Ok(response),
             Err(status) if status.code() == tonic::Code::Unimplemented => Ok(Vec::new()),
             Err(status) => Err(metadata_status_to_dynamo("GetKvEventSources", status)),
         }
@@ -360,18 +318,13 @@ impl TrtllmClient {
         &self,
         include_per_rank: bool,
     ) -> Result<pb::LoadInfo, DynamoError> {
-        let response = tokio::time::timeout(
-            LOAD_RPC_TIMEOUT,
-            self.control()
-                .get_load(pb::GetLoadRequest { include_per_rank }),
-        )
-        .await
-        .map_err(|_| {
-            connection_timeout(format!(
-                "GetLoad did not respond within {LOAD_RPC_TIMEOUT:?}"
-            ))
-        })?
-        .map(tonic::Response::into_inner);
+        let response = tokio::time::timeout(LOAD_RPC_TIMEOUT, self.client.load(include_per_rank))
+            .await
+            .map_err(|_| {
+                connection_timeout(format!(
+                    "GetLoad did not respond within {LOAD_RPC_TIMEOUT:?}"
+                ))
+            })?;
         match response {
             Ok(response) => Ok(response),
             Err(status) if status.code() == tonic::Code::Unimplemented => {
@@ -445,7 +398,7 @@ impl TrtllmClient {
         &self,
         request: pb::EncodeRequest,
     ) -> Result<pb::EncodeResponse, DynamoError> {
-        self.pool.check_request_size(&request)?;
+        self.client.check_request_size(&request)?;
         self.encoder()
             .encode(request)
             .await
@@ -492,25 +445,14 @@ impl TrtllmClient {
     }
 
     async fn abort_target(&self, target: pb::abort_request::Target) -> Result<(), DynamoError> {
-        let response = tokio::time::timeout(
-            RPC_TIMEOUT,
-            self.control().abort(pb::AbortRequest {
-                target: Some(target),
-            }),
-        )
-        .await
-        .map_err(|_| connection_timeout(format!("Abort did not respond within {RPC_TIMEOUT:?}")))?
-        .map(tonic::Response::into_inner)
-        .map_err(|status| status_to_dynamo("Abort", status))?;
-        // A request already gone (finished/never seen) is not an error; only an
-        // unspecified status is protocol drift.
-        match pb::AbortStatus::try_from(response.status) {
-            Ok(pb::AbortStatus::Aborted) | Ok(pb::AbortStatus::AlreadyFinished) => Ok(()),
-            _ => Err(protocol_error(format!(
-                "TensorRT-LLM returned an unexpected abort status: {}",
-                response.message
-            ))),
-        }
+        self.client
+            .abort_checked(target, RPC_TIMEOUT, |response| {
+                protocol_error(format!(
+                    "TensorRT-LLM returned an unexpected abort status: {}",
+                    response.message
+                ))
+            })
+            .await
     }
 }
 
