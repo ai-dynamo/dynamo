@@ -14,8 +14,8 @@ use std::sync::Arc;
 use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use super::WireStream;
 use super::zmq_transport::ZmqSubTransport;
-use super::{EventTransportRx, WireStream};
 use crate::config::environment_names::event_plane::DYN_ZMQ_EVENT_SUBSCRIBER_CHANNEL_CAPACITY;
 use crate::discovery::{
     Discovery, DiscoveryEvent, DiscoveryInstance, DiscoveryInstanceId, DiscoveryQuery,
@@ -64,6 +64,16 @@ impl DynamicSubscriber {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&n| n > 0)
             .unwrap_or(100_000);
+        self.start_zmq_with_channel_capacity(channel_cap).await
+    }
+
+    /// Start watching discovery with an explicit merged-channel capacity.
+    ///
+    /// Callers must pass a positive `channel_cap` (`channel_cap > 0`).
+    async fn start_zmq_with_channel_capacity(
+        self: Arc<Self>,
+        channel_cap: usize,
+    ) -> Result<WireStream> {
         let (event_tx, event_rx) = mpsc::channel::<Bytes>(channel_cap);
 
         // Track active endpoint connections with instance ID to endpoint mapping
@@ -132,10 +142,20 @@ impl DynamicSubscriber {
                         if let Some(endpoint) = Self::extract_zmq_endpoint(&instance, &zmq_topic) {
                             let mut endpoints_guard = endpoints.write().await;
 
-                            // Skip if instance already tracked
-                            if endpoints_guard.contains_key(&instance_id) {
-                                tracing::debug!(endpoint = %endpoint, ?instance_id, "Already connected to ZMQ publisher");
-                                continue;
+                            if let Some((existing_endpoint, existing_cancel)) =
+                                endpoints_guard.get(&instance_id)
+                            {
+                                if existing_endpoint == &endpoint {
+                                    tracing::debug!(endpoint = %endpoint, ?instance_id, "Already connected to ZMQ publisher");
+                                    continue;
+                                }
+                                tracing::info!(
+                                    old_endpoint = %existing_endpoint,
+                                    new_endpoint = %endpoint,
+                                    ?instance_id,
+                                    "ZMQ publisher endpoint changed, reconnecting"
+                                );
+                                existing_cancel.cancel();
                             }
 
                             tracing::info!(endpoint = %endpoint, ?instance_id, "Connecting to new ZMQ publisher");
@@ -268,14 +288,15 @@ impl DynamicSubscriber {
         event_tx: mpsc::Sender<Bytes>,
         cancel_token: &CancellationToken,
     ) -> Result<()> {
-        // Connect to the endpoint
-        let sub_transport = ZmqSubTransport::connect(endpoint, zmq_topic).await?;
-        let mut stream = sub_transport.subscribe(zmq_topic).await?;
+        // Single consumer: skip broadcast::channel(1024) + pump task; let ZMQ HWM apply backpressure directly.
+        let mut stream = ZmqSubTransport::connect_single_consumer(endpoint, zmq_topic).await?;
 
         tracing::info!(endpoint = %endpoint, topic = %zmq_topic, "Started consuming ZMQ endpoint stream");
 
         loop {
             tokio::select! {
+                biased;
+
                 _ = cancel_token.cancelled() => {
                     tracing::info!(endpoint = %endpoint, "Endpoint stream cancelled");
                     break;
@@ -283,8 +304,8 @@ impl DynamicSubscriber {
 
                 event = stream.next() => {
                     match event {
-                        Some(Ok(bytes)) => {
-                            match event_tx.try_send(bytes) {
+                        Some(Ok(message)) => {
+                            match event_tx.try_send(message.payload) {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Full(_)) => {
                                     // Consumer is behind; drop to bound memory.
@@ -553,5 +574,146 @@ mod tests {
             delivered.is_err(),
             "removed publisher still delivered events"
         );
+    }
+
+    struct StreamDiscovery(
+        tokio::sync::Mutex<Option<mpsc::UnboundedReceiver<Result<DiscoveryEvent>>>>,
+    );
+
+    #[async_trait::async_trait]
+    impl Discovery for StreamDiscovery {
+        fn instance_id(&self) -> u64 {
+            1
+        }
+        async fn register_internal(&self, _spec: DiscoverySpec) -> Result<DiscoveryInstance> {
+            anyhow::bail!("unused")
+        }
+        async fn unregister(&self, _instance: DiscoveryInstance) -> Result<()> {
+            anyhow::bail!("unused")
+        }
+        async fn list(&self, _query: DiscoveryQuery) -> Result<Vec<DiscoveryInstance>> {
+            Ok(Vec::new())
+        }
+        async fn list_and_watch(
+            &self,
+            _query: DiscoveryQuery,
+            _cancel_token: Option<CancellationToken>,
+        ) -> Result<DiscoveryStream> {
+            let mut rx = self.0.lock().await.take().expect("single watch");
+            Ok(Box::pin(async_stream::stream! {
+                while let Some(ev) = rx.recv().await { yield ev; }
+            }))
+        }
+    }
+
+    async fn publish_until_received(
+        publisher: &ZmqPubTransport,
+        topic: &str,
+        msg: Bytes,
+        stream: &mut WireStream,
+    ) -> std::result::Result<(), tokio::time::error::Elapsed> {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                publisher.publish(topic, msg.clone()).await.unwrap();
+                if let Ok(Some(Ok(got))) = timeout(Duration::from_millis(25), stream.next()).await
+                    && got == msg
+                {
+                    break;
+                }
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn endpoint_port_change_reconnects_without_removal() {
+        let topic = "kv-events";
+        let (pub1, ep1) = ZmqPubTransport::bind("tcp://127.0.0.1:0", topic)
+            .await
+            .unwrap();
+        let (pub2, ep2) = ZmqPubTransport::bind("tcp://127.0.0.1:0", topic)
+            .await
+            .unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let discovery: Arc<dyn Discovery> =
+            Arc::new(StreamDiscovery(tokio::sync::Mutex::new(Some(rx))));
+        let query = DiscoveryQuery::EventChannels(EventChannelQuery::topic(
+            "test-ns",
+            "test-component",
+            topic,
+        ));
+        let mut stream = Arc::new(DynamicSubscriber::new(discovery, query, topic.to_string()))
+            .start_zmq()
+            .await
+            .unwrap();
+        let codec = Codec::default();
+        let m1 = codec.encode_envelope_parts(1, 1, 1, topic, b"ep1").unwrap();
+        tx.send(Ok(DiscoveryEvent::Added(event_channel(
+            topic,
+            EventTransport::zmq(ep1),
+        ))))
+        .unwrap();
+        publish_until_received(&pub1, topic, m1, &mut stream)
+            .await
+            .expect("initial endpoint should deliver");
+
+        let m2 = codec.encode_envelope_parts(1, 2, 2, topic, b"ep2").unwrap();
+        tx.send(Ok(DiscoveryEvent::Added(event_channel(
+            topic,
+            EventTransport::zmq(ep2),
+        ))))
+        .unwrap();
+        publish_until_received(&pub2, topic, m2, &mut stream)
+            .await
+            .expect("updated endpoint without Removed should reconnect");
+    }
+
+    #[tokio::test]
+    async fn single_consumer_delivers_burst_without_broadcast_lag() {
+        const BURST: usize = 4096;
+        let topic = "kv-events";
+        let (publisher, ep) = ZmqPubTransport::bind("tcp://127.0.0.1:0", topic)
+            .await
+            .unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let discovery: Arc<dyn Discovery> =
+            Arc::new(StreamDiscovery(tokio::sync::Mutex::new(Some(rx))));
+        let query = DiscoveryQuery::EventChannels(EventChannelQuery::topic(
+            "test-ns",
+            "test-component",
+            topic,
+        ));
+        let mut stream = Arc::new(DynamicSubscriber::new(discovery, query, topic.to_string()))
+            .start_zmq_with_channel_capacity(BURST)
+            .await
+            .unwrap();
+        tx.send(Ok(DiscoveryEvent::Added(event_channel(
+            topic,
+            EventTransport::zmq(ep),
+        ))))
+        .unwrap();
+
+        let codec = Codec::default();
+        let ready = codec
+            .encode_envelope_parts(7, 1, 1, topic, b"ready")
+            .unwrap();
+        publish_until_received(&publisher, topic, ready, &mut stream)
+            .await
+            .expect("handshake");
+        while let Ok(Some(_)) = timeout(Duration::from_millis(20), stream.next()).await {}
+
+        let payload = codec
+            .encode_envelope_parts(7, 2, 2, topic, b"burst")
+            .unwrap();
+        for _ in 0..BURST {
+            publisher.publish(topic, payload.clone()).await.unwrap();
+        }
+        let mut received = 0usize;
+        while received < BURST {
+            match timeout(Duration::from_secs(2), stream.next()).await {
+                Ok(Some(Ok(_))) => received += 1,
+                other => panic!("expected {BURST} burst messages, got {received}: {other:?}"),
+            }
+        }
     }
 }
