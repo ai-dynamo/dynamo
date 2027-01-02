@@ -107,7 +107,7 @@ impl RankState {
                 // its retained history supports Events or requires TreeDump; never pre-clear
                 // the rank or request a snapshot here. Initial recovery and source replacement
                 // are separate lifecycle cases. See retained_gap_replays_without_reset and
-                // expired_gap_uses_server_selected_snapshot in worker_query.rs.
+                // expired_gap_uses_server_selected_snapshot in worker_query/tests.rs.
                 self.observe_and_buffer(event);
                 self.recovery_inflight = true;
                 LiveEventAction::Recover {
