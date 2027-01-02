@@ -645,11 +645,12 @@ jobs:
         cargo test --locked -p dynamo-llm --no-default-features \
           --features kv-router-stress --bench kv_router_bench --no-run
     - name: Run NVTX feature tests
-      # Only this step and "Lint the NVTX feature" turn on the nvtx feature here.
-      # The lint step and the image builds compile it but run no tests. So this
-      # step is the only one that runs the feature-on tests in lib/runtime/src/nvtx.rs,
-      # the NVTX half of the logging callsite test, and lib/runtime/tests/nvtx_payload.rs,
-      # which records what reaches NVTX.
+      # The sidecars turn nvtx on by default, so the root workspace's `cargo test` in
+      # rust-tests already builds dynamo-runtime with it and runs these tests. This step
+      # runs them by name: the feature-on tests in lib/runtime/src/nvtx.rs, the NVTX half
+      # of the logging callsite test, and lib/runtime/tests/nvtx_payload.rs, which records
+      # what reaches NVTX. The lib/bindings/python and lib/runtime/examples builds compile
+      # dynamo-runtime with nvtx off, but no job runs its feature-off tests.
       run: |
         cargo test --locked -p dynamo-runtime --features nvtx --lib -- nvtx:: \
           logging::tests::disabled_callsites_stay_never_with_and_without_the_nvtx_layer
@@ -695,9 +696,11 @@ jobs:
     - name: Lint the NVTX feature
       if: matrix.dir == '.'
       working-directory: ${{ matrix.dir }}
-      # The default job builds this crate with the feature off, so the feature-on
-      # half of every `#[cfg(feature = "nvtx")]` — including the tests gated the
-      # other way — is otherwise never linted under -D warnings.
+      # The sidecars turn nvtx on by default, so the root "Run Clippy Checks" step
+      # already lints this crate with the feature on; this step repeats it for
+      # dynamo-runtime alone. The feature-off half of every `#[cfg(feature = "nvtx")]`
+      # is compiled by the lib/bindings/python and lib/runtime/examples builds, where
+      # dynamo-runtime is a dependency, so --no-deps does not lint it.
       run: "cargo clippy --locked --no-deps -p dynamo-runtime --features nvtx --all-targets -- -D warnings"
     - name: Lint feature-gated benchmark entrypoints
       if: matrix.dir == '.'

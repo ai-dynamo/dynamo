@@ -240,6 +240,7 @@ impl TrtllmEngine {
                     self.mode,
                     use_dp_targeting,
                 )?;
+                ctx.nvtx_stages().engine_start(None);
                 client.generate(
                     proto_request,
                     target_dp_rank,
