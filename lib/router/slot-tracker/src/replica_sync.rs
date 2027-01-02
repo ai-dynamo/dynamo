@@ -301,37 +301,41 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                 if pending_event == Some(PendingWorkerEvent::Free) {
                     return;
                 }
-                let Ok(attempt_id) = self.request_index.try_insert_request(
-                    request_id.clone(),
-                    event_worker,
-                    Some(router_id),
-                ) else {
-                    return;
-                };
-                let booking = SchedulerBookingDescriptor {
-                    request_id: request_id.clone(),
-                    worker: event_worker,
-                    attempt_id,
-                };
-                if self.replica_worker_policy == ReplicaWorkerPolicy::LazyRegister {
-                    self.ensure_worker_registered(event_worker);
-                }
-                let table = self.workers.read();
-                let Some(&idx) = table.index.get(&event_worker) else {
-                    self.request_index.remove_request_if_booking(
-                        &request_id,
-                        event_worker,
-                        attempt_id,
-                    );
-                    tracing::debug!(
-                        worker = ?event_worker,
-                        "Dropping replica AddRequest for unregistered worker"
-                    );
-                    return;
-                };
-                let (expired_request_ids, load) = {
+                let mut attempted_lazy_registration = false;
+                let (booking, load) = loop {
+                    let table = self.workers.read();
+                    let Some(&idx) = table.index.get(&event_worker) else {
+                        drop(table);
+                        if self.replica_worker_policy == ReplicaWorkerPolicy::LazyRegister
+                            && !attempted_lazy_registration
+                        {
+                            if self.request_index.booking_for(&request_id).is_some() {
+                                return;
+                            }
+                            attempted_lazy_registration = true;
+                            self.ensure_worker_registered_after_miss(event_worker);
+                            continue;
+                        }
+                        tracing::debug!(
+                            worker = ?event_worker,
+                            "Dropping replica AddRequest for unregistered worker"
+                        );
+                        return;
+                    };
                     let slot = &table.slots[idx];
                     let mut seq = slot.sequences.write();
+                    let Ok(attempt_id) = self.request_index.try_insert_request(
+                        request_id.clone(),
+                        event_worker,
+                        Some(router_id),
+                    ) else {
+                        return;
+                    };
+                    let booking = SchedulerBookingDescriptor {
+                        request_id: request_id.clone(),
+                        worker: event_worker,
+                        attempt_id,
+                    };
                     let outcome = seq.add_request_with_prefill_tracking(
                         request_id,
                         token_sequence,
@@ -347,10 +351,13 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                             outcome.membership_delta,
                             load,
                         );
-                    (outcome.expired_request_ids, load)
+                    self.forget_expired_requests(
+                        event_worker,
+                        &mut seq,
+                        &outcome.expired_request_ids,
+                    );
+                    break (booking, load);
                 };
-                drop(table);
-                self.forget_expired_requests(&expired_request_ids);
                 let prefilled_booking = (pending_event
                     == Some(PendingWorkerEvent::MarkPrefillCompleted))
                 .then(|| booking.clone());
@@ -433,6 +440,11 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         };
         let table = self.workers.read();
         let Some(&idx) = table.index.get(&current.worker) else {
+            self.request_index.remove_request_if_booking(
+                request_id,
+                current.worker,
+                current.attempt_id,
+            );
             return;
         };
         let load = {
@@ -443,20 +455,24 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             if self.request_index.booking_for(request_id) != Some(current) {
                 return;
             }
-            let Some(delta) = seq.free(request_id, decay_now) else {
-                return;
-            };
-            let load = seq.worker_load_snapshot();
-            self.prompt_registry
-                .apply_membership_delta_and_load_without_cleanup(current.worker, delta, load);
+            let delta = seq.free(request_id, decay_now);
+            let load = delta.map(|delta| {
+                let load = seq.worker_load_snapshot();
+                self.prompt_registry
+                    .apply_membership_delta_and_load_without_cleanup(current.worker, delta, load);
+                load
+            });
+            self.request_index.remove_request_if_booking(
+                request_id,
+                current.worker,
+                current.attempt_id,
+            );
             load
         };
         drop(table);
-        self.request_index.remove_request_if_booking(
-            request_id,
-            current.worker,
-            current.attempt_id,
-        );
+        let Some(load) = load else {
+            return;
+        };
         if let Some(observer) = self.replica_request_lease_observer() {
             observer.completed(&booking);
         }

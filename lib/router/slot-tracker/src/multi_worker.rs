@@ -29,8 +29,7 @@ use super::replica_sync::PendingWorkerEvents;
 use super::request_maps::{RequestBooking, RequestIndex};
 use super::sharded_lock::ShardedRwLock;
 use super::single::{
-    ActiveSequences, DEFAULT_ACTIVE_REQUEST_EXPIRY_DURATION, PrefillCompletion,
-    PromptMembershipDelta, RequestId,
+    ActiveSequences, DEFAULT_ACTIVE_REQUEST_EXPIRY_DURATION, PrefillCompletion, RequestId,
 };
 use super::topology::{WorkerDpRange, WorkerTable, WorkerTopologyChange, WorkerTopologyError};
 use super::{PotentialLoadMaps, PrefillTokenDeltas, WorkerLoadProjection};
@@ -689,13 +688,14 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
     pub fn register_worker(&self, range: WorkerDpRange) -> Result<(), WorkerTopologyError> {
         let change = {
             let mut table = self.workers.write();
-            table.register_worker(self.block_size, range)?
+            let change = table.register_worker(self.block_size, range)?;
+            self.apply_worker_topology_change(&mut table, &change);
+            change
         };
 
         for worker in &change.added {
             tracing::debug!("Registering worker {:?}", worker);
         }
-        self.apply_worker_topology_change(&change);
         self.finish_worker_topology_change(&change);
         Ok(())
     }
@@ -708,7 +708,9 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
     pub fn upsert_worker(&self, range: WorkerDpRange) -> Result<(), WorkerTopologyError> {
         let change = {
             let mut table = self.workers.write();
-            table.upsert_worker(self.block_size, range)?
+            let change = table.upsert_worker(self.block_size, range)?;
+            self.apply_worker_topology_change(&mut table, &change);
+            change
         };
 
         for removed in &change.removed {
@@ -717,7 +719,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         for worker in &change.added {
             tracing::debug!("Registering external worker rank {:?}", worker);
         }
-        self.apply_worker_topology_change(&change);
         self.finish_worker_topology_change(&change);
         Ok(())
     }
@@ -726,13 +727,14 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
     pub fn unregister_worker(&self, worker_id: WorkerId) -> Result<(), WorkerTopologyError> {
         let change = {
             let mut table = self.workers.write();
-            table.unregister_worker(self.block_size, worker_id)?
+            let change = table.unregister_worker(self.block_size, worker_id)?;
+            self.apply_worker_topology_change(&mut table, &change);
+            change
         };
 
         for removed in &change.removed {
             tracing::warn!("Removing worker {:?}", removed.worker);
         }
-        self.apply_worker_topology_change(&change);
         self.finish_worker_topology_change(&change);
         Ok(())
     }
@@ -746,7 +748,9 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
     ) -> Result<(), WorkerTopologyError> {
         let change = {
             let mut table = self.workers.write();
-            table.reconcile(self.block_size, ranges.into_iter().collect())?
+            let change = table.reconcile(self.block_size, ranges.into_iter().collect())?;
+            self.apply_worker_topology_change(&mut table, &change);
+            change
         };
 
         for removed in &change.removed {
@@ -756,7 +760,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             tracing::warn!("Adding worker {:?}", worker);
         }
 
-        self.apply_worker_topology_change(&change);
         self.finish_worker_topology_change(&change);
         Ok(())
     }
@@ -771,12 +774,13 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         self.workers.read().has_registered_workers()
     }
 
-    /// Maintains the same topology-change invariant as the prior implementation:
-    /// mutate `WorkerTable` under `workers.write()`, then clean up derived state
-    /// after releasing the table lock.
-    fn apply_worker_topology_change(&self, change: &WorkerTopologyChange) {
-        for removed in &change.removed {
-            self.request_index.remove_worker_requests(removed.worker);
+    /// Apply derived state cleanup (`request_index` and `prompt_registry`) while
+    /// holding `workers.write()` so a concurrent lazy registration cannot recreate
+    /// a removed worker before its old state is cleared.
+    fn apply_worker_topology_change(&self, table: &mut WorkerTable, change: &WorkerTopologyChange) {
+        if !change.removed.is_empty() {
+            self.request_index
+                .retain_workers(|worker| table.index.contains_key(&worker));
         }
         self.prompt_registry
             .apply_topology_change_without_cleanup(change);
@@ -950,44 +954,16 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         request_id: &RequestId,
         decay_now: Instant,
     ) -> Result<LifecycleMutationOutcome, SequenceError> {
-        let Some(worker) = self.request_index.worker_for(request_id) else {
+        let Some(booking) = self.request_index.booking_for(request_id) else {
             return Ok(LifecycleMutationOutcome::NoChange);
         };
-        self.free_on_worker(request_id, worker, decay_now)
-    }
-
-    fn free_on_worker(
-        &self,
-        request_id: &RequestId,
-        worker: WorkerWithDpRank,
-        decay_now: Instant,
-    ) -> Result<LifecycleMutationOutcome, SequenceError> {
-        let state_changed = match self.mutate_request_worker_prompt_state_local(
-            worker,
+        self.release_if_booking(
             request_id,
+            booking.worker,
+            booking.attempt_id,
             decay_now,
-            |seqs, rid, decay_now| seqs.free(rid, decay_now),
-        ) {
-            Ok(outcome) => outcome,
-            Err(SequenceError::RequestNotFound { .. }) => {
-                return Ok(LifecycleMutationOutcome::Applied);
-            }
-            Err(error) => return Err(error),
-        };
-        let Some(()) = self
-            .request_index
-            .remove_request_if_worker(request_id, worker)
-        else {
-            return Ok(state_changed);
-        };
-        self.enqueue_publish_event(|| ActiveSequenceEvent {
-            request_id: request_id.clone(),
-            worker,
-            data: ActiveSequenceEventData::Free,
-            router_id: self.router_id,
-            origin: Default::default(),
-        });
-        Ok(LifecycleMutationOutcome::Applied)
+            BookingReleaseVisibility::Publish,
+        )
     }
 
     /// Release `request_id`'s booking only if it is still on `worker`.
@@ -1000,10 +976,20 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         worker: WorkerWithDpRank,
         decay_now: Instant,
     ) -> Result<LifecycleMutationOutcome, SequenceError> {
-        if self.request_index.worker_for(request_id) != Some(worker) {
+        let Some(booking) = self
+            .request_index
+            .booking_for(request_id)
+            .filter(|booking| booking.worker == worker)
+        else {
             return Ok(LifecycleMutationOutcome::NoChange);
-        }
-        self.free_on_worker(request_id, worker, decay_now)
+        };
+        self.release_if_booking(
+            request_id,
+            booking.worker,
+            booking.attempt_id,
+            decay_now,
+            BookingReleaseVisibility::Publish,
+        )
     }
 
     /// Release only the scheduler booking owned by one request attempt.
@@ -1052,7 +1038,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         let (state_changed, removed, load) = {
             let table = self.workers.read();
             let Some(&idx) = table.index.get(&worker) else {
-                drop(table);
                 let removed = self
                     .request_index
                     .remove_request_if_booking(request_id, worker, attempt_id)
@@ -1120,8 +1105,8 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         let (completion, load) = {
             let table = self.workers.read();
             let Some(&idx) = table.index.get(&worker) else {
-                drop(table);
                 return Err(self.stale_request_not_found(
+                    &table,
                     request_id,
                     worker,
                     "mark_prefill_completed",
@@ -1243,8 +1228,12 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         let load = {
             let table = self.workers.read();
             let Some(&idx) = table.index.get(&worker) else {
-                drop(table);
-                return Err(self.stale_request_not_found(request_id, worker, "add_output_block"));
+                return Err(self.stale_request_not_found(
+                    &table,
+                    request_id,
+                    worker,
+                    "add_output_block",
+                ));
             };
             let mut seq = table.slots[idx].sequences.write();
             if !seq.add_output_blocks(request_id, 1, decay_fraction) {
@@ -1510,13 +1499,22 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
 
     /// Count the requests the expiry guard removed and drop them from the request index.
     /// Every path that drains `expired_request_ids` ends here, so none can skip the count.
-    pub(super) fn forget_expired_requests(&self, expired: &HashSet<RequestId>) {
+    ///
+    /// Callers must pass the write-locked `ActiveSequences` for `worker` so `force_expiry()`
+    /// and index cleanup stay under that slot's write lock.
+    pub(super) fn forget_expired_requests(
+        &self,
+        worker: WorkerWithDpRank,
+        _sequences: &mut ActiveSequences,
+        expired: &HashSet<RequestId>,
+    ) {
         if expired.is_empty() {
             return;
         }
         self.expired_requests
             .fetch_add(expired.len() as u64, Ordering::Relaxed);
-        self.request_index.remove_requests(expired);
+        self.request_index
+            .remove_requests_if_worker(worker, expired);
     }
 
     /// Force expire stale requests across all workers (one-shot).
@@ -1528,24 +1526,33 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
     /// To run this periodically, use start_periodic_force_expiry_across_all_workers.
     pub fn force_expire_requests_across_all_workers(&self) {
         let now = Instant::now();
-        let table = self.workers.read();
         let mut removed_request_count = 0;
-        for slot in &table.slots {
-            let mut seq = slot.sequences.write();
-            let outcome = seq.force_expiry();
-            if !outcome.expired_request_ids.is_empty() {
-                let load = seq.worker_load_snapshot();
-                self.prompt_registry.apply_membership_delta_and_load(
-                    slot.worker,
-                    outcome.membership_delta,
-                    load,
-                );
-                removed_request_count += outcome.expired_request_ids.len();
-                self.forget_expired_requests(&outcome.expired_request_ids);
-                self.publish_worker_load_snapshot(slot.worker, load, now);
+        let mut published_loads = Vec::new();
+        {
+            let table = self.workers.read();
+            for slot in &table.slots {
+                let mut seq = slot.sequences.write();
+                let outcome = seq.force_expiry();
+                if !outcome.expired_request_ids.is_empty() {
+                    let load = seq.worker_load_snapshot();
+                    self.prompt_registry.apply_membership_delta_and_load(
+                        slot.worker,
+                        outcome.membership_delta,
+                        load,
+                    );
+                    removed_request_count += outcome.expired_request_ids.len();
+                    self.forget_expired_requests(
+                        slot.worker,
+                        &mut seq,
+                        &outcome.expired_request_ids,
+                    );
+                    published_loads.push((slot.worker, load));
+                }
             }
         }
-        drop(table);
+        for (worker, load) in published_loads {
+            self.publish_worker_load_snapshot(worker, load, now);
+        }
         let duration = now.elapsed();
         tracing::debug!(
             duration = duration.as_secs_f64(),
@@ -1582,29 +1589,20 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         });
     }
 
-    pub(super) fn ensure_worker_registered(&self, worker: WorkerWithDpRank) {
-        {
-            let table = self.workers.read();
+    pub(super) fn ensure_worker_registered_after_miss(&self, worker: WorkerWithDpRank) {
+        // Called only after any read guard has been dropped.
+        let change = {
+            let mut table = self.workers.write();
             if table.index.contains_key(&worker) {
                 return;
             }
-        }
 
-        self.ensure_worker_registered_after_miss(worker);
-    }
+            tracing::debug!(?worker, "Lazily registering worker in slot tracker");
+            let change = table.ensure_worker(self.block_size, worker);
+            self.apply_worker_topology_change(&mut table, &change);
+            change
+        };
 
-    fn ensure_worker_registered_after_miss(&self, worker: WorkerWithDpRank) {
-        // Called only after any read guard has been dropped.
-        let mut table = self.workers.write();
-        if table.index.contains_key(&worker) {
-            return;
-        }
-
-        tracing::debug!(?worker, "Lazily registering worker in slot tracker");
-        let change = table.ensure_worker(self.block_size, worker);
-        drop(table);
-
-        self.apply_worker_topology_change(&change);
         self.finish_worker_topology_change(&change);
     }
 
@@ -1625,7 +1623,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
 
         let mut attempted_lazy_registration = false;
 
-        let (expired_request_ids, load, attempt_id) = loop {
+        let (load, attempt_id) = loop {
             let table = self.workers.read();
             let Some(&idx) = table.index.get(&worker) else {
                 drop(table);
@@ -1636,6 +1634,8 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                 self.ensure_worker_registered_after_miss(worker);
                 continue;
             };
+            let slot = &table.slots[idx];
+            let mut seq = slot.sequences.write();
             let attempt_id = self
                 .request_index
                 .try_insert_request(request_id.clone(), worker, None)
@@ -1643,8 +1643,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                     request_id: request_id.clone(),
                     worker: existing_worker,
                 })?;
-            let slot = &table.slots[idx];
-            let mut seq = slot.sequences.write();
             let outcome = seq.add_request_with_prefill_tracking(
                 request_id,
                 token_sequence,
@@ -1659,10 +1657,9 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                 outcome.membership_delta,
                 load,
             );
-            break (outcome.expired_request_ids, load, attempt_id);
+            self.forget_expired_requests(worker, &mut seq, &outcome.expired_request_ids);
+            break (load, attempt_id);
         };
-
-        self.forget_expired_requests(&expired_request_ids);
 
         self.publish_worker_load_snapshot(worker, load, decay_now);
 
@@ -1671,12 +1668,16 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
 
     fn stale_request_not_found(
         &self,
+        _table: &WorkerTable,
         request_id: &RequestId,
         worker: WorkerWithDpRank,
         operation: &'static str,
     ) -> SequenceError {
-        if self.request_index.worker_for(request_id) == Some(worker) {
-            self.request_index.remove_request(request_id);
+        if self
+            .request_index
+            .remove_request_if_worker(request_id, worker)
+            .is_some()
+        {
             tracing::warn!(
                 %request_id,
                 ?worker,
@@ -1695,39 +1696,6 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
         SequenceError::RequestNotFound {
             request_id: request_id.clone(),
         }
-    }
-
-    fn mutate_request_worker_prompt_state_local(
-        &self,
-        worker: WorkerWithDpRank,
-        request_id: &RequestId,
-        decay_now: Instant,
-        mutate_fn: impl FnOnce(
-            &mut ActiveSequences,
-            &RequestId,
-            Instant,
-        ) -> Option<PromptMembershipDelta>,
-    ) -> Result<LifecycleMutationOutcome, SequenceError> {
-        let load = {
-            let table = self.workers.read();
-            let Some(&idx) = table.index.get(&worker) else {
-                drop(table);
-                return Err(self.stale_request_not_found(request_id, worker, "free_or_mutate"));
-            };
-            let slot = &table.slots[idx];
-            let mut seq = slot.sequences.write();
-            let Some(delta) = mutate_fn(&mut seq, request_id, decay_now) else {
-                return Ok(LifecycleMutationOutcome::NoChange);
-            };
-            let load = seq.worker_load_snapshot();
-            self.prompt_registry
-                .apply_membership_delta_and_load(worker, delta, load);
-            load
-        };
-
-        self.publish_worker_load_snapshot(worker, load, decay_now);
-
-        Ok(LifecycleMutationOutcome::Applied)
     }
 }
 
@@ -3021,6 +2989,23 @@ mod tests {
 
             assert_eq!(sequences.expired_requests(), 1, "{path}");
             assert_eq!(sequences.request_worker("never-freed"), None, "{path}");
+
+            let now = Instant::now();
+            let retry_attempt = sequences
+                .add_request_admitted(unloaded_sequence_request("never-freed", worker), now)
+                .unwrap();
+            assert_eq!(
+                sequences.request_worker("never-freed"),
+                Some(worker),
+                "{path}"
+            );
+            assert_eq!(
+                sequences
+                    .free_if_booking(&"never-freed".to_string(), worker, retry_attempt, now)
+                    .unwrap(),
+                LifecycleMutationOutcome::Applied,
+                "{path}"
+            );
         }
     }
 
@@ -4371,5 +4356,373 @@ mod tests {
                 .unknown_requests(),
             0
         );
+    }
+
+    #[test]
+    fn forget_expired_requests_keeps_live_booking_on_other_worker() {
+        let sequences = make_multi_sequences();
+        let worker_a = WorkerWithDpRank::new(1, 0);
+        let worker_b = WorkerWithDpRank::new(2, 0);
+        let now = Instant::now();
+        sequences
+            .add_request(
+                SequenceRequest {
+                    request_id: "req-1".to_string(),
+                    token_sequence: Some(vec![1, 2, 3]),
+                    track_prefill_tokens: true,
+                    expected_output_tokens: None,
+                    prefill_load_hint: tracking_hint(12),
+                    worker: worker_b,
+                },
+                now,
+            )
+            .unwrap();
+
+        let expired = HashSet::from(["req-1".to_string()]);
+        {
+            let table = sequences.workers.read();
+            let idx = table.index[&worker_a];
+            let mut seq = table.slots[idx].sequences.write();
+            sequences.forget_expired_requests(worker_a, &mut seq, &expired);
+        }
+
+        assert_eq!(sequences.request_worker("req-1"), Some(worker_b));
+        assert_eq!(
+            sequences.free(&"req-1".to_string(), now).unwrap(),
+            LifecycleMutationOutcome::Applied
+        );
+        sequences.assert_completely_drained(now);
+    }
+
+    #[test]
+    fn stale_request_not_found_keeps_live_booking_on_other_worker() {
+        let sequences = make_multi_sequences();
+        let worker_a = WorkerWithDpRank::new(1, 0);
+        let worker_b = WorkerWithDpRank::new(2, 0);
+        let now = Instant::now();
+        let req_id = "req-1".to_string();
+        sequences
+            .add_request(unloaded_sequence_request(&req_id, worker_b), now)
+            .unwrap();
+
+        let err = {
+            let table = sequences.workers.read();
+            sequences.stale_request_not_found(&table, &req_id, worker_a, "test")
+        };
+        assert!(matches!(err, SequenceError::RequestNotFound { .. }));
+        assert_eq!(sequences.request_worker(&req_id), Some(worker_b));
+        assert_eq!(
+            sequences.free(&req_id, now).unwrap(),
+            LifecycleMutationOutcome::Applied
+        );
+        sequences.assert_completely_drained(now);
+    }
+
+    struct BlockingSingleLoadPublisher {
+        armed: std::sync::atomic::AtomicBool,
+        entered: std_mpsc::Sender<()>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl SequencePublisher for BlockingSingleLoadPublisher {
+        fn enqueue_event(&self, _event: ActiveSequenceEvent) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn publish_scheduler_load(&self, _snapshot: SchedulerLoadSnapshot) {
+            if !self.armed.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            self.entered.send(()).unwrap();
+            let (released, ready) = &*self.release;
+            let mut released = released.lock().unwrap();
+            while !*released {
+                released = ready.wait(released).unwrap();
+            }
+        }
+
+        fn observe_load(&self, _: &WorkerWithDpRank, _: &str, _: LocalWorkerLoad) {}
+    }
+
+    #[test]
+    fn unregister_worker_keeps_topology_cleanup_atomic_with_same_worker_recreation() {
+        let worker_a = WorkerWithDpRank::new(1, 0);
+        let now = Instant::now();
+        let sequences = Arc::new(make_multi_sequences());
+        sequences
+            .add_request(local_sequence_request("old-req", worker_a), now)
+            .unwrap();
+
+        // Hold `prompt_registry.loads.read()` so `unregister_worker` blocks inside
+        // `apply_worker_topology_change` right after `remove_worker_requests`.
+        let load_reader = sequences.worker_load_reader(now);
+        let unregister_thread = {
+            let sequences = Arc::clone(&sequences);
+            std::thread::spawn(move || sequences.unregister_worker(worker_a.worker_id))
+        };
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while sequences.request_worker("old-req").is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "unregister_worker did not reach topology cleanup in time"
+            );
+            std::thread::yield_now();
+        }
+
+        let (probe_started_tx, probe_started_rx) = std_mpsc::channel();
+        let (probe_done_tx, probe_done_rx) = std_mpsc::channel();
+        let probe_thread = {
+            let sequences = Arc::clone(&sequences);
+            std::thread::spawn(move || {
+                probe_started_tx.send(()).unwrap();
+                let has_workers = sequences.has_registered_workers();
+                probe_done_tx.send(has_workers).unwrap();
+            })
+        };
+        probe_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("probe thread should start");
+
+        let reader_entered_during_cleanup = probe_done_rx
+            .recv_timeout(Duration::from_millis(50))
+            .is_ok();
+        let rebook_thread = {
+            let sequences = Arc::clone(&sequences);
+            std::thread::spawn(move || {
+                sequences
+                    .add_request(local_sequence_request("new-req", worker_a), now)
+                    .unwrap();
+            })
+        };
+        drop(load_reader);
+        unregister_thread.join().unwrap().unwrap();
+        probe_thread.join().unwrap();
+        rebook_thread.join().unwrap();
+
+        assert!(
+            !reader_entered_during_cleanup,
+            "workers lock must stay held until unregister_worker finishes topology cleanup"
+        );
+        assert_eq!(sequences.request_worker("new-req"), Some(worker_a));
+        assert!(
+            sequences.worker_load_reader(now).get(worker_a).is_some(),
+            "recreated worker_a load state must not be wiped by stale unregister cleanup"
+        );
+        assert_eq!(
+            sequences.free(&"new-req".to_string(), now).unwrap(),
+            LifecycleMutationOutcome::Applied
+        );
+        sequences.assert_completely_drained(now);
+    }
+
+    #[test]
+    fn concurrent_double_free_and_same_worker_retry_keeps_new_booking() {
+        let worker_a = WorkerWithDpRank::new(1, 0);
+        let now = Instant::now();
+        let (entered_tx, entered_rx) = std_mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let publisher = BlockingSingleLoadPublisher {
+            armed: std::sync::atomic::AtomicBool::new(false),
+            entered: entered_tx,
+            release: Arc::clone(&release),
+        };
+        let sequences = Arc::new(ActiveSequencesMultiWorker::new(
+            publisher,
+            4,
+            HashMap::from([(1, (0, 1))]),
+            true,
+            0,
+            "test",
+        ));
+
+        sequences
+            .add_request(local_sequence_request("req-1", worker_a), now)
+            .unwrap();
+        sequences.publisher.armed.store(true, Ordering::Release);
+
+        let first_free = {
+            let sequences = Arc::clone(&sequences);
+            std::thread::spawn(move || sequences.free(&"req-1".to_string(), now))
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first free should block in load publication");
+
+        // Concurrent double-free followed by same-worker retry while first free is in flight.
+        sequences.free(&"req-1".to_string(), now).unwrap();
+        sequences
+            .add_request(local_sequence_request("req-1", worker_a), now)
+            .unwrap();
+
+        {
+            let (released, ready) = &*release;
+            *released.lock().unwrap() = true;
+            ready.notify_all();
+        }
+        first_free.join().unwrap().unwrap();
+
+        assert_eq!(sequences.request_worker("req-1"), Some(worker_a));
+        assert_eq!(
+            sequences.free(&"req-1".to_string(), now).unwrap(),
+            LifecycleMutationOutcome::Applied
+        );
+        sequences.assert_completely_drained(now);
+    }
+
+    #[test]
+    fn concurrent_free_and_replica_retry_keeps_mirrored_booking() {
+        let worker_a = WorkerWithDpRank::new(1, 0);
+        let now = Instant::now();
+        let (entered_tx, entered_rx) = std_mpsc::channel();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let publisher = BlockingSingleLoadPublisher {
+            armed: std::sync::atomic::AtomicBool::new(false),
+            entered: entered_tx,
+            release: Arc::clone(&release),
+        };
+        let sequences = Arc::new(ActiveSequencesMultiWorker::new(
+            publisher,
+            4,
+            HashMap::from([(1, (0, 1))]),
+            true,
+            0,
+            "test",
+        ));
+
+        sequences.apply_replica_batch(vec![replica_add("req-1", worker_a, vec![1, 2, 3])]);
+        sequences.publisher.armed.store(true, Ordering::Release);
+
+        let first_free = {
+            let sequences = Arc::clone(&sequences);
+            std::thread::spawn(move || sequences.free(&"req-1".to_string(), now))
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first free should block in load publication");
+
+        // Same peer router re-books the request while local free is paused after seq.free.
+        sequences.apply_replica_batch(vec![replica_add("req-1", worker_a, vec![4, 5, 6])]);
+
+        {
+            let (released, ready) = &*release;
+            *released.lock().unwrap() = true;
+            ready.notify_all();
+        }
+        first_free.join().unwrap().unwrap();
+
+        assert_eq!(sequences.request_worker("req-1"), Some(worker_a));
+        assert_eq!(sequences.active_request_counts()[&worker_a], 1);
+        assert_eq!(
+            sequences.free(&"req-1".to_string(), now).unwrap(),
+            LifecycleMutationOutcome::Applied
+        );
+        sequences.assert_completely_drained(now);
+    }
+
+    #[test]
+    fn replica_add_does_not_expose_request_index_before_worker_registration() {
+        let worker_b = WorkerWithDpRank::new(2, 0);
+        let now = Instant::now();
+        let sequences = Arc::new(ActiveSequencesMultiWorker::new_with_options(
+            NoopSequencePublisher,
+            4,
+            HashMap::from([(1, (0, 1))]),
+            true,
+            0,
+            "test",
+            SequenceTrackerOptions {
+                replica_worker_policy: ReplicaWorkerPolicy::LazyRegister,
+                expiry_duration: None,
+            },
+        ));
+
+        let table_guard = sequences.workers.read();
+        let (started_tx, started_rx) = std_mpsc::channel();
+        let replica_thread = {
+            let sequences = Arc::clone(&sequences);
+            std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                sequences.apply_replica_batch(vec![replica_add("req-1", worker_b, vec![1, 2])]);
+            })
+        };
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("replica thread should start");
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(50);
+        while std::time::Instant::now() < deadline {
+            if sequences.request_worker("req-1") == Some(worker_b) {
+                let _ = sequences.stale_request_not_found(
+                    &table_guard,
+                    &"req-1".to_string(),
+                    worker_b,
+                    "mark_prefill_completed",
+                );
+                break;
+            }
+            std::thread::yield_now();
+        }
+        drop(table_guard);
+        replica_thread.join().unwrap();
+
+        assert_eq!(sequences.request_worker("req-1"), Some(worker_b));
+        assert_eq!(
+            sequences.free(&"req-1".to_string(), now).unwrap(),
+            LifecycleMutationOutcome::Applied
+        );
+        sequences.assert_completely_drained(now);
+    }
+
+    #[test]
+    fn add_request_waits_for_sequence_lock_before_updating_request_index() {
+        let worker_a = WorkerWithDpRank::new(1, 0);
+        let now = Instant::now();
+        let sequences = Arc::new(make_multi_sequences());
+
+        let exposed_before_seq_insert = {
+            let table = sequences.workers.read();
+            let idx = table.index[&worker_a];
+            let _slot_guard = table.slots[idx].sequences.write();
+
+            let (started_tx, started_rx) = std_mpsc::channel();
+            let add_thread = {
+                let sequences = Arc::clone(&sequences);
+                std::thread::spawn(move || {
+                    started_tx.send(()).unwrap();
+                    sequences
+                        .add_request(local_sequence_request("req-1", worker_a), now)
+                        .unwrap();
+                })
+            };
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("add thread should start");
+
+            let mut exposed = false;
+            let deadline = std::time::Instant::now() + Duration::from_millis(50);
+            while std::time::Instant::now() < deadline {
+                if sequences.request_worker("req-1").is_some() {
+                    exposed = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            drop(_slot_guard);
+            drop(table);
+            add_thread.join().unwrap();
+            exposed
+        };
+
+        assert!(
+            !exposed_before_seq_insert,
+            "RequestIndex must not publish a booking before acquiring the worker sequence lock"
+        );
+        assert_eq!(sequences.request_worker("req-1"), Some(worker_a));
+        assert_eq!(
+            sequences.free(&"req-1".to_string(), now).unwrap(),
+            LifecycleMutationOutcome::Applied
+        );
+        sequences.assert_completely_drained(now);
     }
 }

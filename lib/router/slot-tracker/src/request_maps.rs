@@ -79,11 +79,6 @@ impl RequestIndex {
             .map(|entry| (entry.booking, entry.replica_router_id))
     }
 
-    pub(super) fn remove_request(&self, request_id: &RequestId) -> Option<WorkerWithDpRank> {
-        let (_, entry) = self.request_to_booking.remove(request_id)?;
-        Some(entry.booking.worker)
-    }
-
     /// Drop the mapping for `request_id` only if it still points at `worker`.
     pub(super) fn remove_request_if_worker(
         &self,
@@ -108,21 +103,19 @@ impl RequestIndex {
         Some(())
     }
 
-    pub(super) fn remove_requests<'a>(&self, request_ids: impl IntoIterator<Item = &'a RequestId>) {
+    pub(super) fn remove_requests_if_worker<'a>(
+        &self,
+        worker: WorkerWithDpRank,
+        request_ids: impl IntoIterator<Item = &'a RequestId>,
+    ) {
         for request_id in request_ids {
-            self.remove_request(request_id);
+            self.remove_request_if_worker(request_id, worker);
         }
     }
 
-    pub(super) fn remove_worker_requests(&self, worker: WorkerWithDpRank) -> Vec<RequestId> {
-        let request_ids: Vec<_> = self
-            .request_to_booking
-            .iter()
-            .filter(|entry| entry.value().booking.worker == worker)
-            .map(|entry| entry.key().clone())
-            .collect();
-        self.remove_requests(request_ids.iter());
-        request_ids
+    pub(super) fn retain_workers(&self, mut keep: impl FnMut(WorkerWithDpRank) -> bool) {
+        self.request_to_booking
+            .retain(|_, entry| keep(entry.booking.worker));
     }
 
     #[cfg(any(test, feature = "testing"))]
@@ -156,19 +149,41 @@ mod tests {
     }
 
     #[test]
-    fn remove_request_is_idempotent() {
+    fn remove_request_if_worker_is_idempotent_and_fenced() {
         let index = RequestIndex::default();
-        let worker = WorkerWithDpRank::new(1, 0);
+        let worker_a = WorkerWithDpRank::new(1, 0);
+        let worker_b = WorkerWithDpRank::new(2, 0);
         let request_id = "req-1".to_string();
 
-        index.set_request(request_id.clone(), worker);
-        assert_eq!(index.remove_request(&request_id), Some(worker));
-        assert_eq!(index.remove_request(&request_id), None);
+        index.set_request(request_id.clone(), worker_a);
+        assert_eq!(index.remove_request_if_worker(&request_id, worker_b), None);
+        assert_eq!(index.worker_for(&request_id), Some(worker_a));
+        assert_eq!(
+            index.remove_request_if_worker(&request_id, worker_a),
+            Some(())
+        );
+        assert_eq!(index.remove_request_if_worker(&request_id, worker_a), None);
         assert!(index.is_empty());
     }
 
     #[test]
-    fn remove_worker_requests_keeps_other_workers() {
+    fn remove_requests_if_worker_keeps_other_workers() {
+        let index = RequestIndex::default();
+        let worker_a = WorkerWithDpRank::new(1, 0);
+        let worker_b = WorkerWithDpRank::new(2, 0);
+        let req_a = "req-a".to_string();
+        let req_b = "req-b".to_string();
+        index.set_request(req_a.clone(), worker_a);
+        index.set_request(req_b.clone(), worker_b);
+
+        index.remove_requests_if_worker(worker_a, [&req_a, &req_b]);
+
+        assert_eq!(index.worker_for(&req_a), None);
+        assert_eq!(index.worker_for(&req_b), Some(worker_b));
+    }
+
+    #[test]
+    fn retain_workers_keeps_other_workers() {
         let index = RequestIndex::default();
         let worker_a = WorkerWithDpRank::new(1, 0);
         let worker_b = WorkerWithDpRank::new(2, 0);
@@ -176,9 +191,9 @@ mod tests {
         index.set_request("req-b".to_string(), worker_b);
         index.set_request("req-c".to_string(), worker_a);
 
-        let mut removed = index.remove_worker_requests(worker_a);
-        removed.sort();
-        assert_eq!(removed, vec!["req-a".to_string(), "req-c".to_string()]);
+        index.retain_workers(|worker| worker != worker_a);
+        assert_eq!(index.worker_for("req-a"), None);
+        assert_eq!(index.worker_for("req-c"), None);
         assert_eq!(index.worker_for("req-b"), Some(worker_b));
     }
 }
