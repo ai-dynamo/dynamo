@@ -66,7 +66,7 @@ The multinode aggregated variants require a ComputeDomain CR so the DRA schedule
 kubectl apply -f model-cache/compute-domain.yaml -n ${NAMESPACE}
 ```
 
-If you rename the CD, mirror the change in every `deploy.yaml` under `extraPodSpec.resourceClaims` and `resources.claims`.
+If you rename the CD, mirror the change in every `deploy.yaml` under `podTemplate.spec.resourceClaims` and the container's `resources.claims`.
 
 ### 3. Download model + Eagle3 head
 
