@@ -3376,6 +3376,8 @@ async def test_generate_text_mode_applies_nvext_cache_salt():
 
     handler = DecodeWorkerHandler.__new__(DecodeWorkerHandler)
     handler.__dict__.update(
+        _admin_aborts_before_first_output={},
+        shutdown_event=None,
         input_param_manager=InputParams(),
         default_sampling_params={},
         config=SimpleNamespace(disaggregation_mode=DisaggregationMode.AGGREGATED),
@@ -3384,7 +3386,9 @@ async def test_generate_text_mode_applies_nvext_cache_salt():
         _abort_monitor=abort_monitor,
         _to_local_dp_rank=lambda rank: None,
     )
-    context = SimpleNamespace(trace_headers=lambda: {})
+    context = SimpleNamespace(
+        trace_headers=lambda: {}, is_stopped=lambda: False, is_killed=lambda: False
+    )
     request = {
         "model": "test-model",
         "prompt": "ignored after tokenization",
@@ -3417,6 +3421,12 @@ async def test_generate_text_mode_notifies_for_empty_decoded_token():
 
         def trace_headers(self):
             return {}
+
+        def is_stopped(self):
+            return False
+
+        def is_killed(self):
+            return False
 
         def notify_first_token(self):
             self.notifications += 1
@@ -3456,6 +3466,8 @@ async def test_generate_text_mode_notifies_for_empty_decoded_token():
 
     handler = DecodeWorkerHandler.__new__(DecodeWorkerHandler)
     handler.__dict__.update(
+        _admin_aborts_before_first_output={},
+        shutdown_event=None,
         input_param_manager=InputParams(),
         default_sampling_params={},
         config=SimpleNamespace(disaggregation_mode=DisaggregationMode.AGGREGATED),
@@ -3511,6 +3523,8 @@ async def test_generate_text_mode_chunks_carry_the_model_name(
         vllm_handlers.DecodeWorkerHandler
     )
     handler.__dict__.update(
+        _admin_aborts_before_first_output={},
+        shutdown_event=None,
         input_param_manager=InputParams(),
         default_sampling_params={},
         engine_client=EngineClient(),
@@ -3518,7 +3532,12 @@ async def test_generate_text_mode_chunks_carry_the_model_name(
         _to_local_dp_rank=lambda rank: None,
         _served_model_name="served-model",
     )
-    context = SimpleNamespace(trace_headers=lambda: {}, notify_first_token=lambda: None)
+    context = SimpleNamespace(
+        trace_headers=lambda: {},
+        notify_first_token=lambda: None,
+        is_stopped=lambda: False,
+        is_killed=lambda: False,
+    )
     request = {"prompt": "hi"}
     if request_model is not None:
         request["model"] = request_model
