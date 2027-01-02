@@ -138,6 +138,23 @@ impl NodeInfo {
             )));
         }
         let start = infos[0];
+        if mode.is_prefill() {
+            let expected_policy = start.normalized_decode_allocation_policy();
+            if let Some(mismatched) = infos
+                .iter()
+                .copied()
+                .find(|info| info.normalized_decode_allocation_policy() != expected_policy)
+            {
+                return Err(client::protocol_error(format!(
+                    "inconsistent SGLang disaggregation_decode_allocation_policy across listeners: \
+                     DP rank {} reports {:?}, DP rank {} reports {:?}",
+                    start.dp_rank,
+                    start.decode_allocation_policy,
+                    mismatched.dp_rank,
+                    mismatched.decode_allocation_policy
+                )));
+            }
+        }
         let mut engine = start.clone();
         engine.max_total_num_tokens = min_present(infos, |info| info.max_total_num_tokens);
         engine.native_offloading_capacity =
@@ -430,6 +447,56 @@ mod tests {
                 "{error}"
             );
             assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn prefill_rejects_mismatched_decode_allocation_policy_across_dp_ranks() {
+        let with_policy = |rank: u32, policy: Option<&str>| {
+            let policy = policy.map(str::to_string);
+            report(rank, 0..2, 2, move |info| {
+                info.deployment_info
+                    .as_mut()
+                    .unwrap()
+                    .disaggregation_decode_allocation_policy = policy;
+            })
+            .unwrap()
+        };
+
+        assert!(
+            node_of(
+                &[with_policy(0, None), with_policy(1, Some("early"))],
+                DisaggregationMode::Prefill,
+            )
+            .is_ok()
+        );
+        assert!(
+            node_of(
+                &[
+                    with_policy(0, Some("prefill_start")),
+                    with_policy(1, Some("prefill_start")),
+                ],
+                DisaggregationMode::Prefill,
+            )
+            .is_ok()
+        );
+
+        for (p0, p1) in [
+            (Some("prefill_start"), Some("prefill_complete")),
+            (Some("prefill_start"), Some("early")),
+            (Some("prefill_complete"), None),
+        ] {
+            let error = node_of(
+                &[with_policy(0, p0), with_policy(1, p1)],
+                DisaggregationMode::Prefill,
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("inconsistent SGLang disaggregation_decode_allocation_policy"),
+                "{error}"
+            );
         }
     }
 }

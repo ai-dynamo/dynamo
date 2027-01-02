@@ -330,6 +330,45 @@ pub fn register_router_queue_metrics(
     Ok(())
 }
 
+/// Prefill-router handoff latency metrics, served on the frontend's Prometheus registry.
+pub struct PrefillRouterMetrics {
+    pub decode_defer_seconds: HistogramVec,
+}
+
+pub static PREFILL_ROUTER_METRICS: LazyLock<PrefillRouterMetrics> = LazyLock::new(|| {
+    PrefillRouterMetrics {
+        decode_defer_seconds: HistogramVec::new(
+            HistogramOpts::new(
+                "dynamo_prefill_router_decode_defer_seconds",
+                "Seconds spent deferring decode dispatch while awaiting prefill handoff (t_handoff - t_ingress)",
+            )
+            .buckets(vec![
+                0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
+                2.5, 5.0, 10.0, 20.0, 30.0, 60.0,
+            ]),
+            &[labels::MODEL],
+        )
+        .expect("Failed to create dynamo_prefill_router_decode_defer_seconds histogram"),
+    }
+});
+
+/// Register prefill-router histograms with the frontend Prometheus registry.
+pub fn register_prefill_router_metrics(
+    registry: &prometheus::Registry,
+) -> Result<(), prometheus::Error> {
+    registry.register(Box::new(
+        PREFILL_ROUTER_METRICS.decode_defer_seconds.clone(),
+    ))?;
+    Ok(())
+}
+
+pub(crate) fn observe_prefill_decode_defer(model: &str, elapsed: Duration) {
+    PREFILL_ROUTER_METRICS
+        .decode_defer_seconds
+        .with_label_values(&[model])
+        .observe(elapsed.as_secs_f64());
+}
+
 // ---------------------------------------------------------------------------
 // Routing overhead metrics (histograms)
 // ---------------------------------------------------------------------------
@@ -1234,5 +1273,32 @@ mod test_fixtures {
         fn connection_id(&self) -> Option<u64> {
             self.connection_id
         }
+    }
+
+    #[test]
+    fn prefill_router_decode_defer_histogram_records_and_exports() {
+        let registry = prometheus::Registry::new();
+        super::register_prefill_router_metrics(&registry).expect("metrics should register cleanly");
+        super::observe_prefill_decode_defer(
+            "test-model-defer",
+            std::time::Duration::from_millis(25),
+        );
+
+        let families = registry.gather();
+        let family = families
+            .iter()
+            .find(|f| f.name() == "dynamo_prefill_router_decode_defer_seconds")
+            .expect("decode defer histogram should be exported");
+        let metric = family
+            .get_metric()
+            .iter()
+            .find(|m| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.name() == "model" && l.value() == "test-model-defer")
+            })
+            .expect("model label should be recorded");
+        assert!(metric.get_histogram().get_sample_count() >= 1);
+        assert!(metric.get_histogram().get_sample_sum() >= 0.025);
     }
 }

@@ -99,6 +99,8 @@ pub(crate) struct EngineInfo {
     pub disaggregation_mode: DisaggregationMode,
     /// Reported prefill bootstrap port, validated only for prefill workers.
     pub disaggregation_bootstrap_port: Option<u64>,
+    /// Reported decode KV allocation policy ("early", "prefill_start", or "prefill_complete").
+    pub decode_allocation_policy: Option<String>,
     /// Server host, the preferred prefill bootstrap host when routable.
     pub host: Option<String>,
     /// Rendezvous address, whose host is the next bootstrap host candidate.
@@ -134,6 +136,18 @@ pub(crate) struct EngineInfo {
     pub native_offloading_capacity: Option<u64>,
     /// The engine's KV-event publishers, authoritative even when empty.
     pub kv_events: Result<NodeMetadata, DynamoError>,
+}
+
+impl EngineInfo {
+    pub fn normalized_decode_allocation_policy(&self) -> &str {
+        self.decode_allocation_policy.as_deref().unwrap_or("early")
+    }
+
+    /// Only `prefill_start` emits `PrefillStarted` before KV transfer;
+    /// `prefill_complete` waits for decode to pull KV before terminal output.
+    pub fn defers_decode_handoff(&self) -> bool {
+        self.normalized_decode_allocation_policy() == "prefill_start"
+    }
 }
 
 pub(crate) fn disaggregation_mode(mode: &str) -> Result<DisaggregationMode, DynamoError> {
@@ -255,6 +269,7 @@ pub(crate) fn engine_info(discovery: Discovery) -> Result<EngineInfo, DynamoErro
         context_length: max_model_len,
         disaggregation_mode,
         disaggregation_bootstrap_port: deployment.disaggregation_bootstrap_port.map(u64::from),
+        decode_allocation_policy: non_empty(&deployment.disaggregation_decode_allocation_policy),
         host: Some(server_info.host.clone()).filter(|host| !host.is_empty()),
         // The rendezvous names node 0. A Rust-server prefill listener on any
         // other node serves its bootstrap registry on its own node.
@@ -482,5 +497,41 @@ mod tests {
         })
         .unwrap();
         assert_eq!(info.max_num_seqs, Some(256));
+    }
+
+    #[test]
+    fn decode_allocation_policy_controls_deferred_handoff() {
+        for (raw, expected_policy, expected_normalized, expected_defer) in [
+            (None, None, "early", false),
+            (Some(""), None, "early", false),
+            (Some("early"), Some("early"), "early", false),
+            (
+                Some("prefill_start"),
+                Some("prefill_start"),
+                "prefill_start",
+                true,
+            ),
+            (
+                Some("prefill_complete"),
+                Some("prefill_complete"),
+                "prefill_complete",
+                false,
+            ),
+        ] {
+            let info = info(|server| {
+                server
+                    .deployment_info
+                    .as_mut()
+                    .unwrap()
+                    .disaggregation_decode_allocation_policy = raw.map(str::to_string);
+            })
+            .unwrap();
+            assert_eq!(info.decode_allocation_policy.as_deref(), expected_policy);
+            assert_eq!(
+                info.normalized_decode_allocation_policy(),
+                expected_normalized
+            );
+            assert_eq!(info.defers_decode_handoff(), expected_defer, "raw={raw:?}");
+        }
     }
 }
