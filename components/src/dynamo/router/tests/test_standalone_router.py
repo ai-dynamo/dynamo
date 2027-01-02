@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import importlib.util
@@ -44,6 +44,11 @@ def load_standalone_router_handler():
             AisPerfConfig=placeholder_type,
             KvRouter=placeholder_type,
             KvRouterConfig=placeholder_type,
+        ),
+        "dynamo.llm.exceptions": stub_module(
+            "dynamo.llm.exceptions",
+            DynamoException=type("DynamoException", (Exception,), {}),
+            RoutedEngineError=type("RoutedEngineError", (ValueError,), {}),
         ),
         "dynamo.router": stub_module("dynamo.router"),
         "dynamo.router.args": stub_module(
@@ -206,3 +211,36 @@ async def test_generate_forwards_packed_token_ids_untouched() -> None:
 
     (forwarded,), _ = router.generate_from_request.call_args
     assert forwarded["token_ids"] is packed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_stage", ["call", "stream"])
+@pytest.mark.parametrize("failure_kind", [ValueError, TypeError, "typed", "routed"])
+async def test_generate_preserves_classified_errors_and_converts_peer_failures(
+    failure_stage, failure_kind
+):
+    handler, router = handler_with_router()
+    if failure_kind == "typed":
+        failure_kind = handler.generate.__globals__["DynamoException"]
+    elif failure_kind == "routed":
+        failure_kind = handler.generate.__globals__["RoutedEngineError"]
+    failure = failure_kind("downstream failed")
+
+    async def stream():
+        yield {"token_ids": [5]}
+        raise failure
+
+    if failure_stage == "call":
+        router.generate_from_request.side_effect = failure
+    else:
+        router.generate_from_request.return_value = stream()
+    expected = RuntimeError if failure_kind in (ValueError, TypeError) else failure_kind
+    outputs = []
+    with pytest.raises(expected) as raised:
+        async for output in handler.generate({"token_ids": [1]}):
+            outputs.append(output)
+    assert outputs == ([] if failure_stage == "call" else [{"token_ids": [5]}])
+    if expected is RuntimeError:
+        assert raised.value.__cause__ is failure
+    else:
+        assert raised.value is failure

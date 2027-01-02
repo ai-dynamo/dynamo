@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for the sample engine's disaggregation dispatch."""
@@ -92,7 +92,7 @@ async def test_decode_mode_rejects_request_without_prefill_result():
         disaggregation_mode=DisaggregationMode.DECODE,
     )
     # Decode workers can't proceed without the prefill peer's payload.
-    with pytest.raises(ValueError, match="prefill_result"):
+    with pytest.raises(RuntimeError, match="prefill_result"):
         async for _ in engine.generate({"token_ids": [1, 2, 3]}, _ctx()):
             pass
 
@@ -130,7 +130,7 @@ async def test_decode_mode_rejects_raw_multimodal_payload():
         "prefill_result": {"disaggregated_params": {"sample_handle": "from-test"}},
     }
 
-    with pytest.raises(ValueError, match="decode worker should not receive raw"):
+    with pytest.raises(RuntimeError, match="decode worker should not receive raw"):
         await _collect(engine, request)
 
 
@@ -232,11 +232,12 @@ async def test_encoder_routed_worker_requires_encoder_result():
         "multi_modal_data": {"image": [{"url": "data:image/png;base64,AA=="}]},
     }
 
-    with pytest.raises(ValueError, match="no encoder_result"):
+    with pytest.raises(RuntimeError, match="no encoder_result"):
         await _collect(engine, request)
 
 
-async def test_encoder_routed_worker_rejects_malformed_encoder_result():
+@pytest.mark.parametrize("encoder_result", [{}, {"handle": "not-a-sample-handle"}])
+async def test_encoder_routed_worker_rejects_malformed_encoder_result(encoder_result):
     engine = SampleLLMEngine(
         max_tokens=1,
         delay=0.0,
@@ -245,10 +246,10 @@ async def test_encoder_routed_worker_rejects_malformed_encoder_result():
     request = {
         "token_ids": [1],
         "multi_modal_data": {"image": [{"url": "data:image/png;base64,AA=="}]},
-        "encoder_result": {"handle": "not-a-sample-handle"},
+        "encoder_result": encoder_result,
     }
 
-    with pytest.raises(ValueError, match=r"encoder_result\.handle"):
+    with pytest.raises(RuntimeError, match=r"encoder_result\.handle"):
         await _collect(engine, request)
 
 
@@ -360,17 +361,6 @@ async def test_health_check_payload_decode_probe_passes_generate(monkeypatch):
     assert "prefill_result" not in payload  # no payload trick
     chunks = await _collect(engine, payload)  # type: ignore[arg-type]
     assert any(c.get("finish_reason") for c in chunks)
-
-
-async def test_decode_without_probe_marker_still_requires_prefill_result():
-    """Negative: a real DECODE request (no `_HEALTH_CHECK` marker) must
-    still trip `require_prefill_result`. Guards against the bypass branch
-    swallowing real-traffic misconfigurations."""
-    engine = SampleLLMEngine(
-        max_tokens=2, delay=0.0, disaggregation_mode=DisaggregationMode.DECODE
-    )
-    with pytest.raises(ValueError, match="prefill_result"):
-        await _collect(engine, {"token_ids": [1]})
 
 
 async def test_logprobs_absent_when_not_requested():

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """
@@ -26,6 +26,7 @@ from dynamo.common.multimodal.image_loader import (
     scope_image_cache_key,
 )
 from dynamo.common.utils.token_ids import normalize_request_token_ids
+from dynamo.llm.exceptions import DynamoException, RoutedEngineError
 from dynamo.trtllm.multimodal.cuda_ipc import extract_embeddings_from_handles
 from dynamo.trtllm.multimodal.hasher import MultimodalHasher
 from dynamo.trtllm.multimodal_processor import resolve_mm_processor_kwargs
@@ -108,9 +109,16 @@ async def _remote_encode_full_epd(
     # The encode worker may sit behind a JSON codec, which would spell a packed
     # buffer out one byte per element; forward a list.
     forwarded = normalize_request_token_ids(dict(request))
-    async for res in await encode_client.round_robin(forwarded, context=trace_context):
-        encode_response = res.data()
-        break
+    try:
+        async for res in await encode_client.round_robin(
+            forwarded, context=trace_context
+        ):
+            encode_response = res.data()
+            break
+    except (DynamoException, RoutedEngineError):
+        raise
+    except (ValueError, TypeError) as error:
+        raise RuntimeError(str(error)) from error
 
     if not encode_response:
         raise RuntimeError("Did not receive a response from the encode worker.")
@@ -129,7 +137,10 @@ async def _remote_encode_full_epd(
         if "prompt_token_ids" in encode_response:
             request["_epd_prompt_token_ids"] = encode_response["prompt_token_ids"]
 
-    return DisaggregatedParams(**params_dict)
+    try:
+        return DisaggregatedParams(**params_dict)
+    except (ValueError, TypeError) as error:
+        raise RuntimeError(str(error)) from error
 
 
 async def _fetch_embeddings_with_cache(

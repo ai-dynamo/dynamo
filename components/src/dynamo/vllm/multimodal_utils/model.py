@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -284,10 +284,12 @@ def _construct_qwen_image_data(
     image_embeds: torch.Tensor, image_grid_thw: Optional[List[Any]]
 ) -> Dict[str, Dict[str, torch.Tensor]]:
     """Construct image data specifically for Qwen models."""
-    if image_grid_thw is None or len(image_grid_thw) == 0:
-        raise RuntimeError("No image grid provided for Qwen model.")
-
-    grid_thw_tensor = torch.tensor(image_grid_thw)
+    try:
+        if image_grid_thw is None or len(image_grid_thw) == 0:
+            raise RuntimeError("No image grid provided for Qwen model.")
+        grid_thw_tensor = torch.tensor(image_grid_thw)
+    except (ValueError, TypeError) as error:
+        raise RuntimeError("Invalid Qwen prefill embedding metadata") from error
 
     return {
         "image": {
@@ -331,8 +333,11 @@ def construct_qwen_decode_mm_data(
     - Decode receives KV blocks from prefill via NIXL transfer anyway, so
       decode-side prefix caching provides minimal benefit in disaggregated setup.
     """
-    if image_grid_thw is None or len(image_grid_thw) == 0:
-        raise RuntimeError("No image grid provided for Qwen model.")
+    try:
+        if image_grid_thw is None or len(image_grid_thw) == 0:
+            raise RuntimeError("No image grid provided for Qwen model.")
+    except (ValueError, TypeError) as error:
+        raise RuntimeError("Invalid Qwen decode embedding metadata") from error
     if embeddings_shape is None:
         raise RuntimeError("embeddings_shape is required for Qwen decode mm data.")
 
@@ -349,15 +354,19 @@ def construct_qwen_decode_mm_data(
     )
     if construct_qwen_decode_mm_data._counter > max_val:  # type: ignore[attr-defined]
         construct_qwen_decode_mm_data._counter = 0  # type: ignore[attr-defined]
-    image_embeds = torch.full(
-        embeddings_shape, fill_value=fill_value, dtype=dtype, device="cpu"
-    )
+    try:
+        image_embeds = torch.full(
+            embeddings_shape, fill_value=fill_value, dtype=dtype, device="cpu"
+        )
+        image_grid = torch.tensor(image_grid_thw)
+    except (ValueError, TypeError) as error:
+        raise RuntimeError("Invalid Qwen decode embedding metadata") from error
     if image_embeds.ndim == 3:
         image_embeds = image_embeds.squeeze(0)
 
     return {
         "image": {
             "image_embeds": image_embeds,
-            "image_grid_thw": torch.tensor(image_grid_thw),
+            "image_grid_thw": image_grid,
         }
     }

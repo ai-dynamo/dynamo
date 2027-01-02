@@ -1,5 +1,7 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+
+import json
 
 import pytest
 
@@ -51,9 +53,21 @@ def test_routed_engine_error_is_a_value_error():
     assert isinstance(raised.value, ValueError)
 
 
-def test_only_a_routed_engine_stream_raises_routed_engine_error():
-    # A worker that relays a `Client` or `KvRouter` stream must not forward the
-    # other worker's error as its own, so those streams keep a plain ValueError.
+def test_relayed_server_error_remains_unclassified():
+    # Relaying a server failure must not blame the relay for its peer's fault.
     with pytest.raises(ValueError) as raised:
         _raise_routed_http_error(503, "worker busy", routed_engine=False)
     assert type(raised.value) is ValueError
+
+
+@pytest.mark.parametrize(
+    "status, expected_class",
+    [(408, "DeadlineExceeded"), (413, "PayloadTooLarge"), (415, "UnsupportedMedia")],
+)
+def test_relayed_client_media_error_keeps_its_class(status, expected_class):
+    with pytest.raises(RoutedEngineError) as raised:
+        _raise_routed_http_error(status, "private media detail", routed_engine=False)
+
+    error = json.loads(raised.value._dynamo_error)
+    assert error["class"] == expected_class
+    assert error.get("public") is None

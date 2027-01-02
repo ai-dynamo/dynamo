@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
@@ -678,19 +678,25 @@ class NixlWriteEmbeddingReceiver(AbstractEmbeddingReceiver):
             A tuple containing the tensor ID and the received embeddings as a torch.Tensor.
             Caller should invoke release_tensor(tensor_id) when the tensor is no longer needed to free up resources.
         """
-        nixl_request = NixlTransferRequest.model_validate_json(
-            request.serialized_request
-        )
+        try:
+            nixl_request = NixlTransferRequest.model_validate_json(
+                request.serialized_request
+            )
+        except (ValueError, TypeError) as e:
+            raise RuntimeError(str(e)) from e
         if nixl_request.sender_agent_id not in self.remote_agents:
             if nixl_request.agent_metadata is None:
-                raise ValueError(
+                raise RuntimeError(
                     f"Missing agent metadata for new sender {nixl_request.sender_agent_id}"
                 )
+            try:
+                agent_metadata = base64.b64decode(nixl_request.agent_metadata)
+            except ValueError as e:
+                raise RuntimeError(str(e)) from e
             self.remote_agents[
                 nixl_request.sender_agent_id
-            ] = self.nixl_agent.add_remote_agent(
-                base64.b64decode(nixl_request.agent_metadata)
-            )
+            ] = self.nixl_agent.add_remote_agent(agent_metadata)
+            del agent_metadata
 
         # Allocate tensor to be written into.
         start_time = time.perf_counter()
@@ -897,30 +903,44 @@ class NixlReadEmbeddingReceiver(AbstractEmbeddingReceiver):
         # Extract dynamic shape, metadata, and auxiliary data
         embeddings_shape = request.embeddings_shape
         embeddings_dtype = torch_dtype_from_string(request.embedding_dtype_str)
-        readable_metadata = self._nixl_connect.RdmaMetadata.model_validate(
-            request.serialized_request
-        )
+        try:
+            readable_metadata = self._nixl_connect.RdmaMetadata.model_validate(
+                request.serialized_request
+            )
+        except (ValueError, TypeError) as e:
+            raise RuntimeError(str(e)) from e
         tensor_size_bytes = embeddings_dtype.itemsize * math.prod(embeddings_shape)
         # Schema validation alone accepts non-READ kinds, empty descriptors and
         # defaults. Check the READ contract before borrowing a pooled buffer.
+        # The sender is another Dynamo worker, so a break here is a server
+        # fault, not bad client input: raise RuntimeError, not ValueError.
         if (
             readable_metadata.operation_kind
             != self._nixl_connect.OperationKind.READ.value
         ):
-            raise ValueError("Embedding transfer metadata must be of kind READ")
-        remote_desc = readable_metadata.to_descriptors()
+            raise RuntimeError("Embedding transfer metadata must be of kind READ")
+        try:
+            remote_desc = readable_metadata.to_descriptors()
+        except ValueError as e:
+            raise RuntimeError(str(e)) from e
         if isinstance(remote_desc, list):
-            raise ValueError("Embedding READ requires exactly one remote descriptor")
+            raise RuntimeError("Embedding READ requires exactly one remote descriptor")
         if remote_desc.ptr == 0:
-            raise ValueError("Remote descriptor pointer cannot be zero")
+            raise RuntimeError("Remote descriptor pointer cannot be zero")
         if remote_desc.size != tensor_size_bytes:
-            raise ValueError("Local and remote descriptors must be the same size")
+            raise RuntimeError("Local and remote descriptors must be the same size")
         if not readable_metadata.notification_key:
-            raise ValueError("READ notification_key must not be empty")
-        if not self._nixl_connect.Remote.decode_metadata(
-            readable_metadata.nixl_metadata
-        ):
-            raise ValueError("Decoded NIXL agent metadata cannot be empty")
+            raise RuntimeError("READ notification_key must not be empty")
+        try:
+            has_agent_metadata = bool(
+                self._nixl_connect.Remote.decode_metadata(
+                    readable_metadata.nixl_metadata
+                )
+            )
+        except ValueError as e:
+            raise RuntimeError(str(e)) from e
+        if not has_agent_metadata:
+            raise RuntimeError("Decoded NIXL agent metadata cannot be empty")
 
         original_descriptor_size = None
         if self.warmedup_descriptors.empty():

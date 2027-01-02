@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
@@ -1009,6 +1009,20 @@ class TestGenerateLocally:
             "sampling_options": {},
         }
         with pytest.raises(InvalidArgument):
+            async for _ in handler.generate_locally(request, self._make_context()):
+                pass
+        handler.engine.llm.generate_async.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_decode_without_prefill_handoff_is_server_error(self):
+        # The prefill worker owns the handoff, so a missing one is a server
+        # fault: RuntimeError, not ValueError, which the binding maps to 4xx.
+        handler = self._make_handler()
+        handler.disaggregation_mode = DisaggregationMode.DECODE
+        request = {"token_ids": [1, 2, 3], "sampling_options": {}}
+        with pytest.raises(
+            RuntimeError, match="Disaggregated params are required for decode mode"
+        ):
             async for _ in handler.generate_locally(request, self._make_context()):
                 pass
         handler.engine.llm.generate_async.assert_not_called()
@@ -3084,3 +3098,16 @@ def test_trtllm_handler_matches_shared():
     )
     assert wrapper_lp == direct_lp
     assert wrapper_top == direct_top
+
+
+@pytest.mark.parametrize(
+    "params",
+    [{"request_type": "context_only", "opaque_state": "a"}, {"unexpected_field": True}],
+)
+def test_prefill_parameter_decoding_reports_malformed_peer_data(params):
+    handler = _ConcreteHandler.__new__(_ConcreteHandler)
+    with pytest.raises(RuntimeError) as error:
+        handler._decode_disaggregated_params_from_prefill(
+            {"disaggregated_params": params}
+        )
+    assert isinstance(error.value.__cause__, (ValueError, TypeError))

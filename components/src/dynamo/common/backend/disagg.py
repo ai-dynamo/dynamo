@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Tiny helpers shared across unified-backend engines for disagg dispatch.
@@ -55,10 +55,13 @@ def require_prefill_result(
     """Like :func:`extract_prefill_result` but raises when the request is
     missing the prefill handoff payload — the canonical decode-mode
     pre-condition. Pass the mode in so the error message can name the role.
+
+    Raises:
+        RuntimeError: when the prefill handoff payload is absent.
     """
     prefill_result = extract_prefill_result(request)
     if prefill_result is None:
-        raise ValueError(
+        raise RuntimeError(
             f"{mode.value} worker received request with no prefill_result; "
             "expected the frontend's prefill router to forward "
             "disaggregated_params from a prefill peer"

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
@@ -58,6 +58,7 @@ from dynamo.common.multimodal.video_loader import VideoLoader
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.env import env_bool
 from dynamo.llm import MultimodalEmbeddingCachePublisher
+from dynamo.llm.exceptions import DynamoException, InvalidArgument, RoutedEngineError
 from dynamo.sglang._compat import (
     get_encoder_preprocessor_modules,
     get_mm_encoder_class,
@@ -487,24 +488,29 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
     @staticmethod
     def _grid_units(grid_item: Any, modality: str) -> int:
         if modality not in ("IMAGE", "VIDEO"):
-            raise ValueError(f"Unsupported modality for grid units: {modality}")
+            raise RuntimeError(f"Unsupported modality for grid units: {modality}")
         if not isinstance(grid_item, list) or len(grid_item) != 3:
-            raise ValueError(f"Invalid {modality.lower()} grid: {grid_item}")
-        return int(grid_item[0] * grid_item[1] * grid_item[2])
+            raise RuntimeError(f"Invalid {modality.lower()} grid: {grid_item}")
+        try:
+            return int(grid_item[0] * grid_item[1] * grid_item[2])
+        except (TypeError, ValueError) as error:
+            raise RuntimeError(
+                f"Invalid {modality.lower()} grid: {grid_item}"
+            ) from error
 
     def _split_token_counts(
         self, grid_list: list, total_tokens: int, modality: str
     ) -> list[int]:
         """Compute per-item token counts for a modality from encoder grid metadata."""
         if total_tokens <= 0:
-            raise ValueError("Invalid token count for embeddings")
+            raise RuntimeError("Invalid token count for embeddings")
 
         grid_sizes = [self._grid_units(item, modality) for item in grid_list]
         total_grid_tokens = sum(grid_sizes)
         if total_grid_tokens <= 0:
-            raise ValueError("Invalid grid statistics for embeddings")
+            raise RuntimeError("Invalid grid statistics for embeddings")
         if total_grid_tokens % total_tokens != 0:
-            raise ValueError(
+            raise RuntimeError(
                 "Cannot infer merge factor: grid token total is not divisible "
                 "by embedding token total"
             )
@@ -512,13 +518,13 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         token_counts = []
         for grid_count in grid_sizes:
             if grid_count % merge_factor != 0:
-                raise ValueError(
+                raise RuntimeError(
                     "Cannot split embeddings: per-item grid token count not "
                     "divisible by inferred merge factor"
                 )
             token_counts.append(grid_count // merge_factor)
         if sum(token_counts) != total_tokens:
-            raise ValueError(
+            raise RuntimeError(
                 "Cannot split embeddings: per-item token counts do not match "
                 "embedding token total"
             )
@@ -548,7 +554,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 return cls._jsonable_media_value(value[index])
             if item_count == 1:
                 return cls._jsonable_media_value(value)
-            raise ValueError(
+            raise RuntimeError(
                 "Auxiliary media metadata length mismatch: "
                 f"expected {item_count} items, got {len(value)}"
             )
@@ -817,6 +823,10 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
             grid_dim, new_embeddings, aux_data = await self._encode_media(
                 encode_inputs, modality
             )
+            if not isinstance(new_embeddings, torch.Tensor) or new_embeddings.ndim != 2:
+                raise RuntimeError(
+                    f"Unsupported embeddings type from encoder: {type(new_embeddings)}"
+                )
             # Verify SGLang output is on CPU as expected
             if new_embeddings.device != target_device:
                 logger.warning(
@@ -825,11 +835,12 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 )
                 new_embeddings = new_embeddings.to(target_device)
             grid_list = self._ensure_batched_grid(grid_dim, len(uncached_inputs))
-            if not (
-                isinstance(new_embeddings, torch.Tensor) and new_embeddings.ndim == 2
+            if not isinstance(grid_list, list) or len(grid_list) != len(
+                uncached_inputs
             ):
-                raise ValueError(
-                    f"Unsupported embeddings type from encoder: {type(new_embeddings)}"
+                raise RuntimeError(
+                    f"{modality_name.lower()} grid size mismatch: "
+                    f"expected {len(uncached_inputs)} items, got {grid_list}"
                 )
             token_counts = self._split_token_counts(
                 grid_list, new_embeddings.shape[0], modality_name
@@ -856,7 +867,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                             item_count,
                         )
                 else:
-                    raise ValueError(f"Unsupported multimodal modality: {modality}")
+                    raise RuntimeError(f"Unsupported multimodal modality: {modality}")
                 entry = CachedEmbedding(**entry_kwargs)
                 cache_key = cache_keys[orig_idx]
                 if cache_key is not None:
@@ -878,7 +889,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 else entry.video_grid_thw
             )
             if grid_thw is None:
-                raise ValueError(
+                raise RuntimeError(
                     f"{modality_name.lower()}_grid_thw is required for cached item"
                 )
             all_grid_thw.append(grid_thw)
@@ -912,18 +923,18 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         """
         reject_unsupported_multimodal_uuids(request.get("multi_modal_uuids"))
         mm_data = request.get("multi_modal_data")
-        if not mm_data:
-            raise ValueError("multi_modal_data is required for the encode worker.")
+        if mm_data is None:
+            raise InvalidArgument("multi_modal_data is required for the encode worker.")
         if not isinstance(mm_data, dict):
-            raise ValueError("multi_modal_data must be an object.")
+            raise RuntimeError("multi_modal_data must be an object.")
 
         image_items = mm_data.get(IMAGE_URL_KEY, [])
         if not isinstance(image_items, list):
-            raise ValueError("multi_modal_data.image_url must be a list.")
+            raise RuntimeError("multi_modal_data.image_url must be a list.")
         video_urls = extract_media_urls(mm_data, VIDEO_URL_KEY) or []
 
         if not image_items and not video_urls:
-            raise ValueError(
+            raise InvalidArgument(
                 "multi_modal_data must contain image_url or video_url entries."
             )
 
@@ -935,13 +946,13 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         if isinstance(item, str):
             return URL_VARIANT_KEY, item
         if not isinstance(item, dict):
-            raise ValueError(f"Unsupported {media_name} data variant: {item}")
+            raise RuntimeError(f"Unsupported {media_name} data variant: {item}")
 
         variants = [
             key for key in (URL_VARIANT_KEY, DECODED_VARIANT_KEY) if key in item
         ]
         if len(variants) != 1:
-            raise ValueError(f"Unsupported {media_name} data variant: {item}")
+            raise RuntimeError(f"Unsupported {media_name} data variant: {item}")
         variant = variants[0]
         return variant, item[variant]
 
@@ -971,7 +982,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
             if variant == URL_VARIANT_KEY:
                 url = value
                 if not isinstance(url, str):
-                    raise ValueError(f"Unsupported image data variant: {item}")
+                    raise RuntimeError(f"Unsupported image data variant: {item}")
                 encoder_inputs[index] = url
                 if cache is not None:
                     cache_keys[index] = scope_image_cache_key(
@@ -982,9 +993,9 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 continue
 
             if not isinstance(value, dict):
-                raise ValueError(f"Unsupported image data variant: {item}")
+                raise RuntimeError(f"Unsupported image data variant: {item}")
             if image_loader is None:
-                raise ValueError(
+                raise RuntimeError(
                     "Received frontend-decoded images but --frontend-decoding "
                     "is not enabled on the multimodal encode worker."
                 )
@@ -1021,7 +1032,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 raise RuntimeError("Frontend image loader is not initialized")
             decoded_images = await image_loader.load_image_batch(decoded_items)
             if len(decoded_images) != len(decoded_indices):
-                raise ValueError(
+                raise RuntimeError(
                     "Decoded image count mismatch: "
                     f"expected {len(decoded_indices)}, got {len(decoded_images)}"
                 )
@@ -1050,13 +1061,18 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
             raw_request: PreprocessedRequest dict from the Rust frontend.
             context: Context object for cancellation handling.
         """
-        if isinstance(raw_request, str):
-            raw_request = json.loads(raw_request)
+        try:
+            if isinstance(raw_request, str):
+                raw_request = json.loads(raw_request)
+            preprocessed_request = PreprocessedRequest.model_validate(raw_request)
+        except (DynamoException, RoutedEngineError):
+            raise
+        except (ValueError, TypeError) as error:
+            raise RuntimeError("Invalid SGLang encode worker handoff") from error
 
         # Keep URL inputs on SGLang's existing loading path and materialize only
         # frontend-decoded images received through NIXL.
         image_items, video_urls = self._extract_media_inputs(raw_request)
-        preprocessed_request = PreprocessedRequest.model_validate(raw_request)
         allowed_oov_ids = frozenset(
             token_id
             for media_inputs, token_id in (
@@ -1178,13 +1194,13 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 if not isinstance(grid_list, list) or len(grid_list) != len(
                     media_inputs
                 ):
-                    raise ValueError(
+                    raise RuntimeError(
                         f"{modality_name.lower()} grid size mismatch: "
                         f"expected {len(media_inputs)} items, got {grid_list}"
                     )
 
                 if not isinstance(embeddings, torch.Tensor) or embeddings.ndim != 2:
-                    raise ValueError(
+                    raise RuntimeError(
                         f"Unsupported embeddings type from encoder: {type(embeddings)}"
                     )
 
@@ -1269,27 +1285,36 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                     request.transfer_payload = transfer_request
             # Get the response generator from downstream worker
             payload = request.model_dump_json()
-            response_generator = await self.pd_worker_client.round_robin(
-                payload, context=context
-            )
+            try:
+                response_generator = await self.pd_worker_client.round_robin(
+                    payload, context=context
+                )
 
-            # Parse PD worker responses and yield as LLMEngineOutput-
-            # compatible dicts for the Rust frontend to post-process.
-            async for response in response_generator:
-                raw = response.data() if hasattr(response, "data") else str(response)
-                try:
-                    data = json.loads(raw) if isinstance(raw, str) else raw
-                except json.JSONDecodeError:
-                    logger.warning("Non-JSON response from PD worker: %r", raw[:200])
-                    data = {"token_ids": [], "text": raw}
-                # Strip the internal 'finished' flag — the Rust frontend
-                # uses 'finish_reason' (present when finished=True).
-                data.pop("finished", None)
-                # Remove empty 'text' so the Rust frontend detokenizes
-                # from token_ids instead of using the empty string.
-                if not data.get("text"):
-                    data.pop("text", None)
-                yield data
+                # Parse PD worker responses and yield as LLMEngineOutput-
+                # compatible dicts for the Rust frontend to post-process.
+                async for response in response_generator:
+                    raw = (
+                        response.data() if hasattr(response, "data") else str(response)
+                    )
+                    try:
+                        data = json.loads(raw) if isinstance(raw, str) else raw
+                    except json.JSONDecodeError:
+                        logger.warning(
+                            "Non-JSON response from PD worker: %r", raw[:200]
+                        )
+                        data = {"token_ids": [], "text": raw}
+                    # Strip the internal 'finished' flag — the Rust frontend
+                    # uses 'finish_reason' (present when finished=True).
+                    data.pop("finished", None)
+                    # Remove empty 'text' so the Rust frontend detokenizes
+                    # from token_ids instead of using the empty string.
+                    if not data.get("text"):
+                        data.pop("text", None)
+                    yield data
+            except (DynamoException, RoutedEngineError):
+                raise
+            except (ValueError, TypeError) as e:
+                raise RuntimeError("SGLang downstream worker stream failed") from e
 
             if transfer_future is not None:
                 await transfer_future

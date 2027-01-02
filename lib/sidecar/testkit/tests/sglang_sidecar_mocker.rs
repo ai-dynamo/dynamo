@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use tonic_v14 as tonic;
@@ -503,7 +503,7 @@ async fn encode_then_generate() {
     foreign.encoder_result = Some(other);
     assert_eq!(
         refusal(&language, foreign, &context).await,
-        ErrorType::Backend(BackendError::InvalidArgument)
+        ErrorType::Backend(BackendError::Unknown)
     );
 
     media.encoder_result = Some(result);

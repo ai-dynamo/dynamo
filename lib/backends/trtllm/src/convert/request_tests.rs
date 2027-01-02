@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Building an OpenEngine `GenerateRequest` from a Dynamo request.
@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use super::*;
 use crate::client::{SupportedInputs, SupportedMedia};
 use crate::test_fixtures::*;
-use dynamo_backend_common::MultimodalItemRef;
+use dynamo_backend_common::{ErrorType, MultimodalItemRef};
 use serde_json::json;
 
 #[test]
@@ -1185,6 +1185,7 @@ fn prefill_result_on_a_non_decode_worker_is_rejected() {
     for mode in [DisaggregationMode::Aggregated, DisaggregationMode::Prefill] {
         let error = build_generate_request(req.clone(), "req", "model", None, mode)
             .expect_err("handoff must be rejected");
+        assert_eq!(error.class(), ErrorType::Internal);
         assert!(
             error
                 .to_string()
@@ -1231,7 +1232,29 @@ fn encode_and_consume_preserve_context_media_identity_and_opaque_bytes() {
         assert_eq!(consumed.encoded_media.unwrap().opaque_state, [0, 255, 0]);
     }
     assert!(build_encode_request(request(), "encode", "model", image_limits(4096)).is_err());
-    assert!(build_encode_request(source, "encode", "model", image_limits(4096)).is_err());
+    let error = build_encode_request(source, "encode", "model", image_limits(4096)).unwrap_err();
+    assert_eq!(error.class(), ErrorType::Internal);
+}
+
+#[test]
+fn encoder_handoffs_on_incompatible_roles_are_server_errors() {
+    let mut source = request();
+    source.encoder_result = Some(json!({"opaque_state": "AQID"}));
+    let error = build_generate_request(source.clone(), "req", "model", None, AGG).unwrap_err();
+    assert_eq!(error.class(), ErrorType::Internal);
+    assert!(error.to_string().contains("media"));
+
+    add_images(&mut source, ["https://example.com/image.png"]);
+    let error = build_generate_request(
+        source.clone(),
+        "req",
+        "model",
+        image_limits(4096),
+        DisaggregationMode::Decode,
+    )
+    .unwrap_err();
+    assert_eq!(error.class(), ErrorType::Internal);
+    assert!(error.to_string().contains("encoder_result"));
 }
 
 #[test]

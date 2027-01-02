@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
@@ -260,7 +260,11 @@ class AudioLoader:
         if metadata is None:
             metadata = {}
         sr = metadata.get("sample_rate", 16000)
-        return frames, float(sr)
+        try:
+            sample_rate = float(sr)
+        except (ValueError, TypeError) as error:
+            raise RuntimeError("Invalid decoded audio sample rate") from error
+        return frames, sample_rate
 
     async def load_audio_batch(
         self,

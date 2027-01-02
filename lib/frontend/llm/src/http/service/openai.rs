@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
@@ -227,7 +227,12 @@ impl Drop for TaskLifecycleTerminal {
 fn terminal_outcome_for_error_response(response: &ErrorResponse) -> TerminalOutcome {
     match extract_error_type_from_response(response) {
         // Preserve explicit categories such as overload, even when configured as 504.
-        ErrorType::Internal if response.0 == StatusCode::GATEWAY_TIMEOUT => {
+        ErrorType::Internal
+            if matches!(
+                response.0,
+                StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
+            ) =>
+        {
             TerminalOutcome::TimedOut
         }
         error_type => terminal_outcome_for_error_type(error_type),
@@ -9391,6 +9396,13 @@ mod tests {
                 backend_error_response(extract_backend_error_if_present(&event).unwrap(), false);
             assert_eq!(response.0.as_u16(), expected_status, "worker status {code}");
             assert_eq!(response.1.message, expected_message, "worker status {code}");
+            if class == ErrorClass::DeadlineExceeded {
+                assert_eq!(
+                    terminal_outcome_for_error_response(&response),
+                    TerminalOutcome::TimedOut,
+                    "worker status {code}",
+                );
+            }
         }
     }
 
@@ -9841,7 +9853,7 @@ mod tests {
             }),
         );
 
-        for status in [503, 504, 529] {
+        for status in [408, 503, 504, 529] {
             response.0 = StatusCode::from_u16(status).unwrap();
             response.1.code = status;
             assert_eq!(

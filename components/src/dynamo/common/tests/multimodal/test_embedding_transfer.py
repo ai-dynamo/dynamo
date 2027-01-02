@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for embedding transfer (local, NIXL write, NIXL read, ring buffer)."""
@@ -24,6 +24,7 @@ from dynamo.common.multimodal.embedding_transfer import (
     RingBuffer,
     TransferRequest,
 )
+from dynamo.common.utils.media_nixl import read_decoded_media_via_nixl
 
 # GPU tier is set per-class/per-test below (gpu_0 for local/ring buffer, gpu_1
 # for NIXL which requires CUDA).  Total runtime ~1.6s for gpu_0 subset — no
@@ -157,6 +158,62 @@ class TestNixlReadEmbeddingTransfer:
         await benchmark(sender, receiver, from_cuda=True)
 
 
+@pytest.mark.gpu_0
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "serialized_request, match, cause",
+    [
+        (
+            '{"sender_agent_id":"new-sender","agent_metadata":null,"tensor_id":0,"tensor_size":16}',
+            "Missing agent metadata for new sender",
+            None,
+        ),
+        (
+            '{"sender_agent_id":"new-sender","agent_metadata":"bad","tensor_id":0,"tensor_size":16}',
+            "Incorrect padding",
+            ValueError,
+        ),
+        ("not-json", "Invalid JSON", ValueError),
+        ("{}", "Field required", ValueError),
+        (
+            '{"sender_agent_id":"new-sender","agent_metadata":"agent","tensor_id":0,"tensor_size":"bad"}',
+            "tensor_size",
+            ValueError,
+        ),
+    ],
+    ids=[
+        "missing-agent",
+        "malformed-agent",
+        "invalid-json",
+        "missing-fields",
+        "invalid-size",
+    ],
+)
+async def test_write_receiver_rejects_invalid_handoff_before_allocating(
+    serialized_request, match, cause
+):
+    receiver = NixlWriteEmbeddingReceiver.__new__(NixlWriteEmbeddingReceiver)
+    receiver.remote_agents = {}
+    receiver.nixl_agent = MagicMock()
+    receiver.ring_buffer = MagicMock()
+    request = TransferRequest(
+        embeddings_shape=[2, 2],
+        embedding_dtype_str="torch.float32",
+        serialized_request=serialized_request,
+    )
+
+    with pytest.raises(RuntimeError, match=match) as error:
+        await receiver.receive_embeddings(request)
+
+    if cause is None:
+        assert error.value.__cause__ is None
+    else:
+        assert isinstance(error.value.__cause__, cause)
+    receiver.ring_buffer.get_buffer.assert_not_called()
+    receiver.nixl_agent.add_remote_agent.assert_not_called()
+    assert receiver.remote_agents == {}
+
+
 @pytest.mark.gpu_0  # Native NIXL agent is mocked; buffers are CPU tensors
 class TestNixlReadEmbeddingReceiverPreparation:
     @pytest.fixture
@@ -209,23 +266,34 @@ class TestNixlReadEmbeddingReceiverPreparation:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "invalid_field, invalid_value, error",
+        "invalid_field, invalid_value, expected, error",
         [
-            ("operation_kind", nixl_connect.OperationKind.WRITE.value, "kind READ"),
-            ("operation_kind", None, "kind READ"),
-            ("descriptors", [], "at least one"),
+            (
+                "operation_kind",
+                nixl_connect.OperationKind.WRITE.value,
+                RuntimeError,
+                "kind READ",
+            ),
+            ("operation_kind", None, RuntimeError, "kind READ"),
+            ("descriptors", [], RuntimeError, "at least one"),
             (
                 "descriptors",
                 [{"ptr": 1, "size": 8}, {"ptr": 2, "size": 8}],
+                RuntimeError,
                 "exactly one",
             ),
-            ("descriptors", [{"ptr": 1, "size": 32}], "same size"),
-            ("descriptors", [{"size": 16}], "cannot be zero"),
-            ("notification_key", "", "notification_key"),
-            ("nixl_metadata", "", "cannot be empty"),
-            ("nixl_metadata", "not-hex", "fromhex"),
-            ("nixl_metadata", "00", "decompress"),
-            ("nixl_metadata", zlib.compress(b"").hex(), "Decoded NIXL agent"),
+            ("descriptors", [{"ptr": 1, "size": 32}], RuntimeError, "same size"),
+            ("descriptors", [{"size": 16}], RuntimeError, "cannot be zero"),
+            ("notification_key", "", RuntimeError, "notification_key"),
+            ("nixl_metadata", "", RuntimeError, "cannot be empty"),
+            ("nixl_metadata", "not-hex", RuntimeError, "fromhex"),
+            ("nixl_metadata", "00", zlib.error, "decompress"),
+            (
+                "nixl_metadata",
+                zlib.compress(b"").hex(),
+                RuntimeError,
+                "Decoded NIXL agent",
+            ),
         ],
         ids=[
             "write",
@@ -242,7 +310,7 @@ class TestNixlReadEmbeddingReceiverPreparation:
         ],
     )
     async def test_invalid_read_metadata_does_not_borrow_buffer(
-        self, receiver, invalid_field, invalid_value, error
+        self, receiver, invalid_field, invalid_value, expected, error
     ):
         receiver, descriptor, native = receiver
         original_size = descriptor._data_size
@@ -253,8 +321,33 @@ class TestNixlReadEmbeddingReceiverPreparation:
             request.serialized_request[invalid_field] = invalid_value
         # These all pass schema validation but cannot start a matching READ.
         nixl_connect.RdmaMetadata.model_validate(request.serialized_request)
-        with pytest.raises((ValueError, zlib.error), match=error):
+        with pytest.raises(expected, match=error):
             await receiver.receive_embeddings(request)
+        self.assert_pool_preserved(receiver, descriptor, native, original_size)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "invalid_field, invalid_value, cause",
+        [
+            ("operation_kind", 0, TypeError),
+            ("operation_kind", 4, TypeError),
+            ("operation_kind", "not-an-integer", ValueError),
+            ("descriptors", "not-a-list", ValueError),
+            ("descriptors", [{"size": "not-an-integer"}], ValueError),
+        ],
+    )
+    async def test_invalid_read_schema_does_not_borrow_buffer(
+        self, receiver, invalid_field, invalid_value, cause
+    ):
+        receiver, descriptor, native = receiver
+        original_size = descriptor._data_size
+        request = self.request()
+        request.serialized_request[invalid_field] = invalid_value
+
+        with pytest.raises(RuntimeError) as error:
+            await receiver.receive_embeddings(request)
+
+        assert isinstance(error.value.__cause__, cause)
         self.assert_pool_preserved(receiver, descriptor, native, original_size)
 
     @pytest.mark.asyncio
@@ -520,3 +613,26 @@ class TestRingBuffer:
             for allocated_id in allocated_batches:
                 ring_buffer.release_buffer(allocated_id)
             allocated_batches = current_batch_ids
+
+
+@pytest.mark.gpu_0
+@pytest.mark.asyncio
+@pytest.mark.parametrize("address", ["invalid-address", 1])
+async def test_decoded_media_read_rejects_malformed_peer_metadata(address):
+    connector = MagicMock()
+    connector.begin_read = AsyncMock(
+        side_effect=ValueError("invalid peer agent metadata")
+    )
+    metadata = {
+        "nixl_metadata": "not-hex",
+        "nixl_descriptor": {"addr": address, "size": 4, "mem_type": "dram"},
+        "shape": [2, 2],
+        "dtype": "uint8",
+    }
+    with pytest.raises(RuntimeError) as error:
+        await read_decoded_media_via_nixl(connector, metadata)
+    assert isinstance(error.value.__cause__, ValueError)
+    if isinstance(address, str):
+        connector.begin_read.assert_not_called()
+    else:
+        connector.begin_read.assert_awaited_once()

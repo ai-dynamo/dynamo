@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! The vLLM prefill handoff, carried into the decode engine's `kv.session`.
@@ -14,11 +14,11 @@
 //! `KvSessionRef.attributes_struct`. It checks only the envelope: the engine
 //! validates the producer contract, as it does for its own request plane.
 
+use dynamo_backend_common::error::backend_error;
 use dynamo_backend_common::transport::json_to_struct_v14;
-use dynamo_backend_common::{DynamoError, PrefillResult};
+use dynamo_backend_common::{BackendError, DynamoError, PrefillResult};
 use serde_json::{Map, Value};
 
-use crate::client::invalid_argument;
 use crate::pb;
 
 /// The transfer backend a decode-role engine pulls vLLM's KV cache with.
@@ -31,7 +31,8 @@ const MAX_EXACT_INTEGER: u64 = 1 << 53;
 /// Builds the decode request's `kv.session` from the prefill handoff.
 pub(crate) fn decode_session(prefill: &PrefillResult) -> Result<pb::KvSessionRef, DynamoError> {
     let Value::Object(top) = &prefill.disaggregated_params else {
-        return Err(invalid_argument(
+        return Err(backend_error(
+            BackendError::Unknown,
             "prefill_result.disaggregated_params must be a JSON object",
         ));
     };
@@ -44,7 +45,8 @@ pub(crate) fn decode_session(prefill: &PrefillResult) -> Result<pb::KvSessionRef
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
         .ok_or_else(|| {
-            invalid_argument(
+            backend_error(
+                BackendError::Unknown,
                 "prefill handoff is not a vLLM NIXL handoff: remote_request_id is missing or empty",
             )
         })?

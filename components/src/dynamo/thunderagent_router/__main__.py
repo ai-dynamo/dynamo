@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Standalone ThunderAgent router service.
@@ -31,6 +31,7 @@ from dynamo.llm import (
     WorkerType,
     register_model,
 )
+from dynamo.llm.exceptions import DynamoException, RoutedEngineError
 from dynamo.runtime import DistributedRuntime, dynamo_worker
 from dynamo.runtime.logging import configure_dynamo_logging
 from dynamo.thunderagent_router.args import (
@@ -226,19 +227,24 @@ class ThunderAgentRouterHandler:
                 else None
             )
             first_chunk = True
-            async for chunk in await self._kv_router.generate_from_request(
-                preprocessed,  # type: ignore[arg-type]
-                context=context,
-            ):
-                if proof is not None:
-                    if first_chunk:
-                        first_chunk = False
-                        selected_replica = self._extract_replica(chunk)
-                        if selected_replica is not None:
-                            proof["selected_worker_id"] = selected_replica[0]
-                            proof["selected_dp_rank"] = selected_replica[1]
-                    _inject_thunderagent_route_proof(chunk, proof)
-                yield chunk
+            try:
+                async for chunk in await self._kv_router.generate_from_request(
+                    preprocessed,  # type: ignore[arg-type]
+                    context=context,
+                ):
+                    if proof is not None:
+                        if first_chunk:
+                            first_chunk = False
+                            selected_replica = self._extract_replica(chunk)
+                            if selected_replica is not None:
+                                proof["selected_worker_id"] = selected_replica[0]
+                                proof["selected_dp_rank"] = selected_replica[1]
+                        _inject_thunderagent_route_proof(chunk, proof)
+                    yield chunk
+            except (DynamoException, RoutedEngineError):
+                raise
+            except (ValueError, TypeError) as error:
+                raise RuntimeError("Downstream worker stream failed") from error
             return
 
         # Path B: program lifecycle.
@@ -359,6 +365,10 @@ class ThunderAgentRouterHandler:
                 if proof is not None:
                     _inject_thunderagent_route_proof(chunk, proof)
                 yield chunk
+        except (DynamoException, RoutedEngineError):
+            raise
+        except (ValueError, TypeError) as error:
+            raise RuntimeError("Downstream worker stream failed") from error
         finally:
             # Fall back to len(token_ids) if the engine didn't report usage --
             # still better than upstream's chars/5 estimator.

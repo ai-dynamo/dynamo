@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::test_fixtures::*;
@@ -33,10 +33,34 @@ fn a_handoff_missing_a_field_is_rejected() {
             .expect("field is present");
         let error = crate::disagg::session_from_json(&mangled)
             .expect_err("a handoff missing a field is not usable");
+        assert_eq!(error.class(), dynamo_backend_common::ErrorType::Internal);
         assert!(
             error.to_string().contains(field),
             "the error must name {field}: {error}"
         );
+    }
+}
+
+#[test]
+fn a_handoff_with_an_empty_session_is_a_server_error() {
+    let mut encoded = crate::disagg::session_to_json(fake_session()).unwrap();
+    encoded["session_id"] = serde_json::json!("");
+    let error = crate::disagg::session_from_json(&encoded).unwrap_err();
+    assert_eq!(error.class(), dynamo_backend_common::ErrorType::Internal);
+    assert!(error.to_string().contains("empty session_id"));
+}
+
+#[test]
+fn malformed_handoff_attributes_are_server_errors() {
+    for attributes in [
+        serde_json::json!([]),
+        serde_json::json!({"opaque_integer": (1_u64 << 53) + 1}),
+    ] {
+        let mut encoded = crate::disagg::session_to_json(fake_session()).unwrap();
+        encoded["attributes"] = attributes;
+        let error = crate::disagg::session_from_json(&encoded).unwrap_err();
+        assert_eq!(error.class(), dynamo_backend_common::ErrorType::Internal);
+        assert!(error.to_string().contains("prefill handoff attributes"));
     }
 }
 

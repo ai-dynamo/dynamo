@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Tests for external encoder results consumed by stock vLLM."""
@@ -265,6 +265,15 @@ async def test_handler_assembles_external_prompt_through_handoff_consumer() -> N
         request["encoder_result"],
         request["token_ids"],
     )
+
+
+async def test_handler_rejects_non_object_encoder_result() -> None:
+    handler = _handler()
+    with pytest.raises(InvalidArgument, match="encoder_result must be an object"):
+        await handler._assemble_external_encoder_prompt(
+            {"token_ids": [_IMAGE_TOKEN_ID], "encoder_result": []},
+            "req-1",
+        )
 
 
 async def test_handler_rejects_external_result_in_text_mode() -> None:

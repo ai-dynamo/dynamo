@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Disaggregated prefill/decode handoff between Dynamo and OpenEngine.
@@ -118,13 +118,13 @@ pub(crate) fn session_from_json(value: &Value) -> Result<pb::KvSessionRef, Dynam
     // handoff, including `opaque_state` and `first_gen_log_probs`, only to drop
     // the copy again.
     let handoff = Handoff::deserialize(value).map_err(|error| {
-        client::invalid_argument(format!(
+        client::protocol_error(format!(
             "decode request prefill_result.disaggregated_params is not a TensorRT-LLM handoff: \
              {error}"
         ))
     })?;
     if handoff.session_id.is_empty() {
-        return Err(client::invalid_argument(
+        return Err(client::protocol_error(
             "decode request prefill handoff has an empty session_id",
         ));
     }
@@ -141,7 +141,10 @@ pub(crate) fn session_from_json(value: &Value) -> Result<pb::KvSessionRef, Dynam
             })
             .collect(),
         dp_rank: handoff.dp_rank,
-        attributes_struct: Some(json_to_struct_v14(handoff.attributes, ATTRIBUTES)?),
+        attributes_struct: Some(
+            json_to_struct_v14(handoff.attributes, ATTRIBUTES)
+                .map_err(|error| client::protocol_error(error.to_string()))?,
+        ),
     })
 }
 

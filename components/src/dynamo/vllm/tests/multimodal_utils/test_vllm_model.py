@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for dynamo.vllm.multimodal_utils.model."""
@@ -13,6 +13,7 @@ import torch
 from dynamo.vllm.multimodal_utils import model as model_module
 from dynamo.vllm.multimodal_utils.model import (
     ModelFamily,
+    construct_mm_data,
     construct_qwen_decode_mm_data,
     resolve_model_family,
 )
@@ -26,6 +27,19 @@ pytestmark = [
 
 
 class TestMultiModalUtils:
+    @pytest.mark.parametrize("image_grid", [[[1, 2, 3], [1, 2]], [["bad"]], 1])
+    def test_prefill_rejects_malformed_tensor_metadata(self, image_grid):
+        with pytest.raises(
+            RuntimeError, match="Invalid Qwen prefill embedding metadata"
+        ) as error:
+            construct_mm_data(
+                "Qwen/Qwen3-VL-2B-Instruct",
+                torch.float16,
+                image_embeds=torch.ones((1, 2, 3)),
+                image_grid_thw=image_grid,
+            )
+        assert isinstance(error.value.__cause__, (ValueError, TypeError))
+
     def test_construct_qwen_decode_mm_data(self):
         max_rounds = int(torch.finfo(torch.float16).max) + 2
         expected_image_grid_thw_tensor = torch.tensor([16, 16])
@@ -56,6 +70,19 @@ class TestMultiModalUtils:
 
         with pytest.raises(RuntimeError, match="embeddings_shape is required"):
             construct_qwen_decode_mm_data([(1, 3, 1024)], None, "req-1")
+
+    @pytest.mark.parametrize(
+        "image_grid, embedding_shape",
+        [([(1, 2, 2)], ["bad"]), ([["bad"]], [1, 2]), (1, [1, 2])],
+    )
+    def test_decode_rejects_malformed_tensor_metadata(
+        self, image_grid, embedding_shape
+    ):
+        with pytest.raises(
+            RuntimeError, match="Invalid Qwen decode embedding metadata"
+        ) as error:
+            construct_qwen_decode_mm_data(image_grid, embedding_shape, "req-1")
+        assert isinstance(error.value.__cause__, (ValueError, TypeError))
 
 
 class TestLoadVisionModel:

@@ -1,4 +1,4 @@
-#  SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+#  SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 #  SPDX-License-Identifier: Apache-2.0
 
 """
@@ -17,6 +17,7 @@ import logging
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
 from dynamo.common.utils.token_ids import normalize_request_token_ids, token_ids_len
+from dynamo.llm.exceptions import DynamoException, RoutedEngineError
 from dynamo.runtime import Client, DistributedRuntime
 
 from .pool_selection import get_priority_retry_order, load_config
@@ -122,6 +123,10 @@ class GlobalRouterHandler:
                         f"Error forwarding {request_type} request to {namespace} "
                         f"after streaming started; cannot safely retry: {e}"
                     )
+                    if isinstance(e, (DynamoException, RoutedEngineError)):
+                        raise
+                    if isinstance(e, (ValueError, TypeError)):
+                        raise RuntimeError("Downstream pool stream failed") from e
                     raise
 
                 if is_last_attempt:
@@ -129,6 +134,10 @@ class GlobalRouterHandler:
                         f"Error forwarding {request_type} request to {namespace}; "
                         f"no priority retry pools remain: {e}"
                     )
+                    if isinstance(e, (DynamoException, RoutedEngineError)):
+                        raise
+                    if isinstance(e, (ValueError, TypeError)):
+                        raise RuntimeError("Downstream pool stream failed") from e
                     raise
 
                 next_pool_idx = pool_order[attempt_idx + 1]

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Python exception types mirroring Dynamo's [`ErrorType`] enum.
@@ -52,10 +52,10 @@ pyo3::create_exception!(dynamo._core, WorkerDraining, WorkerUnavailable);
 // lets it escape answers with the backend's status, because
 // `map_python_exception` restores the original error.
 //
-// Only a `RoutedEngine` raises it, and only a frontend chat engine holds one.
-// A worker that relays another worker's stream (`Client`, `KvRouter`) must not
-// forward that worker's error as its own: its caller would take a relayed
-// `Disconnected` for the relay's and stop routing to it.
+// `Client` and `KvRouter` streams also preserve classified client errors and
+// request deadlines.
+// They leave transport and server errors unclassified: forwarding another
+// worker's `Disconnected` could stop routing to the relay itself.
 pyo3::create_exception!(
     dynamo._core,
     RoutedEngineError,
@@ -313,9 +313,10 @@ fn invalid_request_client_message(error: &DynamoError) -> Option<String> {
 /// Preserve validation errors across Rust-to-Python streams: a classified
 /// InvalidRequest raises a typed `InvalidArgument`, carrying the producer's
 /// public message or the generic label when there is none; diagnostic text must
-/// never be promoted into a public `InvalidArgument` message. Any other error
-/// raises a `ValueError`, which on a `RoutedEngine`'s stream (`routed_engine`)
-/// is a [`RoutedEngineError`] that keeps the backend's `DynamoError`.
+/// never be promoted into a public `InvalidArgument` message. Other client
+/// errors, request deadlines and all `RoutedEngine` errors raise a
+/// [`RoutedEngineError`] that keeps the backend's `DynamoError`. Relayed
+/// transport and server errors remain plain `ValueError`s.
 pub(crate) fn check_response_error<R>(
     response: Annotated<R>,
     routed_engine: bool,
@@ -335,7 +336,18 @@ pub(crate) fn check_response_error<R>(
         .err()
         .unwrap_or_else(|| DynamoError::msg("unknown error"));
     let message = error.to_string();
-    Err(if routed_engine {
+    let is_client_error = matches!(
+        error.class(),
+        ErrorClass::Unauthenticated
+            | ErrorClass::PermissionDenied
+            | ErrorClass::NotFound
+            | ErrorClass::Conflict
+            | ErrorClass::PayloadTooLarge
+            | ErrorClass::UnsupportedMedia
+            | ErrorClass::RateLimited
+    );
+    let is_request_deadline = error.reason().as_str() == "request.deadline_exceeded";
+    Err(if routed_engine || is_client_error || is_request_deadline {
         routed_engine_error(&error, message)
     } else {
         pyo3::exceptions::PyValueError::new_err(message)

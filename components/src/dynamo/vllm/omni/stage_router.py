@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Stage router for disaggregated omni pipelines."""
@@ -20,7 +20,7 @@ from dynamo.common.utils.output_modalities import (
     parse_request_type,
 )
 from dynamo.llm import ModelInput, WorkerType, register_model
-from dynamo.llm.exceptions import InvalidArgument
+from dynamo.llm.exceptions import DynamoException, InvalidArgument, RoutedEngineError
 from dynamo.runtime import DistributedRuntime
 from dynamo.vllm.main import setup_metrics_collection
 from dynamo.vllm.omni.args import OmniConfig
@@ -173,12 +173,17 @@ class OmniStageRouter:
                 list(stage_request.keys()),
             )
             # For now, it is just one chunk output from the stage. Keeping the loop style in mind if in future we decide to stream multiple chunks from the stage.
-            async for chunk in await client.round_robin(stage_request):
-                data = chunk.data()
-                if isinstance(data, (str, bytes)):
-                    data = json.loads(data)
-                raw_stage_output.update(data)
-            stage_outputs.append(StageOutput.model_validate(raw_stage_output))
+            try:
+                async for chunk in await client.round_robin(stage_request):
+                    data = chunk.data()
+                    if isinstance(data, (str, bytes)):
+                        data = json.loads(data)
+                    raw_stage_output.update(data)
+                stage_outputs.append(StageOutput.model_validate(raw_stage_output))
+            except (DynamoException, RoutedEngineError):
+                raise
+            except (ValueError, TypeError) as error:
+                raise RuntimeError(f"Omni stage {stage_idx} relay failed") from error
 
             if stage_outputs[-1].error:
                 yield {"error": stage_outputs[-1].error, "finished": True}

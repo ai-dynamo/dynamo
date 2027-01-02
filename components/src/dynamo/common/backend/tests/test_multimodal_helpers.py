@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Tests for the unified-backend multimodal contract helpers.
@@ -115,9 +115,9 @@ def test_require_encoder_result_raises_with_mode_name_when_missing():
     the sibling ``require_prefill_result``) so operators can tell which
     worker received the malformed request."""
     request = {"token_ids": [1]}
-    with pytest.raises(ValueError, match="agg worker received request"):
+    with pytest.raises(RuntimeError, match="agg worker received request"):
         require_encoder_result(request, DisaggregationMode.AGGREGATED)
-    with pytest.raises(ValueError, match="prefill worker received request"):
+    with pytest.raises(RuntimeError, match="prefill worker received request"):
         require_encoder_result(request, DisaggregationMode.PREFILL)
 
 
@@ -134,7 +134,7 @@ def test_require_encoder_result_rejects_non_object_payload(bad_payload):
     """Non-object payloads break the `.get(key)` consumer contract --
     reject loudly instead of letting an array or scalar reach engines."""
     request = {"token_ids": [1], "encoder_result": bad_payload}
-    with pytest.raises(ValueError, match="must be a JSON object"):
+    with pytest.raises(RuntimeError, match="must be a JSON object"):
         require_encoder_result(request, DisaggregationMode.PREFILL)
 
 

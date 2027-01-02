@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Protocol types for disaggregated omni stage workers and connectors.
@@ -118,7 +118,10 @@ def _int_keyed(d: dict | None) -> dict[int, Any]:
     """Normalize JSON-deserialized string keys back to int for stage_connector_refs."""
     if not d:
         return {}
-    return {int(k): v for k, v in d.items()}
+    try:
+        return {int(k): v for k, v in d.items()}
+    except (ValueError, TypeError) as error:
+        raise RuntimeError("Invalid Omni connector stage ID") from error
 
 
 @dataclasses.dataclass

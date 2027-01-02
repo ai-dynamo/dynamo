@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
@@ -217,6 +217,27 @@ fn encode_requests_accept_image_and_video_media_only() {
             "{shape}: {error}"
         );
     }
+}
+
+#[test]
+fn an_encoder_handoff_on_an_encode_worker_is_a_server_error() {
+    let mut request = epd_image_request();
+    request.encoder_result = Some(json!({"unexpected": "handoff"}));
+    let error = build_generate_request(
+        request,
+        "encode-with-handoff".to_string(),
+        DisaggregationMode::Encode,
+    )
+    .expect_err("encode workers must reject an encoder handoff");
+    assert_eq!(
+        error.error_type(),
+        ErrorType::Backend(BackendError::Unknown)
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("encode requests must not include encoder_result")
+    );
 }
 
 #[test]
@@ -756,9 +777,29 @@ fn decode_requires_and_preserves_valid_handoff_metadata() {
             disaggregated_params,
             prompt_tokens_details: None,
         });
-        assert_invalid(
+        assert_eq!(
             build_generate_request(request, "bad-handoff".into(), DisaggregationMode::Decode)
-                .unwrap_err(),
+                .unwrap_err()
+                .error_type(),
+            ErrorType::Backend(BackendError::Unknown),
+        );
+    }
+}
+
+#[test]
+fn malformed_encoder_handoffs_are_server_errors() {
+    for mode in [
+        DisaggregationMode::Aggregated,
+        DisaggregationMode::Prefill,
+        DisaggregationMode::Decode,
+    ] {
+        let mut request = decode_request();
+        request.encoder_result = Some(json!([]));
+        assert_eq!(
+            build_generate_request(request, "bad-encoder".into(), mode)
+                .unwrap_err()
+                .error_type(),
+            ErrorType::Backend(BackendError::Unknown),
         );
     }
 }
@@ -1433,4 +1474,26 @@ fn the_prompt_codec_writes_the_message_prost_writes() {
         encode_prompt_request::<TokenIdsPrompt>(text.clone()),
         text.encode_to_vec()
     );
+}
+
+#[test]
+fn bootstrap_handoff_is_a_server_error() {
+    let mut request = request();
+    request.bootstrap_info = Some(dynamo_backend_common::BootstrapInfo {
+        bootstrap_host: "prefill".into(),
+        bootstrap_port: 5000,
+        bootstrap_room: 7,
+        handoff_id: None,
+    });
+    let error = build_generate_request(
+        request,
+        "incompatible-bootstrap".into(),
+        DisaggregationMode::Aggregated,
+    )
+    .expect_err("vLLM requires a NIXL handoff");
+    assert_eq!(
+        error.error_type(),
+        ErrorType::Backend(BackendError::Unknown)
+    );
+    assert!(error.to_string().contains("bootstrap handoff"));
 }

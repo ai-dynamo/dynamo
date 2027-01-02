@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Tests for the shared disagg request helpers."""
@@ -58,5 +58,5 @@ def test_require_prefill_result_raises_when_absent():
     # Decode workers can't proceed without the prefill peer's payload —
     # surface the misconfiguration eagerly. This pre-condition lives in
     # the shared helper so every backend's decode path can rely on it.
-    with pytest.raises(ValueError, match="prefill_result"):
+    with pytest.raises(RuntimeError, match="prefill_result"):
         require_prefill_result({"token_ids": []}, DisaggregationMode.DECODE)

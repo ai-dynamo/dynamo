@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import json
@@ -63,23 +63,32 @@ def test_extract_media_urls_returns_none_for_missing_modality():
 
 
 def test_extract_media_urls_rejects_malformed_payloads():
-    with pytest.raises(ValueError, match="must be a list"):
+    with pytest.raises(RuntimeError, match="must be a list"):
         extract_media_urls({"image_url": "https://example.com/a.png"}, "image_url")
 
     with pytest.raises(ValueError, match="Frontend-decoded"):
         extract_media_urls({"image_url": [{"Decoded": "..."}]}, "image_url")
 
-    with pytest.raises(ValueError, match="Unsupported"):
+    with pytest.raises(RuntimeError, match="Unsupported"):
         extract_media_urls({"image_url": [{"ignored": "value"}]}, "image_url")
 
-    with pytest.raises(ValueError, match="Unsupported"):
+    with pytest.raises(RuntimeError, match="Unsupported"):
         extract_media_urls(
             {"image_url": [{"Url": "https://example.com/a.png", "Decoded": {}}]},
             "image_url",
         )
 
-    with pytest.raises(ValueError, match="must be a list"):
+    with pytest.raises(RuntimeError, match="must be a list"):
         extract_media_urls({"image_url": ""}, "image_url")
+
+
+@pytest.mark.parametrize("mm_data", [[], ["not-an-object"], "", 0, False])
+@pytest.mark.parametrize(
+    "guard", [build_disagg_mm_kwargs, raise_if_unextracted_multimodal]
+)
+def test_malformed_media_envelopes_are_server_errors(mm_data, guard):
+    with pytest.raises(RuntimeError, match="multi_modal_data must be an object"):
+        guard({"multi_modal_data": mm_data})
 
 
 def test_extract_media_urls_rejects_remote_urls_when_disabled(monkeypatch):

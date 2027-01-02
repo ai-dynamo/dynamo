@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """TokenSpeed's Mooncake bootstrap protocol for Dynamo P/D workers."""
@@ -12,7 +12,6 @@ from collections.abc import Mapping
 from typing import Any
 
 from dynamo.common.constants import DisaggregationMode
-from dynamo.llm.exceptions import InvalidArgument
 
 
 def resolve_disaggregation_mode(server_args: Any) -> DisaggregationMode:
@@ -95,7 +94,7 @@ def bootstrap_kwargs(
             "bootstrap_room": bootstrap_room(dp_rank, dp_size),
         }
     if not isinstance(info, dict):
-        raise InvalidArgument(
+        raise RuntimeError(
             f"TokenSpeed {mode.value} worker requires bootstrap_info from "
             "Dynamo's prefill router"
         )
@@ -112,7 +111,7 @@ def bootstrap_kwargs(
         or not isinstance(room, int)
         or not 0 <= room < 2**64
     ):
-        raise InvalidArgument("Invalid TokenSpeed bootstrap host, port, or room")
+        raise RuntimeError("Invalid TokenSpeed bootstrap host, port, or room")
     return {"bootstrap_host": host, "bootstrap_port": port, "bootstrap_room": room}
 
 

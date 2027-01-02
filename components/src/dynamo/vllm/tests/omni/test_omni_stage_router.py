@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for OmniStageRouter."""
@@ -9,12 +9,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from dynamo._core import _raise_routed_http_error
 from dynamo.common.protocols.image_protocol import NvCreateImageRequest
 from dynamo.common.utils.output_modalities import RequestType
-from dynamo.llm.exceptions import InvalidArgument
+from dynamo.llm.exceptions import InvalidArgument, RoutedEngineError
 
 try:
     from dynamo.vllm.omni import stage_router
+    from dynamo.vllm.omni.types import _int_keyed
 except ImportError:
     pytest.skip("vLLM omni dependencies not available", allow_module_level=True)
 
@@ -112,6 +114,81 @@ def test_router_loads_stage_configs_from_model_deploy_config():
         image_png_compression_level=0,
     )
     assert router.stage_configs == stage_configs
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_stage", ["call", "stream"])
+@pytest.mark.parametrize("failure_kind", [ValueError, TypeError, InvalidArgument, 415])
+async def test_stage_relay_converts_plain_failures_and_preserves_classified_errors(
+    failure_stage, failure_kind
+):
+    if isinstance(failure_kind, int):
+        with pytest.raises(RoutedEngineError) as routed:
+            _raise_routed_http_error(
+                failure_kind, "private media detail", routed_engine=False
+            )
+        failure = routed.value
+        expected = RoutedEngineError
+    else:
+        failure = failure_kind("stage failed")
+        expected = InvalidArgument if failure_kind is InvalidArgument else RuntimeError
+
+    async def round_robin(request):
+        if failure_stage == "call":
+            raise failure
+
+        async def stream():
+            yield _Chunk({"original_prompt": {"prompt": "hello"}})
+            raise failure
+
+        return stream()
+
+    next_client = SimpleNamespace(round_robin=AsyncMock())
+    router = _make_router(
+        [_make_stage_cfg(0), _make_stage_cfg(1)],
+        {"stage0": SimpleNamespace(round_robin=round_robin), "stage1": next_client},
+    )
+    p1, p2 = _patched_generate(router, {})
+    with p1, p2, pytest.raises(expected) as raised:
+        async for _ in router.generate({}, context=None):
+            pass
+
+    if expected is RuntimeError:
+        assert str(raised.value) == "Omni stage 0 relay failed"
+        assert raised.value.__cause__ is failure
+    else:
+        assert raised.value is failure
+    next_client.round_robin.assert_not_called()
+    router._formatter.format.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", ["not-json", b"not-json", 1, {"shm_meta": "bad"}])
+async def test_stage_relay_rejects_malformed_peer_output(payload):
+    async def handler(request):
+        return payload
+
+    next_client = SimpleNamespace(round_robin=AsyncMock())
+    router = _make_router(
+        [_make_stage_cfg(0), _make_stage_cfg(1)],
+        {"stage0": _StageClient(handler), "stage1": next_client},
+    )
+    p1, p2 = _patched_generate(router, {})
+    with p1, p2, pytest.raises(
+        RuntimeError, match="Omni stage 0 relay failed"
+    ) as raised:
+        async for _ in router.generate({}, context=None):
+            pass
+
+    assert isinstance(raised.value.__cause__, (ValueError, TypeError))
+    next_client.round_robin.assert_not_called()
+    router._formatter.format.assert_not_called()
+
+
+def test_connector_stage_ids_reject_malformed_peer_keys():
+    with pytest.raises(RuntimeError, match="Invalid Omni connector stage ID") as error:
+        _int_keyed({"bad": {"ticket": "opaque"}})
+    assert isinstance(error.value.__cause__, ValueError)
 
 
 @pytest.mark.asyncio

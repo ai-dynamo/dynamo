@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Conversion between Dynamo's `PreprocessedRequest` / `LLMEngineOutput` and the
@@ -793,7 +793,7 @@ fn validate_request(
     // Only a decode worker consumes a prefill handoff. Seeing one anywhere else
     // means the frontend routed a decode request to the wrong worker role.
     if request.prefill_result.is_some() && !mode.is_decode() {
-        return Err(client::invalid_argument(format!(
+        return Err(client::protocol_error(format!(
             "received a prefill_result on a worker running in '{mode}' mode; \
              disaggregated decode requests must be routed to a decode worker"
         )));
@@ -1342,7 +1342,7 @@ fn encoded_media(
         DisaggregationMode::Aggregated | DisaggregationMode::Prefill
     ) || !request_has_media
     {
-        return Err(client::invalid_argument(
+        return Err(client::protocol_error(
             "encoder_result requires media and an aggregated or prefill worker",
         ));
     }
@@ -1357,7 +1357,7 @@ pub(crate) fn build_encode_request(
 ) -> Result<pb::EncodeRequest, DynamoError> {
     validate_request(&request, DisaggregationMode::Encode, false)?;
     if request.encoder_result.is_some() {
-        return Err(client::invalid_argument(
+        return Err(client::protocol_error(
             "encode cannot consume encoder_result",
         ));
     }

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for SGLang multimodal embedding cache behavior."""
@@ -119,6 +119,46 @@ def cache_handler(monkeypatch) -> MultimodalEncodeWorkerHandler:
     handler._url_policy = UrlValidationPolicy()
     handler.encoder = _DummyEncoder()
     return handler
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache_enabled", [False, True])
+@pytest.mark.parametrize(
+    ("grid", "embeddings"),
+    [
+        (None, torch.ones((4, 3))),
+        ([[1, 2, 2], [1, 2, 2]], torch.ones((4, 3))),
+        ([[1, 2]], torch.ones((4, 3))),
+        ([[1, 2, 2]], torch.ones((3, 3))),
+        ([[1, 2, 2]], torch.ones(4)),
+        ([[1, 2, 2]], [1, 2, 3]),
+        ([[1, "bad", 2]], torch.ones((4, 3))),
+    ],
+)
+async def test_encoder_rejects_malformed_internal_output(
+    cache_handler, cache_enabled, grid, embeddings
+):
+    if not cache_enabled:
+        cache_handler._embedding_cache = None
+    cache_handler.encoder.encode_mock.return_value = (grid, embeddings, None)
+    cache_handler.embedding_sender = SimpleNamespace(send_embeddings=AsyncMock())
+    request = {
+        "token_ids": [101, cache_handler.image_token_id, 102],
+        "stop_conditions": {"max_tokens": 8},
+        "sampling_options": {"temperature": 0.0},
+        "multi_modal_data": {"image_url": [{"Url": "https://example.com/image.png"}]},
+    }
+
+    with pytest.raises(RuntimeError):
+        async for _ in cache_handler.generate(request, context=None):
+            pass
+    cache_handler.encoder.encode_mock.assert_awaited_once()
+    cache_handler.embedding_sender.send_embeddings.assert_not_awaited()
+
+
+def test_encoder_rejects_malformed_auxiliary_metadata(cache_handler):
+    with pytest.raises(RuntimeError, match="Auxiliary media metadata length mismatch"):
+        cache_handler._aux_value_for_item([0.5, 1.0, 1.5], 0, 2)
 
 
 @pytest.mark.asyncio
@@ -509,7 +549,7 @@ async def test_video_request_skips_cache_key_when_cache_is_disabled(
 
 
 def test_aux_value_for_item_rejects_mismatched_batched_lists() -> None:
-    with pytest.raises(ValueError, match="Auxiliary media metadata length mismatch"):
+    with pytest.raises(RuntimeError, match="Auxiliary media metadata length mismatch"):
         MultimodalEncodeWorkerHandler._aux_value_for_item([0.5], 0, 2)
 
     assert MultimodalEncodeWorkerHandler._aux_value_for_item(0.5, 1, 2) == 0.5

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for the router entrypoint: replica extraction and the sticky pin.
@@ -9,10 +9,12 @@ functions, no runtime needed.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Optional
 
 import pytest
 
+from dynamo.llm.exceptions import InvalidArgument, RoutedEngineError
 from dynamo.thunderagent_router.__main__ import ThunderAgentRouterHandler
 from dynamo.thunderagent_router.program_state import ReplicaKey
 from dynamo.thunderagent_router.router import PauseDecision
@@ -125,10 +127,15 @@ class FakeKvRouter:
     """Captures the outgoing request and replays fixed chunks."""
 
     def __init__(
-        self, chunks: Optional[list[dict[str, Any]]] = None, *, error=None
+        self,
+        chunks: Optional[list[dict[str, Any]]] = None,
+        *,
+        error=None,
+        fail_on_call=False,
     ) -> None:
         self.chunks = chunks if chunks is not None else []
         self.error = error
+        self.fail_on_call = fail_on_call
         self.sent: Optional[dict[str, Any]] = None
         self.context: Any = None
 
@@ -137,6 +144,8 @@ class FakeKvRouter:
     ):
         self.sent = preprocessed
         self.context = context
+        if self.fail_on_call:
+            raise self.error
 
         async def stream():
             for chunk in self.chunks:
@@ -304,3 +313,43 @@ async def test_sparse_usage_counts_tokens_until_a_terminal_report(ending):
     else:
         assert len([chunk async for chunk in stream]) == 1
     assert scheduler.completed_requests == [("p1", 3, 9 if ending == "finish" else 3)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("program", [False, True], ids=["passthrough", "program"])
+@pytest.mark.parametrize("failure_stage", ["call", "stream"])
+@pytest.mark.parametrize(
+    "failure_kind",
+    [ValueError, TypeError, InvalidArgument, RoutedEngineError, asyncio.CancelledError],
+)
+async def test_downstream_failures_preserve_classification_and_program_cleanup(
+    program, failure_stage, failure_kind
+):
+    handler = make_handler()
+    scheduler = FakeScheduler(replica_hint=(7, 0))
+    handler._scheduler = scheduler
+    failure = failure_kind("downstream failed")
+    chunk = {"token_ids": [101]}
+    handler._kv_router = FakeKvRouter(
+        [chunk], error=failure, fail_on_call=failure_stage == "call"
+    )
+    request = {"token_ids": [1, 2, 3]}
+    if program:
+        request["agent_context"] = {"session_id": "p1"}
+
+    expected = RuntimeError if failure_kind in (ValueError, TypeError) else failure_kind
+    outputs = []
+    with pytest.raises(expected) as raised:
+        async for output in handler.generate(request):
+            outputs.append(output)
+    assert outputs == ([] if failure_stage == "call" else [chunk])
+    if expected is RuntimeError:
+        assert str(raised.value) == "Downstream worker stream failed"
+        assert raised.value.__cause__ is failure
+    else:
+        assert raised.value is failure
+    expected_completion = 0 if failure_stage == "call" else 1
+    assert scheduler.completed_requests == (
+        [("p1", 3, expected_completion)] if program else []
+    )

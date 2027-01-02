@@ -1,7 +1,9 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for PrefillHandler."""
+
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import torch
@@ -14,6 +16,8 @@ if not torch.cuda.is_available():
     )
 from tensorrt_llm.llmapi import DisaggregatedParams
 
+from dynamo._core import _raise_routed_http_error
+from dynamo.llm.exceptions import DynamoException, InvalidArgument, RoutedEngineError
 from dynamo.trtllm.request_handlers.handlers import PrefillHandler
 from dynamo.trtllm.tests.request_handlers.utils import (
     create_mock_encoder_cache,
@@ -82,3 +86,50 @@ class TestPrefillHandlerGenerate:
 
         assert embeddings is None
         assert ep_params is expected_params
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ValueError("encoder failed"),
+        TypeError("encoder failed"),
+        InvalidArgument("invalid image"),
+        415,
+    ],
+)
+async def test_encoder_relay_preserves_client_errors_and_converts_stream_failures(
+    failure,
+):
+    failures = []
+
+    async def stream():
+        try:
+            if isinstance(failure, int):
+                _raise_routed_http_error(
+                    failure, "private media detail", routed_engine=False
+                )
+            raise failure
+        except (DynamoException, ValueError, TypeError) as error:
+            failures.append(error)
+            raise
+        yield
+
+    client = MagicMock()
+    client.round_robin = AsyncMock(return_value=stream())
+    handler = PrefillHandler.__new__(PrefillHandler)
+    handler.encode_client = client
+    handler.connector = MagicMock()
+    expected = (
+        RoutedEngineError
+        if isinstance(failure, int)
+        else InvalidArgument
+        if isinstance(failure, InvalidArgument)
+        else RuntimeError
+    )
+    with pytest.raises(expected) as raised:
+        await handler.remote_encode_with_nixl({}, context=None)
+    if expected is RuntimeError:
+        assert raised.value.__cause__ is failures[0]
+    else:
+        assert raised.value is failures[0]

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
@@ -33,8 +33,8 @@ async def extract_embeddings_from_handles(
         List of embedding tensors on CPU.
 
     Raises:
-        ValueError: If a handle is missing required fields.
-        RuntimeError: If CUDA IPC reconstruction fails.
+        RuntimeError: If a handle is missing required fields or CUDA IPC
+            reconstruction fails.
     """
     # TODO(DIS-1398): expeiment
     # - pinned memory DMA
@@ -55,7 +55,7 @@ def _extract_embeddings_sync(handles: List[Dict[str, Any]]) -> List[torch.Tensor
                 f"Extracted embedding {i}: shape={tensor.shape}, dtype={tensor.dtype}"
             )
         except KeyError as e:
-            raise ValueError(f"Invalid handle {i} - missing field: {e}")
+            raise RuntimeError(f"Invalid handle {i} - missing field: {e}") from e
         except Exception as e:
             logger.error(f"Failed to extract embedding {i}: {e}")
             raise RuntimeError(f"Failed to extract embedding {i}: {e}")

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -646,9 +646,12 @@ class HandlerBase(BaseGenerativeHandler):
             )
 
         # Decode the disaggregated params
-        disaggregated_params = DisaggregatedParamsCodec.decode(
-            DisaggregatedParams(**params_dict)
-        )
+        try:
+            disaggregated_params = DisaggregatedParamsCodec.decode(
+                DisaggregatedParams(**params_dict)
+            )
+        except (ValueError, TypeError) as error:
+            raise RuntimeError(str(error)) from error
         # Set to generation_only mode for decode phase
         disaggregated_params.request_type = "generation_only"
 
@@ -1206,7 +1209,7 @@ class HandlerBase(BaseGenerativeHandler):
         ):
             logging.error("DECODE: disaggregated_params is None but required!")
             logging.error(f"DECODE: Request keys: {list(request.keys())}")
-            raise ValueError("Disaggregated params are required for decode mode")
+            raise RuntimeError("Disaggregated params are required for decode mode")
 
         # TensorRT-LLM streams cumulative token_ids per output. For n>1 those
         # outputs are interleaved by choice index, so maintain one cursor per

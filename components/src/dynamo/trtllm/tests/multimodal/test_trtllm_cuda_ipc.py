@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for CUDA IPC embedding extraction utilities."""
@@ -140,3 +140,9 @@ class TestExtractEmbeddingsFromHandles:
         assert result.shape == expected.shape
         assert device_type == "cpu"
         assert torch.equal(result, expected)
+
+    def test_handle_missing_field_is_server_error(self):
+        # The encode worker builds these handles, so a missing field is a
+        # server fault: RuntimeError, not ValueError, which maps to 4xx.
+        with pytest.raises(RuntimeError, match="Invalid handle 0 - missing field"):
+            asyncio.run(extract_embeddings_from_handles([{}]))

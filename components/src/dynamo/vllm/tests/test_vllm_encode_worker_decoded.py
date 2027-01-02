@@ -1,30 +1,35 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for encode-worker multimodal helpers."""
 
 import base64
 import importlib.util
+import json
 import logging
 from io import BytesIO
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import torch
 from PIL import Image
 from vllm.multimodal.media.image import ImageMediaIO
 
+from dynamo._core import _raise_routed_http_error
 from dynamo.common.memory.multimodal_embedding_cache_manager import (
     MultimodalEmbeddingCacheManager,
 )
+from dynamo.llm.exceptions import InvalidArgument, RoutedEngineError
 from dynamo.vllm.constants import EmbeddingTransferMode
 from dynamo.vllm.multimodal_handlers import encode_worker_handler
 from dynamo.vllm.multimodal_handlers.encode_worker_handler import (
     EmbeddingItem,
     EncodeWorkerHandler,
 )
+from dynamo.vllm.multimodal_utils import prefill_worker_utils
 from dynamo.vllm.multimodal_utils.encode_utils import get_embedding_hash
-from dynamo.vllm.multimodal_utils.protocol import MultiModalInput
+from dynamo.vllm.multimodal_utils.protocol import MultiModalInput, vLLMMultimodalRequest
 
 pytestmark = [
     pytest.mark.unit,
@@ -294,16 +299,16 @@ def test_decoded_image_rejected_without_frontend_decoding():
         image_decoded={"shape": [4, 4, 3], "content_hash": "0123456789abcdef"}
     )
 
-    with pytest.raises(ValueError, match="not enabled on the encode worker"):
+    with pytest.raises(RuntimeError, match="not enabled on the encode worker"):
         handler._image_cache_key(group_input)
 
 
 def test_empty_group_rejected():
     handler = _handler(frontend_decoding=True)
 
-    with pytest.raises(ValueError, match="image_url or image_decoded"):
+    with pytest.raises(RuntimeError, match="image_url or image_decoded"):
         handler._image_cache_key(MultiModalInput())
-    with pytest.raises(ValueError, match="image_url or image_decoded"):
+    with pytest.raises(RuntimeError, match="image_url or image_decoded"):
         handler._image_cache_key(None)
 
 
@@ -314,7 +319,7 @@ def test_group_with_url_and_decoded_image_rejected():
         image_decoded={"content_hash": "0123456789abcdef"},
     )
 
-    with pytest.raises(ValueError, match="Exactly one"):
+    with pytest.raises(RuntimeError, match="Exactly one"):
         handler._image_cache_key(group_input)
 
 
@@ -589,3 +594,106 @@ def test_non_contiguous_embedding_is_stored():
     item = handler._lookup_embedding_item("k")
     assert item is not None
     assert torch.equal(item.embeddings, view)
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+async def test_encode_worker_rejects_invalid_internal_request_schema(as_json):
+    request = vLLMMultimodalRequest(
+        engine_prompt={"prompt_token_ids": []}, request_id="schema-test"
+    )
+    payload = json.loads(request.model_dump_json()) if as_json else request.model_dump()
+    payload["multimodal_inputs"] = [{"multimodal_input": {"image_url": []}}]
+    handler = _handler(frontend_decoding=False)
+    with pytest.raises(RuntimeError, match="image_url") as error:
+        _ = [
+            chunk
+            async for chunk in handler.generate(
+                json.dumps(payload) if as_json else payload, None
+            )
+        ]
+    assert isinstance(error.value.__cause__, ValueError)
+
+
+async def test_prefill_rejects_invalid_internal_response_schema():
+    request = vLLMMultimodalRequest(
+        engine_prompt={"prompt_token_ids": []}, request_id="schema-test"
+    )
+    payload = json.loads(request.model_dump_json())
+    payload["multimodal_inputs"] = [
+        {
+            "serialized_request": {
+                "embeddings_shape": "bad",
+                "embedding_dtype_str": "float32",
+                "serialized_request": {},
+            }
+        }
+    ]
+
+    async def stream():
+        yield SimpleNamespace(data=lambda: json.dumps(payload))
+
+    client = MagicMock()
+    client.instance_ids.return_value = [1]
+    client.round_robin = AsyncMock(return_value=stream())
+    receiver = MagicMock()
+    receiver.receive_embeddings = AsyncMock()
+    with pytest.raises(RuntimeError, match="embeddings_shape") as error:
+        await prefill_worker_utils._fetch_from_encode_workers(
+            client, ["image-url"], "schema-test", receiver
+        )
+    assert isinstance(error.value.__cause__, ValueError)
+    receiver.receive_embeddings.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [ValueError("encoder stream failed"), InvalidArgument("invalid client image")],
+)
+async def test_prefill_preserves_typed_errors_and_converts_plain_stream_failures(
+    failure,
+):
+    async def stream():
+        raise failure
+        yield
+
+    client = MagicMock()
+    client.instance_ids.return_value = [1]
+    client.round_robin = AsyncMock(return_value=stream())
+    expected = InvalidArgument if isinstance(failure, InvalidArgument) else RuntimeError
+    with pytest.raises(expected) as error:
+        await prefill_worker_utils._fetch_from_encode_workers(
+            client, ["image-url"], "relay-test", MagicMock()
+        )
+    if expected is InvalidArgument:
+        assert error.value is failure
+    else:
+        assert error.value.__cause__ is failure
+
+
+@pytest.mark.parametrize(
+    "status, expected_class",
+    [(408, "DeadlineExceeded")],
+)
+async def test_prefill_preserves_remote_client_media_errors(status, expected_class):
+    failures = []
+
+    async def stream():
+        try:
+            _raise_routed_http_error(
+                status, "private media detail", routed_engine=False
+            )
+        except RoutedEngineError as error:
+            failures.append(error)
+            raise
+        yield
+
+    client = MagicMock()
+    client.instance_ids.return_value = [1]
+    client.round_robin = AsyncMock(return_value=stream())
+    with pytest.raises(RoutedEngineError) as raised:
+        await prefill_worker_utils._fetch_from_encode_workers(
+            client, ["image-url"], "relay-media-test", MagicMock()
+        )
+
+    assert raised.value is failures[0]
+    assert json.loads(raised.value._dynamo_error)["class"] == expected_class

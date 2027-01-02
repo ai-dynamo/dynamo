@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
@@ -114,6 +114,14 @@ fn rendezvous(request: &pb::GenerateRequest) -> Option<(String, i64, i64)> {
     ))
 }
 
+fn assert_internal(error: DynamoError, message: &str) {
+    assert_eq!(
+        error.error_type(),
+        ErrorType::Backend(BackendError::Unknown)
+    );
+    assert!(error.to_string().contains(message), "{error}");
+}
+
 #[test]
 fn request_maps_native_fields_and_full_width_room() {
     let mut request = request();
@@ -195,7 +203,7 @@ fn decode_requires_rendezvous_params() {
         target(None, None),
     )
     .unwrap_err();
-    assert_invalid(error, "neither bootstrap_info nor prefill_result");
+    assert_internal(error, "neither bootstrap_info nor prefill_result");
 }
 
 #[test]
@@ -945,7 +953,7 @@ fn room_above_signed_int64_is_rejected() {
         bootstrap_room: i64::MAX as u64 + 1,
         handoff_id: None,
     });
-    assert_invalid(
+    assert_internal(
         build(&request, DisaggregationMode::Decode).unwrap_err(),
         "bootstrap_room must fit",
     );
@@ -993,7 +1001,7 @@ fn prefill_requires_discovery_address_and_generates_signed_room() {
         (Some("prefill"), None, "bootstrap port"),
         (Some("  "), Some(5000), "bootstrap_host"),
     ] {
-        assert_invalid(
+        assert_internal(
             resolve_disaggregated_params(
                 &request(),
                 DisaggregationMode::Prefill,
@@ -1035,7 +1043,7 @@ fn decode_handoff_rejects_missing_wrong_type_and_out_of_range_fields() {
             disaggregated_params: params,
             prompt_tokens_details: None,
         });
-        assert_invalid(
+        assert_internal(
             resolve_disaggregated_params(&request, DisaggregationMode::Decode, target(None, None))
                 .unwrap_err(),
             field,
@@ -1152,7 +1160,7 @@ fn handoff_names_rank_only_when_prefill_named_it() {
         }),
         prompt_tokens_details: None,
     });
-    assert_invalid(
+    assert_internal(
         build(&decode_request, DisaggregationMode::Decode).unwrap_err(),
         "disagg_prefill_dp_rank must be a DP rank",
     );
