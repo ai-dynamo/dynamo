@@ -21,6 +21,7 @@ use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
 use dynamo_frontend_protocols::types::openai::completions::NvCreateCompletionRequest;
 use dynamo_kv_router::config::try_kv_router_config_from_dynamo_env;
 use dynamo_model_card::model_card::ModelDeploymentCard;
+use dynamo_model_card::router_config::LoadThresholdConfig;
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_protocols::types::Prompt;
 use dynamo_router_host::prefill_router::PrefillReservation;
@@ -48,6 +49,10 @@ use crate::tokio_runtime::{self, TaskKind};
 
 const BOOKKEEPING_TIMEOUT: Duration = Duration::from_secs(5);
 const DYN_KUBE_DISCOVERY_MODE: &str = "DYN_KUBE_DISCOVERY_MODE";
+// The Frontend reads the same variables for its `--active-*-threshold` flags.
+const DYN_ACTIVE_DECODE_BLOCKS_THRESHOLD: &str = "DYN_ACTIVE_DECODE_BLOCKS_THRESHOLD";
+const DYN_ACTIVE_PREFILL_TOKENS_THRESHOLD: &str = "DYN_ACTIVE_PREFILL_TOKENS_THRESHOLD";
+const DYN_ACTIVE_PREFILL_TOKENS_THRESHOLD_FRAC: &str = "DYN_ACTIVE_PREFILL_TOKENS_THRESHOLD_FRAC";
 
 /// `tokens_safe_to_inject` is `false` when `token_ids` were computed from
 /// only one prompt of a multi-prompt text batch (routing-only, matching
@@ -198,6 +203,65 @@ fn validate_kube_discovery_mode_value(mode: Option<&str>) -> Result<bool> {
     }
 }
 
+/// The router's load thresholds from the environment. Each is opt-in; with none
+/// set, overload detection stays off. A set but invalid value fails startup
+/// rather than silently leaving shedding off.
+fn load_thresholds_from_env() -> Result<LoadThresholdConfig> {
+    fn parse<T: std::str::FromStr>(key: &str) -> Result<Option<T>> {
+        let Ok(raw) = std::env::var(key) else {
+            return Ok(None);
+        };
+        let raw = raw.trim();
+        // `None` disables a threshold, as in the Frontend's parser.
+        if raw.is_empty() || raw == "None" {
+            return Ok(None);
+        }
+        raw.parse()
+            .map(Some)
+            .map_err(|_| anyhow::anyhow!("invalid value for {key}: {raw:?}"))
+    }
+
+    let decode = parse(DYN_ACTIVE_DECODE_BLOCKS_THRESHOLD)?;
+    let prefill = parse(DYN_ACTIVE_PREFILL_TOKENS_THRESHOLD)?;
+    let prefill_frac = parse(DYN_ACTIVE_PREFILL_TOKENS_THRESHOLD_FRAC)?;
+
+    // `validate` names struct fields; check one variable at a time so the error
+    // names the one the operator set.
+    for (key, single) in [
+        (
+            DYN_ACTIVE_DECODE_BLOCKS_THRESHOLD,
+            LoadThresholdConfig {
+                active_decode_blocks_threshold: decode,
+                ..Default::default()
+            },
+        ),
+        (
+            DYN_ACTIVE_PREFILL_TOKENS_THRESHOLD,
+            LoadThresholdConfig {
+                active_prefill_tokens_threshold: prefill,
+                ..Default::default()
+            },
+        ),
+        (
+            DYN_ACTIVE_PREFILL_TOKENS_THRESHOLD_FRAC,
+            LoadThresholdConfig {
+                active_prefill_tokens_threshold_frac: prefill_frac,
+                ..Default::default()
+            },
+        ),
+    ] {
+        single
+            .validate()
+            .map_err(|error| anyhow::anyhow!("invalid value for {key}: {error}"))?;
+    }
+
+    Ok(LoadThresholdConfig {
+        active_decode_blocks_threshold: decode,
+        active_prefill_tokens_threshold: prefill,
+        active_prefill_tokens_threshold_frac: prefill_frac,
+    })
+}
+
 fn decode_router_config_override(is_disaggregated: bool) -> Option<RouterConfigOverride> {
     is_disaggregated.then_some(RouterConfigOverride {
         overlap_score_credit: Some(0.0),
@@ -266,6 +330,7 @@ impl Router {
         component: &str,
     ) -> Result<Self> {
         let container_discovery = validate_kube_discovery_mode()?;
+        let load_thresholds = load_thresholds_from_env()?;
 
         let runtime = Runtime::from_settings()?;
         let drt = DistributedRuntime::from_settings(runtime.clone()).await?;
@@ -304,6 +369,16 @@ impl Router {
                 lookahead_tokens,
             )
             .await?;
+        // The prefill router below shares this handle.
+        if load_thresholds.is_configured() {
+            decode_router
+                .load_context()
+                .load_thresholds()
+                .update(&load_thresholds);
+            tracing::info!(?load_thresholds, "Router load thresholds configured");
+        } else {
+            tracing::info!("Router load thresholds off; set DYN_ACTIVE_* to enable");
+        }
 
         // Wait for runtime config watch to populate
         {
