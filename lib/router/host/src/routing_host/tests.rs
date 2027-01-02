@@ -6953,3 +6953,192 @@ async fn check_classifier_token_inputs(multimodal: bool, worker_expands: bool) {
     );
     runtime.shutdown();
 }
+
+/// A dispatch plane whose responses wait for [`GatedDispatch::release`]. Then a
+/// prompt that starts at token 1000 fails and any other completes.
+struct GatedDispatch {
+    released: watch::Sender<bool>,
+}
+
+impl GatedDispatch {
+    fn new() -> Self {
+        Self {
+            released: watch::channel(false).0,
+        }
+    }
+
+    fn release(&self) {
+        self.released.send_replace(true);
+    }
+}
+
+#[async_trait]
+impl StreamingDispatch<PreprocessedRequest, Annotated<LLMEngineOutput>> for GatedDispatch {
+    async fn generate(
+        &self,
+        request: SingleIn<AddressedRequest<PreprocessedRequest>>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        let (addressed, context) = request.transfer(());
+        let (content, _, _) = addressed.into_parts();
+        let fails = content.token_ids.first() == Some(&1000);
+        let mut released = self.released.subscribe();
+        Ok(ResponseStream::new(
+            Box::pin(async_stream::stream! {
+                let _ = released.wait_for(|released| *released).await;
+                yield if fails {
+                    engine_shutdown_frame()
+                } else {
+                    Annotated::from_data(LLMEngineOutput {
+                        finish_reason: Some(FinishReason::Stop),
+                        ..Default::default()
+                    })
+                };
+            }),
+            context.context(),
+        ))
+    }
+
+    async fn generate_bidirectional(
+        &self,
+        _instance: Instance,
+        _address: String,
+        _input: ManyIn<PreprocessedRequest>,
+    ) -> Result<ManyOut<Annotated<LLMEngineOutput>>, Error> {
+        unreachable!("the routing host dispatches unary requests")
+    }
+}
+
+/// A KV routing host on an approximate TTL primary, whose one worker answers
+/// through `dispatch`.
+async fn router_with_approximate_ttl(
+    namespace: &str,
+    ttl: Duration,
+    dispatch: Arc<GatedDispatch>,
+) -> (RoutingHost, Runtime) {
+    let runtime = Runtime::from_current().unwrap();
+    let distributed = DistributedRuntime::new(runtime.clone(), DistributedConfig::process_local())
+        .await
+        .unwrap();
+    let endpoint = distributed
+        .namespace(namespace.to_string())
+        .unwrap()
+        .component("workers".to_string())
+        .unwrap()
+        .endpoint("generate".to_string());
+    let client = endpoint.client().await.unwrap();
+    endpoint.register_endpoint_instance().await.unwrap();
+    let worker_id = client.wait_for_instances().await.unwrap()[0].id();
+    let (_workers_tx, workers) =
+        watch::channel(HashMap::from([(worker_id, ModelRuntimeConfig::default())]));
+    let config = KvRouterConfig {
+        skip_initial_worker_wait: true,
+        use_kv_events: false,
+        router_track_active_blocks: false,
+        router_ttl_secs: ttl.as_secs_f64(),
+        ..Default::default()
+    };
+    let chooser = KvRouter::new(
+        endpoint,
+        client.clone(),
+        workers,
+        None,
+        16,
+        crate::SelectionPolicySource::Registry,
+        Some(config),
+        None,
+        "decode",
+        None,
+        0,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let router = RoutingHost::builder(client, RouterMode::KV)
+        .kv_router(Arc::new(chooser))
+        .dispatch(dispatch as LlmDispatch)
+        .build()
+        .await
+        .unwrap();
+    (router, runtime)
+}
+
+/// Wait, without moving the paused clock, until the router credits `expected`
+/// cached tokens to `prompt`. Asks without booking, so asking records nothing.
+async fn expect_credited(
+    router: &RoutingHost,
+    prompt: &PreprocessedRequest,
+    expected: usize,
+    when: &str,
+) {
+    let mut credited = usize::MAX;
+    for _ in 0..1000 {
+        let (selection, _) = router
+            .select_with_affinity(
+                &Context::new(prompt.clone()),
+                RequestPhase::Aggregated,
+                true,
+                &CleanupBudget::default(),
+            )
+            .await
+            .unwrap();
+        credited = selection.cached_tokens;
+        if credited == expected {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("{when}: the router credits {credited} cached tokens, expected {expected}");
+}
+
+/// An approximate TTL primary records a completed request's routing decision
+/// again, so the prefix stays routable for a TTL after the worker finished with
+/// it, not only for a TTL after the decision. A request that waited and
+/// prefilled for most of the TTL keeps its prefix for its next turn. A request
+/// that fails is not recorded again, and a completed one still expires.
+#[tokio::test]
+#[serial_test::serial]
+async fn approximate_ttl_restarts_when_the_worker_completes_the_request() {
+    const TTL: Duration = Duration::from_secs(10);
+    let dispatch = Arc::new(GatedDispatch::new());
+    let (router, runtime) =
+        router_with_approximate_ttl("approximate-ttl-completion", TTL, Arc::clone(&dispatch)).await;
+    tokio::time::pause();
+
+    let mut completes = request();
+    completes.token_ids = (0..64).collect::<Vec<_>>().into();
+    let mut fails = request();
+    fails.token_ids = (1000..1064).collect::<Vec<_>>().into();
+
+    // Both route at 0 s, so both decisions share one expiry bucket.
+    let mut completing = router
+        .generate(Context::new(completes.clone()))
+        .await
+        .unwrap();
+    let mut failing = router.generate(Context::new(fails.clone())).await.unwrap();
+    expect_credited(&router, &completes, 64, "routed").await;
+    expect_credited(&router, &fails, 64, "routed").await;
+
+    // The worker answers at 8 s: one request completes, the other fails.
+    tokio::time::advance(Duration::from_secs(8)).await;
+    dispatch.release();
+    while completing.next().await.is_some() {}
+    while failing.next().await.is_some() {}
+    // Let the index apply the completion's record at 8 s, before the clock moves.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+
+    // 14 s: the routing decisions' TTL has run out. The failed prefix is gone,
+    // which shows the bucket expired; the completed one lives until 18 s.
+    tokio::time::advance(Duration::from_secs(6)).await;
+    expect_credited(&router, &fails, 0, "a TTL after routing").await;
+    expect_credited(&router, &completes, 64, "a TTL after routing").await;
+
+    // 20 s: a TTL after completion, the completed prefix expires too.
+    tokio::time::advance(Duration::from_secs(6)).await;
+    expect_credited(&router, &completes, 0, "a TTL after completion").await;
+
+    drop(router);
+    runtime.shutdown();
+}
