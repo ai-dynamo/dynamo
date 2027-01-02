@@ -286,10 +286,10 @@ def test_latest_evidence_covers_all_cases_without_scoring_pending_replacements(
     tmp_path,
 ):
     report = make_report(ROOT / "inputs")
-    assert sum(report["counts"].values()) == report["expected"] == 360
-    assert sum(report["evidence_counts"].values()) == report["evidence_expected"] == 360
-    assert report["scheduled_runs"] == 300
-    assert report["evidence_scheduled_runs"] == 300
+    assert sum(report["counts"].values()) == report["expected"] == 420
+    assert sum(report["evidence_counts"].values()) == report["evidence_expected"] == 420
+    assert report["scheduled_runs"] == 360
+    assert report["evidence_scheduled_runs"] == 360
     assert report["knowline_runs"] == 60
     assert report["static_baselines"] == sum(
         r["status"] == "completed" for r in report["static_latency"]["rows"].values()
@@ -318,8 +318,8 @@ def test_latest_evidence_covers_all_cases_without_scoring_pending_replacements(
                     )
             assert "jev" not in case["rows"]
         for view in page["views"].values():
-            assert len(view["core"]["rows"]) == 6
-            assert view["expected"] == len(view["case_ids"]) * 6
+            assert len(view["core"]["rows"]) == 7
+            assert view["expected"] == len(view["case_ids"]) * 7
             expected = {
                 c["case_id"]
                 for c in page["cases"]
@@ -333,7 +333,7 @@ def test_latest_evidence_covers_all_cases_without_scoring_pending_replacements(
             if expected:
                 assert sum(
                     r["mean_rank"] for r in view["core"]["rows"]
-                ) == pytest.approx(21)
+                ) == pytest.approx(28)
 
 
 def test_no_generated_ranking_ever_receives_jev(monkeypatch):
@@ -415,9 +415,9 @@ def run(planner, status="completed", **packages):
 
 def test_the_simulator_sentence_follows_the_selected_results():
     old, new = SUPERSEDED_SIMULATOR, "0.15.0.dev202611230000000114"
-    # Saved: all 360 results on the release that Dynamo pins.
+    # Saved: all 420 results on the release that Dynamo pins.
     saved = make_report(ROOT / "inputs")["methodology"][-1]
-    assert saved == simulator_note([run("mpc", aisim=new)] * 360)
+    assert saved == simulator_note([run("mpc", aisim=new)] * 420)
     assert saved == f"The saved results were run on AISimulate {new}."
     superseded = simulator_note([run("mpc", aisimulate=old)])
     assert superseded.startswith(f"The saved results were run on AISimulate {old}. ")

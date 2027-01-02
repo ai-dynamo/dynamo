@@ -164,6 +164,7 @@ _SIM_AUTOSCALER_TYPES = (
     "static",
     "jev",
     "mpc",
+    "rl",
 )
 _ENGINE_LAYER_KEYS = frozenset(
     {
@@ -677,9 +678,9 @@ def parse_match_config(data: Any, *, source_path: str | Path) -> MatchConfig:
                             f"backend.planner_config.{key} conflicts with SLO profile {profile.name!r}; omit the duplicate target to use each profile"
                         )
         for autoscaler in backend.autoscalers:
-            # Dynamo-MPC and Dynamo-Agent read measured outcomes from replay
-            # telemetry at one fixed cadence; catch a mismatch before the run.
-            if autoscaler.type not in _MPC_TYPES and not (
+            # Dynamo-MPC, Dynamo-RL and Dynamo-Agent read replay telemetry at
+            # one fixed cadence; catch a mismatch before the run.
+            if autoscaler.type not in _MPC_TYPES | {"rl"} and not (
                 autoscaler.type == "jev"
                 and autoscaler.config.get("provider") == "self_hosted"
             ):
@@ -693,6 +694,19 @@ def parse_match_config(data: Any, *, source_path: str | Path) -> MatchConfig:
                     f"{autoscaler.name!r} requires {FEEDBACK_TELEMETRY_INTERVAL_S:g}-second "
                     "replay telemetry"
                 )
+            if autoscaler.type == "rl":
+                # The policy reads the TTFT and ITL targets and no other.
+                for profile in sla_profiles:
+                    if (
+                        None in (profile.ttft_ms, profile.itl_ms)
+                        or profile.e2e_ms is not None
+                    ):
+                        raise MatchConfigError(
+                            f"backend.autoscalers.{autoscaler.name}: Dynamo-RL requires "
+                            f"ttft_ms and itl_ms in SLO profile {profile.name!r} and has "
+                            "no end-to-end target"
+                        )
+                continue
             ticks_per_sample = (
                 float(autoscaler.config["poll_interval_s"])
                 / FEEDBACK_TELEMETRY_INTERVAL_S
@@ -1403,6 +1417,9 @@ def _parse_sim_autoscaler(
             raise MatchConfigError(
                 f"{path}.config: Planner settings belong in backend.planner_config"
             )
+    elif autoscaler_type == "rl":
+        if adapter_config:
+            raise MatchConfigError(f"{path}.config: Dynamo-RL has no settings")
     else:
         allowed = {
             "static": _STATIC_CONFIG_KEYS,

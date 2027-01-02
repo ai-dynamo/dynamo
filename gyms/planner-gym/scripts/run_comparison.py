@@ -607,7 +607,7 @@ def main() -> int:
     parser.add_argument(
         "--planners",
         nargs="+",
-        choices=["mpc", "planner", "keda", "reactive", "static", "knowline31b"],
+        choices=["mpc", "planner", "keda", "reactive", "static", "knowline31b", "rl"],
         help="execute only these planners; leave others pending",
     )
     parser.add_argument(

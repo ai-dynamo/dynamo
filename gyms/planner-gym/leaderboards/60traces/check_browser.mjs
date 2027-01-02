@@ -52,7 +52,7 @@ async function evaluate(expression){
 // ground it is on, the first background behind it that is not clear, by a contrast of 3 or more. Colors are compared
 // as painted: steps fade when each stands out less from the ground than the one before it.
 const tools=`
- const signs=['†','‡','§','¶','‖'],notes=report.planner_notes||{},sign=p=>signs[Object.keys(notes).indexOf(p)]||'',name=p=>report.planners[p]+sign(p);
+ const signs=['†','‡','§','¶','‖','#'],notes=report.planner_notes||{},sign=p=>signs[Object.keys(notes).indexOf(p)]||'',name=p=>report.planners[p]+sign(p);
  const number=(x,d=2)=>x==null?'—':x.toLocaleString('en-US',{maximumFractionDigits:d,minimumFractionDigits:d}),percent=x=>x==null?'—':number(x*100,1)+'%';
  const digits=x=>x==null?'—':x===0?'0':x.toLocaleString('en-US',{maximumSignificantDigits:4}),place=x=>x==null?'—':number(x,Number.isInteger(x)?0:1),real=x=>Number.isFinite(x)&&x>=0;
  const every=Object.values(report.pages).flatMap(p=>p.cases),done=(c,p)=>c.rows[p].status==='completed',value=(c,p)=>c.rows[p].metrics.goodput_per_gpu;
@@ -128,7 +128,7 @@ async function pareto(key){
   const shown=planners.filter(p=>values[p]),mean=(p,i)=>values[p].reduce((sum,v)=>sum+v[i],0)/values[p].length,at=Object.fromEntries(shown.map(p=>[p,[mean(p,0),mean(p,1)]]));
   const beaten=p=>shown.some(q=>at[q][0]>=at[p][0]&&at[q][1]>=at[p][1]&&(at[q][0]>at[p][0]||at[q][1]>at[p][1])),front=shown.filter(p=>!beaten(p)),single=traces===1;
   const marks=[...svg.querySelectorAll('.pareto-mark')],dots=[...svg.querySelectorAll('.pareto-dot')],labels=[...svg.querySelectorAll('.pareto-label')],frame=svg.viewBox.baseVal;
-  const num=(e,name)=>Number(e.getAttribute(name)),mark=p=>marks.find(m=>m.dataset.planner===p),color=p=>traceStyle[p].color,name=p=>report.planners[p]+(['†','‡','§','¶','‖'][Object.keys(report.planner_notes).indexOf(p)]||'');
+  const num=(e,name)=>Number(e.getAttribute(name)),mark=p=>marks.find(m=>m.dataset.planner===p),color=p=>traceStyle[p].color,name=p=>report.planners[p]+(['†','‡','§','¶','‖','#'][Object.keys(report.planner_notes).indexOf(p)]||'');
   // What is drawn can be seen: it takes room, is visible, and neither it nor anything around it is faded out. The
   // chart is met when, brought into the window, the point at its middle is its own or its tooltip's.
   const visible=e=>{if(!e||!e.getClientRects().length||getComputedStyle(e).visibility!=='visible')return false;const b=e.getBoundingClientRect();if(b.width<1||b.height<1)return false;for(let n=e;n&&n.nodeType===1;n=n.parentElement)if(Number(getComputedStyle(n).opacity)<.99)return false;return true;};
@@ -261,7 +261,7 @@ async function dotTip(){
   const actual=[...tip.children].slice(0,5).map(e=>e.textContent),shown=!tip.hidden;
   dot.dispatchEvent(new PointerEvent('pointerout',{bubbles:true}));
   dot.dispatchEvent(new MouseEvent('click',{bubbles:true}));
-  return {actual,expected:[report.planners[p]+(['†','‡','§','¶','‖'][Object.keys(report.planner_notes).indexOf(p)]||''),c.case_id+' · '+c.dataset,'Good rate'+share(m.good_rate*100)+'% of requests · '+digits(m.goodput_rps)+' req/s','Goodput per GPU'+digits(m.goodput_per_gpu)+' req/s per GPU · '+down(m.goodput_per_gpu/best*100)+'% of best','GPU hours'+share(m.gpu_hours)],shown,closed:tip.hidden,dialog:document.getElementById('case-dialog').open};
+  return {actual,expected:[report.planners[p]+(['†','‡','§','¶','‖','#'][Object.keys(report.planner_notes).indexOf(p)]||''),c.case_id+' · '+c.dataset,'Good rate'+share(m.good_rate*100)+'% of requests · '+digits(m.goodput_rps)+' req/s','Goodput per GPU'+digits(m.goodput_per_gpu)+' req/s per GPU · '+down(m.goodput_per_gpu/best*100)+'% of best','GPU hours'+share(m.gpu_hours)],shown,closed:tip.hidden,dialog:document.getElementById('case-dialog').open};
  })()`);
  assert.deepEqual(told.actual,told.expected,'trace dot tooltip');
  assert(told.shown&&told.closed&&!told.dialog,'trace dot '+JSON.stringify(told));
@@ -348,9 +348,9 @@ async function dialogNumbers(id,where){
 }
 // What the report holds for a topology, which the charts are counted against: its planners, how many of them
 // completed each trace with one of them above zero, the traces all of them completed, by regime, and the first of
-// these. A pending result takes its trace out of the shared ones. The whole campaign is six planners on 30 traces
+// these. A pending result takes its trace out of the shared ones. The whole campaign is seven planners on 30 traces
 // a topology, 15 a regime, from 11 datasets.
-const whole={planners:6,shared:{all:30,HT:15,LC:15},datasets:11},count=n=>n+(n===1?' trace':' traces');
+const whole={planners:7,shared:{all:30,HT:15,LC:15},datasets:11},count=n=>n+(n===1?' trace':' traces');
 async function held(key){
  const found=await evaluate(`(()=>{
   const page=report.pages['${key}'],done=Object.fromEntries(page.cases.map(c=>{const p=report.core.filter(p=>c.rows[p].status==='completed');return [c.case_id,Math.max(...p.map(p=>c.rows[p].metrics.goodput_per_gpu))>0?p.length:0];}));
@@ -569,7 +569,7 @@ try{
   // of that planner, in a chart or in a table, carries the mark that points to it. The Datasets tab shows no
   // planner's results.
   const noted=await evaluate(`(()=>{
-   const notes=report.planner_notes||{},texts=Object.values(notes),shown=e=>!e.closest('details')&&e.getClientRects().length>0,signs=['†','‡','§','¶','‖'],sign=p=>signs[Object.keys(notes).indexOf(p)];
+   const notes=report.planner_notes||{},texts=Object.values(notes),shown=e=>!e.closest('details')&&e.getClientRects().length>0,signs=['†','‡','§','¶','‖','#'],sign=p=>signs[Object.keys(notes).indexOf(p)];
    const rows=[...document.querySelectorAll('table.ranking tbody tr[data-planner],.latency-table tbody tr[data-planner]')].filter(r=>notes[r.dataset.planner]);
    const charted=[...document.querySelectorAll('[data-rank-row],.heat tbody tr[data-planner],[data-trace-row],[data-pareto-planner],.pareto-table tr[data-planner]')].map(r=>[r.dataset.rankRow||r.dataset.traceRow||r.dataset.paretoPlanner||r.dataset.planner,r]);
    return {dynamo:(notes.planner||'').includes('It runs a planner configuration selected per trace by its goodput per GPU on that same trace (in-sample)'),
@@ -582,9 +582,9 @@ try{
     rows:rows.length,marked:rows.filter(r=>r.querySelector('.note-mark')?.textContent===sign(r.dataset.planner)).length,
     charts:charted.length>0,unmarked:charted.filter(([p,r])=>(r.querySelector('.note-mark')?.textContent||'')!==(notes[p]?sign(p):'')).map(([p])=>p)};
   })()`);
-  // Five planners have a note, each with its own mark: one row per noted planner in every ranking or latency table.
-  const noteRows=5*{'index.html':2,'aggregated.html':1,'disaggregated.html':1,'latency.html':2,'datasets.html':0,'traces.html':1}[filename];
-  assert.deepEqual(noted,{dynamo:true,selected:true,visible:results,once:results?5:0,block:results?5:0,folded:true,planners:['Dynamo-planner','Dynamo-MPC','Dynamo-Agent','KEDA','Reactive'],signs:results?'†‡§¶‖':'',rows:noteRows,marked:noteRows,charts:results,unmarked:[]},filename+' planner note');
+  // Six planners have a note, each with its own mark: one row per noted planner in every ranking or latency table.
+  const noteRows=6*{'index.html':2,'aggregated.html':1,'disaggregated.html':1,'latency.html':2,'datasets.html':0,'traces.html':1}[filename];
+  assert.deepEqual(noted,{dynamo:true,selected:true,visible:results,once:results?6:0,block:results?6:0,folded:true,planners:['Dynamo-planner','Dynamo-MPC','Dynamo-Agent','KEDA','Reactive','Dynamo-RL'],signs:results?'†‡§¶‖#':'',rows:noteRows,marked:noteRows,charts:results,unmarked:[]},filename+' planner note');
   assert(await evaluate(`Object.keys(report.experiment_setup.budget_mismatches).length===0`),filename+' GPU budgets of the report');
   // Every tab but the Overview states the GPU allowance once; the Overview shows no GPU policy at all, folded or
   // not, and points to the Datasets tab. The folded notes name only what their own page has.
@@ -698,7 +698,7 @@ try{
     if(width===390)await namedAlone(key,filename+' at '+width+':');
     await ranked(key,'all',true,filename+' at '+width);
    }
-   // One trace: the planners that completed it are the marks, six in the whole campaign, each with a label that
+   // One trace: the planners that completed it are the marks, seven in the whole campaign, each with a label that
    // covers no mark and no other label, on a phone and on a laptop. A view that has the trace keeps it; one that
    // does not shows all of its own.
    const pick=id=>evaluate(`(()=>{const s=document.getElementById('pareto-trace');s.value='${id}';s.dispatchEvent(new Event('change',{bubbles:true}));})()`);

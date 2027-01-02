@@ -10,7 +10,8 @@
       "keda",
       "reactive",
       "static",
-      "knowline31b"
+      "knowline31b",
+      "rl"
     ],
     "timeout_s": 259200,
     "knowline": {
@@ -221,6 +222,48 @@
       "session": "sessions/A-HT-S01/reactive"
     },
     {
+      "id": "A-HT-S01-rl",
+      "case_id": "A-HT-S01",
+      "group": "A-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 86400,
+      "trace_sha256": "4f41bb00880e71af0a81d42bffd216db3a394de43acd30270eddff682eb0bd53",
+      "reference_peak_rss_gib": 2.5853500366210938,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-HT-S01/rl.yaml",
+      "config_sha256": "c6a877572d4b2b9df147eabd35ae608d8bd5bac7fd70cf63599f79a11f5b48ee",
+      "session": "sessions/A-HT-S01/rl"
+    },
+    {
       "id": "A-HT-S02-mpc",
       "case_id": "A-HT-S02",
       "group": "A-HT",
@@ -387,6 +430,48 @@
       "config": "configs/A-HT-S02/reactive.yaml",
       "config_sha256": "4cfba4b4593db95abfb47f6d88b015c87bbebc44d88a78fc89fd9cec12e9e7d1",
       "session": "sessions/A-HT-S02/reactive"
+    },
+    {
+      "id": "A-HT-S02-rl",
+      "case_id": "A-HT-S02",
+      "group": "A-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 86400,
+      "trace_sha256": "4b26096532af4a714a65157009aed85ad5e0db95cfdc6a77380305599eedfdb5",
+      "reference_peak_rss_gib": 4.071372985839844,
+      "memory_gib": 11,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-HT-S02/rl.yaml",
+      "config_sha256": "6e3b8207611841780c2b15e8193c7570685230b3750700498fe482a31468b1ea",
+      "session": "sessions/A-HT-S02/rl"
     },
     {
       "id": "A-HT-S03-mpc",
@@ -557,6 +642,48 @@
       "session": "sessions/A-HT-S03/reactive"
     },
     {
+      "id": "A-HT-S03-rl",
+      "case_id": "A-HT-S03",
+      "group": "A-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 86400,
+      "trace_sha256": "e09c2f8b4bff96a63338116c19e9f4bb9be956c217c62967bde10ec57453f563",
+      "reference_peak_rss_gib": 2.894207000732422,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-HT-S03/rl.yaml",
+      "config_sha256": "2bf6f6206067ce3ab83c3ffc6b440cac4562d4ac98b947f39e4cb820b33aacb0",
+      "session": "sessions/A-HT-S03/rl"
+    },
+    {
       "id": "A-HT-S04-mpc",
       "case_id": "A-HT-S04",
       "group": "A-HT",
@@ -723,6 +850,48 @@
       "config": "configs/A-HT-S04/reactive.yaml",
       "config_sha256": "7921eb7763b4e3646281f0f5e124294fc094a40abc217ca7624c59d2a5c5732f",
       "session": "sessions/A-HT-S04/reactive"
+    },
+    {
+      "id": "A-HT-S04-rl",
+      "case_id": "A-HT-S04",
+      "group": "A-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 604800,
+      "trace_sha256": "70352f1894b245a9b441312a38caeb7a7cbc320f83e68d78eb7e41965b284334",
+      "reference_peak_rss_gib": 34.82748794555664,
+      "memory_gib": 72,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-HT-S04/rl.yaml",
+      "config_sha256": "042555a6a0519b2249c816577710a05b2e16a27f97bcada2fd2e84d095243897",
+      "session": "sessions/A-HT-S04/rl"
     },
     {
       "id": "A-HT-S05-mpc",
@@ -893,6 +1062,48 @@
       "session": "sessions/A-HT-S05/reactive"
     },
     {
+      "id": "A-HT-S05-rl",
+      "case_id": "A-HT-S05",
+      "group": "A-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 7199.464,
+      "trace_sha256": "ec869f66f8dfdc77f9f17c963e3d512dd315119b064c561c7ce7f6b0da31310a",
+      "reference_peak_rss_gib": 0.7413978576660156,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-HT-S05/rl.yaml",
+      "config_sha256": "e7a28abb04eb466d376ce7a9ce216c966e612970fcaf32e950c5fb1e104398a8",
+      "session": "sessions/A-HT-S05/rl"
+    },
+    {
       "id": "A-HT-S06-mpc",
       "case_id": "A-HT-S06",
       "group": "A-HT",
@@ -1059,6 +1270,48 @@
       "config": "configs/A-HT-S06/reactive.yaml",
       "config_sha256": "4005fbb4472a01fdcfcc07ae47497e30ada80c17c12c237067cf9773e04edecb",
       "session": "sessions/A-HT-S06/reactive"
+    },
+    {
+      "id": "A-HT-S06-rl",
+      "case_id": "A-HT-S06",
+      "group": "A-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 7198.879,
+      "trace_sha256": "f3570c9addb9369bf6207a743defa1fe0f38c41d28cb90f5a6b5c464c6cfb920",
+      "reference_peak_rss_gib": 0.6832466125488281,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-HT-S06/rl.yaml",
+      "config_sha256": "a9e931f76c34d1500ea32cbd7f3d1e6e6b6f65115b2204567b9842ce9d4f8de8",
+      "session": "sessions/A-HT-S06/rl"
     },
     {
       "id": "A-HT-S07-mpc",
@@ -1229,6 +1482,48 @@
       "session": "sessions/A-HT-S07/reactive"
     },
     {
+      "id": "A-HT-S07-rl",
+      "case_id": "A-HT-S07",
+      "group": "A-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 7191.734,
+      "trace_sha256": "1e02bb1b575d4491c8dbdedf8b2aa8396b3412bcc29898ce9cd398095a9bfb3e",
+      "reference_peak_rss_gib": 0.6816444396972656,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-HT-S07/rl.yaml",
+      "config_sha256": "8a6b3b8a06c1e301da297598c70e28d689300f1a12eaa83ffe89010de313917f",
+      "session": "sessions/A-HT-S07/rl"
+    },
+    {
       "id": "A-HT-S08-mpc",
       "case_id": "A-HT-S08",
       "group": "A-HT",
@@ -1395,6 +1690,48 @@
       "config": "configs/A-HT-S08/reactive.yaml",
       "config_sha256": "b481c5001084bc9d8b57210a2d8ffca909fd6ab5c4b69c7496939f4217d9e602",
       "session": "sessions/A-HT-S08/reactive"
+    },
+    {
+      "id": "A-HT-S08-rl",
+      "case_id": "A-HT-S08",
+      "group": "A-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 3536.999,
+      "trace_sha256": "177f357ed338e0c4ede1fc104427918f1555bac9cbb4ac13943825af692a8d7e",
+      "reference_peak_rss_gib": 0.570220947265625,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-HT-S08/rl.yaml",
+      "config_sha256": "0303fa716c45cf964fa2927dbef3f788162a525feae65f8421d8297f21fcd839",
+      "session": "sessions/A-HT-S08/rl"
     },
     {
       "id": "A-HT-S09-mpc",
@@ -1565,6 +1902,48 @@
       "session": "sessions/A-HT-S09/reactive"
     },
     {
+      "id": "A-HT-S09-rl",
+      "case_id": "A-HT-S09",
+      "group": "A-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 3536.999,
+      "trace_sha256": "091d2e157376208eb424c1c1a7fed04cf920e4179b7ee16ab86d1ed4c19e2bc4",
+      "reference_peak_rss_gib": 0.5853538513183594,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-HT-S09/rl.yaml",
+      "config_sha256": "5b970c24d74585a3dbdaaa9075579c00fcbdbd4ad3adb1150bb1083945caf33f",
+      "session": "sessions/A-HT-S09/rl"
+    },
+    {
       "id": "A-HT-S10-mpc",
       "case_id": "A-HT-S10",
       "group": "A-HT",
@@ -1731,6 +2110,48 @@
       "config": "configs/A-HT-S10/reactive.yaml",
       "config_sha256": "e77fe104cff6e29efebdab9771a55de680af5bf22a645b2cc1c2d4494e1ef236",
       "session": "sessions/A-HT-S10/reactive"
+    },
+    {
+      "id": "A-HT-S10-rl",
+      "case_id": "A-HT-S10",
+      "group": "A-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 86400,
+      "trace_sha256": "b0a996827008640184dd53273b6626e66a79d1df045dabe180a4d9ec97103452",
+      "reference_peak_rss_gib": 1.1020088195800781,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-HT-S10/rl.yaml",
+      "config_sha256": "034a15a86acbda41dd17600ec194e2a98eb1cba18e5425be4ec61ac138d5ef14",
+      "session": "sessions/A-HT-S10/rl"
     },
     {
       "id": "A-HT-L01-mpc",
@@ -1901,6 +2322,48 @@
       "session": "sessions/A-HT-L01/reactive"
     },
     {
+      "id": "A-HT-L01-rl",
+      "case_id": "A-HT-L01",
+      "group": "A-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 128,
+        "gpu_budget": 152,
+        "initial_workers": {
+          "aggregate": 16
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 19
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 19
+        },
+        "feasible_fleet_count": 19
+      },
+      "duration_s": 86400,
+      "trace_sha256": "81fce5eec6b4e78fe22ab43a9045528945afc0168681f5ef9ffffb2b1b2a7950",
+      "reference_peak_rss_gib": 7.4928436279296875,
+      "memory_gib": 17,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-HT-L01/rl.yaml",
+      "config_sha256": "010997fa7ecfba5ecc3cf722f4ad06ebbc6a6e258d787cd2a4c180d5b20d1ce8",
+      "session": "sessions/A-HT-L01/rl"
+    },
+    {
       "id": "A-HT-L02-mpc",
       "case_id": "A-HT-L02",
       "group": "A-HT",
@@ -2067,6 +2530,48 @@
       "config": "configs/A-HT-L02/reactive.yaml",
       "config_sha256": "82eb9e1041140596fe3b5b61ac99c36e5c59cb2194ca4b59e5f30be4aac799d2",
       "session": "sessions/A-HT-L02/reactive"
+    },
+    {
+      "id": "A-HT-L02-rl",
+      "case_id": "A-HT-L02",
+      "group": "A-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 128,
+        "gpu_budget": 152,
+        "initial_workers": {
+          "aggregate": 16
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 19
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 19
+        },
+        "feasible_fleet_count": 19
+      },
+      "duration_s": 86400,
+      "trace_sha256": "61591e4138f2415135e9b18e29c09ee464789fea3b32dd133420d83e97950105",
+      "reference_peak_rss_gib": 8.648258209228516,
+      "memory_gib": 20,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-HT-L02/rl.yaml",
+      "config_sha256": "4b1748e45fe1432cbec7946436f8d9b6fc5d2b80fd18a2c57a3e1be09df81def",
+      "session": "sessions/A-HT-L02/rl"
     },
     {
       "id": "A-HT-L03-mpc",
@@ -2237,6 +2742,48 @@
       "session": "sessions/A-HT-L03/reactive"
     },
     {
+      "id": "A-HT-L03-rl",
+      "case_id": "A-HT-L03",
+      "group": "A-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 128,
+        "gpu_budget": 152,
+        "initial_workers": {
+          "aggregate": 16
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 19
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 19
+        },
+        "feasible_fleet_count": 19
+      },
+      "duration_s": 7191.734,
+      "trace_sha256": "773e83ffd94670b89d0ffe2266b2a64d6c3eee0d6462cadc6971edc161257ecc",
+      "reference_peak_rss_gib": 1.8360939025878906,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-HT-L03/rl.yaml",
+      "config_sha256": "a0d2b393f3319f7ebd2ef591e2519f72c4f11a3da4788af4a11808335a1c54f3",
+      "session": "sessions/A-HT-L03/rl"
+    },
+    {
       "id": "A-HT-L04-mpc",
       "case_id": "A-HT-L04",
       "group": "A-HT",
@@ -2403,6 +2950,48 @@
       "config": "configs/A-HT-L04/reactive.yaml",
       "config_sha256": "0ff57aba4b14cf30db8e497f8473d9055c31dba92b0849c836c4f3b8badf8c23",
       "session": "sessions/A-HT-L04/reactive"
+    },
+    {
+      "id": "A-HT-L04-rl",
+      "case_id": "A-HT-L04",
+      "group": "A-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 128,
+        "gpu_budget": 152,
+        "initial_workers": {
+          "aggregate": 16
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 19
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 19
+        },
+        "feasible_fleet_count": 19
+      },
+      "duration_s": 1022.025,
+      "trace_sha256": "10b78af128e183a38687acb42778d691e48992829dff08b08a6690b85f5c820e",
+      "reference_peak_rss_gib": 0.6922073364257812,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-HT-L04/rl.yaml",
+      "config_sha256": "1b6b495ac4576c8cbfdc916de7e3f69481df9187397bca5114f14cb6b3799281",
+      "session": "sessions/A-HT-L04/rl"
     },
     {
       "id": "A-HT-L05-mpc",
@@ -2573,6 +3162,48 @@
       "session": "sessions/A-HT-L05/reactive"
     },
     {
+      "id": "A-HT-L05-rl",
+      "case_id": "A-HT-L05",
+      "group": "A-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 128,
+        "gpu_budget": 152,
+        "initial_workers": {
+          "aggregate": 16
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 19
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 19
+        },
+        "feasible_fleet_count": 19
+      },
+      "duration_s": 86400,
+      "trace_sha256": "9dbc45bb56b1445ea096d8b9b6e726914be2f98ac83eabae050c58420245fcc0",
+      "reference_peak_rss_gib": 7.533073425292969,
+      "memory_gib": 18,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-HT-L05/rl.yaml",
+      "config_sha256": "cf33bc538f87825ba3202f912cb9c9ca65fda98797e784ca9af112e608c51701",
+      "session": "sessions/A-HT-L05/rl"
+    },
+    {
       "id": "A-LC-S01-mpc",
       "case_id": "A-LC-S01",
       "group": "A-LC",
@@ -2739,6 +3370,48 @@
       "config": "configs/A-LC-S01/reactive.yaml",
       "config_sha256": "0f7aa513409d7e7726f7423bf45818e3c7b27cd61597998700568454fe1b9174",
       "session": "sessions/A-LC-S01/reactive"
+    },
+    {
+      "id": "A-LC-S01-rl",
+      "case_id": "A-LC-S01",
+      "group": "A-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 86400,
+      "trace_sha256": "3df4c25585ec7349a65e3486e140a9419d11a0f2e862f1ad990058e2e683ea41",
+      "reference_peak_rss_gib": 0.8202667236328125,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-LC-S01/rl.yaml",
+      "config_sha256": "0a30eabacc73b27b9af5c2ed79692c20b8db45fce07447d3749e0ab30b206135",
+      "session": "sessions/A-LC-S01/rl"
     },
     {
       "id": "A-LC-S02-mpc",
@@ -2909,6 +3582,48 @@
       "session": "sessions/A-LC-S02/reactive"
     },
     {
+      "id": "A-LC-S02-rl",
+      "case_id": "A-LC-S02",
+      "group": "A-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 86400,
+      "trace_sha256": "c462b1cd105fb1675e2eb68cb7c7fa382ce368e5f4dea67c0742eaf808cb069c",
+      "reference_peak_rss_gib": 1.7069511413574219,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-LC-S02/rl.yaml",
+      "config_sha256": "7c9d8480c02aad186dc506d9d2795cb5bbc9e1350f16008dbd1a24f8832143c2",
+      "session": "sessions/A-LC-S02/rl"
+    },
+    {
       "id": "A-LC-S03-mpc",
       "case_id": "A-LC-S03",
       "group": "A-LC",
@@ -3075,6 +3790,48 @@
       "config": "configs/A-LC-S03/reactive.yaml",
       "config_sha256": "6641c08b6186be1351a9d2afbb8c6a0e628b89eec22146a7d428cf85304535a9",
       "session": "sessions/A-LC-S03/reactive"
+    },
+    {
+      "id": "A-LC-S03-rl",
+      "case_id": "A-LC-S03",
+      "group": "A-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 86400,
+      "trace_sha256": "6292252d3de1597ddc7e0dc6fce627b4d0731ba19ce2223851b8dfe063bd46c0",
+      "reference_peak_rss_gib": 2.4682540893554688,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-LC-S03/rl.yaml",
+      "config_sha256": "7bcb04513e64bc8aec20aea6904f567c52002cadcf31aab0fa70834f4c0e63ab",
+      "session": "sessions/A-LC-S03/rl"
     },
     {
       "id": "A-LC-S04-mpc",
@@ -3245,6 +4002,48 @@
       "session": "sessions/A-LC-S04/reactive"
     },
     {
+      "id": "A-LC-S04-rl",
+      "case_id": "A-LC-S04",
+      "group": "A-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 604800,
+      "trace_sha256": "373291151e7b6ab46e18f96653b8881675aea0865f7a51166e9d423acac143ea",
+      "reference_peak_rss_gib": 6.069835662841797,
+      "memory_gib": 15,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-LC-S04/rl.yaml",
+      "config_sha256": "b6343c05ac6fc011450c91222d7ef6351bda5c4363f4e917c121ff88057c5ab2",
+      "session": "sessions/A-LC-S04/rl"
+    },
+    {
       "id": "A-LC-S05-mpc",
       "case_id": "A-LC-S05",
       "group": "A-LC",
@@ -3411,6 +4210,48 @@
       "config": "configs/A-LC-S05/reactive.yaml",
       "config_sha256": "eee38d71ac397cf1adcf9c7351df3f0cc83b4b8e91050a7edb8f54b845e57ade",
       "session": "sessions/A-LC-S05/reactive"
+    },
+    {
+      "id": "A-LC-S05-rl",
+      "case_id": "A-LC-S05",
+      "group": "A-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 7199.464,
+      "trace_sha256": "151a3fd67b51318f56cc974c567fa009291e0608bc657863251e8b38d1516934",
+      "reference_peak_rss_gib": 0.5778121948242188,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-LC-S05/rl.yaml",
+      "config_sha256": "326d3b13c164fee1962539e9b08d5bb9845edb6311de3642c5f470660c2f5f6e",
+      "session": "sessions/A-LC-S05/rl"
     },
     {
       "id": "A-LC-S06-mpc",
@@ -3581,6 +4422,48 @@
       "session": "sessions/A-LC-S06/reactive"
     },
     {
+      "id": "A-LC-S06-rl",
+      "case_id": "A-LC-S06",
+      "group": "A-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 7198.879,
+      "trace_sha256": "8b5eb5257119218cf9f005741221f2632a9f10cb9a8d7680c839e66652c6beb9",
+      "reference_peak_rss_gib": 0.5649948120117188,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-LC-S06/rl.yaml",
+      "config_sha256": "8282ffeb40771d7f0c1e58bdb43859ec0629c30e842a1ce1c0acc31c7c434d24",
+      "session": "sessions/A-LC-S06/rl"
+    },
+    {
       "id": "A-LC-S07-mpc",
       "case_id": "A-LC-S07",
       "group": "A-LC",
@@ -3747,6 +4630,48 @@
       "config": "configs/A-LC-S07/reactive.yaml",
       "config_sha256": "3f7d061967fdeaec2e43ed827943ffeb65bde6a8d956221da00729109e2ea7b6",
       "session": "sessions/A-LC-S07/reactive"
+    },
+    {
+      "id": "A-LC-S07-rl",
+      "case_id": "A-LC-S07",
+      "group": "A-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 7191.734,
+      "trace_sha256": "6a8f1bd5bedd54ce299f545d2e5b52e2a68d5802c4dbca5de1ad875ea858e49f",
+      "reference_peak_rss_gib": 0.49575042724609375,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-LC-S07/rl.yaml",
+      "config_sha256": "cd58acd3fdfb7c70b35ccca01781c51908bfd4304fa7833363ff1d62dc97ef0d",
+      "session": "sessions/A-LC-S07/rl"
     },
     {
       "id": "A-LC-S08-mpc",
@@ -3917,6 +4842,48 @@
       "session": "sessions/A-LC-S08/reactive"
     },
     {
+      "id": "A-LC-S08-rl",
+      "case_id": "A-LC-S08",
+      "group": "A-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 3536.999,
+      "trace_sha256": "e77df981f6ec75896937e746c555b4d4f9567d8a6a28bc6ae430a5044b67b592",
+      "reference_peak_rss_gib": 0.55914306640625,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-LC-S08/rl.yaml",
+      "config_sha256": "e0fc3e77a354828a2d50a729bfb1305137437e1973271ae6054a9c09d61c2d4b",
+      "session": "sessions/A-LC-S08/rl"
+    },
+    {
       "id": "A-LC-S09-mpc",
       "case_id": "A-LC-S09",
       "group": "A-LC",
@@ -4083,6 +5050,48 @@
       "config": "configs/A-LC-S09/reactive.yaml",
       "config_sha256": "15cf57e5ea21f0157dff4b2baddf6fcd04168668732370551dcfbd105ef5b854",
       "session": "sessions/A-LC-S09/reactive"
+    },
+    {
+      "id": "A-LC-S09-rl",
+      "case_id": "A-LC-S09",
+      "group": "A-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 3536.999,
+      "trace_sha256": "c7297eefc0cdabe1f7f5ae712f4397b3739718ab876d51ab20d0ca3b2552518d",
+      "reference_peak_rss_gib": 0.5356864929199219,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-LC-S09/rl.yaml",
+      "config_sha256": "13cbff2995524ed002f8de5916d8313a8a8aa11c88b8cf9da8706acecb69e9a1",
+      "session": "sessions/A-LC-S09/rl"
     },
     {
       "id": "A-LC-S10-mpc",
@@ -4253,6 +5262,48 @@
       "session": "sessions/A-LC-S10/reactive"
     },
     {
+      "id": "A-LC-S10-rl",
+      "case_id": "A-LC-S10",
+      "group": "A-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "aggregate": 2
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 5
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 5
+      },
+      "duration_s": 86400,
+      "trace_sha256": "40ee3030566bca1eba93430e4aad1e0bcd1e0a328f648b5d3f34a40c487f5bed",
+      "reference_peak_rss_gib": 1.5653877258300781,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-LC-S10/rl.yaml",
+      "config_sha256": "46023f94a5f85947b74537008b64c92e1a16579032f6524125f8251f33e5a954",
+      "session": "sessions/A-LC-S10/rl"
+    },
+    {
       "id": "A-LC-L01-mpc",
       "case_id": "A-LC-L01",
       "group": "A-LC",
@@ -4419,6 +5470,48 @@
       "config": "configs/A-LC-L01/reactive.yaml",
       "config_sha256": "5c865ce530bb4ba72751aba71c3f55ec3e81c9f0c22139425b1f8cf1cf23bdda",
       "session": "sessions/A-LC-L01/reactive"
+    },
+    {
+      "id": "A-LC-L01-rl",
+      "case_id": "A-LC-L01",
+      "group": "A-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 128,
+        "gpu_budget": 152,
+        "initial_workers": {
+          "aggregate": 16
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 19
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 19
+        },
+        "feasible_fleet_count": 19
+      },
+      "duration_s": 86400,
+      "trace_sha256": "ce335b5cba510fa251d63b4da48245a50d24f3867cfa858330b8e63c781787cf",
+      "reference_peak_rss_gib": 3.227649688720703,
+      "memory_gib": 9,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-LC-L01/rl.yaml",
+      "config_sha256": "f3668d541fbf017d3d76eb5462075563a0a452824afadf3391251d6af509e427",
+      "session": "sessions/A-LC-L01/rl"
     },
     {
       "id": "A-LC-L02-mpc",
@@ -4589,6 +5682,48 @@
       "session": "sessions/A-LC-L02/reactive"
     },
     {
+      "id": "A-LC-L02-rl",
+      "case_id": "A-LC-L02",
+      "group": "A-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 128,
+        "gpu_budget": 152,
+        "initial_workers": {
+          "aggregate": 16
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 19
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 19
+        },
+        "feasible_fleet_count": 19
+      },
+      "duration_s": 86400,
+      "trace_sha256": "17dbff48fd922e47fc72d3fce15b53b82884527cec5d52fbc6d065285b922340",
+      "reference_peak_rss_gib": 9.759262084960938,
+      "memory_gib": 22,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-LC-L02/rl.yaml",
+      "config_sha256": "7e303b2ac1bbbd0ae031c66aa968aedfee9ef3ee77e4a2d01eee271a26fd2542",
+      "session": "sessions/A-LC-L02/rl"
+    },
+    {
       "id": "A-LC-L03-mpc",
       "case_id": "A-LC-L03",
       "group": "A-LC",
@@ -4755,6 +5890,48 @@
       "config": "configs/A-LC-L03/reactive.yaml",
       "config_sha256": "4191f6d3eb5ece5530266dd36feac7f8dbfea23c369bd972d3a9048b0f0e2060",
       "session": "sessions/A-LC-L03/reactive"
+    },
+    {
+      "id": "A-LC-L03-rl",
+      "case_id": "A-LC-L03",
+      "group": "A-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 128,
+        "gpu_budget": 152,
+        "initial_workers": {
+          "aggregate": 16
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 19
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 19
+        },
+        "feasible_fleet_count": 19
+      },
+      "duration_s": 7191.734,
+      "trace_sha256": "2b00e352dac7b648dbc2c3388c2c4d36b5c0ad74cf5dbde2a324e45a912bda23",
+      "reference_peak_rss_gib": 0.7683525085449219,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-LC-L03/rl.yaml",
+      "config_sha256": "6f555e690592573083655422a4e91bcbc0bb2d4947a49173d47eee44dd21aa1e",
+      "session": "sessions/A-LC-L03/rl"
     },
     {
       "id": "A-LC-L04-mpc",
@@ -4925,6 +6102,48 @@
       "session": "sessions/A-LC-L04/reactive"
     },
     {
+      "id": "A-LC-L04-rl",
+      "case_id": "A-LC-L04",
+      "group": "A-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 128,
+        "gpu_budget": 152,
+        "initial_workers": {
+          "aggregate": 16
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 19
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 19
+        },
+        "feasible_fleet_count": 19
+      },
+      "duration_s": 1022.025,
+      "trace_sha256": "1a7220bc34c34658866d2b471204cbb10553ec9f8d0d83b13e76a9f593dd4e38",
+      "reference_peak_rss_gib": 0.7722244262695312,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-LC-L04/rl.yaml",
+      "config_sha256": "c0ed91817fb179f0c1cea3930434ed8c27014fcf2dde039177bfd8a588072f19",
+      "session": "sessions/A-LC-L04/rl"
+    },
+    {
       "id": "A-LC-L05-mpc",
       "case_id": "A-LC-L05",
       "group": "A-LC",
@@ -5091,6 +6310,48 @@
       "config": "configs/A-LC-L05/reactive.yaml",
       "config_sha256": "b1a62ce11a9b390baee86ef2ab1c64ef3ffb827aa91fe68a29a888dc213664a2",
       "session": "sessions/A-LC-L05/reactive"
+    },
+    {
+      "id": "A-LC-L05-rl",
+      "case_id": "A-LC-L05",
+      "group": "A-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 128,
+        "gpu_budget": 152,
+        "initial_workers": {
+          "aggregate": 16
+        },
+        "gpus_per_worker": {
+          "aggregate": 8
+        },
+        "min_workers": {
+          "aggregate": 1
+        },
+        "max_workers": {
+          "aggregate": 19
+        },
+        "worker_limits": {
+          "min_total": 1,
+          "max_total": 19
+        },
+        "feasible_fleet_count": 19
+      },
+      "duration_s": 86400,
+      "trace_sha256": "e15c534a86dc3bb709b7363c081cf3b49bdc88ff66de14d8f83dd874e2ef9465",
+      "reference_peak_rss_gib": 5.72216796875,
+      "memory_gib": 14,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/A-LC-L05/rl.yaml",
+      "config_sha256": "56c4ec13526b1ac2737f59c72679c87dc573576f777aa048d4b32dbe36ab70b3",
+      "session": "sessions/A-LC-L05/rl"
     },
     {
       "id": "D-HT-S01-mpc",
@@ -5277,6 +6538,52 @@
       "session": "sessions/D-HT-S01/reactive"
     },
     {
+      "id": "D-HT-S01-rl",
+      "case_id": "D-HT-S01",
+      "group": "D-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 8,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 4,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 10
+      },
+      "duration_s": 86400,
+      "trace_sha256": "e1b80aada7c32c340e9578146ec6e0e21dca2a733ae59b868d8169d39b96a7c4",
+      "reference_peak_rss_gib": 4.7679443359375,
+      "memory_gib": 12,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-HT-S01/rl.yaml",
+      "config_sha256": "b6279e9c021d7f2240f7e969f66c837d594db271a37c0f332cae883795e81157",
+      "session": "sessions/D-HT-S01/rl"
+    },
+    {
       "id": "D-HT-S02-mpc",
       "case_id": "D-HT-S02",
       "group": "D-HT",
@@ -5459,6 +6766,52 @@
       "config": "configs/D-HT-S02/reactive.yaml",
       "config_sha256": "2983b0da96f92a9a4e45fe040c970cf2d049f99e4b81145b732467fe6a41d85a",
       "session": "sessions/D-HT-S02/reactive"
+    },
+    {
+      "id": "D-HT-S02-rl",
+      "case_id": "D-HT-S02",
+      "group": "D-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 8,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 4,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 10
+      },
+      "duration_s": 86400,
+      "trace_sha256": "c7b88f751b8a1140c5dec70aee9bb52ea9e574dcb9bbe18be1c3764db3a367a1",
+      "reference_peak_rss_gib": 5.077182769775391,
+      "memory_gib": 13,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-HT-S02/rl.yaml",
+      "config_sha256": "6d83c3cd0f8e2abc65ec84aaea56a7f15c01bf62daf7d1e9a1684832ab8cdbae",
+      "session": "sessions/D-HT-S02/rl"
     },
     {
       "id": "D-HT-S03-mpc",
@@ -5645,6 +6998,52 @@
       "session": "sessions/D-HT-S03/reactive"
     },
     {
+      "id": "D-HT-S03-rl",
+      "case_id": "D-HT-S03",
+      "group": "D-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 8,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 4,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 10
+      },
+      "duration_s": 86400,
+      "trace_sha256": "e022eedf62976b018b6104de8e805eea5487a9cce87fe2d4961356655a8b3b19",
+      "reference_peak_rss_gib": 16.00464630126953,
+      "memory_gib": 35,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-HT-S03/rl.yaml",
+      "config_sha256": "2944c2036703f8524d91e1e44dc3c18d2ea644ff5946e72b17eb6c68d5ffc955",
+      "session": "sessions/D-HT-S03/rl"
+    },
+    {
       "id": "D-HT-S04-mpc",
       "case_id": "D-HT-S04",
       "group": "D-HT",
@@ -5827,6 +7226,52 @@
       "config": "configs/D-HT-S04/reactive.yaml",
       "config_sha256": "184c94da053b6dd3d84199b0ed8df1bbef6c58fb62558d67571cd5b459b638ec",
       "session": "sessions/D-HT-S04/reactive"
+    },
+    {
+      "id": "D-HT-S04-rl",
+      "case_id": "D-HT-S04",
+      "group": "D-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 8,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 4,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 10
+      },
+      "duration_s": 604800,
+      "trace_sha256": "becd7f5e4e5ac87bb8f49031140b7cb66c1e600feed28d824dcf4261f5776828",
+      "reference_peak_rss_gib": 79.18990325927734,
+      "memory_gib": 161,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-HT-S04/rl.yaml",
+      "config_sha256": "c112bea61df44c251c67c6dd777ca8aff955ad6e884b736298fba6a4bae4e4f6",
+      "session": "sessions/D-HT-S04/rl"
     },
     {
       "id": "D-HT-S05-mpc",
@@ -6013,6 +7458,52 @@
       "session": "sessions/D-HT-S05/reactive"
     },
     {
+      "id": "D-HT-S05-rl",
+      "case_id": "D-HT-S05",
+      "group": "D-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 8,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 4,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 10
+      },
+      "duration_s": 7199.464,
+      "trace_sha256": "fcfa75758552c35b941b6a1487d1563e88c2b98989adfe4c0b5be2fcd8aaba80",
+      "reference_peak_rss_gib": 3.304901123046875,
+      "memory_gib": 9,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-HT-S05/rl.yaml",
+      "config_sha256": "83fd5dee07d713876650879df704550b6bb691e038df7b37d0437535049e26f3",
+      "session": "sessions/D-HT-S05/rl"
+    },
+    {
       "id": "D-HT-S06-mpc",
       "case_id": "D-HT-S06",
       "group": "D-HT",
@@ -6195,6 +7686,52 @@
       "config": "configs/D-HT-S06/reactive.yaml",
       "config_sha256": "dc390cb5bf04039043b2a7d887be03d5eb1f063dea5f2abd03e6fe617b7d7ca6",
       "session": "sessions/D-HT-S06/reactive"
+    },
+    {
+      "id": "D-HT-S06-rl",
+      "case_id": "D-HT-S06",
+      "group": "D-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 8,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 4,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 10
+      },
+      "duration_s": 7198.879,
+      "trace_sha256": "7c7338ad43edb3b02cbf6f481619d2dda9e132616dc75ca739bfb078017a5b85",
+      "reference_peak_rss_gib": 1.3512077331542969,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-HT-S06/rl.yaml",
+      "config_sha256": "c05bb3b770c18a965a5155d5caa24a6b9c26b4a1a954e465c4e8bd3de1ca3e18",
+      "session": "sessions/D-HT-S06/rl"
     },
     {
       "id": "D-HT-S07-mpc",
@@ -6381,6 +7918,52 @@
       "session": "sessions/D-HT-S07/reactive"
     },
     {
+      "id": "D-HT-S07-rl",
+      "case_id": "D-HT-S07",
+      "group": "D-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 8,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 4,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 10
+      },
+      "duration_s": 7191.734,
+      "trace_sha256": "b8e7c6b16aae6ce088321d1773ae16ddde9d7e325dbde7aeeed55a0222abd042",
+      "reference_peak_rss_gib": 2.0825881958007812,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-HT-S07/rl.yaml",
+      "config_sha256": "5bf3108913f19109351d0cd718cbdf704bd4d2d0b825ff07afc2ab7da887f92c",
+      "session": "sessions/D-HT-S07/rl"
+    },
+    {
       "id": "D-HT-S08-mpc",
       "case_id": "D-HT-S08",
       "group": "D-HT",
@@ -6563,6 +8146,52 @@
       "config": "configs/D-HT-S08/reactive.yaml",
       "config_sha256": "e5a8309757171ebb0672449eaf087f44e92683000c0eb60102f0e7d365b08785",
       "session": "sessions/D-HT-S08/reactive"
+    },
+    {
+      "id": "D-HT-S08-rl",
+      "case_id": "D-HT-S08",
+      "group": "D-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 8,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 4,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 10
+      },
+      "duration_s": 3536.999,
+      "trace_sha256": "77685eb8ddf3997b4acd72dab08e164b3212b023852fd708879dd9f5cc88559e",
+      "reference_peak_rss_gib": 1.8360939025878906,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-HT-S08/rl.yaml",
+      "config_sha256": "424dbc98bfd339efd3fdf0fe4869e1bb264cff32cb9e0f48ee57ee5bb3ab8d92",
+      "session": "sessions/D-HT-S08/rl"
     },
     {
       "id": "D-HT-S09-mpc",
@@ -6749,6 +8378,52 @@
       "session": "sessions/D-HT-S09/reactive"
     },
     {
+      "id": "D-HT-S09-rl",
+      "case_id": "D-HT-S09",
+      "group": "D-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 8,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 4,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 10
+      },
+      "duration_s": 3536.999,
+      "trace_sha256": "f4d62e4b77ea9794a4b2ce2bfeb8de4b46953427b4c4130029b002cc7b494972",
+      "reference_peak_rss_gib": 1.448333740234375,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-HT-S09/rl.yaml",
+      "config_sha256": "206df22fbef14fd23827981630b05c2005c3c8211e012f904ab421f0e644aacb",
+      "session": "sessions/D-HT-S09/rl"
+    },
+    {
       "id": "D-HT-S10-mpc",
       "case_id": "D-HT-S10",
       "group": "D-HT",
@@ -6931,6 +8606,52 @@
       "config": "configs/D-HT-S10/reactive.yaml",
       "config_sha256": "2e6d2b5daa4826a5e04c6e975fe99dab680c32624471d71526960f7684078082",
       "session": "sessions/D-HT-S10/reactive"
+    },
+    {
+      "id": "D-HT-S10-rl",
+      "case_id": "D-HT-S10",
+      "group": "D-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 16,
+        "gpu_budget": 40,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 8,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 4,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 5
+        },
+        "feasible_fleet_count": 10
+      },
+      "duration_s": 86400,
+      "trace_sha256": "cf18e645f3e812f59c76d7c8dfabc4a51aadc9acb14680ce34a5d8e44c96b27f",
+      "reference_peak_rss_gib": 2.322887420654297,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-HT-S10/rl.yaml",
+      "config_sha256": "9390c249846445d7abe5167e222e3f7fb2643537fa373564a10a24c0a1c66eef",
+      "session": "sessions/D-HT-S10/rl"
     },
     {
       "id": "D-HT-L01-mpc",
@@ -7117,6 +8838,52 @@
       "session": "sessions/D-HT-L01/reactive"
     },
     {
+      "id": "D-HT-L01-rl",
+      "case_id": "D-HT-L01",
+      "group": "D-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 128,
+        "gpu_budget": 152,
+        "initial_workers": {
+          "prefill": 12,
+          "decode": 4
+        },
+        "gpus_per_worker": {
+          "prefill": 8,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 18,
+          "decode": 18
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 19
+        },
+        "feasible_fleet_count": 171
+      },
+      "duration_s": 86400,
+      "trace_sha256": "099a1a177a20eab3cc07fccff17871fdd9900b3aef83de2e651151fb78d759b1",
+      "reference_peak_rss_gib": 35.60665512084961,
+      "memory_gib": 74,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-HT-L01/rl.yaml",
+      "config_sha256": "b88c1686739d456e157aed901258514ade1c4c16299dc0342076c2a110ff5c8a",
+      "session": "sessions/D-HT-L01/rl"
+    },
+    {
       "id": "D-HT-L02-mpc",
       "case_id": "D-HT-L02",
       "group": "D-HT",
@@ -7299,6 +9066,52 @@
       "config": "configs/D-HT-L02/reactive.yaml",
       "config_sha256": "56f9ce570fd91a293e830b0ee48420d52ebc443f40fb7b7f201b247770c2d6c6",
       "session": "sessions/D-HT-L02/reactive"
+    },
+    {
+      "id": "D-HT-L02-rl",
+      "case_id": "D-HT-L02",
+      "group": "D-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 128,
+        "gpu_budget": 152,
+        "initial_workers": {
+          "prefill": 12,
+          "decode": 4
+        },
+        "gpus_per_worker": {
+          "prefill": 8,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 18,
+          "decode": 18
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 19
+        },
+        "feasible_fleet_count": 171
+      },
+      "duration_s": 86400,
+      "trace_sha256": "cb4b678349acb1a62cb809008ab13657590e6832aaee9d87bd349689f6eecfa3",
+      "reference_peak_rss_gib": 47.709564208984375,
+      "memory_gib": 98,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-HT-L02/rl.yaml",
+      "config_sha256": "49e0f13c3e861897b7e0f4b060f25cf191b64d5e8c0c9dfd31ecf85c7014f040",
+      "session": "sessions/D-HT-L02/rl"
     },
     {
       "id": "D-HT-L03-mpc",
@@ -7485,6 +9298,52 @@
       "session": "sessions/D-HT-L03/reactive"
     },
     {
+      "id": "D-HT-L03-rl",
+      "case_id": "D-HT-L03",
+      "group": "D-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 128,
+        "gpu_budget": 152,
+        "initial_workers": {
+          "prefill": 8,
+          "decode": 8
+        },
+        "gpus_per_worker": {
+          "prefill": 8,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 18,
+          "decode": 18
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 19
+        },
+        "feasible_fleet_count": 171
+      },
+      "duration_s": 7191.734,
+      "trace_sha256": "b876a6da842ea519e8135efd0b4f5aa7f424741aedf0b492da7f02c62e25326c",
+      "reference_peak_rss_gib": 5.980319976806641,
+      "memory_gib": 14,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-HT-L03/rl.yaml",
+      "config_sha256": "f383c82f3ee44002c43043bf4edf3aa0d7ddcb3ea0bb6ab6cf0649eb8ed7fa6e",
+      "session": "sessions/D-HT-L03/rl"
+    },
+    {
       "id": "D-HT-L04-mpc",
       "case_id": "D-HT-L04",
       "group": "D-HT",
@@ -7667,6 +9526,52 @@
       "config": "configs/D-HT-L04/reactive.yaml",
       "config_sha256": "be2243ff3d33b2f85fe3a8a45c930881e5a9ca361cd723f640188926777e41ff",
       "session": "sessions/D-HT-L04/reactive"
+    },
+    {
+      "id": "D-HT-L04-rl",
+      "case_id": "D-HT-L04",
+      "group": "D-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 128,
+        "gpu_budget": 152,
+        "initial_workers": {
+          "prefill": 12,
+          "decode": 4
+        },
+        "gpus_per_worker": {
+          "prefill": 8,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 18,
+          "decode": 18
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 19
+        },
+        "feasible_fleet_count": 171
+      },
+      "duration_s": 1022.025,
+      "trace_sha256": "802eb1e817de21b7fd371ec67cf6540a421769a6eac626cea6988b90c4c1779b",
+      "reference_peak_rss_gib": 2.6774253845214844,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-HT-L04/rl.yaml",
+      "config_sha256": "37fc228ee798c89198e1a9c5103ec35f842d8102be37295938e707fa982ce376",
+      "session": "sessions/D-HT-L04/rl"
     },
     {
       "id": "D-HT-L05-mpc",
@@ -7853,6 +9758,52 @@
       "session": "sessions/D-HT-L05/reactive"
     },
     {
+      "id": "D-HT-L05-rl",
+      "case_id": "D-HT-L05",
+      "group": "D-HT",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 128,
+        "gpu_budget": 152,
+        "initial_workers": {
+          "prefill": 12,
+          "decode": 4
+        },
+        "gpus_per_worker": {
+          "prefill": 8,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 18,
+          "decode": 18
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 19
+        },
+        "feasible_fleet_count": 171
+      },
+      "duration_s": 86400,
+      "trace_sha256": "aa538d75683f92b1c6d202256478aa9fff4de4e6861f44484e085e36270e843c",
+      "reference_peak_rss_gib": 13.80929183959961,
+      "memory_gib": 30,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-HT-L05/rl.yaml",
+      "config_sha256": "e6c1a2e0f1a6f80afbe02631372d7fa6b668f68018551f0d49f77aeb5b6a3e70",
+      "session": "sessions/D-HT-L05/rl"
+    },
+    {
       "id": "D-LC-S01-mpc",
       "case_id": "D-LC-S01",
       "group": "D-LC",
@@ -8035,6 +9986,52 @@
       "config": "configs/D-LC-S01/reactive.yaml",
       "config_sha256": "c8ada5c9866f293ee480ca44b27e60e672ff27d1019e91857401364f217c15f5",
       "session": "sessions/D-LC-S01/reactive"
+    },
+    {
+      "id": "D-LC-S01-rl",
+      "case_id": "D-LC-S01",
+      "group": "D-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 12,
+        "gpu_budget": 36,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 4,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 7,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 8
+        },
+        "feasible_fleet_count": 16
+      },
+      "duration_s": 86400,
+      "trace_sha256": "44ee82561872b453d735bd9e03e363ea1fb11e846e7a57eba6d89eb76a09b790",
+      "reference_peak_rss_gib": 0.7367210388183594,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-LC-S01/rl.yaml",
+      "config_sha256": "bb0baab2cfe314aad9ece6ff8ab0cc8175183789a12565e983a072f03697c922",
+      "session": "sessions/D-LC-S01/rl"
     },
     {
       "id": "D-LC-S02-mpc",
@@ -8221,6 +10218,52 @@
       "session": "sessions/D-LC-S02/reactive"
     },
     {
+      "id": "D-LC-S02-rl",
+      "case_id": "D-LC-S02",
+      "group": "D-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 12,
+        "gpu_budget": 36,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 4,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 7,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 8
+        },
+        "feasible_fleet_count": 16
+      },
+      "duration_s": 86400,
+      "trace_sha256": "160172bb0b5c2aa45e642ed8fc0bf4e58a4da44307941e51d72547402e944b45",
+      "reference_peak_rss_gib": 1.6758613586425781,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-LC-S02/rl.yaml",
+      "config_sha256": "fcc8438c87ac3f959107182b172afee22d6f81480241deb97988245355202a6e",
+      "session": "sessions/D-LC-S02/rl"
+    },
+    {
       "id": "D-LC-S03-mpc",
       "case_id": "D-LC-S03",
       "group": "D-LC",
@@ -8403,6 +10446,52 @@
       "config": "configs/D-LC-S03/reactive.yaml",
       "config_sha256": "4ea2784af6fbbd2005b3b6a58a3ccc4a99b44c835503659cc26fb37f232846a9",
       "session": "sessions/D-LC-S03/reactive"
+    },
+    {
+      "id": "D-LC-S03-rl",
+      "case_id": "D-LC-S03",
+      "group": "D-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 12,
+        "gpu_budget": 36,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 4,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 7,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 8
+        },
+        "feasible_fleet_count": 16
+      },
+      "duration_s": 86400,
+      "trace_sha256": "68c2b0863bd058e03e0940e653c72d301cc0f9ce806f79484461767058b3063d",
+      "reference_peak_rss_gib": 2.806873321533203,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-LC-S03/rl.yaml",
+      "config_sha256": "549545bf09f4b76bcf9a9f8fd073eec03ed727bbc941fb406285b30be6fe5664",
+      "session": "sessions/D-LC-S03/rl"
     },
     {
       "id": "D-LC-S04-mpc",
@@ -8589,6 +10678,52 @@
       "session": "sessions/D-LC-S04/reactive"
     },
     {
+      "id": "D-LC-S04-rl",
+      "case_id": "D-LC-S04",
+      "group": "D-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 12,
+        "gpu_budget": 36,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 4,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 7,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 8
+        },
+        "feasible_fleet_count": 16
+      },
+      "duration_s": 604800,
+      "trace_sha256": "598ae31903fc043f7e205df74a2f2763b60c220bd1aee1f55be6007bfae00598",
+      "reference_peak_rss_gib": 5.945476531982422,
+      "memory_gib": 14,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-LC-S04/rl.yaml",
+      "config_sha256": "7d8c505cd5b2d75466139bc73e9a58df55303d24f905bdd8c508238e300bc21a",
+      "session": "sessions/D-LC-S04/rl"
+    },
+    {
       "id": "D-LC-S05-mpc",
       "case_id": "D-LC-S05",
       "group": "D-LC",
@@ -8771,6 +10906,52 @@
       "config": "configs/D-LC-S05/reactive.yaml",
       "config_sha256": "d43afc536707fec6ad03e395bdabcf9549404eaab38e605b25fe9589b363ad70",
       "session": "sessions/D-LC-S05/reactive"
+    },
+    {
+      "id": "D-LC-S05-rl",
+      "case_id": "D-LC-S05",
+      "group": "D-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 12,
+        "gpu_budget": 36,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 4,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 7,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 8
+        },
+        "feasible_fleet_count": 16
+      },
+      "duration_s": 7199.464,
+      "trace_sha256": "20a9c0ea60c067ee6a1a485901b99193df67d186307d0646a690fd148e02b4fb",
+      "reference_peak_rss_gib": 0.5281219482421875,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-LC-S05/rl.yaml",
+      "config_sha256": "dd4b52e53fbe1e6789ebafb08410f38d1b1f69ce93732aed5c3fbd71c35737bf",
+      "session": "sessions/D-LC-S05/rl"
     },
     {
       "id": "D-LC-S06-mpc",
@@ -8957,6 +11138,52 @@
       "session": "sessions/D-LC-S06/reactive"
     },
     {
+      "id": "D-LC-S06-rl",
+      "case_id": "D-LC-S06",
+      "group": "D-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 12,
+        "gpu_budget": 36,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 4,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 7,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 8
+        },
+        "feasible_fleet_count": 16
+      },
+      "duration_s": 7198.879,
+      "trace_sha256": "311b710f8d1f9f978109b2657f9eeb18a1c29216bc7754cacbf22d5142dedc72",
+      "reference_peak_rss_gib": 0.5276222229003906,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-LC-S06/rl.yaml",
+      "config_sha256": "244894323c3172c046161ec898e09cbe82e9a82ebc96c4d41d480f6e9e3d038e",
+      "session": "sessions/D-LC-S06/rl"
+    },
+    {
       "id": "D-LC-S07-mpc",
       "case_id": "D-LC-S07",
       "group": "D-LC",
@@ -9139,6 +11366,52 @@
       "config": "configs/D-LC-S07/reactive.yaml",
       "config_sha256": "d7e31dac6e2a51686d4e16b8ebd12edd15281c99bc6874c1567e4a1f013ddae1",
       "session": "sessions/D-LC-S07/reactive"
+    },
+    {
+      "id": "D-LC-S07-rl",
+      "case_id": "D-LC-S07",
+      "group": "D-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 12,
+        "gpu_budget": 36,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 4,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 7,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 8
+        },
+        "feasible_fleet_count": 16
+      },
+      "duration_s": 7191.734,
+      "trace_sha256": "f52f26c0a5bfcaca5a27b74976aa92c9b9083d9f05ab3e393cd239fc067632e5",
+      "reference_peak_rss_gib": 0.4748115539550781,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-LC-S07/rl.yaml",
+      "config_sha256": "89ff0aacb51a94ea17bcdcab3b50a88b13d725a71da6cfcf02d3dd0c96a0894f",
+      "session": "sessions/D-LC-S07/rl"
     },
     {
       "id": "D-LC-S08-mpc",
@@ -9325,6 +11598,52 @@
       "session": "sessions/D-LC-S08/reactive"
     },
     {
+      "id": "D-LC-S08-rl",
+      "case_id": "D-LC-S08",
+      "group": "D-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 12,
+        "gpu_budget": 36,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 4,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 7,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 8
+        },
+        "feasible_fleet_count": 16
+      },
+      "duration_s": 3536.999,
+      "trace_sha256": "e77df981f6ec75896937e746c555b4d4f9567d8a6a28bc6ae430a5044b67b592",
+      "reference_peak_rss_gib": 0.5329666137695312,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-LC-S08/rl.yaml",
+      "config_sha256": "208cff4b7bc77fd95926e5e7c566a4b11591a7594cf97fd811c753e7f422d9f6",
+      "session": "sessions/D-LC-S08/rl"
+    },
+    {
       "id": "D-LC-S09-mpc",
       "case_id": "D-LC-S09",
       "group": "D-LC",
@@ -9507,6 +11826,52 @@
       "config": "configs/D-LC-S09/reactive.yaml",
       "config_sha256": "39a6b9b07a7f5d0c1c46f9e2d3b4bf1e63de897b4323cc9e897947fe5c3a881d",
       "session": "sessions/D-LC-S09/reactive"
+    },
+    {
+      "id": "D-LC-S09-rl",
+      "case_id": "D-LC-S09",
+      "group": "D-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 12,
+        "gpu_budget": 36,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 4,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 7,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 8
+        },
+        "feasible_fleet_count": 16
+      },
+      "duration_s": 3536.999,
+      "trace_sha256": "132304829b2379e4b6668eb3152ad3eb6980b985a9991a1b503b181c7fa48a99",
+      "reference_peak_rss_gib": 0.6277503967285156,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-LC-S09/rl.yaml",
+      "config_sha256": "b5e6c90097878418d39d8fb4dde8f5fbffc53685eaae5b498cf3d599e48ad4a5",
+      "session": "sessions/D-LC-S09/rl"
     },
     {
       "id": "D-LC-S10-mpc",
@@ -9693,6 +12058,52 @@
       "session": "sessions/D-LC-S10/reactive"
     },
     {
+      "id": "D-LC-S10-rl",
+      "case_id": "D-LC-S10",
+      "group": "D-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 12,
+        "gpu_budget": 36,
+        "initial_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "gpus_per_worker": {
+          "prefill": 4,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 7,
+          "decode": 4
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 8
+        },
+        "feasible_fleet_count": 16
+      },
+      "duration_s": 86400,
+      "trace_sha256": "08d8ea489edc9bc84b0c4a3197433a776b757d6aff536643a1c2266d43c9a167",
+      "reference_peak_rss_gib": 0.8554649353027344,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-LC-S10/rl.yaml",
+      "config_sha256": "ce3f8c9bf6ff4b1175ae51221aa69d7f2d4ad75504e7553f816466faf84e68d6",
+      "session": "sessions/D-LC-S10/rl"
+    },
+    {
       "id": "D-LC-L01-mpc",
       "case_id": "D-LC-L01",
       "group": "D-LC",
@@ -9875,6 +12286,52 @@
       "config": "configs/D-LC-L01/reactive.yaml",
       "config_sha256": "335330ed692a90edf3ec4d45a922f884ada5ef5cadec20567b51c80bfde7e34a",
       "session": "sessions/D-LC-L01/reactive"
+    },
+    {
+      "id": "D-LC-L01-rl",
+      "case_id": "D-LC-L01",
+      "group": "D-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 112,
+        "gpu_budget": 136,
+        "initial_workers": {
+          "prefill": 4,
+          "decode": 12
+        },
+        "gpus_per_worker": {
+          "prefill": 4,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 32,
+          "decode": 16
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 33
+        },
+        "feasible_fleet_count": 272
+      },
+      "duration_s": 86400,
+      "trace_sha256": "b4edf3d67b60e66f769c4ab652df238e36e782917769fff5b1201d5e9d519bdb",
+      "reference_peak_rss_gib": 3.4800949096679688,
+      "memory_gib": 9,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-LC-L01/rl.yaml",
+      "config_sha256": "3c1d7a541baeb33f6ab070edba047066bfa66fbaf9718d10c911567f4c6fbe6d",
+      "session": "sessions/D-LC-L01/rl"
     },
     {
       "id": "D-LC-L02-mpc",
@@ -10061,6 +12518,52 @@
       "session": "sessions/D-LC-L02/reactive"
     },
     {
+      "id": "D-LC-L02-rl",
+      "case_id": "D-LC-L02",
+      "group": "D-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 80,
+        "gpu_budget": 104,
+        "initial_workers": {
+          "prefill": 12,
+          "decode": 4
+        },
+        "gpus_per_worker": {
+          "prefill": 4,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 24,
+          "decode": 12
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 25
+        },
+        "feasible_fleet_count": 156
+      },
+      "duration_s": 86400,
+      "trace_sha256": "346cd39ad0f31a9b251815940bb7cc8ebfeb406b41fdba6ba9611ad617120dc2",
+      "reference_peak_rss_gib": 17.53671646118164,
+      "memory_gib": 38,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-LC-L02/rl.yaml",
+      "config_sha256": "92718f81ca18a4c45c27c72959bbd4b03f37e26c836e1e448236e612afcc2dfe",
+      "session": "sessions/D-LC-L02/rl"
+    },
+    {
       "id": "D-LC-L03-mpc",
       "case_id": "D-LC-L03",
       "group": "D-LC",
@@ -10243,6 +12746,52 @@
       "config": "configs/D-LC-L03/reactive.yaml",
       "config_sha256": "6024b91a72fcb53baee8f490363b85bf3057bcd9c051dc3a6341bc446bcc9496",
       "session": "sessions/D-LC-L03/reactive"
+    },
+    {
+      "id": "D-LC-L03-rl",
+      "case_id": "D-LC-L03",
+      "group": "D-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 112,
+        "gpu_budget": 136,
+        "initial_workers": {
+          "prefill": 4,
+          "decode": 12
+        },
+        "gpus_per_worker": {
+          "prefill": 4,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 32,
+          "decode": 16
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 33
+        },
+        "feasible_fleet_count": 272
+      },
+      "duration_s": 7191.734,
+      "trace_sha256": "cd428f84e27a8c102e87776a7e2f62418979cc436d7972d1f0c873683cf071f3",
+      "reference_peak_rss_gib": 0.7420539855957031,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-LC-L03/rl.yaml",
+      "config_sha256": "5060ec635424f91687f669b5d4094a0aba12779b9ff25604cabc10e6d3c85649",
+      "session": "sessions/D-LC-L03/rl"
     },
     {
       "id": "D-LC-L04-mpc",
@@ -10429,6 +12978,52 @@
       "session": "sessions/D-LC-L04/reactive"
     },
     {
+      "id": "D-LC-L04-rl",
+      "case_id": "D-LC-L04",
+      "group": "D-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 80,
+        "gpu_budget": 104,
+        "initial_workers": {
+          "prefill": 12,
+          "decode": 4
+        },
+        "gpus_per_worker": {
+          "prefill": 4,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 24,
+          "decode": 12
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 25
+        },
+        "feasible_fleet_count": 156
+      },
+      "duration_s": 1022.025,
+      "trace_sha256": "1a7220bc34c34658866d2b471204cbb10553ec9f8d0d83b13e76a9f593dd4e38",
+      "reference_peak_rss_gib": 0.8058815002441406,
+      "memory_gib": 8,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-LC-L04/rl.yaml",
+      "config_sha256": "f0d5b47468438630983dc1f448c0c9184d30ffa6bca3de721bb892e27d779858",
+      "session": "sessions/D-LC-L04/rl"
+    },
+    {
       "id": "D-LC-L05-mpc",
       "case_id": "D-LC-L05",
       "group": "D-LC",
@@ -10611,6 +13206,52 @@
       "config": "configs/D-LC-L05/reactive.yaml",
       "config_sha256": "32bd9051f6186db3fd05e48c5c6460f645d78c03325893bf8a3099b7f67fd1e1",
       "session": "sessions/D-LC-L05/reactive"
+    },
+    {
+      "id": "D-LC-L05-rl",
+      "case_id": "D-LC-L05",
+      "group": "D-LC",
+      "planner": "rl",
+      "resources": {
+        "schema_version": 2,
+        "gpu_budget_extra_workers": 3,
+        "max_worker_gpus": 8,
+        "headroom_gpus": 24,
+        "baseline_gpus": 80,
+        "gpu_budget": 104,
+        "initial_workers": {
+          "prefill": 12,
+          "decode": 4
+        },
+        "gpus_per_worker": {
+          "prefill": 4,
+          "decode": 8
+        },
+        "min_workers": {
+          "prefill": 1,
+          "decode": 1
+        },
+        "max_workers": {
+          "prefill": 24,
+          "decode": 12
+        },
+        "worker_limits": {
+          "min_total": 2,
+          "max_total": 25
+        },
+        "feasible_fleet_count": 156
+      },
+      "duration_s": 86400,
+      "trace_sha256": "fbffd91aafeea458d3d59e1063e8c8f729bb71658529a0b8d82c2cd6d89aef60",
+      "reference_peak_rss_gib": 3.8046112060546875,
+      "memory_gib": 10,
+      "cores": 1,
+      "exclusive": false,
+      "timeout_s": 259200,
+      "max_calls": 0,
+      "config": "configs/D-LC-L05/rl.yaml",
+      "config_sha256": "fa4197e2db173bd90e8a90127cc36ca6c5cf28d81a6d94dccf53f2c113ba2967",
+      "session": "sessions/D-LC-L05/rl"
     },
     {
       "case_id": "A-HT-S01",

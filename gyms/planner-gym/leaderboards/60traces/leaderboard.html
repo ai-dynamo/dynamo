@@ -703,7 +703,7 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c=>({'&':'&amp;','<
 // report.planner_notes: what a planner is and what to know about its results. A mark by its name, one per
 // planner in the order of the notes; the text once on a page, in its Planners block.
 const plannerNotes = report.planner_notes || {};
-const noteSign = p => { const i = Object.keys(plannerNotes).indexOf(p); return i < 0 ? '' : ['†','‡','§','¶','‖'][i] || `[${i+1}]`; };
+const noteSign = p => { const i = Object.keys(plannerNotes).indexOf(p); return i < 0 ? '' : ['†','‡','§','¶','‖','#'][i] || `[${i+1}]`; };
 const noteMark = p => plannerNotes[p] ? `<sup class="note-mark" title="${esc(plannerNotes[p])}">${noteSign(p)}</sup>` : '';
 const noteText = () => Object.keys(plannerNotes).map(p=>`<span class="planner-note">${noteSign(p)} ${esc(plannerNotes[p])}</span>`).join('');
 const number = (x,d=2) => x == null ? '—' : x.toLocaleString('en-US',{maximumFractionDigits:d,minimumFractionDigits:d});
@@ -1172,9 +1172,9 @@ function latencyPage(){
 }
 
 const allCases = Object.values(report.pages).flatMap(p=>p.cases);
-const traceStyle = {mpc:{color:'#0072B2'},planner:{color:'#009E73'},keda:{color:'#E69F00'},reactive:{color:'#CC79A7'},static:{color:'#5f6b73',dash:[6,4]},knowline31b:{color:'#D55E00'}};
+const traceStyle = {mpc:{color:'#0072B2'},planner:{color:'#009E73'},keda:{color:'#E69F00'},reactive:{color:'#CC79A7'},static:{color:'#5f6b73',dash:[6,4]},knowline31b:{color:'#D55E00'},rl:{color:'#56B4E9'}};
 // A planner without a color of its own is drawn in a spare one, so a new planner still has its pages.
-plannerIds.filter(p=>!traceStyle[p]).forEach((p,i)=>{traceStyle[p]={color:['#56B4E9','#9A6B3F','#8B6FD1'][i%3]};});
+plannerIds.filter(p=>!traceStyle[p]).forEach((p,i)=>{traceStyle[p]={color:['#882255','#9A6B3F','#8B6FD1'][i%3]};});
 const traceState = {caseId:null,hidden:new Set(),log:false,fit:true,mode:'zoom',view:null,hover:null,drag:null,nav:null,frame:0,panels:[],data:null,focus:null};
 const traceTickSteps = [1,2,5,10,15,30,60,120,300,600,900,1800,3600,7200,10800,21600,43200,86400,172800];
 const traceMargin = {left:62,right:12,top:8};

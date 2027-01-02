@@ -206,10 +206,10 @@ def import_campaign(campaign, inputs, knowline_campaign=None):
     expected = {
         c + "-" + p
         for c in cases
-        for p in ("mpc", "planner", "keda", "reactive", "static", "knowline31b")
+        for p in ("mpc", "planner", "keda", "reactive", "static", "knowline31b", "rl")
     }
-    if len(plan["jobs"]) != 360 or {j["id"] for j in plan["jobs"]} != expected:
-        raise ValueError("Expected exactly 360 jobs for the complete 60-trace campaign")
+    if len(plan["jobs"]) != 420 or {j["id"] for j in plan["jobs"]} != expected:
+        raise ValueError("Expected exactly 420 jobs for the complete 60-trace campaign")
     records, static, setups = [], [], {}
     for job in plan["jobs"]:
         case = cases[job["case_id"]]

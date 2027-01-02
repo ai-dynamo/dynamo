@@ -1,35 +1,35 @@
 {
-  "checked_at": "2026-12-11T03:37:45.879Z",
+  "checked_at": "2026-12-30T21:33:50.728Z",
   "checks": [
     {
       "page": "index.html",
       "status": "passed",
-      "sha256": "f7e2d55677226b7ded09006d8959ce4a5e7ab7f2b928b9a63e1235519a618f9c"
+      "sha256": "3bc169994809a06dcc012105b2e7256a328759dad2ae49d54bd6adc7b8c4f967"
     },
     {
       "page": "aggregated.html",
       "status": "passed",
-      "sha256": "eaf27a1fcba1cf1976f493e64e4e7a034d09c5c787642a07b5ade2320fcc09f5"
+      "sha256": "bfba40c7db201a97e13c63d2e2628a7da6f1f7e9b86bf6dcfb51f6978f2ffe01"
     },
     {
       "page": "disaggregated.html",
       "status": "passed",
-      "sha256": "aa85c12e08c96567ac70599a601b3a9e7b1899394974bd9321527cabdc3c8b84"
+      "sha256": "3aa006fcf5a2bd74195ef33a403b6cd72419f3cedad3df511d0a8fbfba2bf6e6"
     },
     {
       "page": "latency.html",
       "status": "passed",
-      "sha256": "88d0828242295bdba2a4be25a6b0ab18f945f80ddaa9ac2316b07d10b38c619e"
+      "sha256": "b8d619547ddde38152a7dd5dc3702d5467958e6633a30775b5582456e95660f9"
     },
     {
       "page": "datasets.html",
       "status": "passed",
-      "sha256": "ccc019b7c2c9b88f6638cf2f68ee396afba160ae8d13cbebd748d872bda3f41a"
+      "sha256": "3627cec374d440d2bcaa65af5f46ff428269b6c827b1c53aef9b34b0e5463291"
     },
     {
       "page": "traces.html",
       "status": "passed",
-      "sha256": "5d4b4ea1af210c9ab42c02c79837ab8f54a645608511766350d94c91f1a5d15c"
+      "sha256": "ab8e6ebbf9b1fdbeb1bf62e43fda1fb482feaaa982314d5e6388f0028b2f0c95"
     }
   ],
   "exceptions": []

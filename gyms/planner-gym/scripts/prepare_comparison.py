@@ -35,6 +35,7 @@ NAMES = {
     "reactive": "Reactive",
     "static": "Static",
     "knowline31b": "KnowLine-31B",
+    "rl": "Dynamo-RL",
 }
 HEADER = (
     "# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\n"
@@ -516,7 +517,7 @@ def main() -> None:
             "Planning only: no simulator or API has been called.",
             "Linux replay uses the configured CPU affinity and memory reservations.",
             "Resource reservations are estimates. The RSS guard fails a run that exceeds its allowance.",
-            "Main ranks use Dynamo-planner, Dynamo-MPC, Dynamo-Agent, Static, KEDA and Reactive on 60 traces.",
+            "Main ranks use Dynamo-planner, Dynamo-MPC, Dynamo-RL, Dynamo-Agent, Static, KEDA and Reactive on 60 traces.",
             "Current validated Static replays supply scores and execution RAM estimates.",
         ],
     }

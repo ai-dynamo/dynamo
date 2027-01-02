@@ -75,7 +75,7 @@ def campaign():
     return jobs, policy
 
 
-def test_selection_covers_all_six_planners_without_paid_jev(campaign):
+def test_selection_covers_all_seven_planners_without_paid_jev(campaign):
     jobs, policy = campaign
     assert Counter(j["planner"] for j in jobs) == {
         "mpc": 60,
@@ -84,12 +84,13 @@ def test_selection_covers_all_six_planners_without_paid_jev(campaign):
         "reactive": 60,
         "static": 60,
         "knowline31b": 60,
+        "rl": 60,
     }
     assert Counter(j["group"] for j in jobs) == {
-        "A-HT": 90,
-        "A-LC": 90,
-        "D-HT": 90,
-        "D-LC": 90,
+        "A-HT": 105,
+        "A-LC": 105,
+        "D-HT": 105,
+        "D-LC": 105,
     }
     assert sum(j["max_calls"] for j in jobs) == 60 * policy["knowline"]["max_calls"]
     batches, blocked = prepare.schedule_batches(jobs, policy["parallel"])
@@ -894,7 +895,7 @@ def test_native_smoke_prepares_every_cpu_planner_on_every_layout(tmp_path, monke
     assert names == sorted(
         f"smoke-{layout}-{planner}"
         for layout in ("A-HT", "A-LC", "D-HT", "D-LC")
-        for planner in ("mpc", "planner", "keda", "reactive", "static")
+        for planner in ("mpc", "planner", "keda", "reactive", "static", "rl")
     )
 
 
@@ -981,7 +982,7 @@ def test_policy_without_a_per_case_file_prepares_the_same_plan_as_before(
     output = prepare_tiny_campaign(tmp_path, monkeypatch, "plain")
     plan = json.loads((output / "plan.json").read_text())
     assert "dynamo_planner_config" not in plan["policy"]
-    assert len(plan["jobs"]) == 24
+    assert len(plan["jobs"]) == 28
     for job in plan["jobs"]:
         assert list(job) == [
             "id",
@@ -1033,7 +1034,7 @@ def test_an_interrupted_plan_write_leaves_no_plan(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "write_text", write_text)
     prepare.main()
     plan = json.loads((tmp_path / "stopped/plan.json").read_text())
-    assert len(plan["jobs"]) == 24
+    assert len(plan["jobs"]) == 28
     assert not (tmp_path / "stopped/plan.json.tmp").exists()
 
 
@@ -1236,7 +1237,7 @@ def test_autoscaler_configs_can_be_left_out_when_the_policy_names_no_file(campai
     planner_configs = prepare.load_planner_configs(policy, ROOT / "configs/60traces")
     jobs = prepare.build_jobs(catalog, references, policy, planner_configs)
     assert jobs == prepare.build_jobs(catalog, references, policy, planner_configs, {})
-    assert len(jobs) == 360
+    assert len(jobs) == 420
     assert not any("autoscaler_config" in job for job in jobs)
 
 

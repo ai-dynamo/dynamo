@@ -5,8 +5,8 @@ SPDX-License-Identifier: Apache-2.0
 
 # Reproducing the saved benchmark
 
-The saved results are 360 completed outcomes: 60 each for Dynamo-planner,
-Dynamo-MPC, Dynamo-Agent, Static, KEDA and Reactive, on the plan of the
+The saved results are 420 completed outcomes: 60 each for Dynamo-planner,
+Dynamo-MPC, Dynamo-Agent, Dynamo-RL, Static, KEDA and Reactive, on the plan of the
 `efficiency-plus3-20261106` campaign. Its common maximum is the original Static
 GPU allocation plus three times the largest worker GPU cost. Starting fleets
 remain original; active, starting and draining workers all consume that
@@ -14,8 +14,8 @@ maximum. The fixed Static fleet does not grow. The planner names are the
 leaderboard's; the saved records keep the labels they ran with (`Dynamo`,
 `cloudAI-MPC`, `KnowLine-31B`).
 
-The outcomes come from three sets of runs, all on this tree and on the
-simulator release that Dynamo pins:
+The outcomes come from four sets of runs, all with this benchmark code and on
+one simulator release:
 
 - **Dynamo-planner, KEDA, Reactive and Static:** replays of 2026-12-07 (UTC)
   ([next section](#what-the-saved-results-were-run-on)).
@@ -23,6 +23,8 @@ simulator release that Dynamo pins:
   ([Dynamo-Agent's row](#dynamo-agents-row)).
 - **Dynamo-MPC:** runs of 2026-12-10 (UTC), each trace with its own settings
   ([Dynamo-MPC's row](#dynamo-mpcs-row)).
+- **Dynamo-RL:** runs of 2026-12-30 (UTC), all traces with its one policy
+  ([Dynamo-RL's row](#dynamo-rls-row)).
 
 ## What the saved results were run on
 
@@ -42,9 +44,10 @@ settings, and had exactly its goodput per GPU. A replay of a case on this
 tree, with the committed per-case files, is therefore expected to repeat the
 saved goodput per GPU ([Repeat the experiment](#repeat-the-experiment)).
 
-The 120 results of Dynamo-MPC and Dynamo-Agent are described under
-[Dynamo-MPC's row](#dynamo-mpcs-row) and
-[Dynamo-Agent's row](#dynamo-agents-row).
+The 180 results of Dynamo-MPC, Dynamo-Agent and Dynamo-RL are described under
+[Dynamo-MPC's row](#dynamo-mpcs-row),
+[Dynamo-Agent's row](#dynamo-agents-row) and
+[Dynamo-RL's row](#dynamo-rls-row).
 
 ### Earlier results
 
@@ -108,8 +111,9 @@ that same case, by its goodput per GPU on the simulator release that Dynamo
 pins. The ranks of KEDA and Reactive are therefore in-sample as well.
 
 Static holds the original fleet and has no settings. Dynamo-MPC's settings
-are selected per case as well ([Dynamo-MPC's row](#dynamo-mpcs-row)), and
-Dynamo-Agent runs one configuration on all 60 cases.
+are selected per case as well ([Dynamo-MPC's row](#dynamo-mpcs-row)).
+Dynamo-Agent runs one configuration on all 60 cases, and Dynamo-RL one learned
+policy ([Dynamo-RL's row](#dynamo-rls-row)).
 
 ## Dynamo-MPC's row
 
@@ -125,7 +129,7 @@ on, so Dynamo-MPC's ranks are in-sample.
 The native replay library of these runs was built from commit
 [`c422030c66`](https://github.com/yimingzhang2026/dynamo/commit/c422030c6613aeb3f1bd6e27b096843149522af1),
 before this tree merged Dynamo `main` on 2026-12-04. It carries the
-simulator release of all 360 saved results. The trees of both commits pin
+simulator release of all 420 saved results. The trees of both commits pin
 that release, so a setup from them replays on it.
 
 The entries were selected on earlier revisions of the controller; these runs
@@ -156,6 +160,21 @@ others.
 Against Dynamo-Agent's [earlier results](#earlier-results), goodput per GPU
 is 0.98 times as high in the geometric mean over the 60 cases: 0.99 on A-HT,
 1.15 on A-LC, 0.81 on D-HT and 1.00 on D-LC.
+
+## Dynamo-RL's row
+
+Dynamo-RL's 60 saved results were run on 2026-12-30 (UTC) with the planner of
+this tree, `adapters/rl.py` and its weights `adapters/rl_policy.npz`, on
+AISimulate `0.15.0.dev202611230000000114`, the release of the other 360
+results. The runs used the benchmark code and the native replay library of
+[Dynamo-MPC's row](#dynamo-mpcs-row), with the planner added. Every case ran
+the same weights and no settings. The policy was
+[trained on replays of these 60 traces](rl.md#training), so Dynamo-RL's ranks
+are in-sample.
+
+Each run kept its telemetry; the results were exported with
+`export_completed.py` and published with `publish_latest.py`, which added
+Dynamo-RL's 60 records and kept the others.
 
 ## Rebuild and verify the current results
 
@@ -197,8 +216,8 @@ campaign scripts set `AIC_ALLOW_UNLISTED_VERSIONS=1` for their replays; set it
 yourself to run a case's config by hand. The model, controller parameters,
 seeds, observation/decision intervals, SLOs and resource policy are defined in
 the current configs and controller code. For Dynamo-planner, KEDA, Reactive,
-Dynamo-MPC and Static such a run on the recorded release is expected to
-repeat the saved goodput per GPU. For Dynamo-Agent it is a new measurement,
+Dynamo-MPC, Dynamo-RL and Static such a run on the recorded release is
+expected to repeat the saved goodput per GPU. For Dynamo-Agent it is a new measurement,
 as the last paragraphs of this page explain.
 
 Follow [input preparation](../data/README.md) to reconstruct the 60 traces.
@@ -227,11 +246,11 @@ under [Run the benchmark](../README.md#run-the-benchmark).
 ```bash
 python scripts/prepare_comparison.py --output runs/comparison
 python scripts/run_comparison.py runs/comparison/plan.json \
-  --rolling --execute --keep-going --planners planner keda reactive mpc static
+  --rolling --execute --keep-going --planners planner keda reactive mpc static rl
 ```
 
 `--planners` limits the launch to the named planners; the other jobs stay
-pending. The example launches the 300 jobs of the five planners that need no
+pending. The example launches the 360 jobs of the six planners that need no
 model server. `--resume-pending` is required on every launch after the first one of
 a plan. The default policy also plans the Dynamo-Agent jobs (`knowline31b`),
 which need the model server.

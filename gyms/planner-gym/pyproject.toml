@@ -37,10 +37,16 @@ sim = [
     # the container requirements' grpcio>=1.63.0 floor.
     "grpcio>=1.67.1",
     "protobuf==6.33.6",
+    # Dynamo-RL evaluates its policy network with NumPy.
+    "numpy>=1.26",
 ]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# The weights of Dynamo-RL's policy.
+[tool.setuptools.package-data]
+autoscaling_arena = ["adapters/*.npz"]
 
 # Keep this standalone suite independent of Dynamo's GPU/backend pytest plugins.
 # leaderboards/60traces holds the tests of the Autoscaling Gym's report builder.

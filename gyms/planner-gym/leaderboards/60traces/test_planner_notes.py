@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Every page carries the planners' footnotes: what each noted planner is, and that
+"""Every page carries the planners' footnotes: what each noted planner is, that
 the configurations of Dynamo-planner, KEDA, Reactive and Dynamo-MPC were selected
-per trace, in-sample."""
+per trace, in-sample, and that Dynamo-RL was trained on the same traces."""
 
 import json
 import shutil
@@ -26,11 +26,24 @@ def test_the_notes_state_per_trace_selection_and_one_configuration_for_the_other
     assert "KEDA, Reactive and Dynamo-MPC run settings selected the same way." in NOTE
     assert (
         "Dynamo-Agent runs one configuration for all traces, "
+        "Dynamo-RL one learned policy for all traces, "
         "and Static keeps the original fleet." in NOTE
     )
     assert "selected per trace" not in PLANNER_NOTES["knowline31b"]
-    # The order gives the marks: †, ‡, §, ¶, ‖.
-    assert list(PLANNER_NOTES) == ["planner", "mpc", "knowline31b", "keda", "reactive"]
+    # Dynamo-RL has no settings to select, but it was trained on these traces.
+    assert "with no settings per trace" in PLANNER_NOTES["rl"]
+    assert (
+        "trained on replays of these same 60 traces (in-sample)" in PLANNER_NOTES["rl"]
+    )
+    # The order gives the marks: †, ‡, §, ¶, ‖, #.
+    assert list(PLANNER_NOTES) == [
+        "planner",
+        "mpc",
+        "knowline31b",
+        "keda",
+        "reactive",
+        "rl",
+    ]
 
 
 def test_saved_report_and_pages_carry_the_notes():
@@ -40,8 +53,8 @@ def test_saved_report_and_pages_carry_the_notes():
     assert list(report["planner_notes"]) == list(PLANNER_NOTES)
     assert report["planners"] == PLANNERS
     # The template has a mark for every note.
-    assert "['†','‡','§','¶','‖'][i]" in (ROOT / "leaderboard.html").read_text()
-    assert len(PLANNER_NOTES) == 5
+    assert "['†','‡','§','¶','‖','#'][i]" in (ROOT / "leaderboard.html").read_text()
+    assert len(PLANNER_NOTES) == 6
     for filename, _ in [*PAGES, DATASET_PAGE, TRACE_PAGE]:
         page = (ROOT / filename).read_text()
         data = page.split('<script id="report-data" type="application/json">', 1)[1]

@@ -23,7 +23,7 @@ def test_a_planner_without_a_color_of_its_own_is_still_drawn():
     colors = "const traceStyle =" + (
         template.split("const traceStyle =", 1)[1].split("const traceState", 1)[0]
     )
-    known = ["mpc", "planner", "keda", "reactive", "static", "knowline31b"]
+    known = ["mpc", "planner", "keda", "reactive", "static", "knowline31b", "rl"]
     program = """
 const fs = require('node:fs');
 const vm = require('node:vm');
@@ -40,7 +40,7 @@ process.stdout.write(vm.runInNewContext(data.source + '\\nJSON.stringify(traceSt
     )
     style = json.loads(completed.stdout)
     assert list(style) == [*known, "new-a", "new-b"]
-    assert len({value["color"] for value in style.values()}) == 8
+    assert len({value["color"] for value in style.values()}) == 9
 
 
 @pytest.mark.parametrize(

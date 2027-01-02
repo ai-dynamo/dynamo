@@ -1,12 +1,12 @@
 {
-  "generated_at": "2026-12-10T23:12:18.076263+00:00",
+  "generated_at": "2026-12-30T21:23:50.341967+00:00",
   "counts": {
-    "completed": 360
+    "completed": 420
   },
   "evidence_counts": {
-    "completed": 360
+    "completed": 420
   },
-  "selected_completed": 360,
+  "selected_completed": 420,
   "static_replays_validated": 60,
   "knowline_results_validated": 60,
   "shared_core_cases": {
@@ -83,8 +83,8 @@
     },
     {
       "path": "inputs/plan.json",
-      "bytes": 358119,
-      "sha256": "1a1a3d4bfc68a96bda8e66d2d41c200737f956c12dceb67462f6d745d8514fca"
+      "bytes": 430605,
+      "sha256": "0f80c67715e32363fcd2bf1adaa6b136efed6bad44d1655eae30ce45c04e57ec"
     },
     {
       "path": "inputs/static-latency.json",
@@ -93,8 +93,8 @@
     },
     {
       "path": "inputs/results.json",
-      "bytes": 2882755,
-      "sha256": "8b1d2077b25893d4b458b726d50cc9d421cb8d8bf92f5fbbbf8bd125d87051ba"
+      "bytes": 3397965,
+      "sha256": "c4682197a463dc9b440425a49a9ea724b778ea55212bb6569b0243f1d263e9b2"
     }
   ],
   "static_latency": {
@@ -106,20 +106,20 @@
     }
   },
   "diagnostics": {
-    "validated_red_results": 7,
+    "validated_red_results": 8,
     "bases": {
-      "timeline": 7
+      "timeline": 8
     },
     "input_manifest": [
       {
         "path": "inputs/red-diagnoses.json",
-        "bytes": 5177,
-        "sha256": "635124ef81fc7b8032ff6f3382f2e1c0ae78e2f1d3932d5b2b232664710bbf7b"
+        "bytes": 5906,
+        "sha256": "5bf540d8834a721d5a9d8d360c4e02704d1a160c3ff341ec7ae607166de8bf26"
       },
       {
         "path": "inputs/diagnostic-evidence.json",
-        "bytes": 131654,
-        "sha256": "cfba7c4dcc533371caf3f1b61cf76c18ab79469ddc3fa8c0d2815bd865f93abd"
+        "bytes": 162543,
+        "sha256": "cfb0313363f5aecd0d46793a26f0d2904afe449f4300b48edcba5ccc23799781"
       }
     ]
   },
@@ -148,7 +148,8 @@
       "keda": 60,
       "reactive": 60,
       "static": 60,
-      "knowline31b": 60
+      "knowline31b": 60,
+      "rl": 60
     },
     "input_manifest": [
       {
@@ -158,8 +159,8 @@
       },
       {
         "path": "inputs/timelines.json",
-        "bytes": 9293192,
-        "sha256": "68abcc8740f8e341677d8f5ece210c125ff8dac147d2dd7bd427fde16181d198"
+        "bytes": 10848334,
+        "sha256": "bd292e489a973e3fe1e8ef9e40626583c0b5357bcec5080fb5b82c107dfc0347"
       }
     ]
   }

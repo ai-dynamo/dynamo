@@ -869,6 +869,10 @@ def _run_sim_item(
             "feasible_targets": feasible_worker_targets(backend, autoscaler),
             "short_output_itl": config.metrics.short_output_itl,
         }
+    if autoscaler.type == "rl":
+        factory_options = {
+            "feasible_targets": feasible_worker_targets(backend, autoscaler)
+        }
     factory = _build_sim_factory(
         autoscaler, topology=backend.topology, **factory_options
     )
@@ -1687,6 +1691,24 @@ def _build_sim_factory(
                 feasible_targets=feasible_targets,
                 short_output_itl=short_output_itl,
                 **parameters,
+            )
+
+        return factory
+    if autoscaler.type == "rl":
+        from autoscaling_arena.adapters.rl import RLAutoscaler
+
+        def factory(config, capabilities):
+            del capabilities
+            return RLAutoscaler(
+                mode=topology,
+                feasible_targets=feasible_targets,
+                gpu_budget=config.max_gpu_budget,
+                prefill_gpus=(
+                    config.prefill_engine_num_gpu if topology == "disagg" else 0
+                ),
+                decode_gpus=config.decode_engine_num_gpu,
+                slo_ttft_ms=config.ttft_ms,
+                slo_itl_ms=config.itl_ms,
             )
 
         return factory

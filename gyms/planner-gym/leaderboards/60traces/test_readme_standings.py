@@ -17,6 +17,7 @@ PLANNERS = (
     "Dynamo-planner",
     "Dynamo-MPC",
     "Dynamo-Agent",
+    "Dynamo-RL",
     "Static",
     "KEDA",
     "Reactive",
