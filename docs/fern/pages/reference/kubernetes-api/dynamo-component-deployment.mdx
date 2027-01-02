@@ -572,6 +572,8 @@ The upgrade does not delete the legacy `DynamoCheckpoint` CRD, instances, `PodSn
   <ParamField path="startupPolicy" type="CheckpointStartupPolicy" default="Immediate">
     When serving workers start relative to automatic capture. `Immediate` starts them cold while the `SnapshotJob` runs; only Pods created after capture completes restore. Snapshot readiness does not restart existing workers. `WaitForCheckpoint` keeps serving replicas at zero until capture completes and the `PodSnapshot` is Ready, then starts them from it. Capture completion includes any helper containers that persist state.
 
+    With Grove, the `PodCliqueSet` template keeps a positive replica count even while the operator scales the live worker group to zero. If Grove tries to create a worker before the restore source is ready, the checkpoint webhook denies the request. Grove retries automatically.
+
     <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>Immediate</Badge> <Badge intent="note" minimal>WaitForCheckpoint</Badge></span>
   </ParamField>
   <ParamField path="deletionPolicy" type="CheckpointDeletionPolicy" default="Delete">

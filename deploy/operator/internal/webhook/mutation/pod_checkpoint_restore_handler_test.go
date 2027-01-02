@@ -229,6 +229,19 @@ func TestPodCheckpointRestoreMutatorAutomaticSnapshotJob(t *testing.T) {
 	require.NoError(t, snapshotv1alpha1.AddToScheme(scheme))
 	ctx := features.WithGate(context.Background(), features.Gates{Checkpoint: true})
 
+	t.Run("WaitForCheckpoint before the first SnapshotJob", func(t *testing.T) {
+		t.Log("Grove creates a worker before the operator can pin a restore source")
+		pod := &corev1.Pod{Namespace: "default", Annotations: map[string]string{
+			consts.CheckpointStartupPolicyAnnotation: string(nvidiacomv1alpha1.CheckpointStartupPolicyWaitForCheckpoint),
+		}}
+		mutator := automaticRestoreTestMutator(t, scheme)
+
+		t.Log("Admission blocks a cold start until the template has a restore candidate")
+		resp := mutator.Handle(ctx, podCreateAdmissionRequest(t, pod))
+		require.False(t, resp.Allowed)
+		require.Contains(t, resp.Result.Message, "WaitForCheckpoint")
+	})
+
 	t.Run("pending Immediate capture admits an unchanged cold-start Pod", func(t *testing.T) {
 		t.Log("Given an Immediate Pod pinned to an incomplete automatic SnapshotJob")
 		job := automaticRestoreTestJob(false)
@@ -260,28 +273,33 @@ func TestPodCheckpointRestoreMutatorAutomaticSnapshotJob(t *testing.T) {
 		assert.Contains(t, resp.Result.Message, "SnapshotJob has not completed")
 	})
 
-	t.Run("completed capture resolves and shapes the bound PodSnapshot", func(t *testing.T) {
-		t.Log("Given an automatic SnapshotJob completed with its original Ready PodSnapshot")
-		snapshot := automaticRestoreTestSnapshot()
-		job := automaticRestoreTestJob(true)
-		job.Status.PodSnapshotName = snapshot.Name
-		job.Status.PodSnapshotUID = snapshot.UID
-		pod := automaticRestoreCandidatePod(job, nvidiacomv1alpha1.CheckpointStartupPolicyImmediate)
-		original := mustMarshalPod(t, pod)
-		mutator := automaticRestoreTestMutator(t, scheme, job, snapshot)
-		req := podCreateAdmissionRequestWithRaw(pod, original)
+	for _, policy := range []nvidiacomv1alpha1.CheckpointStartupPolicy{
+		nvidiacomv1alpha1.CheckpointStartupPolicyImmediate,
+		nvidiacomv1alpha1.CheckpointStartupPolicyWaitForCheckpoint,
+	} {
+		t.Run("completed capture restores with "+string(policy), func(t *testing.T) {
+			t.Log("Given an automatic SnapshotJob completed with its original Ready PodSnapshot")
+			snapshot := automaticRestoreTestSnapshot()
+			job := automaticRestoreTestJob(true)
+			job.Status.PodSnapshotName = snapshot.Name
+			job.Status.PodSnapshotUID = snapshot.UID
+			pod := automaticRestoreCandidatePod(job, policy)
+			original := mustMarshalPod(t, pod)
+			mutator := automaticRestoreTestMutator(t, scheme, job, snapshot)
+			req := podCreateAdmissionRequestWithRaw(pod, original)
 
-		t.Log("When the Pod-create webhook resolves the completed capture")
-		resp := mutator.Handle(ctx, req)
+			t.Log("When the Pod-create webhook resolves the completed capture")
+			resp := mutator.Handle(ctx, req)
 
-		t.Log("Then admission emits the public Snapshot restore contract")
-		require.True(t, resp.Allowed)
-		shaped := applyAdmissionPatches(t, original, resp)
-		assert.Equal(t, snapshot.Name, shaped.Annotations[podcontract.RestoreFromAnnotation])
-		assert.NotContains(t, shaped.Annotations, consts.RestoreCandidateSourceKindAnnotation)
-		assert.NotContains(t, shaped.Annotations, consts.SnapshotJobCandidateUIDAnnotation)
-		assert.NotContains(t, shaped.Annotations, consts.SnapshotCandidateCompatibilityHashAnnotation)
-	})
+			t.Log("Then admission emits the public Snapshot restore contract")
+			require.True(t, resp.Allowed)
+			shaped := applyAdmissionPatches(t, original, resp)
+			assert.Equal(t, snapshot.Name, shaped.Annotations[podcontract.RestoreFromAnnotation])
+			assert.NotContains(t, shaped.Annotations, consts.RestoreCandidateSourceKindAnnotation)
+			assert.NotContains(t, shaped.Annotations, consts.SnapshotJobCandidateUIDAnnotation)
+			assert.NotContains(t, shaped.Annotations, consts.SnapshotCandidateCompatibilityHashAnnotation)
+		})
+	}
 
 	t.Run("recreated SnapshotJob never restores through the stale candidate", func(t *testing.T) {
 		t.Log("Given an Immediate Pod pinned to the UID of a deleted SnapshotJob")
