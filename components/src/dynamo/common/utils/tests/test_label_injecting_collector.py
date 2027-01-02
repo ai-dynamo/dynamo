@@ -10,6 +10,10 @@ modifying the source metrics.
 
 import pytest
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram, Summary
+from prometheus_client.metrics_core import Metric, NativeHistogram, Sample
+from prometheus_client.registry import Collector
+
+from dynamo.common.utils.label_injecting_collector import LabelInjectingCollector
 
 # Total runtime ~0.05s — no need for parallel marker.
 pytestmark = [
@@ -415,3 +419,45 @@ class TestLabelInjectingCollector:
 
         # Verify timestamp attribute exists (may be None)
         assert sample.timestamp is None or isinstance(sample.timestamp, (float, int))
+
+    def test_native_histogram_preservation(self):
+        class NativeHistogramCollector(Collector):
+            def collect(self):
+                metric = Metric(
+                    "test_native_histogram", "Test native histogram", "histogram"
+                )
+                native_histogram = NativeHistogram(
+                    count_value=2,
+                    sum_value=3,
+                    schema=0,
+                    zero_threshold=0.001,
+                    zero_count=1,
+                )
+                metric.samples.append(
+                    Sample(
+                        name="test_native_histogram",
+                        labels={},
+                        value=2,
+                        timestamp=None,
+                        exemplar=None,
+                        native_histogram=native_histogram,
+                    )
+                )
+                yield metric
+
+        source_registry = CollectorRegistry()
+        source_registry.register(NativeHistogramCollector())
+        collector = LabelInjectingCollector(
+            source_registry, {"dynamo_namespace": "prod"}
+        )
+
+        metric_families = list(collector.collect())
+        sample = metric_families[0].samples[0]
+        assert sample.labels == {"dynamo_namespace": "prod"}
+        assert sample.native_histogram == NativeHistogram(
+            count_value=2,
+            sum_value=3,
+            schema=0,
+            zero_threshold=0.001,
+            zero_count=1,
+        )
