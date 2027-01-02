@@ -10,21 +10,25 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, LazyLock, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use dashmap::DashMap;
-use dynamo_discovery::ModelManager;
+use dynamo_discovery::{ModelManager, published_max_logprobs};
+use dynamo_frontend_protocols::agents::HEADER_DYNAMO_SESSION_ID;
 use dynamo_frontend_protocols::nvext::{NvExt, NvExtProvider, routing_constraints_to_kv};
+use dynamo_frontend_protocols::openai::validate::MAX_TOP_LOGPROBS;
 use dynamo_frontend_protocols::request_state::tracker::WORKER_TYPE_DECODE;
+use dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest;
 use dynamo_frontend_protocols::types::openai::completions::NvCreateCompletionRequest;
 use dynamo_kv_router::config::try_kv_router_config_from_dynamo_env;
+use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
 use dynamo_model_card::model_card::ModelDeploymentCard;
 use dynamo_preprocessor::OpenAIPreprocessor;
 use dynamo_protocols::types::Prompt;
 use dynamo_router_host::prefill_router::PrefillReservation;
-use dynamo_router_host::{FindBestMatchOutcome, ManagedKvRouter, PrefillRouter};
+use dynamo_router_host::{FindBestMatchOutcome, KvRouter, ManagedKvRouter, PrefillRouter};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_router_protocol::worker_type::WorkerType;
 use dynamo_runtime::discovery::{
@@ -35,14 +39,18 @@ use dynamo_runtime::namespace::{NamespaceFilter, NamespacePrefixMode};
 use dynamo_runtime::pipeline::RouterMode;
 use dynamo_runtime::{DistributedRuntime, Runtime};
 use dynamo_scheduler::host::{RouterConfigOverride, RoutingConstraints};
+use dynamo_session_affinity::host::{
+    AffinityError, AffinityLease, AffinityTarget, SessionAffinity, SessionAffinityConfig,
+};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-use crate::epp_router::{endpoint_in_subset, requested_policy_class};
+use crate::epp_router::{endpoint_in_subset, first_header, requested_policy_class};
 use crate::metrics::{self, Stage};
 use crate::picker::{
-    CacheSaltForwarding, Endpoint, EndpointPicker, PickError, PickResult, PickTimings, RequestInfo,
-    ResponseUsage, resolve_cache_namespace,
+    CHAT_COMPLETIONS, COMPLETIONS, CacheSaltForwarding, Endpoint, EndpointPicker, MODELS,
+    PickError, PickResult, PickTimings, RequestInfo, RequestRoute, ResponseUsage, Routes,
+    resolve_cache_namespace,
 };
 use crate::tokio_runtime::{self, TaskKind};
 
@@ -56,6 +64,7 @@ const DYN_KUBE_DISCOVERY_MODE: &str = "DYN_KUBE_DISCOVERY_MODE";
 /// `nvext.token_data` would apply prompt 1's tokens to every split of the
 /// batch. Chat and single/pre-tokenized completion requests are always safe.
 struct TokenizeResult {
+    model: String,
     tokens: Vec<u32>,
     cache_namespace: Option<String>,
     priority_jump: f64,
@@ -67,8 +76,96 @@ struct TokenizeResult {
 
 /// A request body parsed into its typed request.
 enum ParsedRequest {
-    Chat(Box<dynamo_frontend_protocols::types::openai::chat_completions::NvCreateChatCompletionRequest>),
+    Chat(Box<NvCreateChatCompletionRequest>),
     Completion(Box<NvCreateCompletionRequest>),
+}
+
+// These existing watches track the serving pool's available base workers.
+type RuntimeConfigWatch = tokio::sync::watch::Receiver<HashMap<u64, ModelRuntimeConfig>>;
+
+/// Recompute a stage's minimum only when its worker configurations change.
+struct LogprobLimit(RwLock<(RuntimeConfigWatch, Option<u8>)>);
+
+impl LogprobLimit {
+    fn new(mut configs: RuntimeConfigWatch) -> Self {
+        configs.mark_changed();
+        Self(RwLock::new((configs, None)))
+    }
+
+    fn current(&self) -> Option<u8> {
+        let state = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        if matches!(state.0.has_changed(), Ok(false)) {
+            return state.1;
+        }
+        drop(state);
+
+        let mut state = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let (configs, limit) = &mut *state;
+        // Recheck under the write lock in case another request refreshed the cache.
+        let workers = configs.borrow_and_update();
+        if workers.has_changed() {
+            *limit = workers.values().map(published_max_logprobs).min();
+        }
+        *limit
+    }
+}
+
+struct RequestParser {
+    tool_call_parser: Option<String>,
+    reasoning_parser: Option<String>,
+    decode: LogprobLimit,
+    prefill: Arc<OnceLock<LogprobLimit>>,
+}
+
+impl RequestParser {
+    fn new(config: ModelRuntimeConfig, decode: RuntimeConfigWatch) -> Self {
+        Self {
+            tool_call_parser: config.tool_call_parser,
+            reasoning_parser: config.reasoning_parser,
+            decode: LogprobLimit::new(decode),
+            prefill: Arc::default(),
+        }
+    }
+
+    fn max_logprobs(&self, requested: Option<u8>) -> u8 {
+        // Like the frontend, only consult the pool for requests asking for log probabilities.
+        if requested.unwrap_or_default() == 0 {
+            return MAX_TOP_LOGPROBS;
+        }
+        // Both stages receive the request, including when the client names an adapter.
+        std::iter::once(&self.decode)
+            .chain(self.prefill.get())
+            .filter_map(LogprobLimit::current)
+            .min()
+            .unwrap_or(MAX_TOP_LOGPROBS)
+    }
+
+    fn parse(&self, route: RequestRoute, body: &[u8]) -> Result<ParsedRequest> {
+        match route {
+            RequestRoute::ChatCompletions => {
+                let mut request: NvCreateChatCompletionRequest = serde_json::from_slice(body)?;
+                // Normalize before validating tool_choice, in the same order as the HTTP frontend.
+                request.inner.normalize_custom_tools()?;
+                dynamo_preprocessor::tool_choice::declare_legacy_builtin_tools_for_beam(
+                    &mut request,
+                    self.tool_call_parser.as_deref(),
+                    self.reasoning_parser.as_deref(),
+                );
+                request.validate_with_max_top_logprobs(
+                    self.max_logprobs(request.inner.top_logprobs),
+                )?;
+                Ok(ParsedRequest::Chat(Box::new(request)))
+            }
+            RequestRoute::Completions => {
+                let request: NvCreateCompletionRequest = serde_json::from_slice(body)?;
+                request.validate_with_max_logprobs(self.max_logprobs(request.inner.logprobs))?;
+                Ok(ParsedRequest::Completion(Box::new(request)))
+            }
+            RequestRoute::Models | RequestRoute::Passthrough => {
+                anyhow::bail!("unexpected body for a header-only pick")
+            }
+        }
+    }
 }
 
 /// Where tokenizing one request spent its time; see [`PickTimings`].
@@ -230,12 +327,182 @@ const DYNAMO_CONTAINER_PORT_NAME: &str = "http";
 pub struct Router {
     prefill_router: Arc<PrefillRouter>,
     prefill_bookings: DashMap<String, PrefillReservation>,
+    passthrough_sessions: Option<PassthroughSessions>,
     decode_router: ManagedKvRouter,
     preprocessor: Arc<OpenAIPreprocessor>,
+    parser: RequestParser,
     runtime: Runtime,
     worker_index: Arc<RwLock<WorkerEndpointIndex>>,
     pod_store_ready: Arc<AtomicBool>,
     served_model: String,
+}
+
+struct PassthroughSessions {
+    table: SessionAffinity,
+    workers: RuntimeConfigWatch,
+    // Start the binding's idle TTL only when its last stream finishes.
+    leases: DashMap<String, AffinityLease>,
+}
+
+impl PassthroughSessions {
+    fn new(table: SessionAffinity, workers: RuntimeConfigWatch) -> Self {
+        Self {
+            table,
+            workers,
+            leases: DashMap::new(),
+        }
+    }
+
+    fn is_registered(&self, target: AffinityTarget) -> bool {
+        let workers = self.workers.borrow();
+        let Some(config) = workers.get(&target.worker_id) else {
+            return false;
+        };
+        target.dp_rank.is_none_or(|rank| {
+            config
+                .data_parallel_rank_range()
+                .is_ok_and(|ranks| ranks.contains(&rank))
+        })
+    }
+}
+
+/// An empty prompt has no blocks to look up. Book only the decode worker,
+/// with no prefill stage, token injection or body-derived routing hints.
+async fn pick_passthrough(
+    router: &KvRouter,
+    index: &RwLock<WorkerEndpointIndex>,
+    sessions: Option<&PassthroughSessions>,
+    req: &RequestInfo,
+    allowed: Option<HashSet<u64>>,
+) -> Result<PickResult, PickError> {
+    let policy = requested_policy_class(&req.headers)?;
+    let session = match (
+        sessions,
+        first_header(&req.headers, HEADER_DYNAMO_SESSION_ID),
+    ) {
+        (Some(sessions), Some(id)) => {
+            let mut hold = sessions
+                .table
+                .acquire(id, None)
+                .await
+                .map_err(affinity_error)?;
+            // A pod can outlive its generate instance. Subset exclusions and
+            // temporary overload do not remove a registered target.
+            if let Some(target) = hold.target()
+                && (!sessions.is_registered(target)
+                    || !read_index(index).endpoints.contains_key(&target.worker_id))
+            {
+                hold.invalidate();
+                hold = sessions
+                    .table
+                    .acquire(id, None)
+                    .await
+                    .map_err(affinity_error)?;
+            }
+            Some((sessions, hold))
+        }
+        _ => None,
+    };
+    let pinned = session
+        .as_ref()
+        .and_then(|(_, hold)| hold.target())
+        .and_then(|target| Some(WorkerWithDpRank::new(target.worker_id, target.dp_rank?)));
+    let id = Uuid::new_v4().to_string();
+    let (outcome, booking) = router
+        .find_best_match_details_with_policy_class_admitted(
+            Some(&id),
+            &[],
+            None,
+            decode_router_config_override(true).as_ref(),
+            true,
+            false,
+            None,
+            None,
+            0.0,
+            0,
+            policy,
+            None,
+            None,
+            pinned,
+            allowed,
+            RoutingConstraints::default(),
+        )
+        .await
+        .map_err(decode_pick_error)?
+        .into_parts();
+    let worker = match outcome {
+        FindBestMatchOutcome::Routed { worker, .. } => worker,
+        FindBestMatchOutcome::QueueRejected { .. } => return Err(PickError::Overloaded),
+    };
+    let endpoint = read_index(index)
+        .endpoints
+        .get(&worker.worker_id)
+        .cloned()
+        .ok_or(PickError::NoEndpoints)?;
+    let lease = if let Some((sessions, hold)) = session {
+        // Selection can await admission while discovery removes the worker or its rank.
+        let target = worker.into();
+        if !sessions.is_registered(target) {
+            hold.invalidate();
+            return Err(PickError::NoEndpoints);
+        }
+        let lease = sessions
+            .table
+            .commit(hold, target)
+            .map_err(affinity_error)?;
+        Some((sessions, lease))
+    } else {
+        None
+    };
+
+    // Until the endpoint and binding are confirmed, dropping the admission
+    // handle releases the booking, including on cancellation.
+    if let Some(booking) = booking {
+        router
+            .enroll_public_request_attempt(booking, None)
+            .await
+            .map_err(|e| PickError::RoutingFailed(e.to_string()))?;
+    }
+    if let Some((sessions, lease)) = lease {
+        sessions.leases.insert(id.clone(), lease);
+    }
+    Ok(PickResult {
+        endpoint,
+        reservation_id: Some(id),
+        headers: routing_headers(worker, None),
+        ..Default::default()
+    })
+}
+
+fn routing_headers(
+    worker: WorkerWithDpRank,
+    prefill: Option<(u64, Option<u32>)>,
+) -> Vec<(String, String)> {
+    let mut headers = vec![
+        (
+            "x-dynamo-worker-instance-id".into(),
+            worker.worker_id.to_string(),
+        ),
+        ("x-dynamo-dp-rank".into(), worker.dp_rank.to_string()),
+    ];
+    if let Some((id, rank)) = prefill {
+        headers.push(("x-dynamo-routing-mode".into(), "disaggregated".into()));
+        headers.push(("x-dynamo-prefill-instance-id".into(), id.to_string()));
+        if let Some(rank) = rank {
+            headers.push(("x-dynamo-prefill-dp-rank".into(), rank.to_string()));
+        }
+    } else {
+        headers.push(("x-dynamo-routing-mode".into(), "aggregated".into()));
+    }
+    headers
+}
+
+fn affinity_error(error: AffinityError) -> PickError {
+    match error {
+        AffinityError::InvalidArgument(message) => PickError::InvalidRequest(message),
+        AffinityError::ResourceExhausted(_) => PickError::Overloaded,
+        AffinityError::Dropped => PickError::NoEndpoints,
+    }
 }
 
 /// Remove and release a booking once. Both response lifecycle callbacks use
@@ -264,7 +531,11 @@ impl Router {
         namespace_filter: NamespaceFilter,
         namespace_prefix_mode: NamespacePrefixMode,
         component: &str,
+        passthrough_session_ttl: Option<Duration>,
     ) -> Result<Self> {
+        let passthrough_table = passthrough_session_ttl
+            .map(|ttl| SessionAffinity::with_config(SessionAffinityConfig::new(ttl)))
+            .transpose()?;
         let container_discovery = validate_kube_discovery_mode()?;
 
         let runtime = Runtime::from_settings()?;
@@ -273,7 +544,8 @@ impl Router {
         // Wait for workers
         wait_for_discovery_sync(&drt).await;
 
-        let bootstrap = init_preprocessor(&drt, &namespace_filter, namespace_prefix_mode).await?;
+        let bootstrap =
+            init_preprocessor(&drt, &namespace_filter, namespace_prefix_mode, component).await?;
         let block_size = bootstrap.card.kv_cache_block_size;
         let model_name = bootstrap.card.display_name.clone();
         let lookahead_tokens = bootstrap.card.runtime_config.hash_lookahead_tokens();
@@ -305,8 +577,7 @@ impl Router {
             )
             .await?;
 
-        // Wait for runtime config watch to populate
-        {
+        let config_watch = {
             let mut config_watch = model_manager
                 .get_or_create_runtime_config_watcher(&endpoint)
                 .await?;
@@ -322,7 +593,11 @@ impl Router {
                 worker_count = config_watch.borrow().len(),
                 "Runtime config watch populated"
             );
-        }
+            config_watch
+        };
+        let passthrough_sessions =
+            passthrough_table.map(|table| PassthroughSessions::new(table, config_watch.clone()));
+        let parser = RequestParser::new(bootstrap.card.runtime_config, config_watch);
 
         let mut prefill_config = kv_router_config;
         prefill_config.router_track_active_blocks = false;
@@ -343,7 +618,13 @@ impl Router {
             drt.child_token(),
         );
 
-        spawn_prefill_discovery_watcher(drt.clone(), actual_namespace.to_string(), prefill_tx);
+        spawn_prefill_discovery_watcher(
+            drt.clone(),
+            actual_namespace.to_string(),
+            model_manager,
+            Arc::clone(&parser.prefill),
+            prefill_tx,
+        );
 
         // Namespace-scoped pod selectors use the BASE namespace for the pod
         // selector. Workers register in discovery under the suffixed namespace
@@ -362,8 +643,10 @@ impl Router {
         Ok(Self {
             prefill_router,
             prefill_bookings: DashMap::new(),
+            passthrough_sessions,
             decode_router,
             preprocessor: bootstrap.preprocessor,
+            parser,
             runtime,
             worker_index,
             pod_store_ready,
@@ -379,63 +662,17 @@ impl Router {
         &self.served_model
     }
 
-    /// Tokenize a JSON request body and extract router queue priorities and
-    /// routing constraints.
-    ///
-    /// Returns the routing inputs, including the cache namespace resolved from
-    /// the headers and body. Priorities default to zero and constraints default
-    /// to empty when absent. Supports both `/v1/chat/completions` and
-    /// `/v1/completions` bodies, discriminated by a non-empty `messages` array
-    /// (chat) versus a `prompt` (completions).
-    async fn tokenize(
-        &self,
-        request_json: &str,
-        headers: &[(String, String)],
-    ) -> Result<TokenizeResult> {
-        // Discriminating on a borrowed `Value` costs one scan plus the tree it
-        // allocates; `from_value` then consumes that tree rather than re-reading
-        // the body.
-        //
-        // A probe struct of `IgnoredAny` fields was tried here and reverted. It
-        // allocates nothing, but `IgnoredAny` does not skip -- serde_json still
-        // lexes every byte to find each value's end -- so the body ends up
-        // tokenized end to end twice, and on large bodies the scan dominates the
-        // allocation it saved. Measured, release build, 200 iterations, chat body
-        // with one large user message:
-        //
-        //     467 B    Value 1.9us   IgnoredAny 1.1us   (probe wins)
-        //      40 KB   Value 6.7us   IgnoredAny 8.5us
-        //     160 KB   Value 19.7us  IgnoredAny 28.4us  (probe ~44% worse)
-        //
-        // Inference bodies skew large, so the crossover lands on the wrong side.
-        // The real fix is not to read the body at all: this is
-        // `/v1/chat/completions` vs `/v1/completions`, and the `:path`
-        // pseudo-header would settle it in O(1) -- `req.headers` is already in
-        // scope at the call site. That needs confirmation that Envoy's ext_proc
-        // delivers pseudo-headers through to `ctx.request_headers` before being
-        // relied on, which is why it is not done here.
-        //
-        // The parse scales with the body, so it runs off the async worker.
+    async fn tokenize(&self, req: &RequestInfo) -> Result<TokenizeResult> {
+        // Parsing and validation scale with the prompt. Keep them off the async worker.
         let parse_started = Instant::now();
-        let parsed = tokio_runtime::off_runtime(|| -> Result<ParsedRequest> {
-            let value: serde_json::Value = serde_json::from_str(request_json)?;
-            let has_messages = value
-                .get("messages")
-                .and_then(|m| m.as_array())
-                .is_some_and(|messages| !messages.is_empty());
-            Ok(if !has_messages && value.get("prompt").is_some() {
-                ParsedRequest::Completion(Box::new(serde_json::from_value(value)?))
-            } else {
-                ParsedRequest::Chat(Box::new(serde_json::from_value(value)?))
-            })
-        })?;
+        let parsed = tokio_runtime::off_runtime(|| self.parser.parse(req.route, &req.body))?;
         let parse = parse_started.elapsed();
         metrics::observe_stage(Stage::Parse, parse);
         let mut result = match parsed {
             ParsedRequest::Completion(request) => {
-                self.tokenize_completion(*request, headers).await?
+                self.tokenize_completion(*request, &req.headers).await?
             }
-            ParsedRequest::Chat(request) => self.tokenize_chat(*request, headers).await?,
+            ParsedRequest::Chat(request) => self.tokenize_chat(*request, &req.headers).await?,
         };
         result.timings.parse = parse;
         Ok(result)
@@ -455,10 +692,12 @@ impl Router {
         let strict_priority = extract_strict_priority(request.nvext.as_ref());
         let routing_constraints = extract_routing_constraints(request.nvext.as_ref());
         let cache_namespace = cache_namespace_from_request(&request, headers);
+        let model = request.inner.model.clone();
 
         let (tokens, timings) =
             render_and_tokenize(Arc::clone(&self.preprocessor), request).await?;
         Ok(TokenizeResult {
+            model,
             tokens,
             cache_namespace,
             priority_jump,
@@ -491,6 +730,7 @@ impl Router {
         let strict_priority = extract_strict_priority(request.nvext.as_ref());
         let routing_constraints = extract_routing_constraints(request.nvext.as_ref());
         let cache_namespace = cache_namespace_from_request(&request, headers);
+        let model = request.inner.model.clone();
 
         let pre_tokenized = completion_prompt_token_ids(&request.inner.prompt);
         let mut timings = TokenizeTimings::default();
@@ -509,6 +749,7 @@ impl Router {
         };
 
         Ok(TokenizeResult {
+            model,
             tokens,
             cache_namespace,
             priority_jump,
@@ -963,9 +1204,16 @@ async fn init_preprocessor(
     drt: &DistributedRuntime,
     namespace_filter: &NamespaceFilter,
     namespace_prefix_mode: NamespacePrefixMode,
+    component: &str,
 ) -> Result<DiscoveredModelBootstrap> {
     loop {
-        match fetch_preprocessor_from_discovery(drt, namespace_filter, namespace_prefix_mode).await
+        match fetch_preprocessor_from_discovery(
+            drt,
+            namespace_filter,
+            namespace_prefix_mode,
+            component,
+        )
+        .await
         {
             Ok(result) => return Ok(result),
             Err(e) => {
@@ -985,6 +1233,7 @@ async fn fetch_preprocessor_from_discovery(
     drt: &DistributedRuntime,
     namespace_filter: &NamespaceFilter,
     namespace_prefix_mode: NamespacePrefixMode,
+    component: &str,
 ) -> Result<DiscoveredModelBootstrap> {
     let discovery = drt.discovery();
     let instances = discovery.list(DiscoveryQuery::AllModels).await?;
@@ -1010,15 +1259,31 @@ async fn fetch_preprocessor_from_discovery(
     );
 
     for instance in instances {
-        if let DiscoveryInstance::Model { namespace, .. } = &instance {
-            if !namespace_filter.matches_with_prefix_mode(namespace, namespace_prefix_mode) {
+        if let DiscoveryInstance::Model {
+            namespace,
+            component: candidate,
+            endpoint,
+            model_suffix: None,
+            ..
+        } = &instance
+        {
+            // Use the same base endpoint for the parser, template and decode router.
+            if candidate != component
+                || endpoint != "generate"
+                || !namespace_filter.matches_with_prefix_mode(namespace, namespace_prefix_mode)
+            {
                 continue;
             }
 
             let actual_namespace = namespace.clone();
             match instance.deserialize_model::<ModelDeploymentCard>() {
                 Ok(card) => {
-                    if card.effective_worker_type() == WorkerType::Prefill {
+                    if card.lora.is_some()
+                        || !matches!(
+                            card.effective_worker_type(),
+                            WorkerType::Decode | WorkerType::Aggregated
+                        )
+                    {
                         continue;
                     }
                     model_card = Some((card, actual_namespace));
@@ -1034,7 +1299,7 @@ async fn fetch_preprocessor_from_discovery(
 
     let (mut card, actual_namespace) = model_card.ok_or_else(|| {
         anyhow::anyhow!(
-            "No model found in namespace scope '{:?}' via discovery. \
+            "No model found in namespace scope '{:?}' for {component}.generate via discovery. \
              Found {} instances in namespaces: {:?}. \
              Set DYN_NAMESPACE_PREFIX (or DYN_NAMESPACE) to match your workers' registration namespace.",
             namespace_filter,
@@ -1439,6 +1704,8 @@ async fn spawn_pod_reflector(
 fn spawn_prefill_discovery_watcher(
     drt: DistributedRuntime,
     target_namespace: String,
+    model_manager: Arc<ModelManager>,
+    prefill_configs: Arc<OnceLock<LogprobLimit>>,
     tx: tokio::sync::oneshot::Sender<dynamo_runtime::component::Endpoint>,
 ) {
     tokio_runtime::spawn(TaskKind::PrefillWatcher, async move {
@@ -1448,7 +1715,7 @@ fn spawn_prefill_discovery_watcher(
             "Watching for prefill workers..."
         );
 
-        loop {
+        while !tx.is_closed() {
             // Each pass clones every model instance and deserializes each
             // card, every second until a prefill worker appears. Run it on the
             // blocking pool so it never holds an async worker that drives
@@ -1478,6 +1745,19 @@ fn spawn_prefill_discovery_watcher(
                             && let Ok(comp) = ns.component(&worker.component)
                         {
                             let ep = comp.endpoint(&worker.endpoint);
+                            // PrefillRouter activation reuses this same endpoint watch.
+                            match model_manager
+                                .get_or_create_runtime_config_watcher(&ep)
+                                .await
+                            {
+                                Ok(configs) => {
+                                    let _ = prefill_configs.set(LogprobLimit::new(configs));
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "Could not watch prefill worker configs");
+                                    continue;
+                                }
+                            }
                             if tx.send(ep).is_err() {
                                 tracing::debug!("PrefillRouter activation channel already closed");
                             }
@@ -1513,6 +1793,7 @@ fn prefill_workers(
                 namespace,
                 component,
                 endpoint,
+                model_suffix: None,
                 ..
             } = &instance
             else {
@@ -1522,7 +1803,7 @@ fn prefill_workers(
                 return None;
             }
             let card = instance.deserialize_model::<ModelDeploymentCard>().ok()?;
-            if card.effective_worker_type() != WorkerType::Prefill {
+            if card.lora.is_some() || card.effective_worker_type() != WorkerType::Prefill {
                 return None;
             }
             Some(PrefillWorker {
@@ -1562,6 +1843,8 @@ fn apply_subset_filter<'a>(
 
 #[tonic::async_trait]
 impl EndpointPicker for Router {
+    const ROUTES: Routes = &[CHAT_COMPLETIONS, COMPLETIONS, MODELS];
+
     async fn pick(
         &self,
         req: &RequestInfo,
@@ -1608,7 +1891,7 @@ impl EndpointPicker for Router {
                 return Err(PickError::NoEndpoints);
             }
 
-            if req.body.is_empty() {
+            if req.route == RequestRoute::Models {
                 return Ok(PickResult {
                     endpoint: subset_filtered[0].address_port(),
                     ..Default::default()
@@ -1655,7 +1938,7 @@ impl EndpointPicker for Router {
             (Some(ids), wm)
         };
 
-        if req.body.is_empty() {
+        if req.route == RequestRoute::Models {
             // No body (GET request) and no external endpoint list — resolve any
             // worker via discovery. If a subset hint is present, stay within it.
             let endpoint = match &allowed_worker_ids {
@@ -1669,10 +1952,19 @@ impl EndpointPicker for Router {
             });
         }
 
-        let body_str = std::str::from_utf8(&req.body)
-            .map_err(|e| PickError::InvalidRequest(format!("Invalid UTF-8: {e}")))?;
+        if req.route == RequestRoute::Passthrough {
+            return pick_passthrough(
+                &self.decode_router,
+                &self.worker_index,
+                self.passthrough_sessions.as_ref(),
+                req,
+                allowed_worker_ids,
+            )
+            .await;
+        }
 
         let TokenizeResult {
+            model,
             tokens,
             cache_namespace,
             priority_jump,
@@ -1680,7 +1972,7 @@ impl EndpointPicker for Router {
             routing_constraints,
             tokens_safe_to_inject,
             timings: tokenize_timings,
-        } = self.tokenize(body_str, &req.headers).await.map_err(|e| {
+        } = self.tokenize(req).await.map_err(|e| {
             if e.is::<TokenizationCancelled>() {
                 PickError::TokenizerUnavailable
             } else {
@@ -1782,40 +2074,7 @@ impl EndpointPicker for Router {
                 .insert(reservation_id.clone(), booking);
         }
 
-        // Build routing headers: x-dynamo-worker-instance-id, x-dynamo-dp-rank,
-        // x-dynamo-prefill-instance-id, x-dynamo-prefill-dp-rank, x-dynamo-routing-mode
-        let mut headers = vec![
-            (
-                "x-dynamo-worker-instance-id".to_string(),
-                format!("{}", decode_worker.worker_id),
-            ),
-            (
-                "x-dynamo-dp-rank".to_string(),
-                decode_worker.dp_rank.to_string(),
-            ),
-        ];
-
-        if let Some((prefill_worker_id, prefill_dp_rank)) = prefill_worker {
-            headers.push((
-                "x-dynamo-routing-mode".to_string(),
-                "disaggregated".to_string(),
-            ));
-            headers.push((
-                "x-dynamo-prefill-instance-id".to_string(),
-                format!("{}", prefill_worker_id),
-            ));
-            if let Some(prefill_dp_rank) = prefill_dp_rank {
-                headers.push((
-                    "x-dynamo-prefill-dp-rank".to_string(),
-                    prefill_dp_rank.to_string(),
-                ));
-            }
-        } else {
-            headers.push((
-                "x-dynamo-routing-mode".to_string(),
-                "aggregated".to_string(),
-            ));
-        }
+        let headers = routing_headers(decode_worker, prefill_worker);
 
         tracing::info!(
             request_id = %req.request_id,
@@ -1826,7 +2085,7 @@ impl EndpointPicker for Router {
             endpoint = %endpoint,
             token_count = tokens.len(),
             priority_jump,
-            model = %req.model,
+            model = %model,
             header_count = headers.len(),
             "Picked endpoint"
         );
@@ -1885,6 +2144,9 @@ impl EndpointPicker for Router {
         if booking_id.is_empty() {
             return;
         }
+        if let Some(sessions) = &self.passthrough_sessions {
+            sessions.leases.remove(booking_id);
+        }
         if let Some(usage) = usage {
             tracing::debug!(
                 reservation_id = booking_id,
@@ -1911,6 +2173,7 @@ mod tests {
     use std::sync::{Arc, atomic::Ordering};
 
     use super::*;
+    use dynamo_frontend_protocols::ValidateRequest;
     use k8s_openapi::api::core::v1::Pod;
 
     #[test]
@@ -1959,6 +2222,7 @@ mod tests {
             &drt,
             &NamespaceFilter::Prefix("default-foo".into()),
             NamespacePrefixMode::Literal,
+            "backend",
         )
         .await
         .unwrap();
@@ -1968,17 +2232,33 @@ mod tests {
             &drt,
             &NamespaceFilter::Global,
             NamespacePrefixMode::WorkerGeneration,
+            "backend",
         )
         .await
         .unwrap();
         assert_eq!(global.actual_namespace, "default-foo-bar");
 
+        assert!(
+            fetch_preprocessor_from_discovery(
+                &drt,
+                &NamespaceFilter::Global,
+                NamespacePrefixMode::WorkerGeneration,
+                "other"
+            )
+            .await
+            .is_err()
+        );
+
         let filter = NamespaceFilter::Prefix("default-foo".into());
-        let rejected =
-            fetch_preprocessor_from_discovery(&drt, &filter, NamespacePrefixMode::WorkerGeneration)
-                .await
-                .err()
-                .expect("sibling model must be excluded");
+        let rejected = fetch_preprocessor_from_discovery(
+            &drt,
+            &filter,
+            NamespacePrefixMode::WorkerGeneration,
+            "backend",
+        )
+        .await
+        .err()
+        .expect("sibling model must be excluded");
         assert!(
             rejected
                 .to_string()
@@ -1995,19 +2275,43 @@ mod tests {
         dynamo_model_card::local_model::register_model_card(&generation, &card)
             .await
             .unwrap();
-        let selected =
-            fetch_preprocessor_from_discovery(&drt, &filter, NamespacePrefixMode::WorkerGeneration)
-                .await
-                .unwrap();
+        let selected = fetch_preprocessor_from_discovery(
+            &drt,
+            &filter,
+            NamespacePrefixMode::WorkerGeneration,
+            "backend",
+        )
+        .await
+        .unwrap();
         assert_eq!(selected.actual_namespace, "default-foo-1a2b3c4d");
+        // Neither another endpoint nor an encoder can supply the generation parser.
+        let backend = drt
+            .namespace("default-foo")
+            .unwrap()
+            .component("backend")
+            .unwrap();
+        for (endpoint, role) in [
+            ("render", WorkerType::Decode),
+            ("generate", WorkerType::Encode),
+        ] {
+            let mut other = card.clone();
+            other.worker_type = Some(role);
+            dynamo_model_card::local_model::register_model_card(
+                &backend.endpoint(endpoint),
+                &other,
+            )
+            .await
+            .unwrap();
+        }
         let exact = fetch_preprocessor_from_discovery(
             &drt,
             &NamespaceFilter::Exact("default-foo".into()),
             NamespacePrefixMode::WorkerGeneration,
+            "backend",
         )
         .await
         .err()
-        .expect("exact scope must exclude worker generations");
+        .expect("the exact namespace has no base generation worker");
         assert!(
             exact
                 .to_string()
@@ -2129,6 +2433,151 @@ mod tests {
         .unwrap();
         let constraints = extract_routing_constraints(request.nvext.as_ref());
         assert!(constraints.required_taints.contains("zone=us-east-1a"));
+    }
+
+    fn test_parser() -> RequestParser {
+        RequestParser::new(
+            ModelRuntimeConfig::default(),
+            tokio::sync::watch::channel(HashMap::new()).1,
+        )
+    }
+
+    #[test]
+    fn runtime_parses_and_validates_only_the_declared_request_type() {
+        use RequestRoute::{ChatCompletions, Completions};
+
+        let parser = test_parser();
+        let chat = br#"{"model":"m","messages":[{"role":"user","content":"hello"}]}"#;
+        let completion = br#"{"model":"m","prompt":[1,2,3]}"#;
+        assert!(matches!(
+            parser.parse(ChatCompletions, chat),
+            Ok(ParsedRequest::Chat(_))
+        ));
+        assert!(matches!(
+            parser.parse(Completions, completion),
+            Ok(ParsedRequest::Completion(r)) if matches!(r.inner.prompt, Prompt::IntegerArray(ref ids) if ids == &[1,2,3])
+        ));
+        assert!(matches!(
+            parser.parse(Completions, br#"{"model":"m","prompt":"hi"}"#),
+            Ok(ParsedRequest::Completion(r)) if matches!(r.inner.prompt, Prompt::String(ref text) if text == "hi")
+        ));
+        assert!(parser.parse(Completions, chat).is_err());
+        assert!(parser.parse(Completions, b"not JSON").is_err());
+        assert!(parser.parse(ChatCompletions, completion).is_err());
+        assert!(
+            parser
+                .parse(ChatCompletions, br#"{"model":"m","messages":[]}"#)
+                .is_err()
+        );
+        assert!(
+            parser
+                .parse(
+                    Completions,
+                    br#"{"model":"m","prompt":"hi","temperature":3}"#
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn beam_legacy_tool_choice_matches_frontend() {
+        for choice in [
+            serde_json::json!("required"),
+            serde_json::json!({"type": "function", "function": {"name": "bash"}}),
+        ] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hello"}],
+                "chat_template_kwargs": {"builtin_tools": [{"name": "bash"}]},
+                "tool_choice": choice,
+            }))
+            .unwrap();
+            let parse = |tool: Option<&str>, reasoning: Option<&str>| {
+                let config = ModelRuntimeConfig {
+                    tool_call_parser: tool.map(str::to_owned),
+                    reasoning_parser: reasoning.map(str::to_owned),
+                    ..Default::default()
+                };
+                RequestParser::new(config, tokio::sync::watch::channel(HashMap::new()).1)
+                    .parse(RequestRoute::ChatCompletions, &body)
+            };
+            assert!(parse(None, None).is_err());
+            assert!(parse(Some("hermes"), None).is_err());
+            for result in [parse(Some("beam"), None), parse(None, Some("beam"))] {
+                let ParsedRequest::Chat(request) = result.unwrap() else {
+                    panic!("expected a chat request");
+                };
+                assert_eq!(request.inner.tools.unwrap()[0].function.name, "bash");
+            }
+        }
+    }
+
+    #[test]
+    fn logprobs_follow_live_base_worker_limits_on_both_routes() {
+        use dynamo_model_card::local_model::runtime_config::MAX_LOGPROBS_RUNTIME_KEY;
+
+        let config = |limit: u8| {
+            let mut config = ModelRuntimeConfig::default();
+            config
+                .runtime_data
+                .insert(MAX_LOGPROBS_RUNTIME_KEY.into(), limit.into());
+            config
+        };
+        let (decode, configs) =
+            tokio::sync::watch::channel(HashMap::from([(1, ModelRuntimeConfig::default())]));
+        let parser = RequestParser::new(ModelRuntimeConfig::default(), configs);
+        let check = |limit: u8| {
+            for n in [limit, limit + 1] {
+                for (route, body) in [
+                    (
+                        RequestRoute::ChatCompletions,
+                        serde_json::json!({
+                            "model": "adapter", "messages": [{"role":"user","content":"hi"}],
+                            "logprobs":true, "top_logprobs":n,
+                        }),
+                    ),
+                    (
+                        RequestRoute::Completions,
+                        serde_json::json!({
+                            "model":"adapter","prompt":"hi","logprobs":n,
+                        }),
+                    ),
+                ] {
+                    let parsed = parser.parse(route, &serde_json::to_vec(&body).unwrap());
+                    assert_eq!(parsed.is_ok(), n <= limit, "{route:?} n={n}, limit={limit}");
+                }
+            }
+        };
+
+        check(20);
+        decode.send_replace(HashMap::from([(1, config(32)), (2, config(5))]));
+        check(5);
+        decode.send_replace(HashMap::from([(1, config(32))]));
+        check(32);
+        let (prefill, configs) = tokio::sync::watch::channel(HashMap::from([(3, config(8))]));
+        assert!(parser.prefill.set(LogprobLimit::new(configs)).is_ok());
+        check(8);
+        decode.send_replace(HashMap::from([(1, config(5))]));
+        check(5);
+        decode.send_replace(HashMap::from([(1, config(32))]));
+        prefill.send_replace(HashMap::new());
+        check(32);
+        decode.send_replace(HashMap::from([(1, config(12))]));
+        drop(decode);
+        check(12);
+    }
+
+    #[test]
+    fn extra_messages_cannot_switch_a_completion_to_chat() {
+        // Match the frontend whether unknown parameters are rejected or ignored.
+        let body = br#"{"model":"m","prompt":"hi","messages":[{"role":"user","content":"hello"}]}"#;
+        let expected: NvCreateCompletionRequest = serde_json::from_slice(body).unwrap();
+        let parsed = test_parser().parse(RequestRoute::Completions, body);
+        match (expected.validate(), parsed) {
+            (Ok(()), Ok(ParsedRequest::Completion(_))) => {}
+            (Err(expected), Err(actual)) => assert_eq!(actual.to_string(), expected.to_string()),
+            _ => panic!("completion dispatch diverged from frontend validation"),
+        }
     }
 
     /// Regression test for a text `/v1/completions` prompt: the tokens
@@ -3055,8 +3504,18 @@ mod tests {
                 model_suffix: None,
             }
         };
+        let mut adapter = instance("ns", "adapter", WorkerType::Prefill);
+        if let DiscoveryInstance::Model { model_suffix, .. } = &mut adapter {
+            *model_suffix = Some("lora".into());
+        }
+        let mut adapter_card = instance("ns", "adapter-card", WorkerType::Prefill);
+        if let DiscoveryInstance::Model { card_json, .. } = &mut adapter_card {
+            card_json["lora"] = serde_json::json!({"name":"adapter"});
+        }
         let found = prefill_workers(
             vec![
+                adapter,
+                adapter_card,
                 instance("ns", "prefill-a", WorkerType::Prefill),
                 instance("ns", "decode", WorkerType::Decode),
                 instance("other", "prefill-c", WorkerType::Prefill),
@@ -3218,59 +3677,144 @@ mod tests {
         }
     }
 
+    fn test_workers() -> HashMap<u64, ModelRuntimeConfig> {
+        HashMap::from([
+            (7, ModelRuntimeConfig::default()),
+            (8, ModelRuntimeConfig::default()),
+        ])
+    }
+
+    async fn kv_router(
+        drt: &DistributedRuntime,
+        role: WorkerType,
+        router_policy_config: Option<String>,
+    ) -> KvRouter {
+        use dynamo_kv_router::config::KvRouterConfig;
+        use dynamo_router_host::SelectionPolicySource;
+        let endpoint = drt
+            .namespace(format!("epp-policy-class-{}", Uuid::new_v4()))
+            .unwrap()
+            .component("workers".to_string())
+            .unwrap()
+            .endpoint("generate");
+        let client = endpoint.client().await.unwrap();
+        let (_workers_tx, workers_rx) = tokio::sync::watch::channel(test_workers());
+        let config = KvRouterConfig {
+            use_kv_events: false,
+            router_track_active_blocks: false,
+            skip_initial_worker_wait: true,
+            router_policy_config,
+            ..Default::default()
+        };
+        KvRouter::new_with_worker_role(
+            endpoint,
+            client,
+            workers_rx,
+            None,
+            16,
+            SelectionPolicySource::Registry,
+            Some(config),
+            None,
+            Some(role),
+            role.as_str(),
+            None,
+            0,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn passthrough_respects_subset_and_rebinds_a_removed_worker() {
+        use dynamo_runtime::distributed::DistributedConfig;
+        let drt = DistributedRuntime::new(
+            Runtime::from_current().unwrap(),
+            DistributedConfig::process_local(),
+        )
+        .await
+        .unwrap();
+        let decode = kv_router(&drt, WorkerType::Decode, None).await;
+        // Model discovery advancing ahead of the scheduler's local worker catalog.
+        let mut live = test_workers();
+        live.get_mut(&8).unwrap().data_parallel_start_rank = 1;
+        let (workers, configs) = tokio::sync::watch::channel(live);
+        let index = RwLock::new(WorkerEndpointIndex {
+            endpoints: HashMap::from([(7, "a:80".into()), (8, "b:80".into())]),
+            ..Default::default()
+        });
+        let table =
+            SessionAffinity::with_config(SessionAffinityConfig::new(Duration::from_secs(60)))
+                .unwrap();
+        let sessions = PassthroughSessions::new(table, configs);
+        let request = RequestInfo {
+            request_id: "client-id".into(),
+            headers: vec![(HEADER_DYNAMO_SESSION_ID.into(), "session".into())],
+            body: Default::default(),
+            route: RequestRoute::Passthrough,
+            candidate_subset: vec![],
+        };
+        let pick = |worker| {
+            pick_passthrough(
+                &decode,
+                &index,
+                Some(&sessions),
+                &request,
+                Some(HashSet::from([worker])),
+            )
+        };
+        assert!(
+            matches!(pick(8).await, Err(PickError::NoEndpoints)),
+            "do not commit a stale rank"
+        );
+        assert!(sessions.leases.is_empty());
+        workers.send_replace(test_workers());
+        let first = pick(7).await.unwrap();
+        assert_eq!(first.endpoint, "a:80");
+        assert!(first.token_ids.is_none());
+        let id = first.reservation_id.unwrap();
+        assert!(sessions.leases.remove(&id).is_some());
+        decode.free(&id).await.unwrap();
+        assert!(
+            pick(8).await.is_err(),
+            "a live binding cannot escape a subset"
+        );
+        write_index(&index).endpoints.remove(&7);
+        let next = pick(8).await.unwrap();
+        assert_eq!(next.endpoint, "b:80");
+        let next_id = next.reservation_id.unwrap();
+        assert_ne!(next_id, id);
+        sessions.leases.remove(&next_id).unwrap();
+        decode.free(&next_id).await.unwrap();
+
+        // The pod can outlive the generate instance. Only discovery drops worker 8.
+        write_index(&index).endpoints.insert(7, "a:80".into());
+        assert!(
+            pick(7).await.is_err(),
+            "a live binding must stay on worker 8"
+        );
+        workers.send_modify(|live| {
+            live.remove(&8);
+        });
+        let rebound = pick(7)
+            .await
+            .expect("deregistered worker must not keep a session pinned");
+        assert_eq!(rebound.endpoint, "a:80");
+        let rebound_id = rebound.reservation_id.unwrap();
+        sessions.leases.remove(&rebound_id).unwrap();
+        decode.free(&rebound_id).await.unwrap();
+        assert!(sessions.leases.is_empty());
+        drt.shutdown();
+    }
+
     /// Prefill can run under its own advertised router configuration. Here prefill has no
     /// policy file, so its synthetic profile has no `priority`, while decode configures one.
     #[tokio::test]
     async fn unknown_prefill_class_fails_the_pick_instead_of_falling_back() {
-        use dynamo_kv_router::config::KvRouterConfig;
-        use dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig;
         use dynamo_router_host::prefill_router::PrefillError;
-        use dynamo_router_host::{KvRouter, SelectionPolicySource};
         use dynamo_runtime::distributed::DistributedConfig;
         use dynamo_scheduler::host::KvSchedulerError;
-
-        async fn kv_router(
-            drt: &DistributedRuntime,
-            role: WorkerType,
-            router_policy_config: Option<String>,
-        ) -> KvRouter {
-            let endpoint = drt
-                .namespace(format!("epp-policy-class-{}", Uuid::new_v4()))
-                .unwrap()
-                .component("workers".to_string())
-                .unwrap()
-                .endpoint("generate");
-            let client = endpoint.client().await.unwrap();
-            let (_workers_tx, workers_rx) = tokio::sync::watch::channel(HashMap::from([
-                (7, ModelRuntimeConfig::default()),
-                (8, ModelRuntimeConfig::default()),
-            ]));
-            let config = KvRouterConfig {
-                use_kv_events: false,
-                router_track_active_blocks: false,
-                skip_initial_worker_wait: true,
-                router_policy_config,
-                ..Default::default()
-            };
-            KvRouter::new_with_worker_role(
-                endpoint,
-                client,
-                workers_rx,
-                None,
-                16,
-                SelectionPolicySource::Registry,
-                Some(config),
-                None,
-                Some(role),
-                role.as_str(),
-                None,
-                0,
-                None,
-                None,
-            )
-            .await
-            .unwrap()
-        }
 
         let runtime = Runtime::from_current().unwrap();
         let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())

@@ -6353,7 +6353,7 @@ pub fn completions_router(
     state: Arc<service_v2::State>,
     path: Option<String>,
 ) -> (Vec<RouteDoc>, Router) {
-    let path = path.unwrap_or("/v1/completions".to_string());
+    let path = path.unwrap_or_else(|| super::COMPLETIONS_PATH.to_string());
     let doc = RouteDoc::new(axum::http::Method::POST, &path)
         .with_openapi_kind(super::OpenApiRouteKind::Completions);
     let router = Router::new()
@@ -6371,7 +6371,7 @@ pub fn chat_completions_router(
     template: Option<RequestTemplate>,
     path: Option<String>,
 ) -> (Vec<RouteDoc>, Router) {
-    let path = path.unwrap_or("/v1/chat/completions".to_string());
+    let path = path.unwrap_or_else(|| super::CHAT_COMPLETIONS_PATH.to_string());
     let doc = RouteDoc::new(axum::http::Method::POST, &path)
         .with_openapi_kind(super::OpenApiRouteKind::ChatCompletions);
     let router = Router::new()
@@ -6522,7 +6522,7 @@ pub fn list_models_router(
     path: Option<String>,
 ) -> (Vec<RouteDoc>, Router) {
     // Standard OpenAI compatible list models endpoint
-    let openai_path = path.unwrap_or("/v1/models".to_string());
+    let openai_path = path.unwrap_or_else(|| super::MODELS_PATH.to_string());
     let retrieve_path = format!("{}/{{*model_id}}", openai_path);
     let doc_for_openai = RouteDoc::new(axum::http::Method::GET, &openai_path);
     let doc_for_retrieve = RouteDoc::new(axum::http::Method::GET, &retrieve_path);

@@ -24,8 +24,8 @@ use crate::envoy_helpers::{self, metadata};
 use crate::log_budget::LogBudget;
 use crate::metrics::{self, Stage};
 use crate::picker::{
-    CacheSaltForwarding, Endpoint, EndpointPicker, PickError, PickTimings, RequestInfo,
-    ResponseUsage,
+    CacheSaltForwarding, EndpointPicker, PickError, PickTimings, RequestInfo, RequestRoute,
+    ResponseUsage, Routes,
 };
 use crate::proto::envoy::service::ext_proc::v3::{
     self as ext_proc, ProcessingRequest, ProcessingResponse,
@@ -43,8 +43,6 @@ use serde_json::value::RawValue;
 enum StreamState {
     RequestReceived,
     HeaderRequestResponseComplete,
-    BodyRequestResponsesComplete,
-    TrailerRequestResponsesComplete,
     ResponseReceived,
     HeaderResponseResponseComplete,
     BodyResponseResponsesComplete,
@@ -54,9 +52,6 @@ enum StreamState {
 /// Per-request context carried across the lifetime of one HTTP stream.
 struct RequestContext {
     state: StreamState,
-    target_endpoint: String,
-    incoming_model_name: String,
-    target_model_name: String,
     request_id: String,
     /// Booking id the picker returned from `pick()` for this stream's load
     /// reservation (`None` if it booked nothing). Handed back to the lifecycle
@@ -66,8 +61,8 @@ struct RequestContext {
     response_size: usize,
     response_complete: bool,
     model_server_streaming: bool,
+    request_route: Option<RequestRoute>,
     body_routed: bool,
-    prefill_complete_signaled: bool,
 
     /// Set once we've validated the gateway's `ProtocolConfiguration`.
     /// `protocol_config` may appear on every `ProcessingRequest`; we only
@@ -109,17 +104,14 @@ impl RequestContext {
     fn new() -> Self {
         Self {
             state: StreamState::RequestReceived,
-            target_endpoint: String::new(),
-            incoming_model_name: String::new(),
-            target_model_name: String::new(),
             request_id: String::new(),
             booking_id: None,
             request_size: 0,
             response_size: 0,
             response_complete: false,
             model_server_streaming: false,
+            request_route: None,
             body_routed: false,
-            prefill_complete_signaled: false,
             protocol_validated: false,
             request_headers: Vec::new(),
             request_metadata: HashMap::new(),
@@ -138,6 +130,49 @@ impl RequestContext {
             connection_streams: None,
             trace: StreamTrace::default(),
         }
+    }
+
+    fn take_request(&mut self, route: RequestRoute, body: Bytes) -> RequestInfo {
+        RequestInfo {
+            route,
+            request_id: self.request_id.clone(),
+            headers: std::mem::take(&mut self.request_headers),
+            body,
+            candidate_subset: extract_candidate_subset(&self.request_metadata),
+        }
+    }
+
+    fn finish_request_body(&mut self, route: RequestRoute, buffer: &mut Vec<u8>) -> RequestInfo {
+        self.trace.body_eos = self.since_headers();
+        if let Some(elapsed) = self.trace.body_eos {
+            metrics::observe_stage(Stage::ReceiveBody, elapsed);
+        }
+        self.take_request(route, Bytes::from(std::mem::take(buffer)))
+    }
+
+    fn mark_routed(&mut self) {
+        self.routed_at = Some(Instant::now());
+        self.trace.routed = self.since_headers();
+    }
+
+    /// Return true once, for the first non-empty chunk after routing.
+    fn record_response_chunk(&mut self, body: &ext_proc::HttpBody) -> bool {
+        self.trace.record_chunk(Instant::now());
+        if body.body.is_empty() {
+            return false;
+        }
+        let Some(routed) = self.routed_at.take() else {
+            return false;
+        };
+        self.trace.first_chunk = self.since_headers();
+        // A unary response's first chunk is the whole answer. An error body is no token.
+        if self.model_server_streaming && self.response_succeeded() {
+            metrics::observe_stage(Stage::FirstResponse, routed.elapsed());
+            if let Some(elapsed) = self.trace.first_chunk {
+                metrics::observe_stage(Stage::EppTtft, elapsed);
+            }
+        }
+        true
     }
 
     /// Time since the request headers arrived: the offsets in the stream
@@ -190,23 +225,10 @@ impl RequestContext {
             self.state = StreamState::HeaderRequestResponseComplete;
         }
 
-        if self.state == StreamState::HeaderRequestResponseComplete
-            && !self.req_body_resp.is_empty()
-        {
-            tracing::debug!(
-                count = self.req_body_resp.len(),
-                "[WIRE] Sending req_body_resp to Envoy"
-            );
-            out.append(&mut self.req_body_resp);
-            self.state = StreamState::BodyRequestResponsesComplete;
-        }
-
-        if self.state == StreamState::BodyRequestResponsesComplete
-            && let Some(resp) = self.req_trailer_resp.take()
-        {
-            out.push(resp);
-            self.state = StreamState::TrailerRequestResponsesComplete;
-        }
+        // Generation queues its complete body with the headers. A passthrough
+        // upload can continue even after the worker starts its response.
+        out.append(&mut self.req_body_resp);
+        out.extend(self.req_trailer_resp.take());
 
         if self.state == StreamState::ResponseReceived
             && let Some(resp) = self.resp_header_resp.take()
@@ -279,6 +301,8 @@ struct StreamTrace {
     outcome: Option<Outcome>,
     /// Request body messages received.
     body_msgs: u32,
+    /// Passthrough selection starts at headers, without waiting for a body.
+    header_pick: bool,
     /// The end of the request body.
     body_eos: Option<Duration>,
     /// The routing decision and the forwarded body ready.
@@ -321,7 +345,8 @@ impl StreamTrace {
         let elapsed = |from: Option<Duration>, to: Option<Duration>| {
             from.zip(to).map(|(from, to)| to.saturating_sub(from))
         };
-        let pick = elapsed(self.body_eos, self.routed.or(end));
+        let pick_start = self.body_eos.or(self.header_pick.then_some(Duration::ZERO));
+        let pick = elapsed(pick_start, self.routed.or(end));
         self.max_chunk_gap >= SLOW_GAP
             || (self.streamed
                 && elapsed(self.routed, self.response_headers).is_some_and(|d| d >= SLOW_GAP))
@@ -499,11 +524,21 @@ fn log_stream_summary(ctx: &RequestContext) {
 /// pod reflector), so pickers always receive an empty endpoint slice.
 pub struct ExtProcServer<P: EndpointPicker> {
     picker: Arc<P>,
+    passthrough: bool,
 }
 
 impl<P: EndpointPicker> ExtProcServer<P> {
     pub fn new(picker: Arc<P>) -> Self {
-        Self { picker }
+        Self {
+            picker,
+            passthrough: false,
+        }
+    }
+
+    /// Forward undeclared paths by load without inspecting their bodies.
+    pub fn with_passthrough(mut self, enabled: bool) -> Self {
+        self.passthrough = enabled;
+        self
     }
 
     /// Create a `tonic` service ready for registration on a gRPC server.
@@ -514,12 +549,6 @@ impl<P: EndpointPicker> ExtProcServer<P> {
     /// Handle request headers phase.
     fn handle_request_headers(ctx: &mut RequestContext, hdr: &ext_proc::HttpHeaders) {
         ctx.headers_received_at = Some(Instant::now());
-        // Collect headers and resolve the request ID for every request,
-        // including header-only (end_of_stream) requests such as GET /v1/models.
-        // The body-less case is routed later via `handle_header_only_request`,
-        // but it still relies on `ctx.request_headers` / `ctx.request_id` being
-        // populated here — both for the `RequestInfo` contract passed to the
-        // picker and for the stream-end bookkeeping keyed on the request ID.
         if let Some(header_map) = &hdr.headers {
             ctx.request_headers = envoy_helpers::collect_headers(header_map);
             // Client-owned routing metadata must not influence selection. A
@@ -544,73 +573,36 @@ impl<P: EndpointPicker> ExtProcServer<P> {
         }
     }
 
-    /// Handle a header-only request (EndOfStream on headers, no body).
-    async fn handle_header_only_request(
+    /// Header-only and generation routes share selection and booking ownership.
+    async fn pick_endpoint(
         picker: &P,
         ctx: &mut RequestContext,
-        endpoints: &[Endpoint],
+        req_info: RequestInfo,
     ) -> Result<(), ExtProcError> {
-        let req_info = RequestInfo {
-            request_id: ctx.request_id.clone(),
-            headers: ctx.request_headers.clone(),
-            body: Bytes::new(),
-            model: String::new(),
-            candidate_subset: vec![],
-        };
-
-        let result = picker
-            .pick(&req_info, endpoints)
-            .await
-            .map_err(ExtProcError::from_pick_error)?;
-
-        ctx.booking_id = result.reservation_id.clone();
-        ctx.target_endpoint = result.endpoint.clone();
-        ctx.req_header_resp = Some(envoy_helpers::build_request_header_response(
-            &result.endpoint,
-            None,
-            &result.headers,
-            result.selected_prefill_endpoint.as_deref(),
-        ));
-        Ok(())
-    }
-
-    /// Handle request body phase: extract model, call picker.
-    async fn handle_request_body(
-        picker: &P,
-        ctx: &mut RequestContext,
-        raw_body: Bytes,
-        endpoints: &[Endpoint],
-    ) -> Result<(), ExtProcError> {
-        ctx.request_size = raw_body.len();
-
-        let probe_started = Instant::now();
-        let model = extract_model_from_body(&raw_body);
-        let model_probe = probe_started.elapsed();
-        metrics::observe_stage(Stage::ModelProbe, model_probe);
-        let candidate_subset = extract_candidate_subset(&ctx.request_metadata);
-
-        let req_info = RequestInfo {
-            request_id: ctx.request_id.clone(),
-            headers: ctx.request_headers.clone(),
-            // Cheap refcount clone; the picker/renderer share this buffer.
-            body: raw_body.clone(),
-            model: model.clone(),
-            candidate_subset,
-        };
-
-        let picked = {
-            let started = Instant::now();
-            let picked = picker.pick(&req_info, endpoints).await;
+        ctx.trace.header_pick = req_info.route == RequestRoute::Passthrough;
+        let started = (req_info.route != RequestRoute::Models).then(Instant::now);
+        let picked = picker.pick(&req_info, &[]).await;
+        if let Some(started) = started {
             metrics::observe_stage(Stage::Pick, started.elapsed());
-            picked
-        };
+        }
         let result = picked.map_err(ExtProcError::from_pick_error)?;
 
+        ctx.booking_id = result.reservation_id;
+        if !req_info.route.requires_body() {
+            ctx.req_header_resp = Some(envoy_helpers::build_request_header_response(
+                &result.endpoint,
+                None,
+                &result.headers,
+                result.selected_prefill_endpoint.as_deref(),
+            ));
+            if ctx.trace.header_pick {
+                ctx.mark_routed();
+            }
+            return Ok(());
+        }
+
+        let raw_body = req_info.body;
         ctx.body_routed = true;
-        ctx.booking_id = result.reservation_id.clone();
-        ctx.target_endpoint = result.endpoint.clone();
-        ctx.incoming_model_name = model;
-        ctx.target_model_name = ctx.incoming_model_name.clone();
         let timings = result.timings;
         ctx.trace.timings = timings;
         // One line per request, joinable with the client's records by
@@ -625,7 +617,6 @@ impl<P: EndpointPicker> ExtProcServer<P> {
             prompt_tokens = timings.map(|t| t.prompt_tokens),
             body_bytes_in = raw_body.len(),
             receive_body_us = ctx.trace.body_eos.map(micros),
-            model_probe_us = micros(model_probe),
             parse_us = timings.map(|t| micros(t.parse)),
             blocking_wait_us = timings.and_then(|t| t.blocking_wait).map(micros),
             template_us = timings.and_then(|t| t.template).map(micros),
@@ -638,8 +629,7 @@ impl<P: EndpointPicker> ExtProcServer<P> {
             tracing::debug!(key = %k, value = %v, "[MUTATION] Routing header going into ext_proc set_headers");
         }
 
-        // Only the rewrite path allocates a new body; otherwise the unchanged
-        // body is a cheap `Bytes` clone.
+        // Only the rewrite path allocates a new body.
         let cache_salt = match result.cache_salt_forwarding {
             CacheSaltForwarding::RawEngine => result.cache_namespace.as_deref(),
             CacheSaltForwarding::Preserve => None,
@@ -674,11 +664,11 @@ impl<P: EndpointPicker> ExtProcServer<P> {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "Failed to rewrite request body, forwarding original body");
-                    raw_body.clone()
+                    raw_body
                 }
             }
         } else {
-            raw_body.clone()
+            raw_body
         };
 
         // Only send NEW headers (routing headers from the picker) in the
@@ -704,14 +694,16 @@ impl<P: EndpointPicker> ExtProcServer<P> {
         ));
 
         ctx.trace.body_bytes_out = forwarded_body.len();
-        ctx.req_body_resp = envoy_helpers::build_request_body_responses(&forwarded_body);
+        ctx.req_body_resp = envoy_helpers::build_request_body_chunk_responses(
+            &forwarded_body,
+            ctx.req_trailer_resp.is_none(),
+        );
         tracing::debug!(
             has_header_resp = ctx.req_header_resp.is_some(),
             body_resp_count = ctx.req_body_resp.len(),
             "[MUTATION] Responses prepared, waiting for drain"
         );
-        ctx.routed_at = Some(Instant::now());
-        ctx.trace.routed = ctx.since_headers();
+        ctx.mark_routed();
 
         Ok(())
     }
@@ -739,33 +731,16 @@ impl<P: EndpointPicker> ExtProcServer<P> {
         let chunk = &body.body;
         ctx.response_size += chunk.len();
 
-        if ctx.model_server_streaming {
-            // Reassemble SSE across Envoy chunk boundaries before parsing usage.
-            ingest_streaming_usage(ctx, chunk, end_of_stream);
-            if end_of_stream {
-                ctx.response_complete = true;
+        if ctx.request_route != Some(RequestRoute::Passthrough) {
+            if ctx.model_server_streaming {
+                ingest_streaming_usage(ctx, chunk, end_of_stream);
+            } else if end_of_stream {
+                ctx.parsed_usage = parse_unary_usage(chunk);
             }
-            let rewritten = envoy_helpers::rewrite_model_name(
-                chunk,
-                &ctx.target_model_name,
-                &ctx.incoming_model_name,
-            );
-            ctx.resp_body_resp =
-                envoy_helpers::build_response_body_responses(&rewritten, end_of_stream, None);
-        } else if end_of_stream {
-            ctx.response_complete = true;
-            // Non-streaming: `chunk` is the fully buffered JSON body.
-            if let Some(usage) = parse_unary_usage(chunk) {
-                ctx.parsed_usage = Some(usage);
-            }
-            let rewritten = envoy_helpers::rewrite_model_name(
-                chunk,
-                &ctx.target_model_name,
-                &ctx.incoming_model_name,
-            );
-            ctx.resp_body_resp =
-                envoy_helpers::build_response_body_responses(&rewritten, true, None);
         }
+        ctx.response_complete = end_of_stream;
+        ctx.resp_body_resp =
+            envoy_helpers::build_response_body_responses(chunk, end_of_stream, None);
     }
 }
 
@@ -892,6 +867,7 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
         let connection = request.extensions().get::<Arc<Connection>>().cloned();
         let mut inbound = request.into_inner();
         let picker = self.picker.clone();
+        let passthrough = self.passthrough;
 
         let (tx, rx) = mpsc::channel::<Result<ProcessingResponse, Status>>(32);
         let output_stream = ReceiverStream::new(rx);
@@ -919,12 +895,8 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                             processing_request::Request::RequestHeaders(_)
                                 | processing_request::Request::RequestBody(_)
                         )
-                    ) {
-                        ctx.request_metadata = req
-                            .metadata_context
-                            .take()
-                            .map(|metadata| metadata.filter_metadata)
-                            .unwrap_or_default();
+                    ) && let Some(metadata) = req.metadata_context.take() {
+                        ctx.request_metadata = metadata.filter_metadata;
                     }
 
                     if let Some(ref pc) = req.protocol_config {
@@ -941,40 +913,40 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                         }
                     }
 
+                    let mut pending_pick = None;
                     match req.request {
                         Some(processing_request::Request::RequestHeaders(ref hdr)) => {
                             tracing::debug!(
                                 eos = hdr.end_of_stream,
                                 "[MSG-ORDER] Received RequestHeaders from Envoy"
                             );
+                            if ctx.request_route.is_some() {
+                                return Err(Status::failed_precondition("duplicate request headers"));
+                            }
                             ExtProcServer::<P>::handle_request_headers(&mut ctx, hdr);
 
-                            if hdr.end_of_stream {
-                                // Same cancellation race as the body path below:
-                                // if the stream closes while the header-only pick
-                                // is queued, drop the pick future to cancel it.
-                                let routed = tokio::select! {
-                                    biased;
-                                    _ = tx.closed() => {
-                                        tracing::debug!(
-                                            request_id = %ctx.request_id,
-                                            "ext_proc stream closed during selection; cancelling"
-                                        );
-                                        ctx.trace.outcome = Some(Outcome::Cancelled);
-                                        return Ok(());
-                                    }
-                                    result = ExtProcServer::handle_header_only_request(
-                                        &*picker,
-                                        &mut ctx,
-                                        &[],
-                                    ) => result,
-                                };
-                                if let Err(e) = routed {
-                                    ctx.trace.outcome = Some(Outcome::PickError);
-                                    let resp = e.into_processing_response();
-                                    let _ = tx.send(Ok(resp)).await;
-                                    return Ok(());
-                                }
+                            let Some(route) =
+                                resolve_route(&ctx.request_headers, P::ROUTES, passthrough)
+                            else {
+                                ctx.trace.outcome = Some(Outcome::PickError);
+                                let resp = envoy_helpers::build_error_response(
+                                    StatusCode::NotFound,
+                                    Some("unsupported request path"),
+                                );
+                                let _ = tx.send(Ok(resp)).await;
+                                return Ok(());
+                            };
+                            ctx.request_route = Some(route);
+                            if !route.requires_body() {
+                                pending_pick = Some(ctx.take_request(route, Bytes::new()));
+                            } else if hdr.end_of_stream {
+                                ctx.trace.outcome = Some(Outcome::PickError);
+                                let resp = envoy_helpers::build_error_response(
+                                    StatusCode::BadRequest,
+                                    Some("missing request body"),
+                                );
+                                let _ = tx.send(Ok(resp)).await;
+                                return Ok(());
                             }
                         }
                         Some(processing_request::Request::RequestBody(ref body)) => {
@@ -983,52 +955,43 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                                 body_len = body.body.len(),
                                 "[MSG-ORDER] Received RequestBody from Envoy"
                             );
-                            body_buf.extend_from_slice(&body.body);
+                            let Some(route) = ctx.request_route else {
+                                return Err(Status::failed_precondition(
+                                    "request body before headers",
+                                ));
+                            };
                             ctx.trace.body_msgs += 1;
-
-                            if body.end_of_stream {
-                                if let Some(received) = ctx.headers_received_at {
-                                    metrics::observe_stage(Stage::ReceiveBody, received.elapsed());
+                            ctx.request_size += body.body.len();
+                            if !route.requires_body() {
+                                // FULL_DUPLEX_STREAMED requires an explicit reply to relay bytes.
+                                ctx.trace.body_bytes_out += body.body.len();
+                                ctx.req_body_resp = envoy_helpers::build_request_body_chunk_responses(
+                                    &body.body,
+                                    body.end_of_stream,
+                                );
+                            } else {
+                                body_buf.extend_from_slice(&body.body);
+                                if !body.end_of_stream {
+                                    continue;
                                 }
-                                ctx.trace.body_eos = ctx.since_headers();
-                                // Freeze the accumulated body once into `Bytes`
-                                // (moves the Vec, no copy); downstream sharing is
-                                // by cheap refcount clone.
-                                let raw_body = Bytes::from(std::mem::take(&mut body_buf));
-                                // Race selection against the client dropping the
-                                // stream. If Envoy closes it while `pick()` is
-                                // queued in the selector, dropping the pick future
-                                // closes the scheduler's response receiver, so the
-                                // queued request is cancelled (its capacity
-                                // reservation is skipped/released) instead of
-                                // booking for a request that is already gone.
-                                // Biased: check closure before polling the pick.
-                                let routed = tokio::select! {
-                                    biased;
-                                    _ = tx.closed() => {
-                                        tracing::debug!(
-                                            request_id = %ctx.request_id,
-                                            "ext_proc stream closed during selection; cancelling"
-                                        );
-                                        ctx.trace.outcome = Some(Outcome::Cancelled);
-                                        return Ok(());
-                                    }
-                                    result = ExtProcServer::handle_request_body(
-                                        &*picker,
-                                        &mut ctx,
-                                        raw_body,
-                                        &[],
-                                    ) => result,
-                                };
-                                if let Err(e) = routed {
-                                    ctx.trace.outcome = Some(Outcome::PickError);
-                                    let resp = e.into_processing_response();
-                                    let _ = tx.send(Ok(resp)).await;
-                                    return Ok(());
-                                }
+                                pending_pick = Some(ctx.finish_request_body(route, &mut body_buf));
                             }
                         }
-                        Some(processing_request::Request::RequestTrailers(_)) => {}
+                        Some(processing_request::Request::RequestTrailers(_)) => {
+                            let Some(route) = ctx.request_route else {
+                                return Err(Status::failed_precondition("request trailers before headers"));
+                            };
+                            // With trailers, the last body frame does not carry EOS.
+                            if route.requires_body() && !ctx.body_routed {
+                                pending_pick = Some(ctx.finish_request_body(route, &mut body_buf));
+                            }
+                            ctx.req_trailer_resp = Some(ProcessingResponse {
+                                response: Some(ext_proc::processing_response::Response::RequestTrailers(
+                                    ext_proc::TrailersResponse::default(),
+                                )),
+                                ..Default::default()
+                            });
+                        }
                         Some(processing_request::Request::ResponseHeaders(ref hdr)) => {
                             ExtProcServer::<P>::handle_response_headers(&mut ctx, hdr);
                             // Like the first-token stages: a unary response's
@@ -1043,36 +1006,9 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                             ctx.trace.streamed = ctx.model_server_streaming;
                         }
                         Some(processing_request::Request::ResponseBody(ref body)) => {
-                            ctx.trace.record_chunk(Instant::now());
-                            // Signal prefill completion on the first non-empty
-                            // response body chunk (the first generated token).
-                            // In streaming mode the upstream flushes HTTP
-                            // response headers before producing any token, so
-                            // signaling on ResponseHeaders would release prefill
-                            // bookkeeping before decode actually starts. The
-                            // first non-empty body chunk is the earliest signal
-                            // that prefill produced output and decode is underway.
-                            if ctx.body_routed
-                                && !ctx.prefill_complete_signaled
-                                && !body.body.is_empty()
-                            {
-                                ctx.prefill_complete_signaled = true;
-                                // A first token only in a streamed 2xx response:
-                                // a unary response's first chunk is the whole
-                                // answer, and an error body is no token.
-                                let routed = ctx.routed_at.take();
-                                if ctx.model_server_streaming && ctx.response_succeeded() {
-                                    if let Some(routed) = routed {
-                                        metrics::observe_stage(
-                                            Stage::FirstResponse,
-                                            routed.elapsed(),
-                                        );
-                                    }
-                                    if let Some(received) = ctx.headers_received_at {
-                                        metrics::observe_stage(Stage::EppTtft, received.elapsed());
-                                    }
-                                }
-                                ctx.trace.first_chunk = ctx.since_headers();
+                            // Streaming headers can precede generation. Only the first
+                            // non-empty chunk of a generation route releases prefill.
+                            if ctx.record_response_chunk(body) && ctx.body_routed {
                                 // Hand back the picker's own booking id (falls
                                 // back to request_id if it booked nothing).
                                 let booking_id = ctx
@@ -1094,7 +1030,9 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
 
                             // TODO(epp-output-tracking): Parse generated-token progress and
                             // update router output blocks instead of tracking only phase changes.
-                            if ctx.model_server_streaming {
+                            if ctx.model_server_streaming
+                                || ctx.request_route == Some(RequestRoute::Passthrough)
+                            {
                                 ExtProcServer::<P>::handle_response_body(&mut ctx, body);
                             } else {
                                 resp_body_buf.extend_from_slice(&body.body);
@@ -1128,6 +1066,23 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
                         }
                     }
 
+                    if let Some(info) = pending_pick {
+                        // Dropping a queued pick retracts it and releases any reservation.
+                        let routed = tokio::select! {
+                            biased;
+                            _ = tx.closed() => {
+                                ctx.trace.outcome = Some(Outcome::Cancelled);
+                                return Ok(());
+                            }
+                            result = ExtProcServer::pick_endpoint(&*picker, &mut ctx, info) => result,
+                        };
+                        if let Err(e) = routed {
+                            ctx.trace.outcome = Some(Outcome::PickError);
+                            let _ = tx.send(Ok(e.into_processing_response())).await;
+                            return Ok(());
+                        }
+                    }
+
                     let responses = ctx.drain_pending_responses();
                     for resp in responses {
                         if tx.send(Ok(resp)).await.is_err() {
@@ -1156,17 +1111,14 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
             // work continuing after an ext_proc disconnect affect booking ownership.
             // Notify the picker that this request is complete so it can free
             // router bookkeeping state.
-            if ctx.body_routed && !ctx.request_id.is_empty() {
-                let booking_id = ctx
-                    .booking_id
-                    .clone()
-                    .unwrap_or_else(|| ctx.request_id.clone());
+            if ctx.body_routed || ctx.booking_id.is_some() {
+                let booking_id = ctx.booking_id.as_deref().unwrap_or(&ctx.request_id);
                 let usage = ctx.parsed_usage.take();
                 if let Some(cached_tokens) = usage.as_ref().and_then(|u| u.cached_tokens) {
                     metrics::observe_cached_tokens(cached_tokens);
                 }
                 picker
-                    .on_request_complete_with_usage(&booking_id, usage)
+                    .on_request_complete_with_usage(booking_id, usage)
                     .await;
             }
         });
@@ -1183,9 +1135,9 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
 /// contract this EPP requires: `FULL_DUPLEX_STREAMED` on both body
 /// directions.
 ///
-/// **Request direction.** We build the `RequestHeaders` response only after
+/// **Request direction.** Generation routes build the `RequestHeaders` response after
 /// receiving the request body, because:
-///   * The body holds the chat-completion prompt.
+///   * The body holds the prompt or chat messages.
 ///   * We tokenize it.
 ///   * We feed those tokens to the KV-aware router to choose a worker.
 ///   * The chosen worker becomes the value of `x-dynamo-worker-instance-id` /
@@ -1206,12 +1158,11 @@ impl<P: EndpointPicker> ExternalProcessor for ExtProcServer<P> {
 /// `false` alongside `FULL_DUPLEX_STREAMED`.
 ///
 /// **Response direction.** `response_body_mode` defaults to `NONE` in Envoy,
-/// which delivers no `ResponseBody` messages at all. Three behaviours depend
-/// on receiving them, and all three fail silently under `NONE`:
+/// which delivers no `ResponseBody` messages at all. Two behaviours depend
+/// on receiving them, and both fail silently under `NONE`:
 ///   * `on_prefill_complete` fires on the first non-empty body chunk, so
 ///     disaggregated prefill bookkeeping would stay held for the whole stream.
 ///   * Token usage (`cached_tokens`) is parsed out of the terminal chunk.
-///   * Model-name rewriting mutates body bytes on their way to the client.
 ///
 /// Streaming the response also requires `FULL_DUPLEX_STREAMED` specifically:
 /// the buffering modes hold the whole body before handing it over, which
@@ -1248,9 +1199,9 @@ fn validate_protocol_config(
         "ext_proc filter must be configured with request_body_mode=FULL_DUPLEX_STREAMED \
          and response_body_mode=FULL_DUPLEX_STREAMED; got \
          request_body_mode={request_mode:?}, response_body_mode={response_mode:?}. \
-         The Rust EPP defers its RequestHeaders response until after it has tokenized \
+         For generation requests the Rust EPP defers its RequestHeaders response until it has tokenized \
          the body and selected a worker, and it reads response bodies to signal prefill \
-         completion, parse token usage, and rewrite the model name."
+         completion and parse token usage."
     );
     tracing::error!(
         request_body_mode = pc.request_body_mode,
@@ -1315,17 +1266,30 @@ fn tagged_cache_salt(cache_salt: &str) -> String {
     format!("{DYNAMO_CACHE_SALT_PREFIX}{cache_salt}")
 }
 
-/// Extract the "model" field from a JSON request body.
-fn extract_model_from_body(body: &[u8]) -> String {
-    #[derive(serde::Deserialize)]
-    struct ModelField {
-        model: Option<String>,
+/// Prefer the gateway's path. A lower-priority header cannot override an
+/// explicit, unsupported path. Match only the path, never a query parameter.
+fn resolve_route(
+    headers: &[(String, String)],
+    routes: Routes,
+    passthrough: bool,
+) -> Option<RequestRoute> {
+    let path = [":path", "x-original-path", "x-forwarded-path"]
+        .into_iter()
+        .find_map(|key| envoy_helpers::find_header(headers, key).filter(|v| !v.is_empty()))?;
+    let path = path.split_once('?').map_or(path, |(path, _)| path);
+    if !path.starts_with('/') {
+        return None;
     }
-
-    serde_json::from_slice::<ModelField>(body)
-        .ok()
-        .and_then(|m| m.model)
-        .unwrap_or_default()
+    routes
+        .iter()
+        .filter(|(suffix, _)| path.ends_with(suffix))
+        .max_by_key(|(suffix, _)| suffix.len())
+        .map(|(_, route)| *route)
+        .filter(|route| {
+            *route != RequestRoute::Models
+                || envoy_helpers::find_header(headers, ":method").is_none_or(|m| m == "GET")
+        })
+        .or(passthrough.then_some(RequestRoute::Passthrough))
 }
 
 /// Extract the candidate endpoint subset from ext-proc request metadata.
@@ -1457,7 +1421,7 @@ mod tests {
 
     use tokio::sync::Notify;
 
-    use crate::picker::{PickError, PickResult};
+    use crate::picker::{Endpoint, PickError, PickResult};
     use crate::proto::envoy::config::core::v3::{HeaderMap, HeaderValue};
     use crate::proto::envoy::service::ext_proc::v3::{
         HttpBody, HttpHeaders, ProcessingRequest,
@@ -1494,7 +1458,7 @@ mod tests {
         use crate::proto::envoy::extensions::filters::http::ext_proc::v3::processing_mode::BodySendMode;
 
         // Envoy's default. Without response bodies the EPP never signals
-        // prefill completion, parses usage, or rewrites the model name.
+        // prefill completion or parses usage.
         let err = validate_protocol_config(&protocol_config(
             BodySendMode::FullDuplexStreamed as i32,
             BodySendMode::None as i32,
@@ -1739,6 +1703,8 @@ mod tests {
 
     #[tonic::async_trait]
     impl EndpointPicker for Tracker {
+        const ROUTES: Routes = crate::Router::ROUTES;
+
         async fn pick(&self, _: &RequestInfo, _: &[Endpoint]) -> Result<PickResult, PickError> {
             self.add.fetch_add(1, Ordering::SeqCst);
             if let Some(block) = &self.block {
@@ -1776,15 +1742,20 @@ mod tests {
 
     // Spin up a GRPC server and create a gRPC bi-directional stream
     async fn connect(t: Arc<Tracker>) -> ExternalProcessorClient<tonic::transport::Channel> {
+        connect_server(ExtProcServer::new(t)).await
+    }
+
+    async fn connect_server(
+        server: ExtProcServer<Tracker>,
+    ) -> ExternalProcessorClient<tonic::transport::Channel> {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        let svc = ExtProcServer::new(t).into_service();
+        let svc = server.into_service();
         tokio::spawn(
             tonic::transport::Server::builder()
                 .add_service(svc)
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(l)),
         );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         ExternalProcessorClient::new(
             tonic::transport::Channel::from_shared(format!("http://{addr}"))
                 .unwrap()
@@ -1794,6 +1765,294 @@ mod tests {
         )
     }
 
+    fn request_headers(headers: &[(&str, &str)], end_of_stream: bool) -> ProcessingRequest {
+        ProcessingRequest {
+            request: Some(ProcReq::RequestHeaders(HttpHeaders {
+                headers: Some(HeaderMap {
+                    headers: headers
+                        .iter()
+                        .map(|(key, value)| HeaderValue {
+                            key: (*key).into(),
+                            raw_value: value.as_bytes().to_vec(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                }),
+                end_of_stream,
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_undeclared_paths_before_body() {
+        use ext_proc::processing_response::Response;
+
+        let tracker = Arc::new(Tracker::agg());
+        let mut client = connect(tracker.clone()).await;
+        use StatusCode::{BadRequest, NotFound};
+        for (headers, expected) in [
+            (
+                request_headers(&[(":path", "/v1/embeddings")], false),
+                NotFound,
+            ),
+            (request_headers(&[(":path", "/unknown")], true), NotFound),
+            (request_headers(&[], false), NotFound),
+            (
+                request_headers(&[(":path", "/v1/models"), (":method", "POST")], false),
+                NotFound,
+            ),
+            (
+                request_headers(&[(":path", "/v1/completions")], true),
+                BadRequest,
+            ),
+        ] {
+            // Keep the request open without ever sending a body.
+            let input = tokio_stream::iter([headers]).chain(tokio_stream::pending());
+            let mut output = client.process(input).await.unwrap().into_inner();
+            let reply = tokio::time::timeout(Duration::from_secs(2), output.message())
+                .await
+                .expect("EPP waited for a body on an undeclared path")
+                .unwrap()
+                .unwrap();
+            let Some(Response::ImmediateResponse(error)) = reply.response else {
+                panic!("expected an immediate error, got {reply:?}");
+            };
+            assert_eq!(error.status.unwrap().code, expected as i32);
+        }
+        assert_eq!(tracker.add.load(Ordering::SeqCst), 0);
+        assert_eq!(tracker.free.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn picker_routes_use_path_precedence_and_longest_suffix() {
+        use RequestRoute::{ChatCompletions, Completions, Models, Passthrough};
+
+        let route = |routes, pairs: &[(&str, &str)], passthrough| {
+            let headers = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<Vec<_>>();
+            resolve_route(&headers, routes, passthrough)
+        };
+        let runtime = crate::Router::ROUTES;
+        let standalone = crate::EppRouter::ROUTES;
+        let prefixed = &[(":path", "/gateway/v1/chat/completions?stream=true")];
+        let forwarded = &[("X-Forwarded-Path", "/v1/models?limit=10")];
+        let original = &[
+            ("x-forwarded-path", "/v1/models"),
+            ("X-Original-Path", "/api/v1/chat/completions"),
+        ];
+        let unknown = &[
+            ("x-original-path", "/v1/models"),
+            (":path", "/unknown?next=/v1/models"),
+        ];
+        for routes in [runtime, standalone] {
+            assert_eq!(route(routes, prefixed, false), Some(ChatCompletions));
+            assert_eq!(route(routes, forwarded, false), Some(Models));
+            assert_eq!(route(routes, original, false), Some(ChatCompletions));
+            assert_eq!(route(routes, unknown, false), None);
+            assert_eq!(route(routes, unknown, true), Some(Passthrough));
+            assert_eq!(route(routes, &[], true), None);
+            for path in [
+                "/v1/responses",
+                "/v1/messages",
+                "/v1/embeddings",
+                "/v1/chat/completions/",
+                "/v1/chat/completions/render",
+            ] {
+                assert_eq!(route(routes, &[(":path", path)], false), None, "{path}");
+            }
+        }
+        let completions = &[(":path", "/api/v1/completions?model=xyz")];
+        assert_eq!(route(runtime, completions, false), Some(Completions));
+        assert_eq!(route(runtime, completions, true), Some(Completions));
+        assert_eq!(route(standalone, completions, false), None);
+        assert_eq!(route(standalone, completions, true), Some(Passthrough));
+        assert_eq!(
+            route(
+                &[
+                    ("/completions", Completions),
+                    ("/chat/completions", ChatCompletions)
+                ],
+                &[(":path", "/v1/chat/completions")],
+                false
+            ),
+            Some(ChatCompletions)
+        );
+    }
+
+    #[tokio::test]
+    async fn passthrough_times_the_first_chunk_without_prefill() {
+        let mut ctx = RequestContext::new();
+        ctx.headers_received_at = Some(Instant::now());
+        let request = ctx.take_request(RequestRoute::Passthrough, Bytes::new());
+        assert!(
+            ExtProcServer::<Tracker>::pick_endpoint(&Tracker::agg(), &mut ctx, request)
+                .await
+                .is_ok()
+        );
+        assert!(ctx.trace.routed.is_some() && ctx.routed_at.is_some());
+        assert!(!ctx.body_routed);
+
+        ctx.model_server_streaming = true;
+        assert!(!ctx.record_response_chunk(&HttpBody::default()));
+        assert!(ctx.trace.first_chunk.is_none());
+        let token = HttpBody {
+            body: vec![1],
+            end_of_stream: false,
+        };
+        assert!(ctx.record_response_chunk(&token));
+        let first = ctx.trace.first_chunk.unwrap();
+        assert!(!ctx.record_response_chunk(&token));
+        assert_eq!(ctx.trace.first_chunk, Some(first));
+        ctx.trace.routed = Some(SLOW_PHASE);
+        assert!(
+            ctx.trace.is_slow(None),
+            "count the pick from headers without a body EOS"
+        );
+        ctx.trace.routed = None;
+        assert!(ctx.trace.is_slow(Some(SLOW_PHASE)));
+    }
+
+    #[tokio::test]
+    async fn trailers_finish_buffered_generation_once_before_acknowledgment() {
+        use ext_proc::{body_mutation::Mutation, processing_response::Response};
+        let tracker = Arc::new(Tracker::agg().minting());
+        let mut client = connect(tracker.clone()).await;
+        let (tx, rx) = mpsc::channel(4);
+        let mut output = client
+            .process(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut frames = request_only_stream("trailer");
+        let Some(ProcReq::RequestBody(body)) = &mut frames[1].request else {
+            unreachable!()
+        };
+        let expected = body.body.clone();
+        body.end_of_stream = false;
+        let tail = body.body.split_off(body.body.len() / 2);
+        frames.push(ProcessingRequest {
+            request: Some(ProcReq::RequestBody(HttpBody {
+                body: tail,
+                end_of_stream: false,
+            })),
+            ..Default::default()
+        });
+        frames.push(ProcessingRequest {
+            request: Some(ProcReq::RequestTrailers(Default::default())),
+            ..Default::default()
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for frame in frames {
+                tx.send(frame).await.unwrap();
+            }
+            assert!(matches!(
+                output.message().await.unwrap().unwrap().response,
+                Some(Response::RequestHeaders(_))
+            ));
+            let Some(Response::RequestBody(reply)) =
+                output.message().await.unwrap().unwrap().response
+            else {
+                panic!("missing body")
+            };
+            let Some(Mutation::StreamedResponse(chunk)) =
+                reply.response.unwrap().body_mutation.unwrap().mutation
+            else {
+                panic!("missing streamed body")
+            };
+            assert_eq!(chunk.body, expected);
+            assert!(!chunk.end_of_stream);
+            assert!(matches!(
+                output.message().await.unwrap().unwrap().response,
+                Some(Response::RequestTrailers(_))
+            ));
+            drop(tx);
+            assert!(output.message().await.unwrap().is_none());
+        })
+        .await
+        .expect("trailers must complete routing without waiting for body EOS");
+        assert_eq!(tracker.add.load(Ordering::SeqCst), 1);
+        assert_eq!(*tracker.freed.lock().unwrap(), ["res-0"]);
+    }
+
+    #[tokio::test]
+    async fn passthrough_picks_at_headers_and_relays_each_chunk() {
+        use ext_proc::{body_mutation::Mutation, processing_response::Response};
+
+        let tracker = Arc::new(Tracker::agg().minting());
+        let mut client =
+            connect_server(ExtProcServer::new(tracker.clone()).with_passthrough(true)).await;
+        let (tx, rx) = mpsc::channel(1);
+        let mut output = client
+            .process(ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tx.send(request_headers(&[(":path", "/custom")], false))
+                .await
+                .unwrap();
+            assert!(matches!(
+                output.message().await.unwrap().unwrap().response,
+                Some(Response::RequestHeaders(_))
+            ));
+            assert_eq!(tracker.add.load(Ordering::SeqCst), 1);
+
+            // Start the response while the request is still arriving. Wait for
+            // each outgoing chunk before sending another, in both directions.
+            let frame = |request| ProcessingRequest {
+                request: Some(request),
+                ..Default::default()
+            };
+            tx.send(frame(ProcReq::ResponseHeaders(HttpHeaders::default())))
+                .await
+                .unwrap();
+            assert!(matches!(
+                output.message().await.unwrap().unwrap().response,
+                Some(Response::ResponseHeaders(_))
+            ));
+            for end_of_stream in [false, true] {
+                for upload in [true, false] {
+                    let body = HttpBody {
+                        body: vec![0xff, upload as u8, end_of_stream as u8],
+                        end_of_stream,
+                    };
+                    tx.send(frame(if upload {
+                        ProcReq::RequestBody(body.clone())
+                    } else {
+                        ProcReq::ResponseBody(body.clone())
+                    }))
+                    .await
+                    .unwrap();
+                    let reply = output.message().await.unwrap().unwrap();
+                    let reply_body = match reply.response {
+                        Some(Response::RequestBody(b)) if upload => b,
+                        Some(Response::ResponseBody(b)) if !upload => b,
+                        _ => panic!("unexpected reply {reply:?}"),
+                    };
+                    let Some(Mutation::StreamedResponse(chunk)) =
+                        reply_body.response.unwrap().body_mutation.unwrap().mutation
+                    else {
+                        panic!("missing streamed body");
+                    };
+                    assert_eq!(chunk.body, body.body);
+                    assert_eq!(chunk.end_of_stream, end_of_stream);
+                }
+            }
+            drop(tx);
+            assert!(output.message().await.unwrap().is_none());
+        })
+        .await
+        .expect("passthrough must not wait for the next body chunk");
+
+        assert_eq!(tracker.add.load(Ordering::SeqCst), 1);
+        assert_eq!(tracker.prefill_complete.load(Ordering::SeqCst), 0);
+        assert_eq!(*tracker.freed.lock().unwrap(), ["res-0"]);
+    }
+
     fn stream() -> Vec<ProcessingRequest> {
         stream_with_request_id("r1")
     }
@@ -1801,27 +2060,8 @@ mod tests {
     /// A full request/response stream carrying an explicit `x-request-id`, so
     /// tests can drive two streams that share the same client-controlled id.
     fn stream_with_request_id(request_id: &str) -> Vec<ProcessingRequest> {
-        vec![
-            ProcessingRequest {
-                request: Some(ProcReq::RequestHeaders(HttpHeaders {
-                    headers: Some(HeaderMap {
-                        headers: vec![HeaderValue {
-                            key: "x-request-id".into(),
-                            value: request_id.into(),
-                            raw_value: vec![],
-                        }],
-                    }),
-                    end_of_stream: false,
-                })),
-                ..Default::default()
-            },
-            ProcessingRequest {
-                request: Some(ProcReq::RequestBody(HttpBody {
-                    body: br#"{"model":"m","messages":[]}"#.to_vec(),
-                    end_of_stream: true,
-                })),
-                ..Default::default()
-            },
+        let mut frames = request_only_stream(request_id);
+        frames.extend([
             ProcessingRequest {
                 request: Some(ProcReq::ResponseHeaders(HttpHeaders {
                     headers: Some(HeaderMap { headers: vec![] }),
@@ -1843,7 +2083,8 @@ mod tests {
                 })),
                 ..Default::default()
             },
-        ]
+        ]);
+        frames
     }
 
     /// Just the request headers + end-of-stream body, with no response phase, so
@@ -1851,22 +2092,16 @@ mod tests {
     /// disconnect-cancellation path).
     fn request_only_stream(request_id: &str) -> Vec<ProcessingRequest> {
         vec![
-            ProcessingRequest {
-                request: Some(ProcReq::RequestHeaders(HttpHeaders {
-                    headers: Some(HeaderMap {
-                        headers: vec![HeaderValue {
-                            key: "x-request-id".into(),
-                            value: request_id.into(),
-                            raw_value: vec![],
-                        }],
-                    }),
-                    end_of_stream: false,
-                })),
-                ..Default::default()
-            },
+            request_headers(
+                &[
+                    ("x-request-id", request_id),
+                    (":path", "/v1/chat/completions"),
+                ],
+                false,
+            ),
             ProcessingRequest {
                 request: Some(ProcReq::RequestBody(HttpBody {
-                    body: br#"{"model":"m","messages":[]}"#.to_vec(),
+                    body: br#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#.to_vec(),
                     end_of_stream: true,
                 })),
                 ..Default::default()
@@ -1876,19 +2111,14 @@ mod tests {
 
     fn header_only_stream() -> Vec<ProcessingRequest> {
         vec![
-            ProcessingRequest {
-                request: Some(ProcReq::RequestHeaders(HttpHeaders {
-                    headers: Some(HeaderMap {
-                        headers: vec![HeaderValue {
-                            key: "x-request-id".into(),
-                            value: "r1".into(),
-                            raw_value: vec![],
-                        }],
-                    }),
-                    end_of_stream: true,
-                })),
-                ..Default::default()
-            },
+            request_headers(
+                &[
+                    ("x-request-id", "r1"),
+                    (":method", "GET"),
+                    (":path", "/v1/models"),
+                ],
+                true,
+            ),
             ProcessingRequest {
                 request: Some(ProcReq::ResponseHeaders(HttpHeaders {
                     headers: Some(HeaderMap { headers: vec![] }),
@@ -2131,6 +2361,12 @@ mod tests {
     fn overloaded_pick_error_maps_to_503() {
         let err = ExtProcError::from_pick_error(PickError::Overloaded);
         assert_eq!(err.status_code, StatusCode::ServiceUnavailable);
+    }
+
+    #[test]
+    fn invalid_request_maps_to_400() {
+        let err = ExtProcError::from_pick_error(PickError::InvalidRequest("invalid prompt".into()));
+        assert_eq!(err.status_code, StatusCode::BadRequest);
     }
 
     #[test]

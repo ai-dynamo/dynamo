@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use dynamo_kv_router::plugins::RouterPluginRegistry;
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_runtime::namespace::{NamespaceFilter, NamespacePrefixMode};
@@ -206,6 +206,7 @@ async fn run_inner(mode: EppMode, policy_registry: RouterPluginRegistry) -> Resu
     let standalone = matches!(mode, EppMode::Standalone);
 
     let config = Config::from_env();
+    let passthrough = parse_env("DYN_EPP_PASSTHROUGH", false);
 
     tracing::info!(
         port = GRPC_PORT,
@@ -313,7 +314,7 @@ async fn run_inner(mode: EppMode, policy_registry: RouterPluginRegistry) -> Resu
             }
             let ready_router = router.clone();
             serve(
-                router,
+                ExtProcServer::new(router).with_passthrough(passthrough),
                 move || ready_router.is_ready(),
                 health_reporter,
                 draining,
@@ -321,13 +322,21 @@ async fn run_inner(mode: EppMode, policy_registry: RouterPluginRegistry) -> Resu
             )
             .await
         } else {
+            let session_ttl = if passthrough {
+                env_or("DYN_EPP_SESSION_AFFINITY_TTL_SECS", "")
+                    .map(|s| -> Result<_> { Ok(std::time::Duration::try_from_secs_f64(s.parse()?)?) })
+                    .transpose()
+                    .context("invalid DYN_EPP_SESSION_AFFINITY_TTL_SECS")?
+            } else {
+                None
+            };
             tracing::info!("Initializing KV-aware router from discovery...");
             let router = tokio::select! {
                 _ = draining.cancelled() => {
                     tracing::info!("Shutdown received during Dynamo discovery initialization");
                     return Ok(());
                 }
-                router = Router::from_discovery(config.namespace_filter, config.namespace_prefix_mode, &config.component) => router?,
+                router = Router::from_discovery(config.namespace_filter, config.namespace_prefix_mode, &config.component, session_ttl) => router?,
             };
             if draining.is_cancelled() {
                 tracing::info!("Shutdown received before Dynamo discovery serving started");
@@ -336,7 +345,7 @@ async fn run_inner(mode: EppMode, policy_registry: RouterPluginRegistry) -> Resu
             metrics::set_served_model(router.served_model());
             let ready = router.pod_store_ready();
             serve(
-                Arc::new(router),
+                ExtProcServer::new(Arc::new(router)).with_passthrough(passthrough),
                 move || ready.load(std::sync::atomic::Ordering::Acquire),
                 health_reporter,
                 draining,
@@ -353,7 +362,7 @@ async fn run_inner(mode: EppMode, policy_registry: RouterPluginRegistry) -> Resu
 /// Mirror the picker's live readiness onto the gRPC health status, then serve
 /// the ext_proc endpoint. Shared by both Dynamo-discovery and standalone modes.
 async fn serve<P: crate::EndpointPicker>(
-    picker: Arc<P>,
+    server: ExtProcServer<P>,
     is_ready: impl Fn() -> bool + Send + 'static,
     health_reporter: tonic_health::server::HealthReporter,
     draining: CancellationToken,
@@ -416,7 +425,6 @@ async fn serve<P: crate::EndpointPicker>(
         })
     };
 
-    let server = ExtProcServer::new(picker);
     // Default to TLS. Verified working with kGateway (`appProtocol: http2`
     // upstreams negotiate h2 over TLS via ALPN when the cert is presented).
     // Set DYN_SECURE_SERVING=false to fall back to plaintext h2c, e.g. for

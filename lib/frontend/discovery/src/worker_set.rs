@@ -179,8 +179,10 @@ fn lora_context_engine<Req: Data, Resp: Data>(
 /// The `max_logprobs` a worker's card publishes. The request fields are `u8`,
 /// so a larger value saturates. A card that publishes none, or a value that is
 /// not a non-negative integer, gets the OpenAI limit.
-fn published_max_logprobs(card: &ModelDeploymentCard) -> u8 {
-    card.runtime_config
+pub fn published_max_logprobs(
+    config: &dynamo_model_card::local_model::runtime_config::ModelRuntimeConfig,
+) -> u8 {
+    config
         .runtime_data
         .get(dynamo_model_card::local_model::runtime_config::MAX_LOGPROBS_RUNTIME_KEY)
         .and_then(serde_json::Value::as_u64)
@@ -277,7 +279,7 @@ impl WorkerSet {
     /// Create an unbound set; engines and discovery admission are installed later.
     pub fn new(namespace: String, mdcsum: String, card: ModelDeploymentCard) -> Self {
         let excludes_images = card_excludes_images(&card);
-        let max_logprobs = Arc::new(AtomicU8::new(published_max_logprobs(&card)));
+        let max_logprobs = Arc::new(AtomicU8::new(published_max_logprobs(&card.runtime_config)));
         let decision_profile = card.decision_profile();
         Self {
             namespace,
@@ -481,7 +483,10 @@ impl WorkerSet {
         &self,
         cards: impl Iterator<Item = &'a ModelDeploymentCard>,
     ) {
-        if let Some(limit) = cards.map(published_max_logprobs).min() {
+        if let Some(limit) = cards
+            .map(|card| published_max_logprobs(&card.runtime_config))
+            .min()
+        {
             self.max_logprobs.store(limit, Ordering::Relaxed);
         }
     }

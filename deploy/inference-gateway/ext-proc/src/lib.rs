@@ -36,7 +36,10 @@ pub use epp_standalone_config::{
     EppMode, EppStandaloneConfig, PeerReplicationConfig, RendererProtocol,
 };
 pub use inference_pool::PoolState;
-pub use picker::{Endpoint, EndpointPicker, PickResult, PickTimings, RequestInfo, ResponseUsage};
+pub use picker::{
+    Endpoint, EndpointPicker, PickResult, PickTimings, RequestInfo, RequestRoute, ResponseUsage,
+    Routes,
+};
 pub use pod_discovery::{PodDiscovery, RawWorker};
 pub use render_client::RenderClient;
 pub use render_http::RenderError;

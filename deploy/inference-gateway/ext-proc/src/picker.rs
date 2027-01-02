@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use dynamo_llm::http::service::metadata::MetadataHeaderError;
+use dynamo_llm::http::service::{CHAT_COMPLETIONS_PATH, COMPLETIONS_PATH, MODELS_PATH};
 
 use dynamo_frontend_protocols::nvext::{HEADER_TENANT_ID, last_non_empty_trimmed_value};
 
@@ -37,6 +38,29 @@ impl Endpoint {
     }
 }
 
+/// Routing decisions made before receiving any request body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestRoute {
+    ChatCompletions,
+    Completions,
+    Models,
+    /// An opt-in fallback for paths the picker does not parse.
+    Passthrough,
+}
+
+impl RequestRoute {
+    pub(crate) fn requires_body(self) -> bool {
+        matches!(self, Self::ChatCompletions | Self::Completions)
+    }
+}
+
+pub type Routes = &'static [(&'static str, RequestRoute)];
+
+pub const CHAT_COMPLETIONS: (&str, RequestRoute) =
+    (CHAT_COMPLETIONS_PATH, RequestRoute::ChatCompletions);
+pub const COMPLETIONS: (&str, RequestRoute) = (COMPLETIONS_PATH, RequestRoute::Completions);
+pub const MODELS: (&str, RequestRoute) = (MODELS_PATH, RequestRoute::Models);
+
 /// Metadata about the incoming HTTP request.
 #[derive(Debug, Clone)]
 pub struct RequestInfo {
@@ -46,12 +70,12 @@ pub struct RequestInfo {
     /// HTTP request headers, preserved as ordered pairs so that repeated
     /// header keys (valid in HTTP) are not silently collapsed.
     pub headers: Vec<(String, String)>,
-    /// Raw request body (empty for GET). `Bytes` so it can be shared with the
+    /// Raw request body (empty for picks made at headers). `Bytes` so it can be shared with the
     /// tokenizer/renderer and the forwarding path by cheap refcount clones rather
     /// than copied; a fresh allocation is only needed when the body is mutated.
     pub body: Bytes,
-    /// Model name extracted from the request body
-    pub model: String,
+    /// Selected from the request headers, independently of the body.
+    pub route: RequestRoute,
     /// From x-gateway-destination-endpoint-subset metadata
     pub candidate_subset: Vec<String>,
 }
@@ -162,6 +186,9 @@ fn non_empty_owned(value: Option<&str>) -> Option<String> {
 /// protocol details, subset filtering, and pod discovery.
 #[tonic::async_trait]
 pub trait EndpointPicker: Send + Sync + 'static {
+    /// Path suffixes supported by this picker, most specific match wins.
+    const ROUTES: Routes;
+
     async fn pick(
         &self,
         req: &RequestInfo,
