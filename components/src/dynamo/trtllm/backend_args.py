@@ -185,7 +185,8 @@ class DynamoTrtllmArgGroup(ArgGroup):
                 "Publish KV cache events to the KV router. This does not enable "
                 "TensorRT-LLM iteration statistics: use --publish-metrics for "
                 "Prometheus metrics, and --fpm-trace or DYN_FORWARDPASS_METRIC_PORT "
-                "for the Planner's forward-pass metrics."
+                "for the Planner's forward-pass metrics. KV events still publish "
+                "in Dynamo Snapshot mode."
             ),
             dest="publish_kv_events",
         )
@@ -199,7 +200,9 @@ class DynamoTrtllmArgGroup(ArgGroup):
                 "Prometheus endpoint, and publish the Planner's forward-pass "
                 "metrics, which read the same iteration statistics. This does "
                 "not publish KV cache events; use --publish-kv-events for that. "
-                "Per-request metrics need --publish-per-request-metrics as well."
+                "Per-request metrics need --publish-per-request-metrics as well. "
+                "Turned off, with a warning, when the worker runs in Dynamo "
+                "Snapshot mode (DYN_SNAPSHOT_CONTROL_DIR set)."
             ),
             dest="publish_metrics",
         )
@@ -213,7 +216,7 @@ class DynamoTrtllmArgGroup(ArgGroup):
                 "performance metrics (SamplingParams.return_perf_metrics) and "
                 "publish the per-request latency, token and KV-transfer metrics "
                 "built from them. Collecting them costs serving throughput, "
-                "most with long prompts."
+                "most with long prompts. Turned off in Dynamo Snapshot mode."
             ),
             dest="publish_per_request_metrics",
         )

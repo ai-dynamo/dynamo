@@ -378,6 +378,18 @@ worker must publish both event and metric telemetry. For backward
 compatibility, the deprecated `--publish-events-and-metrics` flag continues to
 enable both controls for one release.
 
+In Dynamo Snapshot mode (`DYN_SNAPSHOT_CONTROL_DIR` set), the worker turns
+`--publish-metrics`, `--publish-per-request-metrics` and the forward-pass
+metrics opt-in off. When `--publish-metrics` or the forward-pass metrics opt-in
+was on, it logs
+`Snapshot mode: disabling iteration, per-request and forward-pass metrics publishing for this TRT-LLM worker`.
+`enable_iter_perf_stats` stays off unless `--extra-engine-args` or
+`--override-engine-args` sets it; setting it to `true` can stop a restored
+worker from becoming ready. The metrics publishers stay off either way,
+so that worker publishes no `trtllm_*` metrics, no used-block count and no
+forward-pass metrics. KV-event publication with `--publish-kv-events` is not
+affected.
+
 Wait for the TensorRT-LLM worker to start, then send requests and check metrics:
 
 ```bash
@@ -466,7 +478,7 @@ TensorRT-LLM provides Prometheus metrics through the `MetricsCollector` class (s
 
 #### Additional Operational Metrics
 
-Dynamo adds the following operational metrics for TensorRT-LLM workers. These complement the engine's native metrics above with request-level observability that the engine does not provide. All metrics use the `trtllm_` prefix. Enable their required iteration statistics with `--publish-metrics`.
+Dynamo adds the following operational metrics for TensorRT-LLM workers. These complement the engine's native metrics above with request-level observability that the engine does not provide. All metrics use the `trtllm_` prefix. Enable their required iteration statistics with `--publish-metrics`, which a worker in Dynamo Snapshot mode turns off.
 
 Metric name constants are defined in `lib/metrics/src/prometheus_names.rs` (`trtllm_additional` module).
 
@@ -500,7 +512,7 @@ These metrics are only recorded in disaggregated (prefill + decode) deployments 
 
 - **Prometheus Integration**: Uses the `MetricsCollector` class from `tensorrt_llm.metrics` (see [collector.py](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/metrics/collector.py))
 - **Dynamo Integration**: Uses `register_engine_metrics_callback()` function with `metric_prefix_filter=["trtllm_"]`
-- **Engine Configuration**: `LlmArgs.return_perf_metrics` remains `False`. It enables TensorRT-LLM's detailed per-step timing collector, whose `time_breakdown_metrics` payload Dynamo never reads and which costs measurable throughput. `--publish-metrics` and the forward-pass metrics opt-in each enable `enable_iter_perf_stats`: one stats stream feeds the Prometheus gauges, the worker-load publisher and the Planner's forward-pass metrics alike. `--publish-kv-events` alone leaves it off, because KV events do not need iteration statistics and collecting them costs per-iteration throughput.
+- **Engine Configuration**: `LlmArgs.return_perf_metrics` remains `False`. It enables TensorRT-LLM's detailed per-step timing collector, whose `time_breakdown_metrics` payload Dynamo never reads and which costs measurable throughput. `--publish-metrics` and the forward-pass metrics opt-in each enable `enable_iter_perf_stats`: one stats stream feeds the Prometheus gauges, the worker-load publisher and the Planner's forward-pass metrics alike. `--publish-kv-events` alone leaves it off, because KV events do not need iteration statistics and collecting them costs per-iteration throughput. In Dynamo Snapshot mode the worker turns the metrics flags off, so it stays off unless `--extra-engine-args` or `--override-engine-args` sets it; the metrics publishers and the `MetricsCollector` stay off either way.
 - **Per-request Metrics**: `SamplingParams.return_perf_metrics` follows `--publish-per-request-metrics`, separately from `--publish-metrics`. TensorRT-LLM also turns it on for every request when the engine's `return_perf_metrics` is set through `--extra-engine-args` or `--override-engine-args`. Token usage mostly comes from the engine's own cached-token count. The exception is a decode worker that did not receive a cache report from its prefill worker: with per-request metrics on, it derives `usage.prompt_tokens_details.cached_tokens` from the request's KV cache block counts instead of counting the whole transferred prompt as cached.
 - **Request Arrival Timestamp**: When engine-level metrics are off, TensorRT-LLM stamps request arrival during C++ request construction rather than at Python submission, so E2E latency, TTFT, and queue time exclude some submission and IPC time. Other request timing fields keep their existing anchors.
 - **Initialization**: Metrics appear after TensorRT-LLM engine initialization completes
