@@ -29,6 +29,7 @@ from vllm.v1.engine.input_processor import InputProcessor
 from vllm.v1.engine.output_processor import OutputProcessor, OutputProcessorOutput
 from vllm.v1.engine.parallel_sampling import ParentRequest
 
+from dynamo import _core
 from dynamo._internal import ModelDeploymentCard
 from dynamo.common.multimodal.mm_kwargs_transfer import (
     MmKwargsNixlSender,
@@ -768,6 +769,7 @@ class VllmProcessor:
         structural_tag_excludes_reasoning: bool = False,
         backend_defers_grammar: bool = False,
         structural_tag_backend: str | None = None,
+        image_token_id: int | None = None,
     ):
         self.tokenizer = tokenizer
         self.input_processor = input_processor
@@ -777,6 +779,7 @@ class VllmProcessor:
         self.reasoning_parser_class = reasoning_parser_class
         self.exclude_tools_when_tool_choice_none = True
         self.block_size = block_size
+        self.image_token_id = image_token_id
         self.enable_auto_tool_choice = enable_auto_tool_choice
         self.default_thinking_mode = default_thinking_mode
         self.structural_tag_mode = structural_tag_mode
@@ -864,6 +867,8 @@ class VllmProcessor:
                 mm_routing_info = build_mm_routing_info_from_features(
                     vllm_preproc.mm_features,
                     prompt_token_ids=list(vllm_preproc.prompt_token_ids),
+                    block_size=self.block_size,
+                    image_token_id=self.image_token_id,
                 )
             (
                 mm_hashes_list,
@@ -1722,11 +1727,18 @@ class EngineFactory:
             if value is not None:
                 model_config_kwargs[name] = value
         model_config = ModelConfig(**model_config_kwargs)
-        # Use processor_only cache so tensor data persists across requests.
-        # The default "lru" sender cache drops tensor data on cache hits
-        # (designed for disagg where P1 holds tensors), but we need the
-        # data to pickle and send via NIXL on repeated requests.
+        image_token_id = None
         if model_config.multimodal_config is not None:
+            # Use the worker's Rust resolver once per model when the wheel
+            # includes mm-routing.
+            resolve_image_token = getattr(_core, "resolve_routing_image_token_id", None)
+            if resolve_image_token is not None:
+                image_token_id = resolve_image_token(mdc.source_path(), local_dir)
+
+            # Use processor_only cache so tensor data persists across requests.
+            # The default "lru" sender cache drops tensor data on cache hits
+            # (designed for disagg where P1 holds tensors), but we need the
+            # data to pickle and send via NIXL on repeated requests.
             nixl_enabled = os.environ.get("DYNAMO_DISABLE_NIXL_MM", "") != "1"
             if nixl_enabled:
                 model_config.multimodal_config.mm_processor_cache_type = (
@@ -1851,6 +1863,7 @@ class EngineFactory:
             reasoning_parser_class,
             routed_engine,
             block_size=block_size,
+            image_token_id=image_token_id,
             enable_auto_tool_choice=enable_auto_tool_choice,
             default_thinking_mode=default_thinking_mode,
             structural_tag_mode=structural_tag_mode,

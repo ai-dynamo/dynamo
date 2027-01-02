@@ -15,8 +15,8 @@ use super::extra_keys::{
 use super::filter::{KvCacheEventMetadata, KvCacheEventTrailingField, KvCacheSpecKind};
 use super::trtllm::{self, MapTokenIds};
 use super::types::{
-    BlockHashValue, ExtraKeyItem, KvTokenIds, Locality, MmRoutingSpanWire, RawKvEvent,
-    WIDE_TOKEN_SENTINEL,
+    BlockHashValue, BlockMmInfos, ExtraKeyItem, KvTokenIds, Locality, MmRoutingSpanWire,
+    RawKvEvent, WIDE_TOKEN_SENTINEL,
 };
 
 /// Our producers use msgspec with `tag=True` and `array_like=True`, which
@@ -201,10 +201,16 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                 // SGLang routing-label spans take precedence; SGLang never sends
                 // vLLM-style extra_keys multimodal hashes.
                 let block_mm_infos = match mm_routing_spans.unwrap_or(None) {
-                    Some(spans) => Some(mm_routing_spans_to_block_mm_infos(spans)),
+                    Some(spans) => Some(BlockMmInfos::Explicit(
+                        mm_routing_spans_to_block_mm_infos(spans).into_boxed_slice(),
+                    )),
                     None => block_mm_infos
-                        .unwrap_or(None)
-                        .or_else(|| extra_keys_to_block_mm_infos(extra_keys)),
+                        .flatten()
+                        .map(|infos| BlockMmInfos::Explicit(infos.into_boxed_slice()))
+                        .or_else(|| {
+                            extra_keys_to_block_mm_infos(extra_keys)
+                                .map(|infos| BlockMmInfos::VllmExtraKeys(infos.into_boxed_slice()))
+                        }),
                 };
                 Ok(RawKvEvent::BlockStored {
                     block_hashes,
@@ -314,7 +320,8 @@ impl<'de> Visitor<'de> for RawKvEventVisitor {
                 );
                 let (mut raw_token_ids, lookahead_tokens) = normalize_token_ids(token_ids);
                 mark_first_raw_key_block(&mut raw_token_ids, block_size, extra_keys.as_deref());
-                let block_mm_infos = extra_keys_to_block_mm_infos(extra_keys);
+                let block_mm_infos = extra_keys_to_block_mm_infos(extra_keys)
+                    .map(|infos| BlockMmInfos::VllmExtraKeys(infos.into_boxed_slice()));
 
                 Ok(RawKvEvent::BlockStored {
                     block_hashes,

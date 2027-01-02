@@ -751,8 +751,9 @@ mod test_event_processing {
             panic!("expected BlockStored");
         };
         assert!(lora_name.is_none());
+        let infos = block_mm_infos.unwrap();
         assert_eq!(
-            block_mm_infos.unwrap()[0].as_ref().unwrap().mm_objects[0].mm_hash,
+            infos.as_slice()[0].as_ref().unwrap().mm_objects[0].mm_hash,
             0x0123_4567_89ab_cdef
         );
     }
@@ -777,8 +778,9 @@ mod test_event_processing {
         let RawKvEvent::BlockStored { block_mm_infos, .. } = extra_keys_event else {
             panic!("expected BlockStored");
         };
+        let infos = block_mm_infos.unwrap();
         assert_eq!(
-            block_mm_infos.unwrap()[0].as_ref().unwrap().mm_objects[0].mm_hash,
+            infos.as_slice()[0].as_ref().unwrap().mm_objects[0].mm_hash,
             0x0123_4567_89ab_cdef
         );
     }
@@ -818,8 +820,9 @@ mod test_event_processing {
         let RawKvEvent::BlockStored { block_mm_infos, .. } = event else {
             panic!("expected BlockStored");
         };
+        let infos = block_mm_infos.unwrap();
         assert_eq!(
-            block_mm_infos.unwrap()[0].as_ref().unwrap().mm_objects[0].mm_hash,
+            infos.as_slice()[0].as_ref().unwrap().mm_objects[0].mm_hash,
             0x0123_4567_89ab_cdef
         );
     }
@@ -861,8 +864,9 @@ mod test_event_processing {
         let RawKvEvent::BlockStored { block_mm_infos, .. } = event else {
             panic!("expected BlockStored");
         };
+        let infos = block_mm_infos.unwrap();
         assert_eq!(
-            block_mm_infos.unwrap()[0].as_ref().unwrap().mm_objects[0].mm_hash,
+            infos.as_slice()[0].as_ref().unwrap().mm_objects[0].mm_hash,
             0x0123_4567_89ab_cdef
         );
     }
