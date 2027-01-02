@@ -85,9 +85,15 @@ def local_dp_rank_bounds(server_args: Any) -> tuple[int, int]:
         return 0, dp_size
 
     if dp_size > 1:
-        local_dp_size = dp_size // nnodes if nnodes > 0 else dp_size
-        start_dp_rank = node_rank * local_dp_size
-        return start_dp_rank, start_dp_rank + local_dp_size
+        if nnodes > 0:
+            # SGLang places DP rank r's attention-TP leader at TP rank
+            # r * (tp_size // dp_size) and node_rank hosts TP ranks
+            # [node_rank * (tp_size // nnodes), (node_rank + 1) * (tp_size // nnodes)).
+            # Dividing out tp_size yields ceil(node_rank * dp_size / nnodes).
+            start_dp_rank = (node_rank * dp_size + nnodes - 1) // nnodes
+            end_dp_rank = ((node_rank + 1) * dp_size + nnodes - 1) // nnodes
+            return start_dp_rank, end_dp_rank
+        return 0, dp_size
 
     return 0, 1
 
@@ -111,18 +117,29 @@ def local_fpm_rank_groups(server_args: Any) -> Iterator[range]:
 
     # Match SGLang's scheduler placement. A DP rank can span several nodes,
     # and each CP slice's attention TP leader uses the same DP socket suffix.
-    tp_size = _positive_int(getattr(server_args, "tp_size", dp_size))
+    raw_dp_size = _positive_int(getattr(server_args, "dp_size", 1))
+    attn_dp_size = _positive_int(getattr(server_args, "attn_dp_size", 1))
+    if attn_dp_size > 1:
+        num_replicas = raw_dp_size
+        ranks_per_replica = attn_dp_size
+    else:
+        num_replicas = 1
+        ranks_per_replica = dp_size
+
+    tp_size = _positive_int(getattr(server_args, "tp_size", ranks_per_replica))
     cp_size = _positive_int(getattr(server_args, "attn_cp_size", 1))
-    attn_tp = max(1, tp_size // dp_size // cp_size)
+    attn_tp = max(1, tp_size // ranks_per_replica // cp_size)
     local_tp = tp_size // nodes_per_stage
     start = (node % nodes_per_stage) * local_tp
     leaders = range(
         ((start + attn_tp - 1) // attn_tp) * attn_tp, start + local_tp, attn_tp
     )
     if leaders:
-        yield range(
-            leaders[0] // (attn_tp * cp_size), leaders[-1] // (attn_tp * cp_size) + 1
-        )
+        base_start = leaders[0] // (attn_tp * cp_size)
+        base_stop = leaders[-1] // (attn_tp * cp_size) + 1
+        for replica in range(num_replicas):
+            offset = replica * ranks_per_replica
+            yield range(offset + base_start, offset + base_stop)
 
 
 def publishes_kv_events(server_args: Any) -> bool:
@@ -142,7 +159,8 @@ def publishes_kv_events(server_args: Any) -> bool:
     node_rank = getattr(server_args, "node_rank", 0) or 0
 
     if enable_dp_attention and dp_size > 1:
-        return True
+        start_dp_rank, end_dp_rank = local_dp_rank_bounds(server_args)
+        return end_dp_rank > start_dp_rank
 
     return not (nnodes > 1 and node_rank > 0)
 
