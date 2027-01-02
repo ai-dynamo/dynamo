@@ -234,6 +234,7 @@ pub(crate) fn local_test_scheduler_with(
         None,
         None,
         None,
+        None,
         Duration::from_secs(60),
         true,
         cancel_token,

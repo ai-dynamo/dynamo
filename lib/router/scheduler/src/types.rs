@@ -22,12 +22,26 @@ use dynamo_session_affinity::WorkerAffinityTarget;
 use dynamo_slot_tracker::WorkerLoadProjection;
 use dynamo_worker_selection::host::CallerHints;
 use dynamo_worker_selection::{SelectionTrace, SharedCacheHits};
+use tokio::time::Instant;
 
 pub use dynamo_router_protocol::attempt::AttemptId;
 pub use dynamo_router_protocol::session::{SessionContext, WorkerSelectionInputTrigger};
 
 pub type OverloadedWorkerProvider =
     Arc<dyn Fn() -> Option<Arc<HashSet<WorkerId>>> + Send + Sync + 'static>;
+
+/// Supplies DP ranks under a bounded request-path overload lease.
+///
+/// The provider keeps the same [`Arc`] while membership is unchanged and exposes
+/// the earliest expiry so a capacity-blocked queue can wake without polling.
+pub type OverloadedRankSet = FxHashSet<WorkerWithDpRank>;
+#[derive(Clone, Debug)]
+pub struct OverloadedRankSnapshot {
+    pub ranks: Arc<OverloadedRankSet>,
+    pub next_expiry: Instant,
+}
+pub type OverloadedRankProvider =
+    Arc<dyn Fn() -> Option<OverloadedRankSnapshot> + Send + Sync + 'static>;
 
 /// Supplies the authoritative set of workers currently available for selection.
 ///

@@ -24,6 +24,7 @@ impl<
                 .next_expiry()
                 .into_iter()
                 .chain(self.gate_recheck_at)
+                .chain(self.rank_recheck_at)
                 .min();
             let has_affinity_backlog = self.pending.has_affinity_backlog();
             let command = tokio::select! {
@@ -51,10 +52,21 @@ impl<
                     // A class deadline expires its roots, which unblocks their lanes on its own;
                     // only the gate's hold timer re-asks the lanes it holds.
                     let gate_due = self.gate_recheck_at.is_some_and(|at| at <= Instant::now());
+                    let rank_due = self.rank_recheck_at.is_some_and(|at| at <= Instant::now());
                     if gate_due {
                         self.gate_recheck_at = None;
                     }
-                    self.handle_update(gate_due.then_some(RecheckScope::All));
+                    if rank_due {
+                        self.rank_recheck_at = None;
+                    }
+                    let recheck = if gate_due {
+                        Some(RecheckScope::All)
+                    } else if rank_due {
+                        Some(RecheckScope::Capacity)
+                    } else {
+                        None
+                    };
+                    self.handle_update(recheck);
                     continue;
                 }
             };
