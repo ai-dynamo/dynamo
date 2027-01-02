@@ -3514,6 +3514,11 @@ class InvalidArgument(DynamoException):
 
     ...
 
+class DecodeRejectedBeforeKvReceiver(InvalidArgument):
+    """Decode rejected the request before it could create a KV receiver."""
+
+    ...
+
 class CannotConnect(DynamoException):
     """Failed to establish a connection."""
 
