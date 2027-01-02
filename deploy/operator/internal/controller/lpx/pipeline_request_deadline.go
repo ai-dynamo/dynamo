@@ -142,7 +142,7 @@ func (r *graphReconciler) reconcileSchedulingFailure(
 	}
 	requestsByGroup := make(map[string][]*lpxv1alpha1.LPUPipelineRequest)
 	for _, request := range requests {
-		if _, desired := desiredRequests[request.Name]; !desired {
+		if desiredRequests[request.Name] != request || !request.DeletionTimestamp.IsZero() {
 			continue
 		}
 		name := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name
@@ -215,6 +215,10 @@ func expiredPipelineRequestSuffix(
 
 	// Find the maximal expired suffix, not a cutoff at the minimum expired ordinal.
 	targetReplicas := int64(replicas)
+	// A previous scale write can leave restored requests above live capacity.
+	for _, request := range requests {
+		targetReplicas = max(targetReplicas, request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex+1)
+	}
 	for targetReplicas > 0 {
 		if _, failed := failedReplicas[targetReplicas-1]; !failed {
 			break
@@ -245,5 +249,5 @@ func expiredPipelineRequestSuffix(
 			siblings = append(siblings, request)
 		}
 	}
-	return int32(targetReplicas), append(siblings, expired...)
+	return min(replicas, int32(targetReplicas)), append(siblings, expired...)
 }

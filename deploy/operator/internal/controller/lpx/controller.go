@@ -425,7 +425,10 @@ func (r *graphReconciler) reconcileWorkloads(
 
 			secondsByModel := pipelineRequestDeadlineSeconds(dgd, workload)
 			expired, next := pipelineRequestDeadlines(desired, secondsByModel, deadlineAt)
-			if explicit != nil {
+			if explicit != nil && len(expired) > 0 {
+				maps.DeleteFunc(desired, func(name string, request *lpxv1alpha1.LPUPipelineRequest) bool {
+					return requests[name] != request || !request.DeletionTimestamp.IsZero()
+				})
 				_, removed := expiredPipelineRequestSuffix(slices.Collect(maps.Values(desired)), expired, pcsg.Spec.Replicas)
 				scalingRequired = scalingRequired || len(removed) > 0
 			}
@@ -521,7 +524,7 @@ func (r *graphReconciler) reconcileWorkloads(
 		return ctrl.Result{}, nil
 	}
 
-	if !waiting {
+	if !waiting && len(removed) == 0 {
 		acknowledgeSchedulingRetry(deployment)
 	}
 	if len(removed) > 0 {
@@ -595,7 +598,7 @@ func validateExternalWorkers(dgd *v1beta1.DynamoGraphDeployment, pcsgs map[strin
 		live := pcsgs[workload.ScalingGroup()].Spec.Replicas
 		for index := range min(live, ptr.Deref(component.Replicas, live)) {
 			clique := pclqs[workload.ConductorCliqueName(index)]
-			if clique == nil || hasCyborgPlacement(clique) || clique.Annotations[lpx.WorkloadDigestAnnotation] != workload.Digest().String() {
+			if !matchesConductor(clique, workload.Digest().String()) {
 				continue
 			}
 			if err := workload.ValidateConductorReplicas(clique.Spec.Replicas); err != nil {
@@ -686,7 +689,7 @@ func (r *graphReconciler) reconcileWorkloadCapacities(
 			continue
 		}
 		if replicas := component.ComponentRole(v1beta1.ComponentRoleLPXConductor).Replicas; replicas != nil {
-			changed, err := scalePodCliques(ctx, r, pcsg, pclqs, workload.ConductorTemplate(), *replicas, waiting)
+			changed, err := scalePodCliques(ctx, r, pcsg, pclqs, workload.ConductorTemplate(), workload.Digest().String(), *replicas, waiting)
 			if changed || err != nil {
 				return changed, err
 			}

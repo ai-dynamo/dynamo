@@ -402,17 +402,22 @@ func TestScalePodCliques(t *testing.T) {
 		{name: "partial scale failure", replicas: 3, failOnWrite: 2, wantWrites: 2, wantApplied: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Log("Supply already-owned cliques under a two-replica group")
+			t.Log("Supply already-owned cliques under a group with one old conductor")
 			pcsg := &grovev1alpha1.PodCliqueScalingGroup{
 				Name: "workload", Namespace: "test",
-				Spec: grovev1alpha1.PodCliqueScalingGroupSpec{Replicas: 2},
+				Spec: grovev1alpha1.PodCliqueScalingGroupSpec{Replicas: 3},
 			}
 			pclqs := make(map[string]*grovev1alpha1.PodClique)
 			want := make(map[string]*grovev1alpha1.PodClique)
-			for _, name := range []string{"workload-0-worker", "workload-1-worker"} {
+			for _, name := range []string{"workload-0-worker", "workload-1-worker", "workload-2-worker"} {
 				pclq := &grovev1alpha1.PodClique{
 					Name: name, Namespace: pcsg.Namespace, ResourceVersion: "7", Generation: 1,
 					Spec: grovev1alpha1.PodCliqueSpec{Replicas: 1},
+				}
+				pclq.Annotations = map[string]string{lpx.WorkloadDigestAnnotation: "current"}
+				if name == "workload-2-worker" {
+					pclq.Annotations[lpx.WorkloadDigestAnnotation] = "old"
+					pclq.Spec.Replicas = 8
 				}
 				pclqs[name] = pclq
 				want[name] = pclq.DeepCopy()
@@ -436,7 +441,7 @@ func TestScalePodCliques(t *testing.T) {
 			})
 
 			t.Log("Report successful writes, including partial progress, without mutating observations")
-			changed, err := scalePodCliques(t.Context(), cl, pcsg, pclqs, "worker", tc.replicas, tc.scaleDownOnly)
+			changed, err := scalePodCliques(t.Context(), cl, pcsg, pclqs, "worker", "current", tc.replicas, tc.scaleDownOnly)
 			if tc.failOnWrite > 0 {
 				require.ErrorIs(t, err, conflict)
 			} else {

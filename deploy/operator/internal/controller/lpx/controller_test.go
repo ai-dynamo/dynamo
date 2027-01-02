@@ -737,11 +737,13 @@ func TestLPXExternalCyborgCapacityValidation(t *testing.T) {
 	reconcileAndReload(t, r, child)
 	reconcileAndReload(t, r, child)
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pcs), pcs))
+	var widths []int32
 	for _, template := range pcs.Spec.Template.Cliques {
 		if template.Name == workloads[0].ConductorTemplate() {
-			require.EqualValues(t, 6, template.Spec.Replicas)
+			widths = append(widths, template.Spec.Replicas)
 		}
 	}
+	require.Equal(t, []int32{6}, widths)
 }
 
 func TestLPXWorkloadErrorDoesNotAcknowledgeGeneration(t *testing.T) {
@@ -4620,6 +4622,7 @@ func TestLPXCoherentUpdateDefersScaleAndRequestRetirement(t *testing.T) {
 	child, dgd, registry := newLPXTestDGD(t, lpx.PipelineSingle)
 	dgd.GetComponentByName("lpx").Replicas = new(int32(2))
 	dgd.Spec.Components[0].LPX.Scheduling = &v1beta1.SchedulingSpec{AttemptDeadlineSeconds: new(int64(30))}
+	dgd.Annotations = map[string]string{consts.KubeAnnotationGroveUpdateStrategy: "Coherent"}
 	r, selected := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
 	objects := lpxMaterializedObjects(t, r, child, dgd, selected)
 	createLPXTestObjects(t, ctx, r.Client, objects...)
@@ -4642,10 +4645,17 @@ func TestLPXCoherentUpdateDefersScaleAndRequestRetirement(t *testing.T) {
 	t.Log("Request scale-in and keep the annotation change pending until rollout completion")
 	liveDGD := &v1beta1.DynamoGraphDeployment{}
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dgd), liveDGD))
-	liveDGD.GetComponentByName("lpx").Replicas = new(int32(1))
-	if liveDGD.Annotations == nil {
-		liveDGD.Annotations = map[string]string{}
+	reconcileAndReload(t, r, child)
+	failure := meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition).DeepCopy()
+	require.NotNil(t, failure, "%v", child.Status.Conditions)
+	for _, replicas := range []int32{1, 2} {
+		liveDGD.Spec.Components[0].Replicas = new(replicas)
+		updateTestDGD(t, r, child, liveDGD)
+		reconcileAndReload(t, r, child)
+		require.Equal(t, failure, meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition))
 	}
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
+	liveDGD.Spec.Components[0].Replicas = new(int32(1))
 	liveDGD.Annotations[consts.KubeAnnotationGroveUpdateStrategy] = "RollingRecreate"
 	updateTestDGD(t, r, child, liveDGD)
 	liveChild := child
