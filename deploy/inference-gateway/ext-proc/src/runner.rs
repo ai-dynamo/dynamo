@@ -10,12 +10,13 @@
 //! (9003) is plaintext (K8s probes don't need TLS).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use dynamo_kv_router::plugins::RouterPluginRegistry;
 use dynamo_kv_router::plugins::host::RouterPluginRegistryHostExt;
 use dynamo_runtime::namespace::{NamespaceFilter, NamespacePrefixMode};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
@@ -350,6 +351,21 @@ async fn run_inner(mode: EppMode, policy_registry: RouterPluginRegistry) -> Resu
     result
 }
 
+/// The TLS listener accepts its own sockets, bypassing tonic's transport options.
+async fn accept_tls_socket(
+    listener: &TcpListener,
+    keepalive: Option<Duration>,
+) -> std::io::Result<(TcpStream, std::net::SocketAddr)> {
+    let (stream, peer) = listener.accept().await?;
+    if let Some(idle) = keepalive {
+        let options = socket2::TcpKeepalive::new().with_time(idle);
+        if let Err(error) = socket2::SockRef::from(&stream).set_tcp_keepalive(&options) {
+            tracing::warn!(%peer, %error, "Failed to configure TCP keepalive");
+        }
+    }
+    Ok((stream, peer))
+}
+
 /// Mirror the picker's live readiness onto the gRPC health status, then serve
 /// the ext_proc endpoint. Shared by both Dynamo-discovery and standalone modes.
 async fn serve<P: crate::EndpointPicker>(
@@ -422,6 +438,8 @@ async fn serve<P: crate::EndpointPicker>(
     // Set DYN_SECURE_SERVING=false to fall back to plaintext h2c, e.g. for
     // local debugging or non-TLS gateways.
     let secure_serving = parse_env("DYN_SECURE_SERVING", true);
+    let idle_secs = parse_env("DYN_EPP_TCP_KEEPALIVE_SECS", 60_u64);
+    let keepalive = (idle_secs > 0).then(|| Duration::from_secs(idle_secs));
     let addr: std::net::SocketAddr = format!("0.0.0.0:{GRPC_PORT}").parse()?;
 
     if secure_serving {
@@ -448,7 +466,7 @@ async fn serve<P: crate::EndpointPicker>(
             };
             let (tcp_stream, remote_addr) = tokio::select! {
                 _ = shutdown.cancelled() => break Ok(()),
-                accepted = listener.accept() => match accepted {
+                accepted = accept_tls_socket(&listener, keepalive) => match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => break Err(error.into()),
                 },
@@ -522,6 +540,7 @@ async fn serve<P: crate::EndpointPicker>(
     } else {
         tracing::info!(%addr, "Listening for ext_proc connections (plaintext h2)");
         tonic::transport::Server::builder()
+            .tcp_keepalive(keepalive)
             .add_service(server.into_service())
             .serve_with_shutdown(addr, shutdown.cancelled_owned())
             .await?;
@@ -574,6 +593,29 @@ mod tests {
     use crate::epp_standalone_config::{DYN_EPP_MODE, DYNAMO_RUNTIME_MODE};
 
     static EPP_MODE_ENV_LOCK: Mutex<()> = Mutex::const_new(());
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn tls_listener_applies_tcp_keepalive_before_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        for idle in [Some(Duration::from_secs(23)), None] {
+            let (_client, (stream, _)) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::try_join!(
+                    TcpStream::connect(address),
+                    accept_tls_socket(&listener, idle)
+                )
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            let socket = socket2::SockRef::from(&stream);
+            assert_eq!(socket.keepalive().unwrap(), idle.is_some());
+            if let Some(expected) = idle {
+                assert_eq!(socket.tcp_keepalive_time().unwrap(), expected);
+            }
+        }
+    }
 
     #[test]
     fn namespace_environment_preserves_exact_and_prefix_intent() {

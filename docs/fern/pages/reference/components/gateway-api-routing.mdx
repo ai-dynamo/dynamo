@@ -134,6 +134,12 @@ Gateway topology.
   Includes active prompt-side prefill tokens in worker load accounting.
 </ParamField>
 
+<ParamField path="DYN_EPP_TCP_KEEPALIVE_SECS" type="integer" default="60">
+  Seconds an idle ext_proc TCP connection waits before its first keepalive probe.
+  Set this below the idle timeout of any load balancer or Service on the gateway-to-EPP path.
+  Set `0` to disable TCP keepalive. Applies to TLS and plaintext ext_proc connections.
+</ParamField>
+
 The following settings add diagnostics for tracing latency through the EPP. The metrics they control are in [Endpoint Picker Metrics](../observability/metrics-catalog.mdx#endpoint-picker-metrics).
 
 <ParamField path="DYN_EPP_TASK_METRICS" type="boolean" default="false">
