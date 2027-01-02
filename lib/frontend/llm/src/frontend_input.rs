@@ -45,7 +45,7 @@ use dynamo_discovery::types::openai::chat_completions::{
     OpenAIChatCompletionsStreamingEngine,
 };
 use dynamo_discovery::{
-    EngineKind, EngineRequirements, ModelManager, ModelUpdate, ModelWatcher,
+    CommittedCatalog, EngineKind, EngineRequirements, ModelManager, ModelUpdate, ModelWatcher,
     engines::StreamingEngineAdapter,
 };
 use dynamo_http_server::lifecycle::echo_request_id_header;
@@ -59,7 +59,7 @@ use dynamo_runtime::metrics::tokio_perf::tokio_metrics_and_canary_loop;
 use dynamo_runtime::namespace::NamespaceFilter;
 use dynamo_runtime::{CancellationToken, DistributedRuntime};
 use tokio::sync::mpsc;
-use tokio_rustls::TlsAcceptor;
+use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 
 /// A frontend transport hosted by [`run_frontend_input`].
 #[async_trait]
@@ -78,6 +78,8 @@ pub(crate) trait FrontendInput: Send + 'static {
     async fn run(self: Box<Self>, host: InputHost) -> anyhow::Result<()>;
 }
 
+type CatalogReadiness = Arc<dyn Fn(&CommittedCatalog) -> bool + Send + Sync>;
+
 /// How the host handles `/health`, `/live`, `/metrics`, and route extensions.
 pub(crate) enum SystemRoutesMode {
     /// No HTTP system listener (e.g., interactive text/stdin).
@@ -87,7 +89,7 @@ pub(crate) enum SystemRoutesMode {
     HostServed {
         host: String,
         port: u16,
-        model_ready: Arc<dyn Fn(&ModelManager) -> bool + Send + Sync>,
+        model_ready: CatalogReadiness,
     },
     /// The input serves the system routes on its own HTTP listener via
     /// [`InputHost::take_system_routes`].
@@ -112,6 +114,7 @@ pub(crate) struct InputSetup {
     rl_worker_discovery: bool,
     in_process_model_name: InProcessModelName,
     system_routes: SystemRoutesMode,
+    runtime_ownership: RuntimeOwnership,
 }
 
 impl Default for InputSetup {
@@ -124,6 +127,7 @@ impl Default for InputSetup {
             rl_worker_discovery: true,
             in_process_model_name: InProcessModelName::Display,
             system_routes: SystemRoutesMode::None,
+            runtime_ownership: RuntimeOwnership::default(),
         }
     }
 }
@@ -163,7 +167,7 @@ impl InputSetup {
         &mut self,
         host: impl Into<String>,
         port: u16,
-        model_ready: impl Fn(&ModelManager) -> bool + Send + Sync + 'static,
+        model_ready: impl Fn(&CommittedCatalog) -> bool + Send + Sync + 'static,
     ) -> &mut Self {
         self.system_routes = SystemRoutesMode::HostServed {
             host: host.into(),
@@ -183,7 +187,7 @@ impl InputSetup {
 pub(crate) struct InputHost {
     frontend: Arc<FrontendHandle>,
     config: Box<LocalModel>,
-    tls: Option<TlsAcceptor>,
+    tls: Option<Arc<ServerConfig>>,
     embedded_system_routes: Option<SystemRoutes>,
     models_are_discovered: bool,
 }
@@ -201,7 +205,7 @@ impl InputHost {
         self.frontend.lifecycle()
     }
 
-    pub(crate) fn tls_acceptor(&self) -> Option<TlsAcceptor> {
+    pub(crate) fn tls_config(&self) -> Option<Arc<ServerConfig>> {
         self.tls.clone()
     }
 
@@ -278,6 +282,7 @@ async fn start_models(
     engine_config: &EngineConfig,
     plugins: RouterPluginBuilder,
     setup: &InputSetup,
+    model_cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let catalog = core.catalog();
     let in_process_name = |model: &LocalModel| match setup.in_process_model_name {
@@ -291,7 +296,7 @@ async fn start_models(
             prefill_load_estimator,
         } => {
             if dynamo_lora::lora_serving_enabled() {
-                let _controller_handle = catalog.start_lora_controller(runtime.primary_token());
+                let _controller_handle = catalog.start_lora_controller(model_cancel.clone());
             }
 
             let namespace_filter = NamespaceFilter::from_namespace_and_prefix(
@@ -323,10 +328,7 @@ async fn start_models(
             tracing::debug!("Waiting for remote model");
             let discovery_stream = runtime
                 .discovery()
-                .list_and_watch(
-                    namespace_filter.model_query(),
-                    Some(runtime.primary_token()),
-                )
+                .list_and_watch(namespace_filter.model_query(), Some(model_cancel))
                 .await?;
 
             // The watcher reports each change after mutating the catalog. The
@@ -403,6 +405,14 @@ async fn start_models(
     Ok(())
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) enum RuntimeOwnership {
+    #[default]
+    Owned,
+    #[allow(dead_code)]
+    Shared,
+}
+
 /// Run `input` as this process's frontend until it exits.
 ///
 /// `plugins` are the statically linked router plugins installed on every router
@@ -414,6 +424,7 @@ pub(crate) async fn run_frontend_input(
     engine_config: EngineConfig,
     plugins: RouterPlugins,
     route_extensions: Vec<FrontendRouteExtension>,
+    runtime_ownership: RuntimeOwnership,
 ) -> anyhow::Result<()> {
     let model = engine_config.local_model();
     let router_config = model.router_config();
@@ -450,6 +461,7 @@ pub(crate) async fn run_frontend_input(
 
     let mut setup = InputSetup::default();
     input.configure(model, &mut setup)?;
+    setup.runtime_ownership = runtime_ownership;
 
     // Checked here, like TLS below, so a bad call fails before the trace sinks start.
     if matches!(setup.system_routes, SystemRoutesMode::None) && !route_extensions.is_empty() {
@@ -482,7 +494,9 @@ pub(crate) async fn run_frontend_input(
     )
     .await;
 
-    runtime.shutdown();
+    if matches!(runtime_ownership, RuntimeOwnership::Owned) {
+        runtime.shutdown();
+    }
     active_input.release_and_drain().await;
 
     result
@@ -494,7 +508,7 @@ async fn host_and_run(
     runtime: &DistributedRuntime,
     engine_config: EngineConfig,
     plugins: RouterPluginBuilder,
-    tls: Option<TlsAcceptor>,
+    tls: Option<Arc<ServerConfig>>,
     route_extensions: Vec<FrontendRouteExtension>,
 ) -> anyhow::Result<()> {
     let model = engine_config.local_model();
@@ -533,7 +547,7 @@ async fn host_and_run(
             let router = system_trace_layer(
                 system
                     .router
-                    .with_state(Arc::new(move || model_ready(&catalog))),
+                    .with_state(Arc::new(move || model_ready(&catalog.catalog_snapshot()))),
             )
             .layer(axum::middleware::from_fn(echo_request_id_header));
             // The TLS flags cover an input's own listener. A system listener the
@@ -560,7 +574,7 @@ async fn host_and_run(
         spawn_admin_listener(
             system_trace_layer(admin_router),
             listen_socket_addr(&default_admin_host(), default_admin_port())?,
-            tls.clone(),
+            tls.clone().map(TlsAcceptor::from),
             &background_cancel,
         )?;
     }
@@ -580,7 +594,19 @@ async fn host_and_run(
     let _graceful_task = setup
         .graceful_shutdown
         .then(|| runtime.register_graceful_task());
-    start_models(&core, runtime, &engine_config, plugins, &setup).await?;
+    let model_cancel = match setup.runtime_ownership {
+        RuntimeOwnership::Owned => runtime.primary_token(),
+        RuntimeOwnership::Shared => background_cancel.clone(),
+    };
+    start_models(
+        &core,
+        runtime,
+        &engine_config,
+        plugins,
+        &setup,
+        model_cancel,
+    )
+    .await?;
 
     if setup.publish_frontend_load && dynamo_state_sync::load::serving_load_publishing_enabled() {
         let observer = frontend.lifecycle().observer().clone();
@@ -731,6 +757,16 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(request_trace_lifecycle)]
     async fn an_input_without_a_server_gets_its_models_from_the_host() {
+        run_probe_with_runtime_ownership(RuntimeOwnership::Owned).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(request_trace_lifecycle)]
+    async fn an_input_does_not_shut_down_a_shared_runtime() {
+        run_probe_with_runtime_ownership(RuntimeOwnership::Shared).await;
+    }
+
+    async fn run_probe_with_runtime_ownership(ownership: RuntimeOwnership) {
         let model = LocalModelBuilder::default()
             .model_name(Some("probe-model".to_string()))
             .build()
@@ -750,13 +786,14 @@ mod tests {
                 seen,
                 embeds_system_routes: false,
             },
-            drt,
+            drt.clone(),
             EngineConfig::InProcessText {
                 engine: make_echo_engine(),
                 model: Box::new(model),
             },
             RouterPlugins::default(),
             Vec::new(),
+            ownership,
         )
         .await
         .unwrap();
@@ -765,9 +802,17 @@ mod tests {
             models.await.unwrap(),
             std::collections::HashSet::from(["probe-model".to_string()])
         );
-        tokio::time::timeout(Duration::from_secs(5), shutdown.cancelled())
-            .await
-            .expect("host exit must initiate runtime shutdown");
+        match ownership {
+            RuntimeOwnership::Owned => {
+                tokio::time::timeout(Duration::from_secs(5), shutdown.cancelled())
+                    .await
+                    .expect("host exit must initiate runtime shutdown");
+            }
+            RuntimeOwnership::Shared => {
+                assert!(!shutdown.is_cancelled());
+                drt.shutdown();
+            }
+        }
     }
 
     /// An input with no HTTP listener of its own, so the host serves the system
@@ -791,11 +836,8 @@ mod tests {
                 .port();
             let _ = self.port.send(port);
             setup
-                .host_system_routes("127.0.0.1", port, |manager| {
-                    crate::grpc::service::kserve::has_kserve_ready_model(
-                        &manager.catalog_snapshot(),
-                        None,
-                    )
+                .host_system_routes("127.0.0.1", port, |catalog| {
+                    crate::grpc::service::kserve::has_kserve_ready_model(catalog, None)
                 })
                 .disable_frontend_load_publishing()
                 .disable_rl_worker_discovery();
@@ -884,6 +926,7 @@ mod tests {
             engine_config,
             RouterPlugins::default(),
             vec![hello],
+            RuntimeOwnership::default(),
         ));
 
         let port = ports.recv().await.expect("the input reports its port");
@@ -1087,6 +1130,7 @@ mod tests {
                     },
                     RouterPlugins::default(),
                     Vec::new(),
+                    RuntimeOwnership::default(),
                 ));
                 let (drain, stop) = tokio::time::timeout(Duration::from_secs(5), started)
                     .await
@@ -1148,6 +1192,7 @@ mod tests {
             },
             RouterPlugins::default(),
             Vec::new(),
+            RuntimeOwnership::default(),
         )
         .await
         .unwrap_err();
@@ -1193,6 +1238,7 @@ mod tests {
             },
             RouterPlugins::default(),
             Vec::new(),
+            RuntimeOwnership::default(),
         )
         .await
         .expect("TLS files are read only for an input that serves TLS");

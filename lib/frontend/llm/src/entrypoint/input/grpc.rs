@@ -45,6 +45,7 @@ pub(crate) async fn run_with_options(
         engine_config,
         plugins,
         route_extensions,
+        Default::default(),
     )
     .await
 }
@@ -71,9 +72,7 @@ impl FrontendInput for GrpcInput {
                 config
                     .http_metrics_port()
                     .unwrap_or(DEFAULT_HTTP_METRICS_PORT),
-                move |manager| {
-                    has_kserve_ready_model(&manager.catalog_snapshot(), template.as_ref())
-                },
+                move |catalog| has_kserve_ready_model(catalog, template.as_ref()),
             )
             .in_process_model_name(InProcessModelName::Service)
             .disable_rl_worker_discovery();
