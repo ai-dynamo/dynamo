@@ -1,0 +1,11 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+subtitle: Limits of the NeMo RL integration; shared by the NeMo RL Kubernetes, Slurm, and single-machine pages
+---
+
+- NeMo RL doesn't publish an image with `dynamo: true` yet, so you build one from a NeMo RL commit. The pages use the `ai-dynamo` release that this commit's lockfile pins, 1.5.1, rather than a Dynamo image.
+- The engines can't share the trainer's GPUs with `dynamo: true`. A colocated engine sleeps while the policy trains, and the frontend would keep routing requests to it.
+- Only NeMo RL's text rollouts go through the frontend. NeMo Gym rollouts aren't served, and NeMo RL sends evaluation and multimodal requests to the engines directly. The SingleController launcher also doesn't run validation, so the pages report the training reward only.
+- Dynamo runs inside the training job, so nothing restarts a failed engine or frontend. The job fails instead.
+- NeMo RL runs etcd, NATS, and the Dynamo frontend without authentication, and Ray's dashboard and Jobs API accept requests without it. {{access}}

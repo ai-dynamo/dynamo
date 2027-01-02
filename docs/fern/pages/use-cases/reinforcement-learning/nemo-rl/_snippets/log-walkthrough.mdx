@@ -1,0 +1,41 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+subtitle: The NeMo RL training log, line by line; shared by the NeMo RL Kubernetes, Slurm, and single-machine pages
+---
+
+Then these lines trace the integration, in order:
+
+```text
+  - Loaded training dataset OpenMathInstruct-2 with 950000 samples.
+  [Dynamo] etcd ready on 10.244.4.16:1328
+  [Dynamo] NATS ready on 10.244.4.16:1393
+  [Dynamo] launching frontend argv=['/opt/ray_venvs/nemo_rl.models.generation.vllm.vllm_worker_async.VllmAsyncGenerationWorker/bin/python', '-m', 'dynamo.frontend', ..., '--router-mode', 'kv']
+(VllmAsyncGenerationWorker pid=6067)   [Dynamo] engine publishes KV events: True
+(VllmAsyncGenerationWorker pid=6068)   [Dynamo] engine publishes KV events: True
+  [Dynamo] frontend http://10.244.4.16:3032/v1 routes to 2 engine(s)
+(SingleControllerActor pid=8276) SingleControllerActor: sampler=in_order buffer=64 inflight=32 weight_sync=CollectiveWeightSynchronizer
+(SingleControllerActor pid=8276)   _sync_weights: sync done in 0.126s
+(SingleControllerActor pid=8276) rollout_pump: starting
+...
+(SingleControllerActor pid=8276)   _sync_weights: sync done in 0.112s
+(SingleControllerActor pid=8276)   • Total step time: 45.97s
+(SingleControllerActor pid=8276) step_metrics={..., 'token_mult_prob_error': 1.019520670022704, ..., 'gen_kl_error': 0.000615084201654238, ..., 'reward': 0.072265625, ...}
+(SingleControllerActor pid=8276) train step 1/25  trainer_v=1  lag=0
+...
+(SingleControllerActor pid=8276) train step 25/25  trainer_v=25  lag=1
+  [Dynamo] router applied KV events: {..., "ok": 270223.0, ...}
+  [Dynamo] frontend stopped pid=6310
+  [Dynamo] NATS stopped pid=6120
+  [Dynamo] etcd stopped pid=6069
+```
+
+1. NeMo RL loads the dataset that you prepared in Installation and Setup.
+2. The driver starts etcd, NATS, and the frontend with the KV router. It runs the frontend from the vLLM workers' Python environment, so the frontend and the engines use the same Dynamo release.
+3. Each vLLM engine registers with the frontend and publishes its KV-cache events, which the router uses to track what each engine has cached. Startup waits until the frontend routes to both engines. Meanwhile, the Megatron Core trainer loads the model. The first run also converts the model to Megatron Core's checkpoint format in the Hugging Face cache, under `nemo_rl`, which later runs reuse.
+4. NeMo RL's training loop starts with the weight-update method that it uses, NCCL from the trainer to the engines (`CollectiveWeightSynchronizer`). It sends the trainer's weights to both engines once, then starts the rollouts.
+5. Each step trains on 512 answers and ends with a weight update (`_sync_weights`). `Total step time` is the step's duration. `step_metrics` holds the step's results: `reward` is the mean reward of its answers, and `gen_kl_error` compares the token log-probabilities that the engines returned with the ones that the trainer computes for the same tokens.
+6. `lag=1` means that the step trained on answers that the engines generated with the weights from one update earlier: the engines generate each step's batch while the trainer works on the step before it.
+7. After step 25, the driver reads from the frontend how many KV-cache events the router applied, then stops the frontend, NATS, and etcd.
+
+On H100 GPUs, startup takes about 2 minutes 15 seconds after the driver starts. The first run takes up to a minute longer, because it also converts the model and fills vLLM's compile cache. The first step takes about 45 seconds. Later steps take about 30 seconds, all of it on the trainer's GPU: about 16 seconds to compute the policy's and the reference model's log-probabilities and about 14 to train. The next batch is ready by then, so steps don't wait for rollouts.

@@ -1,0 +1,163 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: NeMo RL Integration
+---
+
+import { NemoRLLoop } from "@/components/NemoRLLoop";
+import { NemoRLPlatformMap } from "@/components/NemoRLPlatformMap";
+import { NemoRLRound } from "@/components/NemoRLRound";
+import { TerminalDemo } from "@/components/TerminalDemo";
+
+<CardGroup cols={3}>
+  <Card title="Kubernetes" icon="regular dharmachakra" href="kubernetes/installation.mdx">
+    Run the training job as a KubeRay RayJob on a GPU node.
+  </Card>
+  <Card title="Slurm" icon="regular server" href="slurm/installation.mdx">
+    Run the training job with NeMo RL's `ray.sub` launcher on a Slurm node.
+  </Card>
+  <Card title="Single Machine" icon="regular desktop" href="single-machine/installation.mdx">
+    Run the training job in one Docker container on a machine with 3 GPUs.
+  </Card>
+</CardGroup>
+
+## Overview
+
+<Warning title="Experimental">
+Integrations with external RL frameworks are under development/testing and subject to change.
+</Warning>
+
+[NeMo RL](https://github.com/NVIDIA-NeMo/RL) is a post-training library that uses Megatron Core or Automodel for training and vLLM or SGLang for inference, with Ray to coordinate them. The Dynamo integration is a NeMo RL setting, `policy.generation.dynamo: true`, that sends NeMo RL's rollouts through Dynamo: NeMo RL starts a Dynamo frontend inside its own Ray job, and NeMo RL's vLLM engines register with it. Nothing else runs Dynamo, so the integration works wherever NeMo RL runs: on Kubernetes, on Slurm, or on one machine.
+
+### From the RL Loop to NeMo RL + Dynamo
+
+<NemoRLLoop />
+
+<llms-only>
+
+Reinforcement learning (RL) trains a model by letting it answer questions and adjusting its weights according to how good the answers were. Generating the answers is called a rollout. The parts of the tutorial:
+
+| Part | What it is |
+|---|---|
+| Qwen2.5-1.5B | The model being trained: a small open language model with 1.5 billion weights |
+| OpenMathInstruct-2 | NVIDIA's dataset of math problems, each with a reference answer. The tutorial trains on 950,000 of them. |
+| vLLM | The inference engine that generates the answers, one engine per GPU |
+| Megatron Core | The training engine that computes each weight update |
+| NeMo RL | The RL framework that runs the loop |
+| Ray | Runs each long-running part as a Ray actor: a process that other code can call like an object |
+| Dynamo | Inference serving. Its frontend's KV router picks an engine for each rollout request. |
+
+One round of the tutorial, which NeMo RL calls a step:
+
+1. NeMo RL sends 32 problems from OpenMathInstruct-2 to two vLLM engines, which generate 16 answers to each problem, 512 in all.
+2. NeMo RL's math environment, 8 CPU workers, scores each answer: 1 if the answer in its `\boxed{}` matches the reference answer, 0 if not. The score is the reward.
+3. The Megatron Core trainer trains one GRPO step on the 512 scored answers. GRPO compares the 16 answers to each problem and makes the above-average ones more likely and the rest less likely.
+4. NeMo RL pauses the engines, the trainer broadcasts the new weights to both engines over NCCL in about 0.1 seconds, and the engines reset their prefix caches and resume. This is the weight sync.
+
+The tutorial runs 25 steps. NeMo RL's driver starts every part as a Ray actor in one Ray cluster: the SingleController, which runs the loop, the math environment, the Megatron Core trainer on GPU 0, and the vLLM engines on GPUs 1 and 2. The SingleController's rollout pump keeps the engines generating while its train pump trains, so each step trains on answers generated with the weights from one update earlier (`lag=1`).
+
+| | NeMo RL alone | NeMo RL with Dynamo |
+|---|---|---|
+| vLLM engines | Ray actors that NeMo RL starts, one GPU each | The same actors. Each also registers with the frontend through etcd and publishes its KV-cache events through NATS. |
+| Rollout routing | Each request goes to the next engine in turn (round-robin) | The Dynamo frontend's KV router weighs each engine's cached prompt blocks against its load. Evaluation and multimodal requests still go to the engines directly. |
+| Extra processes | None | etcd, NATS, and the Dynamo frontend, which the NeMo RL driver starts as its own child processes, not Ray actors, and stops when training ends |
+| Weight sync | NCCL broadcast from the trainer's GPU, about 0.1 seconds | Unchanged |
+| Loop, scoring, training | SingleController, math environment, Megatron Core | Unchanged |
+| Separate deployments | None | None: no DynamoGraphDeployment or Dynamo operator. Dynamo runs inside the training job. |
+
+</llms-only>
+
+### Where Each Part Runs
+
+<NemoRLPlatformMap />
+
+<llms-only>
+
+The Ray cluster is the same on every platform. The NeMo RL driver, which is the training command, starts etcd, NATS, and the Dynamo frontend as its own processes, then the SingleController, the math environment, the Megatron Core trainer on GPU 0, and two vLLM engines on GPUs 1 and 2 as Ray actors. What starts the Ray cluster, where the files live, and where the log goes depend on the platform:
+
+| | Kubernetes | Slurm | Single machine |
+|---|---|---|---|
+| You run | `kubectl apply` of the RayJob `nemo-rl-grpo` | `sbatch ray.sub` on a login node | `docker run --gpus 3` |
+| What starts the Ray cluster | The KubeRay operator creates a head Pod with 3 GPUs, 32 CPUs, and 320 GiB | Slurm allocates a whole node, and `ray.sub` starts a container and Ray on it with all 8 GPUs, of which the run uses 3 | The driver, which finds no Ray cluster and starts one in the container with its 3 GPUs |
+| What starts the driver | A submitter Pod runs `ray job submit` against port 8265 | `ray.sub` runs `COMMAND` in the container | It is the container's command |
+| Model, dataset, and caches | The `nemo-rl-data` volume at `/data` | `WORKDIR` on the shared filesystem, at the same path in the container, with the `.sqsh` image file | `DATA_DIR` at `/data` |
+| Driver log | `kubectl logs -f job/nemo-rl-grpo`, streamed by the submitter | `tail -F <job ID>-logs/ray-driver.log` | `docker logs -f nemo-rl-grpo` |
+| When training ends | KubeRay deletes the Ray cluster after 30 seconds, and the volume stays | `ray.sub` stops Ray, Slurm frees the node, and `WORKDIR` stays | Ray and the container stop, and `DATA_DIR` stays |
+| Status | Validated on AKS with H100 GPUs | Not yet run end to end | Validated by running the same container commands as Pods on AKS |
+
+</llms-only>
+
+### Putting It All Together
+
+<NemoRLRound />
+
+<llms-only>
+
+One training step of the tutorial's run, as the widget above shows it. Three projects own the parts:
+
+| Owner | Role | Parts |
+|---|---|---|
+| Dynamo | Routes the rollouts | The Dynamo frontend and its KV router, etcd, where the engines register, and NATS, which carries the engines' KV-cache events. The NeMo RL driver starts all three. |
+| NeMo RL | Runs the training loop | The SingleController, which runs the GRPO loop, the math environment, the Megatron Core trainer, and the two vLLM engines, which NeMo RL starts |
+| Ray | Runs the processes | One Ray cluster on one node. The SingleController, math environment, trainer, and engines run in it as Ray actors. The driver starts the Dynamo services as its own child processes, outside Ray. |
+
+| Part | Runs as | Hardware | What it does |
+|---|---|---|---|
+| SingleController | Ray actor | CPU | Runs the GRPO loop: a rollout pump keeps the engines generating while a train pump trains |
+| Math environment | Ray actor | CPU, 8 workers | Scores the answers |
+| Megatron Core trainer | Ray actor | GPU 0 | Computes log-probabilities, trains, and sends the new weights |
+| vLLM engines 0 and 1 | Ray actors | GPU 1 and GPU 2 | Generate the answers |
+| Dynamo frontend | Driver child process | CPU | Its KV router picks an engine for each text rollout request |
+| NATS | Driver child process | CPU | Carries the engines' KV-cache events to the router |
+| etcd | Driver child process | CPU | Registry where the engines register |
+
+The five stages of one step:
+
+1. **Rollouts.** The SingleController sends the frontend a batch of rollout requests as token IDs: 16 answers to each of 32 problems, 512 requests. Every prompt starts with the same chat template and instructions, 2 KV-cache blocks that both engines hold. A problem's 16 requests arrive at once, before either engine has cached the rest of its prompt, so the KV router mostly balances the load, and each problem's answers split across both engines. The engines report what they cache as KV events, through NATS.
+2. **Answers return.** Each engine generates with the weights it holds, up to 512 tokens for a prompt and its answer together, and streams the tokens back through the frontend, each with its log-probability. NeMo RL later compares these with the trainer's log-probabilities for the same tokens (`gen_kl_error` in the log).
+3. **Score.** The math environment scores each answer 1 when the answer in its `\boxed{}` matches the reference answer, 0 otherwise. GRPO compares the 16 answers to each problem: it makes the above-average ones more likely and the rest less likely.
+4. **Train.** On GPU 0, the trainer computes the answers' log-probabilities with the current weights and with the original model's (about 16 s), then trains (about 14 s). Meanwhile the engines generate the next step's batch, so steps don't wait for rollouts. Step 1 waits for its batch (`lag=0`). Every later step trains on answers the engines generated during the step before, with weights one update behind the trainer's (`lag=1`). During step 25 the engines generate one more batch, which no step uses.
+5. **Weight sync.** NeMo RL pauses generation and broadcasts the new weights from the trainer's GPU to both engines over NCCL, GPU to GPU, in about 0.1 s. The engines reset their prefix caches, because the cached blocks were computed with the old weights, then resume. After step N, both engines generate with weights vN; v0 is the model's starting weights.
+
+A real step takes about 30 s; the first takes about 46 s. A step's mean reward is the average score of the answers it trained on. In the validated Kubernetes run:
+
+| Steps | Mean reward, one value per step |
+|---|---|
+| 1–5 | 0.072, 0.088, 0.080, 0.081, 0.066 |
+| 6–10 | 0.049, 0.083, 0.051, 0.119, 0.145 |
+| 11–15 | 0.260, 0.157, 0.146, 0.176, 0.152 |
+| 16–20 | 0.242, 0.328, 0.285, 0.343, 0.182 |
+| 21–25 | 0.164, 0.238, 0.338, 0.191, 0.305 |
+
+The mean reward rose from about 0.08 over the first 3 steps to about 0.28 over the last 3, with large swings between steps. After step 25 the NeMo RL driver stops the frontend, NATS, and etcd. In the widget, the split of one problem's answers between the engines, the KV-cache contents, and the score dots are illustrative.
+
+</llms-only>
+
+<Note title="Current limitations">
+- **Build your own image.** No NeMo RL release image supports `dynamo: true` yet, so the tutorial builds one from a NeMo RL commit.
+- **Separate GPUs.** Training and inference use separate GPUs, three in the tutorial: one for the trainer and one for each engine. NeMo RL's colocated mode, which shares GPUs between them, doesn't work with `dynamo: true`.
+- **Text rollouts only.** Only NeMo RL's text rollouts go through Dynamo. NeMo Gym rollouts aren't served, and evaluation and multimodal requests go to the engines directly.
+- **No recovery.** Dynamo runs inside the training job, so nothing restarts a failed engine or frontend. The job fails instead.
+
+Each tutorial's train page lists every limitation.
+</Note>
+
+## Tutorial: Train Qwen2.5-1.5B with NeMo RL + Dynamo
+
+This tutorial trains Qwen2.5-1.5B to solve math problems through reinforcement learning on the OpenMathInstruct-2 dataset using the GRPO algorithm. The Megatron Core trainer gets one GPU, and two vLLM engines behind the Dynamo frontend get one GPU each. The training command is the same on every platform; only what starts the Ray cluster differs. Follow the path for where your GPUs are:
+
+- **[Kubernetes](kubernetes/installation.mdx):** a KubeRay `RayJob` on a node with 3 free GPUs. Validated on Azure Kubernetes Service (AKS) with H100 GPUs.
+- **[Slurm](slurm/installation.mdx):** NeMo RL's `ray.sub` launcher, with pyxis and enroot, on one node. Not yet run end to end.
+- **[Single machine](single-machine/installation.mdx):** one Docker container on a machine with 3 GPUs. Validated by running the same container commands as Pods on AKS with H100 GPUs.
+
+The following replay shows the Kubernetes path in action. The logs and output are abridged and wait times skipped to highlight the main steps.
+
+<TerminalDemo
+  src="../../../../assets/nemo-rl-demo.cast"
+  title="Qwen2.5-1.5B · GRPO on OpenMathInstruct-2 · 25 steps on 3 GPUs"
+  chrome="macos"
+  theme="fern-code"
+  cols={100}
+  rows={25}
+  idleTimeLimit={1.5}
+/>

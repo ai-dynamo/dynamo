@@ -1,0 +1,209 @@
+---
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+title: Train with NeMo RL and Dynamo on KubeRay
+subtitle: Run a NeMo RL GRPO job in a KubeRay RayJob that starts its own Dynamo frontend
+---
+
+A KubeRay `RayJob` describes a Ray cluster and the job to run on it. KubeRay creates the cluster, here a single head Pod with 3 GPUs in the NeMo RL image, then starts a submitter Pod that runs `ray job submit` with the job's entrypoint and streams the driver log. When the job ends, KubeRay deletes the Ray cluster and every process in it.
+
+The entrypoint runs NeMo RL's GRPO training with `policy.generation.dynamo: true`. The NeMo RL driver starts etcd, NATS, and a Dynamo frontend with the KV router, and NeMo RL's two vLLM engines register with the frontend, so applying the RayJob starts both Dynamo and training, with no DynamoGraphDeployment. The Megatron Core trainer has the third GPU to itself: NeMo RL doesn't let the engines share the trainer's GPUs with `dynamo: true`. Each training step trains the policy on a batch of rollouts that came through the Dynamo frontend, then sends the new weights to both engines over NCCL. Meanwhile, the engines generate the next step's batch.
+
+## Prerequisites
+
+- Complete [Installation and Setup](installation.mdx). The commands use its `NAMESPACE` variable, and the RayJob uses the image that you built.
+- Have one node with 3 free GPUs, 32 CPUs, and 320 GiB of memory.
+- If your GPU nodes have taints, add matching tolerations to the Ray head's Pod template.
+- Restrict network access to the Ray head, with a NetworkPolicy that your cluster's network plugin enforces, or run the tutorial in an isolated cluster that only trusted users and workloads can reach. The head's dashboard and Jobs API accept requests without authentication, so anyone who can reach the Pod can run code in it. See [Current Limitations](#current-limitations).
+
+## Start Training
+
+<Steps toc={true}>
+  <Step title="Submit the RayJob" id="submit-the-rayjob">
+
+Save the RayJob as `nemo-rl-grpo.yaml`:
+
+```yaml title="nemo-rl-grpo.yaml"
+apiVersion: ray.io/v1
+kind: RayJob
+metadata:
+  name: nemo-rl-grpo
+spec:
+  entrypoint: >-  # KubeRay pastes this into a shell script unquoted, so it can't hold comments
+    /opt/nemo_rl_venv/bin/python examples/run_grpo_single_controller.py
+    --config examples/configs/grpo_math_1B_dynamo_single_controller.yaml
+    cluster.gpus_per_node=3
+    policy.generation.colocated.resources.gpus_per_node=2
+    grpo.max_num_steps=25
+    logger.monitor_gpus=false
+  shutdownAfterJobFinishes: true  # Delete the Ray cluster when the job ends
+  ttlSecondsAfterFinished: 30     # Wait 30 seconds first
+  activeDeadlineSeconds: 3600     # Stop a run that lasts more than an hour
+  backoffLimit: 0                 # Don't retry a failed run
+  submitterPodTemplate:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: ray-job-submitter
+          image: rayproject/ray:2.58.0-py313  # Runs only the ray CLI, at NeMo RL's Ray version
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+  rayClusterSpec:
+    rayVersion: "2.58.0"  # The Ray version in the NeMo RL image
+    headGroupSpec:
+      rayStartParams: {}
+      template:
+        spec:
+          enableServiceLinks: false  # Keep other Services' variables out of the Pod's environment
+          containers:
+            - name: ray-head
+              image: <registry>/nemo-rl:d51b2842-dynamo  # The image that you built: the value of $IMAGE
+              workingDir: /opt/nemo-rl  # The job runs here, and NeMo RL's configs use paths relative to it
+              env:
+                - name: HF_HOME          # Read the model and dataset from the volume
+                  value: /data/hf-home
+                - name: VLLM_CACHE_ROOT  # Keep vLLM's compile cache on the volume
+                  value: /data/vllm-cache
+                - name: PYTHONUNBUFFERED # Print each log line when it's written
+                  value: "1"
+                - name: RAY_DEDUP_LOGS   # Print the identical lines of both engines instead of one
+                  value: "0"
+              resources:
+                requests:
+                  cpu: "32"
+                  memory: 320Gi
+                  nvidia.com/gpu: "3"  # 1 for the Megatron Core trainer, 1 for each vLLM engine
+                limits:
+                  cpu: "32"
+                  memory: 320Gi
+                  nvidia.com/gpu: "3"
+              volumeMounts:
+                - name: nemo-rl-data
+                  mountPath: /data
+                - name: dshm
+                  mountPath: /dev/shm  # Shared memory for NCCL, vLLM, and the Ray object store
+          volumes:
+            - name: nemo-rl-data
+              persistentVolumeClaim:
+                claimName: nemo-rl-data
+            - name: dshm
+              emptyDir:
+                medium: Memory
+                sizeLimit: 128Gi
+```
+
+In `image`, replace `<registry>/nemo-rl:d51b2842-dynamo` with the value of `IMAGE`. The `entrypoint` holds the training command.
+
+<Markdown src="../_snippets/run-config.mdx" />
+
+The head Pod requests exactly those 3 GPUs. Apply the RayJob:
+
+```bash
+kubectl apply -n "$NAMESPACE" -f nemo-rl-grpo.yaml
+```
+
+  </Step>
+  <Step title="Follow the training log" id="follow-the-training-log">
+
+Wait for Ray to start the job, then stream the driver log. The submitter is a Kubernetes Job with the same name as the RayJob:
+
+```bash
+kubectl wait -n "$NAMESPACE" --for=jsonpath='{.status.jobStatus}'=RUNNING rayjob/nemo-rl-grpo --timeout=30m
+kubectl logs -n "$NAMESPACE" -f job/nemo-rl-grpo | grep -v 'request_id='
+```
+
+The frontend and both engines log several lines for every rollout request, about 92,000 of the run's 95,000 lines. Each of those lines has a `request_id`, so `grep -v` hides them. If `kubectl logs` returns before the job ends, run it again. While the job runs, `kubectl port-forward -n "$NAMESPACE" svc/nemo-rl-grpo-head-svc 8265:8265` opens the Ray dashboard at `http://localhost:8265`.
+
+<Note>
+`kubectl logs` returns only a container's current log file, and this log grows to about 33 MB. If your kubelet rotates container logs at a smaller size, such as the Kubernetes default `containerLogMaxSize` of 10 MiB, save the whole log while you follow it, for the checks in [Verify the Run](#verify-the-run): `kubectl logs -n "$NAMESPACE" -f job/nemo-rl-grpo | tee nemo-rl-grpo.log | grep -v 'request_id='`.
+</Note>
+
+First, NeMo RL joins the Ray cluster that KubeRay created, instead of starting its own, and finds the head Pod's 3 GPUs:
+
+```text
+INFO:nemo_rl.distributed.virtual_cluster:virtual_cluster.py:522: Connected to existing Ray cluster: {... 'GPU': 3.0, 'CPU': 32.0, ...}
+```
+
+<Markdown src="../_snippets/log-walkthrough.mdx" />
+
+When the driver exits, the submitter reports that the job succeeded:
+
+```text
+SUCC cli.py:67 -- Job 'nemo-rl-grpo-28bgq' succeeded
+```
+
+On a node that already has the image, the run takes about 16 minutes from `kubectl apply` to the job's success.
+
+  </Step>
+  <Step title="Check the job status and save the log" id="check-the-job-status-and-save-the-log">
+
+```bash
+kubectl get rayjob nemo-rl-grpo -n "$NAMESPACE"
+```
+
+```text
+NAME           JOB STATUS   DEPLOYMENT STATUS   RAY CLUSTER NAME     START TIME             END TIME               AGE
+nemo-rl-grpo   SUCCEEDED    Complete            nemo-rl-grpo-g6dsk   2026-11-13T00:11:44Z   2026-11-13T00:28:18Z   16m
+```
+
+The checks in [Verify the Run](#verify-the-run) read the driver log. Save it once, unless you already saved it with `tee` while you followed it:
+
+```bash
+kubectl logs -n "$NAMESPACE" job/nemo-rl-grpo > nemo-rl-grpo.log
+```
+
+  </Step>
+</Steps>
+
+## Verify the Run
+
+<Markdown src="../_snippets/check-run.mdx" />
+
+## Routing
+
+<Markdown src="../_snippets/routing.mdx" />
+
+## Clean Up
+
+Delete the namespace. This removes the RayJob, the setup Job, and the PersistentVolumeClaim. If the StorageClass uses the `Delete` reclaim policy, the storage provider also deletes the volume with the model and dataset:
+
+```bash
+kubectl delete namespace "$NAMESPACE"
+```
+
+To train again instead, delete only the RayJob, then apply it again. The next run reuses the converted model and vLLM's compile cache on the volume:
+
+```bash
+kubectl delete rayjob nemo-rl-grpo -n "$NAMESPACE"
+```
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| The Ray head Pod stays `Pending`, and its events show `Insufficient nvidia.com/gpu` | No node has 3 free GPUs. Free GPUs on one node, or wait for them. |
+| The Ray head Pod stays `Pending`, and its events show `volume node affinity conflict` | The volume is zonal, and no GPU node with free GPUs is in its zone. Free GPUs on a node in the volume's zone, or delete the namespace and run the setup again. |
+| The job fails with `FileNotFoundError: Prompt file examples/prompts/cot.txt not found` | The driver didn't start in NeMo RL's source directory. Keep `workingDir: /opt/nemo-rl` on the Ray head container: Ray runs the entrypoint in the directory where KubeRay started Ray. |
+| The job fails with `Dynamo frontend did not see every vLLM engine within 600s` | An engine didn't register with the frontend in time. Look for the engine's error earlier in the log. If the engines were still loading, raise `policy.generation.dynamo_cfg.startup_timeout_s`. |
+| The job fails with `policy.generation.dynamo=true requires non-colocated generation` | The engines can't share the trainer's GPUs with `dynamo: true`. Keep `policy.generation.colocated.enabled` at `false`, its value in the config. |
+| The job fails with `policy.generation.dynamo=true does not serve NeMo-Gym rollouts yet` | The config uses NeMo Gym environments, which the frontend doesn't serve. Use a config without NeMo Gym, or set `policy.generation.dynamo=false`. |
+| The checks count fewer than 25 steps or 13,312 requests | The saved log starts partway through the run, because the kubelet rotated the container log. Save the log while you follow it, as the note in [Follow the training log](#follow-the-training-log) shows. |
+
+## Current Limitations
+
+<Markdown src="../_snippets/limitations.mdx" access="Anyone who can reach the Ray head Pod can run code in it, so restrict access to it, for example with a NetworkPolicy." />
+
+## Next Steps
+
+- **Compare routing.** Run again with `policy.generation.dynamo_cfg.frontend_args.router_mode=round-robin` and compare the step times. See [Routing](#routing).
+- **Add engines.** Raise `policy.generation.colocated.resources.gpus_per_node` and `cluster.gpus_per_node` by the same number, and raise the head's `nvidia.com/gpu` to match.
+- **Allow longer answers.** Raise `policy.max_total_sequence_length` so that fewer answers stop at the token limit.
+- **Keep the trained model.** Set `checkpointing.enabled=true` and `checkpointing.checkpoint_dir` to a directory on `/data`. The SingleController config saves after every step, so raise `checkpointing.save_period` to save less often, and make the volume larger.
+- **Train on more nodes.** Add a `workerGroupSpecs` group to the RayJob with the same Pod template, and use a `ReadWriteMany` volume. Raise `cluster.num_nodes`, and set `policy.generation.colocated.resources.num_nodes` to the number of nodes for the engines.
+- **Run elsewhere.** The same training command runs on [Slurm](../slurm/installation.mdx) and on [one machine with Docker](../single-machine/installation.mdx).
+- **Read NeMo RL's guide.** NeMo RL's [Dynamo generation guide](https://github.com/NVIDIA-NeMo/RL/blob/d51b2842e87403b4d1fbd008d28cd52694ced487/docs/guides/dynamo-generation.md) lists every `dynamo_cfg` key and the settings that `dynamo: true` doesn't support.
