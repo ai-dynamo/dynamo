@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
@@ -25,6 +25,7 @@ from dynamo.common.multimodal.image_loader import (
 )
 from dynamo.common.multimodal.media_descriptor import decoded_content_hash_key
 from dynamo.common.utils.time_section import time_and_log_code_section
+from dynamo.llm.exceptions import DynamoException
 from dynamo.runtime import Client
 
 from .encode_utils import get_embedding_hash
@@ -322,11 +323,16 @@ async def _fetch_from_encode_workers(
         f"[PREFILL] request: {request_id} receive encode responses"
     ):
         multimodal_groups: List[MultiModalGroup] = []
-        for stream in encode_response_streams:
-            async for response in stream:
-                output = vLLMMultimodalRequest.model_validate_json(response.data())  # type: ignore[attr-defined]
-                if output.multimodal_inputs:
-                    multimodal_groups.extend(output.multimodal_inputs)
+        try:
+            for stream in encode_response_streams:
+                async for response in stream:
+                    output = vLLMMultimodalRequest.model_validate_json(response.data())  # type: ignore[attr-defined]
+                    if output.multimodal_inputs:
+                        multimodal_groups.extend(output.multimodal_inputs)
+        except DynamoException:
+            raise
+        except (ValueError, TypeError) as error:
+            raise RuntimeError(str(error)) from error
 
     with time_and_log_code_section(
         f"[PREFILL] request: {request_id} receive embeddings"

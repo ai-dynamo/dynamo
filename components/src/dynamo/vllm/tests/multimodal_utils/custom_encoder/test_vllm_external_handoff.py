@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Tests for Dynamo's external custom-encoder handoff contract."""
@@ -285,5 +285,25 @@ async def test_handoff_rejects_empty_target_model_before_encoding() -> None:
             {"multi_modal_data": {"image_url": [{"Url": "first"}]}},
             target_model="",
         )
+
+    assert backend.forward_calls == []
+
+
+@pytest.mark.parametrize(
+    "token_ids, image_urls",
+    [([1, 2], ["first"]), ([99], ["first", "second"]), ([99, 99], ["first"])],
+)
+async def test_handoff_rejects_source_placeholder_mismatch_before_encoding(
+    token_ids, image_urls
+):
+    backend = _Backend()
+    handoff = ExternalEncoderHandoff(backend)
+    request = {
+        "token_ids": token_ids,
+        "multi_modal_data": {"image_url": [{"Url": url} for url in image_urls]},
+    }
+
+    with pytest.raises(InvalidArgument, match="placeholder count"):
+        await handoff.prepare_request(request, target_model="decoder-model")
 
     assert backend.forward_calls == []

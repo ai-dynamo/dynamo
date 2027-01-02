@@ -3922,7 +3922,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             )
         encoder_result = request.get("encoder_result")
         if not isinstance(encoder_result, Mapping):
-            raise RuntimeError("encoder_result must be an object")
+            raise InvalidArgument("encoder_result must be an object")
         token_ids = request.get("token_ids")
         if not isinstance(token_ids, list):
             raise InvalidArgument("external encoder results require token_ids")

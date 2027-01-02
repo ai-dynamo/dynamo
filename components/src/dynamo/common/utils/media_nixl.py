@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -72,18 +72,21 @@ async def read_decoded_media_via_nixl(
         else f"cuda:{descriptor.get('device_id', 0)}"
     )
 
-    rdma_metadata = RdmaMetadata(
-        descriptors=[
-            SerializedDescriptor(
-                device=remote_device,
-                ptr=descriptor["addr"],
-                size=descriptor["size"],
-            )
-        ],
-        nixl_metadata=rdma_metadata,
-        notification_key=str(uuid.uuid4()),
-        operation_kind=int(OperationKind.READ),
-    )
+    try:
+        rdma_metadata = RdmaMetadata(
+            descriptors=[
+                SerializedDescriptor(
+                    device=remote_device,
+                    ptr=descriptor["addr"],
+                    size=descriptor["size"],
+                )
+            ],
+            nixl_metadata=rdma_metadata,
+            notification_key=str(uuid.uuid4()),
+            operation_kind=int(OperationKind.READ),
+        )
+    except (ValueError, TypeError) as error:
+        raise RuntimeError(str(error)) from error
 
     # Create empty tensor to receive RDMA data
     shape = decoded_meta["shape"]
@@ -94,7 +97,10 @@ async def read_decoded_media_via_nixl(
     local_descriptor = nixl_connect.Descriptor(tensor)
 
     read_start = time.perf_counter()
-    read_op = await connector.begin_read(rdma_metadata, local_descriptor)
+    try:
+        read_op = await connector.begin_read(rdma_metadata, local_descriptor)
+    except (ValueError, TypeError) as error:
+        raise RuntimeError(str(error)) from error
     await read_op.wait_for_completion()
     read_end = time.perf_counter()
 

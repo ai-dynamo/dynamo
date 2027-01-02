@@ -646,9 +646,12 @@ class HandlerBase(BaseGenerativeHandler):
             )
 
         # Decode the disaggregated params
-        disaggregated_params = DisaggregatedParamsCodec.decode(
-            DisaggregatedParams(**params_dict)
-        )
+        try:
+            disaggregated_params = DisaggregatedParamsCodec.decode(
+                DisaggregatedParams(**params_dict)
+            )
+        except (ValueError, TypeError) as error:
+            raise RuntimeError(str(error)) from error
         # Set to generation_only mode for decode phase
         disaggregated_params.request_type = "generation_only"
 

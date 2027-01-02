@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
@@ -173,9 +173,12 @@ class EncodeHelper:
         embeddings_shape = encode_response["embeddings_shape"]
         embeddings_dtype_str = encode_response["embeddings_dtype"]
         auxiliary_data = encode_response.get("auxiliary_data", {})
-        readable_metadata = nixl_connect.RdmaMetadata.model_validate(
-            encode_response["nixl_readable_metadata"]
-        )
+        try:
+            readable_metadata = nixl_connect.RdmaMetadata.model_validate(
+                encode_response["nixl_readable_metadata"]
+            )
+        except (ValueError, TypeError) as error:
+            raise RuntimeError(str(error)) from error
 
         # Dynamically allocate tensor with correct shape and dtype
         embeddings_dtype = EncodeHelper.get_torch_dtype_from_string(
@@ -187,7 +190,10 @@ class EncodeHelper:
         descriptor = nixl_connect.Descriptor(encodings_tensor)
 
         # Create read operation to read from EncodeHandler
-        read_op = await connector.begin_read(readable_metadata, descriptor)
+        try:
+            read_op = await connector.begin_read(readable_metadata, descriptor)
+        except (ValueError, TypeError) as error:
+            raise RuntimeError(str(error)) from error
         with read_op:
             # Wait for the read operation to complete
             await read_op.wait_for_completion()

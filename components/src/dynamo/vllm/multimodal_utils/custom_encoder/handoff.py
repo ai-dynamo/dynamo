@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """External handoff from a custom vision encoder to aggregated vLLM."""
@@ -425,6 +425,13 @@ class ExternalEncoderHandoff:
             )
 
         image_urls = _extract_image_urls(request)
+        token_ids = request.get("token_ids")
+        if not isinstance(token_ids, list):
+            raise InvalidArgument("external encoder results require token_ids")
+        if token_ids.count(self._image_token_id) != len(image_urls):
+            raise InvalidArgument(
+                "source image placeholder count must match the number of image URLs"
+            )
         artifacts = await self._encoder.encode(image_urls)
         result = ExternalEncoderResult.from_artifacts(
             artifacts,

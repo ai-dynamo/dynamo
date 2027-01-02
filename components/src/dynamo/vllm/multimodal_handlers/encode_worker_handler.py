@@ -341,10 +341,13 @@ class EncodeWorkerHandler:
         self, request: vLLMMultimodalRequest, context
     ) -> AsyncIterator[str]:
         if not isinstance(request, vLLMMultimodalRequest):
-            if isinstance(request, str):
-                request = vLLMMultimodalRequest.model_validate_json(request)
-            else:
-                request = vLLMMultimodalRequest.model_validate(request)
+            try:
+                if isinstance(request, str):
+                    request = vLLMMultimodalRequest.model_validate_json(request)
+                else:
+                    request = vLLMMultimodalRequest.model_validate(request)
+            except (ValueError, TypeError) as error:
+                raise RuntimeError(str(error)) from error
         logger.debug(f"Received encode request: {{ id: {request.request_id} }}.")
 
         request_id = request.request_id

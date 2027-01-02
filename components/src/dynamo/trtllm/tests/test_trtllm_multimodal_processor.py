@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """process_openai_request must let client-error types from image and embedding
@@ -43,6 +43,7 @@ from dynamo.common.http.url_validator import UrlValidationError, UrlValidationPo
 from dynamo.llm.exceptions import InvalidArgument
 from dynamo.trtllm import audio_loader as trt_audio
 from dynamo.trtllm import multimodal_processor as mmp
+from dynamo.trtllm.encode_helper import EncodeHelper
 from dynamo.trtllm.multimodal_processor import MultimodalRequestProcessor
 
 pytestmark = [
@@ -2053,3 +2054,29 @@ async def test_proxy_fault_is_an_error_payload_from_the_encode_worker(
         await EncodeHelper.read_embeddings_from_encode_response(
             responses[0], MagicMock()
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation_kind", [0, 1])
+async def test_encode_response_read_reports_malformed_peer_metadata(operation_kind):
+    connector = MagicMock()
+    connector.begin_read = AsyncMock(
+        side_effect=ValueError("invalid peer agent metadata")
+    )
+    response = {
+        "embeddings_shape": [2, 2],
+        "embeddings_dtype": "torch.float32",
+        "nixl_readable_metadata": {
+            "descriptors": [{"ptr": 1, "size": 16, "device": "cpu"}],
+            "operation_kind": operation_kind,
+            "notification_key": "test-read",
+            "nixl_metadata": "not-hex",
+        },
+    }
+    with pytest.raises(RuntimeError) as error:
+        await EncodeHelper.read_embeddings_from_encode_response(response, connector)
+    assert isinstance(error.value.__cause__, (ValueError, TypeError))
+    if operation_kind == 0:
+        connector.begin_read.assert_not_called()
+    else:
+        connector.begin_read.assert_awaited_once()

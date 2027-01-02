@@ -1239,15 +1239,22 @@ fn encode_and_consume_preserve_context_media_identity_and_opaque_bytes() {
 fn encoder_handoffs_on_incompatible_roles_are_server_errors() {
     let mut source = request();
     source.encoder_result = Some(json!({"opaque_state": "AQID"}));
-    for mode in [
-        DisaggregationMode::Aggregated,
-        DisaggregationMode::Prefill,
+    let error = build_generate_request(source.clone(), "req", "model", None, AGG).unwrap_err();
+    assert_eq!(error.class(), ErrorType::Internal);
+    assert!(error.to_string().contains("media"));
+
+    add_images(&mut source, ["https://example.com/image.png"]);
+    let error = build_generate_request(
+        source.clone(),
+        "req",
+        "model",
+        image_limits(4096),
         DisaggregationMode::Decode,
-    ] {
-        let error = build_generate_request(source.clone(), "req", "model", None, mode).unwrap_err();
-        assert_eq!(error.class(), ErrorType::Internal);
-    }
-    let error = build_encode_request(source, "req", "model", None).unwrap_err();
+    )
+    .unwrap_err();
+    assert_eq!(error.class(), ErrorType::Internal);
+    assert!(error.to_string().contains("encoder_result"));
+    let error = build_encode_request(source, "req", "model", image_limits(4096)).unwrap_err();
     assert_eq!(error.class(), ErrorType::Internal);
 }
 

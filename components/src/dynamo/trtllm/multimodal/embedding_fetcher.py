@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """
@@ -129,7 +129,10 @@ async def _remote_encode_full_epd(
         if "prompt_token_ids" in encode_response:
             request["_epd_prompt_token_ids"] = encode_response["prompt_token_ids"]
 
-    return DisaggregatedParams(**params_dict)
+    try:
+        return DisaggregatedParams(**params_dict)
+    except (ValueError, TypeError) as error:
+        raise RuntimeError(str(error)) from error
 
 
 async def _fetch_embeddings_with_cache(

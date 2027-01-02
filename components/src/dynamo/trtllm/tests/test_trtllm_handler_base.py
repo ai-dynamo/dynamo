@@ -3098,3 +3098,16 @@ def test_trtllm_handler_matches_shared():
     )
     assert wrapper_lp == direct_lp
     assert wrapper_top == direct_top
+
+
+@pytest.mark.parametrize(
+    "params",
+    [{"request_type": "context_only", "opaque_state": "a"}, {"unexpected_field": True}],
+)
+def test_prefill_parameter_decoding_reports_malformed_peer_data(params):
+    handler = _ConcreteHandler.__new__(_ConcreteHandler)
+    with pytest.raises(RuntimeError) as error:
+        handler._decode_disaggregated_params_from_prefill(
+            {"disaggregated_params": params}
+        )
+    assert isinstance(error.value.__cause__, (ValueError, TypeError))

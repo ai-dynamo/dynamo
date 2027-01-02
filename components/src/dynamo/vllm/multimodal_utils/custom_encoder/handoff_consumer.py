@@ -10,6 +10,7 @@ from typing import Any
 
 from vllm.inputs import EmbedsPrompt
 
+from dynamo.llm.exceptions import InvalidArgument
 from dynamo.vllm.multimodal_utils.custom_encoder.adapter.linear import (
     LinearEmbedsPromptBuilder,
 )
@@ -44,4 +45,6 @@ class ExternalEncoderHandoffConsumer:
                 image_token_id=parsed.image_token_id,
             )
         except (TypeError, ValueError) as error:
-            raise RuntimeError(f"invalid external encoder result: {error}") from error
+            raise InvalidArgument(
+                f"invalid external encoder result: {error}"
+            ) from error

@@ -19,12 +19,12 @@ from dynamo.common.multimodal.embedding_transfer import (
     LocalEmbeddingSender,
     NixlReadEmbeddingReceiver,
     NixlReadEmbeddingSender,
-    NixlTransferRequest,
     NixlWriteEmbeddingReceiver,
     NixlWriteEmbeddingSender,
     RingBuffer,
     TransferRequest,
 )
+from dynamo.common.utils.media_nixl import read_decoded_media_via_nixl
 
 # GPU tier is set per-class/per-test below (gpu_0 for local/ring buffer, gpu_1
 # for NIXL which requires CUDA).  Total runtime ~1.6s for gpu_0 subset — no
@@ -160,36 +160,27 @@ class TestNixlReadEmbeddingTransfer:
 
 @pytest.mark.gpu_0
 @pytest.mark.asyncio
-async def test_write_receiver_missing_sender_metadata_does_not_borrow_buffer():
-    receiver = NixlWriteEmbeddingReceiver.__new__(NixlWriteEmbeddingReceiver)
-    receiver.remote_agents = {}
-    receiver.nixl_agent = MagicMock()
-    receiver.ring_buffer = MagicMock()
-    request = TransferRequest(
-        embeddings_shape=[2, 2],
-        embedding_dtype_str="torch.float32",
-        serialized_request=NixlTransferRequest(
-            sender_agent_id="new-sender",
-            agent_metadata=None,
-            tensor_id=0,
-            tensor_size=16,
-        ).model_dump_json(),
-    )
-
-    with pytest.raises(RuntimeError, match="Missing agent metadata for new sender"):
-        await receiver.receive_embeddings(request)
-
-    receiver.ring_buffer.get_buffer.assert_not_called()
-    receiver.nixl_agent.add_remote_agent.assert_not_called()
-    assert receiver.remote_agents == {}
-
-
-@pytest.mark.gpu_0
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "serialized_request", ["not-json", "{}", '{"tensor_size": "bad"}']
+    "serialized_request, match, cause",
+    [
+        (
+            '{"sender_agent_id":"new-sender","agent_metadata":null,"tensor_id":0,"tensor_size":16}',
+            "Missing agent metadata for new sender",
+            None,
+        ),
+        ("not-json", "Invalid JSON", ValueError),
+        ("{}", "Field required", ValueError),
+        (
+            '{"sender_agent_id":"new-sender","agent_metadata":"agent","tensor_id":0,"tensor_size":"bad"}',
+            "tensor_size",
+            ValueError,
+        ),
+    ],
+    ids=["missing-agent", "invalid-json", "missing-fields", "invalid-size"],
 )
-async def test_write_receiver_invalid_schema_does_not_borrow_buffer(serialized_request):
+async def test_write_receiver_rejects_invalid_handoff_before_allocating(
+    serialized_request, match, cause
+):
     receiver = NixlWriteEmbeddingReceiver.__new__(NixlWriteEmbeddingReceiver)
     receiver.remote_agents = {}
     receiver.nixl_agent = MagicMock()
@@ -200,10 +191,13 @@ async def test_write_receiver_invalid_schema_does_not_borrow_buffer(serialized_r
         serialized_request=serialized_request,
     )
 
-    with pytest.raises(RuntimeError) as error:
+    with pytest.raises(RuntimeError, match=match) as error:
         await receiver.receive_embeddings(request)
 
-    assert isinstance(error.value.__cause__, ValueError)
+    if cause is None:
+        assert error.value.__cause__ is None
+    else:
+        assert isinstance(error.value.__cause__, cause)
     receiver.ring_buffer.get_buffer.assert_not_called()
     receiver.nixl_agent.add_remote_agent.assert_not_called()
     assert receiver.remote_agents == {}
@@ -608,3 +602,26 @@ class TestRingBuffer:
             for allocated_id in allocated_batches:
                 ring_buffer.release_buffer(allocated_id)
             allocated_batches = current_batch_ids
+
+
+@pytest.mark.gpu_0
+@pytest.mark.asyncio
+@pytest.mark.parametrize("address", ["invalid-address", 1])
+async def test_decoded_media_read_rejects_malformed_peer_metadata(address):
+    connector = MagicMock()
+    connector.begin_read = AsyncMock(
+        side_effect=ValueError("invalid peer agent metadata")
+    )
+    metadata = {
+        "nixl_metadata": "not-hex",
+        "nixl_descriptor": {"addr": address, "size": 4, "mem_type": "dram"},
+        "shape": [2, 2],
+        "dtype": "uint8",
+    }
+    with pytest.raises(RuntimeError) as error:
+        await read_decoded_media_via_nixl(connector, metadata)
+    assert isinstance(error.value.__cause__, ValueError)
+    if isinstance(address, str):
+        connector.begin_read.assert_not_called()
+    else:
+        connector.begin_read.assert_awaited_once()
