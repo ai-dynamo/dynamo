@@ -72,20 +72,23 @@ def test_get_pods_retries_transient_vcluster_disconnect(
     sleep.assert_called_once_with(5)
 
 
+@pytest.mark.parametrize(
+    "tunnel_error",
+    [
+        aiohttp.ClientConnectorError(
+            MagicMock(host="127.0.0.1", port=8443, ssl=True),
+            ConnectionRefusedError(111, "vCluster tunnel unavailable"),
+        ),
+        aiohttp.ClientPayloadError("Response payload is not completed"),
+    ],
+)
 async def test_delete_deployment_retries_vcluster_connection_failure(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, tunnel_error
 ) -> None:
     deployment = managed_deployment(tmp_path)
-    connection_key = MagicMock(host="127.0.0.1", port=8443, ssl=True)
     deployment._custom_api = MagicMock()
     deployment._custom_api.delete_namespaced_custom_object = AsyncMock(
-        side_effect=[
-            aiohttp.ClientConnectorError(
-                connection_key,
-                ConnectionRefusedError(111, "vCluster tunnel unavailable"),
-            ),
-            None,
-        ]
+        side_effect=[tunnel_error, None]
     )
     sleep = AsyncMock()
     monkeypatch.setattr("tests.deploy.vcluster_utils.asyncio.sleep", sleep)
