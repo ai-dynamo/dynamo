@@ -34,6 +34,7 @@ func TestDGDPrimaryPredicateObservesMetadataWithoutGenerationChanges(t *testing.
 	old := &v1beta1.DynamoGraphDeployment{Generation: 1}
 	old.Spec.Components = []v1beta1.DynamoComponentDeploymentSharedSpec{{ComponentName: "engine", ComponentType: v1beta1.ComponentTypeLPX}}
 	old.Status.Components = map[string]v1beta1.ComponentReplicaStatus{"engine": {AvailableReplicas: new(int32(0))}}
+	old.Status.Conditions = []metav1.Condition{{Type: "Ready", Message: "first"}}
 	filter := dgdPrimaryPredicate()
 	for _, test := range []struct {
 		name   string
@@ -52,6 +53,7 @@ func TestDGDPrimaryPredicateObservesMetadataWithoutGenerationChanges(t *testing.
 		{"LPX recovery", func(o *v1beta1.DynamoGraphDeployment) {
 			o.Status.Components = map[string]v1beta1.ComponentReplicaStatus{"engine": {AvailableReplicas: new(int32(1))}}
 		}, true},
+		{"diagnostic only", func(o *v1beta1.DynamoGraphDeployment) { o.Status.Conditions[0].Message = "next" }, true},
 		{"graph outcome", func(o *v1beta1.DynamoGraphDeployment) { o.Status.State = v1beta1.DGDStateFailed }, true},
 		{"status noise", func(o *v1beta1.DynamoGraphDeployment) {
 			o.Status.Components["other"] = v1beta1.ComponentReplicaStatus{Replicas: 1}

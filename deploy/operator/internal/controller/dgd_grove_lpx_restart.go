@@ -93,7 +93,7 @@ func (r *lpxRestartProgressResolver) observeRestart(
 	if err := r.reader.Get(ctx, client.ObjectKeyFromObject(source), child); err != nil ||
 		child.Status.ObservedGeneration != child.Generation || !child.DeletionTimestamp.IsZero() ||
 		!metav1.IsControlledBy(child, source) || source.Spec.Restart == nil ||
-		child.Annotations[dynamo.LPXRestartAnnotation] != source.Spec.Restart.ID {
+		child.Annotations[dynamo.LPXRestartAnnotation] != source.Spec.Restart.ID || dynamo.LPXRestartPending(source, child) != 0 {
 		return nil
 	}
 

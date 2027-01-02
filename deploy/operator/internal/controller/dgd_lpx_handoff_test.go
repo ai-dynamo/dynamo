@@ -407,26 +407,6 @@ func TestLPXRestartUsesPersistedSelectionAndCurrentChildStatus(t *testing.T) {
 			require.Empty(t, dynamo.LPXRestartRevision(next.Annotations))
 			require.NotEqual(t, updated.Spec.InputRevision, next.Spec.InputRevision)
 
-			t.Log("Select the first ID twice with an intervening restart that never reaches the child")
-			for _, id := range []string{"restart-1", "restart-2", "restart-1"} {
-				source.Generation++
-				source.Spec.Restart.ID = id
-				status := source.Status.DeepCopy()
-				status.Restart = newDGDRestartReconciler().Resolve(t.Context(), source, &source.Status, progress).Status
-				recordLPXRestartSelection(source, status)
-				source.Status = *status
-				if id == "restart-2" {
-					continue
-				}
-				require.Equal(t, []string{"lpx"}, progress(t.Context(), source, []string{"lpx"}))
-				selected, err := handoff.Reconcile(t.Context(), source)
-				require.NoError(t, err)
-				require.NotEqual(t, firstRevision, dynamo.LPXRestartRevision(selected.Annotations))
-				firstRevision = dynamo.LPXRestartRevision(selected.Annotations)
-				retry, err := handoff.Reconcile(t.Context(), source)
-				require.NoError(t, err)
-				require.Equal(t, selected, retry)
-			}
 		})
 	}
 }
@@ -535,6 +515,33 @@ func TestParallelRestartStartsAllLPXAndOrdinaryWorkloadsBeforeReadiness(t *testi
 	require.NoError(t, err)
 	require.Equal(t, v1beta1.RestartPhaseCompleted, result.Status.Restart.Phase)
 	require.Empty(t, result.Status.Restart.InProgress)
+	source.Status = result.Status
+	original := child.DeepCopy()
+	for _, id := range []string{"interrupted", "parallel-restart"} {
+		source.Spec.Restart.ID = id
+		source.Generation++
+		result, err = program.Reconcile(t.Context(), workloadProgramRequest{DGD: source})
+		require.NoError(t, err)
+		source.Status = result.Status
+		require.Contains(t, result.Status.Restart.InProgress, "lpx")
+	}
+	for range 2 {
+		result, err = program.Reconcile(t.Context(), workloadProgramRequest{DGD: source})
+		require.NoError(t, err)
+		source.Status = result.Status
+		require.Contains(t, source.Status.Restart.InProgress, "lpx")
+		require.Equal(t, source.Generation, meta.FindStatusCondition(source.Status.Conditions, dynamo.LPXRestartSelected).ObservedGeneration)
+		require.NoError(t, kube.Get(t.Context(), client.ObjectKeyFromObject(child), child))
+		if child.Spec.RestartGeneration == source.Generation {
+			break
+		}
+	}
+	require.Equal(t, original.Spec.InputRevision, child.Spec.InputRevision)
+	require.Equal(t, source.Generation, child.Spec.RestartGeneration)
+	require.NotEqual(t, dynamo.LPXRestartRevision(original.Annotations), dynamo.LPXRestartRevision(child.Annotations))
+	retry, err := program.lpx.Reconcile(t.Context(), source)
+	require.NoError(t, err)
+	require.Equal(t, child, retry)
 }
 
 func TestLPXHandoffOrdinaryScalingPreservesReadiness(t *testing.T) {

@@ -126,6 +126,20 @@ func LPXRestartRevision(annotations map[string]string) string {
 	return ""
 }
 
+// LPXRestartPending compares the persisted selection independently of the
+// version-stable input hash. A legacy update can preserve only the annotation.
+func LPXRestartPending(source *v1beta1.DynamoGraphDeployment, child *v1alpha1.LPXGraphDeployment) int64 {
+	selection := meta.FindStatusCondition(source.Status.Conditions, LPXRestartSelected)
+	if selection == nil || source.Status.Restart == nil || source.Status.Restart.Phase != v1beta1.RestartPhaseRestarting || LPXRestartToken(source, "") == "" {
+		return 0
+	}
+	generation := selection.ObservedGeneration
+	if child.Spec.RestartGeneration == generation || strings.HasSuffix(child.Annotations[LPXRestartRevisionAnnotation], fmt.Sprintf("/%d", generation)) {
+		return 0
+	}
+	return generation
+}
+
 // LPXRestartToken advances only from the DGD's persisted restart selection.
 // Preserve the last delivered token while another component restarts.
 func LPXRestartToken(source *v1beta1.DynamoGraphDeployment, previous string) string {
@@ -154,7 +168,6 @@ type lpxInputRevisionPayload struct {
 	Environment           []corev1.EnvVar `json:"Env"`
 	PriorityClass         string
 	TopologyConstraint    *v1beta1.SpecTopologyConstraint
-	RestartSelection      int64  `json:",omitempty"`
 	RestartToken          string `json:"Restart"`
 	ServingHash           string
 	ProviderOverride      *v1beta1.ProviderOverride
@@ -230,11 +243,6 @@ func LPXInputRevision(dgd *v1beta1.DynamoGraphDeployment, restart string) (strin
 					input.AlphaSubComponentType[component.ComponentName] = source.SubComponentType
 				}
 			}
-		}
-	}
-	if restart != "" {
-		if c := meta.FindStatusCondition(dgd.Status.Conditions, LPXRestartSelected); c != nil {
-			input.RestartSelection = c.ObservedGeneration
 		}
 	}
 	data, err := json.Marshal(input)

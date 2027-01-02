@@ -226,10 +226,6 @@ func (p *groveProgram) Reconcile(
 		result.Reason = "scaling_deferred"
 		result.Message = Message(condition.Message)
 	}
-	if groveResult.ScalingDeferred || meta.FindStatusCondition(programResult.Status.Conditions, "ScalingDeferred") != nil {
-		meta.SetStatusCondition(&programResult.Status.Conditions, condition)
-	}
-
 	if req.DGD.HasLPXComponent() && restartChanged {
 		// Persist the selected restart before delivering its token to the child.
 		programResult.RequeueAfter = time.Nanosecond
@@ -249,9 +245,12 @@ func (p *groveProgram) Reconcile(
 				condition.Status = metav1.ConditionTrue
 				condition.Reason = deferred.Reason
 				condition.Message = deferred.Message
-				meta.SetStatusCondition(&programResult.Status.Conditions, condition)
 			}
 		}
+	}
+
+	if condition.Status == metav1.ConditionTrue || meta.FindStatusCondition(programResult.Status.Conditions, "ScalingDeferred") != nil {
+		meta.SetStatusCondition(&programResult.Status.Conditions, condition)
 	}
 
 	// Grove readiness reports a crash-looping component only as not ready.
@@ -281,7 +280,7 @@ func (p *groveProgram) Reconcile(
 	programResult.applyReconcileResult(req.DGD.Generation, result)
 	programResult.applyRetuneStatus(req.DGD, true)
 
-	// A status-only DGD update does not pass the primary predicate, so advance restart progress by requeueing.
+	// Restart status changes alone do not wake the primary predicate.
 	if restartChanged {
 		programResult.RequeueAfter = time.Nanosecond
 	}

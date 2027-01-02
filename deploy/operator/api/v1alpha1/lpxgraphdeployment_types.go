@@ -42,6 +42,10 @@ type LPXGraphDeploymentSpec struct {
 	// +kubebuilder:validation:Pattern="^sha256:[a-f0-9]{64}$"
 	// +required
 	InputRevision string `json:"inputRevision"`
+	// restartGeneration identifies the persisted parent selection, including
+	// repeated restart IDs. Legacy operators use the same inputRevision hash.
+	// +optional
+	RestartGeneration int64 `json:"restartGeneration,omitempty"`
 }
 
 // LPXComponentStatus reports logical replicas and readiness for one LPX component.

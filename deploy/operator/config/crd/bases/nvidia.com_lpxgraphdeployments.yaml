@@ -64,6 +64,12 @@ spec:
                     restart token. Unrelated component edits do not create an LPX revision.
                   pattern: ^sha256:[a-f0-9]{64}$
                   type: string
+                restartGeneration:
+                  description: |-
+                    restartGeneration identifies the persisted parent selection, including
+                    repeated restart IDs. Legacy operators use the same inputRevision hash.
+                  format: int64
+                  type: integer
               required:
                 - inputRevision
               type: object
