@@ -1,0 +1,227 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+---
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: glm53-flash-agg-gb300-agentic
+spec:
+  backendFramework: vllm
+  components:
+    - name: Frontend
+      type: frontend
+      runtimeVersionOverride: 1.8.0
+      replicas: 1
+      podTemplate:
+        spec:
+          nodeSelector:
+            nvidia.com/gpu.product: NVIDIA-GB300
+            kubernetes.io/arch: arm64
+          tolerations:
+            - key: nvidia.com/gpu
+              operator: Exists
+              effect: NoSchedule
+            - key: kubernetes.io/arch
+              operator: Equal
+              value: arm64
+              effect: NoSchedule
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+              imagePullPolicy: IfNotPresent
+              resources:
+                requests:
+                  cpu: '8'
+                  memory: 32Gi
+              env:
+                - name: DYN_ROUTER_MODE
+                  value: kv
+              startupProbe:
+                httpGet:
+                  path: /health
+                  port: 8000
+                periodSeconds: 15
+                failureThreshold: 200
+              command:
+                - /bin/bash
+                - -c
+              args:
+                - |
+                  exec python3 -m dynamo.frontend \
+                    --reject-media \
+                    --router-mode kv \
+                    --http-host 0.0.0.0 \
+                    --http-port 8000 \
+                    --router-kv-events \
+                    --kv-cache-block-size 16
+              securityContext:
+                runAsUser: 0
+                runAsGroup: 0
+                allowPrivilegeEscalation: false
+                capabilities:
+                  add:
+                    - IPC_LOCK
+    - name: worker
+      type: worker
+      sharedMemorySize: 200Gi
+      runtimeVersionOverride: 1.8.0
+      replicas: 1
+      podTemplate:
+        metadata:
+          annotations:
+            nvidia.com/vllm-distributed-executor-backend: mp
+        spec:
+          nodeSelector:
+            nvidia.com/gpu.product: NVIDIA-GB300
+            kubernetes.io/arch: arm64
+          tolerations:
+            - key: nvidia.com/gpu
+              operator: Exists
+              effect: NoSchedule
+            - key: kubernetes.io/arch
+              operator: Equal
+              value: arm64
+              effect: NoSchedule
+          volumes:
+            - name: model-cache
+              emptyDir:
+                medium: Memory
+                sizeLimit: 360Gi
+          initContainers:
+            - name: download
+              image: python:3.12-slim
+              command:
+                - /bin/bash
+                - -ec
+              args:
+                - |
+                  python3 -m pip install --no-cache-dir huggingface_hub==1.33.0
+                  python3 -u - <<'PYTHON'
+                  from huggingface_hub import snapshot_download
+                  from pathlib import Path
+
+                  model = "zai-org/GLM-5.3-Flash"
+                  revision = "46a050bec13002ad29ee795c16e61cf4fa3c4a9c"
+                  path = Path(snapshot_download(repo_id=model, revision=revision, max_workers=12))
+                  # Some tokenizer loads resolve the model ID without a revision.
+                  ref = path.parents[1] / "refs" / "main"
+                  ref.parent.mkdir(exist_ok=True)
+                  ref.write_text(revision)
+                  print(f"Cached {model} at {revision}")
+                  PYTHON
+              env:
+                - name: HF_HOME
+                  value: /model-cache
+                - name: HF_XET_CACHE
+                  value: /tmp/xet
+                - name: HF_XET_HIGH_PERFORMANCE
+                  value: '1'
+              volumeMounts:
+                - name: model-cache
+                  mountPath: /model-cache
+              resources:
+                requests:
+                  cpu: '4'
+                  memory: 360Gi
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+              imagePullPolicy: IfNotPresent
+              volumeMounts:
+                - name: model-cache
+                  mountPath: /model-cache
+              env:
+                - name: VLLM_WORKER_MULTIPROC_METHOD
+                  value: spawn
+                - name: HF_HOME
+                  value: /model-cache
+                - name: HF_HUB_OFFLINE
+                  value: '1'
+                - name: VLLM_ENGINE_READY_TIMEOUT_S
+                  value: '14400'
+                - name: PYTORCH_ALLOC_CONF
+                  value: expandable_segments:True
+                - name: NCCL_MNNVL_ENABLE
+                  value: '0'
+                - name: NCCL_CUMEM_ENABLE
+                  value: '1'
+                - name: NCCL_P2P_LEVEL
+                  value: NVL
+                - name: NCCL_SOCKET_IFNAME
+                  value: eth0
+                - name: GLOO_SOCKET_IFNAME
+                  value: eth0
+                - name: NCCL_DEBUG
+                  value: WARN
+                - name: UCX_TLS
+                  value: cuda_copy,cuda_ipc,tcp
+                - name: UCX_MEMTYPE_CACHE
+                  value: 'n'
+                - name: TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC
+                  value: '86400'
+                - name: DYN_REQUEST_PLANE
+                  value: tcp
+                - name: ETCD_LEASE_TTL
+                  value: '120'
+              startupProbe:
+                httpGet:
+                  path: /health
+                  port: 9090
+                periodSeconds: 15
+                failureThreshold: 360
+              command:
+                - /bin/bash
+                - -c
+              args:
+                - |
+                  set -e
+                  exec python3 -m dynamo.vllm \
+                    --model zai-org/GLM-5.3-Flash \
+                    --revision 46a050bec13002ad29ee795c16e61cf4fa3c4a9c \
+                    --served-model-name zai-org/GLM-5.3-Flash \
+                    --trust-remote-code \
+                    --disable-custom-all-reduce \
+                    --tensor-parallel-size 4 \
+                    --max-model-len 1048576 \
+                    --max-num-seqs 64 \
+                    --max-num-batched-tokens 16384 \
+                    --gpu-memory-utilization 0.92 \
+                    --kv-cache-dtype fp8 \
+                    --kernel-config '{"enable_flashinfer_autotune":false}' --async-scheduling \
+                    --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
+                    --additional-config '{"decode_backend":"latency_specialized"}' \
+                    --enable-prefix-caching \
+                    --dyn-tool-call-parser glm47 \
+                    --dyn-reasoning-parser glm45 \
+                    --reasoning-parser glm45 \
+                    --limit-mm-per-prompt '{"image":0,"video":0}' \
+                    --no-disable-hybrid-kv-cache-manager \
+                    --kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq"}'
+              resources:
+                limits:
+                  nvidia.com/gpu: '4'
+                requests:
+                  cpu: '32'
+                  memory: 640Gi
+                  nvidia.com/gpu: '4'
+              securityContext:
+                runAsUser: 0
+                runAsGroup: 0
+                allowPrivilegeEscalation: false
+                capabilities:
+                  add:
+                    - IPC_LOCK
+                    - SYS_RESOURCE
