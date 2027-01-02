@@ -16,6 +16,15 @@ from dynamo.thunderagent_router.args import parse_args
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
 
+def test_rejects_router_replica_budget() -> None:
+    with pytest.raises(
+        ValueError, match="ThunderAgent does not support --router-replica-budget"
+    ):
+        parse_args(
+            ["--endpoint", "dynamo.vllm.generate", "--router-replica-budget", "1"]
+        )
+
+
 def test_sglang_generate_capability_is_opt_in() -> None:
     base = [
         "--endpoint",

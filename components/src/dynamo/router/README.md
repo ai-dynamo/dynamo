@@ -22,6 +22,48 @@ python -m dynamo.router \
     --no-router-track-active-blocks
 ```
 
+### Keep warm standby replicas
+
+With etcd discovery, set the same positive `--router-replica-budget` (or
+`DYN_ROUTER_REPLICA_BUDGET`) on every standalone router in a serving namespace.
+Omitting it preserves immediate publication on all discovery backends. A budget
+requires etcd. Do not mix budgeted and unbudgeted replicas in the same group.
+
+For example, start four copies of this command with separate system ports.
+Two publish the three router endpoints and two finish startup on standby.
+
+```bash
+DYN_SYSTEM_PORT=8091 DYN_NAMESPACE=demo DYN_DISCOVERY_BACKEND=etcd python -m dynamo.router \
+    --endpoint demo.worker.generate --router-replica-budget 2
+```
+
+The group uses the **serving** endpoint `<namespace>.router.generate`. Different
+serving namespaces have independent budgets, even when they target the same
+worker pool. Use an authorized etcd client on the discovery cluster to change
+the limit without restarting any router.
+
+```bash
+key=v1/replica_budgets/demo/router/generate
+etcdctl put "$key" 3    # promote one standby
+etcdctl put "$key" 1    # keep the oldest active registration
+etcdctl del "$key"      # restore the configured default
+```
+
+Each replica checks the override approximately once per second. Use a positive
+32-bit unsigned decimal integer. An invalid value preserves current
+membership. If the group empties, one standby can still take over until the
+value is corrected.
+An override persists across restarts until deleted. Restrict writes to operators.
+Replicas need read access to the override and read/write access to discovery.
+
+After the first successful check, `/health` returns HTTP 200 for healthy active
+and standby replicas. The additional `replica_role` field is `active` or
+`standby`. Use discovery for routing and the health check for rollout readiness.
+Both roles bind transports. This limit controls **discovery**. Direct connections
+and previously dispatched requests can outlive a demotion. After a crash,
+takeover waits for the original etcd lease to expire. No extra warmup
+delay is imposed on an empty group.
+
 ### Arguments
 
 **Required:**

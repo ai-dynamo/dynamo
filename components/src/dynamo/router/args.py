@@ -28,6 +28,7 @@ class DynamoRouterConfig(KvRouterConfigBase, AisPerfConfigBase):
     endpoint: str
     router_block_size: int
     serve_indexer: bool = False
+    router_replica_budget: int | None = None
 
     def validate(self) -> None:
         """Validate config invariants (aligned with Rust KvRouterConfig where applicable)."""
@@ -50,6 +51,13 @@ class DynamoRouterConfig(KvRouterConfigBase, AisPerfConfigBase):
         worker_namespace = get_worker_namespace(self.namespace)
         if worker_namespace != endpoint_namespace:
             self.endpoint = f"{worker_namespace}.{component}.{endpoint_name}"
+
+        if self.router_replica_budget is not None and not (
+            1 <= self.router_replica_budget <= 2**32 - 1
+        ):
+            raise ValueError(
+                "--router-replica-budget must be a positive 32-bit integer"
+            )
 
         if self.serve_indexer and self.use_remote_indexer:
             raise ValueError(
@@ -109,6 +117,16 @@ class DynamoRouterArgGroup(ArgGroup):
             default=False,
             help="Serve this router's local KV indexer over the request plane.",
             dest="serve_indexer",
+        )
+
+        add_argument(
+            g,
+            flag_name="--router-replica-budget",
+            env_var="DYN_ROUTER_REPLICA_BUDGET",
+            default=None,
+            help="Maximum active standalone router replicas per serving namespace "
+            "(etcd discovery only). Additional replicas stay ready on standby.",
+            arg_type=int,
         )
 
         # KV router options (shared with dynamo.frontend)

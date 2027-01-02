@@ -202,34 +202,26 @@ async def worker(runtime: DistributedRuntime):
     )
     await handler.initialize()
 
-    # Create endpoints
-    generate_endpoint = runtime.endpoint(f"{config.namespace}.router.generate")
-    best_worker_endpoint = runtime.endpoint(f"{config.namespace}.router.best_worker_id")
-    overlap_scores_endpoint = runtime.endpoint(
-        f"{config.namespace}.router.get_overlap_scores"
-    )
-
-    logger.debug("Starting to serve endpoints...")
-
-    # Serve both endpoints concurrently
+    handlers = [
+        (f"{config.namespace}.router.generate", handler.generate),
+        (f"{config.namespace}.router.best_worker_id", handler.best_worker_id),
+        (f"{config.namespace}.router.get_overlap_scores", handler.get_overlap_scores),
+    ]
+    labels = [("service", "router")]
     try:
-        await asyncio.gather(
-            generate_endpoint.serve_endpoint(
-                handler.generate,
-                graceful_shutdown=True,
-                metrics_labels=[("service", "router")],
-            ),
-            best_worker_endpoint.serve_endpoint(
-                handler.best_worker_id,
-                graceful_shutdown=True,
-                metrics_labels=[("service", "router")],
-            ),
-            overlap_scores_endpoint.serve_endpoint(
-                handler.get_overlap_scores,
-                graceful_shutdown=True,
-                metrics_labels=[("service", "router")],
-            ),
-        )
+        if config.router_replica_budget is not None:
+            await runtime.serve_replica_group(
+                handlers, config.router_replica_budget, metrics_labels=labels
+            )
+        else:
+            await asyncio.gather(
+                *(
+                    runtime.endpoint(path).serve_endpoint(
+                        callback, graceful_shutdown=True, metrics_labels=labels
+                    )
+                    for path, callback in handlers
+                )
+            )
     except Exception as e:
         logger.error(f"Failed to serve endpoint: {e}")
         raise
