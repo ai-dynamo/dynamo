@@ -4160,9 +4160,15 @@ func TestPCSGEventStatusChanges(t *testing.T) {
 }
 
 func TestGroveChildEventPredicates(t *testing.T) {
+	t.Log("Queue PodClique creation or deletion because it changes the effective runtime-update budget")
 	podClique := &grovev1alpha1.PodClique{}
 	podCliquePredicates := podCliqueEventPredicates()
-	assert.False(t, podCliquePredicates.Create(event.CreateEvent{Object: podClique}))
-	assert.False(t, podCliquePredicates.Delete(event.DeleteEvent{Object: podClique}))
+	assert.True(t, podCliquePredicates.Create(event.CreateEvent{Object: podClique}))
+	assert.True(t, podCliquePredicates.Delete(event.DeleteEvent{Object: podClique}))
 	assert.False(t, podCliquePredicates.Generic(event.GenericEvent{Object: podClique}))
+
+	t.Log("Queue availability minimum changes even when replica count and status are stable")
+	updated := podClique.DeepCopy()
+	updated.Spec.MinAvailable = new(int32(1))
+	assert.True(t, podCliquePredicates.Update(event.UpdateEvent{ObjectOld: podClique, ObjectNew: updated}))
 }

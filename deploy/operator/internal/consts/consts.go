@@ -61,6 +61,9 @@ const (
 	// Accepted values are defined by dynamo.ParseGroveUpdateStrategy.
 	KubeAnnotationGroveUpdateStrategy = "nvidia.com/grove-update-strategy"
 
+	// KubeAnnotationGroveRuntimeUpdate opts a Grove DGD into a runtime sidecar digest update.
+	KubeAnnotationGroveRuntimeUpdate = "nvidia.com/grove-runtime-update"
+
 	// KubeAnnotationGroveRecreateGroupOnPodRestart opts a DGD into recreating a multi-node
 	// Grove replica when any of its containers restarts.
 	KubeAnnotationGroveRecreateGroupOnPodRestart = "nvidia.com/grove-recreate-group-on-pod-restart"

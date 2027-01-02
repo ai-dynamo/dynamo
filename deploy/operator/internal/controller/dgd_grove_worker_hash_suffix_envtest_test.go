@@ -10,9 +10,11 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	nvidiacomv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	nvidiacomv1beta1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
@@ -20,9 +22,12 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/features"
 	dynamotesting "github.com/ai-dynamo/dynamo/deploy/operator/internal/testing"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/testing/operatorenv"
+	groveconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
@@ -354,4 +359,200 @@ func findMainContainer(containers []corev1.Container) *corev1.Container {
 		}
 	}
 	return nil
+}
+
+func TestGroveRuntimeRevisionController(t *testing.T) {
+	t.Log("Enable Grove's scale subresource on the isolated envtest fixture")
+	ctx := t.Context()
+	env := newGroveWorkerHashSuffixTestEnv(t)
+	podCliqueCRD := &apiextensionsv1.CustomResourceDefinition{}
+	require.NoError(t, env.Client().Get(ctx, client.ObjectKey{Name: "podcliques.grove.io"}, podCliqueCRD))
+	podCliqueCRD.Spec.Versions[0].Subresources = &apiextensionsv1.CustomResourceSubresources{
+		Scale: &apiextensionsv1.CustomResourceSubresourceScale{SpecReplicasPath: ".spec.replicas", StatusReplicasPath: ".status.replicas"},
+	}
+	require.NoError(t, env.Client().Update(ctx, podCliqueCRD))
+
+	t.Log("Start the DGD reconciler and create a native sidecar pool")
+	startGroveWorkerHashSuffixTestController(t, env)
+	ref := "registry.example/runtime:1.8.0@"
+	digest := "sha256:" + strings.Repeat("b", 64)
+	worker := groveWorkerHashSuffixTestComponent("worker", nvidiacomv1beta1.ComponentTypeWorker, "registry.example/engine:1.8.0")
+	worker.Replicas = new(int32(1))
+	worker.PodTemplate.Spec.InitContainers = []corev1.Container{{
+		Name: "runtime", Image: ref + "sha256:" + strings.Repeat("a", 64),
+		RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
+		Command:       []string{"dynamo-vllm-sidecar"},
+	}}
+	dgd := &nvidiacomv1beta1.DynamoGraphDeployment{
+		Name: "runtime-revision", Namespace: env.Namespace(),
+		Annotations: map[string]string{consts.KubeAnnotationGroveUpdateStrategy: "OnDelete"},
+		Spec: nvidiacomv1beta1.DynamoGraphDeploymentSpec{
+			BackendFramework: "vllm",
+			Components:       []nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{worker},
+		},
+	}
+	require.NoError(t, env.Client().Create(ctx, dgd))
+	hash, err := dynamo.ComputeDGDWorkersSpecHash(dgd)
+	require.NoError(t, err)
+	waitForGroveWorkerHash(t, ctx, env, dgd, hash)
+
+	t.Log("Capture the admitted worker template and the original PCS identity")
+	key := types.NamespacedName{Name: dynamo.PCSNameForDGD(dgd, nil), Namespace: dgd.Namespace}
+	before := &grovev1alpha1.PodCliqueSet{}
+	require.NoError(t, env.Client().Get(ctx, key, before))
+	want := before.DeepCopy()
+	want.Spec.Template.Cliques[0].Spec.PodSpec.InitContainers[0].Image = ref + digest
+
+	t.Log("Create the owned one-replica worker and withhold staging while it has no spare slot")
+	liveWorker := &grovev1alpha1.PodClique{
+		Name: dynamo.GroveComponentResourceName(before.Name, "worker"), Namespace: dgd.Namespace,
+		OwnerReferences: []metav1.OwnerReference{
+			*metav1.NewControllerRef(before, grovev1alpha1.SchemeGroupVersion.WithKind(groveconstants.KindPodCliqueSet)),
+		},
+		Spec: *before.Spec.Template.Cliques[0].Spec.DeepCopy(),
+	}
+	liveWorker.Spec.MinAvailable = new(int32(1))
+	require.NoError(t, env.Client().Create(ctx, liveWorker))
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &nvidiacomv1beta1.DynamoGraphDeployment{}
+		if err := env.Client().Get(ctx, client.ObjectKeyFromObject(dgd), current); err != nil {
+			return err
+		}
+		current.Annotations[consts.KubeAnnotationGroveRuntimeUpdate] = fmt.Sprintf(`{"workerHash":%q,"digest":%q,"drainedPodUID":"uid-pending"}`, hash, digest)
+		return env.Client().Update(ctx, current)
+	}))
+	require.Never(t, func() bool {
+		got := &grovev1alpha1.PodCliqueSet{}
+		require.NoError(t, env.Client().Get(ctx, key, got))
+		return got.Spec.Template.Cliques[0].Spec.PodSpec.InitContainers[0].Image == ref+digest ||
+			got.Annotations[dynamo.GroveSidecarRequestAnnotation] != ""
+	}, 500*time.Millisecond, groveSuffixTestInterval)
+
+	t.Log("Scale normally and authorize from the live count while the PCS template remains at one")
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &nvidiacomv1beta1.DynamoGraphDeployment{}
+		if err := env.Client().Get(ctx, client.ObjectKeyFromObject(dgd), current); err != nil {
+			return err
+		}
+		current.Spec.Components[0].Replicas = new(int32(2))
+		return env.Client().Update(ctx, current)
+	}))
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		worker := &grovev1alpha1.PodClique{}
+		require.NoError(check, env.Client().Get(ctx, client.ObjectKeyFromObject(liveWorker), worker))
+		require.EqualValues(check, 2, worker.Spec.Replicas)
+		got := &grovev1alpha1.PodCliqueSet{}
+		require.NoError(check, env.Client().Get(ctx, key, got))
+		require.EqualValues(check, 1, got.Spec.Template.Cliques[0].Spec.Replicas)
+		require.Equal(check, want.Spec, got.Spec)
+		require.Contains(check, got.Annotations[dynamo.GroveSidecarRequestAnnotation], "uid-pending")
+	}, groveSuffixTestTimeout, groveSuffixTestInterval)
+
+	t.Log("Withdraw permission when the live availability minimum uses every slot")
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &grovev1alpha1.PodClique{}
+		if err := env.Client().Get(ctx, client.ObjectKeyFromObject(liveWorker), current); err != nil {
+			return err
+		}
+		current.Spec.MinAvailable = new(int32(2))
+		return env.Client().Update(ctx, current)
+	}))
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		got := &grovev1alpha1.PodCliqueSet{}
+		require.NoError(check, env.Client().Get(ctx, key, got))
+		require.NotContains(check, got.Annotations, dynamo.GroveSidecarRequestAnnotation)
+		require.Equal(check, want.Spec, got.Spec)
+	}, groveSuffixTestTimeout, groveSuffixTestInterval)
+
+	t.Log("Restore spare capacity without changing the DGD request")
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &grovev1alpha1.PodClique{}
+		if err := env.Client().Get(ctx, client.ObjectKeyFromObject(liveWorker), current); err != nil {
+			return err
+		}
+		current.Spec.MinAvailable = new(int32(1))
+		return env.Client().Update(ctx, current)
+	}))
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		got := &grovev1alpha1.PodCliqueSet{}
+		require.NoError(check, env.Client().Get(ctx, key, got))
+		require.Contains(check, got.Annotations[dynamo.GroveSidecarRequestAnnotation], "uid-pending")
+	}, groveSuffixTestTimeout, groveSuffixTestInterval)
+
+	t.Log("Verify annotation-only DGD edits reach the same PCS and revoke cleanly")
+	for _, step := range []struct{ hash, uid string }{
+		{hash, ""}, {hash, "uid-a"}, {hash, "uid-b"}, {hash, ""}, {hash, "uid-a"}, {"stale", ""}, {hash, "uid-before-pvc"},
+	} {
+		t.Logf("Set worker hash %q and drained UID %q", step.hash, step.uid)
+		require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			current := &nvidiacomv1beta1.DynamoGraphDeployment{}
+			if err := env.Client().Get(ctx, client.ObjectKeyFromObject(dgd), current); err != nil {
+				return err
+			}
+			current.Annotations[consts.KubeAnnotationGroveRuntimeUpdate] = fmt.Sprintf(`{"workerHash":%q,"digest":%q,"drainedPodUID":%q}`, step.hash, digest, step.uid)
+			return env.Client().Update(ctx, current)
+		}))
+		t.Log("Verify the last valid template and the exact authorization, including on rejection")
+		require.EventuallyWithT(t, func(check *assert.CollectT) {
+			got := &grovev1alpha1.PodCliqueSet{}
+			require.NoError(check, env.Client().Get(ctx, key, got))
+			require.Equal(check, before.UID, got.UID)
+			require.Equal(check, want.Spec, got.Spec)
+			if step.uid == "" {
+				require.NotContains(check, got.Annotations, dynamo.GroveSidecarRequestAnnotation)
+			} else {
+				require.JSONEq(check, fmt.Sprintf(`{"clique":"worker","container":"runtime","image":%q,"podUID":%q}`,
+					ref+digest, step.uid), got.Annotations[dynamo.GroveSidecarRequestAnnotation])
+			}
+		}, groveSuffixTestTimeout, groveSuffixTestInterval)
+	}
+
+	t.Log("An unchanged authorized revision remains current across a subsequent reconcile")
+	granted := &grovev1alpha1.PodCliqueSet{}
+	require.NoError(t, env.Client().Get(ctx, key, granted))
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &nvidiacomv1beta1.DynamoGraphDeployment{}
+		if err := env.Client().Get(ctx, client.ObjectKeyFromObject(dgd), current); err != nil {
+			return err
+		}
+		current.Annotations[consts.KubeAnnotationGroveRuntimeUpdate] = fmt.Sprintf(`{ "workerHash": %q, "digest": %q, "drainedPodUID": "uid-before-pvc" }`, hash, digest)
+		return env.Client().Update(ctx, current)
+	}))
+	require.Never(t, func() bool {
+		got := &grovev1alpha1.PodCliqueSet{}
+		require.NoError(t, env.Client().Get(ctx, key, got))
+		return got.ResourceVersion != granted.ResourceVersion
+	}, 500*time.Millisecond, groveSuffixTestInterval)
+
+	t.Log("Withdraw permission even when a missing legacy PVC blocks ordinary reconciliation")
+	staleDGD := &nvidiacomv1beta1.DynamoGraphDeployment{}
+	require.NoError(t, env.Client().Get(ctx, client.ObjectKeyFromObject(dgd), staleDGD))
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		current := &nvidiacomv1alpha1.DynamoGraphDeployment{}
+		if err := env.Client().Get(ctx, client.ObjectKeyFromObject(dgd), current); err != nil {
+			return err
+		}
+		current.Spec.PVCs = []nvidiacomv1alpha1.PVC{{Name: new("missing-runtime-test-pvc")}}
+		current.Annotations[consts.KubeAnnotationGroveRuntimeUpdate] = fmt.Sprintf(`{"workerHash":%q,"digest":%q}`, hash, digest)
+		return env.Client().Update(ctx, current)
+	}))
+	require.EventuallyWithT(t, func(check *assert.CollectT) {
+		current := &nvidiacomv1beta1.DynamoGraphDeployment{}
+		require.NoError(check, env.Client().Get(ctx, client.ObjectKeyFromObject(dgd), current))
+		require.Len(check, dynamo.GetDGDPreservedAlphaPVCs(current), 1)
+		require.Equal(check, nvidiacomv1beta1.DGDStateFailed, current.Status.State)
+		got := &grovev1alpha1.PodCliqueSet{}
+		require.NoError(check, env.Client().Get(ctx, key, got))
+		require.NotContains(check, got.Annotations, dynamo.GroveSidecarRequestAnnotation)
+		require.Equal(check, want.Spec, got.Spec)
+	}, groveSuffixTestTimeout, groveSuffixTestInterval)
+
+	t.Log("A cached DGD snapshot cannot reauthorize the withdrawn request")
+	oldPermission, err := groveRuntimeAuthorization(ctx, env.Client(), staleDGD, granted)
+	require.NoError(t, err)
+	require.Contains(t, oldPermission, "uid-before-pvc")
+	reconciler := &groveWorkloadsReconciler{apiReader: env.Client()}
+	permission, err := reconciler.currentRuntimeAuthorization(ctx, staleDGD, granted)
+	require.NoError(t, err)
+	require.Empty(t, permission)
 }

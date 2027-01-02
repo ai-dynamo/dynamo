@@ -391,3 +391,33 @@ func TestDynamoGraphDeploymentGroveMultinodeRestartAnnotation(t *testing.T) {
 		}
 	})
 }
+
+func TestDynamoGraphDeploymentGroveRuntimeUpdateAnnotation(t *testing.T) {
+	t.Log("Check runtime digest annotation against the durable workload provider")
+	validator := newDynamoGraphDeploymentTestValidator(t)
+	ctx := features.WithGate(t.Context(), features.Gates{Grove: true})
+	for _, provider := range []string{
+		consts.WorkloadProviderGrove,
+		consts.WorkloadProviderComponent,
+		consts.WorkloadProviderDisaggregatedSet,
+	} {
+		t.Run(provider, func(t *testing.T) {
+			t.Log("Validate the annotation on the selected provider")
+			dgd := newBetaDGDForValidation()
+			dgd.Annotations = map[string]string{
+				consts.KubeAnnotationWorkloadProvider:   provider,
+				consts.KubeAnnotationGroveRuntimeUpdate: `{"workerHash":"1234","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}`,
+			}
+			_, err := validator.Validate(ctx, dgd, runtimeVersionSourceV1Beta1)
+			if provider == consts.WorkloadProviderGrove {
+				if err != nil {
+					t.Fatalf("Validate() unexpected error = %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "metadata.annotations["+consts.KubeAnnotationGroveRuntimeUpdate+"]: Forbidden: requires the Grove pathway") {
+				t.Fatalf("Validate() error = %v, want the runtime digest annotation rejected", err)
+			}
+		})
+	}
+}

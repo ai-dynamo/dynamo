@@ -29,8 +29,11 @@ import (
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	commoncontroller "github.com/ai-dynamo/dynamo/deploy/operator/internal/controller_common"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo"
+	groveconstants "github.com/ai-dynamo/grove/operator/api/common/constants"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
+	grovev1beta1 "github.com/ai-dynamo/grove/operator/api/core/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -48,10 +51,11 @@ type groveWorkloadRenderer struct {
 // grovePodCliqueSetRender couples the desired PCS to the exact observation used
 // to decide compatibility and the worker hash suffix.
 type grovePodCliqueSetRender struct {
-	existing        *grovev1alpha1.PodCliqueSet
-	desired         *grovev1alpha1.PodCliqueSet
-	gpuShapes       map[string]dynamo.GPUShape
-	runtimeStatuses map[string]dynamo.ComponentRuntimeStatus
+	existing             *grovev1alpha1.PodCliqueSet
+	desired              *grovev1alpha1.PodCliqueSet
+	sidecarAuthorization string
+	gpuShapes            map[string]dynamo.GPUShape
+	runtimeStatuses      map[string]dynamo.ComponentRuntimeStatus
 }
 
 func newGroveWorkloadRenderer(
@@ -82,16 +86,9 @@ func (r *groveWorkloadRenderer) Render(
 		return nil, fmt.Errorf("cannot render Grove PodCliqueSet without a Kubernetes reader")
 	}
 
-	existingPodCliqueSet := &grovev1alpha1.PodCliqueSet{}
-	key := types.NamespacedName{
-		Name:      dynamo.PCSNameForDGD(req.DGD, req.IsDelegated),
-		Namespace: req.DGD.Namespace,
-	}
-	if err := r.reader.Get(ctx, key, existingPodCliqueSet); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("get PodCliqueSet %s: %w", key, err)
-		}
-		existingPodCliqueSet = nil
+	existingPodCliqueSet, err := observeGrovePodCliqueSet(ctx, r.reader, req)
+	if err != nil {
+		return nil, err
 	}
 
 	// Render ordinary workloads and retain the observed server-owned fields.
@@ -121,6 +118,43 @@ func (r *groveWorkloadRenderer) Render(
 		gpuShapes:       gpuShapes,
 		runtimeStatuses: dynamo.ResolveGroveComponentRuntimeStatuses(req.DGD, desired),
 	}, nil
+}
+
+func observeGrovePodCliqueSet(ctx context.Context, reader client.Reader, req groveReconcileRequest) (*grovev1alpha1.PodCliqueSet, error) {
+	// Find the PCS selected by this workload program without requiring a render.
+	pcs := &grovev1alpha1.PodCliqueSet{}
+	key := types.NamespacedName{Name: dynamo.PCSNameForDGD(req.DGD, req.IsDelegated), Namespace: req.DGD.Namespace}
+	if err := reader.Get(ctx, key, pcs); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get PodCliqueSet %s: %w", key, err)
+	}
+	return pcs, nil
+}
+
+func observeGroveRuntimeWorker(ctx context.Context, reader client.Reader, pcs *grovev1alpha1.PodCliqueSet, workerName string) (*grovev1alpha1.PodClique, error) {
+	if pcs == nil {
+		return nil, nil
+	}
+
+	// The standalone child owns replicas once it exists, including HPA scale changes.
+	worker := &grovev1alpha1.PodClique{}
+	key := types.NamespacedName{Name: dynamo.GroveComponentResourceName(pcs.Name, workerName), Namespace: pcs.Namespace}
+	if err := reader.Get(ctx, key, worker); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get runtime-update PodClique %s: %w", key, err)
+	}
+
+	// A previous or unrelated child cannot authorize a change under this PCS.
+	owner := metav1.GetControllerOf(worker)
+	if !worker.DeletionTimestamp.IsZero() || owner == nil || owner.UID != pcs.UID || owner.Name != pcs.Name || owner.Kind != groveconstants.KindPodCliqueSet ||
+		(owner.APIVersion != grovev1alpha1.SchemeGroupVersion.String() && owner.APIVersion != grovev1beta1.SchemeGroupVersion.String()) {
+		return nil, nil
+	}
+	return worker, nil
 }
 
 func shouldRenderGroveWorkerHashSuffix(
