@@ -154,7 +154,8 @@ pub mod runtime {
 
     /// System status server configuration
     pub mod system {
-        /// Enable system status server for health and metrics endpoints
+        /// Deprecated: has no effect on whether the system status server runs; `DYN_SYSTEM_PORT`
+        /// alone controls that. A nonempty value is still parsed as a boolean.
         /// ⚠️ DEPRECATED: will be removed soon
         pub const DYN_SYSTEM_ENABLED: &str = "DYN_SYSTEM_ENABLED";
 

@@ -111,7 +111,7 @@ common_worker_args=(
 # weighted-random fan-out as designed.
 #
 # Endpoint format is ``namespace.component.endpoint`` (dots, not slashes).
-DYN_SYSTEM_ENABLED=true DYN_SYSTEM_PORT=${SYSTEM_PORT1} \
+DYN_SYSTEM_PORT=${SYSTEM_PORT1} \
 CUDA_VISIBLE_DEVICES=0 python3 -m dynamo.vllm \
     --model "$MODEL1" \
     --endpoint embed-worker-1.vllm.generate \
@@ -119,7 +119,7 @@ CUDA_VISIBLE_DEVICES=0 python3 -m dynamo.vllm \
     $GPU_MEM_ARGS \
     "${EXTRA_ARGS[@]}" &
 
-DYN_SYSTEM_ENABLED=true DYN_SYSTEM_PORT=${SYSTEM_PORT2} \
+DYN_SYSTEM_PORT=${SYSTEM_PORT2} \
 CUDA_VISIBLE_DEVICES=1 python3 -m dynamo.vllm \
     --model "$MODEL2" \
     --endpoint embed-worker-2.vllm.generate \

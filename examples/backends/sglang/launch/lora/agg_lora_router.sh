@@ -62,7 +62,7 @@ python3 -m dynamo.frontend --router-mode kv &
 # Workers
 run_worker() {
   local gpu=$1 system_port=$2 kv_port=$3
-  DYN_SYSTEM_ENABLED=true DYN_SYSTEM_PORT=${system_port} \
+  DYN_SYSTEM_PORT=${system_port} \
   CUDA_VISIBLE_DEVICES=${gpu} \
   python3 -m dynamo.sglang \
     --model-path "$MODEL" \

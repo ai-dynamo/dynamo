@@ -518,7 +518,7 @@ def setup_prometheus_registry(
     SGLang uses multiprocess architecture where metrics are stored in shared memory.
     MultiProcessCollector aggregates metrics from all worker processes. The Prometheus
     registry collects sglang:* metrics which are exposed via the metrics server endpoint
-    (set DYN_SYSTEM_PORT to a positive value to enable, e.g., DYN_SYSTEM_PORT=8081).
+    (set DYN_SYSTEM_PORT to 0 or a positive value to enable, e.g., DYN_SYSTEM_PORT=8081).
 
     IMPORTANT: This function requires PROMETHEUS_MULTIPROC_DIR to be set, which only
     happens when SGLang is started with --enable-metrics. Callers must guard this call

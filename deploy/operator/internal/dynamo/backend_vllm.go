@@ -600,9 +600,8 @@ func injectElasticEPRayLaunchFlags(container *corev1.Container, role Role, servi
 		// fully ready. This ensures the worker joins Ray AFTER create_dp_placement_groups
 		// has run (which requires only the leader's GPUs to be in the cluster).
 		// Uses Python's urllib (always available) instead of curl.
-		// Prerequisite: DYN_SYSTEM_ENABLED=true must be set on the leader pod so
-		// that the Dynamo system server listens on port 9090. The operator injects
-		// this env var unconditionally via component_worker.go.
+		// Prerequisite: the leader's Dynamo system server listens on port 9090
+		// because the operator injects DYN_SYSTEM_PORT=9090 via component_worker.go.
 		// Bounded at 720 × 15s = 3 hours to cover large models with slow disk I/O.
 		// Without a bound, a permanently broken leader leaves the worker looping
 		// forever with no Kubernetes liveness probe to detect it (probes are removed

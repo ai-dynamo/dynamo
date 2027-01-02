@@ -84,7 +84,6 @@ if ! wait_for_ready "http://localhost:${HTTP_PORT}/health" 60; then
 fi
 
 echo "Starting Omni worker..."
-DYN_SYSTEM_ENABLED=true \
 DYN_SYSTEM_PORT="$SYSTEM_PORT" \
     python -m dynamo.vllm.omni \
     --model "$MODEL" \
