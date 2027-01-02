@@ -48,6 +48,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="Frontend container image override for deployment tests.",
     )
     parser.addoption(
+        "--sidecar-image",
+        type=str,
+        default=None,
+        help="Native Dynamo sidecar image for engine-primary deployment tests.",
+    )
+    parser.addoption(
         "--checkpoint-backend",
         type=str,
         default="vllm",

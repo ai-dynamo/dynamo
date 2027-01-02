@@ -54,4 +54,26 @@ python -m pytest tests/deploy/test_deploy_efa_sglang.py \
   --namespace=efa-test -v -s
 ```
 
+### Restart only the vLLM sidecar
+
+Use a test namespace with the Dynamo operator, Kubernetes discovery, native
+sidecar support and permission to exec and port-forward Pods. The test creates
+a temporary deployment from `lib/sidecar/vllm/deploy/agg.yaml`. Use a vLLM
+engine image with native gRPC and matching Dynamo frontend and sidecar builds.
+If a frontend or sidecar image tag has no semantic version, the test uses the
+Dynamo version from the checkout's `Cargo.toml` for that component.
+
+```bash
+python -m pytest tests/deploy/test_vllm_sidecar_restart.py -v -s \
+  --namespace="$TEST_NAMESPACE" \
+  --image=vllm/vllm-openai:v0.35.0 \
+  --frontend-image="$FRONTEND_IMAGE" \
+  --sidecar-image="$SIDECAR_IMAGE"
+```
+
+After confirming a prefix cache hit, the test sends SIGTERM to the native
+sidecar in `runtime`. Kubelet must restart it exactly once in the same Pod.
+The test checks that the engine kept its container, restart count and gRPC
+`instance_id`, and that the registered worker serves a new frontend request.
+
 New operator deployment tests belong in this directory.

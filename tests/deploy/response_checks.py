@@ -38,23 +38,30 @@ def validate_embedding(
     return result
 
 
-def validate_chat(body, max_tokens=None, stop=None) -> ChatCompletion:
+def validate_chat_structure(body, max_tokens=None) -> ChatCompletion:
+    """Check the completion contract independently of the generated text."""
     result = ChatCompletion.model_validate(body, strict=True)
     assert "error" not in body, body
     assert len(result.choices) == 1, result
     choice = result.choices[0]
     assert choice.index == 0, choice
     assert choice.finish_reason in ("stop", "length"), choice
+    if max_tokens is not None:
+        assert result.usage is not None, result
+        assert 0 <= result.usage.completion_tokens <= max_tokens, result.usage
+    return result
+
+
+def validate_chat(body, max_tokens=None, stop=None) -> ChatCompletion:
+    result = validate_chat_structure(body, max_tokens)
+    choice = result.choices[0]
     message = choice.message
     content = message.content
     if stop is None:
         assert content is not None, message
         if max_tokens is not None and max_tokens > 1:
             assert content.strip(), message
-    if max_tokens is not None:
-        assert result.usage is not None, result
-        assert 0 <= result.usage.completion_tokens <= max_tokens, result.usage
-    if stop is not None:
+    else:
         assert stop not in (content or ""), message
         assert choice.finish_reason == "stop", choice
         assert not message.refusal and not message.tool_calls, message
