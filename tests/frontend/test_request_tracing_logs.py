@@ -171,6 +171,10 @@ def assert_error_completion(req_logs):
 
 
 JSONL_ENV = {"DYN_LOGGING_JSONL": "1", "DYN_LOG": "info"}
+WORKER_LIFECYCLE_ENV = {
+    **JSONL_ENV,
+    "DYN_LOG": "info,dynamo_runtime::pipeline::network::ingress::push_handler=debug",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -198,7 +202,7 @@ def tracing_services(
             model=TEST_MODEL,
             frontend_port=ports.frontend_port,
             system_port=ports.system_ports[0],
-            extra_env=JSONL_ENV,
+            extra_env=WORKER_LIFECYCLE_ENV,
         ) as worker:
             wait_for_http_completions_ready(
                 frontend_port=ports.frontend_port, model=TEST_MODEL
@@ -267,7 +271,7 @@ def tracing_services_disagg(
                 system_port=ports.system_ports[0],
                 extra_args=["--disaggregation-mode", "prefill"],
                 worker_id="prefill-worker",
-                extra_env=JSONL_ENV,
+                extra_env=WORKER_LIFECYCLE_ENV,
             ) as prefill_worker:
                 with MockerWorkerProcess(
                     request,
@@ -276,7 +280,7 @@ def tracing_services_disagg(
                     system_port=decode_system_port,
                     extra_args=["--disaggregation-mode", "decode"],
                     worker_id="decode-worker",
-                    extra_env=JSONL_ENV,
+                    extra_env=WORKER_LIFECYCLE_ENV,
                 ) as decode_worker:
                     wait_for_http_completions_ready(
                         frontend_port=ports.frontend_port, model=TEST_MODEL
@@ -329,6 +333,8 @@ def test_agg_unary_success(tracing_services) -> None:
     wk_completed = [e for e in wk_logs if e.get("message") == "request completed"]
     assert len(wk_received) == 1, "Worker should log 1 'request received'"
     assert len(wk_completed) == 1, "Worker should log 1 'request completed'"
+    assert wk_received[0]["level"] == "DEBUG"
+    assert wk_completed[0]["level"] == "DEBUG"
     assert wk_received[0].get("x_request_id") == rid, "Worker should have x_request_id"
     assert (
         wk_received[0].get("request_id") == server_rid
