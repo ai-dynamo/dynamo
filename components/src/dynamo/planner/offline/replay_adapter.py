@@ -972,11 +972,6 @@ class ReplayPlannerAdapter:
                 ),
             )
 
-    def _is_easy_mode(self) -> bool:
-        """Easy-mode check routed via config — both paths honour this
-        the same way (no regression in non-SLA modes)."""
-        return self._config.optimization_target != "sla"
-
     def _build_tick_input(
         self, tick: ScheduledTick, result: dict[str, Any]
     ) -> TickInput:

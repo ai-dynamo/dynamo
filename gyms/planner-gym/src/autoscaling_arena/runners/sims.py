@@ -22,7 +22,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import logging
 import math
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
@@ -47,16 +46,12 @@ EngineFactory = Callable[[PlannerConfig, WorkerCapabilities], EngineProtocol]
 
 TELEMETRY_CONTRACT = "dynamo.replay.telemetry.v1"
 
-logger = logging.getLogger(__name__)
-
 # Arena must construct arbitrary autoscaler engines before wrapping them in the
 # common replay adapter, so it cannot call Dynamo's builtin adapter factory as a
 # whole. Keep the substrate-sensitive derivations bound to Dynamo's current
 # Planner preparation implementation instead of copying them here.
 _engine_caps = _replay_planner._engine_caps
 _performance_config = _replay_planner.performance_config
-_generate_ais_decode_fpms = _replay_planner._generate_ais_decode_fpms
-_generate_ais_prefill_fpms = _replay_planner._generate_ais_prefill_fpms
 
 
 def _native_replay_accepts(parameter: str) -> bool:
@@ -1274,137 +1269,25 @@ def _bootstrap_ais_regressions(
     performance_model_metadata: Optional[dict[str, Any]],
     benchmark_granularity: int,
 ) -> None:
-    """Mirror Dynamo's current AIS bootstrap for an Arena-created Planner.
+    """Run Dynamo's shared AIS bootstrap for an Arena-created Planner.
 
     Arena cannot call ``prepare_planner_replay`` wholesale because its common
-    factory seam must also wrap rival autoscaler engines. Keep the selection,
-    session sharing, failure states, FPM installation, and provenance aligned
-    with that Dynamo helper while leaving rival engines untouched.
+    factory seam must also wrap rival autoscaler engines. Rival engines are
+    left untouched; Planner engines get the same bootstrap as native replay.
+    Missing engine arguments raise.
     """
     if not _supports_planner_bootstrap(engine):
         return
 
-    adapter.set_bootstrap_metadata({"status": "not_required"})
-    if config.optimization_target != "sla":
-        return
-
-    perf_configs = _replay_planner._ais_performance_model_configs(
-        performance_model_metadata, config.mode
+    _replay_planner.bootstrap_ais_regressions(
+        adapter,
+        config,
+        extra_engine_args=extra_engine_args,
+        prefill_engine_args=prefill_engine_args,
+        decode_engine_args=decode_engine_args,
+        performance_model_metadata=performance_model_metadata,
+        benchmark_granularity=benchmark_granularity,
     )
-    if perf_configs:
-        ref_args = extra_engine_args or decode_engine_args or prefill_engine_args
-    else:
-        ref_args = (
-            extra_engine_args
-            or (
-                decode_engine_args
-                if decode_engine_args is not None
-                and _performance_config(decode_engine_args) is not None
-                else None
-            )
-            or prefill_engine_args
-            or decode_engine_args
-        )
-    if ref_args is None:
-        raise ValueError("Planner AIS bootstrap requires engine arguments")
-    p_args = (
-        extra_engine_args if config.mode == "agg" else prefill_engine_args
-    ) or ref_args
-    d_args = (
-        extra_engine_args if config.mode == "agg" else decode_engine_args
-    ) or ref_args
-    if perf_configs:
-        prefill_session_kwargs = _replay_planner._ais_session_kwargs(
-            perf_configs["prefill"], p_args
-        )
-        decode_session_kwargs = _replay_planner._ais_session_kwargs(
-            perf_configs["decode"], d_args
-        )
-    else:
-        prefill_session_kwargs = _replay_planner._ais_session_kwargs(None, p_args)
-        decode_session_kwargs = _replay_planner._ais_session_kwargs(None, d_args)
-    if prefill_session_kwargs is None or decode_session_kwargs is None:
-        adapter.set_bootstrap_metadata(
-            {
-                "status": "not_configured_load_only",
-                "benchmark_granularity": benchmark_granularity,
-            }
-        )
-        logger.warning(
-            "throughput-based scaling regression requires AIS perf model; "
-            "falling back to load-based scaling only"
-        )
-        return
-
-    try:
-        prefill_session = _replay_planner.create_session(**prefill_session_kwargs)
-        decode_session = (
-            prefill_session
-            if decode_session_kwargs == prefill_session_kwargs
-            else _replay_planner.create_session(**decode_session_kwargs)
-        )
-    except (
-        ImportError,
-        RuntimeError,
-        ValueError,
-        KeyError,
-        FileNotFoundError,
-    ) as exc:
-        logger.warning(
-            "AIS session creation failed (%s); throughput regression will not "
-            "be bootstrapped",
-            exc,
-        )
-        adapter.set_bootstrap_metadata(
-            {
-                "status": "session_failed_load_only",
-                "benchmark_granularity": benchmark_granularity,
-            }
-        )
-        return
-
-    try:
-        prefill_fpms = _generate_ais_prefill_fpms(
-            prefill_session, p_args, benchmark_granularity
-        )
-        decode_fpms = _generate_ais_decode_fpms(
-            decode_session, d_args, benchmark_granularity
-        )
-    except (RuntimeError, ValueError, KeyError, ArithmeticError) as exc:
-        logger.warning(
-            "AIS benchmark generation failed (%s); throughput regression will "
-            "not be bootstrapped",
-            exc,
-        )
-        prefill_fpms, decode_fpms = [], []
-
-    bootstrap_metadata = {
-        "status": "installed",
-        "benchmark_granularity": benchmark_granularity,
-        "prefill_fpm_count": len(prefill_fpms),
-        "decode_fpm_count": len(decode_fpms),
-        "fpm_sha256": _replay_planner._ais_fpm_digest(prefill_fpms, decode_fpms),
-    }
-    if config.mode == "agg":
-        agg_fpms = prefill_fpms + decode_fpms
-        if agg_fpms:
-            adapter.install_benchmark_fpms(agg_fpms=agg_fpms)
-        else:
-            bootstrap_metadata["status"] = "empty"
-            logger.warning("AIS produced no agg benchmark FPMs")
-    elif prefill_fpms and decode_fpms:
-        adapter.install_benchmark_fpms(
-            prefill_fpms=prefill_fpms,
-            decode_fpms=decode_fpms,
-        )
-    else:
-        bootstrap_metadata["status"] = "empty"
-        logger.warning(
-            "AIS produced empty benchmark FPMs (prefill=%d, decode=%d)",
-            len(prefill_fpms),
-            len(decode_fpms),
-        )
-    adapter.set_bootstrap_metadata(bootstrap_metadata)
 
 
 def run_arena_replay(

@@ -57,9 +57,6 @@ def test_planner_replay_passes_configured_dynamo_warmup_observations(
     captured = {}
 
     class FakeAdapter:
-        def _is_easy_mode(self):
-            return True
-
         def set_bootstrap_metadata(self, metadata):
             captured["bootstrap_metadata"] = metadata
 

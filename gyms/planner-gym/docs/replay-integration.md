@@ -25,10 +25,10 @@ runtime behind. The setup script checks the scaling-policy and telemetry APIs.
    `max_kv_tokens` of one attention-DP rank, as Dynamo reports it.
 3. It passes the resulting engine to `ReplayPlannerAdapter` and enters the
    adapter as a context manager. For the builtin Planner, Arena loads configured
-   predictor-warmup observations and mirrors current Dynamo selection of
-   runner-neutral performance-model metadata, role-specific or shared AISimulate
-   sessions, bootstrap FPMs, and bootstrap provenance. Rival engines explicitly
-   opt out of that Planner-only preparation.
+   predictor-warmup observations and calls Dynamo's
+   `bootstrap_ais_regressions()`, which selects the performance-model metadata,
+   role-specific or shared AISimulate sessions, bootstrap FPMs, and bootstrap
+   provenance. Rival engines explicitly opt out of that Planner-only preparation.
 4. It calls `dynamo._core.run_mocker_trace_replay()` with the adapter as
    `scaling_policy`, `capture_telemetry=False`, and a distinct
    `telemetry_jsonl_path`. The Rust runtime owns replay progress, invokes the
@@ -102,18 +102,23 @@ helper for the builtin Planner path:
   `extract_traffic_observations_from_trace()` and passed into
   `ReplayPlannerAdapter`;
 - Match Config preserves role-specific identities through Dynamo's canonical AISimulate configuration; omitted AISimulate versions are backfilled per
-  role from Dynamo's lowered engine arguments;
-- Dynamo's current performance-model selection, session-argument, FPM
-  generation, and digest helpers remain authoritative;
-- one AISimulate session is shared only when the resolved prefill and decode session
-  arguments are equal; and
-- bootstrap status metadata and load-only failure fallback match
-  `prepare_planner_replay()`.
+  role from Dynamo's lowered engine arguments; and
+- the AISimulate throughput-regression bootstrap is Dynamo's own
+  `dynamo.replay.planner.bootstrap_ais_regressions()`, the function
+  `prepare_planner_replay()` calls. Performance-model selection, session
+  arguments, shared versus role-specific sessions, FPM generation, the digest,
+  bootstrap status metadata, and the load-only fallbacks are therefore the
+  same as native replay. A config with both `enable_throughput_scaling` and
+  `enable_load_scaling` false records `status: not_required` and creates no
+  AISimulate session. Native replay fills in default mocker arguments before
+  calling the shared function. Arena requires engine arguments; omitting them
+  raises an error.
 
 This claim is limited to those preparation behaviors. Arena still owns the
 generic engine factory and low-level `scaling_policy` composition needed for
-cross-autoscaler comparison. Focused tests cover warmup routing, metadata
-selection, shared versus role-specific sessions, and rival opt-out behavior.
+cross-autoscaler comparison. Arena tests cover warmup routing, delegation to
+the shared bootstrap, and rival opt-out behavior; Dynamo's replay tests cover
+the bootstrap itself.
 
 ## Arena-owned reporting
 
@@ -145,10 +150,12 @@ The Dynamo/Arena boundary is intentionally narrow:
 
 - Dynamo owns the replay clock, request simulation, fleet lifecycle,
   `scaling_policy` callbacks, terminal request capture, summary metrics,
-  telemetry JSONL emission, and Planner adapter lifecycle.
+  telemetry JSONL emission, Planner adapter lifecycle, and AISimulate bootstrap
+  selection.
 - The Arena owns policy factories, rival policy implementations, FPM
-  aggregation for those rivals, AISimulate bootstrap selection, strict telemetry
-  JSONL ingestion and timeline projection, and multi-profile scoring.
+  aggregation for those rivals, the `ais_bootstrap` opt-in and the rival opt-out
+  of the AISimulate bootstrap, strict telemetry JSONL ingestion and timeline
+  projection, and multi-profile scoring.
 
 Rival engines expose a no-op `install_regressions_from_fpms()` method to match
 the replay adapter's extended engine surface. Their
