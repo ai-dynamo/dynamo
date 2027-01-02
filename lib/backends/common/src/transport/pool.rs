@@ -413,15 +413,22 @@ pub fn format_error_chain(error: &(dyn std::error::Error + 'static)) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
     use std::io;
     use std::num::NonZeroUsize;
     use std::time::Duration;
 
-    use tokio::net::{TcpListener, TcpSocket};
+    use tokio::net::TcpListener;
+    #[cfg(target_os = "linux")]
+    use tokio::net::TcpSocket;
 
-    use super::{GrpcChannelPool, reject_self_connect};
+    use super::GrpcChannelPool;
+    #[cfg(target_os = "linux")]
+    use super::reject_self_connect;
     use crate::transport::{GrpcEndpoint, GrpcTransportConfig};
 
+    // macOS does not allow a socket to connect to its own address.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn self_connect_is_rejected_without_leaving_time_wait() {
         // Connecting a socket to its own bound address is a deterministic TCP
