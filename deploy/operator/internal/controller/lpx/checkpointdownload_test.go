@@ -171,6 +171,35 @@ func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
 	for _, build := range []string{"first", "second"} {
 		writeLPXCheckpointTestBuild(t, root, build, lpx.PipelineHybrid, checkpointTestModel, checkpointTestRevision)
 	}
+	t.Run("unrelated successor beside cold build", func(t *testing.T) {
+		writeLPXCheckpointTestBuild(t, root, "next", lpx.PipelineHybrid, "openai/gpt-oss-120b", "0000000000000000000000000000000000000000")
+		dgd := loadTestDGD(t, lpx.PipelineHybrid, filepath.Join(root, "first"))
+		sibling := dgd.Spec.Components[0].DeepCopy()
+		sibling.ComponentName = "other"
+		dgd.Spec.Components = append(dgd.Spec.Components, *sibling)
+		child := newLPXTestDeployment(t, dgd)
+		r := newLPXCheckpointTestReconciler(t, newModelDownloadRegistry(t), child, dgd)
+		r.beginObservation(child)
+		_, _, err := r.prepareWorkloads(t.Context(), child, dgd, true)
+		require.NoError(t, err)
+		require.Contains(t, r.downloads.jobs, checkpointTestKey)
+		dgd.Spec.Components[0].LPX.BuildID = filepath.Join(root, "next")
+		dgd.Spec.Components[1].LPX.BuildID = modelDownloadTestBuildID
+		_, progress, err := r.prepareWorkloads(t.Context(), child, dgd, false)
+		require.NoError(t, err)
+		require.True(t, progress.waiting)
+		require.NotContains(t, r.downloads.jobs, checkpointTestKey)
+		require.NotContains(t, r.downloads.jobs, checkpointTestOtherKey)
+	})
+	t.Run("missing conductor", func(t *testing.T) {
+		dgd := loadTestDGD(t, lpx.PipelineSingle, filepath.Join(root, "first"))
+		child := newLPXTestDeployment(t, dgd)
+		r := newLPXCheckpointTestReconciler(t, newModelDownloadRegistry(t), child, dgd)
+		r.beginObservation(child)
+		_, _, err := r.prepareWorkloads(t.Context(), child, dgd, true)
+		require.ErrorContains(t, err, "onductor")
+		require.Empty(t, r.downloads.jobs)
+	})
 	for _, tc := range []struct {
 		name      string
 		exhausted bool
@@ -320,6 +349,20 @@ func TestPartialCheckpointDiscovery(t *testing.T) {
 			status := child.Status.CheckpointDownload
 			require.Equal(t, []string{checkpointTestOtherKey, checkpointTestKey}, status.Checkpoints)
 			require.Equal(t, pin.completed, status.LastCheckedAt.Time)
+			otherPin := r.downloads.jobs[checkpointTestOtherKey]
+			otherPin.completed = pin.completed.Add(-time.Hour)
+			offline := registry.ModelRegistry
+			for _, source := range []lpx.ModelRegistry{offline, offline.(*snapshotFailureRegistry).ModelRegistry} {
+				registry.ModelRegistry = source
+				_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
+				if source == offline {
+					require.ErrorIs(t, err, lpx.ErrBuildSnapshotAcquisition)
+				} else {
+					require.NoError(t, err)
+				}
+				require.Equal(t, otherPin.completed, child.Status.CheckpointDownload.LastCheckedAt.Time)
+			}
+			registry.ModelRegistry = offline
 			pin.completed = time.Now().Add(-modelDownloadRefreshInterval - time.Minute)
 			_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
 			require.ErrorIs(t, err, lpx.ErrBuildSnapshotAcquisition)

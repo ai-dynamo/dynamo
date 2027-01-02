@@ -77,6 +77,8 @@ func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynam
 		build *Build
 		err   error
 	}
+	remote, cancel := context.WithTimeout(ctx, buildSnapshotTimeout)
+	defer cancel()
 	snapshots := make(map[string]snapshotResult)
 	acquire := func(id string) (*Build, error) {
 		u, err := registry.BuildURL(id)
@@ -86,14 +88,18 @@ func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynam
 		key := u.String()
 		result, ok := snapshots[key]
 		if !ok {
-			result.build, result.err = registry.AcquireBuild(ctx, id)
+			readCtx := ctx
+			if u.Scheme == BuildSchemeGCS {
+				readCtx = remote
+			}
+			result.build, result.err = registry.AcquireBuild(readCtx, id)
 			snapshots[key] = result
 		}
 		return result.build, result.err
 	}
 	var failures []error
 	evidence := WorkloadEvidence{Checkpoints: make(map[string]*Checkpoint), InvalidGroups: make(map[string]bool)}
-	conflict := false
+	conflicts := map[string]bool{}
 	groups := ComponentGroups(dgd)
 	workloads := make([]*Workload, 0, len(groups))
 	for _, name := range slices.Sorted(maps.Keys(groups)) {
@@ -112,16 +118,15 @@ func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynam
 		for _, previous := range workloads {
 			if previous.ScalingGroup() == workload.ScalingGroup() || previous.ResourcePrefix() == workload.ResourcePrefix() {
 				failures = append(failures, fmt.Errorf("LPX components %q and %q resolve to conflicting resource names; rename one component", previous.ServingComponentName(), name))
-				conflict = true
+				conflicts[name] = true
+				conflicts[previous.ServingComponentName()] = true
 				evidence.InvalidGroups[name] = true
 				evidence.InvalidGroups[previous.ServingComponentName()] = true
 			}
 		}
 		workloads = append(workloads, workload)
 	}
-	if conflict {
-		workloads = nil
-	}
+	workloads = slices.DeleteFunc(workloads, func(w *Workload) bool { return conflicts[w.ServingComponentName()] })
 	return workloads, evidence, failures
 }
 
@@ -186,12 +191,15 @@ func resolveWorkload(
 			}
 		}
 
-		if pipeline == PipelineHybrid && snapshot.checkpoint != nil {
+		if pipeline == PipelineHybrid && snapshot.checkpoint != nil && stage.ComponentRole(dynamov1beta1.ComponentRoleLPXConductor) != nil {
 			checkpoints[configuredModel] = snapshot.checkpoint
 		}
 		if err := validateWorkloadConductor(ctx, reader, dgd.Namespace, stage, pipeline, snapshot.hasCUDAPartitions); err != nil {
 			failures = append(failures, err)
-			continue
+			if errors.Is(err, ErrUnsupportedRuntime) {
+				continue
+			}
+			// Resource validation does not change the immutable projection.
 		}
 
 		// Project the component's models from its build once.
