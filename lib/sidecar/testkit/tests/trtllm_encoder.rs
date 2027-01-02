@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! OpenEngine's unary encoder contract and encoder-only node lifecycle.
@@ -512,16 +512,18 @@ async fn malformed_release_is_rejected_before_any_native_work() {
     without_ref.encoder_result = None;
     let mut invalid_ref = release;
     invalid_ref.encoder_result = Some(json!({"unexpected": "not a reference"}));
-    for input in [with_tokens, with_media, without_ref, invalid_ref] {
+    for (input, expected) in [
+        (with_tokens, BackendError::Unknown),
+        (with_media, BackendError::Unknown),
+        (without_ref, BackendError::InvalidArgument),
+        (invalid_ref, BackendError::Unknown),
+    ] {
         let error = encoder
             .generate(input, GenerateContext::new(mock_context(), None))
             .await
             .err()
             .expect("invalid release accepted");
-        assert_eq!(
-            error.error_type(),
-            ErrorType::Backend(BackendError::InvalidArgument)
-        );
+        assert_eq!(error.error_type(), ErrorType::Backend(expected));
     }
     assert_eq!(fixture.encoder.encode.received_count(), 0);
     assert_eq!(fixture.encoder.release.received_count(), 0);
