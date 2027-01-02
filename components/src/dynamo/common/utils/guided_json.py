@@ -5,12 +5,15 @@
 
 import copy
 import json
+import re
 from collections import deque
 from collections.abc import Iterable, Iterator
 from typing import Any
 from urllib.parse import unquote
 
 from dynamo.llm import HttpError
+
+_ARRAY_INDEX = re.compile(r"0|[1-9][0-9]*")
 
 
 def admits_only_empty_object(schema: Any) -> bool:
@@ -241,7 +244,11 @@ def _resolve_local_pointer(
             if token not in target:
                 return None
             target = target[token]
-        elif isinstance(target, list) and token.isdecimal():
+        elif (
+            isinstance(target, list)
+            and _ARRAY_INDEX.fullmatch(token)
+            and len(token) <= len(str(len(target)))
+        ):
             item_index = int(token)
             if item_index >= len(target):
                 return None
