@@ -103,6 +103,8 @@ EOF
     esac
 done
 
+python -m dynamo.vllm._compat --model "${MODEL}" ${VLLM_EXTRA_ARGS} "${PASSTHRU_ARGS[@]}"
+
 echo "=== vLLM MM Frontend Routing Launch Script ==="
 echo "Working directory: ${DYNAMO_ROOT}"
 echo "MODEL=${MODEL}"

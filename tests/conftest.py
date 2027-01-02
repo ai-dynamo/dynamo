@@ -403,6 +403,7 @@ def pytest_runtestloop(session: pytest.Session) -> bool | None:
     downloads_ready = False
     if models_dir is None and any(
         "predownload_models" in getattr(item, "fixturenames", ())
+        and item.get_closest_marker("skip") is None
         for item in session.items
     ):
         models = getattr(config, "models_to_download", None)
@@ -724,6 +725,11 @@ def pytest_collection_modifyitems(config, items):
         if deselected:
             config.hook.pytest_deselected(items=deselected)
             items[:] = keep
+
+    if any(item.path.name == "test_router_rust_mm_glm5_next_e2e.py" for item in items):
+        importlib.import_module("tests.mm_router.compat").skip_incompatible_glm_items(
+            config, items
+        )
 
     # Write test metadata for the GPU orchestrator to read.
     if vram_limit is not None and not config.option.collectonly:

@@ -173,6 +173,7 @@ configure_vllm() {
         --frontend-decoding
         "${mm_processor_args[@]}"
     )
+    python3 -m dynamo.vllm._compat "${COMMON_ARGS[@]}"
 }
 
 configure_sglang() {

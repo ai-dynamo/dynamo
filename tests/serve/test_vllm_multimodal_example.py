@@ -51,7 +51,13 @@ def video_example(request, monkeypatch):
             "bash",
             "-c",
             """
-python() { echo "Unexpected engine launch" >&2; return 1; }
+python() {
+    if [[ "$1" == "-m" && "$2" == "dynamo.vllm._compat" ]]; then
+        return 0
+    fi
+    echo "Unexpected engine launch" >&2
+    return 1
+}
 source() {
     builtin source "$@"
     if [[ "$1" == */launch_utils.sh ]]; then

@@ -98,6 +98,8 @@ EOF
     esac
 done
 
+python -m dynamo.vllm._compat --model "${MODEL}" ${VLLM_EXTRA_ARGS} "${PASSTHRU_ARGS[@]}"
+
 echo "=== MM-aware Exact KV Routing Launch ==="
 echo "MODEL=${MODEL}"
 echo "NUM_WORKERS=${NUM_WORKERS}, BLOCK_SIZE=${BLOCK_SIZE}, GPU_MEM_FRAC=${GPU_MEMORY_UTILIZATION}"
