@@ -197,13 +197,19 @@ pub enum Outcome {
     Escalated(String),
 }
 
+enum EventSink {
+    Disabled,
+    Plain(UnboundedSender<Event>),
+    Timed(UnboundedSender<(tokio::time::Instant, Event)>),
+}
+
 /// The world controller.
 pub struct Controller {
     settings: Settings,
     ranks: BTreeMap<u32, Rank>,
     rounds: Arc<dyn RoundStore>,
     escalator: Arc<dyn Escalator>,
-    events: Option<UnboundedSender<Event>>,
+    events: EventSink,
 }
 
 impl Controller {
@@ -222,13 +228,22 @@ impl Controller {
             ranks,
             rounds,
             escalator,
-            events: None,
+            events: EventSink::Disabled,
         })
     }
 
     /// Reports what the controller does on `events`.
     pub fn with_events(mut self, events: UnboundedSender<Event>) -> Self {
-        self.events = Some(events);
+        self.events = EventSink::Plain(events);
+        self
+    }
+
+    /// Like [`Self::with_events`], with the monotonic time immediately before each send.
+    pub fn with_timed_events(
+        mut self,
+        events: UnboundedSender<(tokio::time::Instant, Event)>,
+    ) -> Self {
+        self.events = EventSink::Timed(events);
         self
     }
 
@@ -520,7 +535,7 @@ struct Runner {
     members: BTreeMap<u32, Rank>,
     rounds: Arc<dyn RoundStore>,
     escalator: Arc<dyn Escalator>,
-    events: Option<UnboundedSender<Event>>,
+    events: EventSink,
     epoch: u64,
     seq: u64,
     store: StoreState,
@@ -1131,9 +1146,15 @@ impl Runner {
     }
 
     fn emit(&self, event: Event) {
-        if let Some(events) = &self.events {
-            // A host that stopped listening does not stop the controller.
-            let _ = events.send(event);
+        // A host that stopped listening does not stop the controller.
+        match &self.events {
+            EventSink::Disabled => {}
+            EventSink::Plain(events) => {
+                let _ = events.send(event);
+            }
+            EventSink::Timed(events) => {
+                let _ = events.send((tokio::time::Instant::now(), event));
+            }
         }
     }
 }
