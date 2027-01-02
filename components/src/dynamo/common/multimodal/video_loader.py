@@ -55,7 +55,7 @@ logger = logging.getLogger(__name__)
 _FAILED_OPEN = "Could not open video stream"
 
 
-def _is_non_video(content: bytes, codec: str | None) -> bool:
+def is_non_video(content: bytes, codec: str | None) -> bool:
     """No probed codec and no container signature."""
     return codec is None and not _has_video_container(content)
 
@@ -64,7 +64,7 @@ def _is_failed_open(exc: BaseException) -> bool:
     return isinstance(exc, ValueError) and str(exc) == _FAILED_OPEN
 
 
-def _unsupported_video_input(url: str, cause: BaseException) -> HttpStatusError:
+def unsupported_video_input(url: str, cause: BaseException) -> HttpStatusError:
     """Client input that is not a video."""
     # Operators still need the decoder's own text. Clients see this exact
     # sentence: errors.rs allowlists it as the public message.
@@ -72,7 +72,7 @@ def _unsupported_video_input(url: str, cause: BaseException) -> HttpStatusError:
     return HttpStatusError(415, "Unsupported video media", url)
 
 
-def _attributable_to_cv2(exc: BaseException, media_io: Any | None = None) -> bool:
+def attributable_to_cv2(exc: BaseException, media_io: Any | None = None) -> bool:
     """Identify OpenCV errors without relabeling failures from other video backends."""
     if getattr(exc, "name", None) == "cv2" or "cv2" in str(exc):
         return True
@@ -248,22 +248,22 @@ class VideoLoader:
         try:
             return await asyncio.to_thread(media_io.load_bytes, content)
         except ImportError as exc:
-            if not _attributable_to_cv2(exc):
+            if not attributable_to_cv2(exc):
                 raise
-            if _is_non_video(content, codec):
-                raise _unsupported_video_input(source_url, exc) from exc
+            if is_non_video(content, codec):
+                raise unsupported_video_input(source_url, exc) from exc
             raise video_decoder_missing(
                 "vllm", "opencv-python-headless", "cv2", codec, cause=str(exc)
             ) from exc
         except (OSError, SystemError, ValueError) as exc:
-            if not _attributable_to_cv2(exc, media_io):
+            if not attributable_to_cv2(exc, media_io):
                 raise
             # A failed open is "this is not a video" even when a backend exists.
             # A known container still gets install guidance below.
-            if _is_non_video(content, codec) and (
+            if is_non_video(content, codec) and (
                 _is_failed_open(exc) or _cv2_lacks_video_backend()
             ):
-                raise _unsupported_video_input(source_url, exc) from exc
+                raise unsupported_video_input(source_url, exc) from exc
             if not _cv2_lacks_video_backend():
                 raise
             raise video_decoder_missing(
