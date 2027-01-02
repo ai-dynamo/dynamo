@@ -1073,6 +1073,8 @@ class VllmMultimodalRequestProcessor:
                 cache, LruKeyReplicatedSenderCache
             ):
                 try:
+                    # Transfers bypass rendering, so drain rejection cleanup here too.
+                    self.engine_client.renderer._drain_mm_cache_invalidations()
                     input_processor.inject_into_mm_cache(mm_hashes_dict, mm_kwargs_dict)
                 except Exception:
                     logger.debug(

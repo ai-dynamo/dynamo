@@ -15,7 +15,6 @@ from urllib.parse import urlsplit
 import numpy as np
 from PIL import Image
 
-from dynamo._core import sha256_hex
 from dynamo.common.constants import IMAGE_FETCH_ERROR_MESSAGES, UUID_ONLY_VARIANT_KEY
 from dynamo.common.utils import nvtx_utils as _nvtx
 from dynamo.common.utils.runtime import run_async
@@ -572,23 +571,8 @@ class ImageLoader:
             return await asyncio.shield(self._inflight[key])
 
         if scheme == "data":
-            # Inline images repeat across the turns of a conversation, so key
-            # them by content and skip decoding on a hit. The key also includes
-            # the byte limit at insert time, so a new limit checks them again.
-            max_bytes = self._max_bytes()
-            digest = await off_loop_if_large(sha256_hex, normalized_url)
-            key = scope_image_cache_key(
-                f"data:{max_bytes}:sha256:{digest}",
-                cache_scope,
-                session_scoped_cache=self._session_scoped_cache,
-            )
-            if to_rgb is not None:
-                # Cached images were converted with the loader's own to_rgb.
-                key = None
-            if key is not None:
-                cached = self._cached_image(key, max_pixels)
-                if cached is not None:
-                    return cached
+            # The cache bounds entries, not bytes; inline images must not evict
+            # HTTP(S) entries.
             try:
                 with _nvtx.annotate("mm:img:base64_decode_wait", color="lime"):
                     # startswith at an offset: a slice would copy the payload.
@@ -598,10 +582,10 @@ class ImageLoader:
                         raise ValueError("Data URL must be an image type")
 
                     image_bytes = await off_loop_if_large(
-                        decode_data_uri, normalized_url, max_bytes=max_bytes
+                        decode_data_uri, normalized_url, max_bytes=self._max_bytes()
                     )
                     image_data = BytesIO(image_bytes)
-                image = await self._open_image(
+                return await self._open_image(
                     image_data, max_pixels, to_rgb or self._to_rgb
                 )
             except Image.UnidentifiedImageError as e:
@@ -632,9 +616,6 @@ class ImageLoader:
                     describe_media_source(image_url),
                 )
                 raise
-            if key is not None:
-                self._cache_put(key, image)
-            return image
 
         # It's not file:, http:, https:, or data:
         raise ValueError(f"Invalid image source scheme: {scheme}")
