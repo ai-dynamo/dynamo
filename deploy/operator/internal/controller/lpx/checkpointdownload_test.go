@@ -21,6 +21,7 @@ import (
 	commoncapnpv1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/manifest/common/v1"
 	deploymentcapnpv1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/manifest/deployment/v1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/manifest/testfixture"
+	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -239,24 +240,27 @@ func TestPendingCheckpointHoldsReplacement(t *testing.T) {
 	writeLPXCheckpointTestBuild(t, root, "first", lpx.PipelineHybrid, checkpointTestModel, checkpointTestRevision)
 	writeLPXCheckpointTestBuild(t, root, "second", lpx.PipelineHybrid, "openai/gpt-oss-120b", "0000000000000000000000000000000000000000")
 	dgd := loadTestDGD(t, lpx.PipelineHybrid, filepath.Join(root, "first"))
-	dgd.Spec.Components[0].Replicas = new(int32(1))
+	dgd.Spec.Components[0].Replicas = new(int32(2))
 	child := newLPXTestDeployment(t, dgd)
 	registry := newModelDownloadRegistry(t)
 	registry.ready = map[string]bool{checkpointTestKey: true}
 	r := newLPXCheckpointTestReconciler(t, registry, child, dgd)
 	selected := resolveLPXTestWorkload(t, r, ctx, child, dgd)
 	objects := lpxMaterializedObjects(t, r, child, dgd, selected)
+	markLPXTestObjectsReady(objects)
 	createLPXTestObjects(t, ctx, r.Client, objects...)
 	publishSelectedLPXForTest(t, ctx, r, child, selected)
-	key := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
-	_, err := r.Reconcile(ctx, key)
-	require.NoError(t, err)
-	processDownloads(t, r.downloads)
-	_, err = r.Reconcile(ctx, key)
-	require.NoError(t, err)
-	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
-	require.Equal(t, []string{checkpointTestKey}, child.Status.CheckpointDownload.Checkpoints)
 	before := findLPXTestPodCliqueSet(t, objects)
+	for _, seed := range selected.requests {
+		request := getTestPipelineRequest(t, ctx, r, child.Namespace, seed.Name)
+		request.Status = newTestPipelineRequest(child, before, request.Name, time.Now(), lpxv1alpha1.RequestPhaseBound).Status
+		require.NoError(t, r.Update(ctx, request))
+	}
+	reconcileAndReload(t, r, child)
+	processDownloads(t, r.downloads)
+	reconcileAndReload(t, r, child)
+	require.True(t, meta.IsStatusConditionTrue(child.Status.Conditions, v1alpha1.LPXReadyCondition))
+	require.Equal(t, []string{checkpointTestKey}, child.Status.CheckpointDownload.Checkpoints)
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(before), before))
 
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dgd), dgd))
@@ -266,11 +270,10 @@ func TestPendingCheckpointHoldsReplacement(t *testing.T) {
 	registry.checkpointCalls = nil
 
 	t.Log("Hold the replacement during a cold manifest read")
-	_, err = r.Reconcile(ctx, key)
-	require.NoError(t, err)
+	reconcileAndReload(t, r, child)
 	processDownloads(t, r.downloads)
 	require.Equal(t, []string{modelDownloadTestBuildID}, registry.calls)
-	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
+
 	require.Equal(t, child.Generation, child.Status.ObservedGeneration)
 	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
 	require.NotEmpty(t, child.Status.Components[dgd.Spec.Components[0].ComponentName].ComponentNames)
@@ -278,8 +281,9 @@ func TestPendingCheckpointHoldsReplacement(t *testing.T) {
 	updateTestDGD(t, r, child, dgd)
 
 	t.Log("Hold the existing PodCliqueSet until the replacement checkpoint is confirmed")
-	result, err := r.Reconcile(ctx, key)
-	require.NoError(t, err)
+	result := reconcileAndReload(t, r, child)
+	require.Equal(t, new(int32(2)), child.Status.Components["lpx"].AvailableReplicas)
+	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
 	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
 	processDownloads(t, r.downloads)
 	require.Equal(t, []string{checkpointTestOtherKey}, registry.checkpointCalls)

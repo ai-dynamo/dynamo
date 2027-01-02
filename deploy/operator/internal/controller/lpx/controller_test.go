@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -285,16 +286,7 @@ func TestIndependentLPXRoleScalingAndReadiness(t *testing.T) {
 	pcs, _, err := r.renderPodCliqueSet(t.Context(), child, dgd, workloads, nil)
 	require.NoError(t, err)
 	objects := materializeLPXTestPCS(t, child, pcs, map[string]int32{workloads[0].ScalingGroup(): 2, workloads[1].ScalingGroup(): 2})
-	for _, object := range objects {
-		switch live := object.(type) {
-		case *grovev1alpha1.PodCliqueScalingGroup:
-			live.Status.Replicas, live.Status.UpdatedReplicas = 2, 2
-			live.Status.AvailableReplicas, live.Status.ScheduledReplicas = 2, 2
-		case *grovev1alpha1.PodClique:
-			live.Status.Replicas, live.Status.UpdatedReplicas = live.Spec.Replicas, live.Spec.Replicas
-			live.Status.ReadyReplicas, live.Status.ScheduledReplicas = live.Spec.Replicas, live.Spec.Replicas
-		}
-	}
+	markLPXTestObjectsReady(objects)
 	createLPXTestObjects(t, t.Context(), r.Client, objects...)
 	key := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)}
 	for range 3 {
@@ -609,16 +601,7 @@ func TestLPXExternalCyborgCapacityValidation(t *testing.T) {
 	pcs, _, err := r.renderPodCliqueSet(t.Context(), child, dgd, workloads, nil)
 	require.NoError(t, err)
 	objects := materializeLPXTestPCS(t, child, pcs, map[string]int32{workloads[0].ScalingGroup(): 2})
-	for _, object := range objects {
-		switch live := object.(type) {
-		case *grovev1alpha1.PodCliqueScalingGroup:
-			live.Status.Replicas, live.Status.UpdatedReplicas = 2, 2
-			live.Status.AvailableReplicas, live.Status.ScheduledReplicas = 2, 2
-		case *grovev1alpha1.PodClique:
-			live.Status.Replicas, live.Status.UpdatedReplicas = live.Spec.Replicas, live.Spec.Replicas
-			live.Status.ReadyReplicas, live.Status.ScheduledReplicas = live.Spec.Replicas, live.Spec.Replicas
-		}
-	}
+	markLPXTestObjectsReady(objects)
 
 	t.Log("Leave the second backbone's worker clique missing while scheduler requests become bound")
 	worker := getResource[*grovev1alpha1.PodClique](t, objects, lpxTestWorkloadByName(t, workloads, "lpx").ConductorCliqueName(1))
@@ -1055,6 +1038,50 @@ func TestLPXDeadlineWaitsForScalingGroup(t *testing.T) {
 	require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: child.Namespace, Name: desired.workload.ScalingGroup()}, pcsg))
 	require.Zero(t, pcsg.Spec.Replicas)
 	requirePipelineRequestNotFound(t, ctx, r.Client, expired.Namespace, expired.Name)
+}
+
+func TestLPXInterruptedScaleIn(t *testing.T) {
+	ctx := t.Context()
+	child, dgd, registry := newLPXTestDGD(t, lpx.PipelineSingle)
+	dgd.Spec.Components[0].Replicas = new(int32(4))
+	dgd.Spec.Components[0].LPX.Scheduling = &v1beta1.SchedulingSpec{AttemptDeadlineSeconds: new(int64(30))}
+	r, selected := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
+	objects := lpxMaterializedObjects(t, r, child, dgd, selected)
+	pcs := findLPXTestPodCliqueSet(t, objects)
+	group := getResource[*grovev1alpha1.PodCliqueScalingGroup](t, objects, selected.workload.ScalingGroup())
+	createLPXTestObjects(t, ctx, r.Client, objects...)
+	publishSelectedLPXForTest(t, ctx, r, child, selected)
+	for _, seed := range selected.requests {
+		request := getTestPipelineRequest(t, ctx, r, child.Namespace, seed.Name)
+		request.Status = newTestPipelineRequest(child, pcs, request.Name, time.Now(), lpxv1alpha1.RequestPhaseBound).Status
+		require.NoError(t, r.Update(ctx, request))
+	}
+	r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/cold"}}
+	dgd.Spec.Components[0].Replicas = new(int32(2))
+	updateTestDGD(t, r, child, dgd)
+	reconcileAndReload(t, r, child)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(group), group))
+	require.EqualValues(t, 2, group.Spec.Replicas)
+	tail := getTestPipelineRequest(t, ctx, r, child.Namespace, selected.requests[3].Name)
+	tail.Status = newTestPipelineRequest(child, pcs, tail.Name, time.Now(), lpxv1alpha1.RequestPhaseUnsupported).Status
+	require.NoError(t, r.Update(ctx, tail))
+	dgd.Spec.Components[0].Replicas = new(int32(4))
+	updateTestDGD(t, r, child, dgd)
+	reconcileAndReload(t, r, child)
+	require.Contains(t, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Message, "cannot support")
+	interior := getTestPipelineRequest(t, ctx, r, child.Namespace, selected.requests[1].Name)
+	interior.Status = newTestPipelineRequest(child, pcs, interior.Name, time.Now().Add(-time.Minute), lpxv1alpha1.RequestPhasePending).Status
+	require.NoError(t, r.Update(ctx, interior))
+	reconcileAndReload(t, r, child)
+	require.True(t, isSchedulingFailedConditionCurrent(child))
+	tail.Status = newTestPipelineRequest(child, pcs, tail.Name, time.Now(), lpxv1alpha1.RequestPhaseBound).Status
+	require.NoError(t, r.Update(ctx, tail))
+	reconcileAndReload(t, r, child)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(group), group))
+	require.EqualValues(t, 2, group.Spec.Replicas)
+	requests, err := r.getPipelineRequests(ctx, pcs)
+	require.NoError(t, err)
+	require.Len(t, requests, 4)
 }
 
 func TestPipelineRequestDeadlineHoleWaitsForSchedulingChange(t *testing.T) {
@@ -3198,6 +3225,80 @@ func updateTestDGD(t *testing.T, r *graphReconciler, child *v1alpha1.LPXGraphDep
 	require.NoError(t, r.Update(t.Context(), child))
 }
 
+func markLPXTestObjectsReady(objects []client.Object) {
+	for _, object := range objects {
+		switch live := object.(type) {
+		case *grovev1alpha1.PodCliqueScalingGroup:
+			live.Status.Replicas, live.Status.UpdatedReplicas = live.Spec.Replicas, live.Spec.Replicas
+			live.Status.AvailableReplicas, live.Status.ScheduledReplicas = live.Spec.Replicas, live.Spec.Replicas
+		case *grovev1alpha1.PodClique:
+			live.Status.Replicas, live.Status.UpdatedReplicas = live.Spec.Replicas, live.Spec.Replicas
+			live.Status.ReadyReplicas, live.Status.ScheduledReplicas = live.Spec.Replicas, live.Spec.Replicas
+		}
+	}
+}
+
+func TestLPXPartialManifestReadiness(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	writeLPXTestBuild(t, root, "old", []int{7, 8}, lpx.PipelineSingle)
+	writeLPXTestBuild(t, root, "new", []int{9, 10}, lpx.PipelineSingle)
+	dgd := loadTestDGD(t, lpx.PipelineSingle, filepath.Join(root, "old"))
+	dgd.Spec.Components[0].Replicas = new(int32(2))
+	other := dgd.Spec.Components[0].DeepCopy()
+	other.ComponentName = "second"
+	dgd.Spec.Components = append(dgd.Spec.Components, *other)
+	child := newLPXTestDeployment(t, dgd)
+	registry := newModelDownloadRegistry(t)
+	r := newLPXTestReconciler(t, registry, child, dgd)
+	workloads, err := r.resolveWorkloads(ctx, child, dgd)
+	require.NoError(t, err)
+	pcs, _, err := r.renderPodCliqueSet(ctx, child, dgd, workloads, nil)
+	require.NoError(t, err)
+	objects := materializeLPXTestPCS(t, child, pcs, map[string]int32{workloads[0].ScalingGroup(): 2, workloads[1].ScalingGroup(): 2})
+	markLPXTestObjectsReady(objects)
+	createLPXTestObjects(t, ctx, r.Client, objects...)
+	for range 2 {
+		reconcileAndReload(t, r, child)
+	}
+	requests, err := r.getPipelineRequests(ctx, pcs)
+	require.NoError(t, err)
+	require.Len(t, requests, 4)
+	for _, request := range requests {
+		request.Status = newTestPipelineRequest(child, pcs, request.Name, time.Now(), lpxv1alpha1.RequestPhaseUnsupported).Status
+		require.NoError(t, r.Update(ctx, request))
+	}
+	for _, name := range []string{"lpx", "second"} {
+		edited := dgd.DeepCopy()
+		edited.GetComponentByName(name).LPX.BuildID = modelDownloadTestBuildID
+		updateTestDGD(t, r, child, edited)
+		reconcileAndReload(t, r, child)
+		require.Equal(t, v1alpha1.LPXReadyReasonFailed, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
+		require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Components[name].Conditions, v1alpha1.LPXReadyCondition).Reason)
+		for i := range edited.Spec.Components {
+			component := &edited.Spec.Components[i]
+			if component.ComponentName != name {
+				component.LPX.BuildID = filepath.Join(root, "new")
+			}
+		}
+		updateTestDGD(t, r, child, edited)
+		reconcileAndReload(t, r, child)
+		require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
+		require.Len(t, child.Status.Components, 2)
+		for _, component := range child.Status.Components {
+			require.Equal(t, new(int32(2)), component.AvailableReplicas)
+		}
+	}
+	t.Log("A former serving component must wait to join the shared group as a draft")
+	previous := child.Status.Components["second"].ComponentReplicaStatus
+	dgd.GetComponentByName("second").Roles[0].PodTemplate.Spec.InitContainers = nil
+	dgd.GetComponentByName("second").LPX.BuildID = modelDownloadTestBuildID
+	updateTestDGD(t, r, child, dgd)
+	reconcileAndReload(t, r, child)
+	require.Equal(t, previous, child.Status.Components["second"].ComponentReplicaStatus)
+	require.Equal(t, metav1.ConditionUnknown, meta.FindStatusCondition(child.Status.Components["second"].Conditions, v1alpha1.LPXReadyCondition).Status)
+}
+
 func TestLPXServingRoleChangesDuringDownload(t *testing.T) {
 	ctx := t.Context()
 	child, dgd, registry := newLPXSpecDecodeTestDGD(t)
@@ -3206,13 +3307,7 @@ func TestLPXServingRoleChangesDuringDownload(t *testing.T) {
 	objects := lpxMaterializedObjects(t, r, child, dgd, selected)
 	pcs := findLPXTestPodCliqueSet(t, objects)
 	group := getResource[*grovev1alpha1.PodCliqueScalingGroup](t, objects, selected.workload.ScalingGroup())
-	group.Status.Replicas, group.Status.UpdatedReplicas, group.Status.AvailableReplicas, group.Status.ScheduledReplicas = 1, 1, 1, 1
-	for _, object := range objects {
-		if clique, ok := object.(*grovev1alpha1.PodClique); ok {
-			clique.Status.Replicas, clique.Status.UpdatedReplicas = clique.Spec.Replicas, clique.Spec.Replicas
-			clique.Status.ReadyReplicas, clique.Status.ScheduledReplicas = clique.Spec.Replicas, clique.Spec.Replicas
-		}
-	}
+	markLPXTestObjectsReady(objects)
 	createLPXTestObjects(t, ctx, r.Client, objects...)
 	publishSelectedLPXForTest(t, ctx, r, child, selected)
 	for _, seed := range selected.requests {
@@ -3268,16 +3363,7 @@ func TestSpecDecodeStatusCountsCompleteDraftInstances(t *testing.T) {
 	deployment, dgd, registry := newLPXSpecDecodeTestDGD(t)
 	prepare, selected := newPreparedLPXTestReconciler(t, registry, t.Context(), deployment, dgd)
 	objects := lpxMaterializedObjects(t, prepare, deployment, dgd, selected)
-	for _, object := range objects {
-		switch live := object.(type) {
-		case *grovev1alpha1.PodCliqueScalingGroup:
-			live.Status.Replicas, live.Status.UpdatedReplicas = 1, 1
-			live.Status.AvailableReplicas, live.Status.ScheduledReplicas = 1, 1
-		case *grovev1alpha1.PodClique:
-			live.Status.Replicas, live.Status.UpdatedReplicas = live.Spec.Replicas, live.Spec.Replicas
-			live.Status.ReadyReplicas, live.Status.ScheduledReplicas = live.Spec.Replicas, live.Spec.Replicas
-		}
-	}
+	markLPXTestObjectsReady(objects)
 	pcs := findLPXTestPodCliqueSet(t, objects)
 	dgd.Status.Components = map[string]v1beta1.ComponentReplicaStatus{
 		"draft": {RuntimeNamespace: "previous"}, "lpx": {RuntimeNamespace: "previous"},
@@ -4240,16 +4326,7 @@ func TestIndependentLPXWorkloadsScaleAndReportReadiness(t *testing.T) {
 	firstWorkload, secondWorkload := lpxTestWorkloadByName(t, workloads, "lpx"), lpxTestWorkloadByName(t, workloads, "second-engine")
 	replicas := map[string]int32{firstWorkload.ScalingGroup(): 2, secondWorkload.ScalingGroup(): 3}
 	objects := materializeLPXTestPCS(t, child, pcs, replicas)
-	for _, object := range objects {
-		switch live := object.(type) {
-		case *grovev1alpha1.PodCliqueScalingGroup:
-			live.Status.Replicas, live.Status.UpdatedReplicas = live.Spec.Replicas, live.Spec.Replicas
-			live.Status.AvailableReplicas, live.Status.ScheduledReplicas = live.Spec.Replicas, live.Spec.Replicas
-		case *grovev1alpha1.PodClique:
-			live.Status.Replicas, live.Status.UpdatedReplicas = live.Spec.Replicas, live.Spec.Replicas
-			live.Status.ReadyReplicas, live.Status.ScheduledReplicas = live.Spec.Replicas, live.Spec.Replicas
-		}
-	}
+	markLPXTestObjectsReady(objects)
 	createLPXTestObjects(t, t.Context(), r.Client, objects...)
 
 	t.Log("Record request publication order across both workloads")

@@ -820,6 +820,10 @@ func (r *graphReconciler) reconcileReadiness(
 		}
 		maps.Copy(applicable, groupRequests)
 		observed := dynamo.EvaluateLPXGroveReadiness(ctx, dgd, name, members, pcs, pcsg, pclqs, live)
+		if observed.Ready && (groupRequests == nil || len(intent[pcsg.Name].missing) > 0) {
+			observed.Ready = false
+			observed.Message = "Waiting for matching LPX requests for " + name
+		}
 		if len(members) != len(groups[name]) {
 			observed.Ready = false
 			observed.Message = "Waiting for all LPX components to join the scaling group for " + name
