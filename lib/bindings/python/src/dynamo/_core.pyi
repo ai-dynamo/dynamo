@@ -1424,6 +1424,7 @@ class KvEventPublisher:
         recurrent_groups: Optional[List[int]] = None,
         mm_request_cache_scope: bool = False,
         hash_lookahead_tokens: Optional[int] = None,
+        partial_tails: bool = False,
     ) -> None:
         """
         Create a `KvEventPublisher` object.
@@ -1464,6 +1465,9 @@ class KvEventPublisher:
                 registered block hashes cover. KV events whose lookahead differs are
                 dropped with a warning, because the router cannot match them. When
                 None, nothing is checked.
+            partial_tails: Publish ZMQ stores smaller than kv_block_size (vLLM
+                --prefix-match-unit) as sub-block tails instead of dropping them.
+                Set only when the routers index tails (--kv-index-partial-tails).
         """
 
     def publish_stored(
@@ -2162,6 +2166,7 @@ class KvRouterConfig:
         use_remote_indexer: bool = False,
         serve_indexer: bool = False,
         enable_session_prefix_index: bool = False,
+        kv_index_partial_tails: bool = False,
         shared_cache_multiplier: Optional[float] = None,
         shared_cache_type: str = "none",
         router_predicted_ttl_secs: Optional[float] = None,
@@ -2243,6 +2248,7 @@ class KvRouterConfig:
                 Lineage is fed from two sources: routing-lookup matches, and stored-block KV events that carry a session ID. Stored blocks without a session ID do not update lineage.
                 The index neither holds nor restores KV cache, so a match is a routing hint rather than a guarantee that the blocks are still resident.
                 The index retains at most 16,384 least-recently-used sessions and opportunistically reclaims unreferenced logical leaves.
+            kv_index_partial_tails: Index sub-block tail KV events (vLLM `--prefix-match-unit` below the block size) from the router's ZMQ listeners and credit matched tail tokens in the cache-hit estimate (default: False).
             shared_cache_multiplier: Deprecated; set this in the default policy parameters. Omitted values use the policy default (0.5 when shared cache is enabled).
             shared_cache_type: External shared KV cache type, "none" or "hicache" (default: "none").
             conditional_disagg_enabled: Enable conditional-disagg bypass from prefill to decode (default: False).

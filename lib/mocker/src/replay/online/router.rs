@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
@@ -103,6 +103,7 @@ impl ReplayIndexer {
                     ..MatchDetails::default()
                 },
                 lower_tier: Default::default(),
+                ..Default::default()
             });
         }
         self.find_tiered_matches(sequence).await
@@ -124,7 +125,11 @@ impl ReplayIndexer {
             &device,
             LowerTierQueryOptions::default(),
         );
-        Ok(TieredMatchDetails { device, lower_tier })
+        Ok(TieredMatchDetails {
+            device,
+            lower_tier,
+            ..Default::default()
+        })
     }
 
     async fn flush(&self) -> usize {
@@ -401,6 +406,7 @@ impl KvReplayRouter {
         let response = self
             .scheduler
             .schedule_request(ScheduleRequest {
+                partial_tail_request: None,
                 mode: ScheduleMode::Tracked {
                     request_id: uuid.to_string(),
                 },

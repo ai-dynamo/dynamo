@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
@@ -2380,6 +2380,178 @@ fn all_blocks_cleared_resets_partial_tail_filter_history() {
             .preprocess_with_reason(undersized, worker)
             .is_ok()
     );
+}
+
+fn with_parent(mut raw: RawKvEvent, parent: u64) -> RawKvEvent {
+    if let RawKvEvent::BlockStored {
+        parent_block_hash, ..
+    } = &mut raw
+    {
+        *parent_block_hash = Some(BlockHashValue::Unsigned(parent));
+    }
+    raw
+}
+
+fn tail_normalizer() -> ZmqEventNormalizer {
+    ZmqEventNormalizer::new(4).with_partial_tails(true)
+}
+
+/// The stored blocks and tail unit of a normalized store.
+fn stored_tail(placement: &PlacementEvent) -> (Option<u32>, Vec<(u64, u64)>) {
+    let KvCacheEventData::Stored(store) = &placement.event.data else {
+        panic!("expected Stored, got {:?}", placement.event.data);
+    };
+    (
+        placement.placement.partial_tail_unit.map(|unit| unit.get()),
+        store
+            .blocks
+            .iter()
+            .map(|block| (block.block_hash.0, block.tokens_hash.0))
+            .collect(),
+    )
+}
+
+/// With partial tails on, a tail after a full block is accepted, hashed at its
+/// unit and tagged; with them off the same stream is filtered as before.
+#[test]
+fn partial_tail_is_indexed_with_the_option_and_filtered_without() {
+    let worker = WorkerWithDpRank::new(7, 0);
+    let full = || gpu_block_stored(&[1], &[10, 11, 12, 13], 4);
+    let tail = || with_parent(gpu_block_stored(&[2, 3], &[14, 15, 16, 17][..4], 2), 1);
+
+    let mut off = ZmqEventNormalizer::new(4);
+    let full_off = off.normalize(full(), 1, worker).unwrap();
+    assert_eq!(
+        off.preprocess_with_reason(tail(), worker).err(),
+        Some(ZmqEventFilterReason::PartialBlock)
+    );
+
+    let mut on = tail_normalizer();
+    let full_on = on.normalize(full(), 1, worker).unwrap();
+    assert_eq!(
+        to_vec_named(&full_on).unwrap(),
+        to_vec_named(&full_off).unwrap()
+    );
+    let placement = on.normalize(tail(), 2, worker).unwrap();
+    let KvCacheEventData::Stored(store) = &placement.event.data else {
+        panic!("expected Stored");
+    };
+    assert_eq!(store.parent_hash, Some(ExternalSequenceBlockHash(1)));
+    let expected = compute_block_hash_for_seq(&[14, 15, 16, 17], 2, BlockHashOptions::default());
+    assert_eq!(
+        stored_tail(&placement),
+        (Some(2), vec![(2, expected[0].0), (3, expected[1].0)])
+    );
+    let event = placement.into_router_event().unwrap();
+    assert_eq!(event.partial_tail_unit.map(|unit| unit.get()), Some(2));
+    assert!(!event.targets_primary().unwrap());
+}
+
+/// A prompt shorter than one block publishes a tail with no parent: the root.
+#[test]
+fn root_partial_tail_is_accepted() {
+    let mut normalizer = tail_normalizer();
+    let worker = WorkerWithDpRank::new(7, 0);
+    let placement = normalizer
+        .normalize(gpu_block_stored(&[5], &[20, 21], 2), 1, worker)
+        .unwrap();
+    let KvCacheEventData::Stored(store) = &placement.event.data else {
+        panic!("expected Stored");
+    };
+    assert_eq!(store.parent_hash, None);
+    assert_eq!(stored_tail(&placement).0, Some(2));
+}
+
+/// A unit that does not divide the block size, a store without tokens, and a
+/// second unit size from the same rank are not tails: they keep today's
+/// filter or warning.
+#[test]
+fn malformed_partial_tails_keep_the_full_block_handling() {
+    let worker = WorkerWithDpRank::new(7, 0);
+
+    let mut normalizer = tail_normalizer();
+    let odd_unit = gpu_block_stored(&[2], &[14, 15, 16], 3);
+    let raw = normalizer.preprocess_with_reason(odd_unit, worker).unwrap();
+    let warning_count = Arc::new(AtomicU32::new(0));
+    let placement = convert_event(raw, 1, 4, worker, &warning_count, None, None).unwrap();
+    assert_eq!(stored_tail(&placement), (None, vec![]));
+    assert_eq!(warning_count.load(Ordering::Relaxed), 1);
+
+    let mut normalizer = tail_normalizer();
+    normalizer
+        .normalize(gpu_block_stored(&[1], &[10, 11, 12, 13], 4), 1, worker)
+        .unwrap();
+    let no_tokens = with_parent(gpu_block_stored(&[2], &[], 2), 1);
+    assert_eq!(
+        normalizer.preprocess_with_reason(no_tokens, worker).err(),
+        Some(ZmqEventFilterReason::PartialBlock)
+    );
+    let short_tokens = with_parent(gpu_block_stored(&[2, 3], &[14, 15, 16], 2), 1);
+    assert_eq!(
+        normalizer
+            .preprocess_with_reason(short_tokens, worker)
+            .err(),
+        Some(ZmqEventFilterReason::PartialBlock)
+    );
+
+    let mut normalizer = tail_normalizer();
+    assert!(
+        normalizer
+            .normalize(gpu_block_stored(&[5], &[20, 21], 2), 1, worker)
+            .is_some()
+    );
+    assert_eq!(
+        normalizer
+            .preprocess_with_reason(gpu_block_stored(&[6], &[22], 1), worker)
+            .err(),
+        Some(ZmqEventFilterReason::PartialBlock)
+    );
+    // Another rank learns its own unit.
+    let other = WorkerWithDpRank::new(7, 1);
+    let placement = normalizer
+        .normalize(gpu_block_stored(&[6], &[22], 1), 2, other)
+        .unwrap();
+    assert_eq!(stored_tail(&placement).0, Some(1));
+}
+
+/// A tail that arrives first must not stand in for a full block: the rank's
+/// block size is still unproven, so a later undersized store that is not a
+/// tail reaches conversion and warns, as without the option.
+#[test]
+fn a_first_partial_tail_does_not_prove_the_block_size() {
+    let mut normalizer = tail_normalizer();
+    let worker = WorkerWithDpRank::new(7, 0);
+    assert!(
+        normalizer
+            .normalize(gpu_block_stored(&[5], &[20, 21], 2), 1, worker)
+            .is_some()
+    );
+
+    let odd_unit = gpu_block_stored(&[2], &[14, 15, 16], 3);
+    assert!(normalizer.preprocess_with_reason(odd_unit, worker).is_ok());
+    let full = normalizer
+        .normalize(gpu_block_stored(&[1], &[10, 11, 12, 13], 4), 2, worker)
+        .unwrap();
+    assert_eq!(stored_tail(&full).0, None);
+    assert_eq!(stored_tail(&full).1.len(), 1);
+}
+
+/// A clear forgets the learned unit: a restarted engine may use another.
+#[test]
+fn all_blocks_cleared_resets_the_partial_tail_unit() {
+    let mut normalizer = tail_normalizer();
+    let worker = WorkerWithDpRank::new(7, 0);
+    assert!(
+        normalizer
+            .normalize(gpu_block_stored(&[5], &[20, 21], 2), 1, worker)
+            .is_some()
+    );
+    let cleared = RawKvEvent::AllBlocksCleared { ownership: None };
+    assert!(normalizer.normalize(cleared, 2, worker).is_some());
+    let placement = normalizer
+        .normalize(gpu_block_stored(&[6], &[22], 1), 3, worker)
+        .unwrap();
+    assert_eq!(stored_tail(&placement).0, Some(1));
 }
 
 // ---- locality decode + storage-tier gating (this PR) ----

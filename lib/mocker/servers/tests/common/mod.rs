@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! End-to-end assertions for native KV events through sidecar.
@@ -92,6 +92,7 @@ pub async fn check_kv_events(engine: &impl LLMEngine, block_size: u32, evict: bo
             idempotent_stores: false,
             recurrent_groups: None,
             hash_lookahead_tokens: None,
+            partial_tails: false,
             recovery: None,
         }),
         false,

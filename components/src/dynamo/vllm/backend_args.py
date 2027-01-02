@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Dynamo vLLM wrapper configuration ArgGroup."""
@@ -349,6 +349,20 @@ class DynamoVllmArgGroup(ArgGroup):
             ),
         )
 
+        add_negatable_bool_argument(
+            g,
+            flag_name="--kv-events-partial-tails",
+            env_var="DYN_KV_EVENTS_PARTIAL_TAILS",
+            default=False,
+            env_value_type=parse_bool,
+            help=(
+                "Publish KV stores smaller than the KV event block size "
+                "(--prefix-match-unit) as sub-block tails instead of dropping "
+                "them. Set it only when the routers run with "
+                "--kv-index-partial-tails."
+            ),
+        )
+
         # ModelExpress P2P
         add_argument(
             g,
@@ -679,6 +693,8 @@ class DynamoVllmConfig(ConfigBase):
     headless: bool = False
 
     freeze_gc_after_init: bool = False
+
+    kv_events_partial_tails: bool = False
 
     # ModelExpress P2P
     model_express_url: Optional[str] = None

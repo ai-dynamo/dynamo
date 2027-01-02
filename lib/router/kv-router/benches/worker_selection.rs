@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Worker-selection scaling benchmark for built-in and custom policies.
@@ -254,6 +254,7 @@ fn fixture_with_preferred_taints(
     }
 
     let request = SchedulingRequest {
+        partial_tail_request: None,
         mode: ScheduleMode::QueryOnly { request_id: None },
         token_seq: None,
         isl_tokens: 2_048,
@@ -277,6 +278,7 @@ fn fixture_with_preferred_taints(
         policy_class: None,
         session_context: None,
         overlap: OverlapSignals {
+            partial_tail_tokens: Default::default(),
             tier_overlap_blocks: Default::default(),
             effective_overlap_blocks,
             effective_cached_tokens,

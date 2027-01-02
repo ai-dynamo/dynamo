@@ -1,7 +1,8 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import argparse
+import json
 import warnings
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from dynamo.common.configuration.groups.kv_router_args import (
 )
 from dynamo.common.configuration.groups.router_args import build_router_config
 from dynamo.frontend.frontend_args import FrontendArgGroup, FrontendConfig
+from dynamo.llm import KvRouterConfig
 
 pytestmark = [pytest.mark.pre_merge, pytest.mark.unit, pytest.mark.gpu_0]
 
@@ -231,12 +233,49 @@ def test_session_prefix_index_environment_flows_to_binding_kwargs(
     assert overridden["enable_session_prefix_index"] is False
 
 
+def test_partial_tail_indexing_is_opt_in_and_reaches_the_router_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DYN_KV_INDEX_PARTIAL_TAILS", raising=False)
+    monkeypatch.delenv("DYN_ROUTER_USE_KV_EVENTS", raising=False)
+    monkeypatch.delenv("DYN_USE_REMOTE_INDEXER", raising=False)
+    parser = argparse.ArgumentParser()
+    KvRouterArgGroup().add_arguments(parser)
+
+    default_kwargs = KvRouterConfigBase.from_cli_args(
+        parser.parse_args([])
+    ).kv_router_kwargs()
+    assert default_kwargs["kv_index_partial_tails"] is False
+
+    enabled_kwargs = KvRouterConfigBase.from_cli_args(
+        parser.parse_args(["--kv-index-partial-tails"])
+    ).kv_router_kwargs()
+    assert enabled_kwargs["kv_index_partial_tails"] is True
+
+    monkeypatch.setenv("DYN_KV_INDEX_PARTIAL_TAILS", "true")
+    env_parser = argparse.ArgumentParser()
+    KvRouterArgGroup().add_arguments(env_parser)
+    env_kwargs = KvRouterConfigBase.from_cli_args(
+        env_parser.parse_args([])
+    ).kv_router_kwargs()
+    assert env_kwargs["kv_index_partial_tails"] is True
+
+    # The binding takes the kwarg and keeps it in the Rust config; an off flag
+    # is left off the wire for older readers.
+    assert json.loads(KvRouterConfig(**enabled_kwargs).to_json())[
+        "kv_index_partial_tails"
+    ]
+    assert "kv_index_partial_tails" not in json.loads(
+        KvRouterConfig(**default_kwargs).to_json()
+    )
+
+
 def test_load_aware_cli_applies_no_cache_load_balancing_preset() -> None:
     parser = argparse.ArgumentParser()
     KvRouterArgGroup().add_arguments(parser)
 
     with pytest.warns(FutureWarning, match="deprecated"):
-        args = parser.parse_args(["--load-aware"])
+        args = parser.parse_args(["--load-aware", "--kv-index-partial-tails"])
 
     assert args.load_aware is True
     config = KvRouterConfigBase.from_cli_args(args)
@@ -249,6 +288,7 @@ def test_load_aware_cli_applies_no_cache_load_balancing_preset() -> None:
     assert kwargs["router_track_prefill_tokens"] is True
     assert kwargs["use_remote_indexer"] is False
     assert kwargs["serve_indexer"] is False
+    assert kwargs["kv_index_partial_tails"] is False
     assert kwargs["shared_cache_multiplier"] == 0.0
     assert kwargs["shared_cache_type"] == "none"
     assert "load_aware" not in kwargs

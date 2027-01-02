@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
@@ -95,6 +95,7 @@ where
             .and_then(|cfg| cfg.track_prefill_tokens)
             .unwrap_or(self.track_prefill_tokens_default);
         let ScheduleRequest {
+            partial_tail_request,
             mode,
             token_seq,
             block_hashes,
@@ -115,6 +116,7 @@ where
             shared_cache_hits,
         } = request;
         let request = SchedulingRequest {
+            partial_tail_request,
             mode,
             token_seq,
             isl_tokens,
@@ -2025,6 +2027,7 @@ mod tests {
         let response = scheduler
             .schedule_request(ScheduleRequest {
                 overlap: OverlapSignals {
+                    partial_tail_tokens: Default::default(),
                     tier_overlap_blocks: TierOverlapBlocks {
                         host_pinned: FxHashMap::from_iter([(worker, 2)]),
                         disk: FxHashMap::from_iter([(worker, 1)]),

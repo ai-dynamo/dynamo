@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! One selection, end to end: the wire adapters, `run_selection`, the
@@ -43,6 +43,7 @@
 //!   `dropped_book_selection_during_routing_record_frees_booking_and_claim`).
 
 use super::hint::{BookingHint, booking_hint};
+use dynamo_kv_hashing::routing::BlockHashOptions;
 use dynamo_kv_indexer::max_reusable_blocks;
 use dynamo_session_affinity::{SessionAffinityMode, validate_dispatch_target};
 
@@ -444,7 +445,28 @@ impl SelectionCore {
         let booked_sequence_hashes =
             matches!(admission, SelectionAdmission::Book { .. }).then(|| sequence_hashes.clone());
         let returned_routing_hashes = return_routing_hashes.then(|| block_hashes.clone());
+        let partial_tail_request = if allow_cache_credit && entry.indexer.indexes_partial_tails() {
+            prompt
+                .routing_tokens_and_mm_infos()
+                .and_then(|(tokens, infos)| {
+                    infos
+                        .is_none_or(|infos| infos.iter().all(Option::is_none))
+                        .then(|| {
+                            Arc::new(crate::PartialTailRequest {
+                                tokens: tokens.into(),
+                                lora_name: prompt.lora_name.map(str::to_owned),
+                                cache_namespace: prompt.cache_namespace.map(str::to_owned),
+                                lookahead_tokens: prompt
+                                    .lookahead_tokens
+                                    .unwrap_or(entry.lookahead_tokens),
+                            })
+                        })
+                })
+        } else {
+            None
+        };
         let schedule_request = ScheduleRequest {
+            partial_tail_request,
             mode,
             token_seq: track_active_blocks.then_some(sequence_hashes),
             // Queued overlap refresh must not restore credit for an uncached request.
@@ -854,7 +876,28 @@ impl SelectionCore {
         // Recorded before `?` so a shared-cache failure is still accounted
         // when the index lookup fails.
         *lookup = Some(timings);
-        let tiered = tiered?;
+        let mut tiered = tiered?;
+        // A multimodal prompt gets no tail credit: its block metadata is per
+        // full block, so its unit hashes cannot be reproduced.
+        if allow_cache_credit
+            && entry.indexer.indexes_partial_tails()
+            && let Some((tokens, block_mm_infos)) = prompt.routing_tokens_and_mm_infos()
+            && block_mm_infos.is_none_or(|infos| infos.iter().all(Option::is_none))
+        {
+            entry.indexer.credit_partial_tails(
+                &mut tiered,
+                tokens,
+                entry.block_size,
+                BlockHashOptions {
+                    block_mm_infos: None,
+                    lora_name: prompt.lora_name,
+                    cache_namespace: prompt.cache_namespace,
+                    lookahead_tokens: Some(
+                        prompt.lookahead_tokens.unwrap_or(entry.lookahead_tokens),
+                    ),
+                },
+            );
+        }
         let overlap = OverlapAnalysis::new(
             &CacheHitWeights::from(&self.config.selection),
             entry.block_size,

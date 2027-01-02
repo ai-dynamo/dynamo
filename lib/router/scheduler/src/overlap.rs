@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashSet;
@@ -26,6 +26,9 @@ pub struct OverlapSignals {
     pub tier_overlap_blocks: TierOverlapBlocks,
     pub effective_overlap_blocks: FxHashMap<WorkerWithDpRank, f64>,
     pub effective_cached_tokens: FxHashMap<WorkerWithDpRank, usize>,
+    /// Unweighted sub-block tail tokens per rank, at its longest tier. Empty
+    /// unless the router indexes tails.
+    pub partial_tail_tokens: FxHashMap<WorkerWithDpRank, usize>,
 }
 
 impl OverlapSignals {
@@ -144,6 +147,7 @@ impl<'a> OverlapAnalysis<'a> {
             tier_overlap_blocks: tier_overlap_blocks_from_tiered_matches(self.tiered),
             effective_overlap_blocks: estimates.effective_overlap_blocks,
             effective_cached_tokens: estimates.cached_tokens,
+            partial_tail_tokens: partial_tail_tokens_by_rank(self.tiered),
         }
     }
 
@@ -224,6 +228,23 @@ pub fn cache_hit_estimates_from_tiered_matches(
         }
     }
 
+    // A sub-block tail adds a fraction of a block at its tier's weight, once per
+    // rank at its best tier. Block counts stay whole: only this estimate sees it.
+    if !tiered_matches.partial_tail_tokens.is_empty() && block_size > 0 {
+        let mut tail_blocks: FxHashMap<WorkerWithDpRank, f64> = FxHashMap::default();
+        for (&(worker, tier), &tokens) in &tiered_matches.partial_tail_tokens {
+            let credit =
+                tokens as f64 * cache_hit_weight_for_tier(weights, tier) / block_size as f64;
+            let best = tail_blocks.entry(worker).or_insert(0.0);
+            *best = best.max(credit);
+        }
+        for (worker, credit) in tail_blocks {
+            if credit > 0.0 {
+                *effective_overlap_blocks.entry(worker).or_insert(0.0) += credit;
+            }
+        }
+    }
+
     let cached_tokens = effective_overlap_blocks
         .iter()
         .map(|(worker, overlap)| {
@@ -238,6 +259,17 @@ pub fn cache_hit_estimates_from_tiered_matches(
         effective_overlap_blocks,
         cached_tokens,
     }
+}
+
+fn partial_tail_tokens_by_rank(
+    tiered_matches: &TieredMatchDetails,
+) -> FxHashMap<WorkerWithDpRank, usize> {
+    let mut by_rank = FxHashMap::default();
+    for (&(worker, _), &tokens) in &tiered_matches.partial_tail_tokens {
+        let longest = by_rank.entry(worker).or_insert(0);
+        *longest = tokens.max(*longest);
+    }
+    by_rank
 }
 
 pub fn tier_overlap_blocks_from_tiered_matches(
@@ -406,6 +438,7 @@ mod tests {
                 (StorageTier::Disk, disk),
                 (StorageTier::External, external),
             ]),
+            ..Default::default()
         };
         let weights = CacheHitWeights {
             host: 0.5,
@@ -440,6 +473,7 @@ mod tests {
                 ..Default::default()
             },
             lower_tier: HashMap::from([(StorageTier::HostPinned, host), (StorageTier::Disk, disk)]),
+            ..Default::default()
         };
 
         let estimates =
@@ -449,6 +483,53 @@ mod tests {
         assert_eq!(estimates.cached_tokens[&worker_1], 52);
         assert_eq!(estimates.effective_overlap_blocks[&worker_2], 0.75);
         assert_eq!(estimates.cached_tokens[&worker_2], 12);
+    }
+
+    /// A tail adds its tokens as a fraction of a block at its tier's weight,
+    /// once per rank at its best tier, and leaves block counts whole.
+    #[test]
+    fn partial_tail_tokens_add_a_weighted_fraction_of_a_block() {
+        let device_tail = WorkerWithDpRank::new(1, 0);
+        let host_tail = WorkerWithDpRank::new(2, 0);
+        let mut device = OverlapScores::new();
+        device.scores.insert(device_tail, 2);
+        device.scores.insert(host_tail, 2);
+        let mut tiered = TieredMatchDetails {
+            device: MatchDetails {
+                overlap_scores: device,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let weights = CacheHitWeights {
+            host: 0.5,
+            disk: 0.25,
+        };
+        let without = cache_hit_estimates_from_tiered_matches(&weights, 16, &tiered);
+
+        tiered
+            .partial_tail_tokens
+            .insert((device_tail, StorageTier::Device), 8);
+        tiered
+            .partial_tail_tokens
+            .insert((device_tail, StorageTier::HostPinned), 12);
+        tiered
+            .partial_tail_tokens
+            .insert((host_tail, StorageTier::HostPinned), 8);
+        let with = cache_hit_estimates_from_tiered_matches(&weights, 16, &tiered);
+
+        assert_eq!(without.effective_overlap_blocks[&device_tail], 2.0);
+        assert_eq!(with.effective_overlap_blocks[&device_tail], 2.5);
+        assert_eq!(with.cached_tokens[&device_tail], 40);
+        assert_eq!(with.effective_overlap_blocks[&host_tail], 2.25);
+        assert_eq!(with.cached_tokens[&host_tail], 36);
+        assert_eq!(
+            tier_overlap_blocks_from_tiered_matches(&tiered).device[&device_tail],
+            2
+        );
+        let signals = OverlapAnalysis::new(&weights, 16, &tiered).signals();
+        assert_eq!(signals.partial_tail_tokens[&device_tail], 12);
+        assert_eq!(signals.partial_tail_tokens[&host_tail], 8);
     }
 
     #[test]
@@ -470,6 +551,7 @@ mod tests {
                 (StorageTier::HostPinned, host),
                 (StorageTier::External, external),
             ]),
+            ..Default::default()
         };
         // A gap at block 7: neither worker can load blocks 8-9.
         let shared = SharedCacheHits::from_ranges(vec![0..7, 8..10]);

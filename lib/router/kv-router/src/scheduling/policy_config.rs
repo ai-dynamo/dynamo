@@ -125,6 +125,7 @@ impl RouterSettings {
             use_remote_indexer,
             serve_indexer,
             enable_session_prefix_index,
+            kv_index_partial_tails,
             shared_cache_type,
             router_predicted_ttl_secs,
         );

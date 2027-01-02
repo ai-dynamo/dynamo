@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Node-local telemetry without model registration or inference ingress.
@@ -178,6 +178,7 @@ pub(crate) async fn relay(
                     idempotent_stores,
                     recurrent_groups: None,
                     hash_lookahead_tokens: None,
+                    partial_tails: false,
                     recovery: None,
                 }),
                 leader_config.enable_local_indexer,

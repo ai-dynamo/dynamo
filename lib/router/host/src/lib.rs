@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! # Dynamo Router Host
@@ -2094,19 +2094,26 @@ impl KvRouter {
         lora_name: Option<&str>,
         cache_namespace: Option<&str>,
     ) -> Result<WorkerCacheHitEstimate, KvRouterError> {
-        let block_hashes = compute_block_hash_for_seq(
-            tokens,
-            self.block_size,
-            BlockHashOptions {
-                block_mm_infos,
-                lora_name,
-                cache_namespace,
-                lookahead_tokens: Some(self.lookahead_tokens),
-            },
-        );
-        let tiered_matches = self
+        let hash_options = BlockHashOptions {
+            block_mm_infos,
+            lora_name,
+            cache_namespace,
+            lookahead_tokens: Some(self.lookahead_tokens),
+        };
+        let block_hashes = compute_block_hash_for_seq(tokens, self.block_size, hash_options);
+        let mut tiered_matches = self
             .find_matches_by_tier_for_prompt(block_hashes, tokens.len())
             .await?;
+        if self.indexer.indexes_partial_tails()
+            && block_mm_infos.is_none_or(|infos| infos.iter().all(Option::is_none))
+        {
+            self.indexer.credit_partial_tails(
+                &mut tiered_matches,
+                tokens,
+                self.block_size,
+                hash_options,
+            );
+        }
         let cache_hit_estimates = self.cache_hit_estimates_from_tiered_matches(&tiered_matches);
         Ok(self.cache_hit_for_worker(&cache_hit_estimates, worker))
     }
@@ -2142,9 +2149,19 @@ impl KvRouter {
         let track_prefill_tokens = self
             .kv_router_config
             .track_prefill_tokens(router_config_override);
-        let tiered_matches = self
+        let mut tiered_matches = self
             .find_matches_by_tier_for_prompt(block_hashes, tokens.len())
             .await?;
+        if self.indexer.indexes_partial_tails()
+            && block_mm_infos.is_none_or(|infos| infos.iter().all(Option::is_none))
+        {
+            self.indexer.credit_partial_tails(
+                &mut tiered_matches,
+                tokens,
+                self.block_size,
+                hash_options,
+            );
+        }
         let cache_hit_estimates = self.cache_hit_estimates_from_tiered_matches(&tiered_matches);
 
         Ok(self.selection.scheduler().get_potential_loads(
@@ -4001,6 +4018,129 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cache_estimates_and_potential_loads_include_partial_tails() {
+        use dynamo_kv_events::event::{
+            KvCacheEvent, KvCacheEventData, KvCacheStoreData, KvCacheStoredBlockData,
+        };
+        use dynamo_kv_hashing::ExternalSequenceBlockHash;
+        use dynamo_kv_indexer::{IndexerPolicy, KvIndexerMetrics, create_indexer_with_policy};
+        let mut router = make_router(
+            "partial-tail-loads",
+            HashMap::from([(0, ModelRuntimeConfig::default())]),
+            8,
+            SelectionPolicySource::Registry,
+            None,
+            None,
+            "decode",
+            KvRouterConfig {
+                skip_initial_worker_wait: true,
+                use_kv_events: false,
+                router_track_active_blocks: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        router.indexer = create_indexer_with_policy(
+            8,
+            1,
+            Arc::new(KvIndexerMetrics::new_unregistered()),
+            &IndexerPolicy {
+                partial_tails: true,
+                ..IndexerPolicy::event_driven()
+            },
+        );
+        let tokens = [20, 21, 22, 23, 24];
+        let options = BlockHashOptions {
+            lora_name: Some("adapter"),
+            cache_namespace: Some("tenant"),
+            lookahead_tokens: Some(0),
+            ..Default::default()
+        };
+        let hashes = compute_block_hash_for_seq(&tokens[..4], 2, options);
+        let event = RouterEvent::new(
+            0,
+            KvCacheEvent {
+                event_id: 1,
+                dp_rank: 0,
+                data: KvCacheEventData::Stored(KvCacheStoreData {
+                    parent_hash: None,
+                    start_position: None,
+                    blocks: hashes
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, tokens_hash)| KvCacheStoredBlockData {
+                            block_hash: ExternalSequenceBlockHash(31 + i as u64),
+                            tokens_hash,
+                            mm_extra_info: None,
+                        })
+                        .collect(),
+                }),
+            },
+        )
+        .with_partial_tail_unit(std::num::NonZeroU32::new(2).unwrap());
+        router.indexer.apply_event_routed(event).await.unwrap();
+        router.indexer.dump_events().await.unwrap();
+        let worker = WorkerWithDpRank::new(0, 0);
+        for (lora, namespace, expected) in [
+            (Some("adapter"), Some("tenant"), 0.5),
+            (None, Some("tenant"), 0.0),
+            (Some("adapter"), Some("other"), 0.0),
+        ] {
+            let estimate = router
+                .get_cache_hit_estimate(&tokens, None, worker, lora, namespace)
+                .await
+                .unwrap();
+            assert!((estimate.effective_overlap_blocks - expected).abs() < 1e-9);
+            let overrides = RouterConfigOverride {
+                track_prefill_tokens: Some(true),
+                ..Default::default()
+            };
+            let loads = router
+                .get_potential_loads(&tokens, Some(&overrides), None, lora, namespace)
+                .await
+                .unwrap();
+            assert_eq!(loads.len(), 1);
+            assert_eq!(
+                loads[0].potential_prefill_tokens,
+                if expected > 0.0 { 1 } else { 5 }
+            );
+        }
+        let infos = [Some(BlockExtraInfo {
+            mm_objects: vec![dynamo_kv_hashing::multimodal::BlockMmObjectInfo {
+                mm_hash: 42,
+                offsets: vec![(0, 2)],
+            }],
+        })];
+        let estimate = router
+            .get_cache_hit_estimate(
+                &tokens,
+                Some(&infos),
+                worker,
+                Some("adapter"),
+                Some("tenant"),
+            )
+            .await
+            .unwrap();
+        assert!(estimate.effective_overlap_blocks.abs() < 1e-9);
+        let overrides = RouterConfigOverride {
+            track_prefill_tokens: Some(true),
+            ..Default::default()
+        };
+        let loads = router
+            .get_potential_loads(
+                &tokens,
+                Some(&overrides),
+                Some(&infos),
+                Some("adapter"),
+                Some("tenant"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(loads[0].potential_prefill_tokens, 5);
     }
 
     #[tokio::test]

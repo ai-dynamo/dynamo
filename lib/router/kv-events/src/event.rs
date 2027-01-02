@@ -203,6 +203,12 @@ pub struct RouterEvent {
     /// for `state_source`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_cache_group: Option<KvCacheGroupTag>,
+    /// Set on a sub-block tail store: its blocks are this many tokens long,
+    /// below the indexer's block size, and chain below a full block or the
+    /// root. Tagged like `kv_cache_group`, so consumers that do not know the
+    /// field drop the event instead of indexing a tail as a full block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_tail_unit: Option<std::num::NonZeroU32>,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -253,6 +259,7 @@ impl RouterEvent {
             residency_domain: WireResidencyDomain::explicit(residency_domain),
             event,
             kv_cache_group: None,
+            partial_tail_unit: None,
         }
     }
 
@@ -262,6 +269,14 @@ impl RouterEvent {
     /// it as attention residency.
     pub fn with_kv_cache_group(mut self, kv_cache_group: KvCacheGroupTag) -> Self {
         self.kv_cache_group = Some(kv_cache_group);
+        self.residency_domain = std::mem::take(&mut self.residency_domain).tagged();
+        self
+    }
+
+    /// Mark a store as a sub-block tail of `unit`-token blocks. The wire
+    /// residency domain is tagged as for [`Self::with_kv_cache_group`].
+    pub fn with_partial_tail_unit(mut self, unit: std::num::NonZeroU32) -> Self {
+        self.partial_tail_unit = Some(unit);
         self.residency_domain = std::mem::take(&mut self.residency_domain).tagged();
         self
     }
@@ -329,10 +344,11 @@ impl RouterEvent {
     pub fn targets_primary(&self) -> Result<bool, UnsupportedResidencyDomain> {
         if matches!(self.residency_domain, WireResidencyDomain::KnownTagged(_))
             && self.kv_cache_group.is_none()
+            && self.partial_tail_unit.is_none()
         {
             return Err(UnsupportedResidencyDomain);
         }
-        if self.kv_cache_group.is_some() {
+        if self.kv_cache_group.is_some() || self.partial_tail_unit.is_some() {
             // A tagged event never targets the attention indexes. One whose
             // domain does not resolve is unsupported like an untagged one.
             self.resolved_residency_domain()?;
@@ -527,6 +543,32 @@ mod tests {
             let bytes = rmp_serde::to_vec_named(&untagged).unwrap();
             let old: PreTagRouterEvent = rmp_serde::from_slice(&bytes).unwrap();
             assert_eq!(old.residency_domain.as_deref(), Some("worker"));
+        }
+
+        /// A sub-block tail store is tagged like a recurrent checkpoint, so a
+        /// consumer that predates the tail field drops it instead of indexing
+        /// a tail as a full block. An untagged event names no tail field.
+        #[test]
+        fn partial_tail_events_are_unsupported_for_pre_tag_consumers() {
+            let unit = std::num::NonZeroU32::new(2).unwrap();
+            let tail = RouterEvent::new(7, stored(1)).with_partial_tail_unit(unit);
+            let bytes = rmp_serde::to_vec_named(&tail).unwrap();
+
+            let old: PreTagRouterEvent = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(
+                old.residency_domain.as_deref(),
+                Some("worker+kv_cache_group")
+            );
+            let new: RouterEvent = rmp_serde::from_slice(&bytes).unwrap();
+            assert_eq!(new.partial_tail_unit, Some(unit));
+            assert_eq!(new.kv_cache_group, None);
+            assert!(!new.targets_primary().unwrap());
+
+            let untagged = RouterEvent::new(7, stored(1));
+            let wire: serde_json::Value =
+                rmp_serde::from_slice(&rmp_serde::to_vec_named(&untagged).unwrap()).unwrap();
+            assert!(wire.get("partial_tail_unit").is_none());
+            assert_eq!(wire["residency_domain"], "worker");
         }
 
         /// A tag keeps an event off the attention indexes; it does not make

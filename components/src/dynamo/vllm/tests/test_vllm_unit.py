@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for vLLM backend components."""
@@ -958,6 +958,7 @@ def test_kv_event_publisher_receives_video_token_id(monkeypatch):
         ),
         enable_local_indexer=True,
         kv_state_endpoint=None,
+        kv_events_partial_tails=True,
     )
 
     publishers = vllm_main.setup_kv_event_publisher(
@@ -967,6 +968,7 @@ def test_kv_event_publisher_receives_video_token_id(monkeypatch):
     assert publishers is not None and len(publishers) == 1
     assert publisher.call_args.kwargs["image_token_id"] == 100
     assert publisher.call_args.kwargs["video_token_id"] == 200
+    assert publisher.call_args.kwargs["partial_tails"] is True
 
 
 @pytest.mark.parametrize(
@@ -1002,6 +1004,7 @@ def test_kv_event_publisher_receives_hash_lookahead(monkeypatch, vllm_config, ex
         ),
         enable_local_indexer=True,
         kv_state_endpoint=None,
+        kv_events_partial_tails=False,
     )
 
     publishers = vllm_main.setup_kv_event_publisher(
@@ -1170,6 +1173,7 @@ def test_recurrent_layout_is_advertised_only_after_publisher_setup(monkeypatch):
         ),
         enable_local_indexer=True,
         kv_state_endpoint=None,
+        kv_events_partial_tails=False,
     )
     vllm_config = _hybrid_vllm_config()
     runtime_config = SimpleNamespace(set_engine_specific=Mock())

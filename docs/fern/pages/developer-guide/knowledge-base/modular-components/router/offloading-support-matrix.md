@@ -65,6 +65,14 @@ PYTHONHASHSEED=0 python3 -m dynamo.vllm \
 - Shared pools: `LOCAL` or absent locality remains worker-local; `REMOTE` or unknown locality is dropped. Dynamo does not yet build a shared-pool index from these events.
 - Cache-salted requests do not currently reuse `STORAGE`-tier entries for routing because those events omit the extra cache-namespace keys. See [Known Limitations](../backends/kv-cache-offloading.mdx#known-limitations).
 
+### Sub-Block Tails
+
+With `--prefix-match-unit` below the block size, vLLM publishes a prompt's trailing partial block as a sub-block tail event. By default the router drops these events, so a prompt shorter than one block gets no cache credit. Start the frontend with `--kv-index-partial-tails` to index them and credit matched tail tokens, on the GPU and lower tiers.
+
+- The router credits a tail only when the engine publishes each unit hash, chained below the last full block or the root. vLLM's GPU-tier partial entries longer than one unit chain below a unit hash it does not publish, so the router does not credit them.
+- Workers drop tail events unless they are started with `--kv-events-partial-tails` (env `DYN_KV_EVENTS_PARTIAL_TAILS`), on `dynamo.vllm` and on the sidecars. Set it on every worker whose routers run with `--kv-index-partial-tails`. A router without the option, or one that predates it, drops the tail events these workers publish and keeps routing on full blocks.
+- The worker's local indexer keeps tails separately from full blocks and includes them in recovery snapshots, even after recent events leave its replay buffer. Queued requests recompute tail credit from current residency when their overlap scores are refreshed.
+
 See [Native KV Offloading](../backends/kv-cache-offloading.mdx) for the full support matrix (including disaggregated and tensor-parallel status), setup commands, verification, and troubleshooting.
 
 ## SGLang

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Borrow;
@@ -562,12 +562,14 @@ mod tests {
             (30, SimpleWorkerConfig::default()),
         ]);
         let request = SchedulingRequest {
+            partial_tail_request: None,
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
             token_seq: None,
             isl_tokens: 16,
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: Default::default(),
                 effective_cached_tokens: Default::default(),
@@ -864,12 +866,14 @@ mod tests {
             },
         )]);
         let request = SchedulingRequest {
+            partial_tail_request: None,
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
             token_seq: None,
             isl_tokens: 16,
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: Default::default(),
                 effective_cached_tokens: Default::default(),
@@ -936,12 +940,14 @@ mod tests {
             decode_blocks.insert(WorkerWithDpRank::from_worker_id(noisy_worker_id), 400_000);
 
             let request = SchedulingRequest {
+                partial_tail_request: None,
                 mode: ScheduleMode::QueryOnly {
                     request_id: Some("test".into()),
                 },
                 token_seq: None,
                 isl_tokens: 16,
                 overlap: OverlapSignals {
+                    partial_tail_tokens: Default::default(),
                     tier_overlap_blocks: Default::default(),
                     effective_overlap_blocks: Default::default(),
                     effective_cached_tokens: Default::default(),
@@ -1005,12 +1011,14 @@ mod tests {
         decode_blocks.insert(WorkerWithDpRank::from_worker_id(20), 90);
 
         let request = SchedulingRequest {
+            partial_tail_request: None,
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
             token_seq: None,
             isl_tokens: 16,
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: Default::default(),
                 effective_cached_tokens: Default::default(),
@@ -1070,12 +1078,14 @@ mod tests {
         decode_blocks.insert(WorkerWithDpRank::from_worker_id(20), 100);
 
         let request = SchedulingRequest {
+            partial_tail_request: None,
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
             token_seq: None,
             isl_tokens: 16,
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: Default::default(),
                 effective_cached_tokens: Default::default(),
@@ -1141,12 +1151,14 @@ mod tests {
 
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let request = SchedulingRequest {
+            partial_tail_request: None,
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
             token_seq: None,
             isl_tokens: isl,
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks,
                 effective_overlap_blocks: Default::default(),
                 effective_cached_tokens,
@@ -1423,12 +1435,14 @@ mod tests {
 
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let request = SchedulingRequest {
+            partial_tail_request: None,
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
             token_seq: None,
             isl_tokens: isl,
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks,
                 effective_cached_tokens: Default::default(),

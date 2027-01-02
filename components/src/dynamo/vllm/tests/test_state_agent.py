@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
@@ -37,6 +37,7 @@ def _config(mapping: dict[str, str], host: str = "worker-a.example"):
         component="backend",
         endpoint="generate",
         kv_state_endpoint=None,
+        kv_events_partial_tails=False,
         engine_args=SimpleNamespace(
             kv_transfer_config=SimpleNamespace(
                 kv_connector_extra_config={
@@ -256,6 +257,7 @@ async def test_attachment_owner_preserves_global_rank_and_resolved_endpoint(
         }
     )
     config.disaggregation_mode = state_agent.DisaggregationMode.PREFILL
+    config.kv_events_partial_tails = True
     config.engine_args.kv_transfer_config.kv_connector_extra_config[
         "secondary_tiers"
     ] = [
@@ -291,6 +293,7 @@ async def test_attachment_owner_preserves_global_rank_and_resolved_endpoint(
     assert [item["raw_topic"] for item in captured["descriptors"]] == [topic] * 4
     assert [item["image_token_id"] for item in captured["descriptors"]] == [99] * 4
     assert [item["video_token_id"] for item in captured["descriptors"]] == [100] * 4
+    assert [item["partial_tails"] for item in captured["descriptors"]] == [True] * 4
     # No kvcr tier: the descriptor keeps the durable default.
     assert not any(item["process_local_inventory"] for item in captured["descriptors"])
     assert [item["router_hint_source"] for item in captured["descriptors"]] == [

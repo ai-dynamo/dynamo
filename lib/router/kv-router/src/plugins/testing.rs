@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! A harness for unit-testing a worker-selection policy.
@@ -273,6 +273,7 @@ impl SelectionCase {
     pub fn new(isl_tokens: usize, block_size: u32) -> Self {
         Self {
             request: SchedulingRequest {
+                partial_tail_request: None,
                 mode: ScheduleMode::QueryOnly { request_id: None },
                 token_seq: None,
                 isl_tokens,

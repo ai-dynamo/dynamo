@@ -418,6 +418,7 @@ impl<'a> LookupPipeline<'a> {
                 return Ok(TieredMatchDetails {
                     device,
                     lower_tier: Default::default(),
+                    partial_tail_tokens: Default::default(),
                 });
             }
             let mut evaluator = Self::evaluator(residency, max_blocks);
@@ -482,6 +483,7 @@ impl<'a> LookupPipeline<'a> {
         Ok(TieredMatchDetails {
             device,
             lower_tier: lower,
+            partial_tail_tokens: Default::default(),
         })
     }
 
@@ -2303,6 +2305,7 @@ mod tests {
         let served = TieredMatchDetails {
             device,
             lower_tier: [(StorageTier::HostPinned, host)].into_iter().collect(),
+            partial_tail_tokens: Default::default(),
         };
         let remote_wire = WireTieredMatchDetails::from(&served);
         // The frontend learns which workers are hybrid from the layouts their

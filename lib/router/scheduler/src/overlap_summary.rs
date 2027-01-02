@@ -124,6 +124,7 @@ mod tests {
                 kv_transfer_candidates: None,
             },
             lower_tier: HashMap::from([(StorageTier::HostPinned, host), (StorageTier::Disk, disk)]),
+            ..Default::default()
         };
 
         let summaries = build_mooncake_overlap_summaries(&tiered, 16, [worker_0, worker_1]);

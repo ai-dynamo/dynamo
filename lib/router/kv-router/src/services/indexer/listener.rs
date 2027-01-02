@@ -153,15 +153,19 @@ pub(super) struct ListenerIngestState {
 }
 
 impl ListenerIngestState {
+    /// `partial_tails` is whether the indexer the listener feeds indexes
+    /// sub-block tails; the normalizer accepts them only then.
     pub(super) fn new(
         block_size: u32,
         engine_owned_mm_identity: bool,
         mm_request_cache_scope: bool,
+        partial_tails: bool,
     ) -> Self {
         Self {
             normalizer: ZmqEventNormalizer::new(block_size)
                 .with_engine_owned_mm_identity(engine_owned_mm_identity)
-                .with_mm_request_cache_scope(mm_request_cache_scope),
+                .with_mm_request_cache_scope(mm_request_cache_scope)
+                .with_partial_tails(partial_tails),
             dedup: EventDedupFilter::new(),
         }
     }
@@ -739,7 +743,7 @@ mod tests {
         let mut listener = ListenerLoop::new(
             1,
             0,
-            Arc::new(Mutex::new(ListenerIngestState::new(4, false, false))),
+            Arc::new(Mutex::new(ListenerIngestState::new(4, false, false, false))),
             false,
             indexer.clone(),
             cancel.clone(),
@@ -775,7 +779,7 @@ mod tests {
         let listener = ListenerLoop::new(
             1,
             0,
-            Arc::new(Mutex::new(ListenerIngestState::new(4, false, false))),
+            Arc::new(Mutex::new(ListenerIngestState::new(4, false, false, false))),
             idempotent_stores,
             indexer,
             CancellationToken::new(),

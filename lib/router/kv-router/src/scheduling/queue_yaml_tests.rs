@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Queue-actor tests whose policy profiles come from the router's YAML policy file: the
@@ -155,6 +155,7 @@ fn make_request(
 ) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let req = SchedulingRequest {
+        partial_tail_request: None,
         mode: ScheduleMode::Tracked {
             request_id: request_id.to_string(),
         },

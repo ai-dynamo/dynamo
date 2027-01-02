@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Runtime integration for the mock scheduler: the token engine that serves `dynamo-mocker`'s
@@ -716,6 +716,7 @@ impl MockerExecutionContext {
                                 idempotent_stores: false,
                                 recurrent_groups: None,
                                 hash_lookahead_tokens: None,
+                                partial_tails: false,
                                 recovery: None,
                             });
                             match KvEventPublisher::new_with_local_indexer(

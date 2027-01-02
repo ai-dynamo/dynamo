@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Re-query overlap scores before a queued request dispatches.
@@ -9,7 +9,7 @@
 //! wrong worker on dispatch.
 //!
 //! [`SchedulerQueue`](super::queue::SchedulerQueue) holds an optional refresher. When set,
-//! the queue calls [`OverlapScoresRefresh::refresh_with_limit`] for a request that is about
+//! the queue calls [`OverlapScoresRefresh::refresh_with_partial_tails`] for a request that is about
 //! to dispatch on scores older than the configured threshold, replacing the per-tier and
 //! effective-overlap fields on the request with a fresh read from the indexer. The limit is
 //! the most blocks the request's engine can reuse, and it caps hybrid workers only.
@@ -25,6 +25,8 @@
 //! outlasts [`OVERLAP_REFRESH_TIMEOUT`] ends the same way; see [`OverlapScoresRefresh`].
 
 use std::time::Duration;
+
+use dynamo_kv_hashing::routing::BlockHashOptions;
 
 use async_trait::async_trait;
 
@@ -66,7 +68,18 @@ pub trait OverlapScoresRefresh: Send + Sync {
         retain_kv_transfer_chain: bool,
     ) -> Option<RefreshedOverlap>;
 
-    /// What the queue calls. The default ignores the limit and calls
+    async fn refresh_with_partial_tails(
+        &self,
+        block_hashes: &[LocalBlockHash],
+        retain_kv_transfer_chain: bool,
+        max_reusable_blocks: Option<usize>,
+        _partial_tail_request: Option<&PartialTailRequest>,
+    ) -> Option<RefreshedOverlap> {
+        self.refresh_with_limit(block_hashes, retain_kv_transfer_chain, max_reusable_blocks)
+            .await
+    }
+
+    /// The default ignores the limit and calls
     /// [`Self::refresh`]: an implementation that scores hybrid workers
     /// overrides this method, so that a refresh credits none of them past
     /// `max_reusable_blocks`.
@@ -78,6 +91,15 @@ pub trait OverlapScoresRefresh: Send + Sync {
     ) -> Option<RefreshedOverlap> {
         self.refresh(block_hashes, retain_kv_transfer_chain).await
     }
+}
+
+/// Request data needed to recompute sub-block tail matches after queueing.
+#[derive(Debug)]
+pub struct PartialTailRequest {
+    pub tokens: Box<[u32]>,
+    pub lora_name: Option<String>,
+    pub cache_namespace: Option<String>,
+    pub lookahead_tokens: u32,
 }
 
 pub struct TieredOverlapRefresher<P> {
@@ -113,10 +135,26 @@ impl<P: TieredMatchProvider> OverlapScoresRefresh for TieredOverlapRefresher<P> 
         retain_kv_transfer_chain: bool,
         max_reusable_blocks: Option<usize>,
     ) -> Option<RefreshedOverlap> {
-        if block_hashes.is_empty() {
+        self.refresh_with_partial_tails(
+            block_hashes,
+            retain_kv_transfer_chain,
+            max_reusable_blocks,
+            None,
+        )
+        .await
+    }
+
+    async fn refresh_with_partial_tails(
+        &self,
+        block_hashes: &[LocalBlockHash],
+        retain_kv_transfer_chain: bool,
+        max_reusable_blocks: Option<usize>,
+        partial_tail_request: Option<&PartialTailRequest>,
+    ) -> Option<RefreshedOverlap> {
+        if block_hashes.is_empty() && partial_tail_request.is_none() {
             return None;
         }
-        let tiered = match self
+        let mut tiered = match self
             .provider
             .find_tiered_matches_with_limit(
                 block_hashes,
@@ -133,6 +171,19 @@ impl<P: TieredMatchProvider> OverlapScoresRefresh for TieredOverlapRefresher<P> 
                 return None;
             }
         };
+        if let Some(request) = partial_tail_request {
+            self.provider.credit_partial_tails(
+                &mut tiered,
+                &request.tokens,
+                self.block_size,
+                BlockHashOptions {
+                    block_mm_infos: None,
+                    lora_name: request.lora_name.as_deref(),
+                    cache_namespace: request.cache_namespace.as_deref(),
+                    lookahead_tokens: Some(request.lookahead_tokens),
+                },
+            );
+        }
         let overlap = OverlapAnalysis::new(&self.weights, self.block_size, &tiered).signals();
         let kv_transfer_candidates = retain_kv_transfer_chain
             .then(|| tiered.into_kv_transfer_candidates())
@@ -291,6 +342,7 @@ mod tests {
                     ..Default::default()
                 },
                 lower_tier: HashMap::new(),
+                ..Default::default()
             })
         }
     }

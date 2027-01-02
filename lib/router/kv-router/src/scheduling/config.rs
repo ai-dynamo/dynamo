@@ -391,6 +391,7 @@ struct KvRouterConfigSerde {
     serve_indexer: bool,
     #[serde(default)]
     enable_session_prefix_index: bool,
+    kv_index_partial_tails: bool,
     shared_cache_multiplier: Option<f64>,
     shared_cache_type: SharedCacheType,
     router_predicted_ttl_secs: Option<f64>,
@@ -436,6 +437,7 @@ impl Default for KvRouterConfigSerde {
             use_remote_indexer: config.use_remote_indexer,
             serve_indexer: config.serve_indexer,
             enable_session_prefix_index: config.enable_session_prefix_index,
+            kv_index_partial_tails: config.kv_index_partial_tails,
             shared_cache_multiplier: config.shared_cache_multiplier,
             shared_cache_type: config.shared_cache_type,
             router_predicted_ttl_secs: config.router_predicted_ttl_secs,
@@ -596,6 +598,13 @@ pub struct KvRouterConfig {
     #[serde(default)]
     pub enable_session_prefix_index: bool,
 
+    /// Index sub-block tail KV events (vLLM `--prefix-match-unit` below the
+    /// block size) from the router's own ZMQ listeners, and credit a prompt's
+    /// matched tail tokens in its cache-hit estimate. Omitted from the wire
+    /// when off, so older readers accept the config.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kv_index_partial_tails: bool,
+
     /// Deprecated default-policy parameter. `None` lets the policy choose its default.
     // TODO(v1.7): Remove with the deprecated flag after the v1.6 migration window.
     // Omit absent values so older readers continue to receive numbers, never null.
@@ -681,6 +690,7 @@ impl Default for KvRouterConfig {
             use_remote_indexer: false,
             serve_indexer: false,
             enable_session_prefix_index: false,
+            kv_index_partial_tails: false,
             shared_cache_multiplier: None,
             shared_cache_type: SharedCacheType::default(),
             router_predicted_ttl_secs: None,
@@ -744,6 +754,7 @@ impl TryFrom<KvRouterConfigSerde> for KvRouterConfig {
             use_remote_indexer: compat.use_remote_indexer,
             serve_indexer: compat.serve_indexer,
             enable_session_prefix_index: compat.enable_session_prefix_index,
+            kv_index_partial_tails: compat.kv_index_partial_tails,
             shared_cache_multiplier: compat.shared_cache_multiplier,
             shared_cache_type: compat.shared_cache_type,
             router_predicted_ttl_secs: compat.router_predicted_ttl_secs,
@@ -790,6 +801,11 @@ fn validate_kv_router_config(config: &KvRouterConfig) -> Result<(), String> {
     }
     if config.enable_session_prefix_index && !config.use_kv_events {
         return Err("enable_session_prefix_index requires use_kv_events=true".to_string());
+    }
+    if config.kv_index_partial_tails && (config.use_remote_indexer || !config.use_kv_events) {
+        return Err(
+            "kv_index_partial_tails requires use_kv_events=true and a local indexer".to_string(),
+        );
     }
     if config.router_predicted_ttl_secs.is_some() && !config.use_kv_events {
         return Err("router_predicted_ttl_secs requires use_kv_events=true".to_string());
@@ -1267,6 +1283,7 @@ impl From<&KvRouterConfig> for dynamo_kv_indexer::IndexerConfig {
             approximate_cache_policy: config.router_approximate_cache_policy,
             predicted_ttl_secs: config.router_predicted_ttl_secs,
             ttl_secs: config.router_ttl_secs,
+            index_partial_tails: config.kv_index_partial_tails,
         }
     }
 }
@@ -1355,6 +1372,7 @@ mod tests {
         assert_eq!(config.router_predicted_ttl_secs, None);
         assert!(!config.router_assume_kv_reuse);
         assert!(config.router_track_output_blocks);
+        assert!(config.kv_index_partial_tails);
         assert_eq!(config.router_prefill_policy.as_deref(), Some("default"));
         assert_eq!(config.policy_model_name.as_deref(), Some("model"));
         assert!(
@@ -2205,6 +2223,36 @@ worker_selection:
         );
         let decoded: KvRouterConfig = serde_json::from_value(encoded).unwrap();
         assert!(decoded.enable_session_prefix_index);
+    }
+
+    #[test]
+    fn partial_tails_flag_is_omitted_when_off_and_reaches_the_indexer_config() {
+        let wire = serde_json::to_value(KvRouterConfig::default()).unwrap();
+        assert!(wire.get("kv_index_partial_tails").is_none());
+        assert!(
+            !dynamo_kv_indexer::IndexerConfig::from(&KvRouterConfig::default()).index_partial_tails
+        );
+
+        let enabled = KvRouterConfig {
+            kv_index_partial_tails: true,
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&enabled).unwrap();
+        assert_eq!(wire["kv_index_partial_tails"], true);
+        let decoded: KvRouterConfig = serde_json::from_value(wire).unwrap();
+        assert!(decoded.kv_index_partial_tails);
+        let indexer = dynamo_kv_indexer::IndexerConfig::from(&decoded);
+        assert!(indexer.index_partial_tails);
+        assert!(
+            dynamo_kv_indexer::IndexerPolicy::from_config(&indexer)
+                .unwrap()
+                .partial_tails
+        );
+
+        let without_events: Result<KvRouterConfig, _> = serde_json::from_value(
+            serde_json::json!({"kv_index_partial_tails": true, "use_kv_events": false}),
+        );
+        assert!(without_events.is_err());
     }
 
     #[test]

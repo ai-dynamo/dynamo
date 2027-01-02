@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
@@ -13,15 +13,16 @@ use crate::ThreadPoolIndexer;
 use crate::checkpoint_lanes::LaneBarrier;
 use crate::config::{ApproximateCachePolicyKind, IndexerConfig};
 use crate::prelude::{
-    DpRank, ExternalSequenceBlockHash, KvCacheEventData, LocalBlockHash, OverlapScores,
-    ResidencyProjection, ResidencyRoutingSnapshot, RouterEvent, WorkerId, WorkerWithDpRank,
+    BlockHashOptions, DpRank, ExternalSequenceBlockHash, KvCacheEventData, LocalBlockHash,
+    OverlapScores, ResidencyProjection, ResidencyRoutingSnapshot, RouterEvent, WorkerId,
+    WorkerWithDpRank,
 };
 use crate::pruning::PruneConfig;
 use crate::{
     ApproximateLruIncarnation, ApproximateLruStats, ApproximateRetentionConfig, KvIndexer,
     KvIndexerInterface, KvIndexerMetrics, KvRouterError, LowerTierIndexers, LowerTierQueryOptions,
-    MatchDetails, ResidentBlockCountsHandle, RoutingDecisionHashes, SyncIndexer,
-    TieredMatchDetails, TieredMatchProvider, record_unsupported_residency_event,
+    MatchDetails, PartialTailIndex, ResidentBlockCountsHandle, RoutingDecisionHashes, SyncIndexer,
+    TailDisposition, TieredMatchDetails, TieredMatchProvider, record_unsupported_residency_event,
 };
 
 use super::lookup::{HashInput, merge_side_or_warn};
@@ -88,6 +89,8 @@ pub struct IndexerPolicy {
     /// TTL of the predict-on-route side indexer layered over an event-driven
     /// primary (`router_predicted_ttl_secs`). `None` disables it.
     pub side_ttl: Option<Duration>,
+    /// Index sub-block tail stores (`kv_index_partial_tails`).
+    pub partial_tails: bool,
 }
 
 impl Default for IndexerPolicy {
@@ -101,6 +104,7 @@ impl IndexerPolicy {
         Self {
             primary: PrimaryRetention::EventDriven,
             side_ttl: None,
+            partial_tails: false,
         }
     }
 
@@ -127,6 +131,7 @@ impl IndexerPolicy {
             return Ok(Self {
                 primary: PrimaryRetention::EventDriven,
                 side_ttl: config.predicted_ttl_secs.map(Duration::from_secs_f64),
+                partial_tails: config.index_partial_tails,
             });
         }
         if config.approximate_cache_policy == ApproximateCachePolicyKind::Lru {
@@ -137,6 +142,8 @@ impl IndexerPolicy {
         Ok(Self {
             primary: PrimaryRetention::ApproximateTtl(Duration::from_secs_f64(config.ttl_secs)),
             side_ttl: None,
+            // No engine events, so no tails.
+            partial_tails: false,
         })
     }
 }
@@ -521,6 +528,9 @@ impl Indexer {
     /// use [`Self::apply_event_routed`]. A group-tagged event still goes to
     /// the presence table, never to the attention tree.
     pub async fn apply_event(&self, mut event: RouterEvent) {
+        if self.apply_partial_tail(&event) == TailDisposition::Consumed {
+            return;
+        }
         if changes_checkpoints(&event) {
             let (rest, checkpoints) = self.queue_checkpoint_change(event);
             // Waits as the other two paths do: for a clear, and for the
@@ -548,6 +558,9 @@ impl Indexer {
     /// indexes according to the event's reset scope. Failures are logged and
     /// the first one is returned after every tier was attempted.
     pub async fn apply_event_routed(&self, mut event: RouterEvent) -> Result<(), KvRouterError> {
+        if self.apply_partial_tail(&event) == TailDisposition::Consumed {
+            return Ok(());
+        }
         let targets_primary = match event.targets_primary() {
             Ok(targets_primary) => targets_primary,
             Err(_) => {
@@ -642,6 +655,77 @@ impl Indexer {
             }
         }
         Ok(())
+    }
+
+    fn partial_tails(&self) -> Option<&PartialTailIndex> {
+        match self {
+            Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                lower_tier.partial_tails()
+            }
+            Self::Remote { .. } | Self::None => None,
+        }
+    }
+
+    /// Whether this partition indexes sub-block tails. A listener feeding it
+    /// accepts tail stores only then.
+    pub fn indexes_partial_tails(&self) -> bool {
+        self.partial_tails().is_some()
+    }
+
+    /// Apply the part of `event` that concerns tails, before any other
+    /// index sees it. A tail store that reaches a partition without a tail
+    /// index is dropped.
+    ///
+    /// Applied on the delivering task: a rank's tail stores, removals and
+    /// clears come from its one stream in order, and a tail does not depend
+    /// on the full-block index, since the lookup walks it from a matched block.
+    fn apply_partial_tail(&self, event: &RouterEvent) -> TailDisposition {
+        match self.partial_tails() {
+            Some(tails) => tails.apply_event(event),
+            None if event.partial_tail_unit.is_some() => TailDisposition::Consumed,
+            None => TailDisposition::Continue,
+        }
+    }
+
+    /// Add to `tiered` the sub-block tail tokens each rank holds past its
+    /// full-block match. `tokens` and `options` are the request's, as hashed
+    /// for `tiered`. Does nothing unless this partition indexes tails and
+    /// one is stored.
+    pub fn credit_partial_tails(
+        &self,
+        tiered: &mut TieredMatchDetails,
+        tokens: &[u32],
+        block_size: u32,
+        options: BlockHashOptions<'_>,
+    ) {
+        if let Some(tails) = self.partial_tails() {
+            let checkpoints = match self {
+                Self::Single { lower_tier, .. } | Self::Concurrent { lower_tier, .. } => {
+                    Some(lower_tier.group_residency().read_view())
+                }
+                Self::Remote { .. } | Self::None => None,
+            };
+            tails.credit(tiered, tokens, block_size, options, |worker, tier, hash| {
+                let Some(view) = &checkpoints else {
+                    return false;
+                };
+                let owner = crate::prelude::ResidencyOwner::Worker(worker);
+                if !view.capture_hybrid(owner) {
+                    return true;
+                }
+                let mut held = false;
+                if tier == crate::prelude::StorageTier::Device {
+                    view.device_records().visit(hash, u64::MAX, |workers| {
+                        held = workers.contains(&worker);
+                    });
+                } else {
+                    view.visit_owners(hash, tier, |owners| {
+                        held = owners.contains(&owner);
+                    });
+                }
+                held
+            });
+        }
     }
 
     /// Whether [`Self::declare_recurrent_layout`] has an effect on this
@@ -744,6 +828,9 @@ impl Indexer {
     /// that lists its owner as hybrid completes once the owner is listed. Unlike
     /// [`Self::apply_event_routed`], the first failure stops the fan-out.
     pub async fn try_apply_event(&self, mut event: RouterEvent) -> Result<(), KvRouterError> {
+        if self.apply_partial_tail(&event) == TailDisposition::Consumed {
+            return Ok(());
+        }
         // Checked before the checkpoint lanes take a tagged event, so that
         // one whose domain does not resolve is counted and not dropped there.
         let targets_primary = match event.targets_primary() {
@@ -1017,6 +1104,9 @@ impl Indexer {
         worker_id: WorkerId,
         dp_rank: DpRank,
     ) -> Result<(), KvRouterError> {
+        if let Some(tails) = self.partial_tails() {
+            tails.remove_rank(WorkerWithDpRank::new(worker_id, dp_rank));
+        }
         match self {
             Self::Single {
                 primary,
@@ -1087,6 +1177,9 @@ impl Indexer {
     /// the table lists a hybrid rank. A fleet without one has no layout to
     /// unlist and waits for nothing.
     pub async fn remove_worker(&self, worker_id: WorkerId) {
+        if let Some(tails) = self.partial_tails() {
+            tails.remove_worker(worker_id);
+        }
         let hybrid = self.lists_hybrid_owners();
         if let Some(side) = self.approx() {
             side.remove_worker(worker_id, hybrid).await;
@@ -1148,6 +1241,9 @@ impl Indexer {
     /// [`Self::remove_worker`] keeps: the recurrent layout goes last.
     pub async fn remove_worker_dp_rank(&self, worker_id: WorkerId, dp_rank: u32) {
         let worker = WorkerWithDpRank::new(worker_id, dp_rank);
+        if let Some(tails) = self.partial_tails() {
+            tails.remove_rank(worker);
+        }
         let hybrid = self.lists_hybrid_owners();
         if let Some(side) = self.approx() {
             side.remove_worker_dp_rank(worker, hybrid).await;
@@ -1364,6 +1460,9 @@ impl Indexer {
             // As each index's dump does, this one holds what the lanes had
             // queued when it was asked for.
             lower_tier.checkpoint_lanes().flush().await?;
+            if let Some(tails) = lower_tier.partial_tails() {
+                out.extend(tails.dump_events());
+            }
             out.extend(lower_tier.group_residency().dump_events());
         }
         Ok(out)
@@ -1424,6 +1523,16 @@ impl Indexer {
 
 #[async_trait]
 impl TieredMatchProvider for Indexer {
+    fn credit_partial_tails(
+        &self,
+        tiered: &mut TieredMatchDetails,
+        tokens: &[u32],
+        block_size: u32,
+        options: BlockHashOptions<'_>,
+    ) {
+        Indexer::credit_partial_tails(self, tiered, tokens, block_size, options);
+    }
+
     async fn find_tiered_matches(
         &self,
         sequence: &[LocalBlockHash],
@@ -2227,6 +2336,7 @@ mod tests {
                 IndexerPolicy {
                     primary: PrimaryRetention::ApproximateTtl(Duration::from_secs(60)),
                     side_ttl: None,
+                    partial_tails: false,
                 },
             );
             assert!(indexer.records_routing_decisions());
@@ -2275,6 +2385,7 @@ mod tests {
                 IndexerPolicy {
                     primary: PrimaryRetention::EventDriven,
                     side_ttl: Some(Duration::from_secs(60)),
+                    partial_tails: false,
                 },
             );
             assert!(indexer.records_routing_decisions());
@@ -2997,6 +3108,7 @@ mod tests {
             IndexerPolicy {
                 primary: PrimaryRetention::ApproximateTtl(Duration::from_secs(30)),
                 side_ttl: None,
+                partial_tails: false,
             }
         );
 
@@ -3198,6 +3310,9 @@ pub fn create_indexer_with_policy(
     };
     let primary_records_routing_decisions = retention.is_some();
     let lower_tier = LowerTierIndexers::new(num_threads.max(1), block_size);
+    if policy.partial_tails {
+        lower_tier.enable_partial_tails();
+    }
     if num_threads > 1 {
         Indexer::Concurrent {
             primary: Arc::new(

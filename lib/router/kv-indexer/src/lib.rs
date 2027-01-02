@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! KV events in, prefix knowledge out: the Dynamo router's KV indexer stage.
@@ -100,6 +100,7 @@ mod resident_blocks;
 mod session_prefix_index;
 mod session_updates;
 mod shard_handle;
+mod tail_index;
 #[cfg(any(test, feature = "testing", feature = "bench"))]
 pub mod testing;
 mod thread_pool;
@@ -215,6 +216,7 @@ pub use session_prefix_index::{
     SessionResidencyOwner, SharedCacheBackend,
 };
 pub use session_updates::SessionUpdateSender;
+pub use tail_index::{PartialTailIndex, TailDisposition};
 pub use thread_pool::ThreadPoolIndexer;
 #[cfg(feature = "bench")]
 pub use thread_pool::{

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Shared test utilities. The indexer event builders live in
@@ -250,6 +250,7 @@ pub fn test_schedule_request(
     isl_tokens: usize,
 ) -> crate::ScheduleRequest {
     crate::ScheduleRequest {
+        partial_tail_request: None,
         mode,
         token_seq: None,
         block_hashes: None,

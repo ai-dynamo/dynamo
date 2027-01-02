@@ -492,6 +492,7 @@ impl AsyncEngine<SingleIn<IndexerQueryRequest>, ManyOut<IndexerQueryReply>, anyh
                         .map(|device| TieredMatchDetails {
                             device,
                             lower_tier: HashMap::new(),
+                            ..Default::default()
                         })
                 } else {
                     indexer

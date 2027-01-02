@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
@@ -1033,6 +1033,7 @@ mod tests_startup_helpers {
                 idempotent_stores: false,
                 recurrent_groups,
                 hash_lookahead_tokens: None,
+                partial_tails: false,
                 recovery: None,
             };
         let check = |groups: Option<Vec<u32>>, local_indexer: bool| {
@@ -1553,6 +1554,7 @@ mod tests_startup_helpers {
                 false,
                 None,
                 None,
+                false,
                 None,
             )
         });
@@ -1712,6 +1714,156 @@ mod tests_startup_helpers {
         let _ = listener_handle.await;
     }
 
+    /// A worker that publishes sub-block tails: the listener tags the
+    /// engine's tail store, and a frontend index built with
+    /// `kv_index_partial_tails` credits it after the event-plane round trip.
+    /// An index built without the option drops the tail instead of indexing
+    /// it as a full block.
+    #[tokio::test]
+    async fn test_start_zmq_listener_publishes_tails_a_tail_index_credits() {
+        use dynamo_kv_hashing::routing::{BlockHashOptions, compute_block_hash_for_seq};
+        use dynamo_kv_router::config::KvRouterConfig;
+        use dynamo_runtime::distributed::DistributedConfig;
+        use dynamo_runtime::pipeline::ModeSelectors;
+        use dynamo_runtime::{DistributedRuntime, Runtime};
+
+        const BLOCK: u32 = 8;
+        let (tx, mut rx) = mpsc::unbounded_channel::<PublisherInput>();
+        let (_ipc_dir, endpoint) = unique_ipc_endpoint();
+        let pub_socket = bind_pub_socket(&endpoint).await.unwrap();
+        let token = dynamo_runtime::CancellationToken::new();
+        let listener_handle = tokio::spawn(start_zmq_listener(
+            endpoint.to_string(),
+            String::new(),
+            1,
+            tx,
+            token.clone(),
+            BLOCK,
+            Arc::new(AtomicU64::new(0)),
+            None,
+            None,
+            Some(0),
+            None,
+            false,
+            false,
+            false,
+            None,
+            None,
+            true,
+            None,
+        ));
+
+        // A full block, then a one-unit tail below it, as vLLM publishes with
+        // `--prefix-match-unit 4`.
+        let tokens: Vec<u32> = (0..13).collect();
+        let events = vec![
+            serde_json::json!({"type": "BlockStored", "block_hashes": [100],
+                "parent_block_hash": null, "token_ids": &tokens[..8], "block_size": 8}),
+            serde_json::json!({"type": "BlockStored", "block_hashes": [11],
+                "parent_block_hash": 100, "token_ids": &tokens[8..12], "block_size": 4}),
+        ];
+        let payload = rmps::to_vec_named(&(0.0, events, Some(0_i32))).unwrap();
+        let frames = vec![Vec::new(), 5_u64.to_be_bytes().to_vec(), payload];
+
+        let mut published = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut publish_interval = tokio::time::interval(Duration::from_millis(50));
+            while published.len() < 2 {
+                tokio::select! {
+                    input = rx.recv() => {
+                        published.extend(input.expect("listener channel closed").into_events());
+                    }
+                    _ = publish_interval.tick(), if published.is_empty() => {
+                        send_multipart(&pub_socket, frames.clone()).await.unwrap();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the listener's events");
+        token.cancel();
+        let _ = listener_handle.await;
+
+        // What the frontend's subscriber decodes from the event plane.
+        let router_events: Vec<RouterEvent> = published
+            .into_iter()
+            .map(|event| {
+                let event = event.into_router_event_for_worker(1);
+                rmps::from_slice(&rmps::to_vec_named(&event).unwrap()).unwrap()
+            })
+            .collect();
+        let [full, tail] = router_events.as_slice() else {
+            panic!("expected the full block and the tail");
+        };
+        assert_eq!(full.partial_tail_unit, None);
+        assert_eq!(tail.partial_tail_unit, std::num::NonZeroU32::new(4));
+        let KvCacheEventData::Stored(tail_store) = &tail.event.data else {
+            panic!("expected a tail store");
+        };
+        let tail_hash = tail_store.blocks[0].tokens_hash;
+
+        let runtime = Runtime::from_current().unwrap();
+        let drt = DistributedRuntime::new(runtime, DistributedConfig::process_local())
+            .await
+            .unwrap();
+        let worker = WorkerWithDpRank::new(1, 0);
+        for kv_index_partial_tails in [false, true] {
+            let component = drt
+                .namespace(format!("test-ns-worker-tails-{kv_index_partial_tails}"))
+                .unwrap()
+                .component("router")
+                .unwrap();
+            let config = KvRouterConfig {
+                use_kv_events: true,
+                kv_index_partial_tails,
+                ..Default::default()
+            };
+            let no_selectors: ModeSelectors = Arc::new(|_| None);
+            let indexer = dynamo_state_sync::indexer::build(
+                &component,
+                &config,
+                BLOCK,
+                None,
+                CancellationToken::new(),
+                None,
+                no_selectors,
+            )
+            .await
+            .unwrap();
+            for event in &router_events {
+                indexer.try_apply_event(event.clone()).await.unwrap();
+            }
+            indexer.flush_residency_events().await.unwrap();
+
+            // Had the tail gone in as a full block, this would match two.
+            let full_then_tail = vec![
+                compute_block_hash_for_seq(&tokens[..8], BLOCK, BlockHashOptions::default())[0],
+                tail_hash,
+            ];
+            let scores = indexer.find_matches(full_then_tail).await.unwrap().scores;
+            assert_eq!(scores.get(&worker), Some(&1), "on={kv_index_partial_tails}");
+
+            let mut tiered = indexer
+                .find_tiered_matches(compute_block_hash_for_seq(
+                    &tokens,
+                    BLOCK,
+                    BlockHashOptions::default(),
+                ))
+                .await
+                .unwrap();
+            indexer.credit_partial_tails(&mut tiered, &tokens, BLOCK, BlockHashOptions::default());
+            let credited = tiered
+                .partial_tail_tokens
+                .get(&(worker, StorageTier::Device))
+                .copied();
+            assert_eq!(
+                credited,
+                kv_index_partial_tails.then_some(4),
+                "on={kv_index_partial_tails}"
+            );
+        }
+    }
+
     /// A source that declares its recurrent groups: the listener joins the
     /// engine's per-group stores into one tagged checkpoint store, and the
     /// group stores that complete nothing take no event id.
@@ -1759,6 +1911,7 @@ mod tests_startup_helpers {
             false,
             Some(vec![0, 1, 2]),
             None,
+            false,
             None,
         ));
 
@@ -1868,6 +2021,7 @@ mod tests_startup_helpers {
                 false,
                 None,
                 None,
+                false,
                 None,
             )
         });
@@ -1975,6 +2129,7 @@ mod tests_startup_helpers {
                 false,
                 None,
                 None,
+                false,
                 None,
             )
         });
@@ -2075,6 +2230,7 @@ mod tests_startup_helpers {
                 false,
                 None,
                 None,
+                false,
                 None,
             )
         });

@@ -792,6 +792,7 @@ fn overlap_scores_response_includes_raw_tier_fields() {
             kv_transfer_candidates: None,
         },
         lower_tier: Default::default(),
+        partial_tail_tokens: Default::default(),
     };
     tiered.lower_tier.insert(StorageTier::HostPinned, host);
 

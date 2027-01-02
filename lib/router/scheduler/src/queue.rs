@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! The scheduler queue: [`SchedulerQueue`] is the handle callers hold, and its actor admits
@@ -2198,6 +2198,7 @@ mod tests {
     ) -> (SchedulingRequest, SchedulingResponseReceiver) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let req = SchedulingRequest {
+            partial_tail_request: None,
             mode: ScheduleMode::Tracked {
                 request_id: request_id.to_string(),
             },
@@ -6828,6 +6829,7 @@ mod tests {
                     routing_snapshot: None,
                 }),
                 overlap: OverlapSignals {
+                    partial_tail_tokens: Default::default(),
                     tier_overlap_blocks: Default::default(),
                     effective_overlap_blocks: FxHashMap::from_iter([
                         (WorkerWithDpRank::new(0, 0), 1.0),
@@ -6928,6 +6930,7 @@ mod tests {
                     routing_snapshot: None,
                 }),
                 overlap: OverlapSignals {
+                    partial_tail_tokens: Default::default(),
                     tier_overlap_blocks: Default::default(),
                     effective_overlap_blocks: FxHashMap::from_iter([(worker, 5.0)]),
                     effective_cached_tokens: FxHashMap::from_iter([(worker, 80)]),
@@ -6998,6 +7001,7 @@ mod tests {
         let worker = WorkerWithDpRank::new(0, 0);
         let refresher = Arc::new(BlockingRefresher::new(RefreshedOverlap {
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: FxHashMap::from_iter([(worker, 3.0)]),
                 effective_cached_tokens: FxHashMap::from_iter([(worker, 48)]),
@@ -7128,6 +7132,7 @@ mod tests {
             panics_on: 2,
             response: RefreshedOverlap {
                 overlap: OverlapSignals {
+                    partial_tail_tokens: Default::default(),
                     tier_overlap_blocks: Default::default(),
                     effective_overlap_blocks: FxHashMap::from_iter([(worker, 3.0)]),
                     effective_cached_tokens: FxHashMap::from_iter([(worker, 48)]),
@@ -7178,6 +7183,7 @@ mod tests {
         let worker = WorkerWithDpRank::new(0, 0);
         let refresher = Arc::new(BlockingRefresher::new(RefreshedOverlap {
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: FxHashMap::from_iter([(worker, 7.0)]),
                 effective_cached_tokens: FxHashMap::from_iter([(worker, 56)]),
@@ -7921,6 +7927,7 @@ mod tests {
         let worker = WorkerWithDpRank::new(0, 0);
         let refreshed = RefreshedOverlap {
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: FxHashMap::from_iter([(worker, 3.0)]),
                 effective_cached_tokens: FxHashMap::from_iter([(worker, 48)]),
@@ -8063,6 +8070,7 @@ mod tests {
         let worker = WorkerWithDpRank::new(0, 0);
         let refreshed = RefreshedOverlap {
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: FxHashMap::from_iter([(worker, 3.0)]),
                 effective_cached_tokens: FxHashMap::from_iter([(worker, 48)]),
@@ -8157,6 +8165,7 @@ mod tests {
         let worker = WorkerWithDpRank::new(0, 0);
         let refreshed = RefreshedOverlap {
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: FxHashMap::from_iter([(worker, 3.0)]),
                 effective_cached_tokens: FxHashMap::from_iter([(worker, 48)]),
@@ -8389,7 +8398,7 @@ mod tests {
     /// A refresh carries the engine's reusable-block limit for the request's prompt, so a
     /// hybrid worker's refreshed score is capped as its first one was.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn a_refresh_carries_the_request_s_reusable_block_limit() {
+    async fn a_refresh_carries_the_request_s_limit_and_tail_context() {
         struct LimitRecorder(std::sync::Mutex<Vec<Option<usize>>>);
 
         #[async_trait]
@@ -8403,12 +8412,18 @@ mod tests {
                 Some(RefreshedOverlap::default())
             }
 
-            async fn refresh_with_limit(
+            async fn refresh_with_partial_tails(
                 &self,
                 _block_hashes: &[LocalBlockHash],
                 _retain_kv_transfer_chain: bool,
                 max_reusable_blocks: Option<usize>,
+                partial_tail_request: Option<&crate::PartialTailRequest>,
             ) -> Option<RefreshedOverlap> {
+                let request = partial_tail_request.expect("tail context reached the refresher");
+                assert_eq!(&*request.tokens, &[10, 11, 12]);
+                assert_eq!(request.lora_name.as_deref(), Some("adapter"));
+                assert_eq!(request.cache_namespace.as_deref(), Some("namespace"));
+                assert_eq!(request.lookahead_tokens, 2);
                 self.0.lock().unwrap().push(max_reusable_blocks);
                 Some(RefreshedOverlap::default())
             }
@@ -8423,7 +8438,13 @@ mod tests {
             Arc::clone(&actor.capacity_updates),
             actor.block_size,
         ));
-        let (waiting, mut waiting_rx) = make_request("waiting", 64);
+        let (mut waiting, mut waiting_rx) = make_request("waiting", 64);
+        waiting.partial_tail_request = Some(Arc::new(crate::PartialTailRequest {
+            tokens: vec![10, 11, 12].into_boxed_slice(),
+            lora_name: Some("adapter".to_string()),
+            cache_namespace: Some("namespace".to_string()),
+            lookahead_tokens: 2,
+        }));
         enqueue_refreshable(&queue, &mut actor, waiting);
         tokio::time::advance(Duration::from_millis(1)).await;
 

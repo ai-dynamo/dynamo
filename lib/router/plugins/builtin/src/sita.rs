@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Size-interval task assignment (SITA) worker selection, with optional score shaping.
@@ -924,6 +924,7 @@ mod tests {
 
     fn base_request(isl_tokens: usize) -> SchedulingRequest {
         SchedulingRequest {
+            partial_tail_request: None,
             mode: ScheduleMode::QueryOnly { request_id: None },
             token_seq: None,
             isl_tokens,

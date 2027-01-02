@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::replay::default_selector::{DefaultWorkerSelector, DefaultWorkerSelectorControl};
@@ -405,6 +405,7 @@ impl SyncReplayIndexer {
                     .tree
                     .find_match_details_with_options(sequence, false, retain),
                 lower_tier: Default::default(),
+                ..Default::default()
             };
         };
         let device = self
@@ -417,7 +418,11 @@ impl SyncReplayIndexer {
                 retain_kv_transfer_chain: retain,
             },
         );
-        TieredMatchDetails { device, lower_tier }
+        TieredMatchDetails {
+            device,
+            lower_tier,
+            ..Default::default()
+        }
     }
 
     /// Applies a batch in order, so later placements observe the whole batch.
@@ -562,6 +567,7 @@ impl PendingRequest {
         worker_loads: FxHashMap<WorkerWithDpRank, WorkerLoadProjection>,
     ) -> SchedulingRequest {
         SchedulingRequest {
+            partial_tail_request: None,
             mode: ScheduleMode::Tracked {
                 request_id: self.request_id(),
             },

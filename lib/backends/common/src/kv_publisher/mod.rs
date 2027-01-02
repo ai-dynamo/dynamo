@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
@@ -103,6 +103,11 @@ pub enum KvEventSourceConfig {
         /// cover. Stores whose lookahead differs are dropped with a warning,
         /// because the router cannot match them. `None` checks nothing.
         hash_lookahead_tokens: Option<u32>,
+        /// Publish stores smaller than the block size as sub-block tails
+        /// (vLLM `--prefix-match-unit`) instead of dropping them. Opt in only
+        /// when the routers index tails (`--kv-index-partial-tails`); one
+        /// that does not drops the tagged stores.
+        partial_tails: bool,
         /// Opt-in replay recovery that gates readiness on verified continuity.
         /// Cannot be combined with `liveness`.
         recovery: Option<ZmqRecoveryConfig>,
@@ -171,6 +176,7 @@ impl KvEventSource {
                 idempotent_stores,
                 recurrent_groups,
                 hash_lookahead_tokens,
+                partial_tails,
                 recovery,
             } => {
                 anyhow::ensure!(
@@ -199,6 +205,7 @@ impl KvEventSource {
                             idempotent_stores,
                             recurrent_groups,
                             hash_lookahead_tokens,
+                            partial_tails,
                             recovery,
                         ));
                 let listener_abort_handle = listener_handle.abort_handle();

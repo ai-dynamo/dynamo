@@ -1,9 +1,9 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use async_trait::async_trait;
@@ -269,6 +269,7 @@ pub struct LocalKvIndexer {
     /// Lazily-created exact lower-tier indexes partitioned by storage tier.
     lower_tier_indexers: LowerTierRegistry,
     group_residency: Arc<KvCacheGroupResidency>,
+    partial_tails: Arc<OnceLock<super::PartialTailIndex>>,
     /// Recent-event buffer, cached recovery snapshot, and single-flight dump state.
     /// Never held across `.await`.
     recovery: Arc<parking_lot::Mutex<RecoveryState>>,
@@ -307,6 +308,7 @@ impl LocalKvIndexer {
             lower_tier_indexers: Arc::new(Mutex::new(HashMap::new())),
             // Only dumps read a worker's own checkpoints.
             group_residency: Arc::new(KvCacheGroupResidency::for_dumps()),
+            partial_tails: Arc::new(OnceLock::new()),
             recovery: Arc::new(parking_lot::Mutex::new(RecoveryState::new(max_buffer_size))),
             #[cfg(test)]
             dump_build_count: AtomicUsize::new(0),
@@ -562,6 +564,7 @@ impl LocalKvIndexer {
         let indexer = self.indexer.clone();
         let lower_tier_indexers = self.lower_tier_indexers.clone();
         let group_residency = self.group_residency.clone();
+        let partial_tails = self.partial_tails.clone();
         #[cfg(test)]
         let build_delay = *self.dump_build_delay.lock().unwrap();
         #[cfg(test)]
@@ -574,7 +577,13 @@ impl LocalKvIndexer {
                 tokio::time::sleep(delay).await;
             }
 
-            let dump = Self::dump_all_tiers(&indexer, &lower_tier_indexers, &group_residency).await;
+            let dump = Self::dump_all_tiers(
+                &indexer,
+                &lower_tier_indexers,
+                &group_residency,
+                &partial_tails,
+            )
+            .await;
             build.finish(dump)
         });
         build_task.await.unwrap_or_else(|error| {
@@ -590,6 +599,7 @@ impl LocalKvIndexer {
         indexer: &KvIndexer,
         lower_tier_indexers: &LowerTierRegistry,
         group_residency: &KvCacheGroupResidency,
+        partial_tails: &OnceLock<super::PartialTailIndex>,
     ) -> Result<Vec<RouterEvent>, KvRouterError> {
         let lower_tiers: Vec<_> = {
             let indexers = lower_tier_indexers.lock().unwrap();
@@ -616,6 +626,9 @@ impl LocalKvIndexer {
                 event.storage_tier = tier;
                 event
             }));
+        }
+        if let Some(tails) = partial_tails.get() {
+            events.extend(tails.dump_events());
         }
         events.extend(group_residency.dump_events());
         Ok(events)
@@ -666,6 +679,16 @@ impl LocalKvIndexer {
     }
 
     async fn apply_event_by_tier(&self, event: &RouterEvent) -> Result<(), KvRouterError> {
+        if event.partial_tail_unit.is_some() {
+            self.partial_tails.get_or_init(super::PartialTailIndex::new);
+        }
+        if self
+            .partial_tails
+            .get()
+            .is_some_and(|tails| tails.apply_event(event) == super::TailDisposition::Consumed)
+        {
+            return Ok(());
+        }
         // Checked before the checkpoint table takes a tagged event, so that
         // one whose domain does not resolve is counted and not dropped there.
         let targets_primary = match event.targets_primary() {
@@ -747,6 +770,9 @@ impl KvIndexerInterface for LocalKvIndexer {
     }
 
     async fn remove_worker(&self, worker: WorkerId) {
+        if let Some(tails) = self.partial_tails.get() {
+            tails.remove_worker(worker);
+        }
         self.group_residency.remove_worker(worker);
         for indexer in self.all_lower_tier_indexers() {
             indexer.remove_worker(worker).await;
@@ -755,6 +781,9 @@ impl KvIndexerInterface for LocalKvIndexer {
     }
 
     async fn remove_worker_dp_rank(&self, worker: WorkerId, dp_rank: DpRank) {
+        if let Some(tails) = self.partial_tails.get() {
+            tails.remove_rank(WorkerWithDpRank::new(worker, dp_rank));
+        }
         self.group_residency
             .remove_worker_rank(WorkerWithDpRank::new(worker, dp_rank));
         for indexer in self.all_lower_tier_indexers() {
@@ -772,6 +801,7 @@ impl KvIndexerInterface for LocalKvIndexer {
             &self.indexer,
             &self.lower_tier_indexers,
             &self.group_residency,
+            &self.partial_tails,
         )
         .await
     }
@@ -806,9 +836,9 @@ mod tests {
 
     use super::LocalKvIndexer;
     use crate::prelude::{
-        ExternalSequenceBlockHash, KvCacheEvent, KvCacheEventData, KvCacheStoreData,
-        KvCacheStoredBlockData, LocalBlockHash, ResetScope, ResidencyDomain, ResidencyProjection,
-        RouterEvent, StorageTier, WorkerWithDpRank,
+        ExternalSequenceBlockHash, KvCacheEvent, KvCacheEventData, KvCacheRemoveData,
+        KvCacheStoreData, KvCacheStoredBlockData, LocalBlockHash, ResetScope, ResidencyDomain,
+        ResidencyProjection, RouterEvent, StorageTier, WorkerWithDpRank,
     };
     use crate::{
         KvIndexerInterface, KvIndexerMetrics, LowerTierContinuation, WorkerKvQueryResponse,
@@ -1025,6 +1055,78 @@ mod tests {
             .await
             .unwrap();
         assert!(overlap.scores.is_empty());
+    }
+
+    #[tokio::test]
+    async fn partial_tail_stores_survive_recovery_without_full_block_matches() {
+        let indexer = LocalKvIndexer::new(
+            CancellationToken::new(),
+            4,
+            Arc::new(KvIndexerMetrics::new_unregistered()),
+            16,
+        );
+        let tail = lower_tier_store_event(7, 0, 1, 900, 11, 101, StorageTier::Device)
+            .with_partial_tail_unit(std::num::NonZeroU32::new(2).unwrap());
+
+        indexer.apply_event_with_buffer(tail.clone()).await.unwrap();
+        let _ = indexer.flush().await;
+
+        assert_eq!(indexer.get_all_events_in_buffer(), vec![tail.clone()]);
+        assert!(indexer.lower_tier_indexers.lock().unwrap().is_empty());
+        let overlap = indexer
+            .find_matches(vec![LocalBlockHash(11)])
+            .await
+            .unwrap();
+        assert!(overlap.scores.is_empty());
+        let dump = indexer.dump_events().await.unwrap();
+        assert_eq!(dump.len(), 1);
+        assert_eq!(dump[0].partial_tail_unit, tail.partial_tail_unit);
+        assert_eq!(dump[0].event.data, tail.event.data);
+
+        // Push the tail store out of the replay buffer, then request a full snapshot.
+        for event_id in 2..=18 {
+            let event = RouterEvent::new(
+                7,
+                KvCacheEvent {
+                    event_id,
+                    dp_rank: 0,
+                    data: KvCacheEventData::Removed(KvCacheRemoveData {
+                        block_hashes: vec![],
+                    }),
+                },
+            );
+            indexer.apply_event_with_buffer(event).await.unwrap();
+        }
+        assert!(
+            indexer
+                .get_all_events_in_buffer()
+                .iter()
+                .all(|event| event.partial_tail_unit.is_none())
+        );
+        let WorkerKvQueryResponse::TreeDump {
+            events,
+            last_event_id,
+            ..
+        } = indexer.get_events_in_id_range(None, None).await
+        else {
+            panic!("expected full recovery snapshot");
+        };
+        assert_eq!(last_event_id, 18);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].partial_tail_unit, tail.partial_tail_unit);
+
+        let remove = RouterEvent::new(
+            7,
+            KvCacheEvent {
+                event_id: 19,
+                dp_rank: 0,
+                data: KvCacheEventData::Removed(KvCacheRemoveData {
+                    block_hashes: vec![ExternalSequenceBlockHash(101)],
+                }),
+            },
+        );
+        indexer.apply_event_with_buffer(remove).await.unwrap();
+        assert!(indexer.dump_events().await.unwrap().is_empty());
     }
 
     #[tokio::test]

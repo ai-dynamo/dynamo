@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! The kernel side of worker selection: the [`WorkerSelector`] contract routing hosts
@@ -1053,12 +1053,14 @@ mod test_support {
 
     pub(super) fn base_request(isl_tokens: usize) -> SchedulingRequest {
         SchedulingRequest {
+            partial_tail_request: None,
             mode: ScheduleMode::QueryOnly {
                 request_id: Some("test".into()),
             },
             token_seq: None,
             isl_tokens,
             overlap: OverlapSignals {
+                partial_tail_tokens: Default::default(),
                 tier_overlap_blocks: Default::default(),
                 effective_overlap_blocks: Default::default(),
                 effective_cached_tokens: Default::default(),
@@ -1199,5 +1201,17 @@ mod cache_reuse_tests {
         assert_eq!(request.raw_cached_tokens_for(other_rank, 16), 112);
         let result = selection_result(&request, selected, 16, Some(112), None);
         assert_eq!(result.selected_raw_cached_tokens, Some(64));
+    }
+
+    /// The raw cached prefix counts a sub-block tail's tokens unweighted.
+    #[test]
+    fn raw_overlap_includes_partial_tail_tokens() {
+        let mut request = base_request(128);
+        let worker = WorkerWithDpRank::new(1, 0);
+        request.overlap.tier_overlap_blocks.device.insert(worker, 1);
+        request.overlap.partial_tail_tokens.insert(worker, 6);
+        assert_eq!(request.raw_cached_tokens_for(worker, 16), 22);
+        let result = selection_result(&request, worker, 16, Some(22), None);
+        assert_eq!(result.selected_raw_cached_tokens, Some(22));
     }
 }

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Worker-side wiring for KV-aware-routing publishers.
@@ -64,6 +64,7 @@ fn setup_kv_publishers(
     sources: Vec<KvEventSource>,
     kv_cache_block_size: u32,
     enable_local_indexer: bool,
+    partial_tails: bool,
 ) -> Result<Vec<Arc<KvEventPublisher>>, DynamoError> {
     let mut publishers = Vec::with_capacity(sources.len());
     for source in sources {
@@ -91,6 +92,7 @@ fn setup_kv_publishers(
                     // The registration names only `enable_eagle`, which cannot
                     // describe a wider lookahead, so nothing is checked here.
                     hash_lookahead_tokens: None,
+                    partial_tails,
                     recovery: None,
                 }),
                 None,
@@ -166,6 +168,7 @@ pub(crate) async fn setup_publishers(
     on_publisher_ready: Option<crate::engine::OnSnapshotPublisherReady>,
     kv_cache_block_size: Option<u32>,
     enable_local_indexer: bool,
+    partial_tails: bool,
     first_token_source: Option<FirstTokenSource>,
 ) -> Result<PublisherHandles, DynamoError> {
     // KV event publishers require the engine's block size; without it, the
@@ -178,6 +181,7 @@ pub(crate) async fn setup_publishers(
             kv_sources,
             block_size,
             enable_local_indexer,
+            partial_tails,
         )?
     } else {
         if !kv_sources.is_empty() {

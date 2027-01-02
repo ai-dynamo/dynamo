@@ -153,6 +153,12 @@ These flags control which role this worker plays in a disaggregated deployment. 
   Environment variable: `DYN_VLLM_FREEZE_GC_AFTER_INIT`
 </ParamField>
 
+<ParamField path="--kv-events-partial-tails" type="boolean" default="false">
+  **Experimental.** Publish the KV events of a prompt's trailing partial block, which vLLM emits with `--prefix-match-unit` below the block size, as sub-block tails instead of dropping them. Set it only when the routers run with `--kv-index-partial-tails`; other routers drop these events. See [Sub-Block Tails](../../developer-guide/knowledge-base/modular-components/router/offloading-support-matrix.md#sub-block-tails).
+
+  Environment variable: `DYN_KV_EVENTS_PARTIAL_TAILS`
+</ParamField>
+
 ## Tokenizer and multimodal
 
 <ParamField path="--use-vllm-tokenizer" type="boolean" default="false">
