@@ -39,6 +39,7 @@ from dynamo.trtllm.request_handlers.handler_base import (
     BYPASS_REMOTE_PREFILL_ANNOTATION,
     HandlerBase,
     _abort_unless_finished,
+    _DeferredAbort,
 )
 from dynamo.trtllm.utils.disagg_utils import TRTLLM_HAS_ORIG_ELAPSED_S
 
@@ -435,14 +436,9 @@ class _ConcreteHandler(HandlerBase):
         raise NotImplementedError
 
 
+@pytest.mark.fault_tolerance
 class TestDeferredAbortGuard:
-    """Tests for _DeferredAbort in disaggregated decode cancellation.
-
-    In disaggregated serving, decode abort must be deferred until the first
-    generation result is received (indicating KV cache transfer is complete).
-    _DeferredAbort wraps GenerationResult.abort() to spawn a background task
-    that waits for the first token before calling real abort.
-    """
+    """Cancellation before and after the first remote decode result."""
 
     def _make_handler(self) -> HandlerBase:
         config = MagicMock()
@@ -451,104 +447,26 @@ class TestDeferredAbortGuard:
         config.conversation_affinity = False
         return _ConcreteHandler(config)
 
-    @pytest.mark.asyncio
-    async def test_deferred_abort_before_first_token(self):
+    def test_deferred_abort_before_first_token(self):
         """abort() before first token should NOT call real abort immediately."""
-        from dynamo.trtllm.request_handlers.handler_base import _DeferredAbort
-
         generation_result = MagicMock()
         generation_result.finished = False
-        # Make generation_result iterable (background task will try to read it)
-        generation_result.__aiter__ = MagicMock(return_value=generation_result)
-        never_resolve = asyncio.get_event_loop().create_future()
-        generation_result.__anext__ = MagicMock(return_value=never_resolve)
-
         guard = _DeferredAbort(generation_result)
         guard.abort()
 
-        # Real abort should NOT have been called — deferred to background task
         generation_result.abort.assert_not_called()
 
-    @pytest.mark.asyncio
-    async def test_deferred_abort_after_first_token(self):
-        """abort() after signal_first_token should call real abort immediately."""
-        from dynamo.trtllm.request_handlers.handler_base import _DeferredAbort
-
+    def test_deferred_abort_after_first_token(self):
+        """After the first token, abort should reach the executor immediately."""
         generation_result = MagicMock()
         generation_result.finished = False
         guard = _DeferredAbort(generation_result)
 
-        guard.signal_first_token()
+        assert not guard.should_stop_after_first_token(finished=False)
+        guard.abort()
         guard.abort()
 
         generation_result.abort.assert_called_once()
-
-    @pytest.mark.asyncio
-    @pytest.mark.timeout(5)
-    async def test_deferred_task_completes(self):
-        """Background task should call abort after first result from generation_result."""
-        from dynamo.trtllm.request_handlers.handler_base import _DeferredAbort
-
-        generation_result = MagicMock()
-        generation_result.finished = False
-        result_queue = asyncio.Queue()
-
-        async def mock_anext(self_mock):
-            val = await result_queue.get()
-            if val is StopAsyncIteration:
-                raise StopAsyncIteration
-            return val
-
-        generation_result.__aiter__ = MagicMock(return_value=generation_result)
-        generation_result.__anext__ = lambda self: mock_anext(self)
-
-        guard = _DeferredAbort(generation_result)
-        guard.abort()  # Spawns background task
-
-        generation_result.abort.assert_not_called()
-
-        # Simulate first result arriving (KV transfer complete)
-        await result_queue.put("first_token")
-        await asyncio.sleep(0.05)  # Let background task run
-
-        generation_result.abort.assert_called_once()
-
-    @pytest.mark.asyncio
-    @pytest.mark.timeout(5)
-    async def test_deferred_task_skips_abort_when_first_result_finishes(
-        self, monkeypatch
-    ):
-        from dynamo.trtllm.request_handlers.handler_base import _DeferredAbort
-
-        generation_result = MagicMock()
-        generation_result.finished = False
-        result_queue = asyncio.Queue()
-
-        async def mock_anext(self_mock):
-            val = await result_queue.get()
-            generation_result.finished = True
-            return val
-
-        generation_result.__aiter__ = MagicMock(return_value=generation_result)
-        generation_result.__anext__ = lambda self: mock_anext(self)
-
-        original_create_task = asyncio.create_task
-        deferred_tasks = []
-
-        def track_deferred_task(coro):
-            task = original_create_task(coro)
-            deferred_tasks.append(task)
-            return task
-
-        monkeypatch.setattr(asyncio, "create_task", track_deferred_task)
-
-        guard = _DeferredAbort(generation_result)
-        guard.abort()
-
-        await result_queue.put("only_token")
-        await deferred_tasks[0]
-
-        generation_result.abort.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_no_guard_in_non_disagg_mode(self):
@@ -614,33 +532,21 @@ class TestDeferredAbortGuard:
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(5)
-    async def test_shutdown_calls_abort_directly(self):
-        """Shutdown calls abort on whatever is passed (wrapper or real), immediately."""
+    async def test_unconfirmed_drain_failure_blocks_sleep(self):
         handler = self._make_handler()
-        handler.shutdown_event = asyncio.Event()
+        assert await handler._mark_request_started()
+        result = MagicMock(finished=False)
+        guard = _DeferredAbort(result)
+        guard.abort()
+        assert guard.should_stop_after_first_token(finished=False)
+        result.aresult = mock.AsyncMock(side_effect=RuntimeError("read failed"))
 
-        # Pass a _DeferredAbort wrapper — shutdown should still call .abort()
-        from dynamo.trtllm.request_handlers.handler_base import _DeferredAbort
+        with pytest.raises(RuntimeError, match="read failed"):
+            await handler._drain_and_abort(guard, "test-request")
 
-        generation_result = MagicMock()
-        generation_result.finished = False
-        guard = _DeferredAbort(generation_result)
-
-        context = MagicMock()
-        killed_future = asyncio.get_event_loop().create_future()
-        context.async_killed_or_stopped.return_value = killed_future
-        context.id.return_value = "test-shutdown"
-
-        task = asyncio.create_task(handler._handle_cancellation(guard, context))
-        await asyncio.sleep(0.05)
-
-        # Trigger shutdown
-        handler.shutdown_event.set()
-
-        with pytest.raises(EngineShutdown):
-            await task
-        # Shutdown calls guard.abort() → since no first token, spawns background task
-        # The important thing is EngineShutdown is raised and abort path is entered
+        result.abort.assert_called_once()
+        assert handler._inflight_requests == 1
+        assert not handler._no_inflight_requests.is_set()
 
 
 class TestMultimodalGuard:
@@ -1289,8 +1195,7 @@ class TestGenerateLocally:
         res.cached_tokens = cached_tokens
         return res
 
-    @pytest.mark.asyncio
-    async def test_generation_only_early_cached_tokens_use_kv_reuse_metrics(self):
+    def _make_remote_decode_handler(self):
         handler = self._make_handler()
         handler.disaggregation_mode = DisaggregationMode.DECODE
         handler._setup_disaggregated_params_for_mode = MagicMock(
@@ -1301,6 +1206,198 @@ class TestGenerateLocally:
             )
         )
         handler._encode_and_pack_disaggregated_params = MagicMock(return_value=None)
+        return handler
+
+    @pytest.mark.asyncio
+    @pytest.mark.fault_tolerance
+    @pytest.mark.timeout(5)
+    @pytest.mark.parametrize("cancel", ["monitor", "handoff", "reader", "shutdown"])
+    @pytest.mark.parametrize(
+        "outcome", ["terminal", "abort", "abort_failure", "drain_failure"]
+    )
+    async def test_deferred_decode_abort(self, cancel, outcome, caplog):
+        """Keep one reader and the in-flight slot until the executor finishes."""
+        handler = self._make_remote_decode_handler()
+        native = MagicMock(spec=["log_request_metrics_dict"])
+        handler.metrics_collector = native
+        metrics = MagicMock()
+        handler.additional_metrics = metrics
+        metrics.record_kv_transfer_perf.return_value = True
+        handler.generate_endpoint = None
+        handler._pause_controller.pause = mock.AsyncMock()
+        context = self._make_context()
+        if cancel == "shutdown":
+            handler.shutdown_event = asyncio.Event()
+        cancelled = asyncio.Event()
+        token = asyncio.Event()
+        finished = outcome == "terminal"
+        attempted = asyncio.Event()
+        completed = asyncio.Event()
+        result = MagicMock(finished=False)
+        output = self._engine_output([42])
+        result.outputs = [output]
+        reads = 0
+        handle_cancellation = handler._handle_cancellation
+
+        def complete_transfer():
+            result.metrics_dict = {"finished_reason": "stop"}
+            output.finish_reason = "stop"
+            output.request_perf_metrics = SimpleNamespace(
+                timing_metrics=mock.sentinel.timing
+            )
+            result.finished = True
+
+        def abort():
+            attempted.set()
+            if outcome == "abort_failure":
+                raise RuntimeError("executor unreachable")
+
+        async def finish():
+            await completed.wait()
+            if outcome == "drain_failure":
+                result.finished = True
+                raise RuntimeError("executor stopped")
+            complete_transfer()
+            return result
+
+        async def monitor(target, ctx):
+            try:
+                await handle_cancellation(target, ctx)
+            finally:
+                cancelled.set()
+
+        async def read(_):
+            nonlocal reads
+            reads += 1
+            if reads == 1:
+                if cancel == "shutdown":
+                    handler.shutdown_event.set()
+                elif cancel == "reader":
+                    cancelled.set()
+                else:
+                    context.async_killed_or_stopped.return_value.set_result(None)
+            await token.wait()
+            if finished:
+                complete_transfer()
+            yield result
+
+        handler._handle_cancellation = monitor
+        result.abort.side_effect = abort
+        result.aresult = mock.AsyncMock(side_effect=finish)
+        result.__aiter__ = read
+        handler.engine.llm.generate_async.return_value = result
+        request = {"token_ids": [1, 2], "max_tokens": 3}
+        stream = handler.generate_locally(request, context)
+        reader = asyncio.create_task(anext(stream, None))
+        await cancelled.wait()
+        assert reads == 1
+        result.abort.assert_not_called()
+
+        if cancel in ("reader", "handoff"):
+            reader.cancel()
+            assert await reader is None
+            assert handler._inflight_requests == 1
+            assert not handler._no_inflight_requests.is_set()
+            assert len(handler._deferred_aborts) == 1
+
+        release = asyncio.create_task(handler.release_memory_occupation({}))
+        await asyncio.sleep(0)
+        handler._pause_controller.pause.assert_not_awaited()
+        token.set()
+        if cancel == "shutdown":
+            with pytest.raises(EngineShutdown):
+                await reader
+        else:
+            assert await reader is None
+        if not finished:
+            await attempted.wait()
+            native.log_request_metrics_dict.assert_not_called()
+            metrics.record_kv_transfer_perf.assert_not_called()
+            assert handler._inflight_requests == 1
+            assert not handler._no_inflight_requests.is_set()
+            handler._pause_controller.pause.assert_not_awaited()
+            completed.set()
+        assert (await release)["status"] == "ok"
+        assert result.finished
+        handler._pause_controller.pause.assert_awaited_once()
+        assert handler._inflight_requests == 0
+        assert not handler._deferred_aborts
+        assert reads == (2 if cancel in ("reader", "handoff") else 1)
+        assert result.abort.call_count == (0 if finished else 1)
+        if outcome == "drain_failure":
+            native.log_request_metrics_dict.assert_not_called()
+            metrics.record_kv_transfer_perf.assert_not_called()
+            metrics.record_kv_transfer_success.assert_not_called()
+        else:
+            native.log_request_metrics_dict.assert_called_once_with(result.metrics_dict)
+            metrics.record_kv_transfer_perf.assert_called_once_with(
+                mock.sentinel.timing
+            )
+            metrics.record_kv_transfer_success.assert_called_once_with()
+        if outcome in ("abort_failure", "drain_failure"):
+            assert any(
+                context.id() in record.getMessage()
+                and record.exc_info
+                and isinstance(record.exc_info[1], RuntimeError)
+                for record in caplog.records
+            )
+
+    @pytest.mark.asyncio
+    @pytest.mark.core
+    @pytest.mark.parametrize("collector_error", [False, True])
+    async def test_deferred_decode_native_metrics_only(self, collector_error):
+        handler = self._make_remote_decode_handler()
+        native = MagicMock(spec=["log_metrics_dict"])
+        if collector_error:
+            native.log_metrics_dict.side_effect = RuntimeError("metrics unavailable")
+        handler.metrics_collector = native
+        first = self._engine_response([self._engine_output([42])], cached_tokens=0)
+        terminal = self._engine_response(
+            [self._engine_output([42, 43], finish_reason="stop")],
+            cached_tokens=0,
+            finished=True,
+        )
+        terminal.metrics_dict = {"finished_reason": "stop"}
+        handler.engine.llm.generate_async.return_value = self._open_generation_result(
+            [first, terminal]
+        )
+        stream = handler.generate_locally(
+            {"token_ids": [1, 2], "max_tokens": 2}, self._make_context()
+        )
+        calls_at_delivery = [native.log_metrics_dict.call_count async for _ in stream]
+        assert calls_at_delivery == [0, 1]
+        native.log_metrics_dict.assert_called_once_with(terminal.metrics_dict)
+
+    @pytest.mark.asyncio
+    @pytest.mark.fault_tolerance
+    @pytest.mark.parametrize("recorded", [True, False])
+    async def test_deferred_decode_terminal_metrics_before_close(self, recorded):
+        handler = self._make_remote_decode_handler()
+        handler.metrics_collector = None
+        metrics = MagicMock()
+        handler.additional_metrics = metrics
+        metrics.record_kv_transfer_perf.return_value = recorded
+        output = self._engine_output([42], finish_reason="stop")
+        output.request_perf_metrics = SimpleNamespace(
+            timing_metrics=mock.sentinel.timing, kv_cache_metrics=None
+        )
+        terminal = self._engine_response([output], cached_tokens=0, finished=True)
+        handler.engine.llm.generate_async.return_value = self._open_generation_result(
+            [terminal]
+        )
+        stream = handler.generate_locally(
+            {"token_ids": [1, 2], "max_tokens": 1}, self._make_context()
+        )
+        chunk = await anext(stream)
+        await stream.aclose()
+
+        assert chunk["token_ids"] == [42]
+        metrics.record_kv_transfer_perf.assert_called_once_with(mock.sentinel.timing)
+        assert metrics.record_kv_transfer_success.call_count == int(recorded)
+
+    @pytest.mark.asyncio
+    async def test_generation_only_early_cached_tokens_use_kv_reuse_metrics(self):
+        handler = self._make_remote_decode_handler()
         # 1 reused / 1 missed over 4 prompt tokens -> 2, not the transferred 4.
         metrics = {"num_reused_blocks": 1, "num_missed_blocks": 1}
         first = self._engine_response(
