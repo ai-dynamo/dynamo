@@ -120,9 +120,6 @@ func TestSharedDownload(t *testing.T) {
 		q.ensure(replacement, "build", run)
 		synctest.Wait()
 		require.EqualValues(t, 5, calls.Load())
-		require.Len(t, recorder.warnings, 6)
-		require.Contains(t, recorder.warnings[5], "recreated Warning ModelDownloadFailed")
-		require.Equal(t, 1, q.jobs["build"].failures)
 		t.Log("The old result must not shorten the replacement owner’s delay")
 		time.Sleep(time.Second)
 		synctest.Wait()
@@ -130,6 +127,10 @@ func TestSharedDownload(t *testing.T) {
 		time.Sleep(29 * time.Second)
 		synctest.Wait()
 		require.EqualValues(t, 6, calls.Load())
+		require.Len(t, recorder.warnings, 7)
+		require.Contains(t, recorder.warnings[5], "recreated Warning ModelDownloadFailed")
+		require.Contains(t, recorder.warnings[5], "attempt 1/3: offline")
+		require.Contains(t, recorder.warnings[6], "attempt 2/3: offline")
 	})
 }
 
