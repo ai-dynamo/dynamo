@@ -14,8 +14,10 @@ keywords.workspace = true
 readme = "README.md"
 
 [dependencies]
+dynamo-env-names = { workspace = true }
 dynamo-kv-hashing = { workspace = true }
 dynamo-router-protocol = { workspace = true }
+dynamo-truthy = { workspace = true }
 rmp-serde = { workspace = true }
 rustc-hash = "2.1.1"
 serde = { workspace = true }

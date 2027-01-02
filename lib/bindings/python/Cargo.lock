@@ -2473,8 +2473,10 @@ dependencies = [
 name = "dynamo-kv-events"
 version = "1.9.0"
 dependencies = [
+ "dynamo-env-names",
  "dynamo-kv-hashing",
  "dynamo-router-protocol",
+ "dynamo-truthy",
  "rmp-serde",
  "rustc-hash 2.1.2",
  "serde",

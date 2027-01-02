@@ -64,6 +64,7 @@ PYTHONHASHSEED=0 python3 -m dynamo.vllm \
 - Disk and multi-tier offloading (`TieringOffloadingSpec`): vLLM emits a unified `STORAGE` medium. Dynamo maps worker-local `STORAGE` events to the Disk tier. The path is available but not yet fully validated.
 - Shared pools: `LOCAL` or absent locality remains worker-local; `REMOTE` or unknown locality is dropped. Dynamo does not yet build a shared-pool index from these events.
 - Cache-salted requests do not currently reuse `STORAGE`-tier entries for routing because those events omit the extra cache-namespace keys. See [Known Limitations](../backends/kv-cache-offloading.mdx#known-limitations).
+- `SimpleCPUOffloadConnector` with `"lazy_offload": true` publishes its CPU stores without tokens. Dynamo indexes each one under the identity of the GPU store of the same block, so the router sees the CPU tier; see [Lazy CPU offload](../backends/kv-cache-offloading.mdx#lazy-cpu-offload) for the copies it cannot index. Its eager mode publishes tokens and needs nothing extra.
 
 See [Native KV Offloading](../backends/kv-cache-offloading.mdx) for the full support matrix (including disaggregated and tensor-parallel status), setup commands, verification, and troubleshooting.
 

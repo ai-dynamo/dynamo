@@ -549,6 +549,18 @@ One switch controls the NVTX annotations that Dynamo adds to an Nsight Systems t
 
 See [NVTX Profiling](nvtx-profiling.md) for the ranges, the request key, how to read the timeline, and the profiling overhead.
 
+## KV event ingestion
+
+These variables apply where Dynamo reads a vLLM engine's ZMQ KV events: the vLLM worker, the standalone KV indexer (`python -m dynamo.indexer`), and the KV state agent (`python -m dynamo.kv_state_agent`). The fill indexes only what vLLM's `SimpleCPUOffloadConnector` with `"lazy_offload": true` publishes, but it records GPU blocks wherever it is on. See [Lazy CPU offload](../../developer-guide/knowledge-base/modular-components/backends/kv-cache-offloading.mdx#lazy-cpu-offload).
+
+<ParamField path="DYN_KV_EVENTS_FILL_TOKENLESS_OFFLOAD_STORES" type="boolean" default="on">
+  Indexes the CPU stores that lazy offload publishes without tokens under the identity of the GPU store of the same block. It records each worker rank's GPU blocks from the rank's first event, because the first such store comes only once the GPU cache has filled; turn it off where no lazy offload runs to skip that recording. Accepts `1`, `true`, `on`, or `yes` to enable and `0`, `false`, `off`, or `no` to disable, trimmed and case-insensitive. An empty value keeps the default; any other value logs a warning and keeps the fill on.
+</ParamField>
+
+<ParamField path="DYN_KV_EVENTS_TOKENLESS_FILL_CAPACITY" type="integer" default="4194304">
+  Most GPU blocks per worker rank whose identity the fill keeps. Each block on GPU takes about 38 to 75 bytes, about 264 MiB for a worker rank at the default maximum. CPU copies of GPU blocks beyond it stay unindexed, and the first such block logs a warning. A value that is not a positive integer logs a warning and keeps the default.
+</ParamField>
+
 ## Related
 
 - [Runtime configuration](../components/runtime-configuration.mdx#communication-planes) covers `DYN_MAX_REQUEST_SIZE_MB` and transport overrides, including `DYN_SIDECAR_GRPC_MAX_MESSAGE_SIZE_BYTES`.

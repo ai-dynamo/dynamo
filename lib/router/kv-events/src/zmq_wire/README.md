@@ -92,10 +92,41 @@ block.
 
 The fold sees only an event's own `extra_keys`: vLLM's OffloadingConnector
 republishes CPU copies of device blocks without them, so those copies keep plain
-hashes.
+hashes. A tokenless CPU copy that the normalizer fills (see
+[Tokenless Host-Tier Stores](#tokenless-host-tier-stores)) takes the device
+block's local hash, fold included.
 
 Folded hashes exist only on the event side and are not part of the request
 hashing contract.
+
+## Tokenless Host-Tier Stores
+
+vLLM's `SimpleCPUOffloadConnector` with `"lazy_offload": true` copies a GPU block
+to CPU just before the GPU evicts it, and publishes that CPU `BlockStored` with
+the block hash only: empty `token_ids`, no `parent_block_hash`, no `extra_keys`.
+Conversion cannot hash such a store. The CPU copy keeps the GPU block's hash, so
+the normalizer converts it from what conversion gave the GPU block's store: the
+local hash (tokens and lookahead, LoRA name, the effective cache namespace, and
+any fold) and the parent hash. It keeps those per worker rank and block hash
+from the device store until the device's last copy of the block is removed.
+
+- Only `HostPinned` stores with no tokens, no multimodal data, and the routed
+  block size are filled. A store of several hashes is filled up to the first
+  hash that is not recorded or does not continue the chain; it then names its
+  first block's recorded parent. Stores with tokens are hashed from them.
+- An enabled normalizer records each device store from the first event: vLLM
+  publishes the first tokenless store only once the GPU cache has filled, and
+  then copies blocks stored long before. Sources that never publish one pay for
+  the recording too: a table probe per device block stored or removed, and an
+  entry per GPU-resident block. CPU copies of multimodal blocks stay unindexed.
+- A false `DYN_KV_EVENTS_FILL_TOKENLESS_OFFLOAD_STORES` (default on) turns the
+  fill off. `DYN_KV_EVENTS_TOKENLESS_FILL_CAPACITY` (default 4,194,304) bounds
+  the device blocks tracked per worker rank, at about 38 to 75 bytes each; past
+  it, a device block is not tracked and a warning is logged once.
+- The table is not part of a normalizer snapshot or clone: a restored normalizer
+  starts the fill empty, as a new one does, and its caller applies the
+  configuration again; a clone keeps the configuration. CPU copies of blocks
+  stored on GPU before a restore stay unindexed.
 
 ## Producer Notes
 
