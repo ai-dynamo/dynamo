@@ -117,8 +117,11 @@ class DynamoReplayRunnerFactory:
             # The AIS model config carries these to replay timing and capacity.
             supported_engine_model_controls=(
                 "gemm_quant_mode",
+                "moe_quant_mode",
                 "kvcache_quant_mode",
                 "fmha_quant_mode",
+                "comm_quant_mode",
+                "attention_backend",
             ),
         )
 

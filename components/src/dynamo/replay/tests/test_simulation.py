@@ -710,10 +710,19 @@ def test_factory_supports_native_trtllm_disagg() -> None:
 
 
 @pytest.mark.parametrize(
-    "control",
-    ["kvcache_quant_mode", "gemm_quant_mode", "fmha_quant_mode"],
+    "control,value",
+    [
+        ("kvcache_quant_mode", "bfloat16"),
+        ("gemm_quant_mode", "bfloat16"),
+        ("fmha_quant_mode", "bfloat16"),
+        ("moe_quant_mode", "bfloat16"),
+        ("comm_quant_mode", "half"),
+        ("attention_backend", "FLASHINFER_MLA"),
+    ],
 )
-def test_factory_accepts_and_preserves_supported_quant_modes(control) -> None:
+def test_factory_accepts_and_preserves_supported_engine_model_controls(
+    control, value
+) -> None:
     deployment = replace(
         _agg_deployment(),
         agg_engine_args={
@@ -725,7 +734,7 @@ def test_factory_accepts_and_preserves_supported_quant_modes(control) -> None:
                 "config": {
                     **IDENTITY,
                     "worker_type": "aggregated",
-                    control: "bfloat16",
+                    control: value,
                 },
             },
         },
@@ -742,7 +751,7 @@ def test_factory_accepts_and_preserves_supported_quant_modes(control) -> None:
         simulation.DynamoReplayRunner._engine_args(deployment, "aggregated")
     )
     assert engine_config is not None
-    assert engine_config[control] == "bfloat16"
+    assert engine_config[control] == value
 
 
 def test_factory_rejects_unproven_engine_model_controls() -> None:
@@ -753,7 +762,7 @@ def test_factory_rejects_unproven_engine_model_controls() -> None:
             "timing_model": {
                 "type": "external",
                 "provider": "aic",
-                "config": {"moe_quant_mode": "fp8"},
+                "config": {"enable_eplb": True},
             },
         },
     )
