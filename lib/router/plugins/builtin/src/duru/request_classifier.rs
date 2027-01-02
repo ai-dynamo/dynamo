@@ -651,6 +651,7 @@ impl DispatchGate for DuruGate {
                 &capacities,
                 now,
                 AdmissionOptions {
+                    class_rank: 0,
                     use_resume_ceiling_for_new: hold_resume_room,
                     allow_alpha_exception: DuruPolicy::may_force_admit(config.alpha, score),
                     allow_timeout_force: false,
@@ -701,6 +702,7 @@ impl DispatchGate for DuruGate {
                 &capacities,
                 now,
                 AdmissionOptions {
+                    class_rank: 0,
                     use_resume_ceiling_for_new: false,
                     allow_alpha_exception: force,
                     allow_timeout_force: false,
@@ -746,7 +748,8 @@ impl DispatchGate for DuruGate {
             inner.refresh_cache_credit(request_id, self.inner.block_size);
             let changed = inner
                 .ta
-                .dispatched(request_id, target, &capacities, Instant::now());
+                .dispatched(request_id, target, None, &capacities, Instant::now())
+                .0;
             if changed {
                 inner.invalidate_gate_cache();
             } else if let Some((id, _, _, index)) = inner.winner.take()
