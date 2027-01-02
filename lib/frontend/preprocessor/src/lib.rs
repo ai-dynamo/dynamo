@@ -4171,12 +4171,58 @@ impl OpenAIPreprocessor {
         hidden_eos_token_ids.len() != before
     }
 
+    fn public_prompt_error(diagnostic: &'static str, public: &'static str) -> anyhow::Error {
+        DynamoError::builder()
+            .error_type(ErrorType::InvalidArgument)
+            .message(diagnostic)
+            .public_message(public)
+            .build()
+            .into()
+    }
+
+    fn chat_nul_error(messages: Option<&serde_json::Value>) -> anyhow::Error {
+        use serde_json::Value;
+
+        const DIAGNOSTIC: &str = "Rendered chat prompt contains a NUL byte";
+        // A template can introduce a NUL even when the chat content is clean.
+        let content_has_nul = |message: &Value| match &message["content"] {
+            Value::String(text) => text.contains('\0'),
+            Value::Array(parts) => parts.iter().any(|part| {
+                part["type"] == "text"
+                    && part["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains('\0'))
+            }),
+            _ => false,
+        };
+        if let Some(Value::Array(messages)) = messages
+            && messages.iter().any(content_has_nul)
+        {
+            Self::public_prompt_error(DIAGNOSTIC, "Chat content contains a NUL byte")
+        } else {
+            invalid_argument_error(DIAGNOSTIC)
+        }
+    }
+
+    // dynamo-renderer 12.0.0 uses Option::context with this static string.
+    const DEEPSEEK_V41_EFFORT_ERROR: &str = "DeepSeek V4.1 reasoning effort must be low, medium, \
+        high, max, none, or an integer within 1–100";
+
     /// Rendering is driven by the request, so its failures are reported as 400 rather than
     /// 500, matching vLLM. A misconfigured template can also fail here, for instance a
     /// `chat_template` map that omits the `tool_use` key, so log the cause chain before it
-    /// is flattened into the client-facing message.
+    /// is flattened into the internal diagnostic.
     fn map_prompt_render_error(error: anyhow::Error) -> anyhow::Error {
         tracing::debug!(?error, "Chat template rendering failed");
+        // Match only the bare diagnostic, never formatted template text or a cause chain.
+        if error.downcast_ref::<&str>() == Some(&Self::DEEPSEEK_V41_EFFORT_ERROR)
+            && error.source().is_none()
+        {
+            return Self::public_prompt_error(
+                Self::DEEPSEEK_V41_EFFORT_ERROR,
+                "Unsupported reasoning_effort for DeepSeek V4.1",
+            );
+        }
         let message = match error.downcast_ref::<PromptRenderError>() {
             Some(PromptRenderError::InvalidRequest(message)) => message.clone(),
             None => format!("{error:#}"),
@@ -4342,17 +4388,16 @@ impl OpenAIPreprocessor {
             // Only tool output has a printable binary-text representation. Re-render
             // from structured fields so a NUL can never join two control-token halves.
             drop(formatted_prompt);
-            let reject_nul = || invalid_argument_error("Rendered chat prompt contains a NUL byte");
             let mut messages = if let Some(messages) = request.template_messages_json_override() {
                 messages
             } else if let Some(messages) = request.typed_messages() {
                 dynamo_protocols::types::chat_messages_for_function_template(messages)
-                    .map_err(|_| reject_nul())?
+                    .map_err(|_| Self::chat_nul_error(None))?
             } else {
-                serde_json::to_value(request.messages()).map_err(|_| reject_nul())?
+                serde_json::to_value(request.messages()).map_err(|_| Self::chat_nul_error(None))?
             };
             if !prompt::escape_tool_output_nuls(&mut messages)? {
-                return Err(reject_nul());
+                return Err(Self::chat_nul_error(Some(&messages)));
             }
             let view = NormalizedArgsRequest {
                 inner: request,
@@ -4367,7 +4412,7 @@ impl OpenAIPreprocessor {
                 .render_prompt(&view)
                 .map_err(Self::map_prompt_render_error)?;
             if formatted_prompt.as_str().contains('\0') {
-                return Err(reject_nul());
+                return Err(Self::chat_nul_error(view.messages_override.as_ref()));
             }
         }
         Ok(Some(formatted_prompt))
@@ -10073,7 +10118,7 @@ mod token_data_tests {
 
         let mixed: NvCreateChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "model":"test-model",
-            "messages":[{"role":"user","content":"user\0text"},
+            "messages":[{"role":"user","content":[{"type":"text","text":"user\0text"}]},
                         {"role":"tool","tool_call_id":"c","content":"tool\0text"}]
         }))
         .unwrap();
@@ -10084,7 +10129,7 @@ mod token_data_tests {
                 .map(DynamoError::error_type),
             Some(ErrorType::InvalidArgument)
         );
-        assert!(format!("{error:#}").contains("NUL"));
+        assert_prompt_bad_request(&error, Some("Chat content contains a NUL byte"));
     }
 
     #[test]
@@ -10126,6 +10171,83 @@ mod token_data_tests {
         assert!(!prompt::escape_tool_output_nuls(&mut messages).unwrap());
     }
 
+    fn assert_prompt_bad_request(error: &anyhow::Error, expected_override: Option<&str>) {
+        use dynamo_error::http::{
+            ClientErrorAction, Protocol, find_canonical_error_in_chain, http_action_for_error,
+            public_message_for,
+        };
+
+        let error = find_canonical_error_in_chain(error.as_ref()).unwrap();
+        assert_eq!(
+            http_action_for_error(error),
+            ClientErrorAction::Respond {
+                status: axum::http::StatusCode::BAD_REQUEST,
+                public_message: "Invalid request",
+            }
+        );
+        assert_eq!(
+            public_message_for(error, Protocol::OpenAi).as_deref(),
+            expected_override
+        );
+    }
+
+    #[test]
+    fn deepseek_v41_reports_unsupported_reasoning_effort() {
+        use dynamo_renderer::deepseek::v41::DeepSeekV41Formatter;
+
+        let mut chat = extra_args_media_copy_tests::test_preprocessor();
+        chat.formatter = Arc::new(DeepSeekV41Formatter);
+        let render = |effort: &str| {
+            let mut request: NvCreateChatCompletionRequest =
+                serde_json::from_value(serde_json::json!({
+                    "model": "test-model", "reasoning_effort": effort,
+                    "messages": [{"role": "user", "content": "user-sentinel"}]
+                }))
+                .unwrap();
+            request.normalize_reasoning_template_args().unwrap();
+            chat.apply_template(&request)
+        };
+
+        for effort in ["minimal", "xhigh"] {
+            assert_prompt_bad_request(
+                &render(effort).unwrap_err(),
+                Some("Unsupported reasoning_effort for DeepSeek V4.1"),
+            );
+        }
+        assert!(render("high").unwrap().is_some());
+    }
+
+    #[test]
+    fn other_prompt_errors_keep_validation_and_template_text_private() {
+        let diagnostic = OpenAIPreprocessor::DEEPSEEK_V41_EFFORT_ERROR;
+        for error in [
+            PromptRenderError::invalid_request("validation-sentinel").into(),
+            anyhow::Error::msg(diagnostic.to_owned()),
+            anyhow::anyhow!("template-sentinel").context(diagnostic),
+        ] {
+            assert_prompt_bad_request(&OpenAIPreprocessor::map_prompt_render_error(error), None);
+        }
+
+        for (template, diagnostic) in [
+            (
+                "{{ raise_exception('template-sentinel ' ~ messages[0].content) }}",
+                "template-sentinel user-sentinel",
+            ),
+            (
+                "template\0{{ messages[0].content }}",
+                "Rendered chat prompt contains a NUL byte",
+            ),
+        ] {
+            let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, template);
+            let chat = OpenAIPreprocessor::new(mdc).unwrap();
+            let error = chat
+                .apply_template(&user_request("user-sentinel"))
+                .unwrap_err();
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+            assert_prompt_bad_request(&error, None);
+        }
+    }
+
     #[tokio::test]
     async fn rendered_chat_rejects_nul_before_tokenization() {
         let (mdc, _dir) = tinyllama_card_with_template(ADDED_TOKEN_TOKENIZER, ADDED_TOKEN_TEMPLATE);
@@ -10156,7 +10278,11 @@ mod token_data_tests {
                 Some(ErrorType::InvalidArgument),
                 "{error:#}"
             );
-            assert!(format!("{error:#}").contains("NUL"));
+            assert_prompt_bad_request(&error, Some("Chat content contains a NUL byte"));
+            assert_eq!(
+                error.downcast_ref::<DynamoError>().unwrap().message(),
+                "Rendered chat prompt contains a NUL byte"
+            );
         }
 
         let completions = OpenAIPreprocessor::new_for_completions(mdc, tokenizer).unwrap();
