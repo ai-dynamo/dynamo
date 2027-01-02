@@ -418,11 +418,14 @@ For image edits, these limits apply alongside the
 ## Fault tolerance
 
 <ParamField path="DYN_RUNTIME_INHIBITED_DURATION_SECS" type="integer" default="5">
-  Maximum number of seconds that a runtime client locally removes a worker from normal routing after
-  a request-path failure while service discovery propagates the worker state. Set to `0` to disable
-  local inhibition. The process reads this value once when the first client initializes; restart the
-  process after changing it. Discovery updates remain authoritative, and direct dispatch bypasses the
-  local inhibited set while the selected worker remains in discovery.
+  Number of seconds that a runtime client locally removes a worker from normal routing after a
+  request-path failure while service discovery propagates the worker state. The worker then receives
+  one probe request. It returns to full traffic when the probe's first response item has no error.
+  An error that inhibits workers starts a new interval; any other end of the probe, such as a
+  cancellation, lets the next request probe the worker. Set to `0` to disable local inhibition. The process reads this value once when the
+  first client initializes; restart the process after changing it. Discovery can remove the worker
+  earlier, and direct dispatch bypasses the local inhibited set while the selected worker remains in
+  discovery.
 </ParamField>
 
 <ParamField path="DYN_RESPONSE_STREAM_ESTABLISH_TIMEOUT_SECS" type="integer" default="0">

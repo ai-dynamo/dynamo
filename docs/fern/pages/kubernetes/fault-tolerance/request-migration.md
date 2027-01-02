@@ -65,8 +65,11 @@ the client process, such as the Frontend or another component that dispatches re
 ```
 
 Set the value to `0` to disable local inhibition. The runtime reads it once when the first client is
-initialized, so restart the process after changing it. Discovery updates can restore or remove a
-worker before the window expires. Direct dispatch bypasses local inhibition and continues to honor an
+initialized, so restart the process after changing it. Discovery updates can remove a worker before
+the window expires, but do not restore it early. When the window expires, the worker receives a single
+probe request. It returns to full traffic when the probe's first response item has no error. An
+error that inhibits workers starts a new window; if the probe ends any other way, such as a
+cancellation, the next request probes the worker. Direct dispatch bypasses local inhibition and continues to honor an
 upstream-selected worker while that worker remains in service discovery.
 
 See [Runtime Configuration](../../reference/components/runtime-configuration.mdx#fault-tolerance) for the field

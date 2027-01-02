@@ -145,7 +145,8 @@ pub mod runtime {
     pub const DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS: &str =
         "DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS";
 
-    /// Maximum duration for local worker inhibition after a request failure. Zero disables it.
+    /// Duration of local worker inhibition after a request failure, after which one probe
+    /// request must succeed before the worker takes full traffic. Zero disables it.
     pub const DYN_RUNTIME_INHIBITED_DURATION_SECS: &str = "DYN_RUNTIME_INHIBITED_DURATION_SECS";
 
     /// Enable Tokio task poll-time histogram (calls enable_metrics_poll_time_histogram on builder).
