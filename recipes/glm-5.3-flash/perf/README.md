@@ -18,6 +18,79 @@ the trace at the same concurrency (default `64`). Results are saved on the
 reuse; it does not send images or video. Benchmark warmup is routed normally and
 does not guarantee that every worker receives a warmup request.
 
+## GB300 SGLang
+
+Deploy the [GB300 worker and frontend](../README.md#gb300-sglang-aggregated) and run the smoke test.
+The [GB300 overlay](../sglang/agg-gb300-agentic/perf/kustomization.yaml) reuses the AIPerf
+configuration in `perf.yaml` and selects the GB300 frontend and a dedicated output directory.
+
+SGLang `0.5.21` with Dynamo `1.6.0` uses real EAGLE verification with three steps and four draft tokens. AIPerf 0.13.0 streams chat requests with server token counts and `ignore_eos=true`. The benchmark warms up with 56 requests and then runs at concurrency 56. The published B200 and GB200 synthetic acceptance results use a different verification policy.
+
+The agentic trace contains 3,541 records. The GLM input limit of 500,000 tokens excludes 48 records before replay. The 12,000-token output cap shortens 37 of the 3,493 retained requests. The error count covers only measured requests.
+
+The targets are TTFT p50 below 5,000 ms and AIPerf Gen TPS/user p50 of at least 50 tok/s. System throughput per GPU is aggregate output tok/s divided by four.
+
+| GPU | Worker | Concurrency | Valid | Errors | User output tok/s p50 | System output tok/s/GPU | TTFT p50 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GB300 | 1 × TP4 | 56 | 3493 | 0 | 51.61 | 633.62 | 243.37 |
+
+**Both p50 targets passed** across 3,493 valid requests with zero errors. Aggregate output reached 2,534.48 tok/s.
+
+AIPerf recorded server completion counts for all 3,493 requests. Its separate `output_token_count` metric covered 951 requests. Use `total_usage_completion_tokens` for the full count and `output_token_throughput` for the aggregate rate.
+
+Use a dedicated namespace per deployment. The model weights live in the worker Pod.
+For the tokenizer, trace and results, reuse a writable `shared-model-cache` PVC or
+create the [12 GiB claim](gb300-cache.yaml) below. The example uses the default
+StorageClass. For local storage, use a class with `WaitForFirstConsumer` and ensure
+an existing claim is accessible on the frontend node. The helper and the
+CPU-only Job run on the frontend node so they can share a ReadWriteOnce volume.
+Both tolerate the GPU and ARM64 `NoSchedule` taints. Reserve another 8 CPU cores and 32 GiB of memory for the Job. Run from the
+repository root with the same Kubernetes context and `NAMESPACE` as the deployment.
+
+```bash
+PERF=recipes/glm-5.3-flash/sglang/agg-gb300-agentic/perf
+TRACE=64k_400_90kv_agent_new_noschedule_short_15perc.jsonl
+CLAIM=$(kubectl -n "$NAMESPACE" get pvc shared-model-cache --ignore-not-found -o name) &&
+  if [ -z "$CLAIM" ]; then
+    kubectl -n "$NAMESPACE" create -f recipes/glm-5.3-flash/perf/gb300-cache.yaml
+  fi
+git lfs pull --include="recipes/kimi-k2.6/perf/traces/$TRACE"
+kubectl apply -n "$NAMESPACE" -f "$PERF/helper.yaml"
+kubectl wait -n "$NAMESPACE" --for=condition=Ready pod/glm53-perf-helper --timeout=300s
+kubectl exec -n "$NAMESPACE" glm53-perf-helper -- mkdir -p /model-cache/traces
+kubectl cp -n "$NAMESPACE" "recipes/kimi-k2.6/perf/traces/$TRACE" "glm53-perf-helper:/model-cache/traces/$TRACE"
+kubectl exec -n "$NAMESPACE" glm53-perf-helper -- sha256sum "/model-cache/traces/$TRACE"
+```
+
+Check the SHA-256 against [Trace and load settings](#trace-and-load-settings).
+Submit the GB300 overlay once in place of the base Job.
+
+```bash
+kubectl create -n "$NAMESPACE" -k recipes/glm-5.3-flash/sglang/agg-gb300-agentic/perf
+kubectl wait -n "$NAMESPACE" --for=create pod -l job-name=glm53-flash-bench --timeout=5m
+kubectl wait -n "$NAMESPACE" --for=condition=Ready pod -l job-name=glm53-flash-bench --timeout=15m
+kubectl logs -n "$NAMESPACE" -f job/glm53-flash-bench
+kubectl wait -n "$NAMESPACE" --for=condition=Complete job/glm53-flash-bench --timeout=6h
+```
+
+Each benchmark Pod writes to a directory named with its UID. Copy the results
+before cleanup. The commands leave the PVC intact. For another run, reset
+the worker and frontend caches and repeat the GB300 steps in this section.
+
+```bash
+POD_UID=$(kubectl -n "$NAMESPACE" get pod -l job-name=glm53-flash-bench -o jsonpath='{.items[0].metadata.uid}')
+RESULT_DIR=$(mktemp -d "./gb300-sglang-c56.XXXXXXXX")
+kubectl cp -n "$NAMESPACE" "glm53-perf-helper:/model-cache/aiperf-artifacts/gb300-c56-$POD_UID" "$RESULT_DIR"
+ls "$RESULT_DIR/profile_export_aiperf.json"
+```
+
+After verifying the exported report, remove the Job, Service, ConfigMap and helper.
+
+```bash
+kubectl delete -n "$NAMESPACE" -k "$PERF"
+kubectl delete -n "$NAMESPACE" -f "$PERF/helper.yaml"
+```
+
 ## Select a target
 
 Update `INFERENCE_URL` and the DGD name in the Job's frontend pod-affinity selector:
