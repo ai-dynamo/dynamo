@@ -427,12 +427,12 @@ mod tests {
                 Method::PATCH,
                 "/router_policy",
                 serde_json::json!({"router_id": first, "expected_revision": 0,
-                    "parameters": {"prefill_load_scale": 2.0}}),
+                    "parameters": {"balance_abs_threshold": 2.0}}),
             )
             .await;
             assert_eq!(status, StatusCode::OK, "{updated}");
             assert_eq!(
-                updated["configuration"]["parameters"]["prefill_load_scale"],
+                updated["configuration"]["parameters"]["balance_abs_threshold"],
                 2.0
             );
             let (status, _) = call(
@@ -460,7 +460,7 @@ mod tests {
         let startup = initial["routers"][0]["configuration"]["parameters"].clone();
 
         let (status, changed) = call(&app, Method::PATCH, "/router_policy", serde_json::json!({
-            "router_id": first, "expected_revision": 0, "parameters": {"overlap_score_credit": 2.5, "decode_active_request_weight": 32.0}
+            "router_id": first, "expected_revision": 0, "parameters": {"balance_rel_threshold": 2.5, "balance_abs_threshold": 32.0}
         })).await;
         assert_eq!(status, StatusCode::OK, "{changed}");
         assert_eq!(changed["configuration"]["revision"], 1);
@@ -468,8 +468,8 @@ mod tests {
             .partition(&RoutingPartitionId::new("first", "default"))
             .unwrap();
         let actual = partition.scheduler().policy_control().get().await.unwrap();
-        assert_eq!(actual.parameters()["overlap_score_credit"], 2.5);
-        assert_eq!(actual.parameters()["decode_active_request_weight"], 32.0);
+        assert_eq!(actual.parameters()["balance_rel_threshold"], 2.5);
+        assert_eq!(actual.parameters()["balance_abs_threshold"], 32.0);
         let (_, untouched) = call(
             &app,
             Method::GET,
@@ -486,7 +486,7 @@ mod tests {
                 StatusCode::CONFLICT,
             ),
             (
-                serde_json::json!({"router_id": first, "expected_revision": 1, "parameters": {"overlap_score_credit": 8.0, "router_temperature": -1.0}}),
+                serde_json::json!({"router_id": first, "expected_revision": 1, "parameters": {"balance_rel_threshold": 8.0, "cache_threshold": -1.0}}),
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (
@@ -506,7 +506,7 @@ mod tests {
                 StatusCode::UNPROCESSABLE_ENTITY,
             ),
             (
-                serde_json::json!({"router_id": first, "expected_revision": 1, "parameters": {"router_temperature": "x".repeat(16 * 1024)}}),
+                serde_json::json!({"router_id": first, "expected_revision": 1, "parameters": {"cache_threshold": "x".repeat(16 * 1024)}}),
                 StatusCode::PAYLOAD_TOO_LARGE,
             ),
         ] {

@@ -28,14 +28,14 @@ from dynamo.aisimulate.domains import (
     stepped_numeric_values,
 )
 from dynamo.common.ais_perf_model import has_relative_paths
+from dynamo.common.configuration.utils import join_names
+from dynamo.common.router_thresholds import (
+    DEFAULT_THRESHOLDS,
+    THRESHOLD_DOMAINS,
+    validate_threshold,
+)
 
 MODES = frozenset({"kv_router", "round_robin"})
-OVERLAP_SCORE_CREDIT_DEFAULTS = (0.0, 0.5, 1.0)
-PREFILL_LOAD_SCALE_DEFAULTS = (0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0)
-TEMPERATURE_DEFAULTS = (0.0, 0.2, 0.5, 1.0)
-OVERLAP_SCORE_CREDITS = frozenset(OVERLAP_SCORE_CREDIT_DEFAULTS)
-PREFILL_LOAD_SCALES = frozenset(PREFILL_LOAD_SCALE_DEFAULTS)
-TEMPERATURES = frozenset(TEMPERATURE_DEFAULTS)
 LOAD_MODELS = frozenset({"none", "ais"})
 StrictFiniteFloat = Annotated[float, Field(strict=True, ge=0.0, allow_inf_nan=False)]
 Policy = Literal["round_robin", "kv_router"]
@@ -54,39 +54,31 @@ LoadModelTypeDomain: TypeAlias = Annotated[
     Annotated[LoadModelType, SCALAR] | Annotated[Choices[LoadModelType], CHOICES],
     CHOICE_FORM,
 ]
-# Public numeric knob -> AISimulate default domain, in plan dimension order.
-ROUTER_KNOB_DEFAULTS: dict[str, tuple[float, ...]] = {
-    "overlap_score_credit": OVERLAP_SCORE_CREDIT_DEFAULTS,
-    "prefill_load_scale": PREFILL_LOAD_SCALE_DEFAULTS,
-    "temperature": TEMPERATURE_DEFAULTS,
-}
-# Public numeric knob -> KV router ``PolicyParameters`` name (the replay hook's
-# ``router_config`` key and the live PATCH ``/router_policy`` key).
-ROUTER_PUBLIC_TO_LIVE: dict[str, str] = {
-    "overlap_score_credit": "overlap_score_credit",
-    "prefill_load_scale": "prefill_load_scale",
-    "temperature": "router_temperature",
-}
-# ``PolicyParameters`` without an AISimulate public name. Retune accepts them
-# under their live names; recommend and predict do not search them.
-ROUTER_RETUNE_EXTENSIONS: tuple[str, ...] = (
+ROUTER_KNOB_DEFAULTS = THRESHOLD_DOMAINS
+# Knobs of the linear policy, under the names a router section took while that
+# policy was the default; ``router_temperature`` is the live name of ``temperature``.
+_LINEAR_POLICY_KNOBS = (
+    "overlap_score_credit",
+    "prefill_load_scale",
+    "temperature",
+    "router_temperature",
     "overlap_score_credit_decay",
     "decode_active_request_weight",
 )
-_STARTUP_OVERLAP_ACCOUNTING = (
-    "the startup KvRouterConfig also feeds it to the router's overlap "
-    "accounting (effective cached tokens), which a runtime update does not "
-    "change, so a candidate replay would score a router no update can produce"
-)
-# ``PolicyParameters`` retune rejects, mapped to the reason its error gives.
-ROUTER_NOT_RETUNABLE: dict[str, str] = {
-    "host_cache_hit_weight": _STARTUP_OVERLAP_ACCOUNTING,
-    "disk_cache_hit_weight": _STARTUP_OVERLAP_ACCOUNTING,
-    "shared_cache_multiplier": (
-        "a router started with it at 0 builds no KV fetch inputs and a runtime "
-        "update cannot add them, so retune keeps it at its startup value"
-    ),
-}
+
+
+def _reject_linear_policy_knobs(value: Any) -> None:
+    """Fail on a linear-policy knob with the names of the knobs to tune instead."""
+    if not isinstance(value, Mapping):
+        return
+    written = [name for name in _LINEAR_POLICY_KNOBS if name in value]
+    if written:
+        raise ValueError(
+            f"{join_names(written)} {'belongs' if len(written) == 1 else 'belong'} "
+            "to the dynamo-linear-cost-fn policy; the default two-tier policy is "
+            "tuned with cache_threshold, balance_abs_threshold and "
+            "balance_rel_threshold"
+        )
 
 
 class PrefillLoadModel(BaseModel):
@@ -153,9 +145,9 @@ class RouterPredictionConfig(BaseModel):
     policy: Policy = "round_robin"
     prefill_load_model: PrefillLoadModel = Field(default_factory=PrefillLoadModel)
     ais_perf_model: dict[str, Any] | list[dict[str, Any]] | None = None
-    overlap_score_credit: StrictFiniteFloat | None = None
-    prefill_load_scale: StrictFiniteFloat | None = None
-    temperature: StrictFiniteFloat | None = None
+    cache_threshold: StrictFiniteFloat | None = None
+    balance_abs_threshold: StrictFiniteFloat | None = None
+    balance_rel_threshold: StrictFiniteFloat | None = None
     # --no-router-kv-events: the router indexes its own routing decisions instead.
     use_kv_events: StrictBool | None = None
     conversation_affinity: ConversationAffinityConfig | None = None
@@ -163,15 +155,21 @@ class RouterPredictionConfig(BaseModel):
     # A worker-selection policy it selects replaces the default cost function.
     policy_config: str | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _validate_no_linear_policy_knobs(cls, value: Any) -> Any:
+        _reject_linear_policy_knobs(value)
+        return value
+
     @field_validator("ais_perf_model", mode="before")
     @classmethod
     def _validate_ais_perf_model(cls, value: Any) -> Any:
         return _check_ais_perf_model(value)
 
     @field_validator(
-        "overlap_score_credit",
-        "prefill_load_scale",
-        "temperature",
+        "cache_threshold",
+        "balance_abs_threshold",
+        "balance_rel_threshold",
         "use_kv_events",
         mode="before",
     )
@@ -186,10 +184,10 @@ class RouterPredictionConfig(BaseModel):
         if self.policy == "round_robin":
             conflicts = {
                 "conversation_affinity",
-                "overlap_score_credit",
+                "cache_threshold",
                 "policy_config",
-                "prefill_load_scale",
-                "temperature",
+                "balance_abs_threshold",
+                "balance_rel_threshold",
                 "use_kv_events",
             }.intersection(self.model_fields_set)
             if self.prefill_load_model.type != "none" or conflicts:
@@ -198,12 +196,12 @@ class RouterPredictionConfig(BaseModel):
                     f"rejects KV-router knobs {sorted(conflicts)}"
                 )
         else:
-            if self.overlap_score_credit is None:
-                self.overlap_score_credit = 1.0
-            if self.prefill_load_scale is None:
-                self.prefill_load_scale = 1.0
-            if self.temperature is None:
-                self.temperature = 0.0
+            for name, default in DEFAULT_THRESHOLDS.items():
+                value = getattr(self, name)
+                if value is None:
+                    setattr(self, name, default)
+                else:
+                    validate_threshold(name, value)
         if self.ais_perf_model is not None and self.prefill_load_model.type != "ais":
             raise ValueError(
                 "router.ais_perf_model requires router.prefill_load_model.type: ais"
@@ -221,9 +219,9 @@ class RouterRecommendationConfig(BaseModel):
         default_factory=PrefillLoadRecommendationModel
     )
     ais_perf_model: dict[str, Any] | list[dict[str, Any]] | None = None
-    overlap_score_credit: RouterKnobDomain | None = None
-    prefill_load_scale: RouterKnobDomain | None = None
-    temperature: RouterKnobDomain | None = None
+    cache_threshold: RouterKnobDomain | None = None
+    balance_abs_threshold: RouterKnobDomain | None = None
+    balance_rel_threshold: RouterKnobDomain | None = None
 
     @field_validator("ais_perf_model", mode="before")
     @classmethod
@@ -231,9 +229,9 @@ class RouterRecommendationConfig(BaseModel):
         return _check_ais_perf_model(value)
 
     @field_validator(
-        "overlap_score_credit",
-        "prefill_load_scale",
-        "temperature",
+        "cache_threshold",
+        "balance_abs_threshold",
+        "balance_rel_threshold",
         mode="before",
     )
     @classmethod
@@ -245,6 +243,7 @@ class RouterRecommendationConfig(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _apply_conditional_defaults(cls, value: Any) -> Any:
+        _reject_linear_policy_knobs(value)
         if not isinstance(value, Mapping):
             return value
         raw_policy = value.get("policy")
@@ -268,9 +267,9 @@ class RouterRecommendationConfig(BaseModel):
         )
         if policies == {"round_robin"}:
             conflicts = {
-                "overlap_score_credit",
-                "prefill_load_scale",
-                "temperature",
+                "cache_threshold",
+                "balance_abs_threshold",
+                "balance_rel_threshold",
             }.intersection(self.model_fields_set)
             load_types = (
                 set(self.prefill_load_model.type.choices)
@@ -298,14 +297,25 @@ class RouterRecommendationConfig(BaseModel):
                     "router policy domain containing round_robin requires "
                     "prefill_load_model.type to include none"
                 )
-        for name in (
-            "overlap_score_credit",
-            "prefill_load_scale",
-            "temperature",
-        ):
+        for name in THRESHOLD_DOMAINS:
             domain = getattr(self, name)
-            if isinstance(domain, NumericRange) and domain.range.min < 0:
-                raise ValueError(f"router.{name} range requires min >= 0")
+            if isinstance(domain, NumericRange):
+                validate_threshold(name, domain.range.min)
+                validate_threshold(name, domain.range.max)
+                if (
+                    name == "balance_abs_threshold"
+                    and domain.range.min != domain.range.max
+                    and (
+                        domain.range.step is None
+                        or not float(domain.range.step).is_integer()
+                    )
+                ):
+                    raise ValueError("balance_abs_threshold requires an integer step")
+            elif domain is not None:
+                for value in (
+                    domain.choices if isinstance(domain, Choices) else [domain]
+                ):
+                    validate_threshold(name, value)
         if self.ais_perf_model is not None:
             load_types = (
                 set(self.prefill_load_model.type.choices)
@@ -321,32 +331,17 @@ class RouterRecommendationConfig(BaseModel):
 
 
 # Live names a retune domain might be written with -> the public name to use.
+# The thresholds have the same public and live name.
 _ROUTER_LIVE_NAME_HINTS = {
-    **{
-        live: public for public, live in ROUTER_PUBLIC_TO_LIVE.items() if live != public
-    },
     "router_mode": "policy",
     "router_prefill_load_model": "prefill_load_model.type",
 }
 
 
 class RouterRetuneConfig(RouterRecommendationConfig):
-    """``retune.router``: the recommendation schema plus retune extension knobs.
-
-    Syntax, validation and default domains are the recommendation ones. Two
-    differences follow from retuning a running KV router:
-
-    - ``policy`` is fixed at startup and retune requires ``kv_router``, so it
-      defaults to ``kv_router`` and rejects any other domain.
-      ``prefill_load_model.type`` is fixed at startup too; the caller checks
-      an explicit value against the startup one.
-    - The ``ROUTER_RETUNE_EXTENSIONS`` knobs have no AISimulate default
-      domain: omitted, they keep their current value.
-    """
+    """Retune uses the recommendation domains for the running default policy."""
 
     policy: PolicyDomain = "kv_router"
-    overlap_score_credit_decay: RouterKnobDomain | None = None
-    decode_active_request_weight: RouterKnobDomain | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -359,9 +354,6 @@ class RouterRetuneConfig(RouterRecommendationConfig):
                     f"retune.router.{live} is not a public router name; "
                     f"write {public} instead"
                 )
-        for name, reason in ROUTER_NOT_RETUNABLE.items():
-            if name in value:
-                raise ValueError(f"retune.router.{name} is not retunable: {reason}")
         if "ais_perf_model" in value:
             raise ValueError(
                 "retune.router.ais_perf_model is not supported: a running router "
@@ -375,21 +367,6 @@ class RouterRetuneConfig(RouterRecommendationConfig):
             )
         return value
 
-    @field_validator(*ROUTER_RETUNE_EXTENSIONS, mode="before")
-    @classmethod
-    def _reject_explicit_null_extension(cls, value: Any) -> Any:
-        if value is None:
-            raise ValueError("Router numeric knobs do not accept null")
-        return value
-
-    @model_validator(mode="after")
-    def _validate_extension_ranges(self) -> RouterRetuneConfig:
-        for name in ROUTER_RETUNE_EXTENSIONS:
-            domain = getattr(self, name)
-            if isinstance(domain, NumericRange) and domain.range.min < 0:
-                raise ValueError(f"router.{name} range requires min >= 0")
-        return self
-
 
 class RouterSearchSpace(BaseModel):
     """Normalized legacy Sweeper provider input."""
@@ -397,14 +374,15 @@ class RouterSearchSpace(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     mode: list[str] = Field(default_factory=lambda: ["kv_router", "round_robin"])
-    overlap_score_credit: list[float] = Field(
-        default_factory=lambda: list(OVERLAP_SCORE_CREDIT_DEFAULTS)
+    cache_threshold: list[float] = Field(
+        default_factory=lambda: list(THRESHOLD_DOMAINS["cache_threshold"])
     )
-    prefill_load_scale: list[float] = Field(
-        default_factory=lambda: list(PREFILL_LOAD_SCALE_DEFAULTS)
+    balance_abs_threshold: list[float] = Field(
+        default_factory=lambda: list(THRESHOLD_DOMAINS["balance_abs_threshold"])
     )
-    temperature: list[float] = Field(default_factory=lambda: list(TEMPERATURE_DEFAULTS))
-
+    balance_rel_threshold: list[float] = Field(
+        default_factory=lambda: list(THRESHOLD_DOMAINS["balance_rel_threshold"])
+    )
     prefill_load_model_type: list[str] = Field(default_factory=lambda: ["none"])
     active_decode_blocks_threshold: int | None = None
     active_prefill_tokens_threshold: int | None = None
@@ -415,23 +393,17 @@ class RouterSearchSpace(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _normalize_public_schema(cls, value: Any) -> Any:
+        _reject_linear_policy_knobs(value)
         if not isinstance(value, Mapping) or "policy" not in value:
             return value
         public = dict(value)
         normalized = {
             "public_schema": True,
             "mode": domain_choices(public.pop("policy"), ["kv_router", "round_robin"]),
-            "overlap_score_credit": domain_choices(
-                public.pop("overlap_score_credit", None),
-                list(OVERLAP_SCORE_CREDIT_DEFAULTS),
-            ),
-            "prefill_load_scale": domain_choices(
-                public.pop("prefill_load_scale", None),
-                list(PREFILL_LOAD_SCALE_DEFAULTS),
-            ),
-            "temperature": domain_choices(
-                public.pop("temperature", None), list(TEMPERATURE_DEFAULTS)
-            ),
+            **{
+                key: domain_choices(public.pop(key, None), list(values))
+                for key, values in THRESHOLD_DOMAINS.items()
+            },
         }
         load_model = public.pop("prefill_load_model", None)
         raw_type = load_model.get("type") if isinstance(load_model, Mapping) else None
@@ -459,28 +431,12 @@ class RouterSearchSpace(BaseModel):
                     f"{name} has invalid choices {string_invalid}; "
                     f"allowed: {sorted(allowed)}"
                 )
-        numeric_domains: tuple[
-            tuple[str, list[float], frozenset[float]],
-            ...,
-        ] = (
-            ("overlap_score_credit", self.overlap_score_credit, OVERLAP_SCORE_CREDITS),
-            ("prefill_load_scale", self.prefill_load_scale, PREFILL_LOAD_SCALES),
-            ("temperature", self.temperature, TEMPERATURES),
-        )
-        for name, numeric_values, legacy_allowed in numeric_domains:
-            if not numeric_values:
+        for name in THRESHOLD_DOMAINS:
+            values = getattr(self, name)
+            if not values:
                 raise ValueError(f"{name} must list at least one choice")
-            numeric_invalid = (
-                [
-                    value
-                    for value in numeric_values
-                    if not math.isfinite(value) or value < 0.0
-                ]
-                if self.public_schema
-                else [value for value in numeric_values if value not in legacy_allowed]
-            )
-            if numeric_invalid:
-                raise ValueError(f"{name} has invalid choices {numeric_invalid}")
+            for value in values:
+                validate_threshold(name, value)
         if "kv_router" not in self.mode:
             return self
         admission_pins = {

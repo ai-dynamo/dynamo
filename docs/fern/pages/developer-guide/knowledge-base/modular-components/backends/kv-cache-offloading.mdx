@@ -91,7 +91,7 @@ Earlier SGLang versions do not emit `medium=CPU_PINNED` for Host-tier residency,
 
 You also need:
 
-- Dynamo router started with `--shared-cache-type hicache` (see [Configuration](#configuration)).
+- Dynamo router started with `--shared-cache-type hicache` and the `dynamo-linear-cost-fn` policy (see [Configuration](#configuration)).
 - A Mooncake master with KV events enabled. This requires the event publisher introduced by [kvcache-ai/Mooncake#2214](https://github.com/kvcache-ai/Mooncake/pull/2214) until that change is available in a Mooncake release.
 - A Mooncake KV event endpoint reachable from the Dynamo frontend host. Worker-side Mooncake config (event endpoint, page size, TP/PP layout, split-head layout, and prefetch threshold) is published automatically through each worker's registration metadata.
 
@@ -186,6 +186,7 @@ Launch additional workers on other GPUs / hosts with the same Mooncake config so
 **Dynamo frontend** - configure the Mooncake event endpoint and enable tier-aware routing:
 
 ```bash
+DYN_ROUTER_WORKER_SELECTION_POLICY=dynamo-linear-cost-fn \
 DYN_MOONCAKE_KV_EVENTS_ENDPOINT=tcp://mooncake-master.internal:5557 \
 python -m dynamo.frontend \
   --http-port 8000 \
@@ -219,7 +220,7 @@ connector options, see
 | Flag | Env var | Default | Description |
 | --- | --- | --- | --- |
 | `--router-host-cache-hit-weight` | `DYN_ROUTER_HOST_CACHE_HIT_WEIGHT` | `0.75` | Credit for CPU-tier prefix overlap relative to GPU overlap. |
-| `--router-prefill-load-scale` | `DYN_ROUTER_PREFILL_LOAD_SCALE` | `1.0` | Scales the prompt-side prefill load that remains after cache-overlap and lower-tier credits are subtracted. Deprecated: set `prefill_load_scale` in the router policy file instead. |
+| `--router-prefill-load-scale` | `DYN_ROUTER_PREFILL_LOAD_SCALE` | `1.0` | Applies only under `dynamo-linear-cost-fn`; the default policy ignores it. Scales the prompt-side prefill load that remains after cache-overlap and lower-tier credits are subtracted. Deprecated: set `prefill_load_scale` in the router policy file instead. |
 
 Tune these values for your workload only after [verifying](#verification) that
 CPU-tier events reach the router. See
@@ -235,7 +236,7 @@ for the full router reference.
 | `--shared-cache-multiplier` | `DYN_SHARED_CACHE_MULTIPLIER` | `0.5` with `--shared-cache-type hicache`, otherwise `0` | Discount factor for shared-pool hits. `0.0` ignores them; `0.5` treats a shared hit as half a device hit; `1.0` treats shared and device hits equally. Deprecated: set `shared_cache_multiplier` in the router policy file instead. |
 | -                           | `DYN_MOONCAKE_KV_EVENTS_ENDPOINT` | unset | Mooncake PUB endpoint consumed by the frontend. When unset, Dynamo uses one consistently advertised worker endpoint. |
 
-Set `shared_cache_multiplier` in the [default policy parameters](../router/configuration-and-tuning.md#configure-the-default-policy). The default is `0.5` when shared cache is enabled. The legacy flag and environment variable are deprecated; per-request score overrides do not apply to the default policy.
+Select `dynamo-linear-cost-fn` for shared-cache credit. The default selector counts device and host-pinned overlap only. Set `shared_cache_multiplier` in the [linear policy parameters](../router/configuration-and-tuning.md#configure-the-linear-policy). The default is `0.5` when shared cache is enabled. The legacy flag and environment variable are deprecated; per-request score overrides do not apply to the default policy.
 
 <Warning>
 During a mixed-version rollout, set `--shared-cache-multiplier 0.5` explicitly on workers that advertise HiCache routing configuration until all frontends support policy-owned defaults. Older frontends interpret an omitted multiplier as zero and give shared-cache hits no scoring credit. Use your existing value if you have tuned this multiplier.
@@ -319,7 +320,7 @@ If the event stream starts after Mooncake already contains objects, the shared-p
 
 #### Scoring
 
-For each candidate worker, the router computes a **logit** (lower wins):
+Shared-cache credit applies under `dynamo-linear-cost-fn`, which the frontend command in the setup above selects with `DYN_ROUTER_WORKER_SELECTION_POLICY`; the default policy counts device and host-pinned overlap only. For each candidate worker, the linear policy computes a **logit** (lower wins):
 
 ```text
 # Without shared cache
@@ -452,7 +453,7 @@ curl -s localhost:8000/metrics | grep shared_cache
 | `shared_cache_hit_rate` is always 0                     | Event endpoint missing, unreachable, or connected after objects were stored | Set `DYN_MOONCAKE_KV_EVENTS_ENDPOINT` on the frontend and inspect `dynamo_router_shared_cache_errors_total`. |
 | Events only ever carry `medium=GPU`                     | SGLang older than 0.5.11 or a custom build missing [PR #22894](https://github.com/sgl-project/sglang/pull/22894) | Upgrade to SGLang 0.5.11 or later. |
 | Workers registered but router never tracks shared cache | `--shared-cache-type` left at default `none`                                | Set `--shared-cache-type hicache` on the frontend.                                        |
-| Shared hits do not affect worker selection              | `--shared-cache-multiplier 0.0`                                             | Raise the multiplier - typical starting range is `0.3`–`0.7`.                             |
+| Shared hits do not affect worker selection              | The default policy is in use, or `--shared-cache-multiplier 0.0`            | Select `dynamo-linear-cost-fn`, then raise the multiplier - typical starting range is `0.3`–`0.7`. |
 | Page-size mismatch warnings                              | Router `--page-size` doesn't match worker `--page-size`                      | They must agree; the router hashes pages using the worker's page size.                        |
 | Mooncake page-size mismatch on a DCP worker              | DCP widens radix-event blocks but Mooncake objects retain the physical page size | DCP with Mooncake shared-cache tracking is unsupported; use `--shared-cache-type none`.     |
 | Router logs "no workers have HiCache enabled"            | No worker published `sglang_hicache_mooncake` metadata                       | Confirm workers started with `--hicache-storage-backend mooncake`.                            |

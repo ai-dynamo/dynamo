@@ -68,9 +68,9 @@ const liveRetuneShardRequestSpec = `{
       "router": {
         "policy": "kv_router",
         "prefill_load_model": {"type": "none"},
-        "overlap_score_credit": {"choices": [0.5, 1.0]},
-        "prefill_load_scale": {"choices": [1.0, 2.0]},
-        "temperature": {"choices": [0.0, 0.5]}
+        "cache_threshold": {"choices": [0.5, 1.0]},
+        "balance_rel_threshold": {"choices": [1.0, 2.0]},
+        "balance_abs_threshold": {"choices": [0.0, 5.0]}
       },
       "optimizer": {
         "algorithm": "random",

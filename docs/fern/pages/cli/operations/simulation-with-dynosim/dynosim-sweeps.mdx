@@ -66,9 +66,9 @@ engine:
 router:
   policy: {choices: [round_robin, kv_router]}
   prefill_load_model: {type: none}
-  overlap_score_credit: {choices: [0.5, 1.0]}
-  prefill_load_scale: {choices: [0.5, 1.0]}
-  temperature: {choices: [0.0, 0.2]}
+  cache_threshold: {choices: [0.5, 0.75]}
+  balance_abs_threshold: {choices: [16, 32]}
+  balance_rel_threshold: {choices: [1.1, 1.5]}
 optimization:
   target: throughput
   constraints: {max_candidate_gpus: 2}
@@ -85,7 +85,7 @@ dgd:
   output_file: deployment.yaml
   generator: aic
   format: manifest
-  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.9.0
   num_gpus_per_node: 8
 ```
 
@@ -94,7 +94,11 @@ scheduler domains add independent search dimensions. `engine.model` identifies t
 AISimulate evaluates and that the generated DGD serves. `dgd.name` is only the Kubernetes resource
 name, while `dgd.output_file` is the output filename relative to `--output-dir`. Neither field
 selects the model. `dgd.namespace` is optional; when omitted or empty, the output manifest does not
-set `metadata.namespace`.
+set `metadata.namespace`. Because this search includes the Router thresholds, the runtime must be
+Dynamo 1.9.0 or later: an earlier runtime does not read them, so the adapter rejects such a
+candidate. The `1.9.0` image tag is published with that release. Until then, name a nightly image
+such as `nvcr.io/nvidia/ai-dynamo/vllm-runtime-nightly:latest` and set
+`runtime_version_override: 1.9.0`.
 
 To search Planner settings too, add `planner: {}`. The default search keeps the scaling presets
 compatible with the optimization target: throughput and latency objectives retain disabled and
@@ -153,7 +157,7 @@ dgd:
   name: qwen
   format: kustomize
   output_dir: qwen
-  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+  runtime_image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.9.0
   num_gpus_per_node: 8
 ```
 

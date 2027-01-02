@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The `kvcr` preset credits blocks a worker can copy from a KV transfer source; the router
-//! commits the selected worker to that copy. The default policy credits no copy.
+//! commits the selected worker to that copy. The linear policy credits no copy.
 
 mod support;
 use dynamo_kv_indexer::{KvTransferCandidateSource, KvTransferCandidates};
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_kv_router::plugins::worker_selection::*;
-use dynamo_router_policies::{default_policy, default_policy_with_rng, kvcr_policy};
+use dynamo_router_policies::{kvcr_policy, linear_policy, linear_policy_with_rng};
 use dynamo_scheduler::host::WorkerSelector;
 use dynamo_scheduler::host::{
     KvHintTransferWorkerMetadata, KvTransferEnforcement, SchedulingRequest, WorkerConfigLike,
@@ -176,7 +176,7 @@ fn idle_worker_that_can_fetch_beats_a_busy_cached_one() {
     // The default credits no fetch, so A still wins; the router still names C for it.
     assert_eq!(
         select_with(
-            default_policy(SelectionConfig::from(&config(0.5)), "test"),
+            linear_policy(SelectionConfig::from(&config(0.5)), "test"),
             &workers,
             &request,
         ),
@@ -244,7 +244,7 @@ fn seeded_selection_matches_reference_with_fetchable_prefixes() {
                 "test",
                 42,
             );
-            let plugin = default_policy_with_rng(
+            let plugin = linear_policy_with_rng(
                 SelectionConfig::from(&config),
                 "test",
                 Some(std::sync::Arc::new(parking_lot::Mutex::new(
@@ -269,7 +269,7 @@ fn seeded_selection_matches_reference_with_fetchable_prefixes() {
 }
 
 /// `kvcr` reads copy offers, which commits the selected worker to its copy, only when the
-/// multiplier gives copies credit. The default policy never reads them.
+/// multiplier gives copies credit. The linear policy never reads them.
 #[test]
 fn kvcr_reads_copy_offers_only_with_a_positive_multiplier() {
     use dynamo_kv_router::plugins::WorkerInputs;
@@ -286,7 +286,7 @@ fn kvcr_reads_copy_offers_only_with_a_positive_multiplier() {
         SelectionConfig::from(&config(0.5)),
         "test"
     )));
-    assert!(!reads_offers(default_policy(
+    assert!(!reads_offers(linear_policy(
         SelectionConfig::from(&config(0.5)),
         "test"
     )));

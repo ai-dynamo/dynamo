@@ -77,7 +77,6 @@ from dynamo.planner.reconfiguration import (
 )
 from dynamo.planner.retune.domains import (
     LOAD_SCALING_DOWN_SENSITIVITY,
-    OVERLAP_SCORE_CREDIT,
     SCALING_POLICY_KEYS,
     PlannerDomain,
     PredictorCandidate,
@@ -1230,24 +1229,12 @@ def startup_router_domain(
     if startup_router_json.get("overlap_score_weight") is not None:
         raise ValueError(
             "retune.router cannot be used with the deprecated "
-            "overlap_score_weight, which overrides prefill_load_scale"
+            "overlap_score_weight, which sets linear policy weights that "
+            "retune does not search"
         )
     if startup_router_json.get("conditional_disagg_enabled"):
-        raise ValueError(
-            "retune.router does not support conditional disaggregation: "
-            "replay and live resolve decode credit differently"
-        )
+        raise ValueError("retune.router does not support conditional disaggregation")
 
-    def router_maps(router: Mapping[str, float]) -> dict[str, dict[str, float]]:
-        config = KvRouterConfig.from_json(json.dumps({**startup_router_json, **router}))
-        return {wt: dict(config.policy_parameters(wt)) for wt in worker_types}
-
-    # A worker type that starts with no overlap credit can never get it.
-    zero_credit = {
-        worker_type
-        for worker_type, parameters in router_maps({}).items()
-        if worker_type != "decode" and parameters[OVERLAP_SCORE_CREDIT] == 0
-    }
     # The schema keeps prefill_load_model.type at its startup value.
     startup_load_model = json.loads(
         KvRouterConfig.from_json(json.dumps(dict(startup_router_json))).to_json()
@@ -1255,26 +1242,22 @@ def startup_router_domain(
     domain = expand_router_domain(
         retune,
         startup_load_model=startup_load_model,
-        zero_startup_credit=bool(zero_credit),
     )
     # The schema admits only PolicyParameters names, with the bounds
     # KvRouterConfig checks; resolving every candidate also guards against
     # the two drifting apart.
     for point in grid_points(domain):
         try:
-            maps = router_maps(point.router)
+            config = KvRouterConfig.from_json(
+                json.dumps({**startup_router_json, **point.router})
+            )
+            for worker_type in worker_types:
+                config.policy_parameters(worker_type)
         except ValueError as error:
             raise ValueError(
                 f"retune.router candidate {point.router} is not a valid "
                 f"router configuration: {error}"
             ) from None
-        for worker_type in zero_credit:
-            if maps[worker_type][OVERLAP_SCORE_CREDIT] != 0:
-                raise ValueError(
-                    f"retune.router candidate {point.router} gives the "
-                    f"{worker_type} router overlap_score_credit > 0, but its "
-                    "startup credit is 0 (a live router rejects that update)"
-                )
     return domain
 
 

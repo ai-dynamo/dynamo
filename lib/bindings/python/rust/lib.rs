@@ -548,18 +548,68 @@ pub(crate) fn router_plugins(config: &KvRouterConfig) -> anyhow::Result<RouterPl
 
     #[cfg(not(feature = "custom-policy"))]
     {
-        if let Some(instance) = config.selected_worker_selection_policy_instance()? {
-            anyhow::bail!(
-                "worker-selection instance {instance:?} is configured, but this Dynamo build has no linked router plugin catalog; rebuild with --features custom-policy"
-            );
-        }
-        if config.request_classifier_config()?.is_some() {
-            anyhow::bail!(
-                "request_classifier is configured, but no router plugin catalog is installed; rebuild with --features custom-policy"
-            );
-        }
-        Ok(dynamo_router_host::plugins::router_plugin_registry().resolve_plugins(config)?)
+        router_plugins_without_catalog(
+            &dynamo_router_host::plugins::router_plugin_registry(),
+            config,
+        )
     }
+}
+
+/// What a build without the policy catalog resolves from `registry`. The registry every host
+/// links still holds the default, the linear policy and the routing modes. It rejects any other
+/// configured policy and lists the linked ones. Tests compile this in every build, so CI runs
+/// this branch.
+#[cfg(any(test, not(feature = "custom-policy")))]
+fn router_plugins_without_catalog(
+    registry: &dynamo_kv_router::plugins::RouterPluginRegistry,
+    config: &KvRouterConfig,
+) -> anyhow::Result<RouterPlugins> {
+    if config.request_classifier_config()?.is_some() {
+        anyhow::bail!(
+            "request_classifier is configured, but no router plugin catalog is installed; rebuild with --features custom-policy"
+        );
+    }
+    Ok(registry.resolve_plugins(config)?)
+}
+
+/// A build without the policy catalog can still select the linear policy, and it rejects a
+/// policy that only the catalog links. The test builds the catalog-free registry itself, so it
+/// does not depend on the process-wide one.
+#[cfg(test)]
+#[test]
+fn build_without_the_catalog_selects_the_linear_policy() {
+    let select = |policy: &str| {
+        let path = std::env::temp_dir().join(format!(
+            "dynamo-router-policy-{}-{policy}.yaml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            format!("worker_selection:\n  aggregated: {policy}\n"),
+        )
+        .unwrap();
+        let config = KvRouterConfig {
+            router_policy_config: Some(path.display().to_string()),
+            ..Default::default()
+        };
+        let plugins =
+            router_plugins_without_catalog(&dynamo_router_policies::default_registry(), &config);
+        std::fs::remove_file(&path).unwrap();
+        plugins
+    };
+
+    let plugins = select("dynamo-linear-cost-fn").unwrap();
+    assert!(plugins.has_custom_worker_selection());
+
+    let Err(error) = select("kvcr") else {
+        panic!("a policy only the catalog links must fail resolution");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("unknown worker-selection policy type \"kvcr\""),
+        "{error}"
+    );
 }
 
 #[cfg(test)]

@@ -1911,6 +1911,7 @@ mod tests {
     use dynamo_scheduler::host::{
         PrefillLoadEstimator, RouterPrefillLoadModel, TrackingHashAlgorithm,
     };
+    use dynamo_worker_selection::host::TwoTierThresholdsHostExt;
     use rustc_hash::FxHashMap;
     use serde_json::Value;
     use tempfile::NamedTempFile;
@@ -4123,6 +4124,54 @@ policy_classes:
         .unwrap()
     }
 
+    /// A role that names the two-tier policy replays on the selector seed as the default does:
+    /// with the same seed and arrivals it places every request where the default does,
+    /// whichever registry resolves the name.
+    #[test]
+    fn a_named_two_tier_role_replays_on_the_selector_seed() {
+        let policy = NamedTempFile::new().unwrap();
+        std::fs::write(
+            policy.path(),
+            "worker_selection:\n  aggregated: dynamo-two-tier-cost-fn\n",
+        )
+        .unwrap();
+        let named = KvRouterConfig {
+            router_policy_config: Some(policy.path().display().to_string()),
+            ..router_config()
+        };
+        // What the Python bindings pass: the host's registry, whose policies are unseeded.
+        let mut host = dynamo_router_policies::default_registry();
+        dynamo_router_policies::register(&mut host).unwrap();
+        let args = replay_args();
+        // Eight distinct prompts on eight idle workers: each pick is a draw among the idle ones.
+        let placements = |config: KvRouterConfig, plugins: Option<&_>| {
+            let mut placement = KvRouterPlacement::new_with_selector_seed(
+                &args,
+                Some(config),
+                None,
+                &topology(8, 1, false),
+                Some(7),
+                WorkerType::Aggregated,
+                plugins,
+            )
+            .unwrap();
+            (0..8)
+                .map(|id| {
+                    placement
+                        .router
+                        .on_request_arrival(&request(id + 1, id as u32), None, 0.0)
+                        .unwrap()
+                        .admissions[0]
+                        .worker_idx
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let default = placements(router_config(), None);
+        assert_eq!(placements(named.clone(), None), default);
+        assert_eq!(placements(named, Some(&host)), default);
+    }
+
     fn assert_fetches_from_a_peer(placement: &Placement) {
         assert_ne!(
             placement
@@ -4234,7 +4283,13 @@ policy_classes:
                 Some(if kv_fetch {
                     with_kv_fetch_hints(router_config())
                 } else {
-                    router_config()
+                    // Place the initial load by its one cached block, then favor the idle target.
+                    let mut config = router_config();
+                    config.two_tier = config
+                        .two_tier
+                        .with_cache_threshold(0.0)
+                        .with_balance_abs_threshold(0.0);
+                    config
                 }),
                 None,
                 &topology,

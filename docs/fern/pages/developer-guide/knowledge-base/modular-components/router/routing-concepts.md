@@ -19,7 +19,7 @@ KV cache reuse introduces complexity to LLM serving load balancing. While it can
 
 ![On the request path, the request's tokens are hashed into blocks. The slot tracker supplies each worker's active prefill and decode load, and the KV indexer supplies prefix hits per cache tier (device, host, disk, shared). The cost function adds prefill and decode cost and the router dispatches to the lowest-cost worker. On the cache event path, backend workers publish KV events (stored, removed, cleared) on the event plane, and the KV indexer applies them.](../../../../../assets/img/router-kv-routing-overview.svg)
 
-The cost function combines three worker-specific cost terms:
+The default [two-tier policy](two-tier-policy.mdx) compares active-request imbalance and weighted prefix overlap. The following cost calculation applies to `dynamo-linear-cost-fn`, which combines three worker-specific terms:
 
 - **Prefill cost**: Active prompt work already assigned to the worker plus the incoming request's uncached prompt work. Device, host, disk, and shared-cache hits reduce this cost according to their configured credits.
 - **Decode cost**: Active KV blocks already assigned to the worker plus the blocks projected for the incoming request.
@@ -63,7 +63,7 @@ For the flags that enable these models, see [Configuration and Tuning](configura
 
 ## Worker Selection
 
-The router selects the worker with the lowest cost. When `router_temperature` is set to a non-zero value, the router uses softmax sampling on the normalized cost logits to introduce randomness in the selection, which can help with load distribution.
+The linear policy selects the worker with the lowest cost. When `router_temperature` is set to a non-zero value, the router uses softmax sampling on the normalized cost logits to introduce randomness in the selection, which can help with load distribution.
 
 Before scoring, the router filters candidates by request allow-lists, exact pins, DP-rank bounds, required taints, and busy-threshold overload state. For those hard eligibility rules, see [Router Filtering](worker-filtering.md).
 

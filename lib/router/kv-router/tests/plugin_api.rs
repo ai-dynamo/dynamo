@@ -193,6 +193,27 @@ fn plugins_resolve_through_the_registry() {
     let _: Result<RouterPlugins, RouterPluginRegistryError> = Ok(RouterPlugins::default());
 }
 
+/// A policy factory reads the router's two-tier thresholds through `SelectionConfig::two_tier`.
+#[test]
+fn policy_factories_read_the_routers_two_tier_thresholds() {
+    let config: KvRouterConfig = serde_json::from_value(serde_json::json!({
+        "cache_threshold": 0.25,
+        "balance_abs_threshold": 8.0,
+    }))
+    .unwrap();
+    let selection_config = SelectionConfig::from(&config);
+    let context = WorkerSelectionPolicyContext::new(
+        &selection_config,
+        WorkerType::Aggregated,
+        RoutingPartitionRef::new("model", "default"),
+    );
+
+    let thresholds: TwoTierThresholds = context.selection_config().two_tier();
+    assert_eq!(thresholds.cache_threshold(), 0.25);
+    assert_eq!(thresholds.balance_abs_threshold(), 8.0);
+    assert_eq!(thresholds.balance_rel_threshold(), 1.1);
+}
+
 /// Reads the host's in-flight counts lazily, the way a least-loaded picker does.
 struct ActiveRequestsPicker;
 

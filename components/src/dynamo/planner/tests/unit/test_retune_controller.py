@@ -47,25 +47,25 @@ ORIGIN_MS = 1_000_000.0
 INTERVAL = 60.0
 GRACE = 5.0
 STEP = 5.0
-# AISimulate recommend syntax; prefill_load_scale is pinned (an omitted knob
+# AISimulate recommend syntax; balance_rel_threshold is pinned (an omitted knob
 # searches its default domain), so it is a one-value dimension.
 ROUTER = {
-    "overlap_score_credit": {"choices": [0.0, 1.0]},
-    "prefill_load_scale": 1.0,
-    "temperature": {"choices": [0.0, 0.5]},
+    "cache_threshold": {"choices": [0.0, 1.0]},
+    "balance_rel_threshold": 1.0,
+    "balance_abs_threshold": {"choices": [0.0, 5.0]},
 }
 
 
-def _router_point(credit, temperature):
+def _router_point(cache_threshold, balance_abs_threshold):
     return {
-        "overlap_score_credit": credit,
-        "prefill_load_scale": 1.0,
-        "router_temperature": temperature,
+        "cache_threshold": cache_threshold,
+        "balance_rel_threshold": 1.0,
+        "balance_abs_threshold": balance_abs_threshold,
     }
 
 
 STARTUP = RetuneParams(router=_router_point(1.0, 0.0))
-BEST = RetuneParams(router=_router_point(0.0, 0.5))
+BEST = RetuneParams(router=_router_point(0.0, 5.0))
 LSD = "load_scaling_down_sensitivity"
 SENSITIVITY_GRID = {
     "load_sensitivity": {"preset": False},
@@ -144,7 +144,7 @@ def _s2(*, advisory=False, **retune):
 
 
 def _engine(mode="agg", router_mode="kv_router", **router_config):
-    config = {**json.loads(KvRouterConfig().to_json()), **router_config}
+    config = {**json.loads(KvRouterConfig(**STARTUP.router).to_json()), **router_config}
     if mode == "disagg":
         return RetuneEngineSpec(
             prefill_engine_args={},
@@ -246,7 +246,9 @@ def _presweep(winner, entry=None):
 
 def _startup_map(mode="agg", **overrides):
     config = KvRouterConfig.from_json(
-        json.dumps({**json.loads(KvRouterConfig().to_json()), **overrides})
+        json.dumps(
+            {**json.loads(KvRouterConfig(**STARTUP.router).to_json()), **overrides}
+        )
     )
     worker_types = ("prefill", "decode") if mode == "disagg" else ("aggregated",)
     return {
@@ -658,9 +660,7 @@ async def test_applied_router_change_updates_the_desired_map(sweeps, mode):
     assert decision.previous == STARTUP and decision.chosen == BEST
     assert decision.planner_changes == {}
     assert decision.predictor_warmup is None
-    expected = _startup_map(mode, overlap_score_credit=0.0, router_temperature=0.5)
-    # Credit 0 zeroes the cache-tier weights in the Rust resolution.
-    assert all(values["host_cache_hit_weight"] == 0.0 for values in expected.values())
+    expected = _startup_map(mode, cache_threshold=0.0, balance_abs_threshold=5.0)
     assert ticks[-2][1].router_parameters == expected
     assert ticks[-1][1].router_parameters == expected
     assert controller.current_point() == BEST
@@ -669,17 +669,17 @@ async def test_applied_router_change_updates_the_desired_map(sweeps, mode):
 async def test_candidate_set_is_canonical_and_window_independent(sweeps):
     sweeps.default = _best_wins()
     grid = {
-        "overlap_score_credit": {"choices": [0.0, 0.5]},
-        "prefill_load_scale": 1.0,
-        "temperature": {"choices": [0.0, 0.5]},
+        "cache_threshold": {"choices": [0.0, 0.5]},
+        "balance_rel_threshold": 1.0,
+        "balance_abs_threshold": {"choices": [0.0, 5.0]},
     }
     controller = _controller(_s1(router=grid))
 
     await _run(controller, 130)
 
     first, second = sweeps.requests
-    # The startup point (credit 1.0) joins the grid as a fifth candidate.
-    points = [(c, t) for c in (0.0, 0.5) for t in (0.0, 0.5)] + [(1.0, 0.0)]
+    # The startup point (cache threshold 1.0) joins the grid as a fifth candidate.
+    points = [(c, t) for c in (0.0, 0.5) for t in (0.0, 5.0)] + [(1.0, 0.0)]
     keys = sorted(RetuneParams(router=_router_point(c, t)).key() for c, t in points)
     assert [candidate.key() for candidate in first.candidates] == keys
     assert first.candidates == second.candidates
@@ -1012,14 +1012,12 @@ async def test_a_baseline_duplicate_is_listed_once_and_kept(sweeps):
             {},
             "prefill_load_model.type is fixed at startup",
         ),
-        ({}, {"overlap_score_credit": 0.0}, "startup credit is 0"),
     ],
     ids=[
         "round-robin",
         "custom-policy",
         "cond-disagg",
         "load-model-pin",
-        "zero-credit-forbids",
     ],
 )
 def test_router_domain_engine_requirements(retune, engine_kwargs, match):
@@ -1049,19 +1047,6 @@ def test_startup_ais_load_model_matches_a_written_ais(written):
             _s1(router={**ROUTER, "prefill_load_model": {"type": "none"}}),
             engine=engine,
         )
-
-
-async def test_zero_startup_credit_collapses_the_default_domain(sweeps):
-    sweeps.default = _scored(lambda _c, _r: 1.0)
-    controller = _controller(
-        _s1(router="default"), engine=_engine(overlap_score_credit=0.0)
-    )
-
-    await _run(controller, 65)
-
-    (request,) = sweeps.requests
-    assert len(request.candidates) == 36
-    assert {c.router["overlap_score_credit"] for c in request.candidates} == {0.0}
 
 
 def test_planner_grid_points_that_do_not_fit_are_dropped(caplog):

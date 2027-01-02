@@ -133,7 +133,6 @@ PLANNER_ADAPTER = "dynamo.planner"
 # are the section narrowed to its one point.
 RETUNE_SWEEP = "retune_sweep"
 _ROLES = ("aggregated", "prefill", "decode")
-_TEMPERATURE = DGDR_ROUTER_KNOBS["temperature"]
 # spec.objective.metric -> AISimulate optimization.target (operator lowering).
 _METRIC_TARGETS = {
     "Throughput": "throughput",
@@ -226,8 +225,7 @@ def plan_shards(
     ``baseline`` and ``startup`` (live knob -> value) each get a
     single-point shard when off the grid.
     With ``probe``, a ``probe`` shard repeats one fixed grid point (the
-    middle value of each knob, a positive temperature when the grid has
-    one) to check common random numbers across Runs. Raises ``ValueError``
+    middle value of each knob) to check common random numbers across Runs. Raises ``ValueError``
     when no split fits or a point does not cover the domain's knobs.
 
     ``planner_points`` (distinct planner points, in order) add one more
@@ -349,17 +347,8 @@ def _product(choices: Mapping[str, tuple[float, ...]]) -> tuple[dict[str, float]
 
 
 def _probe_point(axes: Mapping[str, tuple[float, ...]]) -> dict[str, float]:
-    """The fixed CRN probe point: each knob's middle value; a positive
-    temperature when the grid has one, so the probe exercises sampling."""
-
-    point: dict[str, float] = {}
-    for key, values in axes.items():
-        pool = values
-        if key == _TEMPERATURE:
-            positive = tuple(value for value in values if value > 0)
-            pool = positive or values
-        point[key] = pool[len(pool) // 2]
-    return point
+    """Use each dimension's middle value for the common-random-number probe."""
+    return {key: values[len(values) // 2] for key, values in axes.items()}
 
 
 # ----------------------------------------------------------------- Request

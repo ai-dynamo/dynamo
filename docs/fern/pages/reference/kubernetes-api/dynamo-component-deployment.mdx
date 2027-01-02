@@ -149,17 +149,17 @@ These fields are shared between a standalone DCD and each entry of a DGD `spec.c
     </ParamField>
   </Indent>
   <ParamField path="router" type="RetuneRouterSpec">
-    Optional startup values for the three router parameters, not Planner search domains. All fields must be finite and non-negative. The operator sets existing frontend environment variables and passes the same values to the Planner, which uses ordinary SDK defaults for other router settings. Conflicting command-line or policy-file overrides are not validated by this wiring.
+    Optional startup thresholds for the router's two-tier worker selection, not Planner search domains. When both load gates hold, the router selects the least-loaded worker. Otherwise, when the cache gate holds, it selects the least-loaded of the workers with the largest cached overlap. When neither applies, it selects the least-loaded worker. The operator sets the frontend environment variables `DYN_ROUTER_CACHE_THRESHOLD`, `DYN_ROUTER_BALANCE_ABS_THRESHOLD`, and `DYN_ROUTER_BALANCE_REL_THRESHOLD`, and passes the same values to the Planner, which uses ordinary SDK defaults for other router settings. Conflicting command-line or policy-file overrides are not validated by this wiring.
   </ParamField>
   <Indent>
-    <ParamField path="overlapScoreCredit" type="number" default="1.0">
-      Initial KV overlap credit.
+    <ParamField path="cacheThreshold" type="number" default="0.5">
+      Cache gate. Must be from `0` to `1`. The gate holds when the largest fraction of the request's blocks that any worker has cached is strictly greater than this value.
     </ParamField>
-    <ParamField path="prefillLoadScale" type="number" default="1.0">
-      Initial prefill-load weight.
+    <ParamField path="balanceAbsThreshold" type="number" default="32">
+      Absolute load gate. Must be a non-negative integer. The gate holds when the active request counts of the most and the least loaded workers differ by more than this value.
     </ParamField>
-    <ParamField path="temperature" type="number" default="0.0">
-      Initial router sampling temperature.
+    <ParamField path="balanceRelThreshold" type="number" default="1.1">
+      Relative load gate. Must be at least `1`. The gate holds when the largest active request count among the workers is greater than this multiple of the smallest.
     </ParamField>
   </Indent>
 </Indent>

@@ -4,6 +4,7 @@
 import argparse
 import functools
 import json
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -75,8 +76,41 @@ def _options(**overrides) -> DGDGenerationOptions:
     return DGDGenerationOptions(**values)
 
 
+def _runtime(version: str) -> dict[str, str]:
+    return {"runtime_image": f"nvcr.io/nvidia/ai-dynamo/vllm-runtime:{version}"}
+
+
 def _stub_dgd_finalization(monkeypatch) -> None:
     monkeypatch.setattr(base_module, "_materialize_dgd", lambda dgd, **_kwargs: dgd)
+
+
+def _frontend_router_env(router_config: dict, **options) -> dict[str, str]:
+    """Return the frontend env that a router Candidate exports to one runtime."""
+    patched = base_module.patch_dgd_manifest(
+        """
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: generated
+spec:
+  components:
+  - name: Frontend
+    type: frontend
+    podTemplate:
+      spec:
+        containers:
+        - name: main
+          args: []
+""",
+        _candidate(adapters={"dynamo.router": router_config}),
+        _options(**options),
+        dgd_name="sweeper-dgd",
+    )
+    frontend = yaml.safe_load(patched)["spec"]["components"][0]
+    return {
+        item["name"]: item["value"]
+        for item in frontend["podTemplate"]["spec"]["containers"][0]["env"]
+    }
 
 
 @dataclass(frozen=True)
@@ -339,9 +373,9 @@ def test_patch_manifest_router_configuration_round_trips_through_frontend(
             "dynamo.router": {
                 "policy": "kv_router",
                 "prefill_load_model": {"type": "none"},
-                "overlap_score_credit": 0.5,
-                "prefill_load_scale": 0.25,
-                "temperature": 0.2,
+                "cache_threshold": 0.7,
+                "balance_abs_threshold": 16.0,
+                "balance_rel_threshold": 1.5,
             }
         }
     )
@@ -363,7 +397,7 @@ spec:
           args: []
 """,
         candidate,
-        _options(),
+        _options(**_runtime("1.9.0")),
         dgd_name="sweeper-dgd",
     )
 
@@ -374,24 +408,23 @@ spec:
     }
     assert env == {
         "DYN_ROUTER_MODE": "kv",
-        "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT": "0.5",
-        "DYN_ROUTER_PREFILL_LOAD_SCALE": "0.25",
-        "DYN_ROUTER_TEMPERATURE": "0.2",
+        "DYN_ROUTER_CACHE_THRESHOLD": "0.7",
+        "DYN_ROUTER_BALANCE_ABS_THRESHOLD": "16.0",
+        "DYN_ROUTER_BALANCE_REL_THRESHOLD": "1.5",
         "DYN_ROUTER_PREFILL_LOAD_MODEL": "none",
     }
     for name, value in env.items():
         monkeypatch.setenv(name, value)
 
     parser = argparse.ArgumentParser()
-    with pytest.warns(FutureWarning, match="router-policy-config"):
-        FrontendArgGroup().add_arguments(parser)
+    FrontendArgGroup().add_arguments(parser)
     config = FrontendConfig.from_cli_args(parser.parse_args([]))
     config.validate()
 
     assert config.router_mode == "kv"
-    assert config.overlap_score_credit == 0.5
-    assert config.prefill_load_scale == 0.25
-    assert config.router_temperature == 0.2
+    assert config.cache_threshold == 0.7
+    assert config.balance_abs_threshold == 16
+    assert config.balance_rel_threshold == 1.5
     assert config.router_prefill_load_model == "none"
 
 
@@ -431,7 +464,7 @@ spec:
           args: []
 """,
         _candidate(adapters={"dynamo.router": router_config}),
-        _options(),
+        _options(**_runtime("1.9.0")),
         dgd_name="sweeper-dgd",
     )
 
@@ -440,7 +473,103 @@ spec:
         item["name"]: item["value"]
         for item in frontend["podTemplate"]["spec"]["containers"][0]["env"]
     }
+    assert env["DYN_ROUTER_WORKER_SELECTION_POLICY"] == "dynamo-linear-cost-fn"
     assert env["DYN_ROUTER_TEMPERATURE"] == expected_temperature
+
+
+def test_router_export_rejects_mixed_cost_models():
+    candidate = _candidate(
+        adapters={
+            "dynamo.router": {
+                "policy": "kv_router",
+                "temperature": 0.0,
+                "cache_threshold": 0.5,
+            }
+        }
+    )
+    with pytest.raises(
+        CandidateMaterializationError, match="mixes linear and two-tier"
+    ):
+        base_module._apply_router_config({}, candidate, _options())
+
+
+_PINNED_LINEAR = {"DYN_ROUTER_WORKER_SELECTION_POLICY": "dynamo-linear-cost-fn"}
+
+
+@pytest.mark.parametrize(
+    ("runtime", "pinned_policy"),
+    [
+        # Additive scoring is the default before 1.9.0, and those frontends do
+        # not register dynamo-linear-cost-fn.
+        (_runtime("1.5.0"), {}),
+        (_runtime("1.8.12"), {}),
+        (_runtime("1.9.0"), _PINNED_LINEAR),
+        (_runtime("1.10.0"), _PINNED_LINEAR),
+        (
+            {
+                "runtime_image": "nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.5.0",
+                "runtime_version_override": "1.9.0",
+            },
+            _PINNED_LINEAR,
+        ),
+    ],
+    ids=["1.5.0", "1.8.12", "1.9.0", "1.10.0", "override-1.9.0"],
+)
+def test_additive_router_candidate_pins_linear_only_on_a_two_tier_runtime(
+    monkeypatch, runtime, pinned_policy
+) -> None:
+    _stub_dgd_finalization(monkeypatch)
+
+    env = _frontend_router_env(
+        {
+            "policy": "kv_router",
+            "prefill_load_model": {"type": "none"},
+            "overlap_score_credit": 0.5,
+            "prefill_load_scale": 0.25,
+            "temperature": 0.2,
+        },
+        **runtime,
+    )
+
+    assert env == {
+        "DYN_ROUTER_MODE": "kv",
+        "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT": "0.5",
+        "DYN_ROUTER_PREFILL_LOAD_SCALE": "0.25",
+        "DYN_ROUTER_TEMPERATURE": "0.2",
+        "DYN_ROUTER_PREFILL_LOAD_MODEL": "none",
+        **pinned_policy,
+    }
+
+
+@pytest.mark.parametrize("runtime_version", ["1.5.0", "1.8.12"])
+def test_two_tier_router_candidate_needs_a_two_tier_runtime(
+    monkeypatch, runtime_version
+) -> None:
+    _stub_dgd_finalization(monkeypatch)
+
+    with pytest.raises(
+        CandidateMaterializationError,
+        match=re.escape(
+            "two-tier router thresholds need a Dynamo 1.9.0 or later runtime, "
+            f"got runtime version {runtime_version}"
+        )
+        + "$",
+    ):
+        _frontend_router_env(
+            {"policy": "kv_router", "balance_abs_threshold": 16.0},
+            **_runtime(runtime_version),
+        )
+
+
+@pytest.mark.parametrize("runtime_version", ["1.5.0", "1.9.0"])
+def test_kv_router_candidate_without_cost_parameters_exports_on_any_runtime(
+    monkeypatch, runtime_version
+) -> None:
+    _stub_dgd_finalization(monkeypatch)
+
+    env = _frontend_router_env({"policy": "kv_router"}, **_runtime(runtime_version))
+
+    assert env == {"DYN_ROUTER_MODE": "kv", "DYN_ROUTER_PREFILL_LOAD_MODEL": "none"}
 
 
 def test_patch_manifest_rejects_router_runtime_model_without_configuration(

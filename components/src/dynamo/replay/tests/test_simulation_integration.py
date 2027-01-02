@@ -75,9 +75,9 @@ def _config(
         adapters["dynamo.router"] = {
             "search_space": {
                 "mode": ["kv_router"],
-                "overlap_score_credit": [0.5],
-                "prefill_load_scale": [1.0],
-                "temperature": [0.2],
+                "cache_threshold": [0.5],
+                "balance_rel_threshold": [1.0],
+                "balance_abs_threshold": [2.0],
             }
         }
 

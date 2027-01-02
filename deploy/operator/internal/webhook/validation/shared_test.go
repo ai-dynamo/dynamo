@@ -20,7 +20,9 @@ package validation
 import (
 	"context"
 	"fmt"
+	"math"
 	"path/filepath"
+	"reflect"
 	goruntime "runtime"
 	"slices"
 	"strings"
@@ -363,6 +365,47 @@ func TestValidateProviderOverrideOutsideDGD(t *testing.T) {
 	t.Log("Verify validation rejects the unsupported provider context")
 	if len(errs) != 1 || errs[0].Field != "spec.providerOverride" {
 		t.Fatalf("validation errors = %v, want one error for spec.providerOverride", errs)
+	}
+}
+
+func TestValidateRetuneSpecRouterBounds(t *testing.T) {
+	retunePath := field.NewPath("spec", "components").Index(1).Child("retune")
+	routerPath := retunePath.Child("router")
+	for _, test := range []struct {
+		name   string
+		router nvidiacomv1beta1.RetuneRouterSpec
+		want   field.ErrorList
+	}{
+		{name: "inclusive bounds", router: nvidiacomv1beta1.RetuneRouterSpec{CacheThreshold: new(float64(1)), BalanceAbsThreshold: new(float64(0)), BalanceRelThreshold: new(float64(1))}},
+		{name: "cacheThreshold above one", router: nvidiacomv1beta1.RetuneRouterSpec{CacheThreshold: new(float64(1.5))},
+			want: field.ErrorList{field.Invalid(routerPath.Child("cacheThreshold"), 1.5, "must be at most 1")}},
+		{name: "fractional balanceAbsThreshold", router: nvidiacomv1beta1.RetuneRouterSpec{BalanceAbsThreshold: new(float64(2.5))},
+			want: field.ErrorList{field.Invalid(routerPath.Child("balanceAbsThreshold"), 2.5, "must be an integer")}},
+		{name: "balanceRelThreshold below one", router: nvidiacomv1beta1.RetuneRouterSpec{BalanceRelThreshold: new(float64(0.5))},
+			want: field.ErrorList{field.Invalid(routerPath.Child("balanceRelThreshold"), 0.5, "must be at least 1")}},
+		{name: "infinite cacheThreshold", router: nvidiacomv1beta1.RetuneRouterSpec{CacheThreshold: new(math.Inf(1))},
+			want: field.ErrorList{field.Invalid(routerPath.Child("cacheThreshold"), math.Inf(1), "must be finite and non-negative")}},
+		{name: "negative fractional balanceAbsThreshold", router: nvidiacomv1beta1.RetuneRouterSpec{BalanceAbsThreshold: new(float64(-0.5))},
+			want: field.ErrorList{field.Invalid(routerPath.Child("balanceAbsThreshold"), -0.5, "must be finite and non-negative")}},
+		{name: "negative balanceRelThreshold", router: nvidiacomv1beta1.RetuneRouterSpec{BalanceRelThreshold: new(float64(-1))},
+			want: field.ErrorList{field.Invalid(routerPath.Child("balanceRelThreshold"), float64(-1), "must be finite and non-negative")}},
+		{name: "every field out of bounds", router: nvidiacomv1beta1.RetuneRouterSpec{CacheThreshold: new(float64(1.5)), BalanceAbsThreshold: new(float64(2.5)), BalanceRelThreshold: new(float64(0.5))},
+			want: field.ErrorList{
+				field.Invalid(routerPath.Child("cacheThreshold"), 1.5, "must be at most 1"),
+				field.Invalid(routerPath.Child("balanceAbsThreshold"), 2.5, "must be an integer"),
+				field.Invalid(routerPath.Child("balanceRelThreshold"), 0.5, "must be at least 1"),
+			}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Validate unpruned thresholds as defense in depth behind the OpenAPI bounds")
+			validation := &sharedValidation{ctx: context.Background()}
+			errs := validation.validateRetuneSpec(&nvidiacomv1beta1.RetuneSpec{Router: &test.router}, retunePath)
+
+			t.Log("Report one typed error per invalid field, in declaration order")
+			if !reflect.DeepEqual(errs, test.want) {
+				t.Fatalf("validation errors = %v, want %v", errs, test.want)
+			}
+		})
 	}
 }
 

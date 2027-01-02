@@ -5,7 +5,7 @@ title: Tune Routing for KVCR
 subtitle: Recommended router settings for KVCR, tuning the cache weights, and keeping fetches on fast links
 ---
 
-The KV router scores each worker by the prefill work it would have to do. Cached KV lowers that cost. Three settings control how much credit KV outside the GPU gets:
+The `kvcr` worker-selection policy scores each worker by the prefill work it would have to do. Cached KV lowers that cost. Three settings control how much credit KV outside the GPU gets:
 
 | Setting | Default | Applies to |
 |---|---|---|
@@ -13,7 +13,7 @@ The KV router scores each worker by the prefill work it would have to do. Cached
 | `disk_cache_hit_weight` | `0.25` | Prefix blocks the worker holds on disk |
 | `shared_cache_multiplier` | `0` (`0.5` with `--shared-cache-type hicache`) | Prefix blocks the worker could fetch from a peer through KVCR, and shared-cache hits |
 
-`0` ignores those blocks; `1` weights them the same as GPU hits.
+`0` ignores those blocks; `1` weights them the same as GPU hits. The default policy for `--router-mode kv`, the [two-tier policy](../modular-components/router/two-tier-policy.mdx), reads only `host_cache_hit_weight` of the three, so select `kvcr` as shown in [Recommended Routing](#recommended-routing).
 
 > [!IMPORTANT]
 > With the default `shared_cache_multiplier` of `0`, the router does not prefer an idle worker that could fetch a prefix over a busy worker that holds it. KVCR still fetches when the router picks a worker for other reasons. Credit for KVCR-fetchable blocks requires Dynamo with [#16701](https://github.com/ai-dynamo/dynamo/pull/16701); on Dynamo v1.6, `shared_cache_multiplier` is accepted but credits only HiCache shared-cache hits.
@@ -22,7 +22,7 @@ The KV router scores each worker by the prefill work it would have to do. Cached
 
 Combine three settings so sessions stay on their worker until it is busy, then move to a worker that can fetch their prefix:
 
-- **Soft session affinity.** With the default policy, a session goes to the worker it is bound to regardless of load until the worker crosses the busy threshold, so most turns reuse that worker's GPU cache. Unlike hard affinity, a soft binding is dropped for a request when the worker is overloaded, and the request goes through normal KV-aware selection. With hard affinity, an overloaded bound worker fails the request instead of moving it.
+- **Soft session affinity.** With `kvcr`, as with the default policy, a session goes to the worker it is bound to regardless of load until the worker crosses the busy threshold, so most turns reuse that worker's GPU cache. Unlike hard affinity, a soft binding is dropped for a request when the worker is overloaded, and the request goes through normal KV-aware selection. With hard affinity, an overloaded bound worker fails the request instead of moving it.
 - **A busy threshold** (`--active-decode-blocks-threshold`). This is what marks a worker overloaded. Without one, no worker is ever overloaded and soft affinity never moves a session.
 - **Fetchable-block credit** (`shared_cache_multiplier`). When a session moves, this lets the router prefer a worker that can fetch the prefix through KVCR, instead of treating the prefix as lost. Use it with a raised `prefill_load_scale`, so the router weighs prefill work strongly enough not to move sessions between workers for small gains.
 
@@ -42,7 +42,7 @@ Fetchable-block credit needs Dynamo with [#16701](https://github.com/ai-dynamo/d
          prefill_load_scale: 16
    ```
 
-   `worker_selection` names the policy for aggregated workers. `kvcr` is the default cost model plus fetchable-block credit and KV fetch hints, so this keeps default routing and sets only these two parameters. For disaggregated serving, set `prefill` and `decode` instead of `aggregated`.
+   `worker_selection` names the policy for aggregated workers. `kvcr` is the linear cost model (`dynamo-linear-cost-fn`) plus fetchable-block credit and KV fetch hints. It replaces the default two-tier policy for this role, and the file sets only these two of its parameters. For disaggregated serving, set `prefill` and `decode` instead of `aggregated`.
 
 2. Start the frontend with the policy, session affinity, and a busy threshold:
 

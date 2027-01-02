@@ -29,10 +29,10 @@ from dynamo.common.ais_perf_model import (
     router_perf_config,
 )
 from dynamo.common.configuration.utils import Deprecated
+from dynamo.common.router_thresholds import ROUTER_PUBLIC_TO_LIVE
 
 from .config import (
     ROUTER_KNOB_DEFAULTS,
-    ROUTER_PUBLIC_TO_LIVE,
     USE_ENGINE_PERF_MODEL,
     RouterPredictionConfig,
     RouterRecommendationConfig,
@@ -41,13 +41,6 @@ from .config import (
 
 _PROVIDER_API_VERSION = 1
 _ROUTER_HOOK_API_VERSION = 1
-# KV-router knob values a prediction materializes when the config omits them;
-# ``RouterPredictionConfig`` fills the same values for ``policy: kv_router``.
-_PREDICTION_DEFAULTS: dict[str, float] = {
-    "overlap_score_credit": 1.0,
-    "prefill_load_scale": 1.0,
-    "temperature": 0.0,
-}
 _HOOK = RuntimeHookSpec(
     provider="dynamo.router",
     kind="placement_policy",
@@ -256,11 +249,8 @@ class DynamoRouterSweepConfigProvider:
         if public.policy == "round_robin":
             return AdapterReplaySpec(config=concrete)
         router_config: dict[str, JSONValue] = {}
-        for name, default in _PREDICTION_DEFAULTS.items():
-            value = getattr(public, name)
-            router_config[ROUTER_PUBLIC_TO_LIVE[name]] = (
-                value if value is not None else default
-            )
+        for name, live in ROUTER_PUBLIC_TO_LIVE.items():
+            router_config[live] = getattr(public, name)
         router_config["router_prefill_load_model"] = public.prefill_load_model.type
         if public.use_kv_events is not None:
             router_config["use_kv_events"] = public.use_kv_events
@@ -476,9 +466,7 @@ class DynamoRouterSweepConfigProvider:
         kv_router_possible = "kv_router" in space.mode
         if kv_router_possible:
             choices.update(
-                overlap_score_credit=list(space.overlap_score_credit),
-                prefill_load_scale=list(space.prefill_load_scale),
-                temperature=list(space.temperature),
+                **{name: list(getattr(space, name)) for name in ROUTER_KNOB_DEFAULTS},
                 prefill_load_model_type=list(space.prefill_load_model_type),
             )
         fragment = SearchSpaceFragment(

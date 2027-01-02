@@ -36,7 +36,7 @@ After a few requests, the `stored`/`ok` counter is above zero and grows with tra
 
 ## Check That Requests Route by Cache
 
-Send the same long prompt twice. The second request should go to the worker that served the first, at a lower cost:
+Send the same long prompt twice. The second request should go to the worker that served the first, which now holds the prompt's prefix:
 
 ```bash
 PROMPT=$(python3 -c 'print("You are a helpful assistant. " * 120 + "Summarize a long novel.")')
@@ -47,16 +47,18 @@ for i in 1 2; do
 done
 ```
 
-Each KV routing decision logs one `Selected worker` line at the default `info` level. With two aggregated workers:
+Each KV routing decision logs one `Selected worker` line at the default `info` level. With two aggregated workers and the default policy:
 
 ```text
-Selected worker router_mode="kv" ... worker_id=16081681843837032891 worker_type=decode dp_rank=0 logit=22.5625 host_pinned_blocks=0 disk_blocks=0 ...
-Selected worker router_mode="kv" ... worker_id=16081681843837032891 worker_type=decode dp_rank=0 logit=11.5625 host_pinned_blocks=0 disk_blocks=0 ...
+Selected worker router_mode="kv" ... worker_id=16081681843837032891 worker_type=aggregated dp_rank=0 logit=0.0 effective_cached_blocks=0.0 host_pinned_blocks=0 disk_blocks=0 ...
+Selected worker router_mode="kv" ... worker_id=16081681843837032891 worker_type=aggregated dp_rank=0 logit=0.0 effective_cached_blocks=11.0 host_pinned_blocks=0 disk_blocks=0 ...
 ```
 
-The same `worker_id` and a lower `logit` (cost) on the repeat show the router credited the cached prefix. For prefill workers, the line also includes `effective_cached_blocks`, which should go from `0` to a positive number on the repeat. `selection` says why the worker was chosen: `kv` for scoring, `session_affinity` for a session binding, `pinned` for an explicit target.
+The same `worker_id`, and an `effective_cached_blocks` that goes from `0.0` to a positive number on the repeat, show the router matched the cached prefix. Aggregated and prefill lines carry `effective_cached_blocks`; decode lines do not. `selection` says why the worker was chosen: `kv` for the policy's choice, `session_affinity` for a session binding, `pinned` for an explicit target.
 
-Short prompts can show no difference, because only complete KV blocks are cached and matched.
+The default policy computes no per-worker cost, so `logit` is `0.0` on every line. A policy with a scorer logs the selected worker's cost there: `dynamo-linear-cost-fn`, `kvcr`, or a custom policy that scores. With one of those, a lower `logit` on the repeat shows the credit for the cached prefix. The linear policy and `kvcr` log aggregated workers as `worker_type=decode`, so those lines carry no `effective_cached_blocks`.
+
+Short prompts can show no difference, because only complete KV blocks are cached and matched. The default policy also prefers a worker for its cache only when the cached prefix is more than `cache_threshold` (default `0.5`) of the request's blocks; see [Two-Tier Policy](two-tier-policy.mdx).
 
 ## Watch It in Production
 

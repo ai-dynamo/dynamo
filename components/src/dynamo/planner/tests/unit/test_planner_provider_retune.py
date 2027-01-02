@@ -36,14 +36,14 @@ pytestmark = [
     pytest.mark.planner,
 ]
 
-# AISimulate recommend syntax with public names; credit and scale are pinned.
+# AISimulate recommend syntax with public names; the cache and relative thresholds are pinned.
 _RETUNE: dict[str, Any] = {
     "interval_seconds": 120,
     "grace_seconds": 1,
     "router": {
-        "overlap_score_credit": 1.0,
-        "prefill_load_scale": 1.0,
-        "temperature": {"choices": [0.0, 100.0]},
+        "cache_threshold": 1.0,
+        "balance_rel_threshold": 1.0,
+        "balance_abs_threshold": {"choices": [0.0, 100.0]},
     },
 }
 _RETUNE_ONLY: dict[str, Any] = {

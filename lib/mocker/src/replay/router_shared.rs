@@ -241,8 +241,13 @@ pub(super) fn replay_selector(config: &KvRouterConfig) -> anyhow::Result<Default
 
 /// The selector of one replay worker pool. A worker-selection policy that `config` selects for
 /// `worker_type` resolves from `router_plugins` (the policies Dynamo ships when `None`) and is
-/// built by its registered factory. Otherwise the selector runs Dynamo's default, which
-/// `selector_seed` seeds.
+/// built by its registered factory. Otherwise the selector runs Dynamo's default.
+///
+/// `selector_seed` seeds the default, and a selected cost-function policy that Dynamo ships
+/// (`dynamo-two-tier-cost-fn`, `dynamo-linear-cost-fn`, `kvcr`), so naming one of them replays
+/// as reproducibly as leaving the role on the default. Any other selected policy is built as
+/// for a live router and no seed reaches it: one that draws at random, as
+/// `dynamo-sticky-min-load` does among ties, still differs from replay to replay.
 pub(super) fn replay_selector_with_seed(
     config: &KvRouterConfig,
     worker_type: WorkerType,
@@ -253,25 +258,34 @@ pub(super) fn replay_selector_with_seed(
         anyhow::bail!("offline replay does not support request_classifier plugins");
     }
     let selection_config = SelectionConfig::from(config);
-    if config
+    let rng = selector_seed
+        .map(|seed| std::sync::Arc::new(parking_lot::Mutex::new(fastrand::Rng::with_seed(seed))));
+    let factory = if config
         .selected_worker_selection_policy_instance_for(worker_type)?
         .is_some()
     {
+        // Resolve as the live router does first, so replay rejects what it rejects.
         let factory = replay_plugins(router_plugins)?
             .resolve_for_worker_type(config, worker_type)?
             .context("no worker-selection policy factory resolved")?;
-        return Ok(DefaultWorkerSelector::with_policy_factory(
-            selection_config,
-            "replay",
-            factory,
-            worker_type,
-        ));
-    }
-
-    Ok(match selector_seed {
-        Some(seed) => DefaultWorkerSelector::new_seeded(Some(selection_config), "replay", seed),
-        None => DefaultWorkerSelector::new(Some(selection_config), "replay"),
-    })
+        // The seeded registry knows only the shipped cost-function policies; for any other
+        // policy it reports an unknown type and the factory above stands.
+        match rng {
+            Some(rng) => dynamo_router_policies::seeded_registry(rng)?
+                .resolve_for_worker_type(config, worker_type)
+                .ok()
+                .flatten()
+                .unwrap_or(factory),
+            None => factory,
+        }
+    } else {
+        dynamo_router_policies::default_factory_with_rng(rng)
+    };
+    Ok(DefaultWorkerSelector::with_policy_factory(
+        selection_config,
+        factory,
+        worker_type,
+    ))
 }
 
 fn replay_plugins(
@@ -414,14 +428,18 @@ mod tests {
         let (_policy_file, config) =
             policy_config("worker_selection:\n  aggregated: dynamo-two-tier-cost-fn\n");
         let two_tier = replay_selector(&config).unwrap();
-        // Two-tier reads request counts, which the default cost function does not.
         let default = replay_selector(&KvRouterConfig::default()).unwrap();
-        assert_ne!(inputs(&two_tier), inputs(&default));
+        assert_eq!(inputs(&two_tier), inputs(&default));
+        let (_file, config) =
+            policy_config("worker_selection:\n  aggregated: dynamo-linear-cost-fn\n");
+        assert_ne!(inputs(&replay_selector(&config).unwrap()), inputs(&default));
 
-        // Two-tier has no runtime parameters, so a Planner tick reports no policy for it.
         let controls = crate::replay::ReplayRouterControls::new();
         controls.register(WorkerType::Aggregated, two_tier.runtime_control());
-        assert!(controls.runtime_configs().unwrap().is_empty());
+        assert_eq!(
+            controls.runtime_configs().unwrap()[0].1,
+            default.runtime_control().runtime_config().unwrap()
+        );
     }
 
     #[test]

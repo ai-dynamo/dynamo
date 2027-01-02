@@ -513,6 +513,37 @@ worker_selection:
             .expect("custom-policy reservation should be releasable");
     }
 
+    /// The stock EPP links no policy catalog, and it can still select the linear policy to
+    /// keep additive scoring.
+    #[tokio::test]
+    async fn stock_registry_selects_the_linear_policy() {
+        let policy_file = tempfile::NamedTempFile::new().expect("create policy file");
+        std::fs::write(
+            policy_file.path(),
+            "worker_selection:\n  aggregated: dynamo-linear-cost-fn\n",
+        )
+        .expect("write policy file");
+
+        let selector = Selector::new_with_kv_router_config(
+            &test_config(),
+            router_config_with_policy(&policy_file),
+            RouterPluginRegistry::default(),
+        )
+        .await
+        .expect("the stock registry should resolve the linear policy");
+        register(&selector, vec![schedulable_registration(1)]).await;
+
+        let response = selector
+            .select_and_reserve(select_request("linear-policy"))
+            .await
+            .expect("the linear policy should select and reserve");
+        assert_eq!(response.worker_id, 1);
+        selector
+            .free_reservation("linear-policy")
+            .await
+            .expect("the reservation should be releasable");
+    }
+
     /// Item 1: a successful reserve books load, and the final free releases it.
     /// `free_reservation` is idempotent: a second free of the same id is a no-op
     /// success (matching a duplicate completion signal from the gateway).

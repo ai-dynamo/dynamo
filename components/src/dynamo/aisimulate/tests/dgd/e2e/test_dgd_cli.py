@@ -172,9 +172,9 @@ def _assert_dgd_outputs(
                         == router["prefill_load_model"]["type"]
                     )
                     for field, env_name in (
-                        ("temperature", "DYN_ROUTER_TEMPERATURE"),
-                        ("overlap_score_credit", "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT"),
-                        ("prefill_load_scale", "DYN_ROUTER_PREFILL_LOAD_SCALE"),
+                        ("balance_abs_threshold", "DYN_ROUTER_BALANCE_ABS_THRESHOLD"),
+                        ("cache_threshold", "DYN_ROUTER_CACHE_THRESHOLD"),
+                        ("balance_rel_threshold", "DYN_ROUTER_BALANCE_REL_THRESHOLD"),
                     ):
                         assert float(env[env_name]) == pytest.approx(
                             router[field]

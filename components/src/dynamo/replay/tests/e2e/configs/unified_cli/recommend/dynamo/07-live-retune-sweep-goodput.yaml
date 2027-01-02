@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # A live retune sweep (retune.executor: dgdr) as its DGDR Request lowers it:
-# the window trace, two router temperatures, and the Planner's configuration
+# the window trace, two absolute load thresholds, and the Planner's configuration
 # with two load sensitivities. Each candidate's inner planner scales from the
 # window start, warmed with the 20-s history buckets.
 traffic:
@@ -28,9 +28,9 @@ engine:
 router:
   policy: kv_router
   prefill_load_model: {type: none}
-  overlap_score_credit: 1.0
-  prefill_load_scale: 1.0
-  temperature: {choices: [0.0, 0.5]}
+  cache_threshold: 1.0
+  balance_rel_threshold: 1.0
+  balance_abs_threshold: {choices: [0.0, 5.0]}
 planner:
   retune_sweep:
     base:

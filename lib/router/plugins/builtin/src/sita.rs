@@ -4,7 +4,7 @@
 //! Size-interval task assignment (SITA) worker selection, with optional score shaping.
 //!
 //! On agentic traffic, request sizes span orders of magnitude: a short tool-call follow-up and a
-//! 100k-token context reload arrive at the same pool. Under the default cost they share every
+//! 100k-token context reload arrive at the same pool. Under the linear cost they share every
 //! worker, so a short request can queue behind a multi-thousand-token prefill. SITA partitions
 //! the eligible workers into contiguous size bands and confines each request to the band matching
 //! its estimated size, which keeps short requests out of long requests' queues.
@@ -15,7 +15,7 @@
 //! ```
 //!
 //! Band 0 holds `ceil(small_band_share * N)` workers, ordered by worker ID; the longer bands split
-//! the rest. Each request then picks the minimum-cost worker inside its band, with the default's
+//! the rest. Each request then picks the minimum-cost worker inside its band, with the linear policy's
 //! uniform tie-breaking and temperature sampling.
 //!
 //! Strict confinement has costs, so three relief valves widen the band, all driven by
@@ -36,7 +36,7 @@
 //! the smallest band it still fits after counting that band's own cache, so a prefix cached on
 //! another band's worker never sends it cold to a small-band worker.
 //!
-//! The scorer reproduces the default cost from the same `SelectionConfig` weights, optionally
+//! The scorer reproduces the linear cost from the same `SelectionConfig` weights, optionally
 //! reshaped by the `score_*` parameters:
 //!
 //! ```text
@@ -49,8 +49,8 @@
 //!
 //! Shared-cache credit is not part of `overlap_frac`, so the cutoff and the curve leave it alone.
 //! The neutral setting (both weights and both gammas `1.0`, `score_min_overlap_frac: 0.0`) is the
-//! default; with it the scorer reproduces the default cost bit for bit, so any routing difference
-//! from `dynamo-default-cost-fn` comes from the band restriction alone.
+//! default; with it the scorer reproduces the linear cost bit for bit, so any routing difference
+//! from `dynamo-linear-cost-fn` comes from the band restriction alone.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -91,8 +91,8 @@ struct Parameters {
     /// Convexity of the decode-side load relative to the candidate mean. Above `1.0` charges an
     /// already-busy worker superlinearly.
     score_load_gamma: f64,
-    // The default cost's parameters, with the same names, meaning and resolution as on
-    // `dynamo-default-cost-fn`. Each falls back to the router setting when omitted.
+    // The linear cost's parameters, with the same names, meaning and resolution as on
+    // `dynamo-linear-cost-fn`. Each falls back to the router setting when omitted.
     overlap_score_credit: Option<f64>,
     overlap_score_credit_decay: Option<f64>,
     prefill_load_scale: Option<f64>,
@@ -169,7 +169,7 @@ impl Parameters {
                 )));
             }
         }
-        // Validated as `dynamo-default-cost-fn` validates them.
+        // Validated as `dynamo-linear-cost-fn` validates them.
         for (name, value) in [
             ("overlap_score_credit", self.overlap_score_credit),
             (
@@ -506,7 +506,7 @@ impl Pool {
 // Scoring
 // ---------------------------------------------------------------------------------------------
 
-/// The default cost's weights, resolved from `SelectionConfig` the way the default policy
+/// The linear cost's weights, resolved from `SelectionConfig` the way the linear policy
 /// resolves them, so the neutral scorer stays in lockstep with it.
 #[derive(Debug, Clone, Copy)]
 struct CostWeights {
@@ -521,7 +521,7 @@ struct CostWeights {
 
 impl CostWeights {
     /// Resolve each weight from the instance parameter when set, else from the router setting,
-    /// exactly as `dynamo-default-cost-fn` does.
+    /// exactly as `dynamo-linear-cost-fn` does.
     fn new(config: &SelectionConfig, role: WorkerType, parameters: &Parameters) -> Self {
         // Plain disaggregated decode is load-only; conditional decode retains cache credit.
         if role == WorkerType::Decode && !config.conditional_disagg_enabled() {
@@ -583,7 +583,7 @@ struct PreparedRequest {
     mean_decode_load: f64,
 }
 
-/// The default cost, with the overlap credit and decode-side load reshaped by the `score_*`
+/// The linear cost, with the overlap credit and decode-side load reshaped by the `score_*`
 /// parameters.
 struct ShapedCostScorer {
     weights: CostWeights,
@@ -682,7 +682,7 @@ impl ShapedCostScorer {
             // linear credit, so shaping multiplicatively keeps host and disk on the same curve.
             // Shared-cache hits are outside `overlap_frac`, so neither the cutoff nor the curve
             // touches them. At the neutral knobs every factor is exactly 1.0 and the sum below
-            // keeps the default's addition order, so the credit is bit-identical.
+            // keeps the linear policy's addition order, so the credit is bit-identical.
             let overlap_frac = (estimated_overlap / request_blocks).clamp(0.0, 1.0);
             let shaped_local = if overlap_frac < parameters.score_min_overlap_frac {
                 0.0
@@ -719,7 +719,7 @@ impl ShapedCostScorer {
             };
 
         let logit = if prepared.needs_decode_subtraction {
-            // Multiplying by 1.0 is exact, so the neutral case matches the default.
+            // Multiplying by 1.0 is exact, so the neutral case matches the linear cost.
             (load_scale * decode - credit).max(0.0) + load_scale * request_cost
         } else {
             let raw_tokens = if !request.tracks_prefill_tokens() {
@@ -732,7 +732,7 @@ impl ShapedCostScorer {
             };
             let prefill = (raw_tokens as f64 / block_size - credit).max(0.0);
             if load_scale == 1.0 {
-                // Keep the default's summation order: float addition is not associative.
+                // Keep the linear policy's summation order: float addition is not associative.
                 weights.prefill_load_scale * prefill + decode + request_cost
             } else {
                 weights.prefill_load_scale * prefill + load_scale * load_term
@@ -897,7 +897,7 @@ mod tests {
     use parking_lot::Mutex;
 
     use super::*;
-    use crate::default::default_policy;
+    use crate::linear::linear_policy;
 
     const BLOCK_SIZE: u32 = 16;
 
@@ -1093,7 +1093,7 @@ mod tests {
     }
 
     #[test]
-    fn neutral_scorer_reproduces_the_default_choice() {
+    fn neutral_scorer_reproduces_the_linear_choice() {
         // Cases where cache overlap and decode footprint disagree, so drift in the re-implemented
         // cost would show up as a different worker.
         for [(a, a_cached, a_decode), (b, b_cached, b_decode)] in [
@@ -1110,7 +1110,7 @@ mod tests {
             set_decode(&mut request, b, b_decode);
             let workers = HashMap::from([(a, TestWorker), (b, TestWorker)]);
             // Stock weights, then cost overrides: a weight set as a `dynamo-sita` parameter must
-            // rank workers as the same weight does on the default policy.
+            // rank workers as the same weight does on the linear policy.
             for (credit, prefill_scale) in [(None, None), (Some(0.0), Some(2.0)), (Some(2.5), None)]
             {
                 let mut default_config = SelectionConfig::default();
@@ -1120,7 +1120,7 @@ mod tests {
                 if let Some(prefill_scale) = prefill_scale {
                     default_config = default_config.with_prefill_load_scale(prefill_scale);
                 }
-                let stock = select_on(&default_policy(default_config, "test"), &workers, &request);
+                let stock = select_on(&linear_policy(default_config, "test"), &workers, &request);
                 let parameters = Parameters {
                     overlap_score_credit: credit,
                     prefill_load_scale: prefill_scale,
@@ -1135,7 +1135,7 @@ mod tests {
                 );
                 assert_eq!(
                     shaped, stock,
-                    "diverged from the default on {a}/{b} with credit {credit:?}, \
+                    "diverged from the linear policy on {a}/{b} with credit {credit:?}, \
                      prefill scale {prefill_scale:?}"
                 );
             }

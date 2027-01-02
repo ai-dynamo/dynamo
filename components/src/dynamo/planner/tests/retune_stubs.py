@@ -27,14 +27,9 @@ from dynamo.planner.core.types import (
 CONTROLLER_MODULE = "dynamo.planner.retune.controller"
 ROUTER_MAP = {
     "aggregated": {
-        "decode_active_request_weight": 0.0,
-        "disk_cache_hit_weight": 0.25,
-        "host_cache_hit_weight": 0.75,
-        "overlap_score_credit": 1.0,
-        "overlap_score_credit_decay": 0.0,
-        "prefill_load_scale": 1.0,
-        "router_temperature": 0.0,
-        "shared_cache_multiplier": 0.0,
+        "cache_threshold": 1.0,
+        "balance_rel_threshold": 1.0,
+        "balance_abs_threshold": 0.0,
     }
 }
 
@@ -132,9 +127,9 @@ def retune_only_config(**overrides) -> PlannerConfig:
         retune={
             "interval_seconds": 60,
             "router": {
-                "overlap_score_credit": 1.0,
-                "prefill_load_scale": 1.0,
-                "temperature": {"choices": [0.0, 0.5]},
+                "cache_threshold": 1.0,
+                "balance_rel_threshold": 1.0,
+                "balance_abs_threshold": {"choices": [0.0, 5.0]},
             },
         },
         **overrides,

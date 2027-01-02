@@ -110,10 +110,10 @@ REQUESTS_PER_POD = 12
 ROWS_PER_WINDOW = REQUESTS_PER_POD * len(FRONTENDS)
 TRACE_SCHEMA = "dynamo.request.trace.v1"
 TRACE_FILE_PATH = "/trace/segments/$(DYN_PARENT_DGD_K8S_NAME)/$(DYN_POD_NAME)/req"
-CREDIT = "overlap_score_credit"
-LOAD = "prefill_load_scale"
-TEMP = "router_temperature"
-STARTUP = {CREDIT: 1.0, LOAD: 1.0, TEMP: 0.0}
+CACHE = "cache_threshold"
+LOAD = "balance_rel_threshold"
+ABS = "balance_abs_threshold"
+STARTUP = {CACHE: 1.0, LOAD: 1.0, ABS: 0.0}
 # The frontend runs ``--router-mode kv --router-replica-sync``.
 FRONTEND_ROUTER_CONFIG = {"router_replica_sync": True}
 
@@ -147,7 +147,7 @@ def by_wt(point: Mapping[str, float]) -> dict[str, dict[str, float]]:
 
 
 def startup_map() -> dict[str, float]:
-    return by_wt({})["aggregated"]
+    return by_wt(STARTUP)["aggregated"]
 
 
 # ------------------------------------------------------------- DGD, config
@@ -240,9 +240,9 @@ def planner_config(mount_path: Path, *, advisory: bool) -> PlannerConfig:
             "grace_seconds": GRACE,
             "timeout_seconds": TIMEOUT,
             "router": {
-                "overlap_score_credit": {"choices": [0.5, 1.0]},
-                "prefill_load_scale": 1.0,
-                "temperature": {"choices": [0.0, 0.2]},
+                "cache_threshold": {"choices": [0.5, 1.0]},
+                "balance_rel_threshold": 1.0,
+                "balance_abs_threshold": {"choices": [0.0, 2.0]},
             },
             "executor": "dgdr",
             "dgdr": {
@@ -766,8 +766,8 @@ class World:
 
         window = int(request["metadata"]["labels"][LABEL_WINDOW])
         preferred = self.preferences.get(window, STARTUP)
-        distance = abs(point["overlap_score_credit"] - preferred[CREDIT]) + abs(
-            point["temperature"] - preferred[TEMP]
+        distance = abs(point["cache_threshold"] - preferred[CACHE]) + abs(
+            point["balance_abs_threshold"] - preferred[ABS]
         )
         metrics = default_metrics(point)
         metrics["goodput_output_throughput_tok_s"] = 1000.0 - 200.0 * distance
@@ -917,8 +917,8 @@ async def make_world(tmp_path):
 @pytest.mark.timeout(180)
 async def test_advisory_records_recommendations_and_never_writes(make_world):
     world = make_world(spawn_cutter=True)
-    recommended_1 = {CREDIT: 0.5, LOAD: 1.0, TEMP: 0.0}
-    recommended_2 = {CREDIT: 0.5, LOAD: 1.0, TEMP: 0.2}
+    recommended_1 = {CACHE: 0.5, LOAD: 1.0, ABS: 0.0}
+    recommended_2 = {CACHE: 0.5, LOAD: 1.0, ABS: 2.0}
     world.prefer(1, recommended_1)
     world.prefer(2, recommended_2)
     planner = await world.boot("planner-a", advisory=True)
@@ -1006,8 +1006,8 @@ async def test_apply_restart_handover_and_advisory_rollback(make_world):
     world = make_world()
     unrelated = "unrelated-frontend"
     world.frontends.start(unrelated, component="unrelated")
-    applied_1 = {CREDIT: 0.5, LOAD: 1.0, TEMP: 0.0}
-    applied_6 = {CREDIT: 0.5, LOAD: 1.0, TEMP: 0.2}
+    applied_1 = {CACHE: 0.5, LOAD: 1.0, ABS: 0.0}
+    applied_6 = {CACHE: 0.5, LOAD: 1.0, ABS: 2.0}
     kept_window = 3
     interrupted_window = 4
     handover_window = 6
@@ -1061,7 +1061,7 @@ async def test_apply_restart_handover_and_advisory_rollback(make_world):
     writes = world.frontends.writes
     assert sorted(
         (w.pod, w.kind, w.expected_revision, w.parameters, w.status) for w in writes
-    ) == [(pod, "patch", 0, {CREDIT: 0.5}, 200) for pod in pods]
+    ) == [(pod, "patch", 0, {CACHE: 0.5}, 200) for pod in pods]
     assert all(w.writer == "planner-a" for w in writes)
     assert all(w.state.flat == applied_1 and w.state.deploy_seq == 2 for w in writes)
     converged_to(world, applied_1, revision=1)
@@ -1086,7 +1086,7 @@ async def test_apply_restart_handover_and_advisory_rollback(make_world):
     reapplied = world.frontends.writes[writes_before:]
     assert [
         (w.pod, w.kind, w.expected_revision, w.parameters, w.status) for w in reapplied
-    ] == [(restarted, "patch", 0, {CREDIT: 0.5}, 200)]
+    ] == [(restarted, "patch", 0, {CACHE: 0.5}, 200)]
     converged_to(world, applied_1, revision=1)
     state = world.state()
     assert gone not in state.initials
@@ -1204,7 +1204,7 @@ async def test_apply_restart_handover_and_advisory_rollback(make_world):
     new_writes = world.frontends.writes[writes_before:]
     assert sorted(
         (w.pod, w.kind, w.expected_revision, w.parameters, w.status) for w in new_writes
-    ) == [(pod, "patch", 1, {TEMP: 0.2}, 200) for pod in pods]
+    ) == [(pod, "patch", 1, {ABS: 2.0}, 200) for pod in pods]
     assert all(
         w.writer == "planner-c" and w.state.flat == applied_6 for w in new_writes
     )

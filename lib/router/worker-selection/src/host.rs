@@ -34,7 +34,7 @@ pub use crate::error::WorkerSelectionPolicyError;
 pub use crate::hosted::{HostedSelectionRequest, HostedWorkerPicker};
 pub use crate::policy::WorkerSelectionPolicy;
 pub use crate::runtime::RuntimePolicyError;
-pub use crate::selection_config::{SelectionConfig, SharedCacheType};
+pub use crate::selection_config::{SelectionConfig, SharedCacheType, TwoTierThresholds};
 pub use crate::shared_cache::SharedCacheHits;
 pub use crate::trace::{SelectionTrace, SelectionTraceSpec};
 
@@ -59,6 +59,7 @@ mod sealed {
 impl sealed::Sealed for WorkerSelectionRequest<'_> {}
 impl sealed::Sealed for WorkerSelectionPolicy {}
 impl sealed::Sealed for SelectionConfig {}
+impl sealed::Sealed for TwoTierThresholds {}
 impl sealed::Sealed for SoftmaxPicker {}
 
 /// How hosts and replay runners attach a shared seeded RNG handle to a [`SoftmaxPicker`].
@@ -149,10 +150,23 @@ pub trait WorkerSelectionPolicyHostExt: sealed::Sealed + Sized {
     fn into_hosted_picker(self) -> Result<HostedWorkerPicker, Self>;
 }
 
+/// How a host sets the thresholds a policy reads from a [`TwoTierThresholds`], starting from
+/// `TwoTierThresholds::default()`. Each builder sets the value the accessor of the same name
+/// returns. A plugin only reads a [`TwoTierThresholds`].
+pub trait TwoTierThresholdsHostExt: sealed::Sealed + Sized {
+    fn with_cache_threshold(self, cache_threshold: f64) -> Self;
+
+    fn with_balance_abs_threshold(self, balance_abs_threshold: f64) -> Self;
+
+    fn with_balance_rel_threshold(self, balance_rel_threshold: f64) -> Self;
+}
+
 /// How a host sets the values a policy reads from a [`SelectionConfig`], starting from
 /// `SelectionConfig::default()`. Each builder sets the value the accessor of the same name
 /// returns. A plugin only reads a [`SelectionConfig`].
 pub trait SelectionConfigHostExt: sealed::Sealed + Sized {
+    fn with_two_tier(self, thresholds: TwoTierThresholds) -> Self;
+
     fn with_overlap_score_credit(self, overlap_score_credit: f64) -> Self;
 
     fn with_overlap_score_credit_decay(self, overlap_score_credit_decay: f64) -> Self;

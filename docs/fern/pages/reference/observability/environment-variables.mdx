@@ -454,7 +454,7 @@ See [Measurement Protocol in the Self-Benchmark Artifact](forward-pass-metrics-t
 </ParamField>
 
 <ParamField path="DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K" type="integer" default="16">
-  Lowest-cost candidates kept per `router_selection` row. `0` keeps every scored candidate; the selected worker is always kept.
+  Lowest-cost candidates kept per `router_selection` row. `0` keeps every candidate; the selected worker is always kept. The default KV policy, `dynamo-two-tier-cost-fn`, reports a cost of `0.0` for every candidate, so the candidates kept under it are arbitrary; see [`router_selection`](request-traces.mdx#router_selection).
 </ParamField>
 
 <ParamField path="DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO" type="number" default="1.0">

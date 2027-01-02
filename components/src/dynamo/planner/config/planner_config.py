@@ -1144,18 +1144,6 @@ DGDR_MAX_SHARD_POINTS = 100
 # inner planners' load-predictor warmup (Scenario 2), and each Candidate
 # again as its replayable config: it bounds the objects' size.
 DGDR_MAX_WARMUP_BUCKETS = 1024
-# Router knobs a DGDR v1beta2 Request can search, by public name
-# (``contracts.DGDR_ROUTER_KNOBS``); the Request's router section has no
-# place for the retune extension knobs.
-_DGDR_ROUTER_SECTION_KEYS = frozenset(
-    {
-        "overlap_score_credit",
-        "prefill_load_scale",
-        "temperature",
-        "policy",
-        "prefill_load_model",
-    }
-)
 _DGDR_ENGINE_MODES = {"agg": "aggregated", "disagg": "disaggregated"}
 _DGDR_ENGINE_ROLES = {"agg": ("aggregated",), "disagg": ("prefill", "decode")}
 # ``parallelism.preset`` entry keys: AISimulate requires all of these plus
@@ -1233,8 +1221,8 @@ def balanced_shard_parts(
 
     P13 calls it with ``parallelism=run.parallelism``; the live executor
     must plan each window's shards with the same call, so that both see the
-    same largest shard. The default 3 x 9 x 4 grid with ``max_shards=3`` and
-    ``parallelism=8`` gives ``(1, 3, 1)``, three shards of 36 points.
+    same largest shard. The default 3 x 3 x 3 grid with ``max_shards=3`` and
+    ``parallelism=8`` gives three shards of nine points.
     """
 
     if max_shards < 1:
@@ -1544,8 +1532,8 @@ class RetuneConfig(BaseModel):
         default=None,
         description=(
             "Router search domain in the AISimulate recommend syntax: public "
-            "knobs overlap_score_credit, prefill_load_scale and temperature, "
-            "plus the retune extension knobs, each a scalar, {choices: [...]} "
+            "knobs cache_threshold, balance_abs_threshold and balance_rel_threshold, "
+            "with each threshold given as a scalar, {choices: [...]} "
             "or {range: {min, max, step}}. An omitted AISimulate knob searches "
             "its AISimulate default domain; a scalar pins it. 'default' is the "
             "AISimulate default domain; null does not search the router."
@@ -3301,8 +3289,8 @@ class PlannerConfig(BaseModel):
             raise ValueError(
                 "retune.executor 'dgdr' requires retune.router (P2): every DGDR "
                 "Request sets the three router knobs; to retune the Planner "
-                "alone, pin overlap_score_credit, prefill_load_scale and "
-                "temperature to the frontend's startup values with scalars"
+                "alone, pin cache_threshold, balance_abs_threshold and "
+                "balance_rel_threshold to the frontend's startup values with scalars"
             )
         self._validate_live_retune_router(retune)
         _validate_dgdr_engine(dgdr.engine, self.mode, self.backend)
@@ -3336,21 +3324,14 @@ class PlannerConfig(BaseModel):
     def _validate_live_retune_router(retune: RetuneConfig) -> None:
         """P3: the router domain fits the DGDR v1beta2 router section.
 
-        A Request searches ``overlap_score_credit``, ``prefill_load_scale``
-        and ``temperature`` of a ``kv_router`` with ``prefill_load_model:
+        A Request searches ``cache_threshold``, ``balance_abs_threshold``
+        and ``balance_rel_threshold`` of a ``kv_router`` with ``prefill_load_model:
         none``; ``RouterRetuneConfig`` already pins the policy.
         """
 
         spec = retune.router
         if not isinstance(spec, Mapping):
             return
-        extra = sorted(set(spec) - _DGDR_ROUTER_SECTION_KEYS)
-        if extra:
-            raise ValueError(
-                f"retune.router {extra} cannot be searched with executor 'dgdr' "
-                "(P3): a DGDR Request searches only overlap_score_credit, "
-                "prefill_load_scale and temperature"
-            )
         if "prefill_load_model" not in spec:
             return
         # Imported on use: the adapter schema imports this module.
@@ -3382,8 +3363,7 @@ class PlannerConfig(BaseModel):
 
         The baseline can fall in any grid shard, and a window whose baseline
         shard cannot finish fails with ``launch_too_late``, so the largest
-        shard must fit. The domain is the widest one: a zero startup credit
-        only narrows it at runtime, and folding inactive fields to the
+        shard must fit. Folding inactive fields to the
         baseline's values only merges planner points. With scaling, the
         planner points are one more shard dimension, the history read and
         the predictor pre-sweep take another ``cut_budget_seconds``, and the

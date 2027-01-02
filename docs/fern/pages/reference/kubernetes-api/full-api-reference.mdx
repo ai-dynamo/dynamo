@@ -4620,25 +4620,29 @@ RestartStrategyType enumerates restart strategies.
 </Accordion>
 
 <Accordion id="retunerouterspec" title="RetuneRouterSpec">
-RetuneRouterSpec supplies the supported startup settings for Retune.
+RetuneRouterSpec supplies the supported startup settings for Retune: the
+thresholds of the router's two-tier worker selection. When both load gates
+hold, the router selects the least-loaded worker. Otherwise, when the cache
+gate holds, it selects the least-loaded of the workers with the largest
+cached overlap. When neither applies, it selects the least-loaded worker.
 
 
 **Kind:** `type`
 **Appears in:** [RetuneSpec](#retunespec)
 
-<ParamField path="overlapScoreCredit" type="float" default="1">
-overlapScoreCredit is the initial KV overlap credit. Defaults to 1.
-**Validation:** Minimum: 0  Optional: \&#123;\&#125;
+<ParamField path="cacheThreshold" type="float" default="0.5">
+cacheThreshold is the cache gate, a fraction from 0 to 1. The gate holds when the largest fraction of the request's blocks that any worker has cached is strictly greater than this value. Defaults to 0.5.
+**Validation:** Maximum: 1  Minimum: 0  Optional: \&#123;\&#125;
 </ParamField>
 
-<ParamField path="prefillLoadScale" type="float" default="1">
-prefillLoadScale is the initial prefill-load weight. Defaults to 1.
-**Validation:** Minimum: 0  Optional: \&#123;\&#125;
+<ParamField path="balanceAbsThreshold" type="float" default="32">
+balanceAbsThreshold is the absolute load gate, a non-negative integer. The gate holds when the active request counts of the most and the least loaded workers differ by more than this value. Defaults to 32.
+**Validation:** Minimum: 0  MultipleOf: 1  Optional: \&#123;\&#125;
 </ParamField>
 
-<ParamField path="temperature" type="float" default="0">
-temperature is the initial router sampling temperature. Defaults to 0.
-**Validation:** Minimum: 0  Optional: \&#123;\&#125;
+<ParamField path="balanceRelThreshold" type="float" default="1.1">
+balanceRelThreshold is the relative load gate, at least 1. The gate holds when the largest active request count among the workers is greater than this multiple of the smallest. Defaults to 1.1.
+**Validation:** Minimum: 1  Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>
 
@@ -4662,7 +4666,7 @@ See [RetuneTraceStorageSpec](#retunetracestoragespec).
 </ParamField>
 
 <ParamField path="router" type="RetuneRouterSpec">
-router supplies initial serving values, not Planner search domains. The operator injects these through existing frontend environment variables. Explicit CLI arguments and router-policy configuration retain their normal precedence; effective runtime validation is not provided by this setting. Omission uses overlapScoreCredit 1, prefillLoadScale 1, and temperature 0.
+router supplies initial serving values, not Planner search domains. The operator injects these through the frontend environment variables DYN_ROUTER_CACHE_THRESHOLD, DYN_ROUTER_BALANCE_ABS_THRESHOLD, and DYN_ROUTER_BALANCE_REL_THRESHOLD. Explicit CLI arguments and router-policy configuration retain their normal precedence; effective runtime validation is not provided by this setting. Omission uses cacheThreshold 0.5, balanceAbsThreshold 32, and balanceRelThreshold 1.1.
 See [RetuneRouterSpec](#retunerouterspec).
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>

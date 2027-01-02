@@ -34,7 +34,7 @@ one or more sinks. For the capture and replay workflow, see
 | `DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_ENDPOINT` | unset | ZMQ bind address | Optional PULL endpoint for harness tool events. Configure it on only one process. |
 | `DYN_REQUEST_TRACE_TOOL_EVENTS_ZMQ_TOPIC` | `agent-tool-events` | ZMQ topic | First-frame topic filter. |
 | `DYN_REQUEST_TRACE_HTTP_HEADER_CAPTURE_LIST` | unset | Header names | Comma- or whitespace-separated allowlist captured only on `request_payload` rows. Values are unredacted. Does not filter `agent_context.agent_headers` on `request_end` rows. |
-| `DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K` | `16` | Non-negative integer | Lowest-cost candidates kept per `router_selection` row. `0` keeps every scored candidate. The selected worker is always kept. |
+| `DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K` | `16` | Non-negative integer | Lowest-cost candidates kept per `router_selection` row. `0` keeps every candidate. The selected worker is always kept. Under the default KV policy every cost is `0.0`; see [`router_selection`](#router_selection). |
 | `DYN_REQUEST_TRACE_PAYLOAD_SAMPLE_RATIO` | `1.0` | Number in `[0.0, 1.0]` | Fraction of eligible requests that emit a `request_payload` row, whenever `request_payload` capture is enabled (including through `DYN_AUDIT_FORCE_LOGGING`). The keep decision is a deterministic hash of the request ID. Invalid values keep every request and log a warning. Other record types are not sampled. |
 
 Legacy `jsonl` and `jsonl_gz` sink values, `DYN_REQUEST_TRACE_OUTPUT_PATH`, and
@@ -160,11 +160,21 @@ cost. By default each row keeps the 16 lowest-cost candidates plus the dispatche
 `DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K` changes that count and `0` keeps every candidate.
 `candidate_count` is the number of workers scored before truncation. The dispatched worker is always
 among the candidates; locate it by joining the `request_end` row's worker id on `request_id`. Costs
-are in the policy's units (scheduler-tracked KV blocks for the builtin policy) at full precision.
+are in the policy's units (scheduler-tracked KV blocks for `dynamo-linear-cost-fn` and `kvcr`) at
+full precision.
 
-Two optional arrays, aligned with `candidates`, carry two of the scorers' inputs for each retained candidate: `candidate_overlap_blocks` is the effective cached prefix the router credited, in blocks (lower-tier matches use the host's cache weights), and `candidate_active_prefill_tokens` is the prefill tokens the router had already booked on that worker. Each array is present only when the policy's scorers declared its input, the cache input for `candidate_overlap_blocks` and the load input for `candidate_active_prefill_tokens`; an input only the picker declared is not recorded, so a picker-only policy records neither. `candidate_active_prefill_tokens` is also omitted when the request does not track prefill tokens, as on the decode pass of disaggregated serving, where the builtin policy reads decode load instead; decode load is not recorded. An entry in `candidate_active_prefill_tokens` is `null` when the router had no load observation for that worker: `null` means not observed, not zero load. The array is omitted when no candidate's load was observed. Together with the cost they show why a selection skipped the worker with the most cached prefix. The record does not include the rest of the cost formula; custom policies own their formula. For ad-hoc inspection without tracing,
+Two optional arrays, aligned with `candidates`, carry two of the scorers' inputs for each retained candidate: `candidate_overlap_blocks` is the effective cached prefix the router credited, in blocks (lower-tier matches use the host's cache weights), and `candidate_active_prefill_tokens` is the prefill tokens the router had already booked on that worker. Each array is present only when the policy's scorers declared its input, the cache input for `candidate_overlap_blocks` and the load input for `candidate_active_prefill_tokens`; an input only the picker declared is not recorded, so a picker-only policy records neither. `candidate_active_prefill_tokens` is also omitted when the request does not track prefill tokens, as on the decode pass of disaggregated serving, where `dynamo-linear-cost-fn` reads decode load instead; decode load is not recorded. An entry in `candidate_active_prefill_tokens` is `null` when the router had no load observation for that worker: `null` means not observed, not zero load. The array is omitted when no candidate's load was observed. Together with the cost they show why a selection skipped the worker with the most cached prefix. The record does not include the rest of the cost formula; custom policies own their formula. For ad-hoc inspection without tracing,
 `DYN_LOG='info,dynamo_scheduler::selector=trace'` logs the same per-candidate costs as
 `Scored worker candidate` lines, each stamped with `request_id`, `worker_type`, and `selected`.
+
+Only a policy with a scorer reports costs: `dynamo-linear-cost-fn`, `kvcr`, or a custom policy that
+scores. The default policy for `--router-mode kv`, `dynamo-two-tier-cost-fn`, picks a worker without
+scoring, so every candidate's cost is `0.0` in both the row and the `Scored worker candidate` lines,
+the row has neither `candidate_overlap_blocks` nor `candidate_active_prefill_tokens`, and which
+candidates a truncated row keeps, apart from the dispatched worker, is arbitrary. To audit
+a default-policy decision, read the `request_end` row with the same `request_id`: `worker` names the
+dispatched worker, `kv_hit_rate` is the fraction of the request's blocks the router counted as
+cached on that worker, and `cached_tokens` is the same estimate in tokens.
 
 ## Record Schema
 
@@ -208,10 +218,11 @@ A payload row stores the client request under `payload.request`, the completed r
 }
 ```
 
-A router selection row lists each retained candidate as a `[worker_id, dp_rank, cost]` triple. This
-example, from an aggregated deployment (aggregated workers are labelled `decode`) and captured
-with `DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K=3`, kept the three lowest-cost candidates out of
-forty:
+A router selection row lists each retained candidate as a `[worker_id, dp_rank, cost]` triple; under
+the default policy every cost is `0.0` and the two input arrays are absent. This example, from an
+aggregated deployment (aggregated workers are labelled `decode`) and captured with
+`dynamo-linear-cost-fn` and `DYN_REQUEST_TRACE_ROUTER_SELECTION_TOP_K=3`, kept the three lowest-cost
+candidates out of forty:
 
 ```json
 {

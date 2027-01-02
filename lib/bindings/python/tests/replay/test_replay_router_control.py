@@ -143,10 +143,10 @@ def _router_policies(snapshot):
 
 @pytest.mark.parametrize("disagg", [False, True], ids=["agg", "disagg"])
 def test_router_parameters_are_level_triggered(tmp_path, disagg):
-    config = KvRouterConfig(overlap_score_credit=1.5, router_temperature=0.0)
+    config = KvRouterConfig(balance_abs_threshold=15, cache_threshold=0.0)
     startup = _startup_map(config, disagg)
     worker_type = _worker_types(disagg)[0]
-    changed = {worker_type: {"prefill_load_scale": 2.5, "router_temperature": 0}}
+    changed = {worker_type: {"balance_rel_threshold": 2.5, "cache_threshold": 0}}
     # An absent key, None, {} and the startup map are no-ops; a changed map is applied once
     # and repeating it is a no-op.
     script = [_ABSENT, None, {}, startup, changed, changed, _ABSENT]
@@ -169,19 +169,18 @@ def test_router_parameters_are_level_triggered(tmp_path, disagg):
             assert parameters == pytest.approx(startup[name])
     for snapshot in policies[5:]:
         parameters = snapshot[worker_type][1]
-        assert parameters["prefill_load_scale"] == pytest.approx(2.5)
-        assert parameters["router_temperature"] == 0.0
-        assert parameters["overlap_score_credit"] == pytest.approx(1.5)
+        assert parameters["balance_rel_threshold"] == pytest.approx(2.5)
+        assert parameters["cache_threshold"] == 0.0
+        assert parameters["balance_abs_threshold"] == pytest.approx(15)
     if disagg:
         assert [p["decode"][0] for p in policies] == [0] * len(script)
 
 
-def test_mid_run_credit_change_routes_away_from_a_loaded_worker(tmp_path):
-    # Request 1 (two trace blocks) is still decoding when request 2 arrives. Request 2 shares
-    # request 1's first trace block and adds seven more. Both workers then project request 2's
-    # full prefill, and request 1's worker also carries request 1's unshared decode blocks. With
-    # credit 100, the shared prefix cancels that worker's prefill cost, so it wins; with credit 0
-    # its extra decode load makes the idle worker strictly cheaper.
+def test_mid_run_threshold_change_routes_away_from_a_loaded_worker(tmp_path):
+    # Request 1 is still decoding when request 2 arrives, and request 2 shares one of its eight
+    # blocks with request 1's worker. That overlap of 1/8 clears the startup threshold of 0.0, so
+    # request 2 follows its prefix to the busy worker. Raised to 0.5 mid-run, the threshold is
+    # above the overlap and the idle worker wins.
     trace = _write_trace(
         tmp_path,
         [
@@ -199,15 +198,11 @@ def test_mid_run_credit_change_routes_away_from_a_loaded_worker(tmp_path):
             },
         ],
     )
-    config = KvRouterConfig(
-        overlap_score_credit=100.0,
-        overlap_score_credit_decay=0.0,
-        router_temperature=0.0,
-    )
+    config = KvRouterConfig(cache_threshold=0.0)
 
-    def routes(credit):
+    def routes(threshold):
         policy = _RouterPolicy(
-            [250.0], [{"aggregated": {"overlap_score_credit": credit}}]
+            [250.0], [{"aggregated": {"cache_threshold": threshold}}]
         )
         report = run_mocker_trace_replay(
             [str(trace)],
@@ -225,26 +220,26 @@ def test_mid_run_credit_change_routes_away_from_a_loaded_worker(tmp_path):
             second["routing_history"][0]["logical_worker_id"],
         )
 
-    first, second = routes(100.0)
-    assert second == first
     first, second = routes(0.0)
+    assert second == first
+    first, second = routes(0.5)
     assert second != first
 
 
 @pytest.mark.parametrize(
     "router_mode, router_parameters, error, match",
     [
-        ("kv_router", {"bogus": {"router_temperature": 1.0}}, ValueError, "bogus"),
+        ("kv_router", {"bogus": {"cache_threshold": 1.0}}, ValueError, "bogus"),
         ("kv_router", [("aggregated", {})], TypeError, "router_parameters"),
         (
             "kv_router",
-            {"aggregated": {"router_temperature": "hot"}},
+            {"aggregated": {"cache_threshold": "hot"}},
             TypeError,
             "router_parameters",
         ),
         (
             "round_robin",
-            {"aggregated": {"router_temperature": 1.0}},
+            {"aggregated": {"cache_threshold": 1.0}},
             ValueError,
             "no aggregated KV router",
         ),
@@ -266,7 +261,7 @@ def test_invalid_router_parameters_fail_the_replay(
 
 def test_synthetic_replay_applies_router_parameters():
     policy = _RouterPolicy(
-        [1.0, 2.0], [{"aggregated": {"router_temperature": 1.0}}, _ABSENT]
+        [1.0, 2.0], [{"aggregated": {"cache_threshold": 1.0}}, _ABSENT]
     )
     run_mocker_synthetic_trace_replay(
         input_tokens=64,
@@ -300,7 +295,7 @@ def test_deterministic_replays_are_identical(tmp_path, disagg):
     def per_request(**kwargs):
         report = run_mocker_trace_replay(
             [str(trace)],
-            router_config=KvRouterConfig(router_temperature=0.5),
+            router_config=KvRouterConfig(cache_threshold=0.25),
             router_mode="kv_router",
             trace_block_size=_TRACE_BLOCK_SIZE,
             capture_per_request=True,

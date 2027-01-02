@@ -1638,6 +1638,7 @@ mod tests {
         ReplayScalingSnapshot,
     };
     use aisim_core::replay::{PerRequestRecord, PerRequestRoutingRecord};
+    use dynamo_worker_selection::host::TwoTierThresholdsHostExt;
     use rstest::rstest;
     use std::cell::RefCell;
     use std::collections::BTreeSet;
@@ -2442,10 +2443,8 @@ mod tests {
     }
 
     /// A finishes on one worker, B pins the other, then C evicts A from the
-    /// first worker's G1. A's repeat has no G1 copy anywhere, and when it
-    /// arrives both workers are decoding: C (3 blocks) on A's worker, the
-    /// shorter B (2 blocks) on the other, so load alone prefers B's worker.
-    fn evicted_prefix_requests() -> Vec<DirectRequest> {
+    /// first worker's G1. At 50 ms both workers are busy. At 110 ms only C is busy.
+    fn evicted_prefix_requests(repeat_ms: f64) -> Vec<DirectRequest> {
         vec![
             prompt_request(1, 0, 0.0, 1),
             // B pins the other worker (one slow decode step) while A runs.
@@ -2459,7 +2458,7 @@ mod tests {
             // C lands on A's idle worker, evicts A from that worker's G1, and
             // is still decoding when A repeats.
             prompt_request(3, 2_000, 20.0, 2),
-            prompt_request(4, 0, 50.0, 1),
+            prompt_request(4, 0, repeat_ms, 1),
         ]
     }
 
@@ -2471,7 +2470,8 @@ mod tests {
 
     #[test]
     fn without_host_offload_the_repeat_follows_load() {
-        let report = replay_with_records(host_offload_args(None), evicted_prefix_requests(), 2);
+        let report =
+            replay_with_records(host_offload_args(None), evicted_prefix_requests(110.0), 2);
         assert_eq!(report.request_counts.completed_requests, 4);
         assert_eq!(
             route(&report, 4).logical_worker_id,
@@ -2482,9 +2482,13 @@ mod tests {
     #[test]
     fn dp_rank_local_host_offload_routes_repeat_to_the_owning_worker() {
         let host_offload = NativeHostOffloadConfig::new(64).with_bandwidths(0.0, 0.0);
-        let report = replay_with_records(
+        // Two weighted host blocks score 1.5 of three request blocks.
+        let mut config = KvRouterConfig::default();
+        config.two_tier = config.two_tier.with_cache_threshold(0.4);
+        let report = replay_with_router_config(
             host_offload_args(Some(host_offload)),
-            evicted_prefix_requests(),
+            Some(config),
+            evicted_prefix_requests(110.0),
             2,
         );
         assert_eq!(report.request_counts.completed_requests, 4);
@@ -2517,7 +2521,7 @@ mod tests {
         let host_offload = NativeHostOffloadConfig::new(64)
             .with_bandwidths(0.0, 0.0)
             .cluster_shared("test-kv-layout");
-        let requests = evicted_prefix_requests();
+        let requests = evicted_prefix_requests(110.0);
 
         let report = replay_with_records(host_offload_args(Some(host_offload)), requests, 2);
         assert_eq!(report.request_counts.completed_requests, 4);
@@ -2561,13 +2565,20 @@ mod tests {
             .unwrap(),
         );
         // Host credit is off, so only the Disk events of A's worker can score the repeat.
+        let file = NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "worker_selection:\n  aggregated: dynamo-linear-cost-fn\n",
+        )
+        .unwrap();
         let router_config = KvRouterConfig {
+            router_policy_config: Some(file.path().display().to_string()),
             host_cache_hit_weight: 0.0,
             disk_cache_hit_weight: 1.0,
             ..KvRouterConfig::default()
         };
         let report =
-            replay_with_router_config(args, Some(router_config), evicted_prefix_requests(), 2);
+            replay_with_router_config(args, Some(router_config), evicted_prefix_requests(50.0), 2);
         assert_eq!(report.request_counts.completed_requests, 4);
         let repeat_route = route(&report, 4);
         assert_eq!(

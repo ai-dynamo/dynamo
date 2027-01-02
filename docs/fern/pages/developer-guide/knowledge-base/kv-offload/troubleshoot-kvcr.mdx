@@ -65,7 +65,7 @@ Most KVCR problems show up in one of two ways: the worker does not start, or `ca
 
 **Cause.** By default, the router credits only blocks a worker already holds. A prefix that another worker could fetch counts as lost.
 
-**Fix.** Turn on fetchable-block credit with `shared_cache_multiplier`, and raise `prefill_load_scale` with it. The policy file is read at startup, so restart the frontend after changing it. A frontend started with `shared_cache_multiplier` at `0` does not track fetchable blocks, and per-request overrides cannot turn it on. See [Tune Routing for KVCR](kvcr-routing-tuning.md).
+**Fix.** Select the `kvcr` policy, turn on fetchable-block credit with its `shared_cache_multiplier`, and raise its `prefill_load_scale` as well. The policy file is read at startup, so restart the frontend after changing it. A frontend started with `shared_cache_multiplier` at `0` does not track fetchable blocks, and per-request overrides cannot turn it on. See [Tune Routing for KVCR](kvcr-routing-tuning.md).
 
 ## Pods Log `etcd not reachable`
 

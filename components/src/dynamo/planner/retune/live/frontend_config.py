@@ -142,9 +142,9 @@ def resolve_startup(
         if name != capability.frontend_component_name:
             raise ValueError("the Retune binding refers to a different frontend")
         config = KvRouterConfig(
-            overlap_score_credit=capability.overlap_score_credit,
-            prefill_load_scale=capability.prefill_load_scale,
-            router_temperature=capability.temperature,
+            cache_threshold=capability.cache_threshold,
+            balance_abs_threshold=capability.balance_abs_threshold,
+            balance_rel_threshold=capability.balance_rel_threshold,
             router_replica_sync=True,
         )
         router_config = json.loads(config.to_json())

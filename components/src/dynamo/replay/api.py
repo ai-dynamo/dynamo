@@ -1091,8 +1091,8 @@ def run_synthetic_trace_replay(
     and generated outputs. It requires ``replay_mode="offline"``.
 
     ``arrival_seed`` seeds request-arrival generation only, not KV-router worker
-    selection. With ``router_mode="kv_router"``, equal-cost workers are selected
-    randomly even at router temperature zero. A fixed arrival seed therefore
+    selection. With ``router_mode="kv_router"``, the default policy picks among
+    equally loaded workers at random. A fixed arrival seed therefore
     does not guarantee identical routing, prefix reuse, or latency across runs,
     including offline replay.
 
