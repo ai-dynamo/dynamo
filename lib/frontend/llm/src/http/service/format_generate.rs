@@ -427,7 +427,6 @@ async fn handler(
         Some(Err(reason)) => {
             dispatch_span.in_scope(|| tracing::debug!(%reason, "generate request does not migrate"))
         }
-        // The pipeline never retries.
         None => {}
     }
 
