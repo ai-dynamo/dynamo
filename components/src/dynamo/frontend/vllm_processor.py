@@ -53,6 +53,7 @@ from dynamo.vllm.errors import vllm_client_error_to_public_error
 from .prepost import (
     StreamingPostProcessor,
     _glm_prompt_reasoning_open,
+    _guided_decoding_from_structured_outputs,
     is_gemma4_parser_pair,
     preprocess_chat_request,
 )
@@ -626,8 +627,6 @@ def _build_reasoning_parser_metadata(
         )
     if chat_template_kwargs.get("enable_thinking") is False:
         return _ReasoningParserMetadata(True, True, parser_kwargs)
-    if getattr(request_for_sampling, "_grammar_from_tool_parser", False):
-        return _ReasoningParserMetadata(True, True, parser_kwargs)
 
     # Same construction as the other two sites. is_reasoning_end() does not read
     # model_config, but constructing this one differently is exactly the drift that
@@ -645,10 +644,20 @@ def _build_reasoning_parser_metadata(
     # include_reasoning controls response projection, not whether the model may
     # emit reasoning tags. The engine still needs its vLLM scheduling hint, while
     # the response parser must remain active until the generated tags are parsed.
+    # A parser's constraint covers its own reasoning, but only while it is the
+    # constraint being sent: a caller's constraint can replace it.
+    parser_constraint_sent = getattr(
+        request_for_sampling, "_grammar_from_parser", False
+    ) and guided_decoding == _guided_decoding_from_structured_outputs(
+        request_for_sampling.structured_outputs
+    )
     engine_reasoning_ended = (
         True
-        if not getattr(request_for_sampling, "include_reasoning", True)
-        and not (bare_json and backend_defers_grammar)
+        if parser_constraint_sent
+        or (
+            not getattr(request_for_sampling, "include_reasoning", True)
+            and not (bare_json and backend_defers_grammar)
+        )
         else response_reasoning_ended
     )
     return _ReasoningParserMetadata(
