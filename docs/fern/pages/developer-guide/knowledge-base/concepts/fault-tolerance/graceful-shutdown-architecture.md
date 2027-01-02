@@ -10,7 +10,7 @@ This is an architecture reference. For how to tune graceful shutdown for a deplo
 
 ## Overview
 
-Graceful shutdown in Dynamo ensures that:
+Backend workers that withdraw endpoints from discovery before shutdown use a grace period to let routing updates propagate.
 
 1. **Routing stops quickly** - Endpoints are unregistered from discovery first
 2. **In-flight requests can finish** - Workers keep serving during a short grace period
@@ -20,7 +20,7 @@ Graceful shutdown in Dynamo ensures that:
 
 ## Signal Handling
 
-All Dynamo components handle Unix signals for graceful shutdown:
+A component can handle these signals itself or let the Python worker decorator handle them.
 
 | Signal | Trigger | Behavior |
 |--------|---------|----------|
@@ -29,17 +29,18 @@ All Dynamo components handle Unix signals for graceful shutdown:
 
 ### Implementation
 
-Each component registers signal handlers at startup:
+Python components that need a discovery grace period can install their own
+handlers at startup with `install_signal_handlers()`. Use this helper only
+when the component owns both signals.
 
 ```python
-def signal_handler():
-    asyncio.create_task(graceful_shutdown(runtime, endpoints))
+from dynamo.common.utils.graceful_shutdown import install_signal_handlers
 
-for sig in (signal.SIGTERM, signal.SIGINT):
-    loop.add_signal_handler(sig, signal_handler)
+install_signal_handlers(loop, runtime, endpoints)
 ```
 
-The `graceful_shutdown()` function:
+The first signal schedules `graceful_shutdown_with_discovery()`, which runs
+the following steps.
 
 1. Logs the shutdown signal
 2. Unregisters all endpoints from discovery
@@ -50,14 +51,27 @@ The `graceful_shutdown()` function:
 7. Calls `runtime.shutdown()` to initiate runtime shutdown
 8. Returns while the runtime waits for request handlers to finish, including with an error (based on `graceful_shutdown` per endpoint)
 
-The aggregate wait in `runtime.shutdown()` is bounded by
-`DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS`, which defaults to 900 seconds
-(15 minutes). If endpoint draining exceeds this timeout, Dynamo logs the
-remaining graceful endpoint count and proceeds with runtime teardown.
+### Python Workers Using the Decorator
+
+[`@dynamo_worker(register_shutdown=True)`](../../../advanced-customizations/writing-custom-backends/writing-python-workers.md#graceful-shutdown)
+installs both handlers. Do not also call `install_signal_handlers()` or
+`loop.add_signal_handler()` for these signals. They would replace the
+decorator's handlers.
+
+The first signal calls `runtime.shutdown()` immediately, without the discovery
+grace period. Once the worker exits, the decorator waits for the runtime's
+bounded endpoint drain before running cleanup callbacks.
 
 ## Endpoint Draining
 
-After the grace period, `runtime.shutdown()` invalidates endpoints so no new requests are accepted. The behavior for in-flight requests depends on the `graceful_shutdown` parameter when serving the endpoint.
+`runtime.shutdown()` stops endpoints from accepting new requests. The
+`graceful_shutdown` parameter on `serve_endpoint()` controls whether the
+runtime waits for that endpoint's in-flight requests.
+
+The runtime waits up to `DYN_RUNTIME_GRACEFUL_SHUTDOWN_TIMEOUT_SECS`
+(default 900 seconds). If this deadline expires, Dynamo logs the remaining
+endpoint count and proceeds with teardown. The decorator uses the same deadline,
+so callbacks can run with requests still in flight after a timeout.
 
 ### Configuration
 

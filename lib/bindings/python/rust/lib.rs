@@ -1744,6 +1744,17 @@ impl DistributedRuntime {
         self.inner.shutdown();
     }
 
+    /// Wait for the drain already started by shutdown(), including its timeout.
+    fn _wait_for_endpoint_drain<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        // Runtime::shutdown cancels the primary token after the graceful
+        // endpoint wait, even if the deadline expired before this call.
+        let drained = self.inner.primary_token();
+        crate::future_into_py(py, async move {
+            drained.cancelled().await;
+            Ok(())
+        })
+    }
+
     /// The response transport this runtime uses ("tcp", "quic" or "velo"),
     /// after the default and the TLS fallback are applied.
     #[getter]

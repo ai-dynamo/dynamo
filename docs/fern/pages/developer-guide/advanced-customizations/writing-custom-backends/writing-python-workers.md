@@ -154,6 +154,37 @@ Example 4: Multiple component in a pipeline.
 
 In the P/D disaggregated setup you would have `deepseek-distill-llama8b.prefill.generate` (possibly multiple instances of this) and `deepseek-distill-llama8b.decode.generate`.
 
+## Graceful Shutdown
+
+If your Python worker owns signal handling on the main thread, use
+`@dynamo_worker(register_shutdown=True)`. The first `SIGINT` or `SIGTERM`
+calls `runtime.shutdown()` so `serve_endpoint()` can drain in-flight requests.
+The decorator does not cancel anything else the worker awaits. The worker must
+return on its own before the cleanup callbacks run. Enable this option for only
+one active worker per process. Keep the default `@dynamo_worker()` if
+your application already manages these signals.
+
+A worker that takes only `runtime` needs no signature change. To release
+worker resources, add `*, register_shutdown` after the worker's arguments.
+The decorator supplies this parameter. Pass it zero-argument callbacks,
+as shown for an engine with an asynchronous `flush` and a synchronous `close`.
+
+```python
+@dynamo_worker(register_shutdown=True)
+async def worker(runtime: DistributedRuntime, engine, *, register_shutdown):
+    register_shutdown(engine.close)
+    register_shutdown(engine.flush)
+    endpoint = runtime.endpoint("namespace.component.endpoint")
+    await endpoint.serve_endpoint(RequestHandler(engine).generate)
+```
+
+Call `await worker(engine)`. When the worker returns, raises, or is cancelled,
+the decorator requests runtime shutdown if no signal has done so. It waits for
+graceful endpoints to drain or for the [runtime shutdown deadline](../../knowledge-base/concepts/fault-tolerance/graceful-shutdown-architecture.md#endpoint-draining)
+to expire. It then runs callbacks in reverse order, awaiting `flush()` before
+calling `close()`. If a callback fails, the decorator logs the exception and
+runs the rest.
+
 ## Migrate Ongoing Requests
 
 A Python worker may need to be shut down promptly, for example when the node running the worker is to be reclaimed and there isn't enough time to complete all ongoing requests before the shutdown deadline.
