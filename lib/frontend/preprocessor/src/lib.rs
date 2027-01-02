@@ -6252,7 +6252,7 @@ impl OpenAIPreprocessor {
             && Self::grammar_is_immediate(&self.runtime_config, require_reasoning, harmony)
                 == Some(true);
         Box::pin(async_stream::stream! {
-            let mut stream = stream;
+            let mut stream = stream.fuse();
             // Split routers report the actual worker on their first data
             // chunk. Forward leading metadata without waiting for output.
             let first = loop {

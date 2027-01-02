@@ -4019,6 +4019,29 @@ async fn immediate_structured_json_streams_before_finish_across_unified_parsers(
 }
 
 #[tokio::test]
+async fn json_role_only_stream_ends_without_another_poll() {
+    let preprocessor = build_preprocessor(None, None);
+    let mut header = mock_content_chunk("");
+    header.inner.choices[0].delta.content = None;
+    // Unfold panics if the parser polls it again after the first end of stream.
+    let input = stream::unfold(Some(header), |chunk| async move {
+        chunk.map(|value| (Annotated::from_data(value), None))
+    });
+    let output = preprocessor
+        .postprocessor_parsing_stream(input, &streaming_json_object_request(false), false, false)
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert_eq!(output.len(), 1);
+    let choice = &output[0].data.as_ref().unwrap().inner.choices[0];
+    assert_eq!(
+        choice.delta.role,
+        Some(dynamo_protocols::types::Role::Assistant)
+    );
+    assert!(choice.delta.content.is_none());
+}
+
+#[tokio::test]
 async fn structured_response_keeps_native_tool_parsing_when_tools_are_allowed() {
     check_native_tool(
         concat!(
