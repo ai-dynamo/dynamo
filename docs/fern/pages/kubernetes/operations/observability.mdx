@@ -142,8 +142,9 @@ embedding transfers.
 
 For workloads created by operator 1.9.0 or later, the engine decides whether to collect
 transfer statistics. To export them to Prometheus, add these settings to the engine container
-of each worker, prefill, or decode component. The same example applies when the Dynamo runtime
-shares the engine container or runs as a native sidecar.
+of each worker, prefill, or decode component. An explicit `ports` list replaces the defaults.
+Keep the existing engine ports, including `system` when the engine and runtime share a container.
+With a native sidecar, leave `system` on the runtime sidecar and omit it from `main`.
 
 ```yaml
 podTemplate:
@@ -158,6 +159,8 @@ podTemplate:
           - name: NIXL_TELEMETRY_PROMETHEUS_PORT
             value: "19090"
         ports:
+          - name: system  # Only when the engine and runtime share this container
+            containerPort: 9090
           - name: nixl
             containerPort: 19090
 ```

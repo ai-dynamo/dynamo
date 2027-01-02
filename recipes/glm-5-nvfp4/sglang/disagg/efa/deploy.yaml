@@ -99,6 +99,19 @@ spec:
             value: "arm64"
             effect: "NoSchedule"
         mainContainer:
+          # Explicit ports replace the defaults. Keep system for probes and
+          # expose one NIXL endpoint per local GPU to the dynamo-worker PodMonitor.
+          ports:
+            - name: system
+              containerPort: 9090
+            - name: nixl
+              containerPort: 19090
+            - name: nixl-1
+              containerPort: 19091
+            - name: nixl-2
+              containerPort: 19092
+            - name: nixl-3
+              containerPort: 19093
           command:
             - bash
             - -c
@@ -184,7 +197,7 @@ spec:
               value: /opt/amazon/efa/lib:/opt/amazon/efa/lib64:/opt/aws-ofi-nccl/lib:/opt/nvidia/nvda_nixl/lib64:/opt/nvidia/nvda_nixl/lib64/plugins:/opt/nvidia/nvda_nixl/lib/aarch64-linux-gnu:/usr/local/ucx/lib:/usr/local/ucx/lib/ucx:/usr/local/cuda/lib64:/usr/local/lib
             # === NIXL telemetry (use =y, _ENABLED=1 is a no-op) ===
             # BASE of a range: this pod runs one SGLang scheduler per local GPU,
-            # and local rank i exports on 19090+i. The operator declares the range.
+            # and local rank i exports on 19090+i. Keep the named ports above in sync.
             - name: NIXL_TELEMETRY_ENABLE
               value: "y"
             - name: NIXL_TELEMETRY_EXPORTER
@@ -276,6 +289,19 @@ spec:
             value: "arm64"
             effect: "NoSchedule"
         mainContainer:
+          # Explicit ports replace the defaults. Keep system for probes and
+          # expose one NIXL endpoint per local GPU to the dynamo-worker PodMonitor.
+          ports:
+            - name: system
+              containerPort: 9090
+            - name: nixl
+              containerPort: 19090
+            - name: nixl-1
+              containerPort: 19091
+            - name: nixl-2
+              containerPort: 19092
+            - name: nixl-3
+              containerPort: 19093
           command:
             - bash
             - -c
