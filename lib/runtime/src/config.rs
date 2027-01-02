@@ -387,6 +387,18 @@ impl RuntimeConfig {
             )
             .max_blocking_threads(self.max_blocking_threads)
             .enable_all();
+        // Debug async state machines exceed Tokio's 2 MiB default worker stack on disaggregated
+        // KV-routing paths; raise the worker stack to at least 8 MiB in debug builds while
+        // preserving any larger RUST_MIN_STACK override.
+        #[cfg(debug_assertions)]
+        {
+            const DEBUG_WORKER_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
+            let min_stack = std::env::var("RUST_MIN_STACK")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            builder.thread_stack_size(DEBUG_WORKER_THREAD_STACK_SIZE.max(min_stack));
+        }
         if env_is_truthy(environment_names::runtime::DYN_ENABLE_POLL_HISTOGRAM) {
             tracing::info!(
                 "Tokio poll-time histogram enabled (DYN_ENABLE_POLL_HISTOGRAM); \
@@ -758,5 +770,28 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_tokio_builder_debug_worker_stack_exceeds_default_2mib() -> Result<()> {
+        #[inline(never)]
+        fn touch_3mib_stack() -> u8 {
+            let mut buf = [0u8; 3 * 1024 * 1024];
+            buf[0] = 1;
+            buf[buf.len() - 1] = 2;
+            let b = std::hint::black_box(&buf);
+            b[0] + b[b.len() - 1]
+        }
+
+        let config = RuntimeConfig::builder()
+            .num_worker_threads(Some(1))
+            .max_blocking_threads(1)
+            .build()?;
+        let runtime = config.tokio_builder().build()?;
+        let sum =
+            runtime.block_on(async { tokio::spawn(async { touch_3mib_stack() }).await.unwrap() });
+        assert_eq!(sum, 3);
+        Ok(())
     }
 }
