@@ -25,7 +25,6 @@ class BasePlannerDefaults:
     namespace = os.environ.get("DYN_NAMESPACE", "dynamo")
     environment: Literal["kubernetes", "virtual", "global-planner"] = "kubernetes"
     backend: Literal["vllm", "sglang", "trtllm", "mocker"] = "vllm"
-    log_dir = None
     throughput_adjustment_interval_seconds = 180
     max_throughput_scaling_replicas = 8
     max_gpu_budget = 8

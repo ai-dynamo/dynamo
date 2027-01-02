@@ -2097,7 +2097,6 @@ class PlannerConfig(BaseModel):
         ),
     )
 
-    log_dir: Optional[str] = SLAPlannerDefaults.log_dir
     throughput_adjustment_interval_seconds: int = Field(
         default=SLAPlannerDefaults.throughput_adjustment_interval_seconds,
         validation_alias=AliasChoices(
