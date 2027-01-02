@@ -86,7 +86,12 @@ def test_policy_parameters_resolve_every_worker_type() -> None:
         parameters = config.policy_parameters(worker_type)
         assert set(parameters) == POLICY_PARAMETER_NAMES
         assert all(isinstance(value, float) for value in parameters.values())
-        assert parameters == pytest.approx(NON_DEFAULT_PARAMETERS), worker_type
+        expected = dict(NON_DEFAULT_PARAMETERS)
+        if worker_type == "prefill":
+            # A prefill-only worker does not inherit the router-wide decode
+            # request weight: it resolves to zero unless its own policy sets it.
+            expected["decode_active_request_weight"] = 0.0
+        assert parameters == pytest.approx(expected), worker_type
 
     # A plain decode worker has no cache inputs, so its cache credits are zero.
     decode = config.policy_parameters("decode")

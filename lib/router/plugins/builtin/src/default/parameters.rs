@@ -39,7 +39,30 @@ pub(super) struct PolicyParameters {
 
 impl From<&SelectionConfig> for PolicyParameters {
     fn from(config: &SelectionConfig) -> Self {
-        Parameters::default().resolve(config)
+        Parameters::default().resolve(config, None)
+    }
+}
+
+impl PolicyParameters {
+    /// Startup values for a policy serving `role`, with no policy-instance parameters.
+    pub(super) fn for_role(config: &SelectionConfig, role: WorkerType) -> Self {
+        Parameters::default().resolve(config, Some(role))
+    }
+}
+
+/// `decode_active_request_weight` prices every active request on a candidate as decode work. A
+/// prefill-only worker runs no decode, so it does not inherit the router-wide value (for example
+/// `DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT`): there the term would rank prefill workers by request
+/// count alone and outweigh their cached prefix. A prefill policy that wants a per-request cost
+/// sets `decode_active_request_weight` in its own parameters.
+fn inherited_decode_active_request_weight(
+    config: &SelectionConfig,
+    role: Option<WorkerType>,
+) -> f64 {
+    if matches!(role, Some(WorkerType::Prefill)) {
+        0.0
+    } else {
+        config.decode_active_request_weight()
     }
 }
 
@@ -70,7 +93,7 @@ impl Parameters {
         Ok(())
     }
 
-    fn resolve(&self, config: &SelectionConfig) -> PolicyParameters {
+    fn resolve(&self, config: &SelectionConfig, role: Option<WorkerType>) -> PolicyParameters {
         let overlap_score_credit = self
             .overlap_score_credit
             .unwrap_or(config.overlap_score_credit());
@@ -93,7 +116,7 @@ impl Parameters {
                 .unwrap_or(config.prefill_load_scale()),
             decode_active_request_weight: self
                 .decode_active_request_weight
-                .unwrap_or(config.decode_active_request_weight()),
+                .unwrap_or_else(|| inherited_decode_active_request_weight(config, role)),
             host_cache_hit_weight: self
                 .host_cache_hit_weight
                 .unwrap_or(inherited_cache_weight(config.host_cache_hit_weight())),
@@ -138,7 +161,7 @@ impl PolicyParameters {
         parameters
             .validate()
             .map_err(|error| RuntimePolicyError::InvalidParameters(error.to_string()))?;
-        Ok(parameters.resolve(config))
+        Ok(parameters.resolve(config, None))
     }
 }
 
@@ -159,7 +182,7 @@ pub(crate) fn register(
                     policy_for_role(
                         context.selection_config().clone(),
                         context.worker_type(),
-                        parameters.resolve(context.selection_config()),
+                        parameters.resolve(context.selection_config(), Some(context.worker_type())),
                         preset,
                     )
                 }))
@@ -167,4 +190,48 @@ pub(crate) fn register(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dynamo_kv_router::config::KvRouterConfig;
+
+    fn selection(weight: f64) -> SelectionConfig {
+        SelectionConfig::from(&KvRouterConfig {
+            decode_active_request_weight: weight,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn prefill_does_not_inherit_the_router_wide_decode_request_weight() {
+        let config = selection(100_000.0);
+        assert_eq!(
+            PolicyParameters::for_role(&config, WorkerType::Prefill).decode_active_request_weight,
+            0.0
+        );
+        for role in [WorkerType::Decode, WorkerType::Aggregated] {
+            assert_eq!(
+                PolicyParameters::for_role(&config, role).decode_active_request_weight,
+                100_000.0,
+                "role={role:?}"
+            );
+        }
+        // Without a role (the role-less constructors) the router-wide value still applies.
+        assert_eq!(
+            PolicyParameters::from(&config).decode_active_request_weight,
+            100_000.0
+        );
+    }
+
+    #[test]
+    fn an_explicit_prefill_parameter_is_kept() {
+        let parameters = Parameters {
+            decode_active_request_weight: Some(7.0),
+            ..Default::default()
+        };
+        let resolved = parameters.resolve(&selection(100_000.0), Some(WorkerType::Prefill));
+        assert_eq!(resolved.decode_active_request_weight, 7.0);
+    }
 }
