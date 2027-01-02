@@ -137,7 +137,7 @@ dynamo-operator:
   # -- etcd server address for an external etcd instance. Only needed when using external etcd without the bundled subchart. Format: `http://hostname:2379` or `https://hostname:2379`
   etcdAddr: ""
 
-  # -- URL for the Model Express server if not deployed by this helm chart. This is ignored if Model Express server is installed by this helm chart (global.model-express.enabled is true).
+  # -- URL for an externally deployed Model Express server. This chart does not install Model Express; when empty, no Model Express URL is passed to the operator.
   modelExpressURL: ""
 
   # The LPX scheduler and its CRDs must be installed separately.
@@ -194,13 +194,6 @@ dynamo-operator:
         # -- Image pull policy - when to pull the image
         pullPolicy: IfNotPresent
 
-      # Command line arguments for the operator manager
-      args:
-        # -- Health probe endpoint for Kubernetes health checks
-        - --health-probe-bind-address=:8081
-        # -- Metrics endpoint for Prometheus scraping (localhost only for security)
-        - --metrics-bind-address=127.0.0.1:8080
-
   # -- Secrets for pulling private container images
   imagePullSecrets: []
 
@@ -242,9 +235,6 @@ dynamo-operator:
 
     # -- Host suffix for generated ingress hostnames
     ingressHostSuffix: ""
-
-    # -- Whether VirtualServices should support HTTPS routing
-    virtualServiceSupportsHTTPS: false
 
     # Service mesh integration for EPP components.
     # When enabled, the operator generates mesh-specific resources (e.g., Istio
