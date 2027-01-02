@@ -30,7 +30,8 @@ GMS shares weights between engines on one GPU. It does not move weights between 
 
 ## Turn It On
 
-**With the Dynamo operator.** Add `experimental.gpuMemoryService` to a worker component and pass `--load-format gms` to the engine. The operator adds the GMS server as a sidecar and replaces the worker's GPU request with a Dynamic Resource Allocation (DRA) `ResourceClaim`, so the server and the engine share the GPUs. This needs Kubernetes 1.34 or newer with DRA enabled and the NVIDIA GPU DRA driver.
+**With the Dynamo operator.** Add `experimental.gpuMemoryService` to a worker component and pass `--load-format gms` to the engine. The operator adds the GMS server as a sidecar and replaces the worker's GPU request with a Dynamic Resource Allocation (DRA) `ResourceClaim`, so the server and the engine share the GPUs. This needs Kubernetes 1.34 or newer with DRA enabled and the NVIDIA GPU DRA driver. See [GPU Device Plugin Compatibility](#gpu-device-plugin-compatibility) before selecting nodes.
+
 
 ```yaml
 spec:
@@ -58,6 +59,37 @@ Complete manifests are in the repository: [vLLM](https://github.com/ai-dynamo/dy
 Shadow failover is configured with `experimental.failover`, which requires `gpuMemoryService` with the same `mode` and the `nvidia.com/dynamo-kube-discovery-mode: container` annotation on the DGD.
 
 **Without Kubernetes.** Start the GMS server before the engine with `python3 -m gpu_memory_service.cli.server`; it starts one server process per GPU. Then launch the worker with `--load-format gms`. The Dynamo vLLM and SGLang workers select the GMS loader and the settings it needs on their own, so the `--worker-cls` and `--enable-memory-saver` flags in the [GMS README](https://github.com/ai-dynamo/dynamo/blob/main/lib/gpu_memory_service/README.md) are not needed. The README also lists the `--model-loader-extra-config` options, such as `gms_read_only`.
+
+### GPU Device Plugin Compatibility
+
+GMS operator deployments use the NVIDIA GPU DRA driver. They do not support nodes where the NVIDIA GPU device plugin also advertises the same GPUs to workloads. Running both allocators can assign one GPU to a DRA claim and a device-plugin pod at the same time.
+
+If the device plugin is installed cluster-wide, dedicate separate GPU nodes to GMS. Label those nodes for DRA workloads, and prevent device-plugin pods from running there with node affinity that excludes the DRA label. If you use a taint to exclude the device plugin, the GMS worker pods and the DRA driver's kubelet plugin both need a matching toleration. On those nodes, install the NVIDIA GPU DRA driver with `gpuResourcesEnabledOverride=true`. Do not enable GMS on mixed-allocation nodes.
+
+This limitation applies to both `IntraPod` and `InterPod` GMS modes. The operator does not share a device-plugin GPU between the engine and GMS containers without a DRA claim.
+
+Label each node that you dedicate to GMS. `nvidia.com/gms-dra` is an example label; you can use any label key.
+
+```bash
+kubectl label nodes <dra-node> nvidia.com/gms-dra=true
+```
+
+Then select those nodes in the worker's pod template.
+
+```yaml
+spec:
+  components:
+    - name: worker
+      type: worker
+      experimental:
+        gpuMemoryService: {}
+      podTemplate:
+        spec:
+          nodeSelector:
+            nvidia.com/gms-dra: "true"
+```
+
+The exact device-plugin exclusion and DRA driver installation steps depend on the Kubernetes distribution. Verify that only the DRA driver advertises GPUs on selected nodes before starting a GMS workload.
 
 ## Engine Support
 
