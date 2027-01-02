@@ -941,3 +941,31 @@ func TestComputeBetaDGDWorkersSpecHash_RolloutStrategyUpgradeCompatibility(t *te
 	require.NotEqual(t, mustComputeBetaDGDWorkersSpecHash(t, pre190WithoutControls), pre190Hash,
 		"1.8.0-origin DGD keeps rollout annotations in its worker hash across operator upgrade")
 }
+
+func TestComputeBetaDGDWorkersSpecHash_RolloutStrategyMigrationMarker(t *testing.T) {
+	t.Log("Build a 1.8.0-origin DGD with rollout strategy annotations")
+	legacy := betaDGDWithRuntimeVersion(t, "worker:1.8.0", "")
+	legacy.Annotations = map[string]string{commonconsts.KubeAnnotationDynamoOperatorOriginVersion: "1.8.0"}
+	legacy.Spec.Components[0].PodTemplate.Annotations = map[string]string{
+		commonconsts.KubeAnnotationDeploymentStrategy:                    "RollingUpdate",
+		commonconsts.KubeAnnotationDeploymentRollingUpdateMaxSurge:       "0",
+		commonconsts.KubeAnnotationDeploymentRollingUpdateMaxUnavailable: "1",
+	}
+	edited := legacy.DeepCopy()
+	edited.Spec.Components[0].PodTemplate.Annotations[commonconsts.KubeAnnotationDeploymentRollingUpdateMaxUnavailable] = "2"
+	before, after := mustComputeBetaDGDWorkersSpecHash(t, legacy), mustComputeBetaDGDWorkersSpecHash(t, edited)
+	t.Logf("without marker: %s -> %s", before, after)
+	require.NotEqual(t, before, after, "without the marker a 1.8.0-origin DGD keeps the legacy hash")
+
+	t.Log("Add the migration marker; a strategy-only edit keeps the hash")
+	legacy.Annotations[commonconsts.AnnotationWorkerHashExcludesRolloutStrategy] = commonconsts.KubeLabelValueTrue
+	edited.Annotations[commonconsts.AnnotationWorkerHashExcludesRolloutStrategy] = commonconsts.KubeLabelValueTrue
+	before, after = mustComputeBetaDGDWorkersSpecHash(t, legacy), mustComputeBetaDGDWorkersSpecHash(t, edited)
+	t.Logf("with marker: %s -> %s", before, after)
+	require.Equal(t, before, after)
+
+	t.Log("An image edit still changes the hash")
+	image := legacy.DeepCopy()
+	image.Spec.Components[0].PodTemplate.Spec.Containers[0].Image = "worker:1.9.0"
+	require.NotEqual(t, before, mustComputeBetaDGDWorkersSpecHash(t, image))
+}
