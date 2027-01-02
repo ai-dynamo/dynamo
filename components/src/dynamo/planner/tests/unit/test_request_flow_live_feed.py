@@ -57,7 +57,7 @@ COMPLETED_QUERY = {
     "frontend": "increase(dynamo_frontend_requests_total[30s])",
     "router": (
         "sum(increase(dynamo_component_router_requests_total"
-        '{dynamo_namespace="base_ns"}[30s]))'
+        '{dynamo_namespace=~"base_ns(_[0-9a-f]{8})?"}[30s]))'
     ),
 }
 
