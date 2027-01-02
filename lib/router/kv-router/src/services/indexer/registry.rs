@@ -423,6 +423,10 @@ struct WorkerGate {
 
 type WorkerOperations = DashMap<WorkerId, Arc<WorkerGate>>;
 
+type RecoveredSources =
+    Mutex<HashMap<(RoutingPartitionId, WorkerWithDpRank), Arc<ListenerSnapshot>>>;
+type LegacyRecoveredSources = Mutex<HashMap<(RoutingPartitionId, ResidencyOwner), bool>>;
+
 /// Keep same-worker registration behind queued removals without blocking other
 /// workers. The map entry lives only while operations hold or await its gate.
 struct WorkerOperation {
@@ -452,8 +456,46 @@ enum Removal {
     DpRank(u32),
 }
 
-/// Wait for retired listeners to finish, then remove the blocks they published.
-/// The task owns the worker's lock through removal, even if the caller disconnects.
+/// A partition whose indexer is dropped once no registered or recovered source names it
+/// (unless the index retains empty indexers); the check runs under the index lifecycle lock.
+struct ReleaseIfUnused {
+    index: Arc<IndexRegistry>,
+    workers: Arc<DashMap<WorkerId, WorkerEntry>>,
+    recovered: Arc<RecoveredSources>,
+    legacy_recovered: Arc<LegacyRecoveredSources>,
+    key: RoutingPartitionId,
+}
+
+impl ReleaseIfUnused {
+    async fn run(self) {
+        let Self {
+            index,
+            workers,
+            recovered,
+            legacy_recovered,
+            key,
+        } = self;
+        index
+            .release_if_unused(&key, || {
+                workers.iter().any(|entry| entry.value().key == key)
+                    || recovered
+                        .lock()
+                        .keys()
+                        .any(|(recovered_key, _)| *recovered_key == key)
+                    || legacy_recovered
+                        .lock()
+                        .keys()
+                        .any(|(recovered_key, _)| *recovered_key == key)
+            })
+            .await;
+    }
+}
+
+/// Wait for retired listeners to finish, remove the blocks they published, then
+/// release the partition's indexer if `release` is given and nothing uses it any more.
+/// The task owns the worker's lock through removal, even if the caller disconnects,
+/// and releases in the same task, so a caller dropped in between (a client gone from
+/// `/unregister`) cannot leave the partition's empty indexer behind.
 /// A replacement can start publishing after the old residency and aliases are cleared.
 async fn join_then_remove(
     worker_lock: WorkerOperation,
@@ -461,27 +503,30 @@ async fn join_then_remove(
     tasks: Vec<ListenerTask>,
     indexer: Option<Indexer>,
     removal: Removal,
+    release: Option<ReleaseIfUnused>,
 ) {
     let task = tokio::spawn(async move {
-        let _worker_lock = worker_lock;
         for (dp_rank, task) in tasks {
             if let Err(error) = task.await {
                 tracing::error!(worker_id, dp_rank, %error, "ZMQ listener task ended abnormally");
             }
         }
-        let Some(indexer) = indexer else {
-            return;
-        };
-        let result = match removal {
-            Removal::Worker => indexer.remove_worker_and_wait(worker_id).await,
-            Removal::DpRank(dp_rank) => {
-                indexer
-                    .remove_worker_dp_rank_and_wait(worker_id, dp_rank)
-                    .await
+        if let Some(indexer) = indexer {
+            let result = match removal {
+                Removal::Worker => indexer.remove_worker_and_wait(worker_id).await,
+                Removal::DpRank(dp_rank) => {
+                    indexer
+                        .remove_worker_dp_rank_and_wait(worker_id, dp_rank)
+                        .await
+                }
+            };
+            if let Err(error) = result {
+                tracing::error!(worker_id, %error, "Failed to retire KV source");
             }
-        };
-        if let Err(error) = result {
-            tracing::error!(worker_id, %error, "Failed to retire KV source");
+        }
+        drop(worker_lock);
+        if let Some(release) = release {
+            release.run().await;
         }
     });
     if let Err(error) = task.await {
@@ -490,17 +535,16 @@ async fn join_then_remove(
 }
 
 pub struct WorkerRegistry {
-    pub(super) workers: DashMap<WorkerId, WorkerEntry>,
+    pub(super) workers: Arc<DashMap<WorkerId, WorkerEntry>>,
     worker_operations: Arc<WorkerOperations>,
     watermarks: DashMap<(WorkerId, u32), Arc<AtomicU64>>,
     peers: DashMap<String, ()>,
     root_cancel_token: CancellationToken,
     /// The per-partition indexers these listeners feed; shared with whoever reads them.
     pub(super) index: Arc<IndexRegistry>,
-    pub(super) recovered:
-        Mutex<HashMap<(RoutingPartitionId, WorkerWithDpRank), Arc<ListenerSnapshot>>>,
+    pub(super) recovered: Arc<RecoveredSources>,
     // Sources recovered without a listener checkpoint, and whether their dump used routing IDs.
-    pub(super) legacy_recovered: Mutex<HashMap<(RoutingPartitionId, ResidencyOwner), bool>>,
+    pub(super) legacy_recovered: Arc<LegacyRecoveredSources>,
 }
 
 impl WorkerRegistry {
@@ -539,14 +583,14 @@ impl WorkerRegistry {
     /// Listeners over an index registry someone else owns too (the selection core's).
     pub fn with_index(index: Arc<IndexRegistry>, root_cancel_token: CancellationToken) -> Self {
         Self {
-            workers: DashMap::new(),
+            workers: Arc::new(DashMap::new()),
             worker_operations: Arc::new(DashMap::new()),
             watermarks: DashMap::new(),
             peers: DashMap::new(),
             root_cancel_token,
             index,
-            recovered: Mutex::new(HashMap::new()),
-            legacy_recovered: Mutex::new(HashMap::new()),
+            recovered: Arc::new(Mutex::new(HashMap::new())),
+            legacy_recovered: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -808,8 +852,16 @@ impl WorkerRegistry {
             .collect();
         self.forget_recovered_source(&key, instance_id, None);
         drop(lifecycle);
-        join_then_remove(worker_lock, instance_id, tasks, indexer, Removal::Worker).await;
-        self.release_indexer_if_unused(&key).await;
+        let release = self.release_if_unused(key);
+        join_then_remove(
+            worker_lock,
+            instance_id,
+            tasks,
+            indexer,
+            Removal::Worker,
+            Some(release),
+        )
+        .await;
     }
 
     pub async fn deregister_dp_rank(
@@ -874,17 +926,16 @@ impl WorkerRegistry {
         } else {
             Removal::DpRank(dp_rank)
         };
+        let release = remove_whole_worker.then(|| self.release_if_unused(key.clone()));
         join_then_remove(
             worker_lock,
             instance_id,
             tasks,
             Some(record.indexer()),
             removal,
+            release,
         )
         .await;
-        if remove_whole_worker {
-            self.release_indexer_if_unused(&key).await;
-        }
 
         Ok(())
     }
@@ -994,7 +1045,15 @@ impl WorkerRegistry {
         *worker.gate.retiring_partition.lock() = Some(key.clone());
         let indexer = self.index.indexer(key);
         drop(lifecycle);
-        join_then_remove(worker, worker_id, vec![], indexer, Removal::DpRank(dp_rank)).await;
+        join_then_remove(
+            worker,
+            worker_id,
+            vec![],
+            indexer,
+            Removal::DpRank(dp_rank),
+            None,
+        )
+        .await;
     }
 
     /// Drop what a worker with no listener here fed into the index, after a removal
@@ -1009,7 +1068,7 @@ impl WorkerRegistry {
         *worker.gate.retiring_partition.lock() = Some(key.clone());
         let indexer = self.index.indexer(key);
         drop(lifecycle);
-        join_then_remove(worker, worker_id, vec![], indexer, Removal::Worker).await;
+        join_then_remove(worker, worker_id, vec![], indexer, Removal::Worker, None).await;
     }
 
     pub fn list(&self) -> Vec<WorkerInfo> {
@@ -1125,23 +1184,14 @@ impl WorkerRegistry {
         })
     }
 
-    /// Drop the partition's indexer once no registered or recovered source names it.
-    async fn release_indexer_if_unused(&self, key: &RoutingPartitionId) {
-        self.index
-            .release_if_unused(key, || {
-                self.workers.iter().any(|entry| entry.value().key == *key)
-                    || self
-                        .recovered
-                        .lock()
-                        .keys()
-                        .any(|(recovered_key, _)| recovered_key == key)
-                    || self
-                        .legacy_recovered
-                        .lock()
-                        .keys()
-                        .any(|(recovered_key, _)| recovered_key == key)
-            })
-            .await;
+    fn release_if_unused(&self, key: RoutingPartitionId) -> ReleaseIfUnused {
+        ReleaseIfUnused {
+            index: self.index.clone(),
+            workers: self.workers.clone(),
+            recovered: self.recovered.clone(),
+            legacy_recovered: self.legacy_recovered.clone(),
+            key,
+        }
     }
 }
 
@@ -1212,7 +1262,9 @@ mod tests {
     use dynamo_kv_hashing::LocalBlockHash;
     use dynamo_kv_indexer::testing::store_event;
     use dynamo_router_protocol::worker::WorkerWithDpRank;
+    use std::future::Future;
     use std::sync::atomic::Ordering;
+    use std::task::{Context, Poll, Waker};
     use std::time::Duration;
     use tokio::sync::oneshot;
 
@@ -2157,6 +2209,81 @@ mod tests {
             .expect("worker removal did not finish")
             .unwrap();
         assert!(!registry.has_worker(1));
+        registry.root_cancel_token.cancel();
+    }
+
+    async fn remove_worker_1(registry: &WorkerRegistry, removal: &str) -> Result<()> {
+        match removal {
+            "worker" => registry.deregister(1, "test-model", "default").await,
+            "all_groups" => {
+                registry
+                    .deregister_all_routing_groups(1, "test-model")
+                    .await
+            }
+            "last_rank" => {
+                registry
+                    .deregister_dp_rank(1, 0, "test-model", "default")
+                    .await
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    async fn register_worker(
+        registry: &WorkerRegistry,
+        worker_id: WorkerId,
+        port: u16,
+    ) -> Result<()> {
+        registry
+            .register(
+                worker_id,
+                format!("tcp://127.0.0.1:{port}"),
+                0,
+                "test-model".into(),
+                "default".into(),
+                1,
+                None,
+                false,
+                false,
+                false,
+            )
+            .await
+    }
+
+    #[rstest::rstest]
+    #[case("worker")]
+    #[case("all_groups")]
+    #[case("last_rank")]
+    #[tokio::test]
+    async fn dropped_removal_of_the_last_worker_releases_the_indexer(#[case] removal: &str) {
+        let registry = test_registry();
+        let key = RoutingPartitionId::new("test-model", "default");
+        register_worker(&registry, 1, 15557).await.unwrap();
+        let Indexer::Single { primary, .. } = registry.index().indexer(&key).unwrap() else {
+            unreachable!();
+        };
+        let permits = primary.saturate_mutation_queue_for_test().await;
+
+        {
+            let dropped = remove_worker_1(&registry, removal);
+            tokio::pin!(dropped);
+            assert!(matches!(
+                dropped
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Pending
+            ));
+        }
+        assert!(registry.index().contains(&key));
+        drop(permits);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while registry.index().contains(&key) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a dropped removal of the last worker must still release its indexer");
         registry.root_cancel_token.cancel();
     }
 }
