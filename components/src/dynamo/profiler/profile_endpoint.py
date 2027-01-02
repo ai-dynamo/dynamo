@@ -88,6 +88,11 @@ if __name__ == "__main__":
         help="attention dp size of the endpoint for MoE models",
     )
     args = parser.parse_args()
+    if args.interpolation_granularity <= 0:
+        parser.error(
+            "--interpolation_granularity must be a positive integer, "
+            f"got {args.interpolation_granularity}"
+        )
 
     os.makedirs(args.work_dir, exist_ok=True)
     if args.tokenizer_path == "":

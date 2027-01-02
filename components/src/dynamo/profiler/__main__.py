@@ -160,6 +160,16 @@ def _parse_args() -> tuple[DynamoGraphDeploymentRequestSpec, ProfilerOperational
         help="Skip deployments and benchmarking (dev mode)",
     )
     args = parser.parse_args()
+    if args.prefill_interpolation_granularity <= 0:
+        parser.error(
+            "--prefill-interpolation-granularity must be a positive integer, "
+            f"got {args.prefill_interpolation_granularity}"
+        )
+    if args.decode_interpolation_granularity <= 0:
+        parser.error(
+            "--decode-interpolation-granularity must be a positive integer, "
+            f"got {args.decode_interpolation_granularity}"
+        )
 
     dgdr = _parse_dgdr_spec(args.config)
     ops = ProfilerOperationalConfig(

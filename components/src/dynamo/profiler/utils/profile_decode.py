@@ -52,6 +52,13 @@ def _profile_decode_helper(
     attention_dp_size,
 ):
     """interpolate ITL - Active_KV_Cache - Decode_Context_Length"""
+    if interpolation_granularity <= 0:
+        error_message = (
+            "interpolation_granularity must be a positive integer, "
+            f"got {interpolation_granularity}"
+        )
+        logger.error(error_message)
+        raise ValueError(error_message)
     x_kv_usage = []
     y_context_length = []
     z_itl = []
@@ -59,11 +66,8 @@ def _profile_decode_helper(
 
     osl = 500  # not too large to reduce ITL variance, not too small to have stable measurement
 
-    for isl in range(
-        100,
-        max_context_length - osl,
-        (max_context_length - osl) // interpolation_granularity,
-    ):
+    isl_step = max(1, (max_context_length - osl) // interpolation_granularity)
+    for isl in range(100, max_context_length - osl, isl_step):
         max_concurrency = max_kv_tokens // (isl + osl)
         if max_concurrency == 0:
             logger.warning(
