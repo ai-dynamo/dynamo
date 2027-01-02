@@ -109,14 +109,11 @@ type fakeModelDownloadStream struct {
 }
 
 func (s *fakeModelDownloadStream) Recv() (*modelpb.ModelStatusUpdate, error) {
-	if s.err != nil {
-		return nil, s.err
-	}
 	if !s.progress {
 		s.progress = true
 		return &modelpb.ModelStatusUpdate{Status: modelpb.ModelStatus_DOWNLOADING}, nil
 	}
-	return s.update, nil
+	return s.update, s.err
 }
 
 type fakeModelFileStream struct {

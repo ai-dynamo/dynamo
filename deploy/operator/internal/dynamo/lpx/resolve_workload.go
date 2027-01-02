@@ -12,6 +12,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"sync"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/provideroverride"
 
@@ -73,30 +74,7 @@ func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynam
 		)}
 	}
 
-	type snapshotResult struct {
-		build *Build
-		err   error
-	}
-	remote, cancel := context.WithTimeout(ctx, buildSnapshotTimeout)
-	defer cancel()
-	snapshots := make(map[string]snapshotResult)
-	acquire := func(id string) (*Build, error) {
-		u, err := registry.BuildURL(id)
-		if err != nil {
-			return nil, err
-		}
-		key := u.String()
-		result, ok := snapshots[key]
-		if !ok {
-			readCtx := ctx
-			if u.Scheme == BuildSchemeGCS {
-				readCtx = remote
-			}
-			result.build, result.err = registry.AcquireBuild(readCtx, id)
-			snapshots[key] = result
-		}
-		return result.build, result.err
-	}
+	acquire := acquireSnapshots(ctx, registry, components)
 	var failures []error
 	evidence := WorkloadEvidence{Checkpoints: make(map[string]*Checkpoint), InvalidGroups: make(map[string]bool)}
 	conflicts := map[string]bool{}
@@ -128,6 +106,49 @@ func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynam
 	}
 	workloads = slices.DeleteFunc(workloads, func(w *Workload) bool { return conflicts[w.ServingComponentName()] })
 	return workloads, evidence, failures
+}
+
+// Resolve aliases once and give each remote read its own timeout, including later batches.
+func acquireSnapshots(ctx context.Context, registry ModelRegistry, components []*dynamov1beta1.DynamoComponentDeploymentSharedSpec) func(string) (*Build, error) {
+	type snapshot struct {
+		build *Build
+		err   error
+	}
+	ids, urls := map[string]*snapshot{}, map[string]*snapshot{}
+	slots := make(chan struct{}, 4)
+	var reads sync.WaitGroup
+	for _, stage := range components {
+		id := stage.LPX.BuildID
+		u, err := registry.BuildURL(id)
+		if err != nil {
+			ids[id] = &snapshot{err: err}
+			continue
+		}
+		key := u.String()
+		result := urls[key]
+		if result == nil {
+			result = &snapshot{}
+			urls[key] = result
+			if u.Scheme == BuildSchemeGCS && len(components) > 1 {
+				slots <- struct{}{}
+				reads.Go(func() {
+					defer func() { <-slots }()
+					result.build, result.err = registry.AcquireBuild(ctx, id)
+				})
+			} else {
+				result.build, result.err = registry.AcquireBuild(ctx, id)
+			}
+		}
+		ids[id] = result
+	}
+	reads.Wait()
+	return func(id string) (*Build, error) { return ids[id].build, ids[id].err }
+}
+
+// CanUseCheckpoint excludes roles that cannot run the hybrid runtime.
+func CanUseCheckpoint(stage *dynamov1beta1.DynamoComponentDeploymentSharedSpec) bool {
+	conductor := stage.ComponentRole(dynamov1beta1.ComponentRoleLPXConductor)
+	return conductor != nil && conductor.PodTemplate != nil && common.FindContainerByName(conductor.PodTemplate.Spec.InitContainers, commonconsts.RuntimeContainerName) != nil
 }
 
 // resolveWorkload projects one admitted component group against immutable builds
@@ -191,7 +212,7 @@ func resolveWorkload(
 			}
 		}
 
-		if pipeline == PipelineHybrid && snapshot.checkpoint != nil && stage.ComponentRole(dynamov1beta1.ComponentRoleLPXConductor) != nil {
+		if pipeline == PipelineHybrid && snapshot.checkpoint != nil && CanUseCheckpoint(stage) {
 			checkpoints[configuredModel] = snapshot.checkpoint
 		}
 		if err := validateWorkloadConductor(ctx, reader, dgd.Namespace, stage, pipeline, snapshot.hasCUDAPartitions); err != nil {
@@ -293,7 +314,7 @@ func validateWorkloadConductor(
 		}
 		template := conductor.PodTemplate
 		// The hybrid GPU engine serves only through the LPX sidecar.
-		if common.FindContainerByName(template.Spec.InitContainers, commonconsts.RuntimeContainerName) == nil {
+		if !CanUseCheckpoint(component) {
 			return fmt.Errorf("%w: component %q conductor of a hybrid build requires the LPX sidecar; declare the %q init container",
 				ErrUnsupportedRuntime, component.ComponentName, commonconsts.RuntimeContainerName)
 		}

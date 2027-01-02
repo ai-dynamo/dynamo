@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
@@ -39,7 +40,7 @@ func TestCollectBuilds(t *testing.T) {
 }
 
 func TestRemovedBuildDuringManifestFailure(t *testing.T) {
-	child, dgd, _ := newLPXTestDGD(t, lpx.PipelineSingle)
+	child, dgd, _ := newLPXTestDGD(t, lpx.PipelineHybrid)
 	registry := newModelDownloadRegistry(t)
 	registry.ModelRegistry = &snapshotFailureRegistry{ModelRegistry: registry.ModelRegistry, err: errors.New("manifest offline")}
 	registry.ready = map[string]bool{modelDownloadTestSecondBuildID: true}
@@ -126,6 +127,7 @@ type fakeModelDownloadRegistry struct {
 	calls           []string
 	checkpointCalls []string
 
+	mu            sync.Mutex
 	acquired      []string
 	beforeAcquire func()
 	buildURL      *url.URL
@@ -137,8 +139,10 @@ func (r *fakeModelDownloadRegistry) AcquireBuild(ctx context.Context, id string)
 	if r.beforeAcquire != nil {
 		r.beforeAcquire()
 	}
+	r.mu.Lock()
 	r.acquired = append(r.acquired, id)
 	r.order = append(r.order, "snapshot")
+	r.mu.Unlock()
 	return r.ModelRegistry.AcquireBuild(ctx, id)
 }
 

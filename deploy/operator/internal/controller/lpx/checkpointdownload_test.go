@@ -191,14 +191,21 @@ func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
 		require.NotContains(t, r.downloads.jobs, checkpointTestKey)
 		require.NotContains(t, r.downloads.jobs, checkpointTestOtherKey)
 	})
-	t.Run("missing conductor", func(t *testing.T) {
-		dgd := loadTestDGD(t, lpx.PipelineSingle, filepath.Join(root, "first"))
+	t.Run("removed hybrid runtime", func(t *testing.T) {
+		dgd := loadTestDGD(t, lpx.PipelineHybrid, filepath.Join(root, "first"))
 		child := newLPXTestDeployment(t, dgd)
 		r := newLPXCheckpointTestReconciler(t, newModelDownloadRegistry(t), child, dgd)
 		r.beginObservation(child)
 		_, _, err := r.prepareWorkloads(t.Context(), child, dgd, true)
-		require.ErrorContains(t, err, "onductor")
-		require.Empty(t, r.downloads.jobs)
+		require.NoError(t, err)
+		require.Contains(t, r.downloads.jobs, checkpointTestKey)
+		dgd.Spec.Components[0].ComponentRole(v1beta1.ComponentRoleLPXConductor).PodTemplate.Spec.InitContainers = nil
+		for range 2 {
+			_, _, err = r.prepareWorkloads(t.Context(), child, dgd, true)
+			require.ErrorContains(t, err, "onductor")
+			require.Empty(t, r.downloads.jobs)
+			dgd.Spec.Components[0] = loadTestDGD(t, lpx.PipelineSingle, filepath.Join(root, "first")).Spec.Components[0]
+		}
 	})
 	for _, tc := range []struct {
 		name      string
