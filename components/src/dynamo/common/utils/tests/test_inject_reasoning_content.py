@@ -11,8 +11,14 @@ to <think> blocks in the content field before chat template rendering.
 import copy
 
 import pytest
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from transformers import PreTrainedTokenizerFast
 
-from dynamo.common.utils.input_params import _inject_reasoning_content
+from dynamo.common.utils.input_params import (
+    InputParamManager,
+    _inject_reasoning_content,
+)
 
 # Total runtime ~0.04s — no need for parallel marker.
 pytestmark = [
@@ -180,6 +186,37 @@ class TestInjectReasoningContent:
 
 class TestInputParamManagerReasoningInjection:
     """Test that InputParamManager respects template introspection."""
+
+    @pytest.mark.parametrize("selected", ["default", "explicit", "tool_use", "plain"])
+    def test_selected_named_template_handles_reasoning(self, selected):
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+        )
+        reasoning_template = '{{ messages[0].reasoning_content | default("missing") }}|{{ messages[0].content }}'
+        plain_template = "{{ messages[0].content }}"
+        tokenizer.chat_template = {
+            "default": reasoning_template if selected == "default" else plain_template,
+            "other": reasoning_template,
+            "tool_use": reasoning_template,
+        }
+        template_kwargs = {}
+        if selected == "explicit":
+            template_kwargs["chat_template"] = "other"
+        elif selected == "tool_use":
+            template_kwargs["tools"] = []
+        request = {
+            "messages": [
+                {"role": "assistant", "reasoning_content": "think", "content": "answer"}
+            ],
+            "chat_template_kwargs": template_kwargs,
+        }
+
+        rendered = InputParamManager(tokenizer).get_input_param(request, True)
+
+        expected = (
+            "<think>think</think>answer" if selected == "plain" else "think|answer"
+        )
+        assert rendered == expected
 
     def test_injects_when_template_ignores_reasoning(self):
         """Templates without reasoning_content get injection."""

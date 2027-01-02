@@ -92,6 +92,13 @@ class InputParamManager:
                 # Templates like Nemotron and Qwen3 reference reasoning_content
                 # directly — injecting would produce duplicate <think> blocks.
                 chat_template_src = getattr(self.tokenizer, "chat_template", "") or ""
+                if isinstance(chat_template_src, dict) or isinstance(
+                    extra_kwargs.get("chat_template"), str
+                ):
+                    chat_template_src = self.tokenizer.get_chat_template(
+                        chat_template=extra_kwargs.get("chat_template"),
+                        tools=extra_kwargs.get("tools"),
+                    )
                 if "reasoning_content" not in chat_template_src:
                     _inject_reasoning_content(request["messages"])
 
