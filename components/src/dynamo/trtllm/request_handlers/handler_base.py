@@ -1593,7 +1593,7 @@ class HandlerBase(BaseGenerativeHandler):
 
                         if finish_reason:
                             out["finish_reason"] = finish_reason
-                        if stop_reason:
+                        if stop_reason is not None:
                             out["stop_reason"] = stop_reason
                         if self.disaggregation_mode == DisaggregationMode.PREFILL:
                             # Return the disaggregated params only when

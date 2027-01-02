@@ -3539,7 +3539,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                     ] = total_output_tokens_by_index.get(output_idx, 0) + len(token_ids)
                     finish_reason = getattr(output, "finish_reason", None)
                     stop_reason = getattr(output, "stop_reason", None)
-                    if not token_ids and not finish_reason and not stop_reason:
+                    if not token_ids and not finish_reason and stop_reason is None:
                         continue
                     prepared_outputs.append(
                         (output, output_idx, token_ids, finish_reason, stop_reason)
@@ -3696,7 +3696,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
                             ),
                             finish_reason=finish_reason,
                         )
-                    if stop_reason:
+                    if stop_reason is not None:
                         out["stop_reason"] = stop_reason
                     yield out
 
