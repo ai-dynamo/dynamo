@@ -1,0 +1,167 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gemma4-31b-trtllm-gb300-agg-config
+data:
+  agg.yaml: |
+    backend: pytorch
+    cuda_graph_config:
+      enable_padding: true
+      max_batch_size: 32
+    enable_chunked_prefill: true
+    kv_cache_config:
+      avg_seq_len: 24576
+      dtype: fp8
+      enable_block_reuse: true
+      free_gpu_memory_fraction: 0.93
+      host_cache_size: 137438953472
+    max_batch_size: 32
+    max_num_tokens: 12288
+    max_seq_len: 262144
+    multimodal_config:
+      encoder_cache_max_bytes: 0
+    pipeline_parallel_size: 1
+    speculative_config:
+      decoding_type: MTP
+      max_draft_len: 3
+      speculative_model: google/gemma-4-31B-it-assistant
+    tensor_parallel_size: 1
+---
+apiVersion: nvidia.com/v1beta1
+kind: DynamoGraphDeployment
+metadata:
+  name: gemma4-31b-trtllm-gb300-agg
+spec:
+  backendFramework: trtllm
+  components:
+    - name: Frontend
+      type: frontend
+      replicas: 1
+      podTemplate:
+        spec:
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.8.0
+              imagePullPolicy: IfNotPresent
+              command: [python3]
+              args: [-m, dynamo.frontend, --router-mode, kv, --http-port, "8000"]
+              env:
+                - name: POD_UID
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.uid
+                - name: HF_HUB_OFFLINE
+                  value: "1"
+                - name: TRANSFORMERS_OFFLINE
+                  value: "1"
+                - name: HF_MODULES_CACHE
+                  value: /tmp/hf_modules
+                - name: DYN_HTTP_BODY_LIMIT_MB
+                  value: "200"
+              resources:
+                requests:
+                  cpu: "12"
+                  memory: 16Gi
+    - name: Worker
+      type: worker
+      replicas: 8
+      sharedMemorySize: 40Gi
+      podTemplate:
+        spec:
+          containers:
+            - name: main
+              image: nvcr.io/nvidia/ai-dynamo/tensorrtllm-runtime:1.8.0
+              imagePullPolicy: IfNotPresent
+              workingDir: /workspace/
+              command: [python3]
+              args:
+                - -m
+                - dynamo.trtllm
+                - --endpoint-types
+                - chat
+                - --model-path
+                - $(MODEL_NAME)
+                - --served-model-name
+                - $(SERVED_MODEL_NAME)
+                - --tensor-parallel-size
+                - "1"
+                - --max-batch-size
+                - "32"
+                - --max-num-tokens
+                - "12288"
+                - --max-seq-len
+                - "262144"
+                - --guided-decoding-backend
+                - xgrammar
+                - --extra-engine-args
+                - /config/agg.yaml
+                - --dyn-tool-call-parser
+                - gemma4
+                - --dyn-reasoning-parser
+                - gemma4
+                - --custom-jinja-template
+                - examples/chat_templates/gemma4_tool.jinja
+                - --enable-multimodal
+              env:
+                - name: MODEL_NAME
+                  value: nvidia/Gemma-4-31B-IT-NVFP4
+                - name: SERVED_MODEL_NAME
+                  value: $(MODEL_NAME)
+                - name: HF_HOME
+                  value: /shared-model-cache
+                - name: POD_UID
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.uid
+                - name: HF_HUB_OFFLINE
+                  value: "1"
+                - name: TRANSFORMERS_OFFLINE
+                  value: "1"
+                - name: HF_MODULES_CACHE
+                  value: /tmp/hf_modules
+                - name: DYN_HTTP_BODY_LIMIT_MB
+                  value: "200"
+                - name: TRTLLM_ENABLE_PDL
+                  value: "1"
+              securityContext:
+                runAsUser: 0
+                runAsGroup: 0
+                capabilities:
+                  add: [IPC_LOCK, SYS_PTRACE, SYS_RESOURCE]
+              resources:
+                requests:
+                  cpu: "24"
+                  memory: 340Gi
+                  nvidia.com/gpu: "1"
+                limits:
+                  nvidia.com/gpu: "1"
+              volumeMounts:
+                - name: shared-model-cache
+                  mountPath: /shared-model-cache
+                  subPath: gemma4-gb300
+                  readOnly: true
+                - name: trtllm-config
+                  mountPath: /config
+                  readOnly: true
+          volumes:
+            - name: shared-model-cache
+              persistentVolumeClaim:
+                claimName: shared-model-cache
+            - name: trtllm-config
+              configMap:
+                name: gemma4-31b-trtllm-gb300-agg-config

@@ -1,0 +1,68 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: gemma4-31b-download-gb300
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 7200
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      containers:
+        - name: model-download
+          image: python:3.12-slim
+          imagePullPolicy: IfNotPresent
+          command: [sh, -ec]
+          args:
+            - |
+              python -m pip install --no-cache-dir huggingface_hub==1.16.4
+              python - <<'PYTHON'
+              from pathlib import Path
+
+              from huggingface_hub import snapshot_download
+
+              for repo, revision in (
+                  ("nvidia/Gemma-4-31B-IT-NVFP4", "4135a98a9b728a548947683219633b25682223ac"),
+                  ("google/gemma-4-31B-it-assistant", "627c5ec1458b9086b841a91e0512fd31fd2fbbf1"),
+              ):
+                  snapshot = Path(snapshot_download(repo, revision=revision))
+                  # Offline workers resolve the repo ID through refs/main, which a SHA download skips.
+                  refs = snapshot.parent.parent / "refs"
+                  refs.mkdir(exist_ok=True)
+                  (refs / "main").write_text(revision)
+                  if Path(snapshot_download(repo, local_files_only=True)) != snapshot:
+                      raise RuntimeError(f"Offline revision mismatch for {repo}")
+              PYTHON
+          env:
+            - name: HF_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: hf-token-secret
+                  key: HF_TOKEN
+            - name: HF_HOME
+              value: /shared-model-cache/gemma4-gb300
+            - name: HF_XET_HIGH_PERFORMANCE
+              value: "1"
+          volumeMounts:
+            - name: shared-model-cache
+              mountPath: /shared-model-cache
+      volumes:
+        - name: shared-model-cache
+          persistentVolumeClaim:
+            claimName: shared-model-cache
