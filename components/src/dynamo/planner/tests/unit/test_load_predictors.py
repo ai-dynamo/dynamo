@@ -153,6 +153,43 @@ class TestARIMAPredictor:
         assert predictor._mode == ARIMAPredictor.Mode.RAW
 
     @pytest.mark.parametrize("log1p", [False, True])
+    def test_follows_a_level_change_after_a_mean_model_fit(self, log1p):
+        predictor = ARIMAPredictor(_make_config(load_predictor_log1p=log1p))
+        steady = [100.0, 103.0, 98.0, 101.0, 99.0]
+        with patch(
+            "dynamo.planner.core.load.predictors.pmdarima.auto_arima",
+            side_effect=lambda y, **_: pmdarima.ARIMA(
+                order=(0, 0, 0), with_intercept=True, suppress_warnings=True
+            ).fit(y),
+        ):
+            for value in steady:
+                predictor.add_data_point(value)
+            assert predictor.predict_next() == pytest.approx(100.2, abs=0.5)
+            for level in (500.0, 100.0):
+                for offset in (0.0, 4.0, -3.0):
+                    predictor.add_data_point(level + offset)
+                    forecast = predictor.predict_next()
+                assert forecast == pytest.approx(level, rel=0.05)
+
+    def test_uses_the_model_again_after_a_short_spike(self):
+        predictor = ARIMAPredictor(_make_config())
+        noisy = [120.0, 80.0] * 10
+        history = noisy + [500.0] * 3 + noisy * 2
+        forecasts = []
+        with patch(
+            "dynamo.planner.core.load.predictors.pmdarima.auto_arima",
+            side_effect=lambda y, **_: pmdarima.ARIMA(
+                order=(0, 0, 0), with_intercept=True, suppress_warnings=True
+            ).fit(y),
+        ):
+            for value in history:
+                predictor.add_data_point(value)
+                forecasts.append(predictor.predict_next())
+        assert forecasts[22] == 500.0
+        # The mean of the whole history: the model kept learning during the spike.
+        assert forecasts[-1] == pytest.approx(sum(history) / len(history), rel=0.05)
+
+    @pytest.mark.parametrize("log1p", [False, True])
     @pytest.mark.parametrize("latest", [0.0, 26.3])
     def test_zero_mean_model_recovers_only_for_positive_observations(
         self, log1p, latest
