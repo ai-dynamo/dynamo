@@ -8,6 +8,7 @@ package lpx
 import (
 	"cmp"
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"time"
@@ -15,7 +16,6 @@ import (
 	v1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 )
 
@@ -131,15 +131,15 @@ func (r *graphReconciler) reconcileSchedulingFailure(
 	scalingBlocked bool,
 ) (ctrl.Result, error) {
 	// Persist evidence covering every expired cycle before deleting any expired request.
-	if len(expired) > 0 && !schedulingFailureCoversPipelineRequests(deployment, expired) {
-		starts := make(map[string]metav1.Time)
-		for name, prior := range deployment.Status.FailedSchedulingStarts {
-			if request := requests[name]; request != nil && request.DeletionTimestamp.IsZero() && pipelineRequestSchedulingStartedAt(request).Equal(prior.Time) {
-				starts[name] = prior
+	if !schedulingFailureCoversPipelineRequests(deployment, expired) {
+		starts := make(map[string][]int64)
+		for _, request := range requests {
+			if request.DeletionTimestamp.IsZero() && coveredCycle(deployment, request) {
+				recordSchedulingStart(starts, request)
 			}
 		}
 		for _, request := range expired {
-			starts[request.Name] = metav1.NewTime(pipelineRequestSchedulingStartedAt(request))
+			recordSchedulingStart(starts, request)
 		}
 		deployment.Status.FailedSchedulingStarts = starts
 		setSchedulingFailedCondition(deployment, true)
@@ -153,6 +153,7 @@ func (r *graphReconciler) reconcileSchedulingFailure(
 		name := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name
 		expiredByGroup[name] = append(expiredByGroup[name], request)
 	}
+	var cleanupErr error
 	// An interior failure in one workload does not prevent another workload's suffix cleanup.
 	for _, name := range slices.Sorted(maps.Keys(expiredByGroup)) {
 		// Preserve owned suffixes until their capacity can be reduced before deletion.
@@ -160,10 +161,10 @@ func (r *graphReconciler) reconcileSchedulingFailure(
 			continue
 		}
 		if err := r.reconcileExpiredPipelineRequests(ctx, pcsgs[name], intent[name].observed(requests, expiredByGroup[name]), expiredByGroup[name], explicitReplicas[name] != nil); err != nil {
-			return ctrl.Result{}, err
+			cleanupErr = errors.Join(cleanupErr, err)
 		}
 	}
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, cleanupErr
 }
 
 // reconcileExpiredPipelineRequests removes only complete expired trailing replicas.
@@ -185,6 +186,12 @@ func (r *graphReconciler) reconcileExpiredPipelineRequests(
 
 	// Persist the lower PCSG count before asynchronous LPR/pod cleanup starts.
 	if manageReplicas {
+		if minimum := pcsg.Spec.MinAvailable; minimum != nil && replicas > 0 && replicas < *minimum {
+			replicas = min(*minimum, pcsg.Spec.Replicas)
+			removed = slices.DeleteFunc(removed, func(req *lpxv1alpha1.LPUPipelineRequest) bool {
+				return req.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex < int64(replicas)
+			})
+		}
 		if _, err := scaleDownPodCliqueScalingGroup(ctx, r, pcsg, replicas); err != nil {
 			return err
 		}

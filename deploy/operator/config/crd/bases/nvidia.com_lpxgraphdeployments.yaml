@@ -352,11 +352,13 @@ spec:
                   x-kubernetes-list-type: map
                 failedSchedulingStarts:
                   additionalProperties:
-                    format: date-time
-                    type: string
+                    items:
+                      format: int64
+                      type: integer
+                    type: array
                   description: |-
-                    failedSchedulingStarts maps each covered request name to its scheduling
-                    start. The name identifies the group, model and replica ordinal.
+                    failedSchedulingStarts maps each scaling group and model to Unix start
+                    seconds by replica ordinal. Zero means no recorded failure.
                     A deadline edit must not grant a retry to a model that had not expired.
                   type: object
                 modelDownload:

@@ -191,12 +191,14 @@ func TestReconcileExpiredPipelineRequests(t *testing.T) {
 		replicas       int32
 		expired        []int
 		manageReplicas bool
+		minimum        *int32
 		wantReplicas   int32
 		removed        []int
 	}{
 		{name: "healthy lower engine", replicas: 2, expired: []int{1}, manageReplicas: true, wantReplicas: 1, removed: []int{1}},
 		{name: "interior hole", replicas: 3, expired: []int{1}, manageReplicas: true, wantReplicas: 3},
 		{name: "hole and suffix", replicas: 3, expired: []int{0, 2}, manageReplicas: true, wantReplicas: 3},
+		{name: "retain Grove minimum", replicas: 3, minimum: new(int32(2)), manageReplicas: true, expired: []int{1, 2}, wantReplicas: 2, removed: []int{2}},
 		{name: "maximal suffix", replicas: 4, expired: []int{2, 3}, manageReplicas: true, wantReplicas: 2, removed: []int{2, 3}},
 		{name: "all expired", replicas: 2, expired: []int{0, 1}, manageReplicas: true, removed: []int{0, 1}},
 		{name: "externally managed capacity", replicas: 2, expired: []int{1, 0}, wantReplicas: 2, removed: []int{0, 1}},
@@ -208,7 +210,7 @@ func TestReconcileExpiredPipelineRequests(t *testing.T) {
 			pcs := newTestPodCliqueSet(deployment)
 			pcsg := &grovev1alpha1.PodCliqueScalingGroup{
 				Name: "engines", Namespace: deployment.Namespace,
-				Spec: grovev1alpha1.PodCliqueScalingGroupSpec{Replicas: tc.replicas},
+				Spec: grovev1alpha1.PodCliqueScalingGroupSpec{Replicas: tc.replicas, MinAvailable: tc.minimum},
 			}
 			requests := make([]*lpxv1alpha1.LPUPipelineRequest, tc.replicas)
 			objects := []client.Object{pcs, pcsg}

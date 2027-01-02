@@ -72,11 +72,11 @@ type LPXGraphDeploymentStatus struct {
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
-	// failedSchedulingStarts maps each covered request name to its scheduling
-	// start. The name identifies the group, model and replica ordinal.
+	// failedSchedulingStarts maps each scaling group and model to Unix start
+	// seconds by replica ordinal. Zero means no recorded failure.
 	// A deadline edit must not grant a retry to a model that had not expired.
 	// +optional
-	FailedSchedulingStarts map[string]metav1.Time `json:"failedSchedulingStarts,omitempty"`
+	FailedSchedulingStarts map[string][]int64 `json:"failedSchedulingStarts,omitempty"`
 	// components reports logical replicas by authored component name, never Agent Pods.
 	// +optional
 	Components map[string]LPXComponentStatus `json:"components,omitempty"`

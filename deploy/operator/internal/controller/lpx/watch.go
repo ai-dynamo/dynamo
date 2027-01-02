@@ -113,13 +113,17 @@ func mapChildToLPXGraphDeployment(_ context.Context, obj client.Object) []ctrl.R
 	return []ctrl.Request{{Namespace: obj.GetNamespace(), Name: deploymentName}}
 }
 
-// lpxGraphDeploymentPredicate observes every field that grants publication authority.
+// A late status event must wake reconciliation if it can undo a newer observation.
 func lpxGraphDeploymentPredicate() predicate.Predicate {
 	return predicate.Or(
 		commoncontroller.GenerationOrDeletionChangedPredicate(),
 		predicate.AnnotationChangedPredicate{},
 		predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
-			return !apiequality.Semantic.DeepEqual(e.ObjectOld.GetOwnerReferences(), e.ObjectNew.GetOwnerReferences())
+			old := e.ObjectOld.(*v1alpha1.LPXGraphDeployment)
+			next := e.ObjectNew.(*v1alpha1.LPXGraphDeployment)
+			return !apiequality.Semantic.DeepEqual(old.OwnerReferences, next.OwnerReferences) || !maps.EqualFunc(old.Status.Components, next.Status.Components, func(a, b v1alpha1.LPXComponentStatus) bool {
+				return apiequality.Semantic.DeepEqual(a.ComponentReplicaStatus, b.ComponentReplicaStatus)
+			})
 		}},
 	)
 }

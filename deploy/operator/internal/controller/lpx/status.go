@@ -13,6 +13,7 @@ import (
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1alpha1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
+	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
 	lpxv1alpha1 "github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx/scheduler/v1alpha1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -179,6 +180,36 @@ func isSchedulingFailedConditionCurrent(deployment *v1alpha1.LPXGraphDeployment)
 		failed.ObservedGeneration >= deployment.Generation
 }
 
+func schedulingSlot(request *lpxv1alpha1.LPUPipelineRequest) (string, int) {
+	ref := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef
+	if ref == nil || ref.ReplicaIndex < 0 || ref.ReplicaIndex >= lpx.MaxWorkloadReplicas {
+		return "", -1
+	}
+	return ref.Name + "/" + request.Annotations[pipelineRequestModelAnnotation], int(ref.ReplicaIndex)
+}
+
+func recordSchedulingStart(starts map[string][]int64, request *lpxv1alpha1.LPUPipelineRequest) {
+	key, i := schedulingSlot(request)
+	if i < 0 {
+		return
+	}
+	slots := starts[key]
+	if i >= len(slots) {
+		slots = append(slots, make([]int64, i+1-len(slots))...)
+	}
+	slots[i] = pipelineRequestSchedulingStartedAt(request).Unix()
+	starts[key] = slots
+}
+
+func coveredCycle(deployment *v1alpha1.LPXGraphDeployment, request *lpxv1alpha1.LPUPipelineRequest) bool {
+	if status := request.Status; status != nil && status.Phase == lpxv1alpha1.RequestPhaseBound && status.ObservedGeneration != nil && *status.ObservedGeneration == request.Generation {
+		return false
+	}
+	key, i := schedulingSlot(request)
+	slots := deployment.Status.FailedSchedulingStarts[key]
+	return i >= 0 && i < len(slots) && slots[i] != 0 && slots[i] == pipelineRequestSchedulingStartedAt(request).Unix()
+}
+
 // schedulingFailureCoversPipelineRequests reports whether every expired scheduling cycle
 // predates the recorded failure, even after an input edit. A later cycle needs
 // its own durable failure before cleanup; cleanup must not consume a retry edit.
@@ -195,7 +226,7 @@ func schedulingFailureCoversPipelineRequests(
 	}
 	for _, request := range requests {
 		startedAt := pipelineRequestSchedulingStartedAt(request)
-		if !startedAt.Equal(deployment.Status.FailedSchedulingStarts[request.Name].Time) {
+		if !coveredCycle(deployment, request) {
 			return false
 		}
 		if startedAt.IsZero() || !startedAt.Before(failed.LastTransitionTime.Time) {
@@ -232,7 +263,7 @@ func acknowledgeSchedulingRetry(deployment *v1alpha1.LPXGraphDeployment, request
 		return
 	}
 	for _, request := range requests {
-		if schedulingFailureCoversPipelineRequests(deployment, []*lpxv1alpha1.LPUPipelineRequest{request}) {
+		if coveredCycle(deployment, request) {
 			return
 		}
 	}

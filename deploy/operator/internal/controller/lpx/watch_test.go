@@ -42,6 +42,16 @@ func TestLPXGraphDeploymentPredicate(t *testing.T) {
 	statusOnly.Status.ObservedGeneration = 1
 	require.False(t, filter.Update(event.UpdateEvent{ObjectOld: deployment, ObjectNew: statusOnly}))
 
+	deployment.Status.Components = map[string]v1alpha1.LPXComponentStatus{"lpx": {}}
+	for _, count := range []int32{2, 1, 2} {
+		next := deployment.DeepCopy()
+		component := next.Status.Components["lpx"]
+		component.AvailableReplicas = new(count)
+		next.Status.Components["lpx"] = component
+		require.True(t, filter.Update(event.UpdateEvent{ObjectOld: deployment, ObjectNew: next}))
+		require.False(t, filter.Update(event.UpdateEvent{ObjectOld: next, ObjectNew: next.DeepCopy()}))
+		deployment = next
+	}
 	t.Log("Wake when the controller owner identity changes without advancing generation")
 	ownerChanged := deployment.DeepCopy()
 	ownerChanged.OwnerReferences[0].UID = "replacement-source-uid"

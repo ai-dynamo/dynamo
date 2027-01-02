@@ -6,6 +6,7 @@ package lpx
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -39,7 +40,8 @@ func TestPipelineRequestDeadlineFailureSurvivesReadyChanges(t *testing.T) {
 	previous := child.Status.DeepCopy()
 
 	t.Log("Persist the failure independently of Ready's unchanged boolean transition")
-	child.Status.FailedSchedulingStarts = map[string]metav1.Time{request.Name: *request.Status.SchedulingStartedAt}
+	request.Spec.MaterializationTarget.PodCliqueScalingGroupRef = &lpxv1alpha1.PodCliqueScalingGroupReference{Name: "engine"}
+	child.Status.FailedSchedulingStarts = map[string][]int64{"engine/": {request.Status.SchedulingStartedAt.Unix()}}
 	setSchedulingFailedCondition(child, true)
 	require.NoError(t, r.updateStatus(t.Context(), child, previous))
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(child), child))
@@ -307,12 +309,37 @@ func TestSchedulingFailureCoversPipelineRequests(t *testing.T) {
 				request.Status = nil
 			}
 			if !tc.legacy {
-				deployment.Status.FailedSchedulingStarts = map[string]metav1.Time{request.Name: metav1.NewTime(pipelineRequestSchedulingStartedAt(request))}
+				request.Spec.MaterializationTarget.PodCliqueScalingGroupRef = &lpxv1alpha1.PodCliqueScalingGroupReference{Name: "engine"}
+				deployment.Status.FailedSchedulingStarts = map[string][]int64{"engine/": {pipelineRequestSchedulingStartedAt(request).Unix()}}
 			}
 			require.Equal(t, tc.wantCurrent, isSchedulingFailedConditionCurrent(deployment))
 			require.Equal(t, tc.wantCovered, schedulingFailureCoversPipelineRequests(deployment, []*lpxv1alpha1.LPUPipelineRequest{request}))
 		})
 	}
+}
+
+func TestLPXDeadlineCoverageAtScale(t *testing.T) {
+	child := newLPXTestDeployment(t, loadTestDGD(t, lpx.PipelineSingle, "build-v2"))
+	starts := make(map[string][]int64)
+	child.Status.FailedSchedulingStarts = starts
+	request := newTestPipelineRequest(child, newTestPodCliqueSet(child), "request", time.Now().Add(-time.Hour), lpxv1alpha1.RequestPhasePending)
+	ref := &lpxv1alpha1.PodCliqueScalingGroupReference{}
+	request.Spec.MaterializationTarget.PodCliqueScalingGroupRef = ref
+	for group := range 16 {
+		ref.Name = fmt.Sprintf("workload-0-group-%d", group)
+		for ordinal := range 2400 {
+			ref.ReplicaIndex = int64(ordinal)
+			recordSchedulingStart(starts, request)
+		}
+	}
+	setSchedulingFailedCondition(child, true)
+	raw, err := json.Marshal(child.Status)
+	require.NoError(t, err)
+	require.Less(t, len(raw), 512*1024)
+	t.Logf("Status with 38400 expired cycles uses %d bytes", len(raw))
+	require.True(t, coveredCycle(child, request))
+	request.Status.SchedulingStartedAt = new(metav1.NewTime(request.Status.SchedulingStartedAt.Add(time.Second)))
+	require.False(t, coveredCycle(child, request))
 }
 
 func TestSetSchedulingFailedCondition(t *testing.T) {
@@ -371,8 +398,15 @@ func TestClearPreviousSchedulingFailure(t *testing.T) {
 					Reason: pipelineRequestDeadlineExceededReason, ObservedGeneration: tc.recordedGeneration,
 				}}
 			}
+			deployment.Status.FailedSchedulingStarts = map[string][]int64{"engine/": {123}}
 			before := deployment.Status.DeepCopy()
-			acknowledgeSchedulingRetry(deployment, nil)
+			request := &lpxv1alpha1.LPUPipelineRequest{Generation: 2, CreationTimestamp: metav1.NewTime(time.Unix(123, 0)), Status: &lpxv1alpha1.LPUPipelineRequestStatus{ObservedGeneration: new(int64(1)), Phase: lpxv1alpha1.RequestPhaseBound}}
+			request.Spec.MaterializationTarget.PodCliqueScalingGroupRef = &lpxv1alpha1.PodCliqueScalingGroupReference{Name: "engine"}
+			live := map[string]*lpxv1alpha1.LPUPipelineRequest{"first": request}
+			acknowledgeSchedulingRetry(deployment, live)
+			require.Equal(t, *before, deployment.Status)
+			request.Status.ObservedGeneration = new(request.Generation)
+			acknowledgeSchedulingRetry(deployment, live)
 			if !tc.wantCleared {
 				require.Equal(t, *before, deployment.Status)
 				return
@@ -381,6 +415,7 @@ func TestClearPreviousSchedulingFailure(t *testing.T) {
 			require.Equal(t, metav1.ConditionFalse, condition.Status)
 			require.Equal(t, deployment.Generation, condition.ObservedGeneration)
 			require.Equal(t, "LPXSchedulingRetryAuthorized", condition.Reason)
+			require.Nil(t, deployment.Status.FailedSchedulingStarts)
 		})
 	}
 }

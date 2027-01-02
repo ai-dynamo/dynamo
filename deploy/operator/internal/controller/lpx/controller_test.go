@@ -1070,6 +1070,16 @@ func TestLPXExpiredTargetRetiresReplacedDrafts(t *testing.T) {
 	reconcileAndReload(t, r, child)
 	require.True(t, isSchedulingFailedConditionCurrent(child))
 	failure := meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition).DeepCopy()
+	t.Log("A committed draft holds both replacements after the target becomes exempt")
+	target.Status.Phase = lpxv1alpha1.RequestPhaseNoFit
+	require.NoError(t, r.Update(ctx, target))
+	reconcileAndReload(t, r, child)
+	for _, original := range selected.requests[:2] {
+		retained := getTestPipelineRequest(t, ctx, r, child.Namespace, original.Name)
+		require.True(t, retained.DeletionTimestamp.IsZero())
+	}
+	target.Status.Phase = lpxv1alpha1.RequestPhasePending
+	require.NoError(t, r.Update(ctx, target))
 	t.Log("A temporary replacement cannot acknowledge the original target cycle before Grove rolls")
 	for _, build := range []string{"draft-build", "target-build"} {
 		dgd.GetComponentByName("lpx").LPX.BuildID = build

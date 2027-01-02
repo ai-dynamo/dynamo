@@ -462,9 +462,9 @@ func (r *graphReconciler) reconcileWorkloads(
 			missingRequests = append(missingRequests, selected.missing...)
 			secondsByModel := pipelineRequestDeadlineSeconds(dgd, workload)
 			expired, next := pipelineRequestDeadlines(selected.retained, secondsByModel, deadlineAt)
-			if explicit != nil && len(expired) > 0 {
+			if !scalingRequired && explicit != nil && len(expired) > 0 {
 				_, removed := expiredPipelineRequestSuffix(selected.observed(requests, expired), expired, pcsg.Spec.Replicas)
-				scalingRequired = scalingRequired || len(removed) > 0
+				scalingRequired = len(removed) > 0
 			}
 			expiredRequests = append(expiredRequests, expired...)
 			deadlineAt = next
@@ -541,8 +541,9 @@ func (r *graphReconciler) reconcileWorkloads(
 		ref := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef
 		return pipelineRequestCommitted(request) || scalingBlocked && ref != nil && explicitReplicas[ref.Name] != nil && ref.ReplicaIndex < int64(pcsgs[ref.Name].Spec.Replicas)
 	})
-	if err := r.deletePipelineRequests(ctx, released); err != nil {
-		return ctrl.Result{}, err
+	releaseErr := r.deletePipelineRequests(ctx, released)
+	if releaseErr != nil && (capacityChanged || len(expiredRequests) == 0) {
+		return ctrl.Result{}, releaseErr
 	}
 
 	if capacityChanged {
@@ -552,7 +553,8 @@ func (r *graphReconciler) reconcileWorkloads(
 
 	// Failure blocks publication while each workload independently cleans up expired suffixes.
 	if len(expiredRequests) > 0 {
-		return r.reconcileSchedulingFailure(ctx, deployment, pcsgs, explicitReplicas, intent, requests, expiredRequests, scalingBlocked)
+		result, err = r.reconcileSchedulingFailure(ctx, deployment, pcsgs, explicitReplicas, intent, requests, expiredRequests, scalingBlocked)
+		return result, errors.Join(releaseErr, err)
 	}
 
 	if invalidWorkers {

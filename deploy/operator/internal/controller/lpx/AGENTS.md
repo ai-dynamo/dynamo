@@ -281,8 +281,8 @@ SPDX-License-Identifier: Apache-2.0
 
 - Persist `SchedulingFailed` and observe it in a later reconciliation before
   cleanup. Its timestamp must cover the expired scheduling cycles; a newer cycle
-  needs a renewed failure record. Match the request name and scheduling
-  start in `failedSchedulingStarts`. Keep covered cycles through policy edits
+  needs a renewed failure record. Match group, model, ordinal and scheduling
+  start in `failedSchedulingStarts`. A current Bound receipt ends that cycle. Keep covered cycles through policy edits
   and renewal for another model. Clear them on retry after the cycles end.
   Older status without this evidence requires a fresh failure before cleanup.
   An edit made before that observation can require a second retry edit.
