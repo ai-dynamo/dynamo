@@ -6,6 +6,7 @@ mod replica_sync;
 
 use std::{env::VarError, num::NonZeroUsize, time::Duration};
 
+use dynamo_frontend_protocols::nvext::SessionAffinityId;
 use dynamo_runtime::{
     component::Client, config::environment_names::router::DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES,
     pipeline::Error,
@@ -42,6 +43,12 @@ fn max_entries_from(raw: Result<String, VarError>) -> Result<usize, Error> {
             anyhow::bail!("{DYN_ROUTER_SESSION_AFFINITY_MAX_ENTRIES} must be valid unicode")
         }
     }
+}
+
+/// Override a decode or aggregated session with its parent's subagent group.
+/// Requests without a parent keep their own session ID.
+pub fn serving_affinity_override(parent_session_id: Option<&str>) -> Option<SessionAffinityId> {
+    parent_session_id.map(|parent| SessionAffinityId::new(subagent_group_affinity_id(parent)))
 }
 
 pub async fn create_affinity_coordinator(
