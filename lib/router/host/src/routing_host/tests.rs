@@ -1005,7 +1005,18 @@ async fn builtin_soft_affinity_clears_dp_rank_after_worker_fallback() {
         )
         .await;
 
+        #[derive(Debug)]
+        struct ImmediateOnFallback;
+        impl dynamo_frontend_protocols::request_state::tracker::DecodeGrammarTiming
+            for ImmediateOnFallback
+        {
+            fn is_immediate(&self, id: u64) -> bool {
+                id == 202
+            }
+        }
         let mut first = affinity_request("rank-fallback", Some(101));
+        let first_tracker = Arc::clone(first.ensure_tracker());
+        first_tracker.set_decode_grammar(ImmediateOnFallback);
         first.routing_mut().dp_rank = Some(1);
         let mut stream = host.generate(first).await.unwrap();
         while stream.next().await.is_some() {}
@@ -1014,6 +1025,7 @@ async fn builtin_soft_affinity_clears_dp_rank_after_worker_fallback() {
             .await
             .unwrap();
         while stream.next().await.is_some() {}
+        assert!(!first_tracker.workers().immediate_json);
         assert_eq!(dispatch.dp_ranks.lock().unwrap().as_slice(), &[Some(1); 2]);
 
         if transport_fallback {
@@ -1024,11 +1036,12 @@ async fn builtin_soft_affinity_clears_dp_rank_after_worker_fallback() {
         } else {
             client.set_overloaded_instances(&[101]);
         }
-        let mut stream = host
-            .generate(affinity_request("rank-fallback", None))
-            .await
-            .unwrap();
+        let mut fallback = affinity_request("rank-fallback", None);
+        let tracker = Arc::clone(fallback.ensure_tracker());
+        tracker.set_decode_grammar(ImmediateOnFallback);
+        let mut stream = host.generate(fallback).await.unwrap();
         while stream.next().await.is_some() {}
+        assert!(tracker.workers().immediate_json);
         assert_eq!(
             dispatch.dp_ranks.lock().unwrap().as_slice(),
             &[Some(1), Some(1), None],

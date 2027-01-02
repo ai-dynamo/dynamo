@@ -890,32 +890,49 @@ async fn cancelled_decode_case(namespace: Option<&str>) {
 /// a decode leg the engine may already hold. Shutdown still wins.
 #[tokio::test]
 async fn a_cancelled_decode_dispatch_is_not_abandoned_mid_flight() {
-    let fake = FakeEngine::new(DECODE).with_behavior(Behavior::NeverOpens);
-    let server = FakeServer::start(fake).await;
-    let engine = Arc::new(started(&server, DECODE).await);
-    let context = dynamo_backend_common::testing::mock_context();
-    let dispatch = tokio::spawn({
-        let engine = Arc::clone(&engine);
-        let context = context.clone();
-        async move {
-            engine
-                .generate(decode_request(), GenerateContext::new(context, None))
-                .await
+    for guided in [false, true] {
+        let fake = FakeEngine::new(DECODE).with_behavior(Behavior::NeverOpens);
+        *fake.0.model_info.lock().unwrap() =
+            model_with_guide_and_cache_salt(pb::GuidedDecodingMode::JsonObject);
+        let server = FakeServer::start(fake).await;
+        let engine = Arc::new(discover_and_start(&server, DECODE).await);
+        let context = dynamo_backend_common::testing::mock_context();
+        let mut request = decode_request();
+        if guided {
+            request.sampling_options.guided_decoding = Some(GuidedDecodingOptions {
+                json: Some(json!({"type":"object"})),
+                ..Default::default()
+            });
         }
-    });
-    while server.fake.requests().is_empty() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    context.stop_generating();
+        let mut dispatch = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let context = context.clone();
+            async move {
+                engine
+                    .generate(request, GenerateContext::new(context, None))
+                    .await
+            }
+        });
+        while server.fake.requests().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        context.stop_generating();
 
-    engine.cleanup().await.expect("cleanup");
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), dispatch)
-        .await
-        .expect("shutdown releases the dispatch")
-        .expect("dispatch task")
-        .expect("generate");
-    let terminal = next_within(&mut stream).await.expect("terminal");
-    assert_eq!(terminal.finish_reason, Some(FinishReason::Cancelled));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut dispatch)
+                .await
+                .is_err(),
+            "cancellation must leave the handoff pending until shutdown"
+        );
+        engine.cleanup().await.expect("cleanup");
+        let mut stream = tokio::time::timeout(Duration::from_secs(5), dispatch)
+            .await
+            .expect("shutdown releases the dispatch")
+            .expect("dispatch task")
+            .expect("generate");
+        let terminal = next_within(&mut stream).await.expect("terminal");
+        assert_eq!(terminal.finish_reason, Some(FinishReason::Cancelled));
+    }
 }
 
 // ---------------------------------------------------------------------------

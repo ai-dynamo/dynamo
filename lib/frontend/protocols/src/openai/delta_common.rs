@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
@@ -169,6 +169,13 @@ impl DeltaGeneratorState {
 
     pub(crate) fn get_usage(&self) -> CompletionUsage {
         let mut usage = self.usage.clone();
+        // The client counts emitted IDs, including a matched hidden stop. A
+        // worker may include an extra stop in its count without naming its ID.
+        if let Some(details) = &mut usage.completion_tokens_details
+            && let Some(tokens) = &mut details.reasoning_tokens
+        {
+            *tokens = (*tokens).min(usage.completion_tokens);
+        }
         usage.total_tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);
         usage
     }
@@ -267,6 +274,34 @@ mod tests {
             assert_eq!(
                 usage.prompt_tokens_details.unwrap().cached_tokens,
                 Some(cached_tokens)
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_count_cannot_exceed_observed_completion_ids() {
+        for stop in [vec![], vec![3]] {
+            let mut state = DeltaGeneratorState::new(
+                "request".into(),
+                "chat.completion.chunk".into(),
+                "model".into(),
+                Default::default(),
+            );
+            for chunk in [
+                serde_json::json!({"token_ids":[1,2], "tokens":["a","b"]}),
+                serde_json::json!({"token_ids":stop,"tokens":[],"finish_reason":"stop",
+                    "completion_usage":{"prompt_tokens":1,"completion_tokens":3,"total_tokens":4,
+                    "completion_tokens_details":{"reasoning_tokens":3}}}),
+            ] {
+                state.update_usage_from_backend_output(&serde_json::from_value(chunk).unwrap());
+            }
+            let usage = state.get_usage();
+            let count = if stop.is_empty() { 2 } else { 3 };
+            assert_eq!(usage.completion_tokens, count);
+            assert_eq!(usage.total_tokens, count + 1);
+            assert_eq!(
+                usage.completion_tokens_details.unwrap().reasoning_tokens,
+                Some(count)
             );
         }
     }

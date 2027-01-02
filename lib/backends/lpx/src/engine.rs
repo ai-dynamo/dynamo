@@ -271,6 +271,11 @@ impl LLMEngine for LpxEngine {
         // The RPC owns the serialized guide. A stop can arrive while we free a
         // large JSON tree, so sample cancellation after that work.
         request.sampling_options.guided_decoding = None;
+        // Release template metadata before checking for a stop. Keep nvext
+        // for the second cache salt check on a staged handoff.
+        if let Some(serde_json::Value::Object(extra)) = &mut request.extra_args {
+            extra.remove("reasoning_parser_kwargs");
+        }
         let (proto_request, rejection, is_cleanup) = match prepared {
             Ok(proto_request) => {
                 if let Some(prefill) = &request.prefill_result

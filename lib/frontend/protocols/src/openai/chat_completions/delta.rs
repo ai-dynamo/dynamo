@@ -586,7 +586,7 @@ mod tests {
             total_tokens: 6,
             prompt_tokens_details: None,
             completion_tokens_details: Some(CompletionTokensDetails {
-                reasoning_tokens: Some(3),
+                reasoning_tokens: Some(1),
                 ..Default::default()
             }),
         });
@@ -600,7 +600,7 @@ mod tests {
             .completion_tokens_details
             .expect("completion token details should be propagated");
 
-        assert_eq!(completion_details.reasoning_tokens, Some(3));
+        assert_eq!(completion_details.reasoning_tokens, Some(1));
     }
 
     #[test]
