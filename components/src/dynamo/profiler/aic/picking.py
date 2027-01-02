@@ -269,6 +269,7 @@ def pick_default(
     target_request_latency: float | None = None,
     top_n: int = 5,
     strict_sla: bool = False,
+    target_ttft: float | None = None,
 ) -> dict[str, Any]:
     """Pick configurations that maximize throughput for a fixed GPU budget.
 
@@ -282,11 +283,13 @@ def pick_default(
         target_tpot: TPOT SLA target in ms.  Used when
             ``target_request_latency`` is not set.
         target_request_latency: End-to-end request latency SLA in ms.  Takes
-            precedence over ``target_tpot`` when set.
+            precedence over ``target_ttft`` and ``target_tpot`` when set.
         top_n: Number of top configurations to return.
         strict_sla: When ``True``, filter ``pareto_df`` to only SLA-compliant
-            data points (TPOT or request-latency) *before* the Pareto frontier
-            is computed.  TTFT is already enforced at sweep time by the backends.
+            data points (TTFT/TPOT or request-latency) *before* the Pareto
+            frontier is computed.
+        target_ttft: Optional TTFT SLA target in ms.  Enforced alongside
+            ``target_tpot`` when ``target_request_latency`` is not set.
 
     Returns:
         Dict with keys:
@@ -321,8 +324,11 @@ def pick_default(
                     pareto_df = pareto_df[
                         pareto_df["request_latency"] <= target_request_latency
                     ]
-            elif target_tpot is not None and "tpot" in pareto_df.columns:
-                pareto_df = pareto_df[pareto_df["tpot"] <= target_tpot]
+            else:
+                if target_ttft is not None and "ttft" in pareto_df.columns:
+                    pareto_df = pareto_df[pareto_df["ttft"] <= target_ttft]
+                if target_tpot is not None and "tpot" in pareto_df.columns:
+                    pareto_df = pareto_df[pareto_df["tpot"] <= target_tpot]
 
         if total_gpus > 0:
             pareto_df["tokens/s/gpu_cluster"] = (
@@ -362,6 +368,7 @@ def pick_default(
             target_tpot=target_tpot,
             top_n=top_n,
             group_by=group_by_key,
+            target_ttft=target_ttft,
         )
 
     best_throughput = (
@@ -392,6 +399,7 @@ def pick_load_match(
     target_concurrency: float | None = None,
     max_total_gpus: int | None = None,
     top_n: int = 5,
+    target_ttft: float | None = None,
 ) -> dict[str, Any]:
     """Pick configurations that minimize GPUs for a target load under SLA.
 
@@ -406,6 +414,8 @@ def pick_load_match(
         target_concurrency: Target concurrent requests.
         max_total_gpus: Upper bound on total GPUs.
         top_n: Number of top configurations to return.
+        target_ttft: Optional TTFT SLA target in ms.  Enforced alongside
+            ``target_tpot`` when ``target_request_latency`` is not set.
 
     Returns:
         Dict with keys:
@@ -441,6 +451,9 @@ def pick_load_match(
 
     constraint_col = "request_latency" if use_request_latency else "tpot"
     constraint_value = target_request_latency if use_request_latency else target_tpot
+    extra_constraints = (
+        None if use_request_latency or target_ttft is None else [("ttft", target_ttft)]
+    )
     group_by_key = "(d)parallel" if serving_mode == "disagg" else "parallel"
 
     best_config_df = get_best_configs_for_target_load(
@@ -452,6 +465,7 @@ def pick_load_match(
         top_n=top_n,
         max_total_gpus=max_total_gpus,
         group_by=group_by_key,
+        extra_constraints=extra_constraints,
     )
 
     best_throughput = 0.0
