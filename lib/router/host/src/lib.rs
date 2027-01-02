@@ -76,6 +76,7 @@ pub mod role_routing;
 mod routing_host;
 pub(crate) use routing_host::hosted_picker;
 pub(crate) use routing_host::hosted_request;
+pub(crate) mod stage_router;
 pub mod worker_set_target;
 
 pub mod lora_routing;
