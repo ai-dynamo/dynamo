@@ -2315,6 +2315,11 @@ body:has(input[name="recipe-sku"][value="gb300"]:checked):has(input[name="recipe
     font-weight: 600;
 }
 
+/* Lightning has one GB300 topology. Hide the shared steps for unsupported pairs. */
+body:has(#recipe-sku-gb300:checked):not(:has(#recipe-variant-vllm-disagg:checked)) .dynamo-lightning-steps {
+    display: none;
+}
+
 /* Combined sku x variant row highlighting (matrix pages) */
 body:has(input[name="recipe-sku"]:checked):has(input[name="recipe-variant"]:checked) tr[data-sku][data-variant] {
     opacity: 0.55;
@@ -2336,6 +2341,7 @@ body:has(input[name="recipe-sku"][value="h200"]:checked):has(input[name="recipe-
 body:has(input[name="recipe-sku"][value="gb200"]:checked):has(input[name="recipe-variant"][value="agg"]:checked) tr[data-sku~="gb200"][data-variant~="agg"],
 body:has(input[name="recipe-sku"][value="gb200"]:checked):has(input[name="recipe-variant"][value="disagg"]:checked) tr[data-sku~="gb200"][data-variant~="disagg"],
 body:has(input[name="recipe-sku"][value="gb200"]:checked):has(input[name="recipe-variant"][value="vllm-disagg"]:checked) tr[data-sku~="gb200"][data-variant~="vllm-disagg"],
+body:has(input[name="recipe-sku"][value="gb300"]:checked):has(input[name="recipe-variant"][value="vllm-disagg"]:checked) tr[data-sku~="gb300"][data-variant~="vllm-disagg"],
 body:has(input[name="recipe-sku"][value="gb200"]:checked):has(input[name="recipe-variant"][value="trtllm-agg"]:checked) tr[data-sku~="gb200"][data-variant~="trtllm-agg"],
 body:has(input[name="recipe-sku"][value="hopper"]:checked):has(input[name="recipe-variant"][value="agg"]:checked) tr[data-sku~="hopper"][data-variant~="agg"],
 body:has(input[name="recipe-sku"][value="hopper"]:checked):has(input[name="recipe-variant"][value="disagg"]:checked) tr[data-sku~="hopper"][data-variant~="disagg"],

@@ -71,3 +71,49 @@ The `vllm/disagg-b200-dspark-bf16` row was measured on the
 `1.5.0-nemotron-3.5-lightning-dev.1` image with FlashInfer for the main
 attention layers, before the recipe set `--attention-backend FLASH_ATTN`. It
 has not been measured with `FLASH_ATTN`.
+
+### GB300 1P1D
+
+Start at **200 concurrent requests** with the [GB300 DSpark recipe](../vllm/disagg-gb300-dspark-bf16/README.md).
+It delivered the highest total throughput among the passing points. **212**
+was the highest passing concurrency tested. At 213 the median generation
+rate fell below 50 tok/s/user. Each point was measured once.
+
+| Concurrency | TTFT p50 (ms) | Gen tok/s/user p50 | Output tok/s | Output tok/s/GPU | Targets |
+|---:|---:|---:|---:|---:|---|
+| 152 | 330.01 | 61.80 | 11,612.61 | 5,806.31 | Pass |
+| **200** | **443.77** | **51.17** | **12,697.04** | **6,348.52** | **Pass** |
+| 207 | 496.04 | 50.84 | 12,682.93 | 6,341.47 | Pass |
+| 212 | 496.57 | 50.11 | 12,567.90 | 6,283.95 | Pass |
+| 213 | 495.45 | 49.73 | 12,851.10 | 6,425.55 | Miss |
+
+Dynamo 1.8.0 ran vLLM 0.35.0 on two ARM64 GB300 nodes, one TP1 GPU
+for prefill and one for decode. Both workers used the BF16 base, the
+NVFP4 DSpark draft, seven speculative tokens, top-k 512 and normal
+acceptance. The transfer path used NIXL 1.5.2, IMEX and UCX CUDA IPC.
+
+Each point started with empty prefix caches, a repeated-prefix smoke test
+and two warm-up bursts at the requested concurrency. The table excludes
+warm-ups. First-burst TTFT p50 exceeded five seconds at 207, 212 and 213.
+AIPerf 0.12.0 used up to 96 client workers and a 1,024-connection limit per
+pool. Median client and frontend in-flight counts matched the requested
+concurrency over the middle 60% of dispatches, sampled every two seconds.
+
+Each full replay sent 3,541 requests. **AIPerf counted 3,411 successes and
+130 context rejections** (HTTP 400 at the 262,144-token limit). There were
+no other errors. At concurrency 200, the server classified all completion
+tokens as reasoning for 2,347 of those successes. The replay measures
+generation speed and does not evaluate answer quality. Three
+successful responses per run differed from the requested output length
+by more than 1%. AIPerf counted them as valid. The targets apply to
+successful requests and use unrounded TTFT p50 below 5,000 ms and AIPerf
+`output_token_throughput_per_user.p50` of at least 50 tok/s/user.
+Output tok/s/GPU divides aggregate output throughput, including reasoning
+tokens, by both GPUs. At 200, dividing aggregate throughput by concurrency
+gives 63.49 tok/s, a different statistic from the 51.17 per-user median.
+
+Every replay recorded 3,411 NIXL transfers, zero failed transfers and zero
+expired requests. At 200 the prefill publisher accepted 2,570 KV store
+events, the frontend applied 2,477 stores and the prefill prefix hit rate
+was 82.68%. These counters verify activity at each end. They do not measure
+one-to-one delivery. The router reported zero source mismatches.

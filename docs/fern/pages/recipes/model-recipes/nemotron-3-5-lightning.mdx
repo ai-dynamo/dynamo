@@ -9,7 +9,7 @@ import { RecipeStyles } from "@/components/RecipeStyles";
 
 <RecipeStyles />
 
-This recipe deploys the NVFP4 or BF16 variant of `NVIDIA-Nemotron-3.5-Lightning-30B-A3B`, a 30B hybrid Mamba/Attention/MoE model with about 3B active parameters per token. The vLLM targets cover H100, H200, B200, and GB200 with MTP, DFlash, or DSpark speculative decoding. The benchmark tables use a Mooncake-format agentic trace with 64K input tokens, 400 output tokens, and 90% KV reuse.
+This recipe deploys the NVFP4 or BF16 variant of `NVIDIA-Nemotron-3.5-Lightning-30B-A3B`, a 30B hybrid Mamba/Attention/MoE model with about 3B active parameters per token. The vLLM targets cover H100, H200, B200, and GB200 with MTP, DFlash, or DSpark speculative decoding. The GB300 target uses DSpark with one prefill GPU and one decode GPU. The benchmark tables use a Mooncake-format agentic trace with 64K input tokens, 400 output tokens, and 90% KV reuse.
 
 <div className="dynamo-target-picker">
 <p className="dynamo-target-picker-title">Choose your deployment target</p>
@@ -23,6 +23,8 @@ This recipe deploys the NVFP4 or BF16 variant of `NVIDIA-Nemotron-3.5-Lightning-
 <label htmlFor="recipe-sku-b200">B200</label>
 <input type="radio" id="recipe-sku-gb200" name="recipe-sku" value="gb200" />
 <label htmlFor="recipe-sku-gb200">GB200</label>
+<input type="radio" id="recipe-sku-gb300" name="recipe-sku" value="gb300" />
+<label htmlFor="recipe-sku-gb300">GB300</label>
 </div>
 <div className="dynamo-target-picker-row">
 <span className="dynamo-target-picker-dim">Topology</span>
@@ -93,6 +95,17 @@ This recipe deploys the NVFP4 or BF16 variant of `NVIDIA-Nemotron-3.5-Lightning-
 <span><b>Transport</b> UCX/NIXL with cluster-specific fabric resources</span>
 <span><b>Spec decode</b> DFlash or DSpark</span>
 </div>
+<div className="dynamo-target-picker-summary" data-sku="gb300" data-variant="vllm-disagg">
+<span><b>Checkpoint</b> nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16</span>
+<span><b>GPUs</b> 2x GB300 on separate ARM64 nodes</span>
+<span><b>Runtime</b> vLLM 0.35.0, 1 prefill + 1 decode</span>
+<span><b>Context</b> 262,144 tokens</span>
+<span><b>Transport</b> NIXL over NVLink with IMEX</span>
+<span><b>Spec decode</b> NVFP4 DSpark, seven tokens, normal acceptance</span>
+</div>
+<div className="dynamo-target-picker-summary" data-sku="gb300" data-variant="agg trtllm-agg">
+<span><b>Status</b> Select vLLM disaggregated for the two-GPU GB300 recipe.</span>
+</div>
 <div className="dynamo-target-picker-summary" data-sku="b200" data-variant="trtllm-agg">
 <span><b>Checkpoint</b> nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16</span>
 <span><b>Precision</b> BF16</span>
@@ -127,11 +140,13 @@ This recipe deploys the NVFP4 or BF16 variant of `NVIDIA-Nemotron-3.5-Lightning-
 </div>
 </div>
 
+<div className="dynamo-lightning-steps">
+
 ## Prerequisites
 
 - A Kubernetes cluster with the Dynamo Platform installed and DGD CRDs served.
 - A namespace with access to the selected GPU target.
-- A Hugging Face token with access to the base model and draft models.
+- Access to the base model and draft models on Hugging Face.
 - An image pull secret if your cluster requires authenticated image pulls.
 
 <div data-sku="h100" data-variant="vllm-disagg">
@@ -153,6 +168,26 @@ This recipe deploys the NVFP4 or BF16 variant of `NVIDIA-Nemotron-3.5-Lightning-
 
 </div>
 
+<div data-sku="gb300" data-variant="vllm-disagg">
+
+- Two ARM64 GB300 nodes in one NVLink domain with IMEX, the NVIDIA DRA driver and the ComputeDomain controller. Use Dynamo 1.8.0 with the `nvidia.com/v1beta1` operator.
+- One GPU, 16 CPU cores, 160 GiB of host memory and a 40 GiB shared-memory volume per worker. The frontend requests 6 cores and 24 GiB. The benchmark Job requests 4 cores and 32 GiB.
+- A 140 GiB ReadWriteMany PVC writable by UID and GID 1000, plus Git LFS, Bash, gzip and kubectl with embedded Kustomize v5.8.1. The benchmark needs access to the worker metrics on port 9090.
+
+</div>
+
+<div data-sku="gb300" data-variant="vllm-disagg">
+
+Use an existing namespace. If authentication is required, provide `hf-token-secret` with the key `HF_TOKEN` for the download Job.
+
+```bash
+export NAMESPACE=your-namespace
+```
+
+</div>
+
+<div data-sku="h100 h200 b200 gb200">
+
 Create the namespace and Hugging Face token secret:
 
 ```bash
@@ -166,6 +201,8 @@ kubectl create secret generic hf-token-secret \
 <Warning>
 Edit storage class, image pull secret names, node selectors, fabric resources, and cluster-specific placement before applying these manifests.
 </Warning>
+
+</div>
 
 ## Deploy
 
@@ -193,7 +230,30 @@ kubectl wait --for=condition=Complete job/model-download-bf16 -n ${NAMESPACE} --
 
 </div>
 
+<div data-sku="gb300" data-variant="vllm-disagg">
+
+Run from the repository root. Set `storageClassName` in the PVC manifest or skip the first command that applies the PVC if you already have `shared-model-cache`. The download Job pins the BF16 target and the NVFP4 draft in an isolated cache directory.
+
+```bash
+export RECIPE=recipes/nemotron-3.5-lightning
+kubectl apply -n "$NAMESPACE" -f "$RECIPE/model-cache/model-cache.yaml"
+bash "$RECIPE/gb300-1p1d.sh" download
+```
+
+In the same shell, follow the [two-node placement example](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3.5-lightning/vllm/disagg-gb300-dspark-bf16/README.md#deploy) to prepare a private Kustomization in `SITE` with a different hostname for each worker. Then validate and apply it:
+
+```bash
+kubectl apply -n "$NAMESPACE" --dry-run=server -k "${SITE:?Set SITE to your GB300 Kustomization directory}"
+kubectl apply -n "$NAMESPACE" -k "$SITE"
+```
+
+</div>
+
+<div data-sku="h100 h200 b200 gb200">
+
 Then deploy the selected target.
+
+</div>
 
 <div data-sku="b200" data-variant="agg">
 
@@ -329,6 +389,18 @@ Use `trtllm/agg-gb200-bf16/deploy.yaml` for the no-spec fallback.
 
 ## Smoke Test
 
+<div data-sku="gb300" data-variant="vllm-disagg">
+
+The helper waits for readiness, checks that the two workers run on separate nodes and sends three chat requests with a repeated prefix from the frontend Pod. Verify positive prefill KV store publications, frontend stores applied, prefill cache hits, decode transfers and draft activity.
+
+```bash
+bash recipes/nemotron-3.5-lightning/gb300-1p1d.sh smoke
+```
+
+</div>
+
+<div data-sku="h100 h200 b200 gb200">
+
 Port-forward the frontend service for the deployment you applied:
 
 <div data-sku="b200" data-variant="agg">
@@ -461,11 +533,28 @@ curl http://localhost:8000/v1/chat/completions \
 
 </div>
 
+</div>
+
 ## Benchmark
 
 The checked-in recipe includes benchmark results in [`recipes/nemotron-3.5-lightning/perf/README.md`](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3.5-lightning/perf/README.md). The pass criteria are `tok/s/user >= 50` and TTFT p50 under 5 seconds.
 
+<div data-sku="gb300" data-variant="vllm-disagg">
+
+Use fresh workers and no competing traffic. The AIPerf 0.12.0 Job checks the data path, runs two warm-up bursts and replays all 3,541 requests. The helper waits for the Job to finish before printing its logs. Find the exports under `lightning-gb300-1p1d/results/` on the PVC.
+
+```bash
+git lfs pull --include="recipes/kimi-k2.6/perf/traces/64k_400_90kv_agent_new_noschedule_short_15perc.jsonl"
+CONCURRENCY=200 bash recipes/nemotron-3.5-lightning/gb300-1p1d.sh benchmark
+```
+
+</div>
+
+<div data-sku="h100 h200 b200 gb200">
+
 To reproduce the shape, run AIPerf against the selected frontend with a Mooncake trace replay and the target concurrency from the table.
+
+</div>
 
 <div data-sku="b200" data-variant="agg">
 
@@ -619,6 +708,12 @@ TensorRT-LLM rows are experimental smoke or inventory results in the source READ
 
 ## Expected Performance
 
+<div data-sku="gb300" data-variant="vllm-disagg">
+
+Start at **200 concurrent requests** for the highest total throughput among the passing points. On GB300, tok/s/user is the AIPerf Gen TPS/user p50 and output tok/s/GPU divides total output by two. The vLLM rows for other GPUs divide total output tok/s by concurrency and use synthetic acceptance, so don't compare their tok/s/user with this row directly. Dividing by concurrency gives 63.49 for GB300. Each replay had 3,411 successful requests, 130 context-length rejections and no other errors. The highest passing load tested was 212 at 50.11 tok/s/user. At 213 the median fell to 49.73. See the [five measured points](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3.5-lightning/perf/README.md#gb300-1p1d).
+
+</div>
+
 <div className="dynamo-variant-table-wrap">
 <table className="dynamo-variant-table">
 <thead>
@@ -645,6 +740,7 @@ TensorRT-LLM rows are experimental smoke or inventory results in the source READ
 <tr data-sku="h200" data-variant="vllm-disagg"><td><code>vllm/disagg-h200-dspark/deploy.yaml</code></td><td>DSpark</td><td>1P1D</td><td>24</td><td>834.80</td><td>1656.90</td><td>138.08</td></tr>
 <tr data-sku="gb200" data-variant="vllm-disagg"><td><code>vllm/disagg-gb200-dflash-bf16/deploy.yaml</code></td><td>DFlash</td><td>1P1D</td><td>24</td><td>10641.10</td><td>1148.33</td><td>95.69</td></tr>
 <tr data-sku="gb200" data-variant="vllm-disagg"><td><code>vllm/disagg-gb200-dspark-bf16/deploy.yaml</code></td><td>DSpark</td><td>1P1D</td><td>8</td><td>569.70</td><td>802.30</td><td>200.58</td></tr>
+<tr data-sku="gb300" data-variant="vllm-disagg"><td><code>vllm/disagg-gb300-dspark-bf16/deploy.yaml</code></td><td>DSpark</td><td>1P1D</td><td>200</td><td>443.77</td><td>6348.52</td><td>51.17</td></tr>
 <tr data-sku="b200" data-variant="trtllm-agg"><td><code>trtllm/agg-b200-bf16/deploy.yaml</code></td><td>None</td><td>Single worker</td><td>18</td><td>219.18</td><td>1869.54</td><td>103.86</td></tr>
 <tr data-sku="b200" data-variant="trtllm-agg"><td><code>trtllm/agg-b200-mtp-bf16/deploy.yaml</code></td><td>MTP</td><td>Single worker</td><td>18</td><td>244.95</td><td>3295.50</td><td>183.08</td></tr>
 <tr data-sku="h100" data-variant="trtllm-agg"><td><code>trtllm/agg-h100-mtp/deploy.yaml</code></td><td>MTP</td><td>Single worker</td><td>12</td><td>1757.00</td><td>264.87</td><td>22.07</td></tr>
@@ -671,6 +767,7 @@ TensorRT-LLM rows are experimental smoke or inventory results in the source READ
 <tr data-sku="h100" data-variant="vllm-disagg"><td>vLLM</td><td>Disaggregated 1P1D</td><td>H100</td><td>DFlash, DSpark</td><td><code>vllm/disagg-h100-dspark/deploy.yaml</code><br /><code>vllm/disagg-h100-dflash/deploy.yaml</code></td></tr>
 <tr data-sku="h200" data-variant="vllm-disagg"><td>vLLM</td><td>Disaggregated 1P1D</td><td>H200</td><td>DFlash, DSpark</td><td><code>vllm/disagg-h200-dspark/deploy.yaml</code><br /><code>vllm/disagg-h200-dflash/deploy.yaml</code></td></tr>
 <tr data-sku="gb200" data-variant="vllm-disagg"><td>vLLM</td><td>Disaggregated 1P1D</td><td>GB200</td><td>DFlash, DSpark</td><td><code>vllm/disagg-gb200-dflash-bf16/deploy.yaml</code><br /><code>vllm/disagg-gb200-dspark-bf16/deploy.yaml</code></td></tr>
+<tr data-sku="gb300" data-variant="vllm-disagg"><td>vLLM</td><td>Disaggregated 1P1D</td><td>GB300</td><td>DSpark</td><td><code>vllm/disagg-gb300-dspark-bf16/deploy.yaml</code></td></tr>
 <tr data-sku="b200" data-variant="trtllm-agg"><td>TensorRT-LLM</td><td>Aggregated</td><td>B200</td><td>MTP, no-spec fallback</td><td><code>trtllm/agg-b200-mtp-bf16/deploy.yaml</code><br /><code>trtllm/agg-b200-bf16/deploy.yaml</code></td></tr>
 <tr data-sku="h100" data-variant="trtllm-agg"><td>TensorRT-LLM</td><td>Aggregated</td><td>H100</td><td>MTP</td><td><code>trtllm/agg-h100-mtp/deploy.yaml</code></td></tr>
 <tr data-sku="h200" data-variant="trtllm-agg"><td>TensorRT-LLM</td><td>Aggregated</td><td>H200</td><td>MTP</td><td><code>trtllm/agg-h200-mtp/deploy.yaml</code></td></tr>
@@ -683,7 +780,13 @@ TensorRT-LLM rows are experimental smoke or inventory results in the source READ
 
 ## Notes
 
-<div data-variant="vllm-disagg">
+<div data-sku="gb300" data-variant="vllm-disagg">
+
+- Both roles use matching speculative and cache settings. Check the decode logs for a zero-copy GPU read over `cuda_ipc/cuda` to confirm the NVLink path. Successful NIXL transfers alone cannot identify the transport.
+
+</div>
+
+<div data-sku="h100 h200 b200 gb200" data-variant="vllm-disagg">
 
 - H100 disaggregated manifests request `vpc.amazonaws.com/efa: 4`; H200 and B200 disaggregated manifests request `rdma/ib: 1`. Change those resources when your cluster exposes different RDMA devices.
 
@@ -697,8 +800,11 @@ TensorRT-LLM rows are experimental smoke or inventory results in the source READ
 
 </div>
 
+</div>
+
 ## Source
 
+- [GB300 deployment and benchmark guide](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3.5-lightning/vllm/disagg-gb300-dspark-bf16/README.md)
 - Source README: [recipes/nemotron-3.5-lightning/README.md](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3.5-lightning/README.md)
 - vLLM README: [recipes/nemotron-3.5-lightning/vllm/README.md](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3.5-lightning/vllm/README.md)
 - EFA check helper: [recipes/nemotron-3.5-lightning/vllm/check-efa-userspace.sh](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3.5-lightning/vllm/check-efa-userspace.sh)

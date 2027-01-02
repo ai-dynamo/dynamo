@@ -6,7 +6,7 @@ SPDX-License-Identifier: Apache-2.0
 # Nemotron 3.5 Lightning vLLM Recipes
 
 Dynamo vLLM recipes for Nemotron 3.5 Lightning. H100 and H200 use
-`nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4`, while B200 and GB200 use
+`nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-NVFP4`, while B200, GB200 and GB300 use
 `nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16`. Aggregate and
 disaggregated configurations are available as explained below.
 
@@ -18,8 +18,9 @@ disaggregated configurations are available as explained below.
 | H200 | `agg-h200-{mtp,dflash,dspark}` | `disagg-h200-{dflash,dspark}` | UCX over IB/RDMA |
 | B200 | `agg-b200-{mtp,dspark}-bf16` | `disagg-b200-dspark-bf16` | UCX over IB/RDMA |
 | GB200 | `agg-gb200-{mtp,dspark}-bf16` | `disagg-gb200-{dflash,dspark}-bf16` | UCX/NIXL, cluster-specific fabric resources |
+| GB300 | — | [`disagg-gb300-dspark-bf16`](disagg-gb300-dspark-bf16/README.md) | NIXL over NVLink with IMEX |
 
-B200 and GB200 directories use BF16 weights and include a `-bf16` suffix, for
+B200, GB200 and GB300 directories use BF16 weights and include a `-bf16` suffix, for
 example `agg-b200-dspark-bf16` and `disagg-gb200-dspark-bf16`.
 
 Each recipe identifier corresponds to `identifier/deploy.yaml` in this directory.
@@ -46,6 +47,9 @@ more GPUs.
 
 ## Prerequisites
 
+For GB300, use the [two-node setup](disagg-gb300-dspark-bf16/README.md)
+with the pinned BF16 base and NVFP4 draft. For the other platforms:
+
 1. Dynamo Platform and the `DynamoGraphDeployment` CRD installed on the target
    Kubernetes cluster.
 2. The shared model cache created from `../model-cache/model-cache.yaml` and
@@ -61,7 +65,8 @@ more GPUs.
 
 ## Synthetic acceptance configuration
 
-Each manifest defines `speculative-config` for standard serving and
+GB300 uses normal DSpark acceptance for both serving and benchmarking.
+Each of the other manifests defines `speculative-config` for standard serving and
 `speculative-config-synthetic` for benchmark reproduction. Select the
 synthetic configuration by changing the `SPECULATIVE_CONFIG` ConfigMap key.
 

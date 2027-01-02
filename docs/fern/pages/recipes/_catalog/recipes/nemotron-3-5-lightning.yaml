@@ -513,6 +513,36 @@ targets:
     available: true
     summary: 802.30 output tok/s/GPU, 200.58 tok/s/user, TTFT p50 569.70ms @ concurrency 8
 
+- id: vllm-disagg-gb300-dspark-bf16
+  badge: community
+  maintainer: "@hrittikhere"
+  recommended: true
+  precision: BF16
+  hardware:
+    gpu: GB300
+    count: 2
+  runtime:
+    framework: vLLM
+  topology: disaggregated
+  techniques:
+  - disaggregated-prefill-decode
+  - dspark
+  - prefix-caching
+  - kv-aware-routing
+  - bf16
+  workload:
+    type: agentic
+    traffic: 64K/400 Mooncake-format agentic trace, 90% KV reuse
+    sla: TTFT p50 < 5000ms and Gen TPS/user p50 >= 50
+  deploy:
+    asset: recipes/nemotron-3.5-lightning/vllm/disagg-gb300-dspark-bf16/deploy.yaml
+  benchmark:
+    tool: AIPerf
+    asset: recipes/nemotron-3.5-lightning/perf/benchmark-gb300-1p1d.yaml
+  expected_performance:
+    available: true
+    summary: 6348.52 output tok/s/GPU, 51.17 Gen tok/s/user p50, TTFT p50 443.77ms at concurrency 200
+
 - id: trtllm-agg-b200-bf16
   recommended: true
   precision: BF16
@@ -609,6 +639,6 @@ related_benchmarks: []
 maintainer: null
 gaps:
 - no related Feature Benchmark page exists for this model
-- no checked-in benchmark Job YAML exists; results are documented in recipes/nemotron-3.5-lightning/perf/README.md
+- only the GB300 1P1D target has a checked-in benchmark Job
 - TensorRT-LLM paths are experimental or review-stage in the source README
-- maintainer unknown
+- maintainer unknown for targets other than GB300 1P1D
