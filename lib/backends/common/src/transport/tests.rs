@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cell::Cell;
@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::transport::pool::connect_pool_with;
 use crate::transport::{GrpcChannelPool, GrpcEndpoint, GrpcTransportConfig, lazy_channel};
-use crate::{BackendError, ErrorType};
+use crate::{BackendError, ErrorType, TEST_STARTUP_TIMEOUT};
 use tokio::net::UnixListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -226,7 +226,7 @@ async fn a_unix_socket_endpoint_waits_for_its_socket_then_serves_rpcs() {
         connections: NonZeroUsize::new(2).unwrap(),
         connect_attempt_timeout: Duration::from_millis(500),
         retry_interval: Duration::from_millis(10),
-        startup_deadline: Duration::from_secs(5),
+        startup_deadline: TEST_STARTUP_TIMEOUT,
         ..GrpcTransportConfig::default()
     };
     let server_path = path.clone();

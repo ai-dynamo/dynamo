@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use tonic_health_v14 as tonic_health;
@@ -11,6 +11,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
+use dynamo_backend_common::TEST_STARTUP_TIMEOUT;
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, HttpEndpoint};
 use dynamo_backend_common::{
     BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext, KvHint,
@@ -773,7 +774,7 @@ async fn try_engine_from_options_with_world_size(
     options.worker.enable_rl = true;
     options.transport = GrpcTransportConfig {
         connections: NonZeroUsize::new(2).unwrap(),
-        startup_deadline: std::time::Duration::from_secs(5),
+        startup_deadline: TEST_STARTUP_TIMEOUT,
         connect_attempt_timeout: std::time::Duration::from_secs(1),
         ..Default::default()
     };
@@ -1252,7 +1253,7 @@ async fn excludes_reasoning_policy_follows_engine_gating() {
         *service.server_info_override.lock().await = Some(server);
         let fake = FakeServer::start(service).await;
         let mut options = options(&fake.endpoint);
-        options.transport.startup_deadline = std::time::Duration::from_secs(5);
+        options.transport.startup_deadline = TEST_STARTUP_TIMEOUT;
         let (engine, _) = VllmEngine::connect(options)
             .await
             .expect("bootstrap discovery");

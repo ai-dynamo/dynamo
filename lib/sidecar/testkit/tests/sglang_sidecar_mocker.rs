@@ -1,10 +1,11 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use tonic_v14 as tonic;
 
 use std::sync::Arc;
 
+use dynamo_backend_common::TEST_STARTUP_TIMEOUT;
 use dynamo_backend_common::{
     AsyncEngineContext, BackendError, DisaggregationMode, ErrorType, FinishReason, GenerateContext,
     LLMEngine, MultimodalData, OutputOptions, PrefillResult, PreprocessedRequest, SamplingOptions,
@@ -95,7 +96,7 @@ fn options(endpoint: &str) -> SglangEngineOptions {
         connections: std::num::NonZeroUsize::new(1).unwrap(),
         connect_attempt_timeout: std::time::Duration::from_secs(1),
         retry_interval: std::time::Duration::from_secs(1),
-        startup_deadline: std::time::Duration::from_secs(5),
+        startup_deadline: TEST_STARTUP_TIMEOUT,
         ..GrpcTransportConfig::default()
     };
     options

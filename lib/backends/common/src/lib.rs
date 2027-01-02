@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Shared runtime glue for Rust LLM backends.
@@ -18,6 +18,10 @@
 //! `dynamo-llm` depends on this crate.
 //!
 //! See `CLAUDE.md` in this crate for the design contract.
+
+/// Startup budget for tests that expect a sidecar to become ready after a CI pause.
+#[cfg(any(test, feature = "testing"))]
+pub const TEST_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 mod adapter;
 pub mod admission_gate;

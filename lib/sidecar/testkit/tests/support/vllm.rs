@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use tonic_health_v14 as tonic_health;
@@ -8,7 +8,9 @@ use std::collections::HashMap;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use dynamo_backend_common::TEST_STARTUP_TIMEOUT;
 use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
 use dynamo_mocker::common::protocols::EngineType;
@@ -198,15 +200,22 @@ impl SidecarFixture for Fixture {
             "--disaggregation-mode".into(),
             self.config.disaggregation_mode.to_string(),
             "--grpc-startup-deadline-secs".into(),
-            "5".into(),
+            TEST_STARTUP_TIMEOUT.as_secs().to_string(),
             "--grpc-connect-attempt-timeout-secs".into(),
             "1".into(),
         ];
         argv.extend(self.config.grpc_args());
+        let started = Instant::now();
         let args = <dynamo_vllm_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
         VllmEngine::connect(args.unwrap().engine_options())
             .await
-            .unwrap()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "vLLM fixture startup failed after {:?} with a {:?} budget: {error:?}",
+                    started.elapsed(),
+                    TEST_STARTUP_TIMEOUT
+                )
+            })
             .0
     }
 

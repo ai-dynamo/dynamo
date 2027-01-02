@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use tonic_health_v14 as tonic_health;
@@ -8,7 +8,9 @@ use std::collections::{HashMap, VecDeque};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use dynamo_backend_common::TEST_STARTUP_TIMEOUT;
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
 use dynamo_mocker::common::protocols::EngineType;
 use dynamo_model_card::model_card::ModelDeploymentCard;
@@ -141,16 +143,30 @@ impl Fixture {
     }
 
     pub async fn engine_with_context_length(&self, context_length: u32) -> TrtllmEngine {
+        let started = Instant::now();
         TrtllmEngine::connect(self.engine_options(Some(context_length), &[]))
             .await
-            .unwrap()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "TensorRT-LLM fixture startup failed after {:?} with a {:?} budget: {error:?}",
+                    started.elapsed(),
+                    TEST_STARTUP_TIMEOUT
+                )
+            })
             .0
     }
 
     pub async fn engine_with_args(&self, extra: &[&str]) -> TrtllmEngine {
+        let started = Instant::now();
         TrtllmEngine::connect(self.engine_options(None, extra))
             .await
-            .unwrap()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "TensorRT-LLM fixture startup failed after {:?} with a {:?} budget: {error:?}",
+                    started.elapsed(),
+                    TEST_STARTUP_TIMEOUT
+                )
+            })
             .0
     }
 
@@ -168,7 +184,7 @@ impl Fixture {
             "--disaggregation-mode".into(),
             self.config.disaggregation_mode.to_string(),
             "--grpc-startup-deadline-secs".into(),
-            "5".into(),
+            TEST_STARTUP_TIMEOUT.as_secs().to_string(),
             "--grpc-connect-attempt-timeout-secs".into(),
             "1".into(),
         ];

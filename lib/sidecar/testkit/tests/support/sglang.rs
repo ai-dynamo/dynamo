@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! The SGLang fixture for `sglang.api.v1`, the gRPC contract of SGLang's Rust
@@ -9,7 +9,9 @@ use tonic_v14 as tonic;
 use std::collections::{HashMap, VecDeque};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
+use dynamo_backend_common::TEST_STARTUP_TIMEOUT;
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
 use dynamo_frontend_protocols::worker::preprocessor::RoutingHints;
 use dynamo_mocker::common::protocols::EngineType;
@@ -51,6 +53,7 @@ pub struct Fixture {
     scripted: Arc<Mutex<HashMap<String, Vec<pb::GenerateStreamItem>>>>,
     model_info: Arc<Mutex<Option<ModelInfoPatch>>>,
     server_info: Arc<Mutex<VecDeque<ServerInfoPatch>>>,
+    server_info_entered: Arc<Mutex<Option<Instant>>>,
     health: watch::Sender<Option<bool>>,
     health_calls: watch::Receiver<usize>,
     aborts: watch::Receiver<Vec<(String, bool)>>,
@@ -218,6 +221,7 @@ impl Fixture {
         let scripted = Arc::new(Mutex::new(HashMap::new()));
         let model_info = Arc::new(Mutex::new(None));
         let server_info = Arc::new(Mutex::new(VecDeque::new()));
+        let server_info_entered = Arc::new(Mutex::new(None));
         let (health, health_rx) = watch::channel(Some(true));
         let (health_tx, health_calls) = watch::channel(0);
         let (abort_tx, aborts) = watch::channel(Vec::new());
@@ -228,6 +232,7 @@ impl Fixture {
             scripted: scripted.clone(),
             model_info: model_info.clone(),
             server_info: server_info.clone(),
+            server_info_entered: server_info_entered.clone(),
             health: health_rx,
             health_calls: health_tx,
             aborts: abort_tx,
@@ -253,6 +258,7 @@ impl Fixture {
             scripted,
             model_info,
             server_info,
+            server_info_entered,
             health,
             health_calls,
             aborts,
@@ -306,13 +312,25 @@ impl SidecarFixture for Fixture {
             "--grpc-retry-interval-secs".into(),
             "1".into(),
             "--grpc-startup-deadline-secs".into(),
-            "5".into(),
+            TEST_STARTUP_TIMEOUT.as_secs().to_string(),
         ];
         argv.extend(self.config.grpc_args());
+        *self.server_info_entered.lock().unwrap() = None;
+        let started = Instant::now();
         let args = <dynamo_sglang_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
         SglangEngine::connect(args.unwrap().engine_options())
             .await
-            .unwrap()
+            .unwrap_or_else(|error| {
+                let entered = self
+                    .server_info_entered
+                    .lock()
+                    .unwrap()
+                    .map(|at| at.duration_since(started));
+                panic!(
+                    "SGLang fixture startup failed after {:?}; server first entered GetServerInfo after {entered:?}: {error:?}",
+                    started.elapsed()
+                )
+            })
             .0
     }
 
@@ -622,6 +640,7 @@ struct ControlledService {
     scripted: Arc<Mutex<HashMap<String, Vec<pb::GenerateStreamItem>>>>,
     model_info: Arc<Mutex<Option<ModelInfoPatch>>>,
     server_info: Arc<Mutex<VecDeque<ServerInfoPatch>>>,
+    server_info_entered: Arc<Mutex<Option<Instant>>>,
     health: watch::Receiver<Option<bool>>,
     health_calls: watch::Sender<usize>,
     aborts: watch::Sender<Vec<(String, bool)>>,
@@ -687,6 +706,10 @@ dynamo_sglang_mocker::impl_sglang_service! {
             &self,
             request: Request<pb::GetServerInfoRequest>,
         ) -> Result<Response<pb::GetServerInfoResponse>, Status> {
+            self.server_info_entered
+                .lock()
+                .unwrap()
+                .get_or_insert_with(Instant::now);
             let mut response = self.inner.get_server_info(request).await?.into_inner();
             let table = self.table.lock().unwrap().clone();
             let port = table

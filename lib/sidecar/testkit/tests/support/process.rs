@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use std::path::PathBuf;
@@ -6,6 +6,7 @@ use std::process::{Child, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use dynamo_backend_common::TEST_STARTUP_TIMEOUT;
 use dynamo_backend_common::{DisaggregationMode, LLMEngineOutput, PreprocessedRequest};
 use dynamo_discovery::ModelWatcher;
 use dynamo_llm::http::service::service_v2::HttpService;
@@ -206,7 +207,15 @@ impl Environment {
         mode: DisaggregationMode,
         grace_secs: u64,
     ) -> Process {
-        Process::spawn::<F>(self, endpoint, mode, 5, false, grace_secs, &[])
+        Process::spawn::<F>(
+            self,
+            endpoint,
+            mode,
+            TEST_STARTUP_TIMEOUT.as_secs(),
+            false,
+            grace_secs,
+            &[],
+        )
     }
 
     pub fn spawn_env<F: ProcessFixture>(

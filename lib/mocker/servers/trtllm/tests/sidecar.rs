@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Drives the real TensorRT-LLM sidecar against the Mocker server over a real
@@ -9,6 +9,7 @@ use prost_types_v14 as prost_types;
 use tonic_health_v14 as tonic_health;
 use tonic_v14 as tonic;
 
+use dynamo_backend_common::TEST_STARTUP_TIMEOUT;
 use dynamo_backend_common::{
     DisaggregationMode, ErrorType, FinishReason, GenerateContext, LLMEngine, OutputOptions,
     PrefillResult, PreprocessedRequest, SamplingOptions, StopConditions,
@@ -112,7 +113,7 @@ async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> TrtllmEngine {
     );
     options.transport = GrpcTransportConfig {
         connections: std::num::NonZeroUsize::new(1).unwrap(),
-        startup_deadline: std::time::Duration::from_secs(5),
+        startup_deadline: TEST_STARTUP_TIMEOUT,
         connect_attempt_timeout: std::time::Duration::from_secs(1),
         ..Default::default()
     };

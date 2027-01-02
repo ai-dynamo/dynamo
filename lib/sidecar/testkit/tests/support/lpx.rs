@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! An LPX engine's OpenEngine (`openengine.v1`) server, played by the
@@ -16,6 +16,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use dynamo_backend_common::TEST_STARTUP_TIMEOUT;
 use dynamo_backend_common::transport::{DEFAULT_MAX_GRPC_MESSAGE_SIZE, struct_to_json_v14};
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
 use dynamo_lpx::LpxEngine;
@@ -140,13 +141,20 @@ impl SidecarFixture for Fixture {
             "--grpc-retry-interval-secs".into(),
             "1".into(),
             "--grpc-startup-deadline-secs".into(),
-            "5".into(),
+            TEST_STARTUP_TIMEOUT.as_secs().to_string(),
         ];
         argv.extend(self.config.grpc_args());
+        let started = Instant::now();
         let args = <dynamo_lpx_sidecar::args::Args as clap::Parser>::try_parse_from(argv);
         LpxEngine::connect(args.unwrap().engine_options())
             .await
-            .unwrap()
+            .unwrap_or_else(|error| {
+                panic!(
+                    "LPX fixture startup failed after {:?} with a {:?} budget: {error:?}",
+                    started.elapsed(),
+                    TEST_STARTUP_TIMEOUT
+                )
+            })
             .0
     }
 

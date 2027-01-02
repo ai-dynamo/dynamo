@@ -1,9 +1,10 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use tonic_health_v14 as tonic_health;
 use tonic_v14 as tonic;
 
+use dynamo_backend_common::TEST_STARTUP_TIMEOUT;
 use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use dynamo_backend_common::{
     DisaggregationMode, FinishReason, GenerateContext, LLMEngine, MultimodalData, OutputOptions,
@@ -109,7 +110,7 @@ async fn sidecar(endpoint: &str, mode: DisaggregationMode) -> VllmEngine {
         VllmEngineOptions::new(GrpcEndpoint::parse(endpoint, "--grpc-endpoint").unwrap());
     options.transport = GrpcTransportConfig {
         connections: std::num::NonZeroUsize::new(1).unwrap(),
-        startup_deadline: std::time::Duration::from_secs(5),
+        startup_deadline: TEST_STARTUP_TIMEOUT,
         connect_attempt_timeout: std::time::Duration::from_secs(1),
         ..Default::default()
     };

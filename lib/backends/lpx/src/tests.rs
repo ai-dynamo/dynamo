@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 //! Fixtures shared by the test modules in `tests/`, which are grouped by the
@@ -7,6 +7,7 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use dynamo_backend_common::TEST_STARTUP_TIMEOUT;
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{
     BackendError, DisaggregationMode, DynamoError, ErrorType, GenerateContext, LLMEngine,
@@ -126,7 +127,7 @@ fn transport() -> GrpcTransportConfig {
     GrpcTransportConfig {
         connections: NonZeroUsize::MIN,
         retry_interval: Duration::from_millis(10),
-        startup_deadline: Duration::from_secs(5),
+        startup_deadline: TEST_STARTUP_TIMEOUT,
         ..Default::default()
     }
 }

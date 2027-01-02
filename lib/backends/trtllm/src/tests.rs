@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 use prost_types_v14 as prost_types;
@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use dynamo_backend_common::TEST_STARTUP_TIMEOUT;
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use dynamo_backend_common::{
     DisaggregationMode, ErrorType, FinishReason, GenerateContext, LLMEngine, OutputOptions,
@@ -1056,7 +1057,7 @@ async fn start_waits_for_a_server_that_is_not_serving_yet() {
         let engine = engine_with(
             &server.endpoint,
             GrpcTransportConfig {
-                startup_deadline: Duration::from_secs(5),
+                startup_deadline: TEST_STARTUP_TIMEOUT,
                 ..impatient_transport()
             },
             configured_length,
