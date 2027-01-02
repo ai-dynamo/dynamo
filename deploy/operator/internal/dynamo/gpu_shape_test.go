@@ -412,7 +412,7 @@ func groveClique(name, component string, containers []corev1.Container) *grovev1
 	}
 }
 
-func TestResolveGPUShapeAscend910(t *testing.T) {
+func TestResolveGPUShapeAscend(t *testing.T) {
 	const npu corev1.ResourceName = "huawei.com/Ascend910"
 	for _, tt := range []struct {
 		name    string
@@ -438,6 +438,19 @@ func TestResolveGPUShapeAscend910(t *testing.T) {
 		{name: "negative Ascend resource", main: corev1.ResourceRequirements{
 			Limits: corev1.ResourceList{npu: resource.MustParse("-1")},
 		}, sidecar: npu, init: "0", wantErr: "non-negative integer"},
+		{name: "generic NPU sidecar", main: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{npu: resource.MustParse("4")},
+		}, sidecar: "huawei.com/npu", init: "0", want: nil},
+		{name: "different Ascend sidecar", main: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{npu: resource.MustParse("4")},
+		}, sidecar: "huawei.com/Ascend310P", init: "0", want: nil},
+		{name: "different Ascend init below application peak", main: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{"huawei.com/Ascend310P": resource.MustParse("4")},
+		}, sidecar: "huawei.com/Ascend310P", init: "1", want: nil},
+		{name: "different Ascend keys in one container", main: corev1.ResourceRequirements{
+			Limits:   corev1.ResourceList{npu: resource.MustParse("1")},
+			Requests: corev1.ResourceList{"huawei.com/ascend-1980": resource.MustParse("1")},
+		}, sidecar: npu, init: "0", want: nil},
 		{name: "mixed GPU sidecar", main: corev1.ResourceRequirements{
 			Limits: corev1.ResourceList{npu: resource.MustParse("1")},
 		}, sidecar: commonconsts.KubeResourceGPUNvidia, init: "0", want: nil},
@@ -476,6 +489,92 @@ func TestResolveGPUShapeAscend910(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, shape)
 		})
+	}
+}
+
+func TestResolveGPUShapeAscendResources(t *testing.T) {
+	for _, tt := range []struct {
+		resource  corev1.ResourceName
+		supported bool
+	}{
+		{"huawei.com/Ascend310", true},
+		{"huawei.com/Ascend310P", true},
+		{"huawei.com/Ascend910", true},
+		{"huawei.com/Ascend910A5", true},
+		{"huawei.com/Ascend910B4-1", true},
+		{"huawei.com/Ascend950DT", true},
+		{"huawei.com/Ascend960", true},
+		{"huawei.com/ascend-310", true},
+		{"huawei.com/ascend-1980", true},
+		{"huawei.com/Ascend", false},
+		{"huawei.com/Ascend910-4c", false},
+		{"huawei.com/Ascend910B4-1-memory", false},
+		{"huawei.com/Ascend910B4-1-core", false},
+		{"huawei.com/Ascend310P.shared", false},
+		{"huawei.com/ascend-1980-vnpu", false},
+		{"huawei.com/npu-core", false},
+		{"huawei.com/npu", false},
+	} {
+		t.Run(string(tt.resource), func(t *testing.T) {
+			t.Log("Use the same model in the engine, rendered Pods and native sidecar")
+			main := corev1.Container{Name: commonconsts.MainContainerName, Resources: corev1.ResourceRequirements{
+				Limits: corev1.ResourceList{tt.resource: resource.MustParse("4"), "rdma.example.com/hca": resource.MustParse("1")},
+			}}
+			spec := corev1.PodSpec{Containers: []corev1.Container{main}}
+			component := &v1beta1.DynamoComponentDeploymentSharedSpec{PodTemplate: &corev1.PodTemplateSpec{Spec: spec}}
+			rendered := spec.DeepCopy()
+			rendered.InitContainers = []corev1.Container{{
+				Name: "sidecar", RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
+				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{tt.resource: resource.MustParse("1")}},
+			}}
+
+			t.Log("Publish whole-device counts only for supported scalar names")
+			pods := []PodSpecMultiplicity{{PodSpec: rendered, Count: 1}}
+			shape, err := ResolveGPUShape(t.Context(), nil, "default", component, pods)
+			require.NoError(t, err)
+			if !tt.supported {
+				assert.Nil(t, shape)
+				return
+			}
+			assert.Equal(t, &GPUShape{GPUsPerEngine: 4, GPUsPerReplica: 5}, shape)
+		})
+	}
+}
+
+func TestResolveGPUShapeRejectsAscendResourceDrift(t *testing.T) {
+	t.Log("Render a different model with the same numeric cost")
+	main := corev1.Container{Name: commonconsts.MainContainerName, Resources: corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{"huawei.com/Ascend910": resource.MustParse("4")},
+	}}
+	spec := corev1.PodSpec{Containers: []corev1.Container{main}}
+	component := &v1beta1.DynamoComponentDeploymentSharedSpec{PodTemplate: &corev1.PodTemplateSpec{Spec: spec}}
+	rendered := spec.DeepCopy()
+	rendered.Containers[0].Resources.Limits = corev1.ResourceList{"huawei.com/ascend-1980": resource.MustParse("4")}
+
+	t.Log("Omit the shape when a whole-device key is paired with a virtual memory allocation")
+	partition := spec.DeepCopy()
+	partition.Containers[0].Resources.Limits = corev1.ResourceList{
+		"huawei.com/Ascend910B4-1":        resource.MustParse("1"),
+		"huawei.com/Ascend910B4-1-memory": resource.MustParse("2048"),
+	}
+	shared := &v1beta1.DynamoComponentDeploymentSharedSpec{PodTemplate: &corev1.PodTemplateSpec{Spec: *partition}}
+	shape, err := ResolveGPUShape(t.Context(), nil, "default", shared, []PodSpecMultiplicity{{PodSpec: partition, Count: 1}})
+	require.NoError(t, err)
+	assert.Nil(t, shape)
+
+	t.Log("Omit MindCluster software partitions even when the resource key stays the same")
+	soft := component.DeepCopy()
+	soft.PodTemplate.Labels = map[string]string{"huawei.com/scheduler.softShareDev.policy": "fixed-share"}
+	shape, err = ResolveGPUShape(t.Context(), nil, "default", soft, []PodSpecMultiplicity{{PodSpec: &spec, Count: 1}})
+	require.NoError(t, err)
+	assert.Nil(t, shape)
+
+	t.Log("Omit mismatches between views and across rendered Pods")
+	pods := []PodSpecMultiplicity{{PodSpec: rendered, Count: 1}, {PodSpec: &spec, Count: 1}}
+	for i := 1; i <= len(pods); i++ {
+		shape, err := ResolveGPUShape(t.Context(), nil, "default", component, pods[:i])
+		require.NoError(t, err)
+		assert.Nil(t, shape)
 	}
 }
 

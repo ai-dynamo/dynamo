@@ -632,16 +632,16 @@ Replica information for a single component, keyed by component name in `status.c
   Per-GPU power limit from workload template annotations, when present. Minimum `1`. Runtime limits are available in the component spec and their delivery is reported by `PowerCapPropagationReady`.
 </ParamField>
 
-For Ascend 910 workers, set `huawei.com/Ascend910` in the container's `resources.limits` to a whole number of devices. If you also specify `resources.requests`, use the same value. Ascend counting does not enable NVIDIA power management or DRA conversion.
+For Ascend workers, set the device plugin's exact resource name in the container's `resources.limits` to a whole number of NPUs. If you also specify `resources.requests`, use the same value. Examples include `huawei.com/Ascend910` and `huawei.com/Ascend310P` on MindCluster, `huawei.com/ascend-310` and `huawei.com/ascend-1980` on CCE, and `huawei.com/Ascend910B4-1` and `huawei.com/Ascend950DT` on HAMi. Use a plugin configuration that allocates one whole device per unit. Ascend counting does not enable NVIDIA power management or DRA conversion.
 
-If a component uses both GPUs and Ascend NPUs, the operator continues reconciling the workload and omits both counts. Planner requires a current count to budget that component. Use one device type per Planner budget, even across separate components or graphs. Global Planner adds the counts without distinguishing device types.
+If a component mixes GPU and NPU allocations, uses different Ascend resource names, or requests an unsupported Ascend partition such as `huawei.com/Ascend910-4c`, the operator continues reconciling the workload and omits both counts. Planner requires a current count to budget that component. Use one exact resource name per Planner budget across all components and graphs. The two numeric fields carry no device identity.
 
 <ParamField path="gpusPerEngine" type="integer">
-  GPUs or Ascend 910 NPUs assigned to the main containers of one inference engine across all nodes of a component replica. A reported `0` means the engine itself uses no counted devices. See `gpusPerReplica` for auxiliary allocations. Minimum `0`.
+  GPUs or Ascend NPUs assigned to the main containers of one inference engine across all nodes of a component replica. A reported `0` means the engine itself uses no counted devices. See `gpusPerReplica` for auxiliary allocations. Minimum `0`.
 </ParamField>
 
 <ParamField path="gpusPerReplica" type="integer">
-  Unique device allocation added by scaling the component up by one replica, across all nodes and provider-owned Pods. Scalar GPUs and Ascend 910 NPUs use the effective Kubernetes Pod scheduling footprint, including sidecars and initialization peaks. Shared GPU DRA claims count once. A reported `0` means the replica uses no counted devices. Omission means no current count is available. Minimum `0`.
+  Unique device allocation added by scaling the component up by one replica, across all nodes and provider-owned Pods. Scalar GPUs and Ascend NPUs use the effective Kubernetes Pod scheduling footprint, including sidecars and initialization peaks. Shared GPU DRA claims count once. A reported `0` means the replica uses no counted devices. Omission means no current count is available. Minimum `0`.
 </ParamField>
 
 <ParamField path="replicas" type="integer">

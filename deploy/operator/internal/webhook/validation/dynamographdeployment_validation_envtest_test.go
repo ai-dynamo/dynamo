@@ -168,12 +168,6 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 	betaWorkerComponent(repairedBetaEPP).EPPConfig.Config = nil
 
 	tests := []dgdAdmissionTestCase{
-		{name: "beta accepts a scalar Ascend worker", deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
-			main := &betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0]
-			main.Resources = corev1.ResourceRequirements{Limits: corev1.ResourceList{
-				"huawei.com/Ascend910": resource.MustParse("4"),
-			}}
-		})},
 		// Runtime power uses the same schema and webhook chain as other component fields.
 		{name: "runtime power is added", oldDeployment: betaDGDForAdmission(nil), deployment: powered(300)},
 		{name: "runtime power is changed", oldDeployment: powered(300), deployment: powered(350)},
@@ -4977,6 +4971,21 @@ func TestDynamoGraphDeploymentValidator_Validate(t *testing.T) {
 				betaWorkerComponent(dgd).PodTemplate = nil
 			}),
 		},
+	}
+
+	t.Log("Admit scalar Ascend workers using MindCluster, CCE and HAMi resource names")
+	for _, name := range []corev1.ResourceName{
+		"huawei.com/Ascend910", "huawei.com/Ascend310P",
+		"huawei.com/ascend-310", "huawei.com/ascend-1980",
+		"huawei.com/Ascend910B4-1", "huawei.com/Ascend950DT",
+	} {
+		tests = append(tests, dgdAdmissionTestCase{
+			name: "beta accepts a scalar Ascend worker " + string(name),
+			deployment: betaDGDForAdmission(func(dgd *nvidiacomv1beta1.DynamoGraphDeployment) {
+				main := &betaWorkerComponent(dgd).PodTemplate.Spec.Containers[0]
+				main.Resources = corev1.ResourceRequirements{Limits: corev1.ResourceList{name: resource.MustParse("4")}}
+			}),
+		})
 	}
 
 	t.Log("Add complete-probe cases to the admission table for both API versions")

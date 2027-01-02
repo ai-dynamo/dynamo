@@ -91,8 +91,8 @@ func ResolveGroveGPUShapes(
 type PodSpecMultiplicity = dra.PodSpecMultiplicity
 
 // ResolveGPUShape computes the engine width from the component's main
-// containers and the replica cost from rendered Pod specs. A mixed GPU and
-// Ascend component has no single device budget and returns a nil shape.
+// containers and the replica cost from rendered Pod specs. Mixed or partitioned
+// Ascend resources have no single device budget and return a nil shape.
 func ResolveGPUShape(
 	ctx context.Context,
 	reader client.Reader,
@@ -109,24 +109,52 @@ func ResolveGPUShape(
 	if err != nil {
 		return nil, err
 	}
-	engineGPUs, engineNPUs, err := dra.ResolvePodSetAcceleratorCounts(ctx, reader, namespace, enginePods)
+	engine, err := dra.ResolvePodSetAcceleratorCounts(ctx, reader, namespace, enginePods)
 	if err != nil {
 		return nil, err
 	}
-	replicaGPUs, replicaNPUs, err := dra.ResolvePodSetAcceleratorCounts(ctx, reader, namespace, pods)
+	replica, err := dra.ResolvePodSetAcceleratorCounts(ctx, reader, namespace, pods)
 	if err != nil {
 		return nil, err
 	}
 
 	// Omit both fields for mixed devices without blocking workload reconciliation.
 	// A device-free component still publishes explicit zeros.
-	if (engineNPUs > 0 || replicaNPUs > 0) && (engineGPUs > 0 || replicaGPUs > 0) {
+	if engine.Unsupported || replica.Unsupported {
 		return nil, nil
 	}
+	if engine.AscendResource != "" && replica.AscendResource != "" && engine.AscendResource != replica.AscendResource {
+		return nil, nil
+	}
+
+	// MindCluster can reuse a whole-device name for a software partition.
+	if engine.NPUs > 0 || replica.NPUs > 0 {
+		if engine.GPUs > 0 || replica.GPUs > 0 || hasAscendSharingLabel(component.PodTemplate) {
+			return nil, nil
+		}
+		for _, role := range component.Roles {
+			if hasAscendSharingLabel(role.PodTemplate) {
+				return nil, nil
+			}
+		}
+	}
 	return &GPUShape{
-		GPUsPerEngine:  int64(engineGPUs + engineNPUs),
-		GPUsPerReplica: int64(replicaGPUs + replicaNPUs),
+		GPUsPerEngine:  int64(engine.GPUs + engine.NPUs),
+		GPUsPerReplica: int64(replica.GPUs + replica.NPUs),
 	}, nil
+}
+
+// hasAscendSharingLabel checks an optional component or role Pod template.
+func hasAscendSharingLabel(template *corev1.PodTemplateSpec) bool {
+	if template == nil {
+		return false
+	}
+	for key := range template.Labels {
+		if strings.HasPrefix(key, "huawei.com/scheduler.softShareDev.") {
+			return true
+		}
+	}
+	return false
 }
 
 // engineMainContainerPods returns only the engine containers and their

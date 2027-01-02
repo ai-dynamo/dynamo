@@ -278,6 +278,19 @@ func ResolvePodGPUCount(
 	}})
 }
 
+// Accept whole-device model names from MindCluster, CCE and HAMi. Partition
+// names such as Ascend910-4c must never contribute to a whole-device budget.
+var scalarAscendResource = regexp.MustCompile(`^huawei\.com/(Ascend[0-9]{3,4}([A-Z]([0-9](-[0-9])?)?|DT)?|ascend-[0-9]{3,4})$`)
+
+// AcceleratorCounts retains the exact Ascend resource across all Pods in one
+// view of the component. Unsupported views cannot be reported as scalar costs.
+type AcceleratorCounts struct {
+	GPUs           int
+	NPUs           int
+	AscendResource corev1.ResourceName
+	Unsupported    bool
+}
+
 // ResolvePodSetAcceleratorCounts keeps GPU and Ascend allocations separate
 // so the Planner never receives a sum of different device types.
 func ResolvePodSetAcceleratorCounts(
@@ -285,37 +298,60 @@ func ResolvePodSetAcceleratorCounts(
 	cl client.Reader,
 	namespace string,
 	pods []PodSpecMultiplicity,
-) (gpus, npus int, err error) {
+) (AcceleratorCounts, error) {
 	// Reuse GPU claim deduplication and Pod multiplicity validation.
-	gpus, err = ResolvePodSetGPUCount(ctx, cl, namespace, pods)
+	gpus, err := ResolvePodSetGPUCount(ctx, cl, namespace, pods)
 	if err != nil {
-		return 0, 0, err
+		return AcceleratorCounts{}, err
 	}
 
-	// Ascend uses scalar resources only, independent of GPU claim rewriting.
+	// Track the same resource through all scheduling phases and roles.
+	counts := AcceleratorCounts{GPUs: gpus}
 	for _, pod := range pods {
-		count, err := effectivePodScalarCount(pod.PodSpec, ascend910Count)
+		count, err := effectivePodScalarCount(pod.PodSpec, counts.ascendCount)
 		if err != nil {
-			return 0, 0, err
+			return AcceleratorCounts{}, err
 		}
-		npus += count * int(pod.Count)
+		counts.NPUs += count * int(pod.Count)
 	}
-	return gpus, npus, nil
+	return counts, nil
 }
 
-func ascend910Count(resources corev1.ResourceRequirements) (int, error) {
-	const name corev1.ResourceName = "huawei.com/Ascend910"
-	quantity, ok := resources.Limits[name]
-	if !ok {
-		quantity = resources.Requests[name]
-	}
+func (c *AcceleratorCounts) ascendCount(resources corev1.ResourceRequirements) (int, error) {
+	// Prefer limits and fall back to requests without counting a key twice.
+	count := 0
+	for i, list := range []corev1.ResourceList{resources.Limits, resources.Requests} {
+		for name, quantity := range list {
+			if _, limited := resources.Limits[name]; i == 1 && limited {
+				continue
+			}
 
-	// Equivalent whole quantities such as 4000m can miss the AsInt64 fast path.
-	value := quantity.Value()
-	if value < 0 || quantity.CmpInt64(value) != 0 {
-		return 0, fmt.Errorf("resource %q quantity %q must be a non-negative integer", name, quantity.String())
+			// Omit the shape for virtual or unknown Ascend devices, even in sidecars.
+			key := strings.ToLower(string(name))
+			if !strings.HasPrefix(key, "huawei.com/ascend") && key != "huawei.com/npu" && key != "huawei.com/npu-core" {
+				continue
+			}
+			if !scalarAscendResource.MatchString(string(name)) {
+				c.Unsupported = true
+				continue
+			}
+
+			// Equivalent whole quantities such as 4000m can miss the AsInt64 fast path.
+			value := quantity.Value()
+			if value < 0 || quantity.CmpInt64(value) != 0 {
+				return 0, fmt.Errorf("resource %q quantity %q must be a non-negative integer", name, quantity.String())
+			}
+
+			// Distinct model keys cannot share a single status count.
+			if c.AscendResource != "" && c.AscendResource != name {
+				c.Unsupported = true
+				continue
+			}
+			c.AscendResource = name
+			count = int(value)
+		}
 	}
-	return int(value), nil
+	return count, nil
 }
 
 // ResolvePodSetGPUCount returns the effective scalar GPU scheduling footprint
