@@ -144,6 +144,15 @@ chunks / choices.
 
 ---
 
+## Native Kimi K3 streaming usage
+
+In complete-only mode, count generated tokens and publish cumulative usage
+when each frame arrives, even while a native tool call delays its reasoning.
+Replaying the thought neither counts it again nor reopens the reasoning
+phase for a later stripped EOS. With thinking disabled the thought becomes
+visible text and contributes no estimated reasoning tokens. An explicit
+backend reasoning count still takes precedence.
+
 ## Per-parser truth table
 
 Walk this table when adding a new parser. **`?`** means unverified —
