@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 import numpy as np
 import pytest
 import torch
+from vllm.config import KVTransferConfig
 from vllm.logprobs import Logprob
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.v1.engine.exceptions import EngineDeadError
@@ -2166,6 +2167,158 @@ async def test_prefill_non_probe_keeps_protocol_handoff(
     }
 
 
+def _ascend_mooncake_config(connector, *, prefill, wrapped=False):
+    role = "kv_producer" if prefill else "kv_consumer"
+    if wrapped:
+        transfer = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role=role,
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": connector, "kv_role": role},
+                    {"kv_connector": "AscendStoreConnector", "kv_role": role},
+                ]
+            },
+        )
+    else:
+        transfer = KVTransferConfig(kv_connector=connector, kv_role=role)
+    return SimpleNamespace(
+        device_config=SimpleNamespace(device_type="npu"),
+        scheduler_config=SimpleNamespace(max_num_seqs=8),
+        kv_transfer_config=transfer,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_ascend_mooncake_v1_rejects_embeds_only(prefill_probe_handler, wrapped):
+    handler = prefill_probe_handler
+    handler.engine_client.vllm_config = _ascend_mooncake_config(
+        "MooncakeConnectorV1", prefill=True, wrapped=wrapped
+    )
+    handler._build_prompt_from_request.return_value = {
+        "prompt_embeds": torch.zeros(3, 8)
+    }
+    request = _make_raw_frontend_request()
+    request.update(token_ids=[], prompt_embeds="encoded")
+    with pytest.raises(InvalidArgument, match="MooncakeConnectorV1.*prompt_embeds"):
+        await anext(handler._generate_token_mode(request, MagicMock(), "req"))
+    handler.engine_client.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("probe", [False, True])
+async def test_ascend_mooncake_v1_allows_token_handoff_and_local_probe(
+    prefill_probe_handler, probe
+):
+    handler = prefill_probe_handler
+    handler.engine_client.vllm_config = _ascend_mooncake_config(
+        "MooncakeConnectorV1", prefill=True
+    )
+    request = _make_raw_frontend_request()
+    if probe:
+        request[HEALTH_CHECK_KEY] = True
+        handler._build_prompt_from_request.return_value = {
+            "prompt_embeds": torch.zeros(3, 8)
+        }
+    await anext(handler._generate_token_mode(request, MagicMock(), "req"))
+    sampling = handler.engine_client.generate.call_args.args[1]
+    kv = (sampling.extra_args or {}).get("kv_transfer_params")
+    if probe:
+        assert kv is None
+    else:
+        assert kv["do_remote_decode"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,native,router",
+    [
+        ("AGGREGATED", {}, None),
+        ("DECODE", {"do_remote_prefill": False, "do_remote_decode": False}, None),
+        ("DECODE", {"do_remote_prefill": True}, {}),
+    ],
+)
+async def test_ascend_mooncake_local_parallel_sampling(mode, native, router):
+    handler = _make_decode_handler(disaggregation_mode=mode)
+    handler.engine_client = MagicMock()
+    handler.engine_client.vllm_config = _ascend_mooncake_config(
+        "MooncakeConnectorV2", prefill=False
+    )
+    handler._resolve_lora_request = MagicMock(return_value=None)
+    handler._abort_monitor = MagicMock(return_value=nullcontext())
+    request = _make_raw_frontend_request()
+    request["extra_args"] = {
+        "vllm_tito": {
+            "sampling_params": {"n": 2, "temperature": 0.7, "max_tokens": 4},
+            "kv_transfer_params": native,
+        }
+    }
+    if router is not None:
+        request["prefill_result"] = {
+            "disaggregated_params": {"kv_transfer_params": router}
+        }
+    elif mode == "DECODE":
+        request["annotations"] = [mod.BYPASS_REMOTE_PREFILL_ANNOTATION]
+
+    async def generate(prompt, sampling_params, *args, **kwargs):
+        assert sampling_params.n == 2
+        assert sampling_params.extra_args["kv_transfer_params"] == (
+            router if router is not None else native
+        )
+        yield {"token_ids": [42]}
+
+    handler.generate_tokens = generate
+    assert await anext(handler._generate_token_mode(request, MagicMock(), "req")) == {
+        "token_ids": [42]
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prefill", [True, False])
+@pytest.mark.parametrize(
+    "connector,native",
+    [
+        ("MooncakeConnectorV1", False),
+        ("MooncakeConnectorV2", False),
+        ("MooncakePullConnector", False),
+        ("MooncakeConnectorV2", True),
+    ],
+)
+async def test_ascend_mooncake_rejects_parallel_sampling(
+    prefill_probe_handler, prefill, connector, native
+):
+    handler = prefill_probe_handler if prefill else _make_decode_handler()
+    handler.engine_client = MagicMock()
+    handler.engine_client.vllm_config = _ascend_mooncake_config(
+        connector,
+        prefill=prefill,
+        wrapped=connector == "MooncakeConnectorV2" and not native,
+    )
+    request = _make_raw_frontend_request()
+    sampling = {"n": 2, "temperature": 0.7, "max_tokens": 4}
+    handoff = {"do_remote_prefill": True, "remote_request_id": "p"}
+    if native:
+        tito = {"sampling_params": sampling}
+        if not prefill:
+            tito["kv_transfer_params"] = handoff
+        request["extra_args"] = {"vllm_tito": tito}
+        request["sampling_options"] = {"n": 1}
+    else:
+        request["sampling_options"] = {"n": 2, "temperature": 0.7}
+        if not prefill:
+            request["prefill_result"] = {
+                "disaggregated_params": {"kv_transfer_params": handoff}
+            }
+    with patch.object(
+        mod,
+        "_update_kv_transfer_params",
+        side_effect=AssertionError("unsafe KV handoff"),
+    ), pytest.raises(InvalidArgument, match="Mooncake.*n=1"):
+        await anext(handler._generate_token_mode(request, MagicMock(), "req"))
+    handler.engine_client.generate.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_prefill_probe_preserves_engine_error(prefill_probe_handler):
     handler = prefill_probe_handler
@@ -2245,11 +2398,6 @@ async def test_prefill_caps_client_min_tokens_before_building_sampling_params(
     handler.model_max_len = 128
     handler.config = SimpleNamespace(enable_rl=False)
     handler.engine_client = SimpleNamespace(vllm_config=None)
-    monkeypatch.setattr(
-        mod,
-        "make_kv_connector_protocol",
-        lambda _: SimpleNamespace(prefill_request_kv_transfer_params=dict),
-    )
     handler._resolve_lora_request = MagicMock(side_effect=RuntimeError("stop"))
     built = []
     build = mod.build_sampling_params

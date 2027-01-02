@@ -34,7 +34,10 @@ from dynamo.vllm.backend_args import (
 )
 from dynamo.vllm.benchmark_points import RANDOM_KDA_WORKER
 from dynamo.vllm.constants import DisaggregationMode
-from dynamo.vllm.kv_connector_protocols import MULTI_CONNECTOR_WRAPPERS
+from dynamo.vllm.kv_connector_protocols import (
+    MULTI_CONNECTOR_WRAPPERS,
+    validate_mooncake_pull_config,
+)
 
 from . import envs
 
@@ -287,6 +290,12 @@ def cross_validate_config(
     dynamo_config: Config, engine_config: AsyncEngineArgs
 ) -> None:
     """Validate dynamo and engine config together. This should not modify the configs."""
+
+    if dynamo_config.disaggregation_mode in (
+        DisaggregationMode.PREFILL,
+        DisaggregationMode.DECODE,
+    ):
+        validate_mooncake_pull_config(engine_config.kv_transfer_config)
 
     if hasattr(engine_config, "stream_interval") and engine_config.stream_interval != 1:
         logger.info(
