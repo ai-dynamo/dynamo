@@ -143,6 +143,7 @@ pub struct WorkerSelectionRequest<'a> {
     pub(crate) shared_cache_hits: Option<&'a SharedCacheHits>,
     pub(crate) has_tier_matches: bool,
     pub(crate) resident_blocks: Option<&'a dyn ResidentBlockSource>,
+    pub(crate) pool_snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
     pub(crate) preview: bool,
 }
 
@@ -154,6 +155,8 @@ impl<'a> WorkerSelectionRequest<'a> {
             shared_hits: self.shared_cache_hits,
             has_tier_matches: self.has_tier_matches,
             resident_blocks: self.resident_blocks,
+            pool_snapshot: self.pool_snapshot,
+            metric_rows: None,
         }
     }
 
@@ -227,6 +230,7 @@ impl<'a> crate::host::WorkerSelectionRequestHostExt<'a> for WorkerSelectionReque
             shared_cache_hits: None,
             has_tier_matches: false,
             resident_blocks: None,
+            pool_snapshot: None,
             preview: false,
         }
     }
@@ -282,6 +286,15 @@ impl<'a> crate::host::WorkerSelectionRequestHostExt<'a> for WorkerSelectionReque
         progress: Option<&'a dyn super::host::DecodeProgressSource>,
     ) -> Self {
         self.decode_progress = progress;
+        self
+    }
+
+    #[inline]
+    fn with_pool_snapshot(
+        mut self,
+        pool_snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
+    ) -> Self {
+        self.pool_snapshot = pool_snapshot;
         self
     }
 }

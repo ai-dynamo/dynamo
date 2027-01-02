@@ -26,3 +26,6 @@ pub use dynamo_worker_selection::experimental::resident_blocks;
 
 /// Live frontend-local decode progress, read by a worker-selection picker.
 pub use dynamo_worker_selection::experimental::decode_progress;
+
+/// Persistent pool-state snapshots and custom worker metrics backed by `DataLayer`.
+pub use dynamo_worker_selection::experimental::pool_state;

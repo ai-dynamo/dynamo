@@ -143,6 +143,26 @@ impl<'a> WorkerCandidate<'a> {
             .resident_blocks?
             .cache_owner_blocks(self.data.worker)
     }
+
+    /// Backs `experimental::pool_state::WorkerMetrics`: the sample only when this component
+    /// declared WORKER_METRICS and the host lent a snapshot that holds one for the rank.
+    pub(crate) fn worker_metric_sample(
+        self,
+        id: dynamo_router_data_layer::MetricId,
+    ) -> Option<dynamo_router_data_layer::MetricSample> {
+        if !self.inputs.contains(WorkerInputs::WORKER_METRICS) {
+            return None;
+        }
+        let pool = self.cache_snapshot.pool_snapshot?;
+        let column = pool.metric_column(id)?;
+        let index = match self.cache_snapshot.metric_rows {
+            // A batch resolved every row once; a rank the snapshot lacks is out of range.
+            Some(rows) => *rows.get(self.row as usize)? as usize,
+            // A filter sees one rank at a time, before the batch exists.
+            None => pool.worker_index(self.data.worker)?,
+        };
+        column.get(index)
+    }
 }
 
 /// Borrowed candidate batch restricted to one scorer's declared inputs.
@@ -242,6 +262,29 @@ pub struct CacheSnapshot<'a> {
     pub has_tier_matches: bool,
     /// Lent only when a component declared RESIDENT_BLOCKS and the host has counts.
     pub resident_blocks: Option<&'a dyn ResidentBlockSource>,
+    /// Lent only when a component declared WORKER_METRICS and the host has a DataLayer snapshot.
+    pub pool_snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
+    /// Each candidate row's position in `pool_snapshot`, resolved once for a batch so that a
+    /// metric read in the row loop is an index, not a search. A row whose rank the snapshot
+    /// lacks holds [`NO_SNAPSHOT_ROW`]. `None` for a view of one rank, which searches.
+    pub metric_rows: Option<&'a [u32]>,
+}
+
+/// In `CacheSnapshot::metric_rows`, a candidate whose rank the pool snapshot does not hold.
+/// It is out of range for every column, so a read through it is `None`.
+pub(crate) const NO_SNAPSHOT_ROW: u32 = u32::MAX;
+
+/// Fill `rows` with the position of each of `workers` in `pool`.
+pub(crate) fn resolve_metric_rows(
+    rows: &mut Vec<u32>,
+    workers: impl Iterator<Item = WorkerWithDpRank>,
+    pool: &dynamo_router_data_layer::PoolSnapshot,
+) {
+    rows.clear();
+    rows.extend(workers.map(|worker| {
+        pool.worker_index(worker)
+            .map_or(NO_SNAPSHOT_ROW, |index| index as u32)
+    }));
 }
 
 /// Rows and request-wide cache facts owned by a reader outside worker selection.
@@ -295,6 +338,8 @@ impl WorkerInputRows {
             shared_hits: self.shared_hits.as_ref(),
             has_tier_matches: self.has_tier_matches,
             resident_blocks: None,
+            pool_snapshot: None,
+            metric_rows: None,
         };
         let info = |row: usize| WorkerInfo::new(self.rows[row].worker, self.capacities[row]);
         read(WorkerCandidates::new(
@@ -440,6 +485,9 @@ pub struct WorkerInputView<'a> {
     // Set only on the KV path, for a picker that declared RESIDENT_BLOCKS.
     resident_blocks: Option<&'a dyn ResidentBlockSource>,
     decode_progress: Option<&'a dyn crate::host::DecodeProgressSource>,
+    pool_snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
+    // Each row's position in `pool_snapshot`; see `CacheSnapshot::metric_rows`.
+    metric_rows: Option<&'a [u32]>,
 }
 
 /// Where a picker's rows come from.
@@ -666,6 +714,8 @@ impl<'a> WorkerInputView<'a> {
             load,
             resident_blocks,
             decode_progress: None,
+            pool_snapshot: None,
+            metric_rows: None,
         }
     }
 
@@ -688,6 +738,8 @@ impl<'a> WorkerInputView<'a> {
             load: None,
             resident_blocks: None,
             decode_progress: None,
+            pool_snapshot: None,
+            metric_rows: None,
         }
     }
 
@@ -696,6 +748,16 @@ impl<'a> WorkerInputView<'a> {
         progress: Option<&'a dyn crate::host::DecodeProgressSource>,
     ) -> Self {
         self.decode_progress = progress;
+        self
+    }
+
+    pub(crate) fn with_pool_snapshot(
+        mut self,
+        snapshot: Option<&'a dynamo_router_data_layer::PoolSnapshot>,
+        metric_rows: Option<&'a [u32]>,
+    ) -> Self {
+        self.pool_snapshot = snapshot;
+        self.metric_rows = metric_rows;
         self
     }
 
@@ -851,5 +913,21 @@ impl<'a> WorkerInputView<'a> {
     pub(crate) fn cache_owner_block_count(self, row: usize) -> Option<u64> {
         let counts = self.resident_blocks?;
         counts.cache_owner_blocks(self.candidates().get(row)?.worker)
+    }
+
+    /// Backs `experimental::pool_state::WorkerMetricsByRow`; the snapshot is lent only to a
+    /// picker that declared WORKER_METRICS.
+    pub(crate) fn worker_metric_sample(
+        self,
+        row: usize,
+        id: dynamo_router_data_layer::MetricId,
+    ) -> Option<dynamo_router_data_layer::MetricSample> {
+        let pool = self.pool_snapshot?;
+        let column = pool.metric_column(id)?;
+        let index = match self.metric_rows {
+            Some(rows) => *rows.get(row)? as usize,
+            None => pool.worker_index(self.candidates().get(row)?.worker)?,
+        };
+        column.get(index)
     }
 }

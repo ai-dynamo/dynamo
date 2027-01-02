@@ -133,6 +133,12 @@ impl<
                     .resident_blocks
                     .get()
                     .map(ResidentBlockCountsHandle::load);
+                // Held for this selection, like the resident block counts: a guard, not an
+                // `Arc` clone, so an admission writes no reference count.
+                let pool_snapshot = self
+                    .pool_state
+                    .get()
+                    .map(dynamo_router_data_layer::PoolStateHandle::load);
                 self.selector
                     .select_worker_prepared(
                         WorkerSelectionInput::configured(
@@ -142,6 +148,7 @@ impl<
                             self.block_size,
                         )
                         .with_resident_blocks(resident_blocks.as_deref().map(|counts| &**counts))
+                        .with_pool_snapshot(pool_snapshot.as_deref().map(|snapshot| &**snapshot))
                         .with_decode_progress(Some(&self.slots))
                         .with_preview(matches!(request.mode, ScheduleMode::Preview { .. })),
                         prepared,
