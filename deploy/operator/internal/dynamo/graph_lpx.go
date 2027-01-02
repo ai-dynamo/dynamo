@@ -102,8 +102,10 @@ func RenderLPXWorkloadTemplates(
 }
 
 const (
-	LPXRestartAnnotation = "lpx.nvidia.com/restart-id"
-	LPXServingLabel      = "lpx.nvidia.com/serving"
+	// Older children have no revision marker. Only a new selection rolls their templates.
+	LPXRestartRevisionAnnotation = "lpx.nvidia.com/restart-revision"
+	LPXRestartAnnotation         = "lpx.nvidia.com/restart-id"
+	LPXServingLabel              = "lpx.nvidia.com/serving"
 )
 
 // LPXRestartToken advances only from the DGD's persisted restart selection.

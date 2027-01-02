@@ -189,7 +189,7 @@ func TestEndpointChangeRequiresConfirmation(t *testing.T) {
 	child, dgd, _ := newLPXTestDGD(t, lpx.PipelineSingle)
 	dgd.Spec.Components[0].LPX.BuildID = buildID
 	registry := newModelDownloadRegistry(t)
-	registry.err = map[string]error{buildID: errors.New("unavailable" + strings.Repeat("界", 1000))}
+	registry.err = map[string]error{buildID: fmt.Errorf("model express download failed for %q: unavailable%s", buildID, strings.Repeat("界", 1000))}
 	r := newLPXTestReconciler(t, registry, child, dgd)
 	child.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: []string{buildID}, LastCheckedAt: new(metav1.Now())}
 	child.Status.ObservedGeneration = child.Generation

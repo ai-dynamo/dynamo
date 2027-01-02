@@ -64,6 +64,18 @@ func TestLPXGraphDeploymentPredicate(t *testing.T) {
 		require.True(t, filter.Update(event.UpdateEvent{ObjectOld: deployment, ObjectNew: next}))
 		require.True(t, filter.Update(event.UpdateEvent{ObjectOld: next, ObjectNew: deployment}))
 	}
+	before := deployment.DeepCopy()
+	setReadyCondition(before, v1beta1.DGDStatePending, "waiting")
+	for _, state := range []v1beta1.DGDState{v1beta1.DGDStatePending, v1beta1.DGDStateFailed} {
+		after := before.DeepCopy()
+		setReadyCondition(after, state, "changed")
+		require.True(t, filter.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after}))
+		require.True(t, filter.Update(event.UpdateEvent{ObjectOld: after, ObjectNew: before}))
+		require.False(t, filter.Update(event.UpdateEvent{ObjectOld: after, ObjectNew: after.DeepCopy()}))
+	}
+	after := before.DeepCopy()
+	setScalingDeferredCondition(after, true)
+	require.True(t, filter.Update(event.UpdateEvent{ObjectOld: before, ObjectNew: after}))
 	t.Log("Wake when the controller owner identity changes without advancing generation")
 	ownerChanged := deployment.DeepCopy()
 	ownerChanged.OwnerReferences[0].UID = "replacement-source-uid"

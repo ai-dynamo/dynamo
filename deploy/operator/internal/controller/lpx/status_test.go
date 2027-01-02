@@ -350,6 +350,7 @@ func TestLPXDeadlineCoverageAtScale(t *testing.T) {
 		for _, ordinal := range []int64{0, 256, 2495} {
 			ref.ReplicaIndex = ordinal
 			request.Status.SchedulingStartedAt = new(metav1.NewTime(start.Add(-time.Duration(int64(group*2496)+ordinal) * time.Second)))
+			require.Equal(t, request.Status.SchedulingStartedAt.Unix(), child.Status.FailedSchedulingStarts[fmt.Sprintf("workload-0-group-%d/model-%d", group/2, group%2)][ordinal])
 			require.True(t, coveredCycle(child, request))
 		}
 	}

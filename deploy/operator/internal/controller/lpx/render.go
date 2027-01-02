@@ -111,11 +111,10 @@ func (r *graphReconciler) renderPodCliqueSet(
 		}
 
 		for _, clique := range rendered.Cliques {
-			delete(clique.Annotations, dynamo.LPXRestartAnnotation)
+			if revision := deployment.Annotations[dynamo.LPXRestartRevisionAnnotation]; revision != "" {
+				clique.Annotations[dynamo.LPXRestartRevisionAnnotation] = revision
+			}
 			if token := deployment.Annotations[dynamo.LPXRestartAnnotation]; token != "" {
-				if clique.Annotations[consts.RestartAnnotation] == token {
-					clique.Annotations[dynamo.LPXRestartAnnotation] = token
-				}
 				clique.Annotations[consts.RestartAnnotation] = token
 			}
 			// Only this controller sets the placement label, the placement gate and the

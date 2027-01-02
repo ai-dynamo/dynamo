@@ -3785,10 +3785,16 @@ func TestLPXPartialManifestReadiness(t *testing.T) {
 }
 
 func TestLPXTemplateChangeDuringDownload(t *testing.T) {
-	for _, change := range []string{"policy", "image", "restart", "priority", "authored restart", "equal restart"} {
+	for _, change := range []string{"policy", "image", "restart", "priority", "authored restart", "equal restart", "graph restart", "legacy restart"} {
 		t.Run(change, func(t *testing.T) {
 			ctx := t.Context()
 			child, dgd, registry := newLPXTestDGD(t, lpx.PipelineSingle)
+			if change == "graph restart" || change == "legacy restart" {
+				dgd.Spec.Annotations = map[string]string{consts.RestartAnnotation: "manual", dynamo.LPXRestartAnnotation: "authored"}
+				if change == "legacy restart" {
+					child.Annotations = map[string]string{dynamo.LPXRestartAnnotation: "manual"}
+				}
+			}
 			if change == "authored restart" || change == "equal restart" {
 				dgd.Spec.Components[0].Roles[0].PodTemplate.Annotations = map[string]string{consts.RestartAnnotation: "manual"}
 			}
@@ -3800,9 +3806,13 @@ func TestLPXTemplateChangeDuringDownload(t *testing.T) {
 			publishBoundLPXForTest(t, r, child, selected, pcs)
 			reconcileAndReload(t, r, child)
 			switch change {
+			case "graph restart", "legacy restart":
+				require.Equal(t, "authored", pcs.Spec.Template.Cliques[0].Annotations[dynamo.LPXRestartAnnotation])
+				require.Equal(t, "manual", pcs.Spec.Template.Cliques[0].Annotations[consts.RestartAnnotation])
+				require.NotContains(t, pcs.Spec.Template.Cliques[0].Annotations, dynamo.LPXRestartRevisionAnnotation)
 			case "equal restart":
 				require.Equal(t, "manual", pcs.Spec.Template.Cliques[0].Annotations[consts.RestartAnnotation])
-				child.Annotations = map[string]string{dynamo.LPXRestartAnnotation: "manual"}
+				child.Annotations = map[string]string{dynamo.LPXRestartAnnotation: "manual", dynamo.LPXRestartRevisionAnnotation: "manual"}
 				require.NoError(t, r.Update(ctx, child))
 			case "restart":
 				child.Annotations = map[string]string{dynamo.LPXRestartAnnotation: "2026-11-15T12:00:00Z"}
@@ -3819,7 +3829,7 @@ func TestLPXTemplateChangeDuringDownload(t *testing.T) {
 			r.modelRegistry = cold
 			reconcileAndReload(t, r, child)
 			status := child.Status.Components["lpx"]
-			if change == "policy" || change == "authored restart" {
+			if change == "policy" || change == "graph restart" || change == "legacy restart" || change == "authored restart" {
 				require.EqualValues(t, 1, status.UpdatedReplicas)
 			} else {
 				require.Zero(t, status.UpdatedReplicas)
@@ -3829,7 +3839,7 @@ func TestLPXTemplateChangeDuringDownload(t *testing.T) {
 			}
 			cold.ModelRegistry = registry
 			reconcileAndReload(t, r, child)
-			if change == "policy" || change == "authored restart" {
+			if change == "policy" || change == "graph restart" || change == "legacy restart" || change == "authored restart" {
 				require.True(t, meta.IsStatusConditionTrue(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition))
 				return
 			}
@@ -3840,6 +3850,15 @@ func TestLPXTemplateChangeDuringDownload(t *testing.T) {
 				require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(status.Conditions, v1alpha1.LPXReadyCondition).Reason)
 				r.modelRegistry = registry
 				reconcileAndReload(t, r, child)
+			}
+			if change == "equal restart" {
+				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
+				require.Equal(t, "manual", pcs.Spec.Template.Cliques[0].Annotations[dynamo.LPXRestartRevisionAnnotation])
+				rv := pcs.ResourceVersion
+				reconcileAndReload(t, r, child)
+				require.EqualValues(t, 1, child.Status.Components["lpx"].UpdatedReplicas)
+				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(pcs), pcs))
+				require.Equal(t, rv, pcs.ResourceVersion)
 			}
 		})
 	}
@@ -5398,6 +5417,7 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 					},
 					Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 						if req, ok := obj.(*lpxv1alpha1.LPUPipelineRequest); ok && req.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name == firstWorkload.ScalingGroup() {
+							require.Equal(t, "delete", tc.failWrite, "failed capacity reduction must prevent deletion")
 							return errors.New("delete conflict")
 						}
 						return cl.Delete(ctx, obj, opts...)
@@ -5417,7 +5437,14 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 			requests, err = r.getPipelineRequests(t.Context(), pcs)
 			require.NoError(t, err)
 			require.Len(t, requests, tc.wantRequests)
-
+			if tc.failWrite != "" {
+				for _, req := range requests {
+					ref := req.Spec.MaterializationTarget.PodCliqueScalingGroupRef
+					if ref.Name == secondWorkload.ScalingGroup() {
+						require.Zero(t, ref.ReplicaIndex)
+					}
+				}
+			}
 			if tc.coherent {
 				t.Log("Retain owned expiry evidence and resume scale-down after rollout completion")
 				require.Zero(t, scaleWrites)

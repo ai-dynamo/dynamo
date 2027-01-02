@@ -17,7 +17,6 @@ import (
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -124,7 +123,7 @@ func lpxGraphDeploymentPredicate() predicate.Predicate {
 			next := e.ObjectNew.(*v1alpha1.LPXGraphDeployment)
 			return !apiequality.Semantic.DeepEqual(old.OwnerReferences, next.OwnerReferences) ||
 				!apiequality.Semantic.DeepEqual(old.Status.Components, next.Status.Components) ||
-				!apiequality.Semantic.DeepEqual(meta.FindStatusCondition(old.Status.Conditions, v1alpha1.LPXReadyCondition), meta.FindStatusCondition(next.Status.Conditions, v1alpha1.LPXReadyCondition))
+				!apiequality.Semantic.DeepEqual(old.Status.Conditions, next.Status.Conditions)
 		}},
 	)
 }

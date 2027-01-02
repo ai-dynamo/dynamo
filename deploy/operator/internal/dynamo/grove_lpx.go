@@ -80,7 +80,9 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 	status.Replicas = pcsg.Status.Replicas
 	status.AvailableReplicas = new(pcsg.Status.AvailableReplicas)
 	groupObserved := ptr.Deref(pcsg.Status.ObservedGeneration, -1) == pcsg.Generation
-	status.ScheduledReplicas = new(pcsg.Status.ScheduledReplicas)
+	if groupObserved {
+		status.ScheduledReplicas = new(pcsg.Status.ScheduledReplicas)
+	}
 	replicas := pcsg.Spec.Replicas
 	groupCurrent := ptr.Deref(pcsg.Status.CurrentPodCliqueSetGenerationHash, "") == *hash
 	if err := lpx.ValidateReplicas(replicas); err != nil {

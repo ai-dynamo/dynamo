@@ -224,6 +224,7 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 	var applied bool
 	if pcs != nil {
 		if !pcs.DeletionTimestamp.IsZero() {
+			invalidateChangedReplicas(deployment, dgd, pcs)
 			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for PodCliqueSet garbage collection")
 			return ctrl.Result{}, nil
 		}
@@ -235,6 +236,7 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 		}
 
 		if len(pcsgs) != len(pcs.Spec.Template.PodCliqueScalingGroupConfigs) {
+			invalidateChangedReplicas(deployment, dgd, pcs)
 			setReadyCondition(deployment, v1beta1.DGDStatePending, "Waiting for all LPX scaling groups")
 			return ctrl.Result{}, nil
 		}
@@ -544,7 +546,12 @@ func (r *graphReconciler) reconcileWorkloads(
 	// Scale owned groups only when the rollout permits replica writes.
 	capacityChanged, err := r.scaleDownWorkloadCapacity(ctx, pcsgs, explicitReplicas, scalingBlocked)
 	if err != nil {
-		return ctrl.Result{}, errors.Join(err, r.retireExternalRequests(ctx, deployment, external, pcsgs, requests))
+		cleanupErr := r.retireExternalRequests(ctx, deployment, external, pcsgs, requests)
+		if len(expiredRequests) > 0 {
+			result, failureErr := r.reconcileSchedulingFailure(ctx, deployment, pcsgs, explicitReplicas, intent, requests, expiredRequests, scalingBlocked)
+			return result, errors.Join(err, cleanupErr, failureErr)
+		}
+		return ctrl.Result{}, errors.Join(err, cleanupErr)
 	}
 
 	// Retire released requests after scale-down, keeping all removed names pending.
@@ -582,7 +589,7 @@ func (r *graphReconciler) reconcileWorkloads(
 		return ctrl.Result{}, nil
 	}
 
-	if !waiting && !scalingBlocked && (scalingRequired || len(missingRequests) > 0) {
+	if !waiting && !scalingDeferred && (scalingRequired || len(missingRequests) > 0) {
 		// A deadline failure can reach the API before its cache event.
 		latest := &v1alpha1.LPXGraphDeployment{}
 		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(deployment), latest); err != nil {
@@ -645,8 +652,8 @@ func pipelineRequestDeadlineSeconds(dgd *v1beta1.DynamoGraphDeployment, workload
 }
 
 func validateGroupReplicas(groups map[string]*grovev1alpha1.PodCliqueScalingGroup) error {
-	for _, group := range groups {
-		if err := lpx.ValidateReplicas(group.Spec.Replicas); err != nil {
+	for _, name := range slices.Sorted(maps.Keys(groups)) {
+		if err := lpx.ValidateReplicas(groups[name].Spec.Replicas); err != nil {
 			return err
 		}
 	}
@@ -756,7 +763,8 @@ func (r *graphReconciler) scaleDownWorkloadCapacity(
 		return false, nil
 	}
 	var capacityChanged bool
-	for groupName, pcsg := range pcsgs {
+	for _, groupName := range slices.Sorted(maps.Keys(pcsgs)) {
+		pcsg := pcsgs[groupName]
 		if replicas := explicitReplicas[groupName]; replicas != nil {
 			changed, err := scaleDownPodCliqueScalingGroup(ctx, r, pcsg, *replicas)
 			if err != nil {
@@ -830,22 +838,7 @@ func (r *graphReconciler) reconcileRuntimeResources(ctx context.Context, deploym
 	return nil
 }
 
-func restartMatches(component *v1beta1.DynamoComponentDeploymentSharedSpec, template *grovev1alpha1.PodCliqueTemplateSpec, token string) bool {
-	role := component.ComponentRole(v1beta1.ComponentRoleLPXAgent)
-	if template.Annotations[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleCyborgWorker {
-		role = component.ComponentRole(v1beta1.ComponentRoleLPXConductor)
-	}
-	var authored string
-	if role != nil && role.PodTemplate != nil {
-		authored = role.PodTemplate.Annotations[consts.RestartAnnotation]
-	}
-	if token != "" && token == authored && template.Annotations[dynamo.LPXRestartAnnotation] != token {
-		return false
-	}
-	return template.Annotations[consts.RestartAnnotation] == cmp.Or(token, authored)
-}
-
-func observedMembers(dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet, group *grovev1alpha1.PodCliqueScalingGroup, hash, token string) (string, []string, bool) {
+func observedMembers(dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet, group *grovev1alpha1.PodCliqueScalingGroup, hash string, annotations map[string]string) (string, []string, bool) {
 	var owner string
 	var members []string
 	current := pcs.Spec.Template.PriorityClassName == dgd.Spec.PriorityClassName
@@ -863,7 +856,7 @@ func observedMembers(dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodC
 		if template.Labels[dynamo.LPXServingLabel] == consts.KubeLabelValueTrue {
 			owner = name
 		}
-		if template.Labels[consts.KubeLabelDynamoWorkerHash] != hash || !restartMatches(dgd.GetComponentByName(name), template, token) {
+		if template.Labels[consts.KubeLabelDynamoWorkerHash] != hash || annotations[dynamo.LPXRestartAnnotation] != "" && template.Annotations[consts.RestartAnnotation] != annotations[dynamo.LPXRestartAnnotation] || annotations[dynamo.LPXRestartRevisionAnnotation] != "" && template.Annotations[dynamo.LPXRestartRevisionAnnotation] != annotations[dynamo.LPXRestartRevisionAnnotation] {
 			current = false
 		}
 	}
@@ -907,7 +900,7 @@ func (r *graphReconciler) reconcileReadiness(
 	groups := lpx.ComponentGroups(dgd)
 	for _, key := range slices.Sorted(maps.Keys(pcsgs)) {
 		pcsg := pcsgs[key]
-		name, members, current := observedMembers(dgd, pcs, pcsg, hash, deployment.Annotations[dynamo.LPXRestartAnnotation])
+		name, members, current := observedMembers(dgd, pcs, pcsg, hash, deployment.Annotations)
 		if name == "" {
 			continue
 		}
@@ -1040,4 +1033,23 @@ func placementWidthPending(pcs *grovev1alpha1.PodCliqueSet, w *lpx.Workload) boo
 		}
 	}
 	return false
+}
+
+func invalidateChangedReplicas(deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, pcs *grovev1alpha1.PodCliqueSet) {
+	hash, _ := dynamo.ComputeDGDWorkersSpecHash(dgd)
+	for name, members := range lpx.ComponentGroups(dgd) {
+		for _, member := range members {
+			status := deployment.Status.Components[member]
+			count := 0
+			for _, template := range pcs.Spec.Template.Cliques {
+				if template.Labels[consts.KubeLabelDynamoComponent] == member && template.Labels[consts.KubeLabelDynamoWorkerHash] == hash {
+					count++
+				}
+			}
+			if count == 0 || member != name && int32(count) != ptr.Deref(dgd.GetComponentByName(member).Replicas, 1) {
+				status.UpdatedReplicas = 0
+				deployment.Status.Components[member] = status
+			}
+		}
+	}
 }

@@ -55,6 +55,9 @@ func (r *dgdLPXHandoff) Reconcile(ctx context.Context, source *v1beta1.DynamoGra
 		}
 	}
 	child.Spec.InputRevision = revision
+	if restart != "" && restart != child.Annotations[dynamo.LPXRestartAnnotation] {
+		metav1.SetMetaDataAnnotation(&child.ObjectMeta, dynamo.LPXRestartRevisionAnnotation, restart)
+	}
 	metav1.SetMetaDataAnnotation(&child.ObjectMeta, dynamo.LPXRestartAnnotation, restart)
 	if exists {
 		err = r.client.Update(ctx, child)

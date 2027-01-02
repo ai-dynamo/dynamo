@@ -67,6 +67,9 @@ SPDX-License-Identifier: Apache-2.0
   read the Secret directly before comparing templates. This also handles
   delayed cache delivery when no download retries remain. Do not create the
   Secret during this check or repeat the read before a write.
+- Before expansion or publication, check the live child UID, generation,
+  deletion state and scheduling failure. This read protects against a cache
+  entry that predates the failure. It is independent of the Secret fallback.
 - Cyborg GPU resolution is a validation-only exception to dependency watches.
   Do not add ResourceClaim, ResourceClaimTemplate, or DeviceClass watches for it:
   the resolved count does not affect the rendered workload. Lookup failures use
@@ -92,8 +95,9 @@ SPDX-License-Identifier: Apache-2.0
   "stop this pass" signal.
 - Reserve `RequeueAfter` for scheduling deadlines, bounded error retries while
   a deadline is active, and external download checks. The other deliberate use
-  is the follow-up after recording `SchedulingFailed`, because status-only
-  LPXGD updates are filtered. Ordinary errors use controller-runtime backoff.
+  is the follow-up after recording `SchedulingFailed`, to start cleanup
+  promptly. Child condition and component changes also wake reconciliation
+  so that late observations cannot hide a correction. Ordinary errors use controller-runtime backoff.
 - Synchronize the desired PCS before any replica write, including scale-down and
   deadline cleanup. After a PCS write, wait for its watched cache observation. Use
   the shared scaling predicate to defer Coherent replica writes until Grove's

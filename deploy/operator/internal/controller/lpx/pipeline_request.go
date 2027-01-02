@@ -384,7 +384,8 @@ func pipelineRequestsPendingDeletion(
 	desiredRequests map[string]*lpxv1alpha1.LPUPipelineRequest,
 ) []*lpxv1alpha1.LPUPipelineRequest {
 	var pending []*lpxv1alpha1.LPUPipelineRequest
-	for _, request := range requests {
+	for _, name := range slices.Sorted(maps.Keys(requests)) {
+		request := requests[name]
 		if _, desired := desiredRequests[request.Name]; !desired || !request.DeletionTimestamp.IsZero() {
 			pending = append(pending, request)
 		}
@@ -400,7 +401,8 @@ func (r *graphReconciler) retireExternalRequests(
 	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
 ) error {
 	var released []*lpxv1alpha1.LPUPipelineRequest
-	for _, request := range requests {
+	for _, name := range slices.Sorted(maps.Keys(requests)) {
+		request := requests[name]
 		if !request.DeletionTimestamp.IsZero() {
 			markRetiringRequests(deployment)
 			continue
@@ -430,7 +432,8 @@ func pipelineRequestCommitted(request *lpxv1alpha1.LPUPipelineRequest) bool {
 // derived desired requests. Both maps may be nil before initial PCS creation.
 func (r *graphReconciler) removeReleasedAgentPods(ctx context.Context, pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup, requests map[string]*lpxv1alpha1.LPUPipelineRequest) error {
 	var cleanupErr error
-	for _, request := range requests {
+	for _, name := range slices.Sorted(maps.Keys(requests)) {
+		request := requests[name]
 		status := request.Status
 		if !request.DeletionTimestamp.IsZero() || status == nil || status.Phase != lpxv1alpha1.RequestPhaseReleasing || status.Committed == nil {
 			continue
