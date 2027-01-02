@@ -1845,6 +1845,35 @@ def test_clear_cancels_uncommitted_turn_and_allows_next_utterance():
     assert len(completed) == 1
 
 
+def test_transcription_bare_engine_error_fails_the_turn():
+    class ErrorEngine:
+        async def generate(self, *, prompt, sampling_params, request_id):
+            async for _ in prompt:
+                pass
+            yield SimpleNamespace(
+                prompt_token_ids=[1, 2, 3],
+                outputs=[
+                    SimpleNamespace(text="hel", token_ids=[10], finish_reason="error")
+                ],
+            )
+
+    pcm = base64.b64encode(np.ones(480, dtype=np.int16).tobytes()).decode()
+    result = asyncio.run(
+        _drive(
+            _handler(ErrorEngine()),
+            [
+                {"type": "session.update", "session": _session()},
+                {"type": "input_audio_buffer.append", "audio": pcm},
+                {"type": "input_audio_buffer.commit"},
+            ],
+        )
+    )
+
+    types = [event["type"] for event in result]
+    assert "conversation.item.input_audio_transcription.failed" in types
+    assert "conversation.item.input_audio_transcription.completed" not in types
+
+
 def test_next_turn_is_pumped_while_previous_turn_uses_engine_slot():
     class _BlockingFirstEngine:
         def __init__(self, release: asyncio.Event) -> None:
@@ -2229,6 +2258,40 @@ def test_qwen_transcription_failure_logs_request_id(monkeypatch, caplog):
 
     assert events[-1]["type"] == "conversation.item.input_audio_transcription.failed"
     assert any("ctx-test" in message for message in caplog.messages)
+
+
+def test_qwen_transcription_bare_engine_error_fails_the_turn(monkeypatch):
+    _realtime_serving(monkeypatch, _qwen_realtime_cls())
+    engine = _QwenEngine()
+
+    async def bare_error(*, prompt, sampling_params, request_id):
+        del sampling_params, request_id
+        yield SimpleNamespace(
+            prompt_token_ids=prompt["prompt_token_ids"],
+            outputs=[
+                SimpleNamespace(token_ids=[1], finish_reason="error", stop_reason=None)
+            ],
+        )
+
+    engine.generate = bare_error
+    handler = RealtimeTranscriptionHandler.from_engine(
+        engine_client=engine, model_name=MODEL, model_path=MODEL
+    )
+
+    async def request_stream():
+        yield {"type": "session.update", "session": _session()}
+        for event in _seconds_of_pcm(6):
+            yield event
+        yield {"type": "input_audio_buffer.commit"}
+
+    async def drive():
+        return [event async for event in handler.generate(request_stream(), _Context())]
+
+    events = asyncio.run(asyncio.wait_for(drive(), timeout=5))
+
+    types = [event["type"] for event in events]
+    assert types[-1] == "conversation.item.input_audio_transcription.failed"
+    assert "conversation.item.input_audio_transcription.completed" not in types
 
 
 @pytest.mark.parametrize("operation", ["create_chat_completion", "render_chat_request"])

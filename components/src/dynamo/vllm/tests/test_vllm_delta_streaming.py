@@ -4,8 +4,14 @@
 from types import SimpleNamespace
 
 import pytest
-from vllm.sampling_params import RequestOutputKind, SamplingParams
+from vllm.sampling_params import (
+    RequestOutputKind,
+    SamplingParams,
+    StructuredOutputsParams,
+)
 
+from dynamo.llm.exceptions import HttpError
+from dynamo.vllm.errors import ENGINE_ERROR_FINISH_MESSAGE
 from dynamo.vllm.handlers import BaseWorkerHandler, build_sampling_params
 
 pytestmark = [
@@ -84,13 +90,13 @@ def _handler_with_responses(responses):
     return handler
 
 
-async def _collect_handler_chunks(responses):
+async def _collect_handler_chunks(responses, sampling_params=None):
     handler = _handler_with_responses(responses)
     chunks = []
     async for chunk in BaseWorkerHandler.generate_tokens(
         handler,
         prompt=None,
-        sampling_params=SamplingParams(),
+        sampling_params=sampling_params or SamplingParams(),
         request_id="req-1",
     ):
         chunks.append(chunk)
@@ -117,6 +123,33 @@ async def test_generate_tokens_reports_repetition_finish_as_stop():
 
     assert chunks[-1]["finish_reason"] == "stop"
     assert chunks[-1]["token_ids"] == [7, 7, 7, 7]
+
+
+@pytest.mark.asyncio
+@pytest.mark.core
+@pytest.mark.parametrize("structured_output", [False, True])
+async def test_generate_tokens_raises_public_error_for_bare_error_finish(
+    structured_output, caplog
+):
+    sampling_params = SamplingParams(
+        structured_outputs=(
+            StructuredOutputsParams(json={"type": "object"})
+            if structured_output
+            else None
+        )
+    )
+    responses = [_request_output([_output([], finish_reason="error")])]
+
+    with pytest.raises(HttpError) as exc_info:
+        await _collect_handler_chunks(responses, sampling_params)
+
+    assert exc_info.value.code == 500
+    assert exc_info.value.message == ENGINE_ERROR_FINISH_MESSAGE
+    assert "req-1" in caplog.text
+    assert "finish_reason=error" in caplog.text
+    assert "vLLM engine log" in caplog.text
+    assert "grammar" not in caplog.text
+    assert "grammar" not in exc_info.value.message
 
 
 def test_build_sampling_params_forces_delta_token_mode():

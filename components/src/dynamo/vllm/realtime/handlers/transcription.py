@@ -233,6 +233,12 @@ class RealtimeTranscriptionHandler:
                 if not outputs:
                     continue
                 candidate = outputs[0]
+                if getattr(candidate, "finish_reason", None) == "error":
+                    # vLLM gives no reason; its engine log has the cause.
+                    raise RuntimeError(
+                        f"vLLM ended request {turn.request_id} with "
+                        "finish_reason=error"
+                    )
                 delta = getattr(candidate, "text", "") or ""
                 token_ids = list(getattr(candidate, "token_ids", None) or [])
                 if not input_tokens:
