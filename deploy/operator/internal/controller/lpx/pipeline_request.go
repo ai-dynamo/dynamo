@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -83,6 +84,22 @@ func appliedPipelineRequests(pcs *grovev1alpha1.PodCliqueSet, groups map[string]
 type workloadRequests struct {
 	retained map[string]*lpxv1alpha1.LPUPipelineRequest
 	missing  []*lpxv1alpha1.LPUPipelineRequest
+}
+
+// A changed model can still have an owned sibling at the same ordinal.
+// It participates in cleanup but cannot supply a deadline or a receipt.
+func (w workloadRequests) observed(requests map[string]*lpxv1alpha1.LPUPipelineRequest) []*lpxv1alpha1.LPUPipelineRequest {
+	observed := slices.Collect(maps.Values(w.retained))
+	for _, desired := range w.missing {
+		current := requests[desired.Name]
+		if current == nil || !current.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if ref := current.Spec.MaterializationTarget.PodCliqueScalingGroupRef; ref != nil && *ref == *desired.Spec.MaterializationTarget.PodCliqueScalingGroupRef {
+			observed = append(observed, current)
+		}
+	}
+	return observed
 }
 
 func requestsByGroup(deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment, pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup, requests map[string]*lpxv1alpha1.LPUPipelineRequest, workloads []*lpx.Workload) map[string]workloadRequests {

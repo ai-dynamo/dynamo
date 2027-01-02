@@ -853,6 +853,53 @@ func TestLPXSharedWorkloadComponentDeadlines(t *testing.T) {
 	}
 }
 
+func TestLPXExpiredTargetRetiresReplacedDrafts(t *testing.T) {
+	ctx := t.Context()
+	child, dgd, registry := newLPXSpecDecodeTestDGD(t)
+	dgd.GetComponentByName("lpx").LPX.Scheduling = &v1beta1.SchedulingSpec{AttemptDeadlineSeconds: new(int64(30))}
+	r, selected := newPreparedLPXTestReconciler(t, registry, ctx, child, dgd)
+	objects := lpxMaterializedObjects(t, r, child, dgd, selected)
+	pcs := findLPXTestPodCliqueSet(t, objects)
+	createLPXTestObjects(t, ctx, r.Client, objects...)
+	publishSelectedLPXForTest(t, ctx, r, child, selected)
+	target := getTestPipelineRequest(t, ctx, r, child.Namespace, selected.requests[2].Name)
+	target.Status = newTestPipelineRequest(child, pcs, target.Name, time.Now().Add(-time.Minute), lpxv1alpha1.RequestPhasePending).Status
+	require.NoError(t, r.Update(ctx, target))
+	dgd.GetComponentByName("draft").LPX.BuildID = "target-build"
+	updateTestDGD(t, r, child, dgd)
+	reconcileAndReload(t, r, child)
+	reconcileAndReload(t, r, child)
+	require.True(t, isSchedulingFailedConditionCurrent(child))
+	failure := meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition).DeepCopy()
+	t.Log("A temporary replacement cannot acknowledge the original target cycle before Grove rolls")
+	for _, build := range []string{"draft-build", "target-build"} {
+		dgd.GetComponentByName("lpx").LPX.BuildID = build
+		updateTestDGD(t, r, child, dgd)
+		reconcileAndReload(t, r, child)
+		if build == "draft-build" {
+			reconcileAndReload(t, r, child)
+		}
+		require.Equal(t, failure, meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition))
+	}
+	base := r.Client.(client.WithWatch)
+	conflict := errors.New("target delete conflict")
+	r.Client = interceptor.NewClient(base, interceptor.Funcs{Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+		if obj.GetName() == target.Name {
+			return conflict
+		}
+		return cl.Delete(ctx, obj, opts...)
+	}})
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
+	require.ErrorIs(t, err, conflict)
+	requests, err := r.getPipelineRequests(ctx, pcs)
+	require.NoError(t, err)
+	require.Len(t, requests, 1)
+	require.Contains(t, requests, target.Name)
+	r.Client = base
+	reconcileAndReload(t, r, child)
+	requirePipelineRequestNotFound(t, ctx, r, child.Namespace, target.Name)
+}
+
 func TestPipelineRequestDeadlineContinuesDuringRequestDeletion(t *testing.T) {
 	t.Log("Publish two pending replicas and expire the tail first")
 	ctx := t.Context()
@@ -4776,6 +4823,12 @@ func TestLPXCoherentUpdateDefersScaleAndRequestRetirement(t *testing.T) {
 	survivor.Status = newTestPipelineRequest(child, pcs, survivor.Name, time.Now(), lpxv1alpha1.RequestPhaseBound).Status
 	require.NoError(t, r.Update(ctx, survivor))
 	t.Log("Request scale-in and keep the annotation change pending until rollout completion")
+	dgd.Spec.Components[0].Replicas = new(int32(1))
+	updateTestDGD(t, r, child, dgd)
+	reconcileAndReload(t, r, child)
+	require.Nil(t, meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition))
+	dgd.Spec.Components[0].Replicas = new(int32(2))
+	updateTestDGD(t, r, child, dgd)
 	reconcileAndReload(t, r, child)
 	failure := meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition).DeepCopy()
 	require.NotNil(t, failure, "%v", child.Status.Conditions)

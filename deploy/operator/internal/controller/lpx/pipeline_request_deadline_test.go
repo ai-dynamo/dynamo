@@ -275,6 +275,8 @@ func TestExpiredPipelineRequestSuffix(t *testing.T) {
 		{name: "siblings before expired model", replicas: 1, ordinals: []int64{0, 0}, expired: []int{0}, wantRemoved: []string{"request-1", "request-0"}},
 		{name: "independently ordered expired models", replicas: 2, ordinals: []int64{0, 0, 1, 1}, expired: []int{2, 0}, wantRemoved: []string{"request-1", "request-3", "request-0", "request-2"}},
 		{name: "scale already lowered", replicas: 0, ordinals: []int64{0, 0}, expired: []int{0}, wantRemoved: []string{"request-1", "request-0"}},
+		{name: "retry after partial deletion above live capacity", replicas: 1, ordinals: []int64{0, 1, 3, 3}, expired: []int{1, 3}, wantReplicas: 1, wantRemoved: []string{"request-2", "request-1", "request-3"}},
+		{name: "unobserved live ordinal blocks cleanup", replicas: 4, ordinals: []int64{0, 1, 3}, expired: []int{1, 2}, wantReplicas: 4},
 		{name: "restored higher requests block cleanup", replicas: 2, ordinals: []int64{0, 1, 2, 3}, expired: []int{1}, wantReplicas: 2},
 		{name: "hole still blocks cleanup beyond live count", replicas: 2, ordinals: []int64{0, 1, 2}, expired: []int{0, 2}, wantReplicas: 2},
 	} {

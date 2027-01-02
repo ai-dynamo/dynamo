@@ -124,6 +124,7 @@ func (r *graphReconciler) reconcileSchedulingFailure(
 	pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup,
 	explicitReplicas map[string]*int32,
 	intent map[string]workloadRequests,
+	requests map[string]*lpxv1alpha1.LPUPipelineRequest,
 	expired []*lpxv1alpha1.LPUPipelineRequest,
 	scalingBlocked bool,
 ) (ctrl.Result, error) {
@@ -146,7 +147,7 @@ func (r *graphReconciler) reconcileSchedulingFailure(
 		if scalingBlocked && explicitReplicas[name] != nil {
 			continue
 		}
-		if err := r.reconcileExpiredPipelineRequests(ctx, pcsgs[name], slices.Collect(maps.Values(intent[name].retained)), expiredByGroup[name], explicitReplicas[name] != nil); err != nil {
+		if err := r.reconcileExpiredPipelineRequests(ctx, pcsgs[name], intent[name].observed(requests), expiredByGroup[name], explicitReplicas[name] != nil); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
@@ -180,14 +181,9 @@ func (r *graphReconciler) reconcileExpiredPipelineRequests(
 	return r.deletePipelineRequests(ctx, removed)
 }
 
-// expiredPipelineRequestSuffix returns complete workload replicas only when every
-// expired replica belongs to one contiguous trailing suffix. It orders the
-// expired requests last so transient sibling cleanup leaves durable expiry
-// evidence for the next reconciliation. An interior failure blocks all
-// scale-down so a healthy higher ordinal is never removed.
-// For four replicas, expiry at {2,3} removes that suffix; {0,3} removes nothing.
-// All requests must already be validated and target the same scaling group;
-// expired is a subset of requests.
+// Cleanup requires every live or still-published ordinal from the first
+// expiry onward to have expired. A prior pass may already have removed some
+// requests above live capacity. Delete siblings first to preserve evidence.
 func expiredPipelineRequestSuffix(
 	requests []*lpxv1alpha1.LPUPipelineRequest,
 	expired []*lpxv1alpha1.LPUPipelineRequest,
@@ -196,47 +192,33 @@ func expiredPipelineRequestSuffix(
 	if len(expired) == 0 {
 		return replicas, nil
 	}
-	failedReplicas := make(map[int64]struct{}, len(expired))
+	failedReplicas := make(map[int64]bool, len(expired))
+	expiredNames := make(map[string]bool, len(expired))
+	first := expired[0].Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex
 	for _, request := range expired {
-		replica := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex
-		failedReplicas[replica] = struct{}{}
+		ordinal := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex
+		first = min(first, ordinal)
+		failedReplicas[ordinal] = true
+		expiredNames[request.Name] = true
 	}
-
-	// Find the maximal expired suffix, not a cutoff at the minimum expired ordinal.
-	targetReplicas := int64(replicas)
-	// A previous scale write can leave restored requests above live capacity.
-	for _, request := range requests {
-		targetReplicas = max(targetReplicas, request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex+1)
-	}
-	for targetReplicas > 0 {
-		if _, failed := failedReplicas[targetReplicas-1]; !failed {
-			break
-		}
-		targetReplicas--
-	}
-
-	// Any hole blocks all cleanup, even a separate expired trailing suffix.
-	for replica := range failedReplicas {
-		if replica < targetReplicas {
+	for ordinal := first; ordinal < int64(replicas); ordinal++ {
+		if !failedReplicas[ordinal] {
 			return replicas, nil
 		}
-	}
-
-	expiredNames := make(map[string]struct{}, len(expired))
-	for _, request := range expired {
-		expiredNames[request.Name] = struct{}{}
 	}
 	siblings := make([]*lpxv1alpha1.LPUPipelineRequest, 0, len(requests))
 	for _, request := range requests {
 		replica := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex
 
-		// Include LPRs beyond the live count to finish cleanup after an earlier scale write.
-		if replica < targetReplicas {
+		if replica < first {
 			continue
 		}
-		if _, expired := expiredNames[request.Name]; !expired {
+		if !failedReplicas[replica] {
+			return replicas, nil
+		}
+		if !expiredNames[request.Name] {
 			siblings = append(siblings, request)
 		}
 	}
-	return min(replicas, int32(targetReplicas)), append(siblings, expired...)
+	return min(replicas, int32(first)), append(siblings, expired...)
 }

@@ -456,7 +456,7 @@ func (r *graphReconciler) reconcileWorkloads(
 			secondsByModel := pipelineRequestDeadlineSeconds(dgd, workload)
 			expired, next := pipelineRequestDeadlines(selected.retained, secondsByModel, deadlineAt)
 			if explicit != nil && len(expired) > 0 {
-				_, removed := expiredPipelineRequestSuffix(slices.Collect(maps.Values(selected.retained)), expired, pcsg.Spec.Replicas)
+				_, removed := expiredPipelineRequestSuffix(selected.observed(requests), expired, pcsg.Spec.Replicas)
 				scalingRequired = scalingRequired || len(removed) > 0
 			}
 			expiredRequests = append(expiredRequests, expired...)
@@ -542,7 +542,7 @@ func (r *graphReconciler) reconcileWorkloads(
 
 	// Failure blocks publication while each workload independently cleans up expired suffixes.
 	if len(expiredRequests) > 0 {
-		return r.reconcileSchedulingFailure(ctx, deployment, pcsgs, explicitReplicas, intent, expiredRequests, scalingBlocked)
+		return r.reconcileSchedulingFailure(ctx, deployment, pcsgs, explicitReplicas, intent, requests, expiredRequests, scalingBlocked)
 	}
 
 	if err := validateExternalWorkers(dgd, pcsgs, pclqs, workloads); err != nil {
@@ -554,7 +554,7 @@ func (r *graphReconciler) reconcileWorkloads(
 		return ctrl.Result{}, nil
 	}
 
-	if !waiting && len(removed) == 0 {
+	if !waiting && len(removed) == 0 && !slices.ContainsFunc(missingRequests, func(request *lpxv1alpha1.LPUPipelineRequest) bool { return requests[request.Name] != nil }) {
 		acknowledgeSchedulingRetry(deployment)
 	}
 	if len(removed) > 0 {
