@@ -309,10 +309,12 @@ func TestPendingCheckpointHoldsReplacement(t *testing.T) {
 	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
 	require.NotEmpty(t, child.Status.Components[dgd.Spec.Components[0].ComponentName].ComponentNames)
 	dgd.Spec.Components[0].LPX.BuildID = filepath.Join(root, "second")
+	dgd.Spec.Components[0].LPX.Experimental = &v1beta1.LPXExperimentalSpec{LocalPartitions: &v1beta1.LPXLocalPartitions{Mode: v1beta1.LPXLocalPartitionsModeAll}}
 	updateTestDGD(t, r, child, dgd)
 
 	t.Log("Hold the existing PodCliqueSet until the replacement checkpoint is confirmed")
 	result := reconcileAndReload(t, r, child)
+	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Components["lpx"].Conditions, v1alpha1.LPXReadyCondition).Reason)
 	require.Equal(t, new(int32(2)), child.Status.Components["lpx"].AvailableReplicas)
 	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
 	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)

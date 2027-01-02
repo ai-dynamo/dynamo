@@ -6,6 +6,8 @@
 package lpx
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -709,4 +711,12 @@ func TestResolveUnitsFormatPerWorkload(t *testing.T) {
 	require.Equal(t, before, dgd)
 	require.NoError(t, err)
 	require.Len(t, got.ModelProjections(), 2)
+}
+
+func ResolveWorkloads(ctx context.Context, reader client.Reader, dgd *v1beta1.DynamoGraphDeployment, pcsName string, registry ModelRegistry) ([]*Workload, error) {
+	workloads, failures := ResolveWorkloadGroups(ctx, reader, dgd, pcsName, registry)
+	if len(failures) > 0 {
+		return nil, errors.Join(failures...)
+	}
+	return workloads, nil
 }

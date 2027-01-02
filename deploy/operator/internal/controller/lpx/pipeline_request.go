@@ -82,8 +82,22 @@ func appliedPipelineRequests(pcs *grovev1alpha1.PodCliqueSet, groups map[string]
 }
 
 type workloadRequests struct {
+	workload *lpx.Workload
 	retained map[string]*lpxv1alpha1.LPUPipelineRequest
 	missing  []*lpxv1alpha1.LPUPipelineRequest
+}
+
+func (w workloadRequests) matches(pcs *grovev1alpha1.PodCliqueSet, group *grovev1alpha1.PodCliqueScalingGroup) bool {
+	digest := w.workload.Digest().String()
+	if group.Annotations[lpx.WorkloadDigestAnnotation] != digest {
+		return false
+	}
+	for _, config := range pcs.Spec.Template.PodCliqueScalingGroupConfigs {
+		if grovecommon.GeneratePodCliqueScalingGroupName(grovecommon.ResourceNameReplica{Name: pcs.Name, Replica: 0}, config.Name) == group.Name {
+			return config.Annotations[lpx.WorkloadDigestAnnotation] == digest
+		}
+	}
+	return false
 }
 
 // A changed model can still have an owned sibling at the same ordinal.
@@ -115,7 +129,7 @@ func requestsByGroup(deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.Dynam
 			continue
 		}
 		retained, missing := resolvePipelineRequests(deployment, requests, workload, replicas)
-		intent[group.Name] = workloadRequests{retained: retained, missing: missing}
+		intent[group.Name] = workloadRequests{workload: workload, retained: retained, missing: missing}
 	}
 	return intent
 }

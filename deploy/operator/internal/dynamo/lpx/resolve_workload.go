@@ -48,17 +48,6 @@ type BuildSnapshotError struct {
 func (e *BuildSnapshotError) Error() string { return e.Err.Error() }
 func (e *BuildSnapshotError) Unwrap() error { return e.Err }
 
-// ResolveWorkloads resolves and names each LPX workload in serving-component order.
-// reader, dgd and registry must be non-nil, and dgd must have passed admission.
-// Inputs are not mutated.
-func ResolveWorkloads(ctx context.Context, reader client.Reader, dgd *dynamov1beta1.DynamoGraphDeployment, pcsName string, registry ModelRegistry) ([]*Workload, error) {
-	workloads, failures := ResolveWorkloadGroups(ctx, reader, dgd, pcsName, registry)
-	if len(failures) > 0 {
-		return nil, errors.Join(failures...)
-	}
-	return workloads, nil
-}
-
 // ResolveWorkloadGroups returns independent observations even if another group
 // fails. Only a complete result can be used to render the PodCliqueSet.
 func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynamov1beta1.DynamoGraphDeployment, pcsName string, registry ModelRegistry) ([]*Workload, []error) {
@@ -83,9 +72,9 @@ func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynam
 	groups := ComponentGroups(dgd)
 	workloads := make([]*Workload, 0, len(groups))
 	for _, name := range slices.Sorted(maps.Keys(groups)) {
-		workload, err := resolveWorkload(ctx, reader, dgd, groups[name], registry, pcsName, len(groups) > 1)
-		if err != nil {
-			failures = append(failures, err)
+		workload, errs := resolveWorkload(ctx, reader, dgd, groups[name], registry, pcsName, len(groups) > 1)
+		failures = append(failures, errs...)
+		if workload == nil {
 			continue
 		}
 
@@ -114,7 +103,7 @@ func resolveWorkload(
 	registry ModelRegistry,
 	pcsName string,
 	shared bool,
-) (*Workload, error) {
+) (*Workload, []error) {
 	// Resolve only this group's native components from the unchanged graph.
 	components := make([]*dynamov1beta1.DynamoComponentDeploymentSharedSpec, 0, len(componentNames))
 	for _, name := range componentNames {
@@ -128,6 +117,7 @@ func resolveWorkload(
 
 	// Acquire each build and expand its models in canonical runtime order.
 	var (
+		failures []error
 		snapshot *Build
 		pipeline Pipeline
 
@@ -144,16 +134,17 @@ func resolveWorkload(
 			if acquireErr != nil {
 				// Keep compiler validation failures distinct from retryable acquisition failures.
 				if errors.Is(acquireErr, errInvalidBuildManifest) {
-					return nil, fmt.Errorf("invalid LPX build for model %q build %q: %w", configuredModel, model.BuildID, acquireErr)
+					return nil, append(failures, fmt.Errorf("invalid LPX build for model %q build %q: %w", configuredModel, model.BuildID, acquireErr))
 				}
 
-				return nil, &BuildSnapshotError{Component: configuredModel, Err: fmt.Errorf(
+				failures = append(failures, &BuildSnapshotError{Component: configuredModel, Err: fmt.Errorf(
 					"%w for model %q build %q: %w",
 					ErrBuildSnapshotAcquisition,
 					configuredModel,
 					model.BuildID,
 					acquireErr,
-				)}
+				)})
+				continue
 			}
 			snapshot = acquired
 		}
@@ -169,7 +160,7 @@ func resolveWorkload(
 		}
 
 		if err := validateWorkloadConductor(ctx, reader, dgd.Namespace, stage, pipeline, snapshot.hasCUDAPartitions); err != nil {
-			return nil, err
+			return nil, append(failures, err)
 		}
 
 		// Project the component's models from its build once.
@@ -184,24 +175,38 @@ func resolveWorkload(
 		}
 		projected, err := projectModels(intent)
 		if err != nil {
-			return nil, fmt.Errorf("project LPX model %q from build %q: %w", modelNames[0], model.BuildID, err)
+			return nil, append(failures, fmt.Errorf("project LPX model %q from build %q: %w", modelNames[0], model.BuildID, err))
 		}
 
 		// Component geometry fixes the Agent count independently of draft fanout.
 		if count := stage.ComponentRole(dynamov1beta1.ComponentRoleLPXAgent).Replicas; count != nil && int(*count) != projected[0].agentReplicas {
-			return nil, fmt.Errorf("component %q agent replicas %d must match the compiled count %d", configuredModel, *count, projected[0].agentReplicas)
+			return nil, append(failures, fmt.Errorf("component %q agent replicas %d must match the compiled count %d", configuredModel, *count, projected[0].agentReplicas))
 		}
 		projections = append(projections, projected...)
 	}
 
+	if len(projections) == 0 {
+		return nil, failures
+	}
 	// The serving component owns explicit capacity or the initial native seed, and the conductor width.
 	serving := components[len(components)-1]
 	scalingGroupReplicas := ptr.Deref(serving.Replicas, provideroverride.EffectiveGroveMinAvailable(serving))
 	conductorReplicas, err := resolveConductorReplicas(serving.ComponentRole(dynamov1beta1.ComponentRoleLPXConductor), pipeline, snapshot)
 	if err != nil {
-		return nil, err
+		return nil, append(failures, err)
 	}
-	return newWorkload(pcsName, shared, projections, scalingGroupReplicas, conductorReplicas)
+	workload, err := newWorkload(pcsName, shared, projections, scalingGroupReplicas, conductorReplicas)
+	if err != nil {
+		return nil, append(failures, err)
+	}
+	if len(failures) > 0 {
+		// A readable target keeps its Agent position even when the draft manifest is unavailable.
+		workload.serving = serving.ComponentName
+		if projections[0].stage == workload.serving {
+			workload.agentOffset = int(ptr.Deref(components[0].Replicas, 1))
+		}
+	}
+	return workload, failures
 }
 
 // resolveConductorReplicas returns the conductor width of a hybrid workload, and zero for any other

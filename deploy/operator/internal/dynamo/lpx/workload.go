@@ -37,6 +37,8 @@ const MaxPodCliqueSetNameLength = commonconsts.MaxCombinedGroveResourceNameLengt
 // Its methods require a successfully resolved, non-nil workload with projections.
 type Workload struct {
 	modelProjections []*ModelProjection
+	serving          string
+	agentOffset      int
 	digest           WorkloadDigest
 	// group and rolePrefix are empty for the sole workload in a PCS, which keeps unscoped names.
 	group                string
@@ -73,7 +75,7 @@ func newWorkload(
 		scalingGroupTemplate, resourcePrefix = lpxScalingGroupTemplateName, pcsName
 	} else {
 		// The group name scopes the scaling group and, a second time, its longest role.
-		roleLength := len(agentRole(len(projections)-1, len(projections)))
+		roleLength := len(agentRole(len(projections)-1, projections[0].pipeline))
 		if projections[0].pipeline == PipelineHybrid {
 			roleLength = max(roleLength, len(conductorTemplateName))
 		}
@@ -98,7 +100,7 @@ func newWorkload(
 		return nil, err
 	}
 	w := &Workload{
-		modelProjections: projections, digest: digest, conductorReplicas: conductorReplicas,
+		serving: projections[len(projections)-1].stage, modelProjections: projections, digest: digest, conductorReplicas: conductorReplicas,
 		group: group, scalingGroupTemplate: scalingGroupTemplate, resourcePrefix: resourcePrefix, rolePrefix: rolePrefix,
 		scalingGroup: grovecommon.GeneratePodCliqueScalingGroupName(
 			grovecommon.ResourceNameReplica{Name: pcsName, Replica: 0}, scalingGroupTemplate,
@@ -190,9 +192,9 @@ func (w *Workload) ComponentNames() []string {
 	return names
 }
 
-// ServingComponentName returns the component that serves the endpoint, placed last by ResolveWorkloads.
+// ServingComponentName returns the component that serves the endpoint.
 func (w *Workload) ServingComponentName() string {
-	return w.modelProjections[len(w.modelProjections)-1].stage
+	return w.serving
 }
 
 // ValidateConductorReplicas checks an observed conductor clique's width, by the Cyborg rule, and its longest Pod hostname.
@@ -267,7 +269,7 @@ func (w *Workload) RequestSpec(model int, replica int32) lpxv1alpha1.LPUPipeline
 
 // agentTemplate returns the Agent template of one model. model indexes ModelProjections.
 func (w *Workload) agentTemplate(model int) string {
-	return w.rolePrefix + agentRole(model, len(w.modelProjections))
+	return w.rolePrefix + agentRole(model+w.agentOffset, w.Pipeline())
 }
 
 // cliqueName returns the materialized template name in one workload replica.
@@ -286,8 +288,8 @@ func (w *Workload) validatePodHostname(role, template string, replicas int) erro
 }
 
 // agentRole returns the Agent role of one model, numbered only in a multi-model workload.
-func agentRole(model, models int) string {
-	if models == 1 {
+func agentRole(model int, pipeline Pipeline) string {
+	if pipeline != PipelineSpecDecode {
 		return "agt"
 	}
 	return fmt.Sprintf("agt%d", model)

@@ -4,6 +4,7 @@
 package dynamo
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -58,7 +59,6 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 		}
 		statuses[component.ComponentName] = status
 		for name, memberStatus := range statuses {
-			memberStatus.RuntimeNamespace = source.Status.Components[name].RuntimeNamespace
 			if clique := grovePodCliqueSetCliqueForComponent(pcs, name); completed && clique != nil {
 				memberStatus.RuntimeNamespace = clique.Labels[commonconsts.KubeLabelDynamoNamespace] + "-" + clique.Labels[commonconsts.KubeLabelDynamoWorkerHash]
 			}
@@ -94,7 +94,8 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 		return pending(err.Error())
 	}
 	// Observe every member before returning so partial draft readiness remains visible.
-	completed = pcsg.Status.Replicas == replicas && pcsg.Status.UpdatedReplicas == replicas
+	capacityMatches := ptr.Deref(component.Replicas, replicas) == replicas
+	completed = capacityMatches && pcsg.Status.Replicas == replicas && pcsg.Status.UpdatedReplicas == replicas
 	conductor := component.ComponentRole(v1beta1.ComponentRoleLPXConductor)
 	unreadyMessage := ""
 	for replica := range replicas {
@@ -110,7 +111,7 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 			clique := pclqs[name]
 			readiness := lpxCliqueReadiness(ctx, clique, name, *hash, isDraft)
 			if workerCountPending(clique, conductor) {
-				unreadyMessage = fmt.Sprintf("Waiting for %s to apply the requested worker count", name)
+				unreadyMessage = cmp.Or(unreadyMessage, fmt.Sprintf("Waiting for %s to apply the requested worker count", name))
 			}
 			if template.Annotations[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleAgent && !agents[name] {
 				readiness.ready = false
@@ -129,9 +130,7 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 				statuses[memberName] = draft
 			}
 			if !readiness.ready {
-				if unreadyMessage == "" {
-					unreadyMessage = readiness.reason
-				}
+				unreadyMessage = cmp.Or(unreadyMessage, readiness.reason)
 				replicaReady = false
 			}
 		}
@@ -142,7 +141,7 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 	if unreadyMessage != "" {
 		return pending(unreadyMessage)
 	}
-	if ptr.Deref(component.Replicas, replicas) != replicas {
+	if !capacityMatches {
 		return pending("LPX scaling group has not applied the desired capacity")
 	}
 	return result(pcsgStatusReady(pcsg, replicas))

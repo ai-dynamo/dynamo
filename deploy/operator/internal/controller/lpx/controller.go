@@ -4,6 +4,7 @@
 package lpx
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -795,6 +796,9 @@ func (r *graphReconciler) reconcileReadiness(
 	deployment.Status.Components = make(map[string]v1alpha1.LPXComponentStatus)
 
 	applicable := make(map[string]*lpxv1alpha1.LPUPipelineRequest)
+	for _, selected := range intent {
+		maps.Copy(applicable, selected.retained)
+	}
 	groups := lpx.ComponentGroups(dgd)
 	for _, name := range slices.Sorted(maps.Keys(groups)) {
 		pcsg := byComponent[name]
@@ -808,6 +812,12 @@ func (r *graphReconciler) reconcileReadiness(
 			if !ok {
 				prior.ComponentReplicaStatus = dgd.Status.Components[member]
 			}
+			if prior.ComponentKind == "" {
+				prior.ComponentKind = v1beta1.ComponentKindPodClique
+				if member == name {
+					prior.ComponentKind = v1beta1.ComponentKindPodCliqueScalingGroup
+				}
+			}
 			prior.Conditions = nil
 			deployment.Status.Components[member] = prior
 		}
@@ -815,19 +825,27 @@ func (r *graphReconciler) reconcileReadiness(
 			readiness = dynamo.GroveReadiness{Message: "Waiting for the LPX scaling group for " + name}
 			continue
 		}
-		groupRequests := intent[pcsg.Name].retained
-		if groupRequests == nil && applied {
+		selected := intent[pcsg.Name]
+		if selected.workload != nil && selected.workload.ServingComponentName() != name {
+			selected = workloadRequests{}
+		}
+		groupRequests := selected.retained
+		complete := selected.workload != nil && len(selected.workload.ComponentNames()) == len(groups[name])
+		matches := complete && selected.matches(pcs, pcsg) && len(selected.missing) == 0
+		if !complete && applied {
+			matches = true
 			groupRequests = make(map[string]*lpxv1alpha1.LPUPipelineRequest)
 			replicas := ptr.Deref(dgd.GetComponentByName(name).Replicas, pcsg.Spec.Replicas)
 			for key, request := range appliedRequests {
 				if ref := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef; ref.Name == pcsg.Name && ref.ReplicaIndex < int64(replicas) {
 					groupRequests[key] = request
+					applicable[key] = request
 				}
 			}
 		}
-		maps.Copy(applicable, groupRequests)
+
 		observed := dynamo.EvaluateLPXGroveReadiness(ctx, dgd, name, members, pcs, pcsg, pclqs, appliedRequests)
-		if observed.Ready && (groupRequests == nil || len(intent[pcsg.Name].missing) > 0) {
+		if observed.Ready && !matches {
 			observed.Ready = false
 			observed.Message = "Waiting for matching LPX requests for " + name
 		}
@@ -843,6 +861,7 @@ func (r *graphReconciler) reconcileReadiness(
 		conditions := []metav1.Condition{readyCondition(deployment.Generation, state, observed.Message)}
 		setPipelineRequestReadyCondition(&conditions, deployment.Generation, groupRequests)
 		for name, status := range observed.ComponentStatuses {
+			status.RuntimeNamespace = cmp.Or(status.RuntimeNamespace, previous[name].RuntimeNamespace, dgd.Status.Components[name].RuntimeNamespace)
 			deployment.Status.Components[name] = v1alpha1.LPXComponentStatus{ComponentReplicaStatus: status, Conditions: conditions}
 		}
 

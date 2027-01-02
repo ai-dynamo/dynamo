@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -540,8 +541,8 @@ func TestLPXRenderingChecksFinalPodCliqueSetSize(t *testing.T) {
 	dgd := &v1beta1.DynamoGraphDeployment{}
 	require.NoError(t, yaml.Unmarshal(payload, dgd))
 	dgd.Annotations = map[string]string{"kai.scheduler/padding": ""}
-	workloads, err := lpx.ResolveWorkloads(t.Context(), newLPXGPUClient(t), dgd, dynamo.PCSNameForLPX(newLPXRenderDeployment(t, dgd)), newTestDataModelRegistry(t, t.TempDir()))
-	require.NoError(t, err)
+	workloads, failures := lpx.ResolveWorkloadGroups(t.Context(), newLPXGPUClient(t), dgd, dynamo.PCSNameForLPX(newLPXRenderDeployment(t, dgd)), newTestDataModelRegistry(t, t.TempDir()))
+	require.Empty(t, failures)
 	config := &configv1alpha1.OperatorConfiguration{}
 	runtimeConfig := &commoncontroller.RuntimeConfig{}
 	r := &graphReconciler{Client: newLPXGPUClient(t), config: config, runtimeConfig: runtimeConfig}
@@ -602,8 +603,8 @@ func TestLPXRenderingPreservesCyborgOverrides(t *testing.T) {
 	leader.Spec.Volumes = append(leader.Spec.Volumes, authoredConfig)
 
 	t.Log("Render the complete LPX workload with ordinary pod spec overrides")
-	workloads, err := lpx.ResolveWorkloads(t.Context(), newLPXGPUClient(t), dgd, dynamo.PCSNameForLPX(newLPXRenderDeployment(t, dgd)), newTestDataModelRegistry(t, t.TempDir()))
-	require.NoError(t, err)
+	workloads, failures := lpx.ResolveWorkloadGroups(t.Context(), newLPXGPUClient(t), dgd, dynamo.PCSNameForLPX(newLPXRenderDeployment(t, dgd)), newTestDataModelRegistry(t, t.TempDir()))
+	require.Empty(t, failures)
 	require.Len(t, workloads, 1)
 	selected := workloads[0]
 	r := &graphReconciler{Client: newLPXGPUClient(t), config: &configv1alpha1.OperatorConfiguration{}, runtimeConfig: &commoncontroller.RuntimeConfig{}}
@@ -1418,5 +1419,6 @@ func TestLPXCyborgPlacementRejectsNamespaceRestrictedMode(t *testing.T) {
 }
 
 func (r *graphReconciler) resolveWorkloads(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment) ([]*lpx.Workload, error) {
-	return lpx.ResolveWorkloads(ctx, r.Client, dgd, dynamo.PCSNameForLPX(deployment), r.workloadRegistry(deployment))
+	workloads, failures := lpx.ResolveWorkloadGroups(ctx, r.Client, dgd, dynamo.PCSNameForLPX(deployment), r.workloadRegistry(deployment))
+	return workloads, errors.Join(failures...)
 }
