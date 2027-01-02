@@ -36,11 +36,7 @@ webhooks:
 - admissionReviewVersions:
   - v1
   clientConfig:
-    {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.certificateSecret.external }}
-    {{- if .Values.webhook.caBundle }}
-    caBundle: {{ .Values.webhook.caBundle }}
-    {{- end }}
-    {{- end }}
+    {{- with include "dynamo-operator.webhookCABundle" . }}{{ . | nindent 4 }}{{- end }}
     service:
       name: {{ include "dynamo-operator.fullname" . }}-webhook-service
       namespace: {{ .Release.Namespace }}
@@ -71,11 +67,7 @@ webhooks:
 - admissionReviewVersions:
   - v1
   clientConfig:
-    {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.certificateSecret.external }}
-    {{- if .Values.webhook.caBundle }}
-    caBundle: {{ .Values.webhook.caBundle }}
-    {{- end }}
-    {{- end }}
+    {{- with include "dynamo-operator.webhookCABundle" . }}{{ . | nindent 4 }}{{- end }}
     service:
       name: {{ include "dynamo-operator.fullname" . }}-webhook-service
       namespace: {{ .Release.Namespace }}
@@ -106,11 +98,7 @@ webhooks:
 - admissionReviewVersions:
   - v1
   clientConfig:
-    {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.certificateSecret.external }}
-    {{- if .Values.webhook.caBundle }}
-    caBundle: {{ .Values.webhook.caBundle }}
-    {{- end }}
-    {{- end }}
+    {{- with include "dynamo-operator.webhookCABundle" . }}{{ . | nindent 4 }}{{- end }}
     service:
       name: {{ include "dynamo-operator.fullname" . }}-webhook-service
       namespace: {{ .Release.Namespace }}
@@ -140,11 +128,7 @@ webhooks:
 - admissionReviewVersions:
   - v1
   clientConfig:
-    {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.certificateSecret.external }}
-    {{- if .Values.webhook.caBundle }}
-    caBundle: {{ .Values.webhook.caBundle }}
-    {{- end }}
-    {{- end }}
+    {{- with include "dynamo-operator.webhookCABundle" . }}{{ . | nindent 4 }}{{- end }}
     service:
       name: {{ include "dynamo-operator.fullname" . }}-webhook-service
       namespace: {{ .Release.Namespace }}
@@ -175,11 +159,7 @@ webhooks:
 - admissionReviewVersions:
   - v1
   clientConfig:
-    {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.certificateSecret.external }}
-    {{- if .Values.webhook.caBundle }}
-    caBundle: {{ .Values.webhook.caBundle }}
-    {{- end }}
-    {{- end }}
+    {{- with include "dynamo-operator.webhookCABundle" . }}{{ . | nindent 4 }}{{- end }}
     service:
       name: {{ include "dynamo-operator.fullname" . }}-webhook-service
       namespace: {{ .Release.Namespace }}
@@ -210,11 +190,7 @@ webhooks:
 - admissionReviewVersions:
   - v1
   clientConfig:
-    {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.certificateSecret.external }}
-    {{- if .Values.webhook.caBundle }}
-    caBundle: {{ .Values.webhook.caBundle }}
-    {{- end }}
-    {{- end }}
+    {{- with include "dynamo-operator.webhookCABundle" . }}{{ . | nindent 4 }}{{- end }}
     service:
       name: {{ include "dynamo-operator.fullname" . }}-webhook-service
       namespace: {{ .Release.Namespace }}
@@ -261,11 +237,7 @@ webhooks:
 - admissionReviewVersions:
   - v1
   clientConfig:
-    {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.certificateSecret.external }}
-    {{- if .Values.webhook.caBundle }}
-    caBundle: {{ .Values.webhook.caBundle }}
-    {{- end }}
-    {{- end }}
+    {{- with include "dynamo-operator.webhookCABundle" . }}{{ . | nindent 4 }}{{- end }}
     service:
       name: {{ include "dynamo-operator.fullname" . }}-webhook-service
       namespace: {{ .Release.Namespace }}
@@ -296,11 +268,7 @@ webhooks:
 - admissionReviewVersions:
   - v1
   clientConfig:
-    {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.certificateSecret.external }}
-    {{- if .Values.webhook.caBundle }}
-    caBundle: {{ .Values.webhook.caBundle }}
-    {{- end }}
-    {{- end }}
+    {{- with include "dynamo-operator.webhookCABundle" . }}{{ . | nindent 4 }}{{- end }}
     service:
       name: {{ include "dynamo-operator.fullname" . }}-webhook-service
       namespace: {{ .Release.Namespace }}
@@ -331,11 +299,7 @@ webhooks:
 - admissionReviewVersions:
   - v1
   clientConfig:
-    {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.certificateSecret.external }}
-    {{- if .Values.webhook.caBundle }}
-    caBundle: {{ .Values.webhook.caBundle }}
-    {{- end }}
-    {{- end }}
+    {{- with include "dynamo-operator.webhookCABundle" . }}{{ . | nindent 4 }}{{- end }}
     service:
       name: {{ include "dynamo-operator.fullname" . }}-webhook-service
       namespace: {{ .Release.Namespace }}
@@ -369,11 +333,7 @@ webhooks:
 - admissionReviewVersions:
   - v1
   clientConfig:
-    {{- if and (not .Values.webhook.certManager.enabled) .Values.webhook.certificateSecret.external }}
-    {{- if .Values.webhook.caBundle }}
-    caBundle: {{ .Values.webhook.caBundle }}
-    {{- end }}
-    {{- end }}
+    {{- with include "dynamo-operator.webhookCABundle" . }}{{ . | nindent 4 }}{{- end }}
     service:
       name: {{ include "dynamo-operator.fullname" . }}-webhook-service
       namespace: {{ .Release.Namespace }}
