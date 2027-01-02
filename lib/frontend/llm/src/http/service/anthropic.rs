@@ -61,9 +61,10 @@ use dynamo_model_card::frontend_config::ChatTemplateDefaults;
 use dynamo_model_card::request_template::{RequestTemplate, resolve_request_model};
 
 // Re-use helpers from the openai module (sibling under service/)
-use super::error::invalid_argument;
 use super::metadata::{attach_x_request_id, extract_metadata_from_http};
-use super::openai::{get_or_create_request_id, warn_nvext_disabled};
+use super::openai::{
+    find_invalid_argument_in_chain, get_or_create_request_id, warn_nvext_disabled,
+};
 use dynamo_error::http::{
     ClientErrorAction, SanitizedError, find_canonical_error_in_chain, http_action_for_error,
 };
@@ -703,9 +704,12 @@ async fn anthropic_messages(
         fields.push("stop_reason".to_string());
     }
     if let Err(error) = chat_request.validate() {
-        let error = invalid_argument(error.to_string());
-        return Err(AnthropicHandlerError::validation(error.message())
-            .into_marked_response(&mut inflight_guard));
+        let message = find_invalid_argument_in_chain(error.as_ref())
+            .and_then(|error| public_message_for(error, Protocol::Anthropic))
+            .unwrap_or_else(|| error.to_string());
+        return Err(
+            AnthropicHandlerError::validation(message).into_marked_response(&mut inflight_guard)
+        );
     }
     // When a reasoning parser is configured and the client hasn't explicitly
     // disabled thinking, assume the model's chat template will inject `<think>`.
@@ -1438,26 +1442,6 @@ fn anthropic_sanitized_error_with_details_unrecorded(
         }),
     )
         .into_response()
-}
-
-/// Find a request or backend invalid-argument error anywhere in the chain.
-#[cfg(test)]
-fn find_invalid_argument_in_chain<'a>(
-    err: &'a (dyn std::error::Error + 'static),
-) -> Option<&'a dynamo_runtime::error::DynamoError> {
-    let mut current = Some(err);
-    while let Some(error) = current {
-        if let Some(dynamo_error) = error.downcast_ref::<dynamo_runtime::error::DynamoError>()
-            && matches!(
-                dynamo_error.reason().as_str(),
-                "backend.invalid_argument" | "request.invalid_argument"
-            )
-        {
-            return Some(dynamo_error);
-        }
-        current = error.source();
-    }
-    None
 }
 
 fn anthropic_stream_error_body(error: &dynamo_runtime::error::DynamoError) -> AnthropicErrorBody {
@@ -2298,36 +2282,5 @@ mod tests {
 
         assert_eq!(body.error_type, "api_error");
         assert_eq!(body.message, "Request cancelled");
-    }
-
-    #[test]
-    fn anthropic_invalid_argument_is_found_through_error_context() {
-        use dynamo_runtime::error::{BackendError, DynamoError, ErrorType};
-
-        let original = DynamoError::builder()
-            .error_type(ErrorType::Backend(BackendError::InvalidArgument))
-            .message("invalid request")
-            .build();
-        let wire = serde_json::to_value(original).unwrap();
-        let normalized: DynamoError = serde_json::from_value(wire).unwrap();
-        assert_eq!(
-            normalized.error_type(),
-            ErrorType::Backend(BackendError::InvalidArgument)
-        );
-        assert_eq!(normalized.class(), ErrorType::InvalidRequest);
-
-        let error = anyhow::Error::new(normalized).context("request validation failed");
-        assert_eq!(
-            find_invalid_argument_in_chain(error.as_ref()).map(DynamoError::message),
-            Some("invalid request")
-        );
-
-        let private_error = anyhow::Error::new(
-            DynamoError::builder()
-                .error_type(ErrorType::InvalidRequest)
-                .message("private diagnostic")
-                .build(),
-        );
-        assert!(find_invalid_argument_in_chain(private_error.as_ref()).is_none());
     }
 }
