@@ -946,6 +946,8 @@ class _BenchPowerWindow:
     stopping: bool = False
     # Why this rank's window is unpowered; the group still iterates.
     failure: str | None = None
+    # Prefill repeats built before the window opened, in order.
+    prebuilt: deque[list[Request]] = field(default_factory=deque)
     # The next prefill repeat, decided while the previous one runs.
     next_repeat: list[Request] | None = None
 
@@ -3050,7 +3052,9 @@ class InstrumentedScheduler(AsyncScheduler):
                 forward_index = self._bench_forward_index
                 self._bench_forward_index += 1
                 self._bench_observe_warmup(scheduled)
-                self._bench_power_step_completed(model_output_arrival)
+                self._bench_power_step_completed(
+                    model_output_arrival, scheduled.sum_prefill_kv_tokens
+                )
                 if is_benchmark_point:
                     # Older vLLM versions may not expose this optional output
                     # field. Absence is unknown, never evidence of eager mode.
@@ -8265,19 +8269,31 @@ class InstrumentedScheduler(AsyncScheduler):
             or self._bench_frees_pending()
         )
 
-    def _bench_power_step_completed(self, arrival: float) -> None:
+    def _bench_power_step_completed(
+        self, arrival: float, prefill_kv_tokens: int = 0
+    ) -> None:
         """Count one finished forward step of an open window and keep the
         interval since the previous non-empty output (``arrival`` is this
         step's output time). The window keeps its own anchor because an
         empty step clears ``_last_update_time``, which would otherwise turn
-        an interval into a schedule-to-output span. The first interval
+        an interval into a schedule-to-output span. The first decode interval
         starts at the latency sample's last output, so it also covers the
-        window's opening barrier and NVML start read."""
+        window's opening barrier and NVML start read; the first prefill
+        interval starts with the window, after its repeats were built.
+
+        A prefill repeat that read a different number of cached tokens
+        (``prefill_kv_tokens``) than its point leaves the window unpowered:
+        its prefix was evicted after the repeat was built."""
         window = self._bench_power_window
         if window is not None:
             window.completed += 1
             window.step_wall_times_s.append(arrival - window.last_output)
             window.last_output = arrival
+            if (
+                window.point.point_type == "prefill"
+                and prefill_kv_tokens != window.point.total_kv_read_tokens
+            ):
+                window.failure = window.failure or "prefill_cache_mismatch"
 
     def _bench_power_kv_tokens(self) -> int:
         return sum(
@@ -8294,8 +8310,9 @@ class InstrumentedScheduler(AsyncScheduler):
         ``power_window_s``. Every repeat is decided in a group round
         (``power_round``) before it is issued, so all ranks run the same
         iterations and stop together. Decode repeats go out back to back;
-        a prefill repeat is decided and built while the previous one runs and
-        is admitted as soon as that one drained. A closing round follows the
+        prefill repeats are built before the window opens
+        (``_bench_power_prebuild``), and each is admitted as soon as the
+        previous one drained. A closing round follows the
         completion of every issued iteration, and the NVML counters are read
         right after the opening and the closing round. No repeat is an FPM
         sample, so none of them enters the point's latency or
@@ -8386,11 +8403,15 @@ class InstrumentedScheduler(AsyncScheduler):
         if not capped and not overdue:
             # Prepared before the round: a rank that cannot run the next
             # repeat must say so before any rank issues it.
-            candidate, cause = (
-                self._bench_power_prefill_requests(point, window)
-                if point.point_type == "prefill"
-                else self._bench_power_decode_step(point)
-            )
+            if window.prebuilt:
+                candidate = window.prebuilt.popleft()
+            elif point.point_type == "prefill":
+                # Steps ran faster than the latency sample.
+                candidate, cause = self._bench_power_prefill_requests(
+                    point, window.prompts, window.salts, window.dispatched
+                )
+            else:
+                candidate, cause = self._bench_power_decode_step(point)
         any_want, all_ok = self._bench_power_window_round(
             window, want, not overdue and (capped or candidate is not None)
         )
@@ -8432,6 +8453,12 @@ class InstrumentedScheduler(AsyncScheduler):
             len(self._bench_current_fpms) < self._bench_expected_fpms
         ):
             local_reason = "latency_sample_incomplete"
+        prefill = point.point_type == "prefill"
+        prebuilt = (
+            self._bench_power_prebuild(point)
+            if prefill and local_reason is None
+            else deque()
+        )
         _, all_ok = self._bench_power_round(point, 0, True, local_reason is None)
         if not all_ok:
             self._bench_power_result = _bench_power_unavailable(
@@ -8444,20 +8471,20 @@ class InstrumentedScheduler(AsyncScheduler):
             point=point,
             gpus=self._bench_power_gpus,
             t0=t0,
-            # The latency sample's last output; t0 only if none was recorded.
-            last_output=self._bench_last_output_arrival or t0,
+            # Decode: the latency sample's last output; t0 if none was recorded.
+            last_output=t0 if prefill else self._bench_last_output_arrival or t0,
             deadline=t0 + self._bench_power_repeat_timeout_s(),
             start=[],
+            prebuilt=prebuilt,
         )
         try:
             window.start = _bench_read_gpu_energy(window.gpus)
         except _BenchPowerUnavailable as error:
             # Keep running the group's iterations; only this rank is unpowered.
             window.failure = error.reason
-        if point.point_type == "prefill":
+        if prefill:
             assert self._bench_last_prefill is not None
-            prompts, salts = self._bench_last_prefill
-            window.prompts, window.salts = prompts, salts
+            window.prompts, window.salts = self._bench_last_prefill
         else:
             window.kv_tokens = self._bench_power_kv_tokens()
         self._bench_power_window = window
@@ -8541,8 +8568,42 @@ class InstrumentedScheduler(AsyncScheduler):
             return None, "kv_capacity_exhausted"
         return allocation, None
 
+    def _bench_power_prebuild(self, point: BenchmarkPoint) -> deque[list[Request]]:
+        """Prefill repeats for a whole window, going by the latency sample.
+
+        Building a repeat hashes its full prompt, cached prefix included: about
+        3 ms per 40k-token request. Without async scheduling the GPU would wait
+        for that between two steps, inside the energy window but outside the
+        latency sample, so the window would read low.
+
+        Stops at a repeat that cannot be built; the window then reports why.
+        """
+        repeats: deque[list[Request]] = deque()
+        latency_s = float(self._bench_current_fpms[-1].get("wall_time", 0.0))
+        if latency_s <= 0:
+            return repeats
+        assert self._bench_last_prefill is not None
+        prompts, salts = self._bench_last_prefill
+        # One spare: the decision that stops the window prepares a repeat too.
+        count = math.ceil(self._bench_power_window_s() / latency_s) + 1
+        for repeat in range(min(count, FPM_POWER_MAX_WINDOW_ITERATIONS)):
+            requests, _ = self._bench_power_prefill_requests(
+                point, prompts, salts, repeat
+            )
+            if requests is None:
+                break
+            # Request IDs come from this counter, which otherwise only moves
+            # on admission.
+            self._bench_seq += len(requests)
+            repeats.append(requests)
+        return repeats
+
     def _bench_power_prefill_requests(
-        self, point: BenchmarkPoint, window: _BenchPowerWindow
+        self,
+        point: BenchmarkPoint,
+        latency_prompts: Sequence[list[int]],
+        salts: list[str] | None,
+        repeat: int,
     ) -> tuple[list[Request] | None, str | None]:
         """Next prefill repeat: the latency sample's prompts with fresh suffixes.
 
@@ -8557,10 +8618,9 @@ class InstrumentedScheduler(AsyncScheduler):
             point.total_kv_read_tokens, point.batch_size, point.partition, point.rows
         )
         point_key = self._bench_point_content_key(point)
-        repeat = window.dispatched
         prompts = []
         for slot, (prompt, kv_read_tokens) in enumerate(
-            zip(window.prompts, kv_read_lengths, strict=True)
+            zip(latency_prompts, kv_read_lengths, strict=True)
         ):
             prefix_len = (
                 self._bench_seed_prompt_len(kv_read_tokens) if kv_read_tokens > 0 else 0
@@ -8577,7 +8637,7 @@ class InstrumentedScheduler(AsyncScheduler):
         built = self._bench_build_prefill_requests(
             [len(prompt) for prompt in prompts],
             max_tokens=1,
-            cache_salts=window.salts,
+            cache_salts=salts,
             expected_kv_read_tokens=kv_read_lengths,
             prompt_token_ids_list=prompts,
         )
