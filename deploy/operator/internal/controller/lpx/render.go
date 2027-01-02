@@ -111,7 +111,7 @@ func (r *graphReconciler) renderPodCliqueSet(
 		}
 
 		for _, clique := range rendered.Cliques {
-			if revision := deployment.Annotations[dynamo.LPXRestartRevisionAnnotation]; revision != "" {
+			if revision := dynamo.LPXRestartRevision(deployment.Annotations); revision != "" {
 				clique.Annotations[dynamo.LPXRestartRevisionAnnotation] = revision
 			}
 			if token := deployment.Annotations[dynamo.LPXRestartAnnotation]; token != "" {

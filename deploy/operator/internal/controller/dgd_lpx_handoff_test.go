@@ -366,7 +366,8 @@ func TestLPXRestartUsesPersistedSelectionAndCurrentChildStatus(t *testing.T) {
 			updated, err := handoff.Reconcile(t.Context(), source)
 			require.NoError(t, err)
 			require.Equal(t, "restart-1", updated.Annotations[dynamo.LPXRestartAnnotation])
-			require.Equal(t, "restart-1", updated.Annotations[dynamo.LPXRestartRevisionAnnotation])
+			firstRevision := dynamo.LPXRestartRevision(updated.Annotations)
+			require.NotEmpty(t, firstRevision)
 			require.Equal(t, []string{"lpx"}, progress(t.Context(), source, []string{"lpx"}))
 			updated.Status.ObservedGeneration = updated.Generation
 			updated.Status.Components = map[string]v1alpha1.LPXComponentStatus{"lpx": {
@@ -400,6 +401,10 @@ func TestLPXRestartUsesPersistedSelectionAndCurrentChildStatus(t *testing.T) {
 			next, err := handoff.Reconcile(t.Context(), source)
 			require.NoError(t, err)
 			require.Equal(t, "restart-2", next.Annotations[dynamo.LPXRestartAnnotation])
+			require.NotEmpty(t, dynamo.LPXRestartRevision(next.Annotations))
+			require.NotEqual(t, firstRevision, dynamo.LPXRestartRevision(next.Annotations))
+			next.Annotations[dynamo.LPXRestartRevisionAnnotation] = firstRevision
+			require.Empty(t, dynamo.LPXRestartRevision(next.Annotations))
 			require.NotEqual(t, updated.Spec.InputRevision, next.Spec.InputRevision)
 		})
 	}

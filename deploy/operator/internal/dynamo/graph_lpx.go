@@ -23,6 +23,7 @@ import (
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/semanticenv"
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/utils/ptr"
 )
 
@@ -107,6 +108,21 @@ const (
 	LPXRestartAnnotation         = "lpx.nvidia.com/restart-id"
 	LPXServingLabel              = "lpx.nvidia.com/serving"
 )
+
+// NewLPXRestartRevision distinguishes repeated selections of the same restart ID.
+func NewLPXRestartRevision(token string) string {
+	return fmt.Sprintf("%x/%s", sha256.Sum256([]byte(token)), uuid.NewUUID())
+}
+
+// LPXRestartRevision ignores a marker left by a previous operator after a legacy handoff.
+func LPXRestartRevision(annotations map[string]string) string {
+	revision := annotations[LPXRestartRevisionAnnotation]
+	token := annotations[LPXRestartAnnotation]
+	if revision != "" && token != "" && strings.HasPrefix(revision, fmt.Sprintf("%x/", sha256.Sum256([]byte(token)))) {
+		return revision
+	}
+	return ""
+}
 
 // LPXRestartToken advances only from the DGD's persisted restart selection.
 // Preserve the last delivered token while another component restarts.
