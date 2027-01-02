@@ -120,8 +120,6 @@ def test_bounded_discovery_persistence_gate(image, expected):
     assert lacks_bounded_discovery_persistence(image) is expected
 
 
-# The recovery branch does not read the scenario, and the gate test above
-# covers tag parsing, so one scenario and three images cover every branch.
 @pytest.mark.parametrize(
     "worker_image,listed,recovers",
     [
