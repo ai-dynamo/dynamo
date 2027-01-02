@@ -21,7 +21,7 @@ use dynamo_frontend_protocols::nvext::{
 use dynamo_frontend_protocols::openai::chat_completions::NvCreateChatCompletionRequest;
 use dynamo_frontend_protocols::request_state::tracker::RequestTracker;
 use dynamo_frontend_protocols::worker::preprocessor::{
-    AgentContext, PreprocessedRequest, RouterParams, RoutingHints,
+    AgentContext, DisableCaching, PreprocessedRequest, RouterParams, RoutingHints,
 };
 use dynamo_frontend_protocols::worker::{
     SamplingOptions, SamplingOptionsProvider, StopConditions, StopConditionsProvider,
@@ -76,6 +76,7 @@ impl RequestEnvelope {
             routing: routing_hints(chat, lora_name),
             router: chat.nvext().and_then(|nvext| nvext.router.clone()),
             request_timestamp_ms: chat.nvext().and_then(|nvext| nvext.request_timestamp_ms),
+            disable_caching: chat.nvext().and_then(|nvext| nvext.disable_caching),
             // A request these reject is left to the processor's own validation.
             stop_conditions: chat.extract_stop_conditions().ok(),
             // The grammar is the processor's, and a schema can be large, so it is not kept
@@ -226,6 +227,7 @@ struct RequestFacts {
     routing: Option<RoutingHints>,
     router: Option<RouterParams>,
     request_timestamp_ms: Option<f64>,
+    disable_caching: Option<DisableCaching>,
     stop_conditions: Option<StopConditions>,
     sampling_options: Option<SamplingOptions>,
     nvext_args: Option<JsonObject>,
@@ -332,7 +334,8 @@ impl RequestScope {
         }
     }
 
-    /// Give `request` the fields its processor left unset. A value the processor set is kept.
+    /// Give `request` the fields its processor left unset. A value the processor set is kept,
+    /// except that its `disable_caching` mode is capped at the client's.
     /// Every field is named below, so a new one does not compile until it has an owner.
     pub(crate) fn complete_request(&self, request: &mut PreprocessedRequest) {
         let PreprocessedRequest {
@@ -344,6 +347,8 @@ impl RequestScope {
             router,
             request_timestamp_ms,
             tracker,
+            // The client's mode, or the processor's when it is weaker.
+            disable_caching,
             // Filled field by field, below.
             stop_conditions,
             sampling_options,
@@ -402,6 +407,12 @@ impl RequestScope {
             fill_unset!(router, client, RouterParams { ttft_target, itl_target } keep {});
         }
         fill(request_timestamp_ms, &facts.request_timestamp_ms);
+        // A processor may weaken the client's mode, never strengthen it: a stronger mode
+        // drops blocks the client wanted kept.
+        *disable_caching = match *disable_caching {
+            None => facts.disable_caching,
+            Some(processor) => processor.at_most(facts.disable_caching),
+        };
 
         // The router and the worker must use one cache salt, so a salt the processor set in
         // either place goes to both. The client's fills both below when it set neither.
@@ -592,6 +603,7 @@ mod tests {
                 "backend_instance_id": 42,
                 "agent_hints": {"priority": 3, "osl": 128},
                 "cache_salt": "tenant-a",
+                "disable_caching": "decode-only",
                 "extra_fields": ["worker_id"],
                 "annotations": ["query_instance_id"],
             },
@@ -615,6 +627,7 @@ mod tests {
         assert_eq!(routing.priority, Some(3));
         assert_eq!(routing.expected_output_tokens, Some(128));
         assert_eq!(routing.cache_namespace.as_deref(), Some("tenant-a"));
+        assert_eq!(rendered.disable_caching, Some(DisableCaching::DecodeOnly));
         assert_eq!(rendered.sampling_options.seed, Some(7));
         assert_eq!(rendered.sampling_options.watermarking, Some(false));
         assert_eq!(
@@ -652,6 +665,7 @@ mod tests {
             "nvext": {
                 "backend_instance_id": 42,
                 "cache_salt": "tenant-a",
+                "disable_caching": "new-blocks",
                 "router": {"ttft_target": 95.0, "itl_target": 12.0},
             },
         }));
@@ -666,6 +680,8 @@ mod tests {
         });
         rendered.sampling_options.temperature = Some(1.0);
         rendered.stop_conditions.max_tokens = Some(900);
+        // A processor may weaken the client's mode when its engine cannot honor it.
+        rendered.disable_caching = Some(DisableCaching::DecodeOnly);
         rendered.routing = Some(RoutingHints {
             backend_instance_id: Some(7),
             ..Default::default()
@@ -683,6 +699,7 @@ mod tests {
         assert_eq!(rendered.sampling_options.temperature, Some(1.0));
         assert_eq!(rendered.sampling_options.seed, Some(7));
         assert_eq!(rendered.stop_conditions.max_tokens, Some(900));
+        assert_eq!(rendered.disable_caching, Some(DisableCaching::DecodeOnly));
         // Each latency target is the processor's when it set one, else the client's.
         assert_eq!(
             rendered.router,
@@ -702,6 +719,33 @@ mod tests {
                 "reasoning_ended": true,
             })
         );
+    }
+
+    /// A processor may weaken the client's `disable_caching` mode, never strengthen it: a
+    /// stronger mode drops blocks the client wanted kept.
+    #[test]
+    fn processor_disable_caching_is_capped_at_the_clients() {
+        use DisableCaching::{DecodeOnly, NewBlocks};
+        for (client, processor, expected) in [
+            (None, None, None),
+            (Some(NewBlocks), None, Some(NewBlocks)),
+            (Some(NewBlocks), Some(DecodeOnly), Some(DecodeOnly)),
+            (Some(DecodeOnly), Some(NewBlocks), Some(DecodeOnly)),
+            (Some(DecodeOnly), Some(DecodeOnly), Some(DecodeOnly)),
+            (None, Some(DecodeOnly), None),
+            (None, Some(NewBlocks), None),
+        ] {
+            let scope = envelope(None).begin_chat(&chat_request(serde_json::json!({
+                "nvext": {"disable_caching": client},
+            })));
+            let mut rendered = rendered_request();
+            rendered.disable_caching = processor;
+            scope.complete_request(&mut rendered);
+            assert_eq!(
+                rendered.disable_caching, expected,
+                "client {client:?}, processor {processor:?}"
+            );
+        }
     }
 
     /// The budget is checked against the output limit the worker will get: the
