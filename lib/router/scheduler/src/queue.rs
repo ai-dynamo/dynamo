@@ -8527,6 +8527,199 @@ mod tests {
         slots.assert_completely_drained(decay_now());
     }
 
+    async fn enqueue_keyed_session_due_at<RF: OverlapScoresRefresh + Send + Sync + 'static>(
+        queue: &SchedulerQueue<
+            NoopSequencePublisher,
+            SimpleWorkerConfig,
+            DefaultWorkerSelector,
+            RF,
+        >,
+        id: &str,
+        session: &str,
+        due_at: Instant,
+        block_hashes: Option<Vec<LocalBlockHash>>,
+    ) -> oneshot::Receiver<Result<AdmittedSchedulingResponse, KvSchedulerError>> {
+        let (mut request, response_rx) = make_request(id, 64);
+        in_session(&mut request, session);
+        let mut queue_metadata = queue
+            .default_queue_metadata_with_refresh(&request, Instant::now(), None)
+            .expect("test request names a configured policy class");
+        queue_metadata.due_at = Some(due_at);
+        queue_metadata.lane_key = keyed_by_session(&request);
+        let (ack_tx, ack_rx) = oneshot::channel();
+        queue
+            .admission_tx
+            .send(AdmissionCommand::Enqueue {
+                ingress_priority: None,
+                request,
+                eligibility_refresh: None,
+                attempt_tx: None,
+                block_hashes,
+                prepared: None,
+                queue_metadata,
+                lease: None,
+                ack_tx,
+            })
+            .await
+            .expect("scheduler queue actor gone");
+        ack_rx.await.expect("enqueue acknowledged");
+        response_rx
+    }
+
+    fn controlled_delay_edf_profile() -> PolicyProfile {
+        policy_profile(
+            None,
+            vec![PolicyClassConfig {
+                queue_policy: RouterQueuePolicy::Edf,
+                slo_ttft_ms: NonZeroU32::new(120_000),
+                controlled_delay: true,
+                busy_thresholds: BusyThresholds::default()
+                    .with_prefill_busy_threshold_frac(Some(0.0)),
+                ..class("standard", 1)
+            }],
+        )
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn refreshing_shared_stand_in_expiry_with_successor_admits_earlier_session() {
+        let refresher = Arc::new(BlockingRefresher::new(RefreshedOverlap::default()));
+        let (queue, slots) = make_queue_with_profile_and_blocking_refresher(
+            1,
+            16,
+            64,
+            controlled_delay_edf_profile(),
+            Arc::clone(&refresher),
+            ADMISSION_CHANNEL_CAPACITY,
+        );
+        let start = Instant::now();
+
+        let (active, active_rx) = make_request("active", 64);
+        queue.enqueue(active).await;
+        active_rx.await.unwrap().unwrap();
+
+        let req_b1 = enqueue_keyed_session_due_at(
+            &queue,
+            "req_b1",
+            "session-b",
+            start + Duration::from_millis(11_100),
+            Some(vec![LocalBlockHash(41)]),
+        )
+        .await;
+        let mut req_b2 = enqueue_keyed_session_due_at(
+            &queue,
+            "req_b2",
+            "session-b",
+            start + Duration::from_secs(120),
+            None,
+        )
+        .await;
+        let mut req_c1 = enqueue_keyed_session_due_at(
+            &queue,
+            "req_c1",
+            "session-c",
+            start + Duration::from_secs(45),
+            None,
+        )
+        .await;
+
+        // After 11s, worker 0 frees -> session-b (req_b1, +11.1s) is promoted as stand-in and
+        // held for overlap refresh while session-c (+45s) waits in shared_blocked.
+        tokio::time::advance(Duration::from_secs(11)).await;
+        free_requests(&slots, &["active"]);
+        queue.update().await;
+        assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
+
+        // req_b1 expires at +11.1s while req_b2 (+120s) stays queued in session-b.
+        assert_eq!(
+            rejected_after(req_b1, start).await,
+            Duration::from_millis(11_100)
+        );
+        queue.update().await;
+
+        // Session C (+45s) must be admitted ahead of session-b's successor (+120s).
+        req_c1.try_recv().unwrap().unwrap();
+        assert!(matches!(
+            req_b2.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        free_requests(&slots, &["req_c1"]);
+        queue.update().await;
+        req_b2.try_recv().unwrap().unwrap();
+        free_requests(&slots, &["req_b2"]);
+        slots.assert_completely_drained(decay_now());
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn urgent_arrival_in_shared_blocked_session_beats_refreshing_stand_in() {
+        let refresher = Arc::new(BlockingRefresher::new(RefreshedOverlap::default()));
+        let (queue, slots) = make_queue_with_profile_and_blocking_refresher(
+            1,
+            16,
+            64,
+            controlled_delay_edf_profile(),
+            Arc::clone(&refresher),
+            ADMISSION_CHANNEL_CAPACITY,
+        );
+        let start = Instant::now();
+
+        let (active, active_rx) = make_request("active", 64);
+        queue.enqueue(active).await;
+        active_rx.await.unwrap().unwrap();
+
+        let mut req_b1 = enqueue_keyed_session_due_at(
+            &queue,
+            "req_b1",
+            "session-b",
+            start + Duration::from_secs(60),
+            Some(vec![LocalBlockHash(42)]),
+        )
+        .await;
+        let mut req_c1 = enqueue_keyed_session_due_at(
+            &queue,
+            "req_c1",
+            "session-c",
+            start + Duration::from_secs(95),
+            None,
+        )
+        .await;
+
+        // After 11s, worker 0 frees -> session-b (+60s) is promoted as stand-in and refreshes.
+        tokio::time::advance(Duration::from_secs(11)).await;
+        free_requests(&slots, &["active"]);
+        queue.update().await;
+        assert_eq!(refresher.calls.load(Ordering::Relaxed), 1);
+
+        // An urgent request (+20s) arrives in blocked session-c during the refresh.
+        let mut req_c_urgent = enqueue_keyed_session_due_at(
+            &queue,
+            "req_c_urgent",
+            "session-c",
+            start + Duration::from_secs(20),
+            None,
+        )
+        .await;
+
+        // Once the refresh ends, session-c's urgent arrival (+20s) must beat session-b (+60s).
+        refresher.release_one();
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(1)).await;
+        req_c_urgent.try_recv().unwrap().unwrap();
+        assert!(matches!(
+            req_b1.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        free_requests(&slots, &["req_c_urgent"]);
+        queue.update().await;
+        req_b1.try_recv().unwrap().unwrap();
+        free_requests(&slots, &["req_b1"]);
+        queue.update().await;
+        req_c1.try_recv().unwrap().unwrap();
+        free_requests(&slots, &["req_c1"]);
+        slots.assert_completely_drained(decay_now());
+    }
+
     /// Class credit decides which stale head refreshes, so weighted classes keep their shares
     /// while every head has waited past the threshold. One worker frees at a time, and each
     /// request costs many quanta, so only the credit tells the classes apart.
