@@ -669,6 +669,8 @@ navigation:
             path: pages/use-cases/reinforcement-learning/routing.md
           - page: Rollout Weight Updates
             path: pages/use-cases/reinforcement-learning/weight-updates.md
+          - page: Rollouts Across GPU Types
+            path: pages/use-cases/reinforcement-learning/gpu-type-pools.mdx
           - page: RL Profiling and Simulation
             path: pages/use-cases/reinforcement-learning/operations-and-simulation.md
           - section: RL Framework Integrations
