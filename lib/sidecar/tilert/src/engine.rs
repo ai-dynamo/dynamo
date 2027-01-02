@@ -749,11 +749,19 @@ impl LLMEngine for TilertSidecarEngine {
                         if token_ids.is_empty() {
                             continue;
                         }
+                        let first = first_line_ms.is_none();
                         first_line_ms.get_or_insert_with(|| millis(decode_started));
                         completion_tokens = completion_tokens
                             .saturating_add(u32::try_from(token_ids.len()).unwrap_or(u32::MAX));
+                        // The prefill's cached count is known now, and the terminal
+                        // never arrives once the client or a stop string ends the
+                        // stream.
+                        let completion_usage = (first && cached_tokens.is_some()).then(|| {
+                            request_usage(prompt_tokens, completion_tokens, cached_tokens)
+                        });
                         yield Ok(LLMEngineOutput {
                             token_ids,
+                            completion_usage,
                             ..Default::default()
                         });
                     }

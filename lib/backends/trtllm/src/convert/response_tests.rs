@@ -212,6 +212,50 @@ fn cached_prompt_tokens_reach_the_client_on_both_paths() {
     );
 }
 
+/// The terminal never arrives once the client or a stop string ends the
+/// stream, so a decode leg sends the handoff's count with its first token.
+#[test]
+fn a_decode_leg_reports_the_handoff_cache_hits_on_its_first_token() {
+    let first_two = |request: &PreprocessedRequest, mode| {
+        let mut state = ResponseState::new(request, mode);
+        let mut next = || {
+            state
+                .convert(token_response(vec![logprob_token(7, -0.1)]))
+                .expect("convert token")
+                .expect("delta")
+                .completion_usage
+        };
+        (next(), next())
+    };
+    for cached in [None, Some(0), Some(2)] {
+        let mut decode_request = request();
+        decode_request.prefill_result = Some(dynamo_backend_common::PrefillResult {
+            disaggregated_params: crate::disagg::session_to_json(fake_session()).expect("handoff"),
+            prompt_tokens_details: cached.map(|cached_tokens| {
+                dynamo_backend_common::PromptTokensDetails {
+                    cached_tokens: Some(cached_tokens),
+                    ..Default::default()
+                }
+            }),
+        });
+        let (first, second) = first_two(&decode_request, DisaggregationMode::Decode);
+        assert_eq!(
+            first
+                .as_ref()
+                .and_then(|usage| usage.prompt_tokens_details.as_ref())
+                .and_then(|details| details.cached_tokens),
+            cached
+        );
+        assert_eq!(
+            first.map(|usage| usage.completion_tokens),
+            cached.map(|_| 1)
+        );
+        assert!(second.is_none());
+    }
+    // Without a handoff the engine's count arrives only on the terminal.
+    assert_eq!(first_two(&request(), AGG), (None, None));
+}
+
 /// `Cancelled` must survive as itself; `Overloaded` must not become
 /// `WorkerOverloaded`. The only server site that emits `Overloaded` is the
 /// consumer-stall watchdog, so migrating on it would re-dispatch to a second

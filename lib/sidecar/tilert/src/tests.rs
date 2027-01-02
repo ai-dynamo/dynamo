@@ -513,6 +513,20 @@ async fn request_runs_prefill_then_streams_decode() {
         usage.prompt_tokens_details.as_ref().unwrap().cached_tokens,
         Some(2)
     );
+    // A stream that ends early still reports the prefill's cached count.
+    let first = outputs[0]
+        .completion_usage
+        .as_ref()
+        .expect("first-chunk usage");
+    assert_eq!(
+        first.prompt_tokens_details.as_ref().unwrap().cached_tokens,
+        Some(2)
+    );
+    assert!(
+        outputs[1..outputs.len() - 1]
+            .iter()
+            .all(|output| output.completion_usage.is_none())
+    );
 
     let shared = fakes.shared.lock().unwrap();
     let prefill = &shared.prefill_requests[0];
