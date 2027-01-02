@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# AIPerf trace-replay benchmark for Nemotron-3-Super DGDs.
+# AIPerf chat and agentic replays for Nemotron-3-Super on B200 and H200.
 #
-# One Job covers every variant (B200/H200 × chat/agent traces) — the
-# benchmark itself is identical regardless of GPU SKU. To target a specific
-# DGD, edit the env values below (and `metadata.name` / `labels.app` if you
-# run multiple jobs in the same namespace).
+# This Job requires a B200 or H200 frontend for pod affinity. Set the env
+# values below for the target DGD. For multiple Jobs in one namespace,
+# also change metadata.name and spec.template.metadata.labels.app.
+# For GB300, follow the gb300-agentic.yaml instructions in README.md.
 #
 # Runs a single concurrency value. To sweep concurrencies, restart the DGD
 # workers between runs so KV cache and prefix-cache state are reset — see

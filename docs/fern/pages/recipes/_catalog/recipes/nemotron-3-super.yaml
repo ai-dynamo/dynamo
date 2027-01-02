@@ -7,8 +7,8 @@ page: pages/recipes/model-recipes/nemotron-3-super.mdx
 provider: nvidia
 model:
   name: Nemotron-3-Super-120B-A12B
-  hf_id: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4 (B200) / -FP8 (H200)
-  precision: NVFP4 (B200) / FP8 (H200), FP8 KV
+  hf_id: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-NVFP4 (B200, GB300) / -FP8 (H200)
+  precision: NVFP4 (B200, GB300) / FP8 (H200), FP8 KV
 status: validated
 artifacts:
   recipe_specific_images:
@@ -120,11 +120,37 @@ targets:
   expected_performance:
     available: true
     summary: 62.94 tok/s/user, 851.0 tok/s/GPU @ c128, 2 replicas
+- id: agg-gb300-agentic
+  recommended: true
+  hardware:
+    gpu: GB300
+    count: 8
+  runtime:
+    framework: vLLM 0.35.0
+    image: nvcr.io/nvidia/ai-dynamo/vllm-runtime:1.8.0
+  topology: aggregated
+  techniques:
+  - tp4
+  - expert-parallel
+  - mtpv2-spec-dec-dl3
+  - kv-aware-routing
+  - deepep-low-latency
+  workload:
+    type: agentic
+    traffic: 64K/400 agentic Mooncake trace replay (15% subset, 3,541 requests at concurrency 192)
+    sla: TTFT p50 < 5,000 ms and AIPerf Gen TPS/user p50 >= 50 tok/s/user
+  deploy:
+    asset: recipes/nemotron-3-super/vllm/agg-gb300-agentic/deploy.yaml
+  benchmark:
+    tool: aiperf
+    asset: recipes/nemotron-3-super/perf/gb300-agentic.yaml
+  expected_performance:
+    available: true
+    summary: 256.67 ms TTFT p50, 70.72 tok/s/user p50, 1,743.35 output tok/s/GPU at concurrency 192 with KV events, 3,411 successes, 130 context rejections and 0 other errors
 related_benchmarks: []
 maintainer: null
 gaps:
 - no related Feature Benchmark page exists for this model
-- no SLA/goodput target in source
-- source perf table concurrencies don't match perf.yaml default (c24)
-- single shared perf.yaml serves all four targets
+- no SLA/goodput target for B200 or H200
+- B200 and H200 targets share perf.yaml and require overriding its default concurrency (24)
 - maintainer unknown

@@ -2082,7 +2082,7 @@ export const MODEL_EA_BUILDS: ModelEaBuild[] = [
     shipped: "Jun 4, 2026",
     gaPath: "dev-only",
     gaLabel: "Dev-only",
-    statusLine: "Requires the dedicated `vllm-runtime:1.3.0-nemotron-super-dev.1` image; the model-specific vLLM patches are not in the v1.3.0 release container.",
+    statusLine: "The B200 and H200 recipes require `vllm-runtime:1.3.0-nemotron-super-dev.1` for model-specific patches missing from v1.3.0. GB300 uses the standard `vllm-runtime:1.8.0` image.",
     recipeLabel: "Nemotron-3-Super recipe",
     recipeHref: "/dynamo/dev/recipes/nemotron-3-super",
     github: `${GH}v1.3.0-nemotron-super-dev.1`,
