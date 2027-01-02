@@ -2501,6 +2501,11 @@ MountPoint specifies where to mount the volume. If useAsCompilationCache is true
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 
+<ParamField path="subPath" type="string">
+Only used when UseAsCompilationCache is true
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
 <ParamField path="useAsCompilationCache" type="boolean" default="false">
 UseAsCompilationCache indicates this volume should be used as a compilation cache. Only vLLM gets cache environment variables and a default mount point; other engines require mountPoint and only get the PVC mounted.
 **Validation:** Optional: \&#123;\&#125;
@@ -2604,6 +2609,11 @@ pvcName references a user-created PVC by name. The PVC must exist in the same na
 
 <ParamField path="mountPath" type="string">
 mountPath overrides the backend-specific default mount path. Only vLLM has a default; for other engines mountPath is required.
+**Validation:** Optional: \&#123;\&#125;
+</ParamField>
+
+<ParamField path="subPath" type="string">
+subPath override for the complication cache volume mount.
 **Validation:** Optional: \&#123;\&#125;
 </ParamField>
 </Accordion>

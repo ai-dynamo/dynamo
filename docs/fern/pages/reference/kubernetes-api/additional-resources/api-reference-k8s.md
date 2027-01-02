@@ -1641,6 +1641,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `name` _string_ | Name references a PVC name defined in the top-level PVCs map |  | Required: \{\} <br /> |
 | `mountPoint` _string_ | MountPoint specifies where to mount the volume.<br />If useAsCompilationCache is true and mountPoint is not specified,<br />only vLLM has a backend-specific default; other engines require<br />mountPoint. |  | Optional: \{\} <br /> |
+| `subPath` _string_ | Only used when UseAsCompilationCache is true |  | Optional: \{\} <br /> |
 | `useAsCompilationCache` _boolean_ | UseAsCompilationCache indicates this volume should be used as a compilation cache.<br />Only vLLM gets cache environment variables and a default mount point;<br />other engines require mountPoint and only get the PVC mounted. | false | Optional: \{\} <br /> |
 
 
@@ -1754,6 +1755,7 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `pvcName` _string_ | pvcName references a user-created PVC by name. The PVC must exist in<br />the same namespace as the DynamoGraphDeployment. |  | MinLength: 1 <br />Required: \{\} <br /> |
 | `mountPath` _string_ | mountPath overrides the backend-specific default mount path. Only vLLM<br />has a default; for other engines mountPath is required. |  | Optional: \{\} <br /> |
+| `subPath` _string_ | subPath override for the complication cache volume mount. |  | Optional: \{\} <br /> |
 
 
 #### ComponentCheckpointConfig

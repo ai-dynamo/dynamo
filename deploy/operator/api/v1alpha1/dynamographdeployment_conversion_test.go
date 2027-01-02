@@ -619,8 +619,11 @@ func TestDGD_HubSnapshotIsBaseAndV1alpha1OverlayWins(t *testing.T) {
 	if main.VolumeMounts[0].Name != testModelPVCName || main.VolumeMounts[0].MountPath != "/new-models" {
 		t.Fatalf("expected v1alpha1 volume mount name/path to win, got %#v", main.VolumeMounts[0])
 	}
-	if !main.VolumeMounts[0].ReadOnly || main.VolumeMounts[0].SubPath != "weights" {
-		t.Fatalf("expected hub-only volume mount fields to be preserved, got %#v", main.VolumeMounts[0])
+	// ReadOnly is a hub-only field and should be preserved.
+	// SubPath is an alpha-controlled field; since alpha's flat VolumeMounts
+	// doesn't set it, the live value (empty) should win over the preserved hub value.
+	if !main.VolumeMounts[0].ReadOnly || main.VolumeMounts[0].SubPath != "" {
+		t.Fatalf("expected hub-only ReadOnly to be preserved and alpha SubPath to win, got %#v", main.VolumeMounts[0])
 	}
 }
 
