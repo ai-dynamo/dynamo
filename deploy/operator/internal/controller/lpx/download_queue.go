@@ -115,6 +115,7 @@ func (q *downloadQueue) process(ctx context.Context, key string) {
 }
 
 func (q *downloadQueue) warn(owner *v1beta1.DynamoGraphDeployment, key string, job *download) {
+	key = truncateMessage(key, 512)
 	reason := "ModelDownloadFailed"
 	var note, action string
 	if job.failures == maxDownloadAttempts {

@@ -179,19 +179,17 @@ func (r *graphReconciler) reconcileExpiredPipelineRequests(
 	manageReplicas bool,
 ) error {
 	// Use the observed capacity to decide which ordinals are safe to remove.
-	replicas, removed := expiredPipelineRequestSuffix(requests, expired, pcsg.Spec.Replicas)
+	var minimum *int32
+	if manageReplicas {
+		minimum = pcsg.Spec.MinAvailable
+	}
+	replicas, removed := expiredPipelineRequestSuffix(requests, expired, pcsg.Spec.Replicas, minimum)
 	if len(removed) == 0 {
 		return nil
 	}
 
 	// Persist the lower PCSG count before asynchronous LPR/pod cleanup starts.
 	if manageReplicas {
-		if minimum := pcsg.Spec.MinAvailable; minimum != nil && replicas > 0 && replicas < *minimum {
-			replicas = min(*minimum, pcsg.Spec.Replicas)
-			removed = slices.DeleteFunc(removed, func(req *lpxv1alpha1.LPUPipelineRequest) bool {
-				return req.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex < int64(replicas)
-			})
-		}
 		if _, err := scaleDownPodCliqueScalingGroup(ctx, r, pcsg, replicas); err != nil {
 			return err
 		}
@@ -206,7 +204,7 @@ func (r *graphReconciler) reconcileExpiredPipelineRequests(
 func expiredPipelineRequestSuffix(
 	requests []*lpxv1alpha1.LPUPipelineRequest,
 	expired []*lpxv1alpha1.LPUPipelineRequest,
-	replicas int32,
+	replicas int32, minimum *int32,
 ) (int32, []*lpxv1alpha1.LPUPipelineRequest) {
 	if len(expired) == 0 {
 		return replicas, nil
@@ -244,5 +242,12 @@ func expiredPipelineRequestSuffix(
 	slices.SortFunc(removed[len(siblings):], func(a, b *lpxv1alpha1.LPUPipelineRequest) int {
 		return cmp.Compare(a.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex, b.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex)
 	})
-	return min(replicas, int32(first)), removed
+	remaining := min(replicas, int32(first))
+	if minimum != nil && remaining > 0 && remaining < *minimum {
+		remaining = min(*minimum, replicas)
+		removed = slices.DeleteFunc(removed, func(req *lpxv1alpha1.LPUPipelineRequest) bool {
+			return req.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex < int64(remaining)
+		})
+	}
+	return remaining, removed
 }

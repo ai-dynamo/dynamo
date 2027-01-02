@@ -308,8 +308,8 @@ func TestSchedulingFailureCoversPipelineRequests(t *testing.T) {
 			if tc.noStatus {
 				request.Status = nil
 			}
+			request.Spec.MaterializationTarget.PodCliqueScalingGroupRef = &lpxv1alpha1.PodCliqueScalingGroupReference{Name: "engine"}
 			if !tc.legacy {
-				request.Spec.MaterializationTarget.PodCliqueScalingGroupRef = &lpxv1alpha1.PodCliqueScalingGroupReference{Name: "engine"}
 				deployment.Status.FailedSchedulingStarts = map[string][]int64{"engine/": {pipelineRequestSchedulingStartedAt(request).Unix()}}
 			}
 			require.Equal(t, tc.wantCurrent, isSchedulingFailedConditionCurrent(deployment))
@@ -325,9 +325,13 @@ func TestLPXDeadlineCoverageAtScale(t *testing.T) {
 	request := newTestPipelineRequest(child, newTestPodCliqueSet(child), "request", time.Now().Add(-time.Hour), lpxv1alpha1.RequestPhasePending)
 	ref := &lpxv1alpha1.PodCliqueScalingGroupReference{}
 	request.Spec.MaterializationTarget.PodCliqueScalingGroupRef = ref
+	request.Annotations = map[string]string{}
+	start := request.Status.SchedulingStartedAt.Time
 	for group := range 16 {
-		ref.Name = fmt.Sprintf("workload-0-group-%d", group)
-		for ordinal := range 2400 {
+		ref.Name = fmt.Sprintf("workload-0-group-%d", group/2)
+		request.Annotations[pipelineRequestModelAnnotation] = fmt.Sprintf("model-%d", group%2)
+		for ordinal := range 2496 {
+			request.Status.SchedulingStartedAt = new(metav1.NewTime(start.Add(-time.Duration(group*2496+ordinal) * time.Second)))
 			ref.ReplicaIndex = int64(ordinal)
 			recordSchedulingStart(starts, request)
 		}
@@ -336,8 +340,19 @@ func TestLPXDeadlineCoverageAtScale(t *testing.T) {
 	raw, err := json.Marshal(child.Status)
 	require.NoError(t, err)
 	require.Less(t, len(raw), 512*1024)
-	t.Logf("Status with 38400 expired cycles uses %d bytes", len(raw))
-	require.True(t, coveredCycle(child, request))
+	t.Logf("Status with 39936 expired cycles uses %d bytes", len(raw))
+	child.Status.FailedSchedulingStarts = nil
+	require.NoError(t, json.Unmarshal(raw, &child.Status))
+	require.Equal(t, starts, child.Status.FailedSchedulingStarts)
+	for group := range 16 {
+		ref.Name = fmt.Sprintf("workload-0-group-%d", group/2)
+		request.Annotations[pipelineRequestModelAnnotation] = fmt.Sprintf("model-%d", group%2)
+		for _, ordinal := range []int64{0, 256, 2495} {
+			ref.ReplicaIndex = ordinal
+			request.Status.SchedulingStartedAt = new(metav1.NewTime(start.Add(-time.Duration(int64(group*2496)+ordinal) * time.Second)))
+			require.True(t, coveredCycle(child, request))
+		}
+	}
 	request.Status.SchedulingStartedAt = new(metav1.NewTime(request.Status.SchedulingStartedAt.Add(time.Second)))
 	require.False(t, coveredCycle(child, request))
 }

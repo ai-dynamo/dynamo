@@ -306,7 +306,7 @@ func TestExpiredPipelineRequestSuffix(t *testing.T) {
 			for _, index := range tc.expired {
 				expired = append(expired, requests[index])
 			}
-			replicas, removed := expiredPipelineRequestSuffix(requests, expired, tc.replicas)
+			replicas, removed := expiredPipelineRequestSuffix(requests, expired, tc.replicas, nil)
 			require.Equal(t, tc.wantReplicas, replicas)
 			var names []string
 			for _, request := range removed {

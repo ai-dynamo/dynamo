@@ -463,8 +463,8 @@ func (r *graphReconciler) reconcileWorkloads(
 			secondsByModel := pipelineRequestDeadlineSeconds(dgd, workload)
 			expired, next := pipelineRequestDeadlines(selected.retained, secondsByModel, deadlineAt)
 			if !scalingRequired && explicit != nil && len(expired) > 0 {
-				_, removed := expiredPipelineRequestSuffix(selected.observed(requests, expired), expired, pcsg.Spec.Replicas)
-				scalingRequired = len(removed) > 0
+				remaining, _ := expiredPipelineRequestSuffix(selected.observed(requests, expired), expired, pcsg.Spec.Replicas, pcsg.Spec.MinAvailable)
+				scalingRequired = remaining < pcsg.Spec.Replicas
 			}
 			expiredRequests = append(expiredRequests, expired...)
 			deadlineAt = next
@@ -528,7 +528,7 @@ func (r *graphReconciler) reconcileWorkloads(
 	// Scale owned groups only when the rollout permits replica writes.
 	capacityChanged, err := r.scaleDownWorkloadCapacity(ctx, pcsgs, explicitReplicas, scalingBlocked)
 	if err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, errors.Join(err, r.retireExternalRequests(ctx, deployment, external, pcsgs, requests))
 	}
 
 	// Retire released requests after scale-down, keeping all removed names pending.
@@ -566,7 +566,17 @@ func (r *graphReconciler) reconcileWorkloads(
 		return ctrl.Result{}, nil
 	}
 
-	if !waiting && len(removed) == 0 && !slices.ContainsFunc(missingRequests, func(request *lpxv1alpha1.LPUPipelineRequest) bool { return requests[request.Name] != nil }) {
+	if !waiting && !scalingBlocked && (scalingRequired || len(missingRequests) > 0) {
+		// A deadline failure can reach the API before its cache event.
+		latest := &v1alpha1.LPXGraphDeployment{}
+		if err := r.apiReader.Get(ctx, client.ObjectKeyFromObject(deployment), latest); err != nil {
+			return ctrl.Result{}, err
+		}
+		if latest.UID != deployment.UID || latest.Generation != deployment.Generation || !latest.DeletionTimestamp.IsZero() || isSchedulingFailedConditionCurrent(latest) {
+			return ctrl.Result{}, nil
+		}
+	}
+	if len(removed) == 0 && !slices.ContainsFunc(missingRequests, func(request *lpxv1alpha1.LPUPipelineRequest) bool { return requests[request.Name] != nil }) {
 		acknowledgeSchedulingRetry(deployment, requests)
 	}
 	if len(removed) > 0 {

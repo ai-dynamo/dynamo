@@ -992,8 +992,10 @@ func TestLPXDeadlineEditsPreserveOnlyExpiredCycles(t *testing.T) {
 		name        string
 		stagger     time.Duration
 		expireDraft bool
+		bound       bool
 	}{
 		{name: "retained target"},
+		{name: "bound during refresh", bound: true},
 		{name: "new draft deadline", expireDraft: true},
 		{name: "staggered draft", stagger: 10 * time.Second, expireDraft: true},
 	} {
@@ -1020,9 +1022,22 @@ func TestLPXDeadlineEditsPreserveOnlyExpiredCycles(t *testing.T) {
 			reconcileAndReload(t, r, child)
 			original := meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition).DeepCopy()
 			require.NotNil(t, original)
+			if tc.bound {
+				for _, desired := range selected.requests {
+					req := getTestPipelineRequest(t, ctx, r, child.Namespace, desired.Name)
+					req.Status = newTestPipelineRequest(child, pcs, req.Name, started, lpxv1alpha1.RequestPhaseBound).Status
+					require.NoError(t, r.Update(ctx, req))
+				}
+				r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/refresh"}}
+			}
 			target.Scheduling.AttemptDeadlineSeconds = new(int64(300))
 			updateTestDGD(t, r, child, dgd)
 			reconcileAndReload(t, r, child)
+			if tc.bound {
+				require.True(t, meta.IsStatusConditionFalse(child.Status.Conditions, schedulingFailedCondition))
+				require.Empty(t, child.Status.FailedSchedulingStarts)
+				return
+			}
 			require.Equal(t, original, meta.FindStatusCondition(child.Status.Conditions, schedulingFailedCondition))
 			if !tc.expireDraft {
 				target.Scheduling.AttemptDeadlineSeconds = new(int64(40))
@@ -1239,6 +1254,7 @@ func TestPipelineRequestDeadlineFailureMustPersistBeforeCleanup(t *testing.T) {
 	require.NoError(t, r.Get(ctx, request.NamespacedName, child))
 	require.False(t, meta.IsStatusConditionTrue(child.Status.Conditions, schedulingFailedCondition))
 
+	stale := child.DeepCopy()
 	t.Log("Persist the failure while leaving capacity and requests intact for this pass")
 	failStatus = false
 	result, err = r.Reconcile(ctx, request)
@@ -1264,6 +1280,10 @@ func TestPipelineRequestDeadlineFailureMustPersistBeforeCleanup(t *testing.T) {
 	require.Equal(t, failed, meta.FindStatusCondition(child.Status.Conditions, "Ready"))
 
 	processDownloads(t, r.downloads)
+	_, err = r.reconcileDeployment(ctx, stale)
+	require.True(t, apierrors.IsConflict(err), err)
+	require.Equal(t, 1, scaleWrites)
+	requirePipelineRequestNotFound(t, ctx, r.Client, pending.Namespace, pending.Name)
 	t.Log("A sticky failure neither polls nor restores the expired capacity")
 	result, err = r.Reconcile(ctx, request)
 	require.NoError(t, err)
@@ -2848,6 +2868,9 @@ func TestExhaustedRefreshAllowsScaleIn(t *testing.T) {
 					require.Positive(t, result.RequeueAfter)
 					require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(group), group))
 					require.EqualValues(t, 2, group.Spec.Replicas)
+					liveTail := getTestPipelineRequest(t, ctx, r, child.Namespace, tail.Name)
+					require.Equal(t, tail.UID, liveTail.UID)
+					require.True(t, liveTail.DeletionTimestamp.IsZero())
 				}
 				r.apiReader = baseClient
 			}
@@ -5222,6 +5245,7 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		firstExpired   int64
+		failWrite      string
 		secondDeadline *int64
 		secondExternal bool
 		secondHealthy  bool
@@ -5234,6 +5258,8 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 	}{
 		{name: "interior failure leaves the other engine's suffix removable", firstExpired: 0, secondDeadline: new(int64(60)), wantFirst: 3, wantSecond: 1, wantRequests: 4},
 		{name: "healthy neighbor survives failure cleanup", firstExpired: 2, secondHealthy: true, secondDeadline: new(int64(60)), wantFirst: 2, wantSecond: 2, wantRequests: 4},
+		{name: "scale conflict", failWrite: "scale", firstExpired: 2, secondDeadline: new(int64(60)), wantFirst: 3, wantSecond: 1, wantRequests: 4},
+		{name: "delete conflict", failWrite: "delete", firstExpired: 2, secondDeadline: new(int64(60)), wantFirst: 2, wantSecond: 1, wantRequests: 4},
 		{name: "independent expired suffixes", firstExpired: 2, secondDeadline: new(int64(60)), wantFirst: 2, wantSecond: 1, wantRequests: 3},
 		{name: "external engine retains capacity ownership", firstExpired: 2, secondExternal: true, secondDeadline: new(int64(60)), wantFirst: 2, wantSecond: 2, wantRequests: 3},
 		{name: "coherent update holds owned cleanup while external cleanup proceeds", firstExpired: 2, secondExternal: true, coherent: true, secondDeadline: new(int64(60)), wantFirst: 3, wantSecond: 2, wantRequests: 4},
@@ -5336,8 +5362,29 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 			require.Len(t, requests, 5)
 
 			t.Log("Apply each workload's suffix rule and capacity ownership independently")
+			base := r.Client
+			if tc.failWrite != "" {
+				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+					SubResourceUpdate: func(ctx context.Context, cl client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+						if tc.failWrite == "scale" && sub == "scale" && obj.GetName() == firstWorkload.ScalingGroup() {
+							return errors.New("scale conflict")
+						}
+						return cl.SubResource(sub).Update(ctx, obj, opts...)
+					},
+					Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						if req, ok := obj.(*lpxv1alpha1.LPUPipelineRequest); ok && req.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name == firstWorkload.ScalingGroup() {
+							return errors.New("delete conflict")
+						}
+						return cl.Delete(ctx, obj, opts...)
+					},
+				})
+			}
 			_, err = r.Reconcile(t.Context(), key)
-			require.NoError(t, err)
+			if tc.failWrite != "" {
+				require.ErrorContains(t, err, tc.name)
+			} else {
+				require.NoError(t, err)
+			}
 			pcsgs, err := getPodCliqueScalingGroups(t.Context(), r.Client, pcs)
 			require.NoError(t, err)
 			require.Equal(t, tc.wantFirst, pcsgs[firstWorkload.ScalingGroup()].Spec.Replicas)
@@ -5390,6 +5437,13 @@ func TestIndependentLPXDeadlineCleanup(t *testing.T) {
 				require.Len(t, requests, 3)
 			}
 
+			if tc.failWrite != "" {
+				r.Client = base
+				reconcileAndReload(t, r, child)
+				requests, err = r.getPipelineRequests(t.Context(), pcs)
+				require.NoError(t, err)
+				require.Len(t, requests, 3)
+			}
 			t.Log("A failed generation must not republish either workload's retired requests")
 			_, err = r.Reconcile(t.Context(), key)
 			require.NoError(t, err)
@@ -5890,7 +5944,7 @@ func TestLPXScalingWaitsForCachedConfigurationAndCoherentCompletion(t *testing.T
 			require.Len(t, requests, 2, "pending Coherent acknowledgement preserves existing capacity and requests")
 
 			t.Log("Restart the reconciler without carrying transient scaling state")
-			r = &graphReconciler{Client: r.Client, downloads: r.downloads, recorder: r.recorder, config: r.config, runtimeConfig: r.runtimeConfig, modelRegistry: r.modelRegistry, dockerSecretRetriever: r.dockerSecretRetriever}
+			r = &graphReconciler{Client: r.Client, apiReader: r.apiReader, downloads: r.downloads, recorder: r.recorder, config: r.config, runtimeConfig: r.runtimeConfig, modelRegistry: r.modelRegistry, dockerSecretRetriever: r.dockerSecretRetriever}
 			result, err = r.Reconcile(ctx, key)
 			require.NoError(t, err)
 			require.Zero(t, result)

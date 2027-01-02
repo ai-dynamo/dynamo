@@ -131,6 +131,18 @@ func TestSharedDownload(t *testing.T) {
 		require.Contains(t, recorder.warnings[5], "recreated Warning ModelDownloadFailed")
 		require.Contains(t, recorder.warnings[5], "attempt 1/3: offline")
 		require.Contains(t, recorder.warnings[6], "attempt 2/3: offline")
+		q.releaseExcept(client.ObjectKeyFromObject(replacement), nil)
+		q.ensure(first, "build", run)
+		synctest.Wait()
+		time.Sleep(29 * time.Second)
+		q.ensure(replacement, "build", run)
+		synctest.Wait()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 8, calls.Load())
+		time.Sleep(29 * time.Second)
+		synctest.Wait()
+		require.EqualValues(t, 9, calls.Load())
 	})
 }
 
@@ -173,12 +185,13 @@ func TestSharedDownloadRefresh(t *testing.T) {
 }
 
 func TestEndpointChangeRequiresConfirmation(t *testing.T) {
+	buildID := modelDownloadTestBuildID + strings.Repeat("a", 1000)
 	child, dgd, _ := newLPXTestDGD(t, lpx.PipelineSingle)
-	dgd.Spec.Components[0].LPX.BuildID = modelDownloadTestBuildID
+	dgd.Spec.Components[0].LPX.BuildID = buildID
 	registry := newModelDownloadRegistry(t)
-	registry.err = map[string]error{modelDownloadTestBuildID: errors.New("unavailable" + strings.Repeat("界", 1000))}
+	registry.err = map[string]error{buildID: errors.New("unavailable" + strings.Repeat("界", 1000))}
 	r := newLPXTestReconciler(t, registry, child, dgd)
-	child.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: []string{modelDownloadTestBuildID}, LastCheckedAt: new(metav1.Now())}
+	child.Status.ModelDownload = &v1alpha1.ModelDownloadStatus{Builds: []string{buildID}, LastCheckedAt: new(metav1.Now())}
 	child.Status.ObservedGeneration = child.Generation
 	require.NoError(t, r.Status().Update(t.Context(), child))
 	r.config.Infrastructure.ModelExpressURL = checkpointTestModelExpressURL
@@ -190,7 +203,7 @@ func TestEndpointChangeRequiresConfirmation(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
 	processDownloads(t, r.downloads)
-	exhaustDownload(t, r.downloads, modelDownloadTestBuildID)
+	exhaustDownload(t, r.downloads, buildID)
 	for _, reason := range []string{"ModelDownloadFailed", "ModelDownloadFailed", "ModelDownloadExhausted"} {
 		require.NotEmpty(t, recorder.Events)
 		event := <-recorder.Events

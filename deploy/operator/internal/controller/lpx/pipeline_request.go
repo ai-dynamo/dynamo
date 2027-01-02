@@ -527,17 +527,24 @@ func (r *graphReconciler) removeReleasedAgentPod(ctx context.Context, pcsgs map[
 // deletePipelineRequests accepts already-validated LPRs. Terminating requests
 // remain pending; Grove and garbage collection own Pod cleanup.
 func (r *graphReconciler) deletePipelineRequests(ctx context.Context, requests []*lpxv1alpha1.LPUPipelineRequest) error {
+	var failures error
+	blocked := make(map[string]bool)
 	for _, request := range requests {
+		group := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name
+		if blocked[group] {
+			continue
+		}
 		if !request.DeletionTimestamp.IsZero() {
 			continue
 		}
 
 		if err := client.IgnoreNotFound(r.Delete(ctx, request, client.Preconditions{UID: &request.UID, ResourceVersion: &request.ResourceVersion})); err != nil {
-			return fmt.Errorf("delete LPUPipelineRequest %q: %w", request.Name, err)
+			blocked[group] = true
+			failures = errors.Join(failures, fmt.Errorf("delete LPUPipelineRequest %q: %w", request.Name, err))
 		}
 	}
 
-	return nil
+	return failures
 }
 
 // replicaCliquesMatch requires all roles at the desired revision, before Pods can schedule.
