@@ -46,6 +46,11 @@ class _SearchBudget:
         self.steps += work
 
 
+def _minimum_contribution(shortfall: int, cost: int) -> int:
+    """Cover the gap left by all later pools, rounded up to whole replicas."""
+    return ((shortfall + cost - 1) // cost) * cost if shortfall > 0 else 0
+
+
 def bounded_feasible_total(
     ranges: Sequence[tuple[int, int, int]],
     minimum: int,
@@ -86,11 +91,15 @@ def bounded_feasible_total(
     # Insertion order makes the bounded search deterministic. Remaining pools
     # retain their baseline, so reaching the band is already a complete witness.
     totals = {0: None}
+    remaining = largest - baseline
     for lower, upper, cost in ranges:
+        available = (upper - lower) * cost
+        remaining -= available
         following: dict[int, None] = {}
         for total in totals:
-            largest_extra = min((upper - lower) * cost, ceiling - total)
-            for extra in range(0, largest_extra + 1, cost):
+            smallest_extra = _minimum_contribution(needed - remaining - total, cost)
+            largest_extra = min(available, ceiling - total)
+            for extra in range(smallest_extra, largest_extra + 1, cost):
                 budget.consume()
                 candidate = total + extra
                 if candidate >= needed:
@@ -277,7 +286,8 @@ def plan_allocation(
         (pool for pool in policy.pools if available_releases.get(pool.pool_id, 0) > 0),
         key=lambda pool: pool.pool_id,
     )
-    if sum(available_releases.values()) < required:
+    available_total = sum(available_releases.values())
+    if available_total < required:
         return decision(AllocationReason.INSUFFICIENT_CAPACITY)
 
     # Above this bound, returning any reclaimed replica still meets the needed
@@ -292,6 +302,7 @@ def plan_allocation(
         reclaim = _cheapest_reclaim(
             donors,
             available_releases,
+            available_total,
             voluntary_releases,
             requester.priority,
             required,
@@ -328,6 +339,7 @@ def _voluntary_releases(
 def _cheapest_reclaim(
     donors: Sequence[PoolAllocationPolicy],
     available_releases: Mapping[str, int],
+    remaining: int,
     voluntary_releases: Mapping[str, int],
     requester_priority: int,
     required: int,
@@ -354,9 +366,12 @@ def _cheapest_reclaim(
     for index, pool in enumerate(donors):
         following: dict[int, tuple[tuple[int, ...], int, tuple[int, ...]]] = {}
         available = available_releases[pool.pool_id]
+        remaining -= available
+        cost = pool.gpu_per_replica
         for total, (class_totals, affected, reductions) in states.items():
+            smallest = _minimum_contribution(required - remaining - total, cost)
             largest = min(available, reclaim_ceiling - total)
-            for amount in range(0, largest + 1, pool.gpu_per_replica):
+            for amount in range(smallest, largest + 1, cost):
                 # Charge tuple construction and comparison by their sizes,
                 # so a very wide policy cannot bypass the search-work bound.
                 budget.consume(1 + len(priorities) + index + 1)

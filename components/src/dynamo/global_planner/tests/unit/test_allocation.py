@@ -453,6 +453,38 @@ def test_many_donors_with_small_growth_fit_the_default_search_budget():
     assert decision.plan.allocations_gpus == current | {"requester": 2, "donor-00": 28}
 
 
+def test_large_reclaim_fits_the_default_search_budget():
+    # The requester needs 112 of the 116 releasable GPUs.
+    costs = (1, 1, 2, 4) * 4 + (1, 1, 2)
+    donors = [
+        _pool(
+            f"batch-{index:02d}",
+            cost=cost,
+            minimum=cost,
+            maximum=8,
+            priority=index % 3,
+        )
+        for index, cost in enumerate(costs)
+    ]
+    policy = _policy(
+        *donors,
+        _pool("interactive", cost=8, minimum=8, maximum=160, priority=100),
+        floor=44,
+        ceiling=160,
+    )
+    current = {pool.pool_id: 8 for pool in policy.pools}
+
+    decision = plan_allocation(policy, current, "interactive", 15)
+
+    assert decision.admitted
+    # Only batch-11 can keep all four spare GPUs in the highest donor
+    # priority class without affecting an additional pool.
+    expected = {pool.pool_id: pool.min_gpus for pool in donors}
+    expected["batch-11"] = 8
+    expected["interactive"] = 120
+    assert decision.plan.allocations_gpus == expected
+
+
 @pytest.mark.parametrize(
     "value", [None, [], 3, {"requester": True}, {"requester": 1.0}, {}]
 )
@@ -688,7 +720,7 @@ def test_feasibility_matches_exhaustive_vectors_for_all_small_bands():
 def test_feasibility_exhaustion_is_distinct_from_infeasibility():
     with pytest.raises(AllocationSearchLimit, match="unknown"):
         bounded_feasible_total(
-            [(0, 10**30, 2)], 10**30 - 1, 10**30 - 1, max_search_steps=10
+            [(0, 10**30, 2)] * 2, 10**30 - 1, 10**30 - 1, max_search_steps=10
         )
     assert not bounded_feasible_total([(0, 2, 2)], 3, 3)
     assert bounded_feasible_total([(0, 2, 2)], 4, 4)

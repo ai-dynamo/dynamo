@@ -196,13 +196,39 @@ def test_fixed_global_total_admits_actual_heterogeneous_vector():
     assert policy.min_total_gpus == policy.max_total_gpus == 10
 
 
+def test_policy_accepts_a_feasible_band_near_aggregate_capacity():
+    pools = [
+        _pool(
+            pool_id=f"pool-{i}",
+            participant_id=f"prod/pool-{i}",
+            gpu_per_replica=1,
+            min_gpus=1,
+            max_gpus=16,
+        )
+        for i in range(32)
+    ]
+    policy = AllocationPolicy(min_total_gpus=510, max_total_gpus=512, pools=pools)
+    assert policy.min_total_gpus == 510
+
+
 def test_policy_feasibility_exhaustion_is_reported_as_unverified():
-    pool = _pool(gpu_per_replica=2, min_gpus=0, max_gpus=10**30)
+    # Either pool alone could cover the GPU floor, so the first range
+    # still has more viable prefixes than the search budget permits.
+    pools = [
+        _pool(
+            pool_id=f"pool-{i}",
+            participant_id=f"prod/pool-{i}",
+            gpu_per_replica=2,
+            min_gpus=0,
+            max_gpus=10**30,
+        )
+        for i in range(2)
+    ]
     with pytest.raises(ValidationError, match="unknown") as exc:
         AllocationPolicy(
             min_total_gpus=10**30 - 1,
             max_total_gpus=10**30 - 1,
-            pools=[pool],
+            pools=pools,
         )
     assert "no feasible whole-replica allocation" not in str(exc.value)
 
