@@ -454,8 +454,6 @@ fn migration_refreshes_prefill_annotations() {
     }
 }
 
-/// When the frontend never retries, an eligible request builds no migration
-/// state but keeps the canonical budget admission computes.
 #[test]
 fn requests_build_no_migration_state_when_the_frontend_never_retries() {
     use dynamo_frontend_protocols::response_merge::{

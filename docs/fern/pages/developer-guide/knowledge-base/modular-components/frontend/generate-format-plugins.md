@@ -124,7 +124,7 @@ When the frontend can retry, a native SGLang request migrates unless one of thes
 
 - The worker does not advertise `generate_engine_info` in its runtime data. Only workers that the Rust SGLang engine serves advertise it.
 - The engine does not report `skip_tokenizer_init: true`. Text cannot continue across workers.
-- `preferred_sampling_params` of the engine is not an object.
+- `preferred_sampling_params` of the engine is present but is neither `null` nor an object.
 - `max_new_tokens` has no finite value, or the request omits it and the engine has no preferred value.
 - The worker does not report `combined_token_limit`, or the prompt length plus `max_new_tokens` reaches that limit.
 - `min_new_tokens` is not a non-negative integer.

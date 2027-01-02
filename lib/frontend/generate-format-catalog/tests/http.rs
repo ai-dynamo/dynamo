@@ -637,8 +637,6 @@ async fn streaming_preserves_json_bytes_and_event_order() {
 #[path = "http/error_policy.rs"]
 mod error_policy;
 
-/// An eligible native request carries a continuation only when the frontend
-/// may retry it, and its canonical budget is the same either way.
 #[tokio::test]
 async fn native_requests_carry_a_continuation_only_when_the_frontend_migrates() {
     type Seen = (bool, Option<u32>);
