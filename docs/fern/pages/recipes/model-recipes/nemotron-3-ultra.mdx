@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: "Nemotron-3-Ultra"
-subtitle: "Serve Nemotron-3-Ultra with optimized Dynamo 1.4.0 and vLLM profiles on B200, GB200, and H200."
+subtitle: "Serve Nemotron-3-Ultra with optimized Dynamo 1.4.0 and vLLM profiles on B200, GB200, GB300, and H200."
 ---
 
 The Nemotron-3-Ultra recipe serves
@@ -32,6 +32,7 @@ hybrid KV cache management with Expert Parallelism disabled.
 | B200 | 1M | Aggregated | 2 × TP4 | 46 | `vllm/agg-b200-agentic-1M-kv-router/deploy.yaml` |
 | GB200 | 256K | Aggregated | 2 × TP4 | 96 | `vllm/agg-gb200-agentic-256K-kv-router/deploy.yaml` |
 | GB200 | 1M | Aggregated | 2 × TP4 | 48 | `vllm/agg-gb200-agentic-1M-kv-router/deploy.yaml` |
+| GB300 | 256K | Aggregated | 2 × TP4 | 96 | `vllm/agg-gb300-agentic-256K-kv-router/deploy.yaml` |
 | H200 | 256K | Aggregated | 2 × TP8 | 64 | `vllm/agg-h200-agentic-256K-kv-router/deploy.yaml` |
 | H200 | 1M | Aggregated | 2 × TP8 | 32 | `vllm/agg-h200-agentic-1M-kv-router/deploy.yaml` |
 | B200 | 256K | Disaggregated | 1P TP4 + 2D TP4 | 144 | `vllm/disagg-b200-agentic-256K/deploy.yaml` |
@@ -48,9 +49,18 @@ MRDMA and its four qualified RDMA interfaces.
 ## Prerequisites
 
 - A Kubernetes cluster with the Dynamo Platform installed and the DGD CRDs available.
-- Enough GPUs for the selected profile: 8 B200/GB200 or 16 H200 for aggregated profiles; 12
+- Enough GPUs for the selected profile: 8 B200/GB200/GB300 or 16 H200 for aggregated profiles; 12
   B200/GB200 or 24 H200 for 256K disaggregated profiles; 8 B200/GB200 or 16 H200 for 1M
   disaggregated profiles.
+- For GB300, two ARM64 nodes with four GPUs each. Each worker requests 750 GiB of host
+  memory and 20 GiB of ephemeral storage. Each worker uses a 64 GiB shared-memory volume.
+  The worker containers use `IPC_LOCK` and `SYS_RESOURCE` to lock memory and raise the
+  locked-memory limit. Allow 4 CPUs and 16 GiB for the frontend, plus 4 CPUs and 8 GiB for
+  the AIPerf client.
+- The GB300 worker tolerations apply only to the workers. The frontend and AIPerf Job
+  each need an eligible node. If all available nodes have `nvidia.com/gpu=present:NoSchedule`
+  or `kubernetes.io/arch=arm64:NoSchedule` taints, add matching tolerations to the frontend
+  `podTemplate.spec` and the AIPerf Job's `spec.template.spec` before deployment.
 - A `shared-model-cache` PVC containing the Ultra model view, or permission to create the
   approximately 1200 GiB PVC and populate it.
 - A Hugging Face token with access to the checkpoint when populating the model cache.
@@ -72,19 +82,44 @@ placement before applying a manifest.
 
 ## Prepare the model cache
 
-Create and populate the model cache, then validate the model view before deployment:
+Select the GPU for the download and deployment steps. Run the commands from the repository root
+in the same shell.
 
 ```bash
-# Edit storageClassName in model-cache.yaml first.
-kubectl apply -f recipes/nemotron-3-ultra/model-cache/model-cache.yaml -n ${NAMESPACE}
+GPU=gb300   # b200, gb200, gb300, or h200
+CACHE_DIR=recipes/nemotron-3-ultra/model-cache
+```
 
-kubectl apply -f recipes/nemotron-3-ultra/model-cache/model-download.yaml -n ${NAMESPACE}
-kubectl wait --for=condition=Complete \
-  job/nemotron-ultra-model-download -n ${NAMESPACE} --timeout=12h
+If `shared-model-cache` already exists, skip PVC creation. Otherwise, set `storageClassName`
+in `model-cache.yaml` before applying it.
 
-kubectl apply -f recipes/nemotron-3-ultra/model-cache/model-validate.yaml -n ${NAMESPACE}
+```bash
+kubectl apply -f "${CACHE_DIR}/model-cache.yaml" -n "${NAMESPACE}"
+```
+
+Skip the download if the cache already contains the required revision. For a fresh cache,
+the following command pins the checkpoint used for the GB300 256K benchmark and uses the
+default download Job for B200, GB200, and H200.
+
+```bash
+if [ "${GPU}" = gb300 ]; then
+  kubectl set env --local -f "${CACHE_DIR}/model-download.yaml" -o yaml \
+    MODEL_REVISION=02462641f13d3af838b904f48195b9bb8a1e4ebc | \
+    kubectl apply -n "${NAMESPACE}" -f -
+else
+  kubectl apply -f "${CACHE_DIR}/model-download.yaml" -n "${NAMESPACE}"
+fi
 kubectl wait --for=condition=Complete \
-  job/nemotron-ultra-model-validate -n ${NAMESPACE} --timeout=30m
+  job/nemotron-ultra-model-download -n "${NAMESPACE}" --timeout=12h
+```
+
+Validate the model files before deployment. The validation Job checks the required files
+but does not verify the checkpoint revision.
+
+```bash
+kubectl apply -f "${CACHE_DIR}/model-validate.yaml" -n "${NAMESPACE}"
+kubectl wait --for=condition=Complete \
+  job/nemotron-ultra-model-validate -n "${NAMESPACE}" --timeout=30m
 ```
 
 The runtime image and model weights are decoupled. The download Job writes the checkpoint to the
@@ -92,11 +127,10 @@ PVC; the deployment pods mount that validated model view.
 
 ## Deploy
 
-Deploy an aggregated profile:
+Deploy an aggregated profile using the GPU selected above. GB300 supports 256K only.
 
 ```bash
-GPU=h200       # b200, gb200, or h200
-CONTEXT=256K   # 256K or 1M
+CONTEXT=256K   # 256K only for GB300, otherwise 256K or 1M
 PROFILE=agg-${GPU}-agentic-${CONTEXT}-kv-router
 
 kubectl apply \
@@ -104,8 +138,7 @@ kubectl apply \
   -n ${NAMESPACE}
 ```
 
-Deploy the selected disaggregated profile. The qualified 256K topology is 1P2D; the qualified 1M
-topology is 1P1D:
+Disaggregated serving is available on B200, GB200, and H200. Use 1P2D for 256K and 1P1D for 1M.
 
 ```bash
 PROFILE=disagg-${GPU}-agentic-${CONTEXT}
@@ -124,12 +157,13 @@ kubectl get pods -n ${NAMESPACE} -w
 
 ## Smoke test
 
-Forward the selected deployment's frontend service. For example:
+For aggregated 256K serving, forward the frontend service for the GPU selected above.
+For other profiles, replace the service name with the frontend service for your deployment.
 
 ```bash
 kubectl port-forward \
-  svc/ultra-agg-h200-256k-kv-router-frontend 8000:8000 \
-  -n ${NAMESPACE}
+  "svc/ultra-agg-${GPU}-256k-kv-router-frontend" 8000:8000 \
+  -n "${NAMESPACE}"
 ```
 
 Verify model discovery and chat completions:
@@ -151,7 +185,10 @@ curl http://localhost:8000/v1/chat/completions \
 
 ## Benchmark
 
-All profiles share one AIPerf Job and runner. Edit the Job environment for the selected DGD,
+For GB300, follow the [aggregated replay commands](https://github.com/ai-dynamo/dynamo/blob/main/recipes/nemotron-3-ultra/perf/README.md#gb300-aggregated-replay)
+to run the 256K profile at concurrency 96 on eight GPUs.
+
+For other profiles, edit the shared Job environment for the selected DGD,
 frontend endpoint, context, reference concurrency, GPU count, and worker count before applying it:
 
 ```bash
@@ -173,9 +210,9 @@ for the source files.
 ## Expected Performance
 
 Each profile was benchmarked at the reference concurrency listed in the [Profiles](#profiles)
-table above, on the agentic Moontrace replay. `User output tok/s` is Gen TPS/user p50 from AIPerf;
-`System output tok/s/GPU` is aggregate output TPS divided by GPU count. SLA: P50 TTFT under 5 s and
-P50 output at or above 50 tok/s/user. All twelve profiles below meet it.
+table above on the agentic Moontrace replay. **User output tok/s** is Gen TPS/user p50 from AIPerf.
+**System output tok/s/GPU** is aggregate output TPS divided by GPU count. The SLA requires
+p50 TTFT under 5 s and p50 output of at least 50 tok/s/user. All 13 profiles meet both targets.
 
 | GPU | Context | Topology | MTP | Concurrency | User output tok/s | System output tok/s/GPU | TTFT p50 (ms) |
 |---|---:|---|---|---:|---:|---:|---:|
@@ -183,6 +220,7 @@ P50 output at or above 50 tok/s/user. All twelve profiles below meet it.
 | B200 | 1M | Aggregated (2W) | none | 46 | 52.00 | 255.95 | 180 |
 | GB200 | 256K | Aggregated (2W) | 5-token | 96 | 51.15 | 665.95 | 612 |
 | GB200 | 1M | Aggregated (2W) | none | 48 | 51.21 | 269.55 | 274 |
+| GB300 | 256K | Aggregated (2W) | 5-token | 96 | 56.67 | 745.56 | 538 |
 | H200 | 256K | Aggregated (2W) | 5-token | 64 | 51.94 | 203.58 | 565 |
 | H200 | 1M | Aggregated (2W) | none | 32 | 53.02 | 81.50 | 215 |
 | B200 | 256K | Disaggregated (1P2D) | none | 144 | 52.08 | 510.82 | 3681 |
@@ -191,6 +229,10 @@ P50 output at or above 50 tok/s/user. All twelve profiles below meet it.
 | GB200 | 1M | Disaggregated (1P1D) | none | 48 | 50.55 | 270.93 | 1696 |
 | H200 | 256K | Disaggregated (1P2D) | none | 72 | 56.30 | 136.96 | 4576 |
 | H200 | 1M | Disaggregated (1P1D) | none | 30 | 60.71 | 88.13 | 4309 |
+
+The GB300 run used two warmup bursts of 96 requests each. The measured replay included all
+3,541 requests. Of those, 3,411 succeeded and 130 exceeded the 262,144-token context limit
+(HTTP 400). AIPerf reports the p50 metrics for successful requests.
 
 At 256K, disaggregated profiles trail aggregated on both metrics: system output tok/s/GPU is 20%
 lower on B200 and GB200 and 33% lower on H200, and TTFT p50 is 5–8× higher. The aggregated 256K
