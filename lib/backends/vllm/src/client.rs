@@ -8,7 +8,9 @@ use std::future::Future;
 use std::time::Duration;
 
 use dynamo_backend_common::DynamoError;
-use dynamo_backend_common::transport::v14::{GrpcChannelPool, generate_stream};
+use dynamo_backend_common::transport::v14::{
+    GrpcChannelPool, NotServing, generate_stream, wait_until_serving,
+};
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout_at};
@@ -93,48 +95,19 @@ impl VllmClient {
         retry_interval: Duration,
     ) -> Result<(), DynamoError> {
         let started = Instant::now();
-        loop {
-            let mut client = HealthClient::new(self.pool.next_channel());
-            let last_status = match timeout_at(
-                deadline,
-                client.check(HealthCheckRequest {
-                    service: service.to_string(),
-                }),
-            )
+        wait_until_serving(&self.pool, service, deadline, retry_interval)
             .await
-            {
-                Ok(Ok(response)) => {
-                    let status = ServingStatus::try_from(response.into_inner().status)
-                        .unwrap_or(ServingStatus::Unknown);
-                    if status == ServingStatus::Serving {
-                        return Ok(());
-                    }
-                    format!("reported {}", status.as_str_name())
+            .map_err(|not_serving| match not_serving {
+                NotServing::Unavailable(status) => protocol_error(format!(
+                    "{service} is unavailable through the standard gRPC health API: {status}"
+                )),
+                NotServing::Deadline(last_status) => {
+                    dynamo_backend_common::error::cannot_connect(format!(
+                        "{service} did not become SERVING before the total vLLM startup deadline after {:?}: {last_status}",
+                        started.elapsed()
+                    ))
                 }
-                Ok(Err(status))
-                    if matches!(
-                        status.code(),
-                        tonic::Code::NotFound | tonic::Code::Unimplemented
-                    ) =>
-                {
-                    return Err(protocol_error(format!(
-                        "{service} is unavailable through the standard gRPC health API: {status}"
-                    )));
-                }
-                Ok(Err(status)) => format!("health check failed: {status}"),
-                Err(_) => "health check exceeded the startup deadline".to_string(),
-            };
-
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(dynamo_backend_common::error::cannot_connect(format!(
-                    "{service} did not become SERVING before the total vLLM startup deadline after {:?}: {last_status}",
-                    started.elapsed()
-                )));
-            }
-            let retry_at = now.checked_add(retry_interval).unwrap_or(deadline);
-            sleep_until(retry_at.min(deadline)).await;
-        }
+            })
     }
 
     /// Whether vLLM takes new requests now, by its `readiness` health service,

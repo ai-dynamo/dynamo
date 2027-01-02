@@ -8,8 +8,12 @@ use std::collections::HashMap;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
+use dynamo_backend_common::transport::v14::{GrpcChannelPool, NotServing, wait_until_serving};
+use dynamo_backend_common::transport::{
+    DEFAULT_MAX_GRPC_MESSAGE_SIZE, GrpcEndpoint, GrpcTransportConfig,
+};
 use dynamo_backend_common::{BackendError, DisaggregationMode, PreprocessedRequest};
 use dynamo_mocker::common::protocols::EngineType;
 use dynamo_model_card::model_card::ModelDeploymentCard;
@@ -25,6 +29,7 @@ use dynamo_vllm::proto::{
 use dynamo_vllm_mocker::{MockerServerConfig, ServerMode, VllmMockerService};
 use futures::stream::BoxStream;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::server::NamedService;
 use tonic::{Request, Response, Status};
@@ -55,6 +60,25 @@ pub struct Fixture {
 }
 
 impl Fixture {
+    pub async fn wait_until_inference_serving(
+        &self,
+        deadline: Instant,
+        retry_interval: Duration,
+    ) -> Result<(), NotServing> {
+        let endpoint = GrpcEndpoint::parse(&self.server.endpoint(), "test").unwrap();
+        let pool =
+            GrpcChannelPool::connect("test", &endpoint, GrpcTransportConfig::default(), true)
+                .await
+                .unwrap();
+        wait_until_serving(
+            &pool,
+            InferenceServer::<ControlledService>::NAME,
+            deadline,
+            retry_interval,
+        )
+        .await
+    }
+
     /// Sets what `Watch` reports for overall health (`""`); `Check` follows
     /// `set_health` instead.
     pub async fn set_overall_serving(&self, is_serving: bool) {

@@ -202,10 +202,13 @@ impl OpenEngineClient {
                 Err(_) => break,
             }
             let now = Instant::now();
-            let next_attempt = now + retry_interval;
-            if next_attempt >= deadline {
+            // A retry interval past the clock's range ends the wait, like one past the deadline.
+            let Some(next_attempt) = now
+                .checked_add(retry_interval)
+                .filter(|next| *next < deadline)
+            else {
                 break;
-            }
+            };
             let should_log = last_logged.as_ref().is_none_or(|(at, reason)| {
                 *reason != last || now.duration_since(*at) >= WAIT_LOG_INTERVAL
             });

@@ -11,14 +11,14 @@ use std::time::Duration;
 
 use dynamo_backend_common::error::{cannot_connect, connection_timeout, stream_incomplete};
 use dynamo_backend_common::transport::v14::{
-    GrpcChannelPool, response_status, status_to_dynamo, stream_status_to_dynamo,
+    GrpcChannelPool, NotServing, response_status, status_to_dynamo, stream_status_to_dynamo,
+    wait_until_serving,
 };
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, json_to_struct_v14};
 use dynamo_backend_common::{BackendError, DynamoError};
-use tokio::time::{Instant, sleep_until, timeout_at};
+use tokio::time::{Instant, timeout_at};
 use tonic_health_v14::pb::health_check_response::ServingStatus;
 use tonic_health_v14::pb::{HealthCheckRequest, health_client::HealthClient};
-use tonic_v14::Code;
 use tonic_v14::transport::Channel;
 use vllm_proto as pb;
 
@@ -179,50 +179,17 @@ impl PrefillClient {
                 "vLLM gRPC connection to {endpoint} exceeded the startup deadline"
             ))
         })??;
-        let client = Self { pool };
-        client
-            .wait_serving(deadline, transport.retry_interval)
-            .await?;
-        Ok(client)
-    }
-
-    async fn wait_serving(
-        &self,
-        deadline: Instant,
-        retry_interval: Duration,
-    ) -> Result<(), DynamoError> {
-        loop {
-            let mut health = HealthClient::new(self.pool.next_channel());
-            let check = health.check(HealthCheckRequest {
-                service: INFERENCE_SERVICE.to_string(),
-            });
-            let last = match timeout_at(deadline, check).await {
-                Ok(Ok(response)) => {
-                    let status = ServingStatus::try_from(response.into_inner().status)
-                        .unwrap_or(ServingStatus::Unknown);
-                    if status == ServingStatus::Serving {
-                        return Ok(());
-                    }
-                    format!("reported {}", status.as_str_name())
-                }
-                Ok(Err(status))
-                    if matches!(status.code(), Code::NotFound | Code::Unimplemented) =>
-                {
-                    return Err(cannot_connect(format!(
-                        "{INFERENCE_SERVICE} is unavailable through the standard gRPC health API: {status}"
-                    )));
-                }
-                Ok(Err(status)) => format!("health check failed: {status}"),
-                Err(_) => "health check exceeded the startup deadline".to_string(),
-            };
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(cannot_connect(format!(
+        wait_until_serving(&pool, INFERENCE_SERVICE, deadline, transport.retry_interval)
+            .await
+            .map_err(|not_serving| match not_serving {
+                NotServing::Unavailable(status) => cannot_connect(format!(
+                    "{INFERENCE_SERVICE} is unavailable through the standard gRPC health API: {status}"
+                )),
+                NotServing::Deadline(last) => cannot_connect(format!(
                     "{INFERENCE_SERVICE} did not become SERVING before the startup deadline: {last}"
-                )));
-            }
-            sleep_until((now + retry_interval).min(deadline)).await;
-        }
+                )),
+            })?;
+        Ok(Self { pool })
     }
 
     pub(crate) async fn prefill(

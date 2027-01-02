@@ -2435,6 +2435,7 @@ dependencies = [
  "tonic 0.13.1",
  "tonic 0.14.6",
  "tonic-health 0.13.1",
+ "tonic-health 0.14.6",
  "tower 0.5.3",
  "tracing",
  "tracing-opentelemetry",

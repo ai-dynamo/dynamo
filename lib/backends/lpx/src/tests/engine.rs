@@ -76,6 +76,22 @@ async fn a_stalled_or_unavailable_model_info_call_is_retried() {
 }
 
 #[tokio::test]
+async fn a_retry_interval_past_the_clocks_range_ends_the_model_info_wait() {
+    let fake = FakeEngine::new(AGG);
+    *fake.0.model_info_status.lock().unwrap() = Some(tonic::Code::Unavailable);
+    let server = FakeServer::start(fake).await;
+    let client = client(&server).await;
+    let startup_budget = Duration::from_secs(5);
+    let deadline = startup_deadline(startup_budget).unwrap();
+    let error = client
+        .wait_for_model_info(deadline, Duration::from_secs(u64::MAX), startup_budget)
+        .await
+        .expect_err("no retry fits before the deadline");
+    assert_backend(&error, BackendError::ConnectionTimeout);
+    assert_eq!(server.fake.0.model_info_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn a_stalled_server_info_call_stops_at_the_startup_deadline() {
     let fake = FakeEngine::new(AGG);
     *fake.0.server_info_stalls.lock().unwrap() = 1;

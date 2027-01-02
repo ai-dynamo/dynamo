@@ -1010,6 +1010,7 @@ async fn startup_fails_when_an_engine_cannot_be_checked() {
             .contains("unavailable through the standard gRPC health API"),
         "{error}"
     );
+    assert!(is_kind(&error, BackendError::CannotConnect), "{error}");
 
     let closed = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -1024,6 +1025,20 @@ async fn startup_fails_when_an_engine_cannot_be_checked() {
         .await
         .unwrap_err();
     assert!(is_kind(&error, BackendError::CannotConnect), "{error}");
+}
+
+#[tokio::test]
+async fn decode_with_a_retry_interval_past_the_clocks_range_fails_without_waiting() {
+    let fakes = start_fakes().await;
+    fakes.shared.lock().unwrap().unhealthy = true;
+    let decode = DecodeClient::new(HttpEndpoint::parse(&fakes.decode, "test").unwrap()).unwrap();
+    let deadline = Instant::now() + STEP;
+
+    let error = bounded(decode.wait_healthy(deadline, Duration::from_secs(u64::MAX)))
+        .await
+        .unwrap_err();
+    assert!(is_kind(&error, BackendError::CannotConnect), "{error}");
+    assert!(error.to_string().contains("HTTP 503"), "{error}");
 }
 
 #[tokio::test]
