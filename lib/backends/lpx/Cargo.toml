@@ -18,8 +18,6 @@ mm-routing = ["dynamo-trtllm/mm-routing"]
 
 [dependencies]
 dynamo-backend-common = { workspace = true, features = ["tonic-v14"] }
-# `logging::get_distributed_tracing_context` for W3C trace metadata and the
-# metrics label names.
 dynamo-runtime = { workspace = true }
 # Re-exports the `openengine` crate's `openengine.v1` types; see `src/lib.rs`.
 # The Mocker server (`lib/mocker/servers/trtllm`) reuses them the same way.
@@ -40,4 +38,3 @@ dynamo-backend-common = { workspace = true, features = ["testing"] }
 prost-types-v14 = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-stream = { workspace = true, features = ["net"] }
-tracing-subscriber = { workspace = true }

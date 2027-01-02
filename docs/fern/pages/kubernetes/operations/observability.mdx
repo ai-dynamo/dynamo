@@ -378,10 +378,33 @@ For HTTP/protobuf, set `OTEL_EXPORTER_OTLP_PROTOCOL` to `http/protobuf`. Use sig
 only when traces and logs use different collectors.
 
 </Step>
+<Step title="Connect engine spans in sidecar mode" id="connect-engine-spans-in-sidecar-mode">
+
+In [sidecar mode](../model-deployment/migrate-to-sidecar-backends.md), apply the export settings to
+the `runtime` container. For vLLM, TensorRT-LLM, and LPX, the sidecar sends the `engine.generate`
+span's W3C `traceparent` and optional `tracestate` as gRPC metadata. Without a trace context, it
+omits both fields. To stay within gRPC header limits, the sidecar drops malformed `tracestate`
+values and those over 512 bytes while keeping a valid `traceparent`.
+
+Engine spans depend on the server running in the `main` container.
+
+- For **TensorRT-LLM** with OpenEngine, set `return_perf_metrics: true` in the YAML file passed to
+  `--extra_llm_api_options`. The engine uses these timings to create its `llm_request` span. Also pass
+  `--otlp_traces_endpoint http://otel-collector.observability.svc.cluster.local:4317`. Without this
+  flag, the engine exports no spans. For an HTTP/protobuf collector, set
+  `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf` on the `main` container and use
+  `http://otel-collector.observability.svc.cluster.local:4318/v1/traces` as the endpoint.
+- The **vLLM** Rust gRPC frontend does not yet consume trace metadata. Traces end at
+  `engine.generate` until the engine supports
+  [request tracing](https://github.com/vllm-project/vllm/issues/44757).
+- The **LPX** hybrid engine reads the metadata. The LPU-only engine ignores it.
+
+</Step>
 <Step title="Generate and inspect a trace" id="generate-and-inspect-a-trace">
 
 Apply the updated DGD and send an inference request through the frontend. In your tracing backend,
 find the frontend root request span and its child spans from participating Dynamo components.
+For TensorRT-LLM in sidecar mode, check that `llm_request` is a child of `engine.generate` in the same trace.
 Structured log events emitted inside the request can include the trace and span identifiers used for
 correlation.
 

@@ -10,8 +10,6 @@ use std::sync::atomic::Ordering;
 
 use dynamo_backend_common::FinishReason;
 use dynamo_backend_common::transport::startup_deadline;
-use tracing::Instrument;
-use tracing_subscriber::{Layer, layer::SubscriberExt};
 
 use super::fake::Behavior;
 use super::*;
@@ -408,33 +406,10 @@ async fn a_cancelled_decode_dispatch_is_not_abandoned_mid_flight() {
 async fn trace_context_rides_in_generate_metadata() {
     let server = FakeServer::start(FakeEngine::new(AGG)).await;
     let engine = started(&server, AGG).await;
-    collect(&engine, request()).await;
-    let recorded = server.fake.0.metadata.lock().unwrap().pop().unwrap();
-    assert!(recorded.is_empty());
-    // Only the request span has the trace fields this layer requires.
-    let subscriber = tracing_subscriber::registry().with(
-        dynamo_runtime::logging::DistributedTraceIdLayer.with_filter(
-            tracing_subscriber::filter::filter_fn(|metadata| metadata.name() == "handle_payload"),
-        ),
-    );
-    let _default = tracing::subscriber::set_default(subscriber);
-    let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
-    for (tracestate, expected) in [
-        ("vendor=value", Some("vendor=value")),
-        ("caf\u{e9}=1", None),
-    ] {
-        let span = tracing::info_span!(
-            "handle_payload",
-            trace_id = "0af7651916cd43dd8448eb211c80319c",
-            span_id = "b7ad6b7169203331",
-            tracestate,
-        );
-        collect(&engine, request()).instrument(span).await;
-        let recorded = server.fake.0.metadata.lock().unwrap().pop().unwrap();
-        assert_eq!(
-            recorded.get("traceparent").map(String::as_str),
-            Some(traceparent)
-        );
-        assert_eq!(recorded.get("tracestate").map(String::as_str), expected);
-    }
+    dynamo_backend_common::testing::check_generate_trace_metadata(async || {
+        let items = collect(&engine, request()).await;
+        assert!(!items.is_empty() && items.iter().all(Result::is_ok));
+        server.fake.0.metadata.lock().unwrap().pop().unwrap()
+    })
+    .await;
 }

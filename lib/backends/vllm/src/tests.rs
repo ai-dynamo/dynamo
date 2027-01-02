@@ -43,6 +43,7 @@ use pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams;
 struct FakeVllm {
     sequence_outputs: Option<Vec<pb::SequenceOutput>>,
     requests: Arc<Mutex<Vec<pb::GenerateRequest>>>,
+    generate_metadata: Arc<Mutex<Vec<tonic::metadata::MetadataMap>>>,
     data_parallel_rank_metadata: Arc<Mutex<Vec<Option<String>>>>,
     loras: Arc<Mutex<Vec<pb::LoraAdapter>>>,
     next_lora_id: Arc<AtomicI64>,
@@ -137,7 +138,8 @@ impl pb::inference_server::Inference for FakeVllm {
             .lock()
             .await
             .push(data_parallel_rank);
-        let request = request.into_inner();
+        let (metadata, _, request) = request.into_parts();
+        self.generate_metadata.lock().await.push(metadata);
         self.requests.lock().await.push(request.clone());
         if self.hang_before_headers.load(Ordering::SeqCst) {
             self.headers_pending.store(true, Ordering::SeqCst);
@@ -935,6 +937,20 @@ async fn encode_startup_rejects_non_multimodal_engine() {
             .to_string()
             .contains("encode mode requires a multimodal engine")
     );
+}
+
+#[tokio::test]
+async fn trace_context_rides_in_generate_stream_metadata() {
+    let (server, engine) = started_engine(model_info(), server_info()).await;
+    dynamo_backend_common::testing::check_generate_trace_metadata(async || {
+        let mut req = request();
+        req.routing.as_mut().unwrap().dp_rank = Some(1);
+        collect(&engine, req).await;
+        let metadata = server.service.generate_metadata.lock().await.pop().unwrap();
+        assert_eq!(metadata.get("x-data-parallel-rank").unwrap(), "1");
+        metadata
+    })
+    .await;
 }
 
 #[tokio::test]

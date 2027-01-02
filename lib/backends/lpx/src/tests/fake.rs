@@ -6,7 +6,6 @@
 
 use tonic_v14 as tonic;
 
-use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -62,8 +61,8 @@ pub(super) struct State {
     pub(super) load_calls: AtomicUsize,
 
     pub(super) requests: Mutex<Vec<pb::GenerateRequest>>,
-    /// The trace metadata each Generate call carried.
-    pub(super) metadata: Mutex<Vec<BTreeMap<String, String>>>,
+    /// The metadata each Generate call carried.
+    pub(super) metadata: Mutex<Vec<tonic::metadata::MetadataMap>>,
     pub(super) aborts: Mutex<Vec<String>>,
     /// Requests whose response stream the client dropped before it finished.
     pub(super) dropped: Mutex<Vec<String>>,
@@ -207,15 +206,8 @@ impl pb::inference_server::Inference for FakeEngine {
         &self,
         request: Request<pb::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
-        let trace = ["traceparent", "tracestate"]
-            .into_iter()
-            .filter_map(|key| {
-                let value = request.metadata().get(key)?.to_str().ok()?;
-                Some((key.to_string(), value.to_string()))
-            })
-            .collect();
-        self.0.metadata.lock().unwrap().push(trace);
-        let request = request.into_inner();
+        let (metadata, _, request) = request.into_parts();
+        self.0.metadata.lock().unwrap().push(metadata);
         self.0.requests.lock().unwrap().push(request.clone());
         let behavior = *self.0.behavior.lock().unwrap();
         if let Behavior::NeverOpens = behavior {
