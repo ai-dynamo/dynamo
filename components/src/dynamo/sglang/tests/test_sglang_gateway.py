@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -158,22 +159,112 @@ def test_validate_rejects_unsupported_modes(not_a_child, monkeypatch):
 
 
 @pytest.mark.parametrize("port", [None, "20380"])
-def test_forward_pass_metrics_gateway_guidance(not_a_child, monkeypatch, port):
+def test_forward_pass_metrics_gateway_needs_a_single_node_engine(
+    not_a_child, monkeypatch, port
+):
+    monkeypatch.delenv("DYN_SNAPSHOT_CONTROL_DIR", raising=False)
     if port is None:
         monkeypatch.delenv("DYN_FORWARDPASS_METRIC_PORT", raising=False)
     else:
         monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", port)
 
-    with pytest.raises(ValueError, match="forward-pass-metrics") as error:
+    gateway.validate_gateway_mode(
+        _server_args(4, enable_forward_pass_metrics=True, nnodes=1), _dyn(), 4
+    )
+    with pytest.raises(ValueError, match="multi-node") as error:
         gateway.validate_gateway_mode(
-            _server_args(4, enable_forward_pass_metrics=True), _dyn(), 4
+            _server_args(4, enable_forward_pass_metrics=True, nnodes=2), _dyn(), 4
         )
     message = str(error.value)
     assert ("DYN_FORWARDPASS_METRIC_PORT" in message) == (port is not None)
     assert "--gateway-workers 1" in message and "--tokenizer-worker-num 1" in message
     gateway.validate_gateway_mode(
-        _server_args(1, enable_forward_pass_metrics=True), _dyn(), 1
+        _server_args(1, enable_forward_pass_metrics=True, nnodes=2), _dyn(), 1
     )
+
+
+@pytest.mark.parametrize(
+    "backend,mode,child,warns",
+    [
+        ("kubernetes", None, False, True),
+        ("kubernetes", "pod", False, True),
+        ("kubernetes", "container", False, True),
+        ("etcd", None, False, False),
+        ("file", "container", False, False),
+        ("kubernetes", None, True, False),
+    ],
+)
+def test_warns_on_kubernetes_discovery(
+    not_a_child, monkeypatch, caplog, backend, mode, child, warns
+):
+    monkeypatch.delenv("DYN_SNAPSHOT_CONTROL_DIR", raising=False)
+    if mode is None:
+        monkeypatch.delenv("DYN_KUBE_DISCOVERY_MODE", raising=False)
+    else:
+        monkeypatch.setenv("DYN_KUBE_DISCOVERY_MODE", mode)
+    if child:
+        monkeypatch.setenv(gateway.ENV_PARENT_PID, "4242")
+    with caplog.at_level(logging.WARNING):
+        gateway.validate_gateway_mode(
+            _server_args(4), _dyn(discovery_backend=backend), 4
+        )
+    assert ("Kubernetes discovery" in caplog.text) == warns
+    if warns:
+        assert f"({mode or 'pod'} mode)" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "backend,mode,plane_arg,plane_env,rejected",
+    [
+        ("kubernetes", None, None, None, True),
+        ("kubernetes", "pod", "zmq", None, True),
+        ("kubernetes", "container", None, None, True),
+        ("kubernetes", "container", None, "zmq", True),
+        ("kubernetes", "pod", "nats", None, False),
+        ("kubernetes", "pod", None, "nats", False),
+        ("etcd", None, None, None, False),
+        ("file", "container", "zmq", None, False),
+    ],
+)
+def test_forward_pass_metrics_gateway_rejects_kubernetes_discovery_with_zmq(
+    not_a_child, monkeypatch, backend, mode, plane_arg, plane_env, rejected
+):
+    monkeypatch.delenv("DYN_SNAPSHOT_CONTROL_DIR", raising=False)
+    monkeypatch.setenv("DYN_FORWARDPASS_METRIC_PORT", "20380")
+    if mode is None:
+        monkeypatch.delenv("DYN_KUBE_DISCOVERY_MODE", raising=False)
+    else:
+        monkeypatch.setenv("DYN_KUBE_DISCOVERY_MODE", mode)
+    if plane_env is None:
+        monkeypatch.delenv("DYN_EVENT_PLANE", raising=False)
+    else:
+        monkeypatch.setenv("DYN_EVENT_PLANE", plane_env)
+    args = _server_args(4, enable_forward_pass_metrics=True, nnodes=1)
+    dyn = _dyn(discovery_backend=backend, event_plane=plane_arg)
+
+    if not rejected:
+        gateway.validate_gateway_mode(args, dyn, 4)
+        return
+    with pytest.raises(ValueError, match="21006") as error:
+        gateway.validate_gateway_mode(args, dyn, 4)
+    message = str(error.value)
+    assert f"({mode or 'pod'} mode)" in message
+    assert "DYN_FORWARDPASS_METRIC_PORT" in message
+    assert "--gateway-workers 1" in message and "--tokenizer-worker-num 1" in message
+    # Without forward-pass metrics the same setup only warns, and one gateway passes.
+    gateway.validate_gateway_mode(_server_args(4, nnodes=1), dyn, 4)
+    gateway.validate_gateway_mode(
+        _server_args(1, enable_forward_pass_metrics=True, nnodes=1), dyn, 1
+    )
+
+
+def test_forward_pass_metrics_worker_id_only_in_gateway_children(
+    not_a_child, monkeypatch
+):
+    endpoint = SimpleNamespace(connection_id=lambda: 77)
+    assert gateway.forward_pass_metrics_worker_id(endpoint) is None
+    monkeypatch.setenv(gateway.ENV_PARENT_PID, "4242")
+    assert gateway.forward_pass_metrics_worker_id(endpoint) == "77"
 
 
 def test_validate_engine_routes_need_attach_api(monkeypatch):

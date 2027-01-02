@@ -51,6 +51,7 @@ from dynamo.sglang.capacity import (
 )
 from dynamo.sglang.gateway import (
     effective_gateway_workers,
+    forward_pass_metrics_worker_id,
     metrics_fanout_endpoint,
     owns_engine_metrics,
 )
@@ -489,6 +490,16 @@ class DynamoSglangPublisher:
         ipc_name = getattr(self.server_args, "forward_pass_metrics_ipc_name", None)
         if ipc_name is None:
             return []
+        # Gateway child 0 publishes the shared schedulers' FPM for the engine; its
+        # siblings only follow the passes, for their own canary health checks.
+        publishes = owns_engine_metrics()
+        worker_id = forward_pass_metrics_worker_id(self.generate_endpoint)
+        if worker_id == getattr(
+            self.server_args, "forward_pass_metrics_worker_id", None
+        ):
+            # The frames already carry this identity (Kubernetes discovery, where
+            # every process of a pod shares one): skip the per-frame re-stamp copy.
+            worker_id = None
 
         try:
             from dynamo.llm import FpmEventRelay
@@ -502,9 +513,12 @@ class DynamoSglangPublisher:
         relays = []
         for ranks in local_fpm_rank_groups(self.server_args):
             sockets = [f"{ipc_name}.{rank}" for rank in ranks]
-            relay = FpmEventRelay.for_ranks(
-                self.generate_endpoint, ranks.start, sockets
-            )
+            if publishes:
+                relay = FpmEventRelay.for_ranks(
+                    self.generate_endpoint, ranks.start, sockets, worker_id=worker_id
+                )
+            else:
+                relay = FpmEventRelay.progress_only(self.generate_endpoint, sockets)
             relays.append(relay)
         self.fpm_relays = relays
         return self.fpm_relays

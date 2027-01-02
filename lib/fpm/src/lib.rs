@@ -11,6 +11,7 @@
 //! `dynamo_backend_common::kv_publisher::KvEventPublisher`, but is much simpler:
 //! no event transformation, no batching, no local indexer — just raw byte relay.
 
+pub mod msgpack;
 mod publish_policy;
 
 use publish_policy::{Frame, PublishPolicy, Sampler};
@@ -36,6 +37,15 @@ use dynamo_runtime::transports::zmq::sockets::{
 };
 
 const FPM_TOPIC: &str = "forward-pass-metrics";
+
+/// Model-card runtime-data key a worker sets to `false` when another process
+/// publishes the forward pass metrics of its engine under that process's
+/// identity, as in the SGLang multi-process gateway, where one child relays
+/// the shared schedulers' metrics. Consumers then do not report the worker as
+/// missing FPM, yet still join frames relayed under its id: the gateway
+/// processes of one pod can share a worker id.
+pub const FPM_PUBLISHER_KEY: &str = "dynamo.fpm.publisher";
+
 const FPM_VERSION: i32 = 1;
 /// Matches Python `_FpmPublisherThread.HEARTBEAT_INTERVAL`.
 const IDLE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
@@ -125,6 +135,21 @@ impl FpmEventRelay {
         first_rank: u32,
         zmq_endpoints: Vec<String>,
     ) -> Result<Self> {
+        Self::for_ranks_with_worker_id(endpoint, first_rank, zmq_endpoints, None)
+    }
+
+    /// Like [`FpmEventRelay::for_ranks`], but re-stamps every frame's
+    /// `worker_id` with `worker_id` when one is given.
+    ///
+    /// For an engine whose schedulers were started before the identity of the
+    /// process that serves its requests was known (the SGLang multi-process
+    /// gateway), so the frames carry a placeholder identity.
+    pub fn for_ranks_with_worker_id(
+        endpoint: Endpoint,
+        first_rank: u32,
+        zmq_endpoints: Vec<String>,
+        worker_id: Option<String>,
+    ) -> Result<Self> {
         anyhow::ensure!(
             !zmq_endpoints.is_empty(),
             "expected at least one FPM IPC endpoint"
@@ -141,11 +166,12 @@ impl FpmEventRelay {
             let publisher = rt.block_on(EventPublisher::for_endpoint(&endpoint, FPM_TOPIC))?;
             rt.spawn(Self::relay_loop(
                 sockets,
-                publisher,
+                Some(publisher),
                 relay.cancel.clone(),
                 trace,
                 EngineProgress::new(&endpoint),
                 sampler,
+                worker_id.clone(),
             ));
             Ok(())
         };
@@ -159,18 +185,59 @@ impl FpmEventRelay {
         Ok(relay)
     }
 
+    /// Subscribe to the ZMQ PUB endpoints of an engine whose forward-pass
+    /// metrics another process publishes, only to report completed passes to
+    /// this process's canary health check. Nothing reaches the event plane.
+    ///
+    /// For the SGLang multi-process gateway: every gateway child waits on the
+    /// shared schedulers, so each needs their progress, while only one of them
+    /// publishes the engine's metrics. Starts no task when canary health checks
+    /// are off.
+    pub fn progress_only(endpoint: Endpoint, zmq_endpoints: Vec<String>) -> Result<Self> {
+        anyhow::ensure!(
+            !zmq_endpoints.is_empty(),
+            "expected at least one FPM IPC endpoint"
+        );
+        let relay = Self {
+            cancel: CancellationToken::new(),
+        };
+        let progress = EngineProgress::new(&endpoint);
+        if !progress.enabled {
+            return Ok(relay);
+        }
+        let socket_count = zmq_endpoints.len();
+        endpoint
+            .component()
+            .drt()
+            .runtime()
+            .secondary()
+            .spawn(Self::relay_loop(
+                zmq_endpoints,
+                None,
+                relay.cancel.clone(),
+                None,
+                progress,
+                Sampler::new(PublishPolicy::Full, 0, socket_count),
+                None,
+            ));
+        Ok(relay)
+    }
+
     /// Shut down the relay task.
     pub fn shutdown(&self) {
         self.cancel.cancel();
     }
 
+    /// With no `publisher`, frames only report progress: they are neither
+    /// re-stamped, traced nor published.
     async fn relay_loop(
         mut zmq_endpoints: Vec<String>,
-        publisher: EventPublisher,
+        publisher: Option<EventPublisher>,
         cancel: CancellationToken,
         trace: Option<dynamo_telemetry::fpm_trace::FpmTrace>,
         mut progress: EngineProgress,
         mut sampler: Sampler<bytes::Bytes>,
+        worker_id: Option<String>,
     ) {
         let mut socket: Option<SubSocket> = None;
         let mut backoff = Backoff::new(Duration::from_millis(100), Duration::from_secs(5));
@@ -178,6 +245,7 @@ impl FpmEventRelay {
         let retry = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(retry);
         let mut ready = Vec::new();
+        let mut unstampable_frames: u64 = 0;
 
         loop {
             tokio::select! {
@@ -199,7 +267,27 @@ impl FpmEventRelay {
                             let mut frames = multipart_message(frames);
                             // ZMQ multipart: [topic, seq, payload]
                             if frames.len() == 3 {
-                                let payload = bytes::Bytes::from(frames.swap_remove(2));
+                                let mut payload = bytes::Bytes::from(frames.swap_remove(2));
+                                let Some(publisher) = publisher.as_ref() else {
+                                    progress.note_frame(&payload, None);
+                                    continue;
+                                };
+                                if let Some(worker_id) = worker_id.as_deref() {
+                                    match msgpack::restamp_worker_id(&payload, worker_id) {
+                                        Some(restamped) => payload = restamped.into(),
+                                        None => {
+                                            unstampable_frames += 1;
+                                            // 1st, 2nd, 4th, ...: visible without flooding the log.
+                                            if unstampable_frames.is_power_of_two() {
+                                                tracing::warn!(
+                                                    dropped = unstampable_frames,
+                                                    "FPM relay: frame has no worker_id to re-stamp; dropping it"
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                }
                                 // Before the publish, so a slow event plane does not
                                 // delay this frame's signal to the health check.
                                 let frame = if sampler.policy.is_on_change() {
@@ -742,11 +830,12 @@ mod tests {
         let cancel = CancellationToken::new();
         let relay = FpmEventRelay::relay_loop(
             vec!["invalid-transport://rank0".into()],
-            EventPublisher::for_endpoint(&endpoint, FPM_TOPIC).await?,
+            Some(EventPublisher::for_endpoint(&endpoint, FPM_TOPIC).await?),
             cancel.clone(),
             None,
             EngineProgress::new(&endpoint),
             Sampler::new(PublishPolicy::Full, 0, 1),
+            None,
         );
         tokio::pin!(relay);
         assert!(futures::poll!(&mut relay).is_pending());
@@ -754,6 +843,73 @@ mod tests {
         assert!(futures::poll!(&mut relay).is_pending());
         cancel.cancel();
         assert!(futures::poll!(&mut relay).is_ready());
+        drt.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn progress_only_relay_reports_completed_passes() -> Result<()> {
+        use dynamo_runtime::distributed::DistributedConfig;
+        use dynamo_runtime::transports::zmq::sockets::{bind_pub_socket, send_multipart};
+        use dynamo_runtime::{DistributedRuntime, Runtime};
+
+        let drt =
+            DistributedRuntime::new(Runtime::from_current()?, DistributedConfig::process_local())
+                .await?;
+        let endpoint = drt
+            .namespace("test")?
+            .component("worker")?
+            .endpoint("sibling");
+        let ipc = tempfile::tempdir()?;
+        let url = format!("ipc://{}/rank0", ipc.path().display());
+        let socket = bind_pub_socket(&url).await?;
+        let notifier = Arc::new(tokio::sync::Notify::new());
+        let progress = EngineProgress {
+            enabled: true,
+            notifier: Some(notifier.clone()),
+            ..EngineProgress::new(&endpoint)
+        };
+        let cancel = CancellationToken::new();
+        let relay = tokio::spawn(FpmEventRelay::relay_loop(
+            vec![url],
+            None,
+            cancel.clone(),
+            None,
+            progress,
+            Sampler::new(PublishPolicy::Full, 0, 1),
+            None,
+        ));
+        let frame = |wall_time: f64| {
+            rmp_serde::to_vec_named(&serde_json::json!({
+                "version": 1, "worker_id": "leader", "dp_rank": 0, "wall_time": wall_time,
+            }))
+        };
+
+        // A heartbeat (no completed pass) is not progress. PUB drops messages until
+        // the subscriber has joined, so keep sending until one gets through.
+        let heartbeat = frame(0.0)?;
+        let pass = frame(0.01)?;
+        let notified = notifier.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        for _ in 0..20 {
+            send_multipart(&socket, vec![vec![], vec![], heartbeat.clone()]).await?;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(futures::poll!(notified.as_mut()).is_pending());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                send_multipart(&socket, vec![vec![], vec![], pass.clone()]).await?;
+                tokio::select! {
+                    _ = &mut notified => return anyhow::Ok(()),
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+            }
+        })
+        .await??;
+
+        cancel.cancel();
+        relay.await?;
         drt.shutdown();
         Ok(())
     }

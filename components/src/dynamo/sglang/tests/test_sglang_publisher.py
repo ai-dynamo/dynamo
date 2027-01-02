@@ -938,7 +938,8 @@ def test_init_fpm_relay_groups_local_emitters(monkeypatch, layout, expected_grou
 
     class FakeFpmEventRelay:
         @classmethod
-        def for_ranks(cls, endpoint, first_rank, sockets):
+        def for_ranks(cls, endpoint, first_rank, sockets, *, worker_id=None):
+            assert worker_id is None
             relayed.append((first_rank, sockets))
             return cls()
 
@@ -974,6 +975,57 @@ def test_init_fpm_relay_groups_local_emitters(monkeypatch, layout, expected_grou
         (group[0], [f"ipc:///tmp/fpm.{rank}" for rank in group])
         for group in expected_groups
     ]
+
+
+@pytest.mark.parametrize(
+    "child_index, stamped, expected",
+    [
+        # etcd / file discovery: the leader's id differs, child 0 re-stamps.
+        ("0", "11", [("publish", "77"), ("publish", "77")]),
+        # Kubernetes discovery: the frames already carry child 0's id.
+        ("0", "77", [("publish", None), ("publish", None)]),
+        # Siblings only follow the passes for their canary health checks.
+        ("1", "11", [("progress", None), ("progress", None)]),
+    ],
+)
+def test_gateway_child_zero_alone_publishes_fpm_under_its_identity(
+    monkeypatch, child_index, stamped, expected
+):
+    """The leader stamps the shared schedulers' FPM with its own identity. Child 0
+    publishes it under its own identity, re-stamping only when the two differ;
+    its siblings publish none but still see each pass."""
+    monkeypatch.setenv("DYN_SGLANG_GATEWAY_PARENT_PID", "4242")
+    monkeypatch.setenv("DYN_SGLANG_GATEWAY_CHILD_INDEX", child_index)
+    relayed = []
+
+    class FakeFpmEventRelay:
+        @classmethod
+        def for_ranks(cls, endpoint, first_rank, sockets, *, worker_id=None):
+            relayed.extend([("publish", worker_id)] * len(sockets))
+            return cls()
+
+        @classmethod
+        def progress_only(cls, endpoint, sockets):
+            relayed.extend([("progress", None)] * len(sockets))
+            return cls()
+
+    monkeypatch.setattr("dynamo.llm.FpmEventRelay", FakeFpmEventRelay, raising=False)
+    server_args = SimpleNamespace(
+        forward_pass_metrics_ipc_name="ipc:///tmp/fpm",
+        forward_pass_metrics_worker_id=stamped,
+        dp_size=2,
+        enable_dp_attention=False,
+        nnodes=1,
+        node_rank=0,
+    )
+    publisher = DynamoSglangPublisher.__new__(DynamoSglangPublisher)
+    publisher.server_args = server_args
+    publisher.generate_endpoint = SimpleNamespace(connection_id=lambda: 77)
+    publisher.dynamo_args = SimpleNamespace()
+
+    publisher.init_fpm_relay()
+
+    assert relayed == expected
 
 
 def test_init_kv_event_publish_uses_effective_kv_event_setting():
