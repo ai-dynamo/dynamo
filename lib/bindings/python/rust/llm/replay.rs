@@ -365,7 +365,7 @@ fn run_offline_traffic(
             "replay output paths must differ from each other and trace files",
         ));
     }
-    let target = match load_replay_args_selection(
+    let args_selection = load_replay_args_selection(
         py,
         extra_engine_args,
         prefill_engine_args,
@@ -373,19 +373,21 @@ fn run_offline_traffic(
         num_workers,
         num_prefill_workers,
         num_decode_workers,
-    )? {
-        ReplayArgsSelection::Aggregated(args) => {
-            OfflineReplayTarget::Aggregated { args, num_workers }
-        }
-        ReplayArgsSelection::Disagg(config) => OfflineReplayTarget::Disaggregated(config),
-    };
+    )?;
     let router_mode = parse_replay_router_mode(router_mode)?;
     let prefill_load_estimator = load_replay_prefill_load_estimator(
         py,
         router_mode,
         router_config.as_ref(),
         ais_perf_config,
+        args_selection.prefill_args(),
     )?;
+    let target = match args_selection {
+        ReplayArgsSelection::Aggregated(args) => {
+            OfflineReplayTarget::Aggregated { args, num_workers }
+        }
+        ReplayArgsSelection::Disagg(config) => OfflineReplayTarget::Disaggregated(config),
+    };
     let router_config = load_replay_router_config(router_config, model_name)?;
     let capture_planner_details = scaling_policy.is_some() && capture_planner_details;
     let record_per_request = capture_per_request || report_jsonl_path.is_some();
@@ -777,6 +779,7 @@ pub fn run_mocker_trace_replay(
         router_mode,
         router_config.as_ref(),
         ais_perf_config,
+        args_selection.prefill_args(),
     )?;
     let router_config = load_replay_router_config(router_config, model_name)?;
     let record_per_request = report_jsonl_path.is_some();
@@ -1199,6 +1202,7 @@ pub fn run_mocker_synthetic_trace_replay(
         router_mode,
         router_config.as_ref(),
         ais_perf_config,
+        args_selection.prefill_args(),
     )?;
     let router_config = load_replay_router_config(router_config, model_name)?;
     let replay_mode = replay_mode.to_owned();
@@ -1311,6 +1315,16 @@ pub fn run_mocker_synthetic_trace_replay(
 enum ReplayArgsSelection {
     Aggregated(Box<MockerConfig>),
     Disagg(Box<dynamo_mocker::replay::OfflineDisaggReplayConfig>),
+}
+
+impl ReplayArgsSelection {
+    /// The engine args of the workers the KV router routes prefill to.
+    fn prefill_args(&self) -> &MockerConfig {
+        match self {
+            Self::Aggregated(args) => args,
+            Self::Disagg(config) => &config.prefill_args,
+        }
+    }
 }
 
 /// An online replay of aggregated workers, under a concurrency cap or at arrival times.
@@ -1573,6 +1587,7 @@ fn load_replay_prefill_load_estimator(
     router_mode: dynamo_mocker::replay::ReplayRouterMode,
     router_config: Option<&KvRouterConfig>,
     ais_perf_config: Option<&AisPerfConfig>,
+    prefill_args: &MockerConfig,
 ) -> PyResult<Option<dynamo_mocker::replay::ReplayPrefillLoadEstimator>> {
     if router_mode != dynamo_mocker::replay::ReplayRouterMode::KvRouter {
         if ais_perf_config.is_some() {
@@ -1603,9 +1618,9 @@ fn load_replay_prefill_load_estimator(
     }
 
     let Some(ais_perf_config) = ais_perf_config else {
-        return Err(PyException::new_err(
-            "router_prefill_load_model='ais' requires ais_perf_config",
-        ));
+        return dynamo_mocker::replay::engine_prefill_load_estimator(prefill_args)
+            .map(Some)
+            .map_err(to_pyerr);
     };
     Ok(Some(create_ais_prefill_load_estimator(
         py,

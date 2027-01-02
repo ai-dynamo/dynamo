@@ -77,7 +77,7 @@ pub(crate) fn engine_components(
 /// needs, such as a model tuned from profiler points that never mix prefill
 /// and decode, keeps the callback, which prices a mixed pass as a prefill plus
 /// a separate decode pass.
-fn offline_replay_components(args: &MockerConfig) -> Result<EngineComponents> {
+pub(crate) fn offline_replay_components(args: &MockerConfig) -> Result<EngineComponents> {
     let mut components = engine_components(args.clone(), false, false)?;
     let PerfModel::Ais { callback } = components.args.perf_model.as_ref() else {
         return Ok(components);
@@ -339,7 +339,7 @@ impl TimingModel for DynamoPerfTimingModel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::num::NonZeroU32;
 
     use aisim_core::engine::generalized::EngineIdentity;
@@ -571,7 +571,7 @@ mod tests {
     /// model: pure prefill 10 ms, pure decode 5 ms, and, when `mixed`, a pass
     /// that computes both 7 ms. The callback prices every query at 1 ms. The
     /// artifact lives in `dir`.
-    fn fitted_ais_args(dir: &std::path::Path, mixed: bool) -> MockerConfig {
+    pub(crate) fn fitted_ais_args(dir: &std::path::Path, mixed: bool) -> MockerConfig {
         let artifact = dir.join("learned.json");
         let store = |ms: f64| serde_json::json!({"baseline": ms, "trees": []});
         let mut stores = serde_json::json!({

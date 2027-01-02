@@ -7,6 +7,7 @@ mod default_selector;
 mod entrypoints;
 pub(crate) mod offline;
 mod online;
+mod prefill_load;
 mod router_controls;
 mod router_shared;
 mod validate;
@@ -34,6 +35,7 @@ pub use artifacts::native_g1_parent_chain_artifact;
 pub use artifacts::{
     ReplayTimedKvEvent, ReplayTimedOutputSignal, ReplayTimedRequest, ReplayWorkerArtifacts,
 };
+pub use prefill_load::engine_prefill_load_estimator;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplayRouterMode {
     RoundRobin,
