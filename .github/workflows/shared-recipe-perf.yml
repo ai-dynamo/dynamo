@@ -33,8 +33,7 @@ jobs:
       run:
         shell: bash
     env:
-      # Read tbot's renewed credentials; every kubectl command selects its context.
-      KUBECONFIG: /teleport/kubeconfig.yaml
+      # KUBECONFIG comes from the runner; every kubectl command selects its context.
       KUBE_CONTEXT: nv-prd-dgxc.teleport.sh-dynamo-gcp-dev-02
       NAMESPACE: dynamo-nightly-dsv4
       RECIPE: ${{ inputs.recipe }}
