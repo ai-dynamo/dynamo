@@ -38,24 +38,44 @@ func TestOutputCopierScript(t *testing.T) {
 
 	const scriptTimeout = 15 * time.Second
 
+	const successStatus = "status: success\nphase: Done\nmessage: profiling complete\n"
+	// The error line write_profiler_status produces for a long error: PyYAML keeps it on
+	// one line, which is all the script's line-oriented `grep "^error:"` can read.
+	const longError = "No profiled layout fits the 8-GPU budget for Qwen/Qwen3-32B-FP8 on h200_sxm: " +
+		"the smallest layout that meets TTFT 600 ms and TPOT 25 ms needs 16 GPUs. " +
+		"Raise the GPU budget or relax the latency targets and resubmit the request."
+
 	tests := []struct {
-		name        string
-		withKubectl bool
-		wantExitOK  bool
-		wantStdout  string
-		wantStderr  string
+		name          string
+		withKubectl   bool
+		statusFile    string
+		wantExitOK    bool
+		wantStdout    string
+		wantStderr    string
+		wantConfigMap string
 	}{
 		{
 			name:        "kubectl missing",
 			withKubectl: false,
+			statusFile:  successStatus,
 			wantExitOK:  false,
 			wantStderr:  "kubectl",
 		},
 		{
 			name:        "kubectl available",
 			withKubectl: true,
+			statusFile:  successStatus,
 			wantExitOK:  true,
 			wantStdout:  "Saved profiling output to ConfigMap",
+		},
+		{
+			name:        "profiler failed with a long error",
+			withKubectl: true,
+			statusFile: "status: failed\ntimestamp: '2026-12-26T00:00:00Z'\nmessage: Profiling failed\n" +
+				"error: '" + longError + "'\n",
+			wantExitOK:    true,
+			wantStdout:    "Saved failure info to ConfigMap",
+			wantConfigMap: `profiler_error: "` + longError + `"`,
 		},
 	}
 
@@ -76,19 +96,20 @@ func TestOutputCopierScript(t *testing.T) {
 
 			if tt.withKubectl {
 				// Reports the profiler container as terminated for `get` and accepts every
-				// `apply`, which is all the script asks of kubectl on the success path.
+				// `apply`, printing the applied file so the test can check what reached the
+				// ConfigMap.
 				stub := "#!" + bashPath + "\n" +
 					"if [ \"$1\" = \"get\" ]; then echo '{\"terminated\":{\"exitCode\":0}}'; fi\n" +
+					"if [ \"$1\" = \"apply\" ]; then cat \"$3\"; fi\n" +
 					"exit 0\n"
 				if err := os.WriteFile(filepath.Join(binDir, "kubectl"), []byte(stub), 0o755); err != nil {
 					t.Fatalf("writing the kubectl stub: %v", err)
 				}
 			}
 
-			t.Log("Lay down the profiler output the script reads on the success path")
+			t.Log("Lay down the profiler output the script reads")
 			outputDir := t.TempDir()
-			statusFile := "status: success\nphase: Done\nmessage: profiling complete\n"
-			if err := os.WriteFile(filepath.Join(outputDir, "profiler_status.yaml"), []byte(statusFile), 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(outputDir, "profiler_status.yaml"), []byte(tt.statusFile), 0o644); err != nil {
 				t.Fatalf("writing profiler_status.yaml: %v", err)
 			}
 			finalConfig := "apiVersion: nvidia.com/v1alpha1\nkind: DynamoGraphDeployment\n"
@@ -164,6 +185,9 @@ func TestOutputCopierScript(t *testing.T) {
 			}
 			if tt.wantStderr != "" && !strings.Contains(stderr.String(), tt.wantStderr) {
 				t.Errorf("expected standard error to contain %q\nstderr:\n%s", tt.wantStderr, stderr.String())
+			}
+			if tt.wantConfigMap != "" && !strings.Contains(stdout.String(), tt.wantConfigMap) {
+				t.Errorf("expected the applied ConfigMap to contain %q\nstdout:\n%s", tt.wantConfigMap, stdout.String())
 			}
 		})
 	}

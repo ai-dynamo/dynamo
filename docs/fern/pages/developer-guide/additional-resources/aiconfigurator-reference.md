@@ -5,12 +5,23 @@ title: AIConfigurator Reference
 subtitle: Compare aggregated and disaggregated layouts before deployment
 ---
 
-This page is the full reference for the `aiconfigurator` compatibility command shipped in the
-[AISimulate](https://pypi.org/project/aisim/) Python distribution: sizing aggregated and
+This page is the full reference for the `aiconfigurator` command from release 0.12.0 of the
+[`aiconfigurator`](https://pypi.org/project/aiconfigurator/) Python package: sizing aggregated and
 disaggregated Dynamo deployments, generating deployment artifacts, and validating them. Dynamo does
-not depend on the separate `aiconfigurator` or `aiconfigurator-core` distributions. The AISimulate
-wheel exposes the `aisim` and `aisim_core` Python namespaces and retains the
-`aiconfigurator` command for CLI compatibility.
+not depend on the separate `aiconfigurator` or `aiconfigurator-core` distributions; install the
+release yourself as shown in [Quick Start](#quick-start).
+
+> [!NOTE]
+> The [AISimulate](https://pypi.org/project/aisim/) package (`aisim`), which a Dynamo installation
+> includes, also installs a command named `aiconfigurator`. In a shared environment, the package
+> installed last owns the command. This page describes release 0.12.0; if `aiconfigurator version`
+> prints another version, the command comes from `aisim` and its output differs from the examples
+> here.
+>
+> Release 0.12.0 is deprecated: each run logs a warning that it is planned for removal in
+> AIConfigurator 0.13.0 and points to AISimulate. For recommendations from the maintained
+> AISimulate models, see
+> [DynoSim Sweeps](../../cli/operations/simulation-with-dynosim/dynosim-sweeps.mdx).
 
 If you only need a parallelism layout for a DGD
 you are already authoring, use the shorter [Sizing with AIConfigurator](../../kubernetes/disaggregated-serving/sizing-with-aiconfigurator.mdx)
@@ -58,9 +69,11 @@ cluster.
 
 ### Aggregated vs Disaggregated Architecture
 
-AIConfigurator evaluates two deployment architectures and recommends the best one for your workload:
+AIConfigurator evaluates two deployment architectures and recommends the best one for your workload.
+The diagram shows example layouts on 8 GPUs; the walkthrough below reports the ranked results for its
+workload.
 
-![Aggregated, from the walkthrough's aggregated rank 1 on 8 GPUs: the frontend, with its router, sends each request to one of two TP4 workers, each running prefill and decode, and streams the tokens back. Disaggregated, from the disaggregated rank 1: the frontend sends the prompt to one of two TP2 prefill workers; the prefill worker hands the KV cache to one TP4 decode worker over NIXL; the decode worker generates the tokens, which stream back through the frontend.](../../../assets/img/simulation-agg-vs-disagg.svg)
+![Example layouts on 8 GPUs. Aggregated: the frontend, with its router, sends each request to one of two TP4 workers, each running prefill and decode, and streams the tokens back. Disaggregated: the frontend sends the prompt to one of two TP2 prefill workers; the prefill worker hands the KV cache to one TP4 decode worker over NIXL; the decode worker generates the tokens, which stream back through the frontend.](../../../assets/img/simulation-agg-vs-disagg.svg)
 
 ### When to Use Each Architecture
 
@@ -70,12 +83,17 @@ Two rules of thumb can also help: prefer disaggregated when the ISL/OSL ratio is
 
 ## Quick Start
 
-Use Python 3.11 through 3.13. Run the installation command from the Dynamo checkout root to use
-the AISimulate dependency declared by that checkout.
+Use Python 3.11 through 3.13. Install release 0.12.0 in its own virtual environment so that the
+`aiconfigurator` command comes from that release.
 
 ```bash
-# Install the distribution that provides the compatibility command
-python3 -m pip install -r container/deps/requirements.aisimulate.txt
+# Install the release that provides the command
+python3 -m venv .venv-aiconfigurator
+source .venv-aiconfigurator/bin/activate
+python3 -m pip install aiconfigurator==0.12.0
+
+# Confirm the command; this prints "aiconfigurator 0.12.0"
+aiconfigurator version
 
 # Optional: check whether the model/system/backend is covered
 aiconfigurator cli support \
@@ -89,17 +107,18 @@ aiconfigurator cli default \
   --total-gpus 8 \
   --system h200_sxm \
   --backend vllm \
-  --backend-version 0.12.0 \
   --isl 4000 \
   --osl 500 \
   --ttft 600 \
-  --tpot 16.67 \
+  --tpot 25 \
   --database-mode SILICON \
   --deployment-target dynamo-j2 \
   --save-dir ./results_vllm
 
-# Deploy on Kubernetes
-kubectl apply -f ./results_vllm/agg/top1/agg/k8s_deploy.yaml
+# Deploy on Kubernetes. Each run writes a new directory under --save-dir,
+# so select the most recent one.
+RUN_DIR=$(ls -dt ./results_vllm/Qwen/Qwen3-32B-FP8_* | head -n 1)
+kubectl apply -f "$RUN_DIR/agg/top1/k8s_deploy.yaml"
 ```
 
 ## Complete Walkthrough: vLLM on H200
@@ -118,7 +137,6 @@ aiconfigurator cli default \
   --ttft 600 \
   --tpot 25 \
   --backend vllm \
-  --backend-version 0.12.0 \
   --deployment-target dynamo-j2 \
   --generator-set K8sConfig.k8s_namespace=$YOUR_NAMESPACE \
   --generator-set K8sConfig.k8s_pvc_name=$YOUR_PVC \
@@ -132,63 +150,58 @@ aiconfigurator cli default \
 - `--isl` / `--osl`: Input/Output sequence lengths in tokens
 - `--ttft` / `--tpot`: SLA targets - Time To First Token (ms) and Time Per Output Token (ms)
 - `--backend`: Inference backend (`vllm`, `trtllm`, or `sglang`)
-- `--backend-version`: Backend version (e.g., `0.12.0` for vLLM)
+- `--backend-version`: Optional backend version. When omitted, AIConfigurator uses its default version for the system and logs the version it loaded (`0.24.0` for vLLM on `h200_sxm` in release 0.12.0). A version without performance data fails and lists the available versions.
 - `--deployment-target`: Artifact target. `dynamo-j2` generates Dynamo Kubernetes manifests; other targets are available in the upstream CLI.
 - `--save-dir`: Directory to save generated deployment configs
 
 ### Step 2: Review the Results
 
-AIConfigurator outputs a comparison of aggregated vs disaggregated deployment strategies:
+AIConfigurator prints a comparison of aggregated and disaggregated deployment strategies. Release
+0.12.0 prints the following for the Step 1 command:
 
 ```text
 ********************************************************************************
-*                     Dynamo aiconfigurator Final Results                      *
+*                         AIConfigurator Final Results                         *
 ********************************************************************************
   ----------------------------------------------------------------------------
   Input Configuration & SLA Target:
     Model: Qwen/Qwen3-32B-FP8 (is_moe: False)
     Total GPUs: 8
-    Best Experiment Chosen: disagg at 446.85 tokens/s/gpu (disagg 1.38x better)
+    Best Experiment Chosen: disagg at 363.29 tokens/s/gpu (disagg 1.52x better than agg)
   ----------------------------------------------------------------------------
   Overall Best Configuration:
-    - Best Throughput: 3,574.80 tokens/s
-    - Per-GPU Throughput: 446.85 tokens/s/gpu
-    - Per-User Throughput: 53.58 tokens/s/user
-    - TTFT: 453.18ms
-    - TPOT: 18.66ms
-    - Request Latency: 9766.51ms
+    - Best Throughput: 2,906.28 tokens/s
+    - Per-GPU Throughput: 363.29 tokens/s/gpu
+    - Per-User Throughput: 40.42 tokens/s/user
+    - Request Rate: 5.81 req/s
+    - TTFT: 509.16ms
+    - TPOT: 24.74ms
+    - Request Latency: 12853.92ms
   ----------------------------------------------------------------------------
   Pareto Frontier:
-      Qwen/Qwen3-32B-FP8 Pareto Frontier: tokens/s/gpu_cluster vs tokens/s/user
-     ┌─────────────────────────────────────────────────────────────────────────┐
-850.0┤ •• agg                                                                  │
-     │ ff disagg                                                               │
-     │ xx disagg best                                                          │
-     │                                                                         │
-708.3┤                                                                         │
-     │         f                                                               │
-     │         f                                                               │
-     │          fff                                                            │
-566.7┤             f                                                           │
-     │             f                                                           │
-     │              f                                                          │
-     │    ••         fffffffffffffffffx                                        │
-425.0┤     ••••                        ff                                      │
-     │        •••                       f                                      │
-     │           •••••                  f                                      │
-     │                ••••••••••        f                                      │
-283.3┤                          •••     f                                      │
-     │                             ••    f                                     │
-     │                               ••  f                                     │
-     │                                ••••f                                    │
-141.7┤                                   •f•                                   │
-     │                                     f•••••                              │
-     │                                      f    •••••••                       │
-     │                                       fffff      ••••                   │
-  0.0┤                                                      ••••               │
-     └┬─────────────────┬─────────────────┬─────────────────┬─────────────────┬┘
-      0                30                60                90               120
-tokens/s/gpu_cluster                tokens/s/user
+       Qwen/Qwen3-32B-FP8 Pareto Frontier: tokens/s/gpu_cluster vs tokens/s/user
+      +------------------------------------------------------------------------+
+1300.0+ ** agg                                                                 |
+      | ff disagg                                                              |
+      | xx disagg selected                                                     |
+1083.3+          *                                                             |
+      |           *                                                            |
+      |            **                                                          |
+ 866.7+             f**                                                        |
+      |              ffffff                                                    |
+ 650.0+                  **ff                                                  |
+      |                    **ff                                                |
+      |                       *fff                                             |
+ 433.3+                          *ffff*                                        |
+      |                               fffffx                                   |
+      |                                 *** f                                  |
+ 216.7+                                   ***f*                                |
+      |                                       fff***                           |
+      |                                          fff*****                      |
+   0.0+                                                  **                    |
+      ++-----------------+-----------------+----------------+-----------------++
+       0                20                40               60                80
+tokens/s/gpu_cluster                 tokens/s/user
 
   ----------------------------------------------------------------------------
   Deployment Details:
@@ -197,66 +210,81 @@ tokens/s/gpu_cluster                tokens/s/user
                gpus/replica = (p)gpus/worker * (p)workers + (d)gpus/worker * (d)workers; for Agg, gpus/replica = gpus/worker
                gpus/worker = tp * pp * dp = etp * ep * pp for MoE models; tp * pp for dense models (underlined numbers are the actual values in math)
 
-agg Top Configurations: (Sorted by tokens/s/gpu)
-+------+---------+--------------+---------------+--------+-----------------+-------------+-------------------+----------+--------------+-------------+----------+----+
-| Rank | backend | tokens/s/gpu | tokens/s/user |  TTFT  | request_latency | concurrency | total_gpus (used) | replicas | gpus/replica | gpus/worker | parallel | bs |
-+------+---------+--------------+---------------+--------+-----------------+-------------+-------------------+----------+--------------+-------------+----------+----+
-|  1   |   vllm  |    322.69    |     41.78     | 546.92 |     12490.03    |  64 (=32x2) |     8 (8=2x4)     |    2     |      4       |  4 (=4x1x1) |  tp4pp1  | 32 |
-|  2   |   vllm  |    293.94    |     44.43     | 593.10 |     11823.67    |  56 (=14x4) |     8 (8=4x2)     |    4     |      2       |  2 (=2x1x1) |  tp2pp1  | 14 |
-|  3   |   vllm  |    208.87    |     42.90     | 460.58 |     12093.52    |  40 (=40x1) |     8 (8=1x8)     |    1     |      8       |  8 (=8x1x1) |  tp8pp1  | 40 |
-+------+---------+--------------+---------------+--------+-----------------+-------------+-------------------+----------+--------------+-------------+----------+----+
+agg Top Configurations: (Ranked by tokens/s/gpu)
++------+---------+--------------+---------------+-------+--------+-----------------+-------------+-------------------+----------+--------------+-------------+----------+----+
+| Rank | backend | tokens/s/gpu | tokens/s/user | req/s |  TTFT  | request_latency | concurrency | total_gpus (used) | replicas | gpus/replica | gpus/worker | parallel | bs |
++------+---------+--------------+---------------+-------+--------+-----------------+-------------+-------------------+----------+--------------+-------------+----------+----+
+|  1   |   vllm  |    239.21    |     40.90     |  3.84 | 315.48 |     12516.09    |  48 (=12x4) |     8 (8=4x2)     |    4     |      2       |   2 (=2x1)  |  tp2pp1  | 12 |
+|  2   |   vllm  |    236.71    |     40.77     |  3.79 | 410.54 |     12648.54    |  48 (=6x8)  |     8 (8=8x1)     |    8     |      1       |   1 (=1x1)  |  tp1pp1  | 6  |
+|  3   |   vllm  |    172.62    |     47.08     |  2.77 | 241.07 |     10840.56    |  30 (=15x2) |     8 (8=2x4)     |    2     |      4       |   4 (=4x1)  |  tp4pp1  | 15 |
+|  4   |   vllm  |    120.96    |     41.00     |  1.94 | 204.50 |     12376.15    |  24 (=24x1) |     8 (8=1x8)     |    1     |      8       |   8 (=8x1)  |  tp8pp1  | 24 |
++------+---------+--------------+---------------+-------+--------+-----------------+-------------+-------------------+----------+--------------+-------------+----------+----+
 
-disagg Top Configurations: (Sorted by tokens/s/gpu)
-+------+---------+--------------+---------------+--------+-----------------+-------------+-------------------+----------+--------------+------------+----------------+-------------+-------+------------+----------------+-------------+-------+
-| Rank | backend | tokens/s/gpu | tokens/s/user |  TTFT  | request_latency | concurrency | total_gpus (used) | replicas | gpus/replica | (p)workers | (p)gpus/worker | (p)parallel | (p)bs | (d)workers | (d)gpus/worker | (d)parallel | (d)bs |
-+------+---------+--------------+---------------+--------+-----------------+-------------+-------------------+----------+--------------+------------+----------------+-------------+-------+------------+----------------+-------------+-------+
-|  1   |   vllm  |    446.85    |     53.58     | 453.18 |     9766.51     |  76 (=76x1) |     8 (8=1x8)     |    1     | 8 (=2x2+1x4) |     2      |    2 (=2x1)    |    tp2pp1   |   1   |     1      |    4 (=4x1)    |    tp4pp1   |   76  |
-|  2   |   vllm  |    446.85    |     41.14     | 453.18 |     12581.87    | 144 (=72x2) |     8 (8=2x4)     |    2     | 4 (=1x2+1x2) |     1      |    2 (=2x1)    |    tp2pp1   |   1   |     1      |    2 (=2x1)    |    tp2pp1   |   72  |
-|  3   |   vllm  |    333.73    |     40.22     | 453.18 |     12860.32    |  72 (=36x2) |     8 (8=2x4)     |    2     | 4 (=1x2+2x1) |     1      |    2 (=2x1)    |    tp2pp1   |   1   |     2      |    1 (=1x1)    |    tp1pp1   |   18  |
-+------+---------+--------------+---------------+--------+-----------------+-------------+-------------------+----------+--------------+------------+----------------+-------------+-------+------------+----------------+-------------+-------+
+disagg Top Configurations: (Ranked by tokens/s/gpu)
++------+---------+--------------+---------------+-------+--------+-----------------+-------------+-------------------+----------+--------------+------------+----------------+-------------+-------+------------+----------------+-------------+-------+
+| Rank | backend | tokens/s/gpu | tokens/s/user | req/s |  TTFT  | request_latency | concurrency | total_gpus (used) | replicas | gpus/replica | (p)workers | (p)gpus/worker | (p)parallel | (p)bs | (d)workers | (d)gpus/worker | (d)parallel | (d)bs |
++------+---------+--------------+---------------+-------+--------+-----------------+-------------+-------------------+----------+--------------+------------+----------------+-------------+-------+------------+----------------+-------------+-------+
+|  1   |   vllm  |    363.29    |     40.42     |  5.81 | 509.16 |     12853.92    |  78 (=39x2) |     8 (8=2x4)     |    2     | 4 (=1x1+3x1) |     1      |    1 (=1x1)    |    tp1pp1   |   1   |     3      |    1 (=1x1)    |    tp1pp1   |   13  |
+|  2   |   vllm  |    239.43    |     43.30     |  3.83 | 509.16 |     12034.57    |  48 (=48x1) |     8 (8=1x8)     |    1     | 8 (=2x1+3x2) |     2      |    1 (=1x1)    |    tp1pp1   |   1   |     3      |    2 (=2x1)    |    tp2pp1   |   16  |
+|  3   |   vllm  |    93.72     |     40.67     |  1.50 | 509.16 |     12778.08    |  20 (=20x1) |     8 (8=1x8)     |    1     | 8 (=4x1+1x4) |     4      |    1 (=1x1)    |    tp1pp1   |   1   |     1      |    4 (=4x1)    |    tp4pp1   |   20  |
++------+---------+--------------+---------------+-------+--------+-----------------+-------------+-------------------+----------+--------------+------------+----------------+-------------+-------+------------+----------------+-------------+-------+
+********************************************************************************
 ```
 
 **Reading the output:**
 - **tokens/s/gpu**: Overall throughput efficiency — higher is better
 - **tokens/s/user**: Per-request generation speed (inverse of TPOT)
+- **req/s**: Predicted request rate for the whole deployment
 - **TTFT**: Predicted time to first token
-- **concurrency**: Total concurrent requests across all replicas (e.g., `56 (=14x4)` means batch size 14 × 4 replicas)
-- **agg Rank 1** recommends TP4 with 2 replicas — simpler to deploy
-- **disagg Rank 1** recommends 2 prefill workers (TP2) + 1 decode worker (TP4). It has higher throughput but needs a fast KV transfer path between the prefill and decode workers: RDMA, or NVLink when they share a node and NVLink is enabled between pods. Without one, the KV cache moves over TCP.
+- **concurrency**: Total concurrent requests across all replicas (e.g., `48 (=12x4)` means batch size 12 × 4 replicas)
+- **agg Rank 1** recommends TP2 with 4 replicas — simpler to deploy
+- **disagg Rank 1** recommends 2 replicas, each with 1 prefill worker (TP1) and 3 decode workers (TP1). It has higher throughput but needs a fast KV transfer path between the prefill and decode workers: RDMA, or NVLink when they share a node and NVLink is enabled between pods. Without one, the KV cache moves over TCP.
 
 ### Step 3: Deploy on Kubernetes
 
-The `--save-dir` generates ready-to-use Kubernetes manifests:
+Each run writes its results to a new directory under `--save-dir`:
 
+```text
+<save-dir>/<org>/<model>_<system>_<backend>_isl<isl>_osl<osl>_ttft<ttft>_tpot<tpot>_<number>
 ```
-├── agg
-│   ├── best_config_topn.csv
-│   ├── exp_config.yaml
-│   ├── pareto.csv
-│   ├── top1
-│   │   ├── agg_config.yaml
-│   │   ├── bench_run.sh          # aiperf benchmark sweep script (bare-metal)
-│   │   ├── generator_config.yaml
-│   │   ├── k8s_bench.yaml        # aiperf benchmark sweep Job (Kubernetes)
-│   │   ├── k8s_deploy.yaml       # Kubernetes DynamoGraphDeployment
-│   │   └── run_0.sh
-│   ...
-├── disagg
-│   ├── best_config_topn.csv
-│   ├── exp_config.yaml
-│   ├── pareto.csv
-│   ├── top1
-│   │   ├── bench_run.sh          # aiperf benchmark sweep script (bare-metal)
-│   │   ├── decode_config.yaml
-│   │   ├── generator_config.yaml
-│   │   ├── k8s_bench.yaml        # aiperf benchmark sweep Job (Kubernetes)
-│   │   ├── k8s_deploy.yaml       # Kubernetes DynamoGraphDeployment
-│   │   ├── prefill_config.yaml
-│   │   ├── run_0.sh
-│   │   └── run_1.sh  (for multi-node setups)
-│   ...
-└── pareto_frontier.png
+
+`<org>/<model>` is the Hugging Face model ID. `<number>` is a random integer chosen at each run, so
+the path changes from run to run. The run logs the full path in a line that starts with
+`Saving results to`. For the Step 1 command, the directory holds ready-to-use Kubernetes manifests:
+
+```text
+results_vllm
+└── Qwen
+    └── Qwen3-32B-FP8_h200_sxm_vllm_isl4000_osl500_ttft600_tpot25_<number>
+        ├── agg
+        │   ├── best_config_topn.csv
+        │   ├── exp_config.yaml
+        │   ├── pareto.csv
+        │   ├── top1
+        │   │   ├── bench_run.sh          # aiperf benchmark sweep script (bare-metal)
+        │   │   ├── generator_config.yaml
+        │   │   ├── k8s_bench.yaml        # aiperf benchmark sweep Job (Kubernetes)
+        │   │   ├── k8s_deploy.yaml       # Kubernetes DynamoGraphDeployment
+        │   │   ├── per_ops_source.json
+        │   │   ├── run_0.sh
+        │   │   └── sflow.yaml
+        │   ...
+        ├── disagg
+        │   ├── best_config_topn.csv
+        │   ├── exp_config.yaml
+        │   ├── pareto.csv
+        │   ├── top1
+        │   │   ├── bench_run.sh          # aiperf benchmark sweep script (bare-metal)
+        │   │   ├── generator_config.yaml
+        │   │   ├── k8s_bench.yaml        # aiperf benchmark sweep Job (Kubernetes)
+        │   │   ├── k8s_deploy.yaml       # Kubernetes DynamoGraphDeployment
+        │   │   ├── run_0.sh
+        │   │   └── sflow.yaml
+        │   ...
+        └── pareto_frontier.png
 ```
+
+Each `topN` directory holds the files for the configuration ranked N in the matching Step 2 table.
 
 #### Prerequisites
 
@@ -286,10 +314,12 @@ Before deploying, ensure you have:
 
 #### Deploy the Configuration
 
-The generated `k8s_deploy.yaml` provides a starting point. You'll typically need to customize it for your environment:
+The generated `k8s_deploy.yaml` provides a starting point. You'll typically need to customize it for your environment.
+To apply the aggregated rank 1 manifest from the most recent run:
 
 ```bash
-kubectl apply -f ./results_vllm/agg/top1/agg/k8s_deploy.yaml
+RUN_DIR=$(ls -dt ./results_vllm/Qwen/Qwen3-32B-FP8_* | head -n 1)
+kubectl apply -f "$RUN_DIR/agg/top1/k8s_deploy.yaml"
 ```
 
 **Complete deployment example** with model cache and production settings:
@@ -382,13 +412,13 @@ AIC automatically generates AIPerf scripts along with Dynamo configs and stores 
 
 By default, AIPerf results will be saved in `/tmp/bench_artifacts` of the containers. If PVC name is specified in `--generator-set K8sConfig.k8s_pvc_name=$YOUR_PVC`, result artifacts will be saved in the PVC volume mount instead.
 
-![From the AIConfigurator output: concurrency 56, written 14x4 for batch size times replicas, maps to --concurrency 56; your ISL 4000 and OSL 500 map to --isl 4000 --osl 500; the model Qwen/Qwen3-32B-FP8 maps to -m Qwen/Qwen3-32B-FP8. Best practice adds --num-requests of at least 40 times the concurrency, and --extra-inputs ignore_eos:true so every request generates exactly OSL tokens.](../../../assets/img/simulation-aiperf-params.svg)
+![From the AIConfigurator output: concurrency 48, written 12x4 for batch size times replicas, maps to --concurrency 48; your ISL 4000 and OSL 500 map to --isl 4000 --osl 500; the model Qwen/Qwen3-32B-FP8 maps to -m Qwen/Qwen3-32B-FP8. Best practice adds --num-requests of at least 40 times the concurrency, and --extra-inputs ignore_eos:true so every request generates exactly OSL tokens.](../../../assets/img/simulation-aiperf-params.svg)
 
 | AIC Output | AIPerf Parameter | Notes |
 |------------|-----------------|-------|
-| `concurrency: 56 (=14x4)` | `--concurrency 56` | Use total concurrency when benchmarking via the frontend |
+| `concurrency: 48 (=12x4)` | `--concurrency 48` | Use total concurrency when benchmarking via the frontend |
 | ISL/OSL targets | `--isl 4000 --osl 500` | Match your AIC inputs |
-| - | `--num-requests 2240` | Use `concurrency × 40` minimum for statistical stability |
+| - | `--num-requests 1920` | Use `concurrency × 40` minimum for statistical stability |
 | - | `--extra-inputs "ignore_eos:true"` | Ensures exact OSL tokens generated |
 
 > **Note on concurrency**: AIC reports concurrency as `total (=bs × replicas)`. When benchmarking through the frontend (which routes to all replicas), use the total value. If benchmarking a single replica directly, use the per-replica `bs` value instead.
@@ -417,8 +447,8 @@ spec:
             -u http://dynamo-agg-frontend:8000 \
             --isl 4000 --isl-stddev 0 \
             --osl 500 --osl-stddev 0 \
-            --num-requests 2240 \
-            --concurrency 56 \
+            --num-requests 1920 \
+            --concurrency 48 \
             --streaming \
             --extra-inputs "ignore_eos:true" \
             --num-warmup-requests 40 \
@@ -432,7 +462,11 @@ kubectl logs -f -l job-name=aiperf-benchmark
 
 **Validated results** (Qwen3-32B-FP8, 8× H200, TP2×4 replicas, aggregated):
 
-| Metric | AIC Prediction | Actual (avg) | Status |
+The **AIC Prediction** column comes from an earlier AIConfigurator release, not from the release
+0.12.0 output in Step 2, which predicts 239.21 tokens/s/gpu at concurrency 48 for this layout. The
+**Actual** column holds the cluster measurements that were compared with that earlier prediction.
+
+| Metric | AIC Prediction (earlier release) | Actual (avg) | Status |
 |--------|---------------|--------------|--------|
 | TTFT (ms) | 509 | 209 | Better than target |
 | ITL/TPOT (ms) | 16.49 | 15.06 | Within 10% |
@@ -461,11 +495,10 @@ aiconfigurator cli default \
   --total-gpus 8 \
   --system h200_sxm \
   --backend vllm \
-  --backend-version 0.12.0 \
   --isl 2000 \
   --osl 2000 \
   --ttft 1000 \
-  --tpot 10 \
+  --tpot 25 \
   --save-dir ./results_long_output
 ```
 
@@ -486,11 +519,10 @@ exp_tp2:
   total_gpus: 8
   system_name: "h200_sxm"
   backend_name: "vllm"
-  backend_version: "0.12.0"
   isl: 4000
   osl: 500
   ttft: 600
-  tpot: 16.67
+  tpot: 25
   config:
     agg_worker_config:
       tp_list: [2]
@@ -502,11 +534,10 @@ exp_tp4:
   total_gpus: 8
   system_name: "h200_sxm"
   backend_name: "vllm"
-  backend_version: "0.12.0"
   isl: 4000
   osl: 500
   ttft: 600
-  tpot: 16.67
+  tpot: 25
   config:
     agg_worker_config:
       tp_list: [4]
@@ -530,9 +561,8 @@ aiconfigurator cli default \
   --total-gpus 8 \
   --system h200_sxm \
   --backend vllm \
-  --backend-version 0.12.0 \
   --isl 4000 --osl 500 \
-  --ttft 600 --tpot 16.67 \
+  --ttft 600 --tpot 25 \
   --save-dir ./results_tuned \
   --generator-set Workers.agg.kv_cache_free_gpu_memory_fraction=0.85 \
   --generator-set Workers.agg.max_num_seqs=2048
@@ -554,7 +584,7 @@ AIConfigurator's default predictions assume no cached prefix.
 
 ### Backends and Versions
 
-For a comprehensive breakdown of which model/system/backend/version combinations are supported in both aggregated and disaggregated modes, refer to the [**support matrix**](https://ai-dynamo.github.io/aiconfigurator/support-matrix/). The wheel packages its generated and tested per-system CSV data under `aisim_core/systems/support_matrix`.
+For a comprehensive breakdown of which model/system/backend/version combinations are supported in both aggregated and disaggregated modes, refer to the [**support matrix**](https://ai-dynamo.github.io/aiconfigurator/support-matrix/). Release 0.12.0 packages its generated and tested per-system CSV data under `aiconfigurator_core/systems/support_matrix`.
 
 You can also check if a system / framework version is supported via the `aiconfigurator cli support` command. For example:
 ```bash
@@ -571,7 +601,6 @@ aiconfigurator cli default \
   --total-gpus 16 \
   --system h200_sxm \
   --backend vllm \
-  --backend-version 0.12.0 \
   --ttft 200 --tpot 8
 
 # High throughput (batch processing)
@@ -588,7 +617,6 @@ aiconfigurator cli default \
   --total-gpus 16 \
   --system h200_sxm \
   --backend vllm \
-  --backend-version 0.12.0 \
   --request-latency 12000 \
   --isl 4000 --osl 500
 ```

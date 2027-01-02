@@ -22,17 +22,34 @@ for request-level offline simulation, and
 
 ## Prerequisites
 
-Use Python 3.11 through 3.13. From the Dynamo checkout root, install its declared AISimulate
-dependency, which provides the retained `aiconfigurator` sizing command:
+Use Python 3.11 through 3.13. The `aiconfigurator` command on this page comes from release 0.12.0
+of the [`aiconfigurator`](https://pypi.org/project/aiconfigurator/) package. Install that release
+in its own virtual environment and confirm the version:
 
 ```bash
-python3 -m pip install -r container/deps/requirements.aisimulate.txt
+python3 -m venv .venv-aiconfigurator
+source .venv-aiconfigurator/bin/activate
+python3 -m pip install aiconfigurator==0.12.0
+aiconfigurator version
 ```
+
+The last command prints `aiconfigurator 0.12.0`.
+
+<Note>
+The AISimulate package (`aisim`), which a Dynamo installation includes, also installs a command
+named `aiconfigurator`. In a shared environment, the package installed last owns the command. This
+page describes release 0.12.0; if `aiconfigurator version` prints another version, the command comes
+from `aisim` and its output differs from the examples here.
+
+Release 0.12.0 is deprecated: each run logs a warning that it is planned for removal in
+AIConfigurator 0.13.0 and points to AISimulate. For recommendations from the maintained AISimulate
+models, see [DynoSim Sweeps](../operations/simulation-with-dynosim/dynosim-sweeps.mdx).
+</Note>
 
 Collect:
 
 - the model ID or local checkpoint path
-- the backend and backend version
+- the backend
 - the GPU system
 - the total GPU budget
 - typical input and output sequence lengths
@@ -57,16 +74,19 @@ aiconfigurator cli default \
   --total-gpus 8 \
   --system h200_sxm \
   --backend vllm \
-  --backend-version 0.12.0 \
   --isl 4000 \
   --osl 500 \
   --ttft 600 \
-  --tpot 16.67
+  --tpot 25
 ```
 
 `--total-gpus` is the budget available to the local deployment. The selected system definition
 provides the assumed GPUs per node and communication characteristics. AIConfigurator does not inspect
 which GPUs or nodes are currently free.
+
+Without `--backend-version`, AIConfigurator uses its default engine version for the system and logs
+the version it loaded. To select another version, add `--backend-version`. A version without
+performance data fails and lists the available versions.
 
 </Step>
 <Step title="Apply a recommendation" id="apply-a-recommendation">
@@ -79,9 +99,14 @@ Choose a highly ranked row that meets the SLA. Translate its output into the loc
 | `replicas` | Number of worker processes to launch |
 | Prefill and decode rows | Separate worker pools for disaggregated serving |
 
-For example, apply a `tp4pp1` recommendation to a vLLM worker:
+The AIConfigurator environment does not include Dynamo. Leave it and activate the environment where
+Dynamo is installed before you launch workers. For example, apply a `tp4pp1` recommendation to a
+vLLM worker:
 
 ```bash
+deactivate
+# Activate the environment where Dynamo is installed, for example:
+# source .venv/bin/activate
 CUDA_VISIBLE_DEVICES=0,1,2,3 python -m dynamo.vllm \
   --model Qwen/Qwen3-32B-FP8 \
   --tensor-parallel-size 4
