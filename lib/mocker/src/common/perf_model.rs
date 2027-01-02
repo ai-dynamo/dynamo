@@ -8,6 +8,7 @@
 //! AI Configurator providers.
 
 use aisim_core::ForwardPassPerfModel;
+use aisim_core::engine::RankWork;
 use anyhow::{Context, Result};
 use ndarray::{Array1, Array2};
 use ndarray_interp::InterpolateError;
@@ -45,6 +46,14 @@ pub trait AisCallback: Send + Sync {
     /// Predict decode (generation) latency in ms.
     /// Parameters: (batch_size, isl, osl)
     fn predict_decode(&self, batch_size: usize, isl: usize, osl: usize) -> Result<f64>;
+
+    /// Predict the latency in ms of the one forward pass an attention-DP group
+    /// computes, `ranks` holding every rank's work in DP-rank order. `None`
+    /// when the model has no single query for that work: the pass is then
+    /// priced as separate prefill and decode phases. Offline replay asks for it.
+    fn predict_iteration(&self, _ranks: &[RankWork]) -> Result<Option<f64>> {
+        Ok(None)
+    }
 
     /// The canonical AIS model this callback queries, if any. Offline replay
     /// prices a fitted estimator's passes with it.
