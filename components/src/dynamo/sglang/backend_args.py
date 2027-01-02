@@ -179,7 +179,8 @@ class DynamoSGLangArgGroup(ArgGroup):
                 "Expose a trusted SGLang method under /engine/<path>. Use "
                 "'<path>[=<method>][:engine|tm]'; the target defaults to Engine. "
                 "May be repeated. DYN_SGLANG_ENGINE_ROUTES accepts "
-                "whitespace-separated descriptors."
+                "whitespace-separated descriptors; flag values are added after "
+                "those descriptors rather than replacing them."
             ),
         )
 
