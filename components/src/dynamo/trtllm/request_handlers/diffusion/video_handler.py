@@ -25,6 +25,7 @@ from dynamo.common.protocols.video_protocol import (
 )
 from dynamo.common.storage import get_fs, upload_to_fs
 from dynamo.common.utils.video_utils import encode_to_video_bytes
+from dynamo.llm.exceptions import InvalidArgument
 from dynamo.trtllm.configs.diffusion_config import DiffusionConfig
 from dynamo.trtllm.engines.diffusion_engine import DiffusionEngine
 from dynamo.trtllm.request_handlers.base_generative_handler import BaseGenerativeHandler
@@ -188,13 +189,19 @@ class VideoGenerationHandler(BaseGenerativeHandler):
 
         logger.info(f"Received generation request: {request_id}")
 
-        try:
-            # Parse request
-            req = parse_media_request(NvCreateVideoRequest, request)
-            nvext = req.nvext or VideoNvExt()
+        req = parse_media_request(NvCreateVideoRequest, request)
+        nvext = req.nvext or VideoNvExt()
+        response_format = req.response_format or "url"
+        output_format = req.output_format or "mp4"
+        if output_format != "mp4":
+            raise InvalidArgument("output_format must be 'mp4'")
 
-            # Parse parameters
+        try:
             width, height = self._parse_size(req.size)
+        except ValueError as error:
+            raise InvalidArgument(str(error)) from error
+
+        try:
             num_frames = self._compute_num_frames(req, nvext)
             num_inference_steps = (
                 nvext.num_inference_steps
@@ -236,17 +243,6 @@ class VideoGenerationHandler(BaseGenerativeHandler):
                     "VisualGen returned no output (VisualGenOutput is None)"
                 )
 
-            # Determine output format
-            response_format = req.response_format or "url"
-            if response_format not in ("url", "b64_json"):
-                raise ValueError(
-                    f"Unsupported response_format: {response_format!r}; expected 'url' or 'b64_json'"
-                )
-            output_format = req.output_format or "mp4"
-            if output_format != "mp4":
-                raise ValueError(
-                    f"Unsupported output_format: {output_format!r}; only 'mp4' is supported"
-                )
             fps = nvext.fps or self.config.default_fps
 
             # Encode media based on what the VisualGen returned
@@ -320,23 +316,9 @@ class VideoGenerationHandler(BaseGenerativeHandler):
 
             yield response.model_dump()
 
-        except Exception as e:
-            logger.error(f"Request {request_id} failed: {e}", exc_info=True)
-            inference_time = time.time() - start_time
-
-            error_response = NvVideosResponse(
-                id=request_id,
-                object="video",
-                model=request.get("model", "unknown"),
-                status="failed",
-                progress=0,
-                created=int(time.time()),
-                data=[],
-                error=str(e),
-                inference_time_s=inference_time,
-            )
-
-            yield error_response.model_dump()
+        except (TypeError, ValueError) as error:
+            # The request plane maps these exceptions to client errors by default.
+            raise RuntimeError("Video generation failed") from error
 
     def cleanup(self) -> None:
         """Cleanup handler resources."""

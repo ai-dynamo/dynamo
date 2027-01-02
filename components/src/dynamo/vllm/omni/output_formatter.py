@@ -36,9 +36,8 @@ non-streaming response, pass one ``AudioAggregateState`` as
 with that state after the engine finishes.
 
 Formatters return serialized response mappings, or ``None`` when a stage has no
-response to emit. Invalid request options may raise ``ValueError``;
-media-processing failures are normally represented by a modality response with
-``status="failed"``.
+response to emit. Invalid request options may raise ``ValueError``. Video
+processing failures propagate to the request plane as exceptions.
 
 The formatters are independent of engine construction and model loading, so
 aggregated handlers, disaggregated routers, and tests can share them.
@@ -334,7 +333,7 @@ class DiffusionFormatter:
         multimodal_output: dict[str, Any] | None = None,
         response_format: Optional[str] = None,
         output_format: Optional[str] = None,
-    ) -> Dict[str, Any] | None:
+    ) -> Dict[str, Any]:
         """Encode generated frames and optional audio as video responses.
 
         Args:
@@ -346,11 +345,11 @@ class DiffusionFormatter:
             output_format: Video container format; currently only ``"mp4"``.
 
         Returns:
-            Dict[str, Any] | None: Completed response, or a failed response for
-                invalid media metadata, mismatched durations, or encoding errors.
+            Dict[str, Any]: Completed video response.
 
         Raises:
             ValueError: If the response or output format is unsupported.
+            RuntimeError: If the generated media is invalid.
         """
         output_format = output_format or "mp4"
         response_format = response_format or "url"
@@ -456,18 +455,9 @@ class DiffusionFormatter:
                 data=data,
                 inference_time_s=time.time() - start_time,
             ).model_dump()
-        except Exception as e:
-            logger.error("Failed to encode video for request %s: %s", request_id, e)
-            return NvVideosResponse(
-                id=request_id,
-                object="video",
-                model=self._model_name,
-                status="failed",
-                progress=0,
-                created=int(time.time()),
-                data=[],
-                error=str(e),
-            ).model_dump()
+        except (TypeError, ValueError) as error:
+            # Invalid generated media is a worker error, not an invalid request.
+            raise RuntimeError("Video encoding failed") from error
 
     @staticmethod
     def _extract_multimodal_output(stage_output: Any) -> dict[str, Any]:

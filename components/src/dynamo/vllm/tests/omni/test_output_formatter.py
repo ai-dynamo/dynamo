@@ -454,31 +454,31 @@ class TestImageOutputFormat:
 
 class TestDiffusionFormatterVideo:
     @pytest.mark.asyncio
-    async def test_empty_frames_returns_video_error(self):
+    async def test_empty_frames_raise_video_error(self):
         from dynamo.common.utils.output_modalities import RequestType
 
         f = _make_diffusion_formatter()
         stage = MagicMock()
         stage.images = []
-        result = await f.format(
-            stage, "req-1", request_type=RequestType.VIDEO_GENERATION
-        )
-        assert result["object"] == "video"
-        assert result["status"] == "failed"
-        assert "No video outputs" in result["error"]
+        with pytest.raises(RuntimeError, match="Video encoding failed") as error:
+            await f.format(stage, "req-1", request_type=RequestType.VIDEO_GENERATION)
+        assert "No video outputs" in str(error.value.__cause__)
 
     @pytest.mark.asyncio
-    async def test_error_returns_failed_status(self):
+    async def test_encoder_exception_propagates(self):
         from unittest.mock import patch
 
         f = _make_diffusion_formatter()
-        with patch(
-            "dynamo.vllm.omni.output_formatter.normalize_video_frames",
-            side_effect=RuntimeError("boom"),
+        with (
+            patch(
+                "dynamo.vllm.omni.output_formatter.encode_to_video_bytes",
+                side_effect=RuntimeError("encoder failed"),
+            ),
+            pytest.raises(RuntimeError, match="encoder failed"),
         ):
-            chunk = await f._encode_video([MagicMock()], "req-1", fps=16)
-        assert chunk["status"] == "failed"
-        assert "boom" in chunk["error"]
+            await f._encode_video(
+                [np.zeros((2, 4, 4, 3), dtype=np.float32)], "req-1", fps=16
+            )
 
     @pytest.mark.asyncio
     async def test_muxes_video_audio_and_reports_metadata(self):
@@ -604,8 +604,11 @@ class TestDiffusionFormatterVideo:
             "audio_sample_rate": 32000,
         }
 
-        with patch("dynamo.vllm.omni.output_formatter.mux_video_audio_bytes") as mux:
-            result = await _make_diffusion_formatter()._encode_video(
+        with (
+            patch("dynamo.vllm.omni.output_formatter.mux_video_audio_bytes") as mux,
+            pytest.raises(RuntimeError, match="Video encoding failed") as error,
+        ):
+            await _make_diffusion_formatter()._encode_video(
                 video,
                 "req-duration-mismatch",
                 fps=24,
@@ -613,22 +616,23 @@ class TestDiffusionFormatterVideo:
                 response_format="b64_json",
             )
 
-        assert result["status"] == "failed"
-        assert "Audio/video duration mismatch" in result["error"]
+        assert "Audio/video duration mismatch" in str(error.value.__cause__)
         mux.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_rejects_non_positive_fallback_fps_before_encoding(self):
-        with patch("dynamo.vllm.omni.output_formatter.encode_to_video_bytes") as encode:
-            result = await _make_diffusion_formatter()._encode_video(
+        with (
+            patch("dynamo.vllm.omni.output_formatter.encode_to_video_bytes") as encode,
+            pytest.raises(RuntimeError, match="Video encoding failed") as error,
+        ):
+            await _make_diffusion_formatter()._encode_video(
                 [np.zeros((2, 4, 4, 3), dtype=np.float32)],
                 "req-invalid-fps",
                 fps=0,
                 response_format="b64_json",
             )
 
-        assert result["status"] == "failed"
-        assert "fps must be greater than zero" in result["error"]
+        assert "fps must be greater than zero" in str(error.value.__cause__)
         encode.assert_not_called()
 
     @pytest.mark.asyncio
