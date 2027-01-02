@@ -31,6 +31,9 @@ pub struct Cli {
     #[arg(long)]
     pub world: String,
 
+    #[command(flatten)]
+    pub standby: crate::standby::Options,
+
     /// A rank's front-end base URL as RANK=URL; repeat for every rank (for
     /// example 0=http://10.0.0.5:8000). RANK is the global data-parallel
     /// rank, which the front end reports as its engine id.
@@ -160,6 +163,7 @@ pub struct Member {
 impl Cli {
     /// Checks the arguments together and returns the members by rank.
     pub fn members(&self) -> Result<BTreeMap<u32, Member>> {
+        self.standby.validate()?;
         check_world_name(&self.world).map_err(|reason| anyhow!("--world {reason}"))?;
         let mut members = BTreeMap::new();
         for (rank, url) in &self.ranks {

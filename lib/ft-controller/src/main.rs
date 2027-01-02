@@ -69,6 +69,20 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli, members: BTreeMap<u32, Member>) -> Result<Outcome> {
+    // Without --state-dir (allowed with --dry-run only) nothing is persisted.
+    let rounds: Arc<dyn RoundStore> = match &cli.state_dir {
+        Some(dir) => Arc::new(FileRoundStore::new(dir, &cli.world)),
+        None => Arc::new(MemoryRoundStore::default()),
+    };
+    let standby = if cli.standby.enabled() {
+        let last = rounds.last()?;
+        Some(
+            dynamo_ft_controller::standby::Standby::new(&cli, &members, last.as_ref())
+                .map_err(|err| ConfigError(format!("standby configuration: {err:#}")))?,
+        )
+    } else {
+        None
+    };
     let client = http_client().context("cannot build the HTTP client")?;
     let mut ranks = BTreeMap::new();
     for (rank, member) in members {
@@ -86,16 +100,14 @@ async fn run(cli: Cli, members: BTreeMap<u32, Member>) -> Result<Outcome> {
             },
         );
     }
-    // Without --state-dir (allowed with --dry-run only) nothing is persisted.
-    let rounds: Arc<dyn RoundStore> = match &cli.state_dir {
-        Some(dir) => Arc::new(FileRoundStore::new(dir, &cli.world)),
-        None => Arc::new(MemoryRoundStore::default()),
-    };
     let escalator = Arc::new(CommandEscalator::new(
         cli.escalate_cmd.clone(),
         cli.escalate_timeout,
     ));
-    let controller = Controller::new(cli.settings(), ranks, rounds, escalator)?;
+    let mut controller = Controller::new(cli.settings(), ranks, rounds, escalator)?;
+    if let Some(standby) = standby {
+        controller = controller.with_standby(standby);
+    }
     let shutdown = shutdown_signal()?;
 
     let (events, mut received) = mpsc::unbounded_channel();

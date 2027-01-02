@@ -79,6 +79,7 @@ impl fmt::Display for EngineStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FtState {
     Recovering,
+    Completed,
     Failed,
     Unknown(String),
 }
@@ -87,6 +88,7 @@ impl FtState {
     pub fn parse(raw: &str) -> Self {
         match raw.to_ascii_lowercase().as_str() {
             "recovering" => Self::Recovering,
+            "completed" => Self::Completed,
             "failed" => Self::Failed,
             _ => Self::Unknown(raw.to_string()),
         }
@@ -227,6 +229,15 @@ pub fn round_params(
         params.insert("dp_store_port".to_string(), json!(store.port));
     }
     Value::Object(params)
+}
+
+/// A growth order has a target width, never a removal list or FT store.
+pub(crate) fn growth_request(request_id: &str, size: usize) -> Value {
+    json!({
+        "instruction": "scale_up",
+        "params": {"new_data_parallel_size": size},
+        "request_id": request_id,
+    })
 }
 
 /// Body of `GET {base}/v1/models`.

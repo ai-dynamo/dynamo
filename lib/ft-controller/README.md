@@ -11,6 +11,10 @@ front end through vLLM's own fault-tolerance HTTP API and, after a fault,
 either recovers the world in place (a `retry` or `scale_down` round) or
 escalates to the world's supervisor, which restarts the whole world.
 
+[Experimental standby restoration](STANDBY.md) can automatically restore
+missing ranks after a verified shrink. It requires a compatible vLLM build
+and an external supervisor. The default is `--restore-capacity=off`.
+
 This crate is phase 1 of the DEP: a standalone binary for one world, with a
 decision core that later hosts (Engine Group, the DEP #18892 world
 controller) can drive unchanged.
@@ -143,7 +147,7 @@ The GPU world must be set up as follows, or recovery cannot work:
   balancing (one front end per rank) and `--api-server-count 1`. Without
   them vLLM refuses to start or serves no `/v1/fault_tolerance/*` routes,
   and the controller waits in forming.
-- **Elastic EP off.** While every rank answers vLLM's 503 resize gate, the
+- **Elastic EP off in default mode.** While every rank answers vLLM's 503 resize gate, the
   controller sees no fault report and does nothing. A resize that fails can
   leave that gate up, and the world then stays down with only an error
   logged every 30 s. DEP #19575 requires elastic EP off in fault-tolerance

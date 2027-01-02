@@ -34,6 +34,7 @@ use crate::engine::{ApplyError, EngineFt};
 use crate::escalate::Escalator;
 use crate::protocol::{ApplyRequest, Instruction, round_params};
 use crate::round::{RoundRecord, RoundStore, request_id, timestamp};
+use crate::standby::Standby;
 
 /// Exit code of the binary after an escalation.
 pub const ESCALATED_EXIT_CODE: u8 = 3;
@@ -199,6 +200,7 @@ pub enum Outcome {
 
 /// The world controller.
 pub struct Controller {
+    standby: Option<Standby>,
     settings: Settings,
     ranks: BTreeMap<u32, Rank>,
     rounds: Arc<dyn RoundStore>,
@@ -223,7 +225,14 @@ impl Controller {
             rounds,
             escalator,
             events: None,
+            standby: None,
         })
+    }
+
+    /// Enable restoration through a supervisor-owned inventory.
+    pub fn with_standby(mut self, standby: Standby) -> Self {
+        self.standby = Some(standby);
+        self
     }
 
     /// Reports what the controller does on `events`.
@@ -240,8 +249,20 @@ impl Controller {
         self.run_in_span(shutdown).instrument(span).await
     }
 
-    async fn run_in_span(self, shutdown: impl Future<Output = ()>) -> Result<Outcome> {
+    async fn run_in_span(mut self, shutdown: impl Future<Output = ()>) -> Result<Outcome> {
         let last = self.rounds.last()?;
+        if let Some(standby) = &mut self.standby {
+            self.ranks = standby
+                .initialize(last.as_ref())
+                .map_err(|e| ConfigError(format!("standby initialization: {e:#}")))?;
+        } else if last
+            .as_ref()
+            .is_some_and(|r| r.capacity.is_some() && !r.escalated)
+        {
+            return Err(
+                ConfigError("standby journal requires --restore-capacity=standby".into()).into(),
+            );
+        }
         let store = self.restore_store(last.as_ref())?;
         // The record is written before the orders go out, so a removal no
         // controller saw recover may not have been applied: the engines may
@@ -280,6 +301,7 @@ impl Controller {
         let poll_interval = self.settings.poll_interval;
         let remind_every = self.settings.remind_every;
         let mut runner = Runner {
+            standby: self.standby,
             settings: self.settings,
             members: self.ranks,
             rounds: self.rounds,
@@ -516,6 +538,7 @@ struct InFlight {
 }
 
 struct Runner {
+    standby: Option<Standby>,
     settings: Settings,
     members: BTreeMap<u32, Rank>,
     rounds: Arc<dyn RoundStore>,
@@ -539,10 +562,33 @@ struct Runner {
     wakes: JoinSet<()>,
 }
 
+impl Rank {
+    pub(crate) fn spawn_wake(&self, rank: u32, wakes: &mut JoinSet<()>) {
+        let engine = self.engine.clone();
+        wakes.spawn(
+            async move {
+                if let Err(error) = engine.wake().await {
+                    warn!(rank, error = %format!("{error:#}"), "wake request failed");
+                }
+            }
+            .in_current_span(),
+        );
+    }
+}
+
 impl Runner {
     async fn step(&mut self) -> Result<ControlFlow<Outcome>, ConfigError> {
         self.reap_wakes();
-        self.poll().await?;
+        let growing = self.standby.as_ref().is_some_and(Standby::busy);
+        if let Err(err) = self.poll().await {
+            if !growing || self.settings.dry_run {
+                return Err(err);
+            }
+            return Ok(self.escalate(err.to_string()).await.map_continue(|_| ()));
+        }
+        if growing && !self.settings.dry_run {
+            return Ok(self.restore_capacity().await);
+        }
         let now = Instant::now();
         let phase = std::mem::replace(&mut self.phase, Phase::Forming);
         let next = match phase {
@@ -564,6 +610,40 @@ impl Runner {
             }
             ControlFlow::Break(outcome) => ControlFlow::Break(outcome),
         })
+    }
+
+    async fn restore_capacity(&mut self) -> ControlFlow<Outcome> {
+        let standby = self.standby.as_mut().expect("standby mode");
+        match standby
+            .tick(
+                &self.members,
+                &self.observations,
+                self.rounds.as_ref(),
+                self.epoch,
+                &mut self.seq,
+                &mut self.wakes,
+            )
+            .await
+        {
+            Ok(Some(ranks)) => {
+                self.store.hosts = ranks
+                    .iter()
+                    .map(|(&id, r)| (id, r.store_host.clone()))
+                    .collect();
+                self.members = ranks;
+                self.observations.clear();
+                self.answered.clear();
+                self.phase = Phase::Forming;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return self
+                    .escalate(format!("capacity restore: {err:#}"))
+                    .await
+                    .map_continue(|_| ());
+            }
+        }
+        ControlFlow::Continue(())
     }
 
     /// Polls every member, or only the survivors while a round is in flight.
@@ -645,6 +725,9 @@ impl Runner {
     async fn watching(&mut self, now: Instant) -> ControlFlow<Outcome, Phase> {
         if decision::all_healthy(self.observations.values()) {
             self.confirm_last_round();
+            if self.standby.is_some() && !self.settings.dry_run {
+                self.restore_capacity().await?;
+            }
             return ControlFlow::Continue(Phase::Watching);
         }
         let faults: Vec<String> = self
@@ -772,15 +855,7 @@ impl Runner {
             let Some(member) = self.members.get(&rank) else {
                 continue;
             };
-            let engine = member.engine.clone();
-            self.wakes.spawn(
-                async move {
-                    if let Err(error) = engine.wake().await {
-                        warn!(rank, error = %format!("{error:#}"), "wake request failed");
-                    }
-                }
-                .in_current_span(),
-            );
+            member.spawn_wake(rank, &mut self.wakes);
         }
         self.emit(Event::Woke(ranks.to_vec()));
     }
@@ -815,6 +890,11 @@ impl Runner {
             return ControlFlow::Continue(Phase::Deciding(episode));
         }
 
+        if let Some(standby) = &self.standby
+            && let Err(err) = standby.validate_round(&self.members)
+        {
+            return self.escalate(format!("standby placement: {err:#}")).await;
+        }
         self.seq += 1;
         let request_id = request_id(&self.settings.world, self.epoch, self.seq);
         // A round may run until the recovery deadline, which runs from the
@@ -860,6 +940,10 @@ impl Runner {
             next_store_port,
             escalated: false,
             recovered: false,
+            capacity: self
+                .standby
+                .as_ref()
+                .map(|s| s.snapshot(!removed.is_empty())),
         };
         if let Err(error) = self.rounds.save(&record) {
             let reason = format!("cannot record round {request_id}, so it was not sent: {error:#}");
@@ -953,7 +1037,11 @@ impl Runner {
         match decision::judge_round(&sent, &self.observations, &self.settings.policy, now) {
             Verdict::Pending => ControlFlow::Continue(Phase::InRound(episode, Box::new(round))),
             Verdict::Recovered => {
-                self.recovered(&episode, &round, now);
+                if let Err(err) = self.recovered(&episode, &round, now) {
+                    return self
+                        .escalate(format!("cannot commit recovered membership: {err}"))
+                        .await;
+                }
                 ControlFlow::Continue(Phase::Watching)
             }
             Verdict::Failed(why) => {
@@ -969,7 +1057,7 @@ impl Runner {
         }
     }
 
-    fn recovered(&mut self, episode: &Episode, round: &InFlight, now: Instant) {
+    fn recovered(&mut self, episode: &Episode, round: &InFlight, now: Instant) -> Result<()> {
         let record = &round.record;
         // A restarted controller can then trust the record's survivors.
         let confirmed = RoundRecord {
@@ -977,12 +1065,18 @@ impl Runner {
             ..record.clone()
         };
         if let Err(error) = self.rounds.save(&confirmed) {
+            if self.standby.is_some() {
+                return Err(error);
+            }
             error!(
                 phase = "recovered",
                 request_id = %record.request_id,
                 error = %format!("{error:#}"),
                 "cannot mark the round record as recovered; if the round removed ranks, a restarted controller escalates instead of sending a round until it sees every rank healthy"
             );
+        }
+        if let (Some(standby), Some(snapshot)) = (&mut self.standby, &record.capacity) {
+            standby.committed(snapshot);
         }
         for rank in &record.removed {
             self.members.remove(rank);
@@ -1017,6 +1111,7 @@ impl Runner {
             "world recovered"
         );
         self.emit(Event::Recovered(recovery));
+        Ok(())
     }
 
     /// Fails closed: logs loudly, marks the last round record (the
