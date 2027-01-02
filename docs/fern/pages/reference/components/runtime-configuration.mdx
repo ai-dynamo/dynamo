@@ -236,25 +236,33 @@ Unless a field is marked environment-only, it has both a CLI flag and an environ
 </ParamField>
 
 <ParamField path="DYN_TCP_RESPONSE_STREAM_KEEPALIVE_SECS" type="integer" default="30">
-  Idle seconds before the TCP response-stream server sends the first TCP keepalive probe on an
-  accepted connection. Keepalive closes a stream whose worker host left the network without
+  Idle seconds before the first TCP keepalive probe on a call-home connection: the connections
+  the response-stream server accepts and the request and response streams a worker opens.
+  Keepalive closes a stream whose worker host left the network without
   closing the connection, so the request fails or migrates instead of waiting forever. The peer
   kernel answers the probes, so a healthy worker that sends no data for a long time keeps its
-  stream. On Linux, Dynamo also sets `TCP_USER_TIMEOUT` to idle + interval × retries (60 seconds
-  with the defaults) on response streams, so a `Stop` or `Kill` frame sent to a dead worker fails
-  in that time. Request streams (streaming input) do not get this timeout, because a busy worker
-  can stop reading its input for longer. Set `0` to disable keepalive and `TCP_USER_TIMEOUT`. An
-  invalid value falls back to the default with a warning.
+  stream. Workers apply the same keepalive to the request and response streams they open to the
+  frontend, so a worker that is waiting to read input or control frames stops waiting when the
+  frontend host leaves the network. A worker that is writing to a vanished frontend still waits
+  for the kernel retransmission limit, because Linux sends no probes while sent data is
+  unacknowledged. On Linux,
+  Dynamo also sets `TCP_USER_TIMEOUT` to idle + interval × retries (60 seconds with the defaults)
+  on the response streams the server accepts, so a `Stop` or `Kill` frame sent to a dead worker
+  fails in that time. Request streams (streaming input) and worker sockets do not get this
+  timeout, because a busy peer can stop reading bulk data for longer. Each process reads this
+  variable from its own environment. Set `0` on the frontend to disable keepalive and
+  `TCP_USER_TIMEOUT` on the connections it accepts, and set `0` on the workers to disable keepalive
+  on the streams they open. An invalid value falls back to the default with a warning.
 </ParamField>
 
 <ParamField path="DYN_TCP_RESPONSE_STREAM_KEEPALIVE_INTERVAL_SECS" type="integer" default="10">
-  Seconds between unanswered TCP keepalive probes on a response stream. Values below `1` are
+  Seconds between unanswered TCP keepalive probes on a call-home stream. Values below `1` are
   raised to `1`. An invalid value falls back to the default with a warning.
 </ParamField>
 
 <ParamField path="DYN_TCP_RESPONSE_STREAM_KEEPALIVE_RETRIES" type="integer" default="3">
-  Unanswered TCP keepalive probes before the response-stream server closes the connection. Values
-  below `1` are raised to `1`. Linux and macOS apply this value; other platforms use the operating
+  Unanswered TCP keepalive probes before the response-stream server or the worker closes the
+  connection. Values below `1` are raised to `1`. Linux and macOS apply this value; other platforms use the operating
   system default. An invalid value falls back to the default with a warning.
 </ParamField>
 
