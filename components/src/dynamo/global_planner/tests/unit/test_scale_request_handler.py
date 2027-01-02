@@ -15,7 +15,10 @@ from dynamo.global_planner.priority import PriorityConfig
 from dynamo.global_planner.scale_handler import ScaleRequestHandler
 from dynamo.planner import KubernetesConnector, SubComponentType, TargetReplica
 from dynamo.planner.connectors.protocol import ScaleRequest
-from dynamo.planner.errors import DynamoGraphDeploymentNotReadyError
+from dynamo.planner.errors import (
+    DynamoGraphDeploymentNotFoundError,
+    DynamoGraphDeploymentNotReadyError,
+)
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -1805,6 +1808,52 @@ async def test_cross_dgd_handoff_counts_skipped_donor_at_its_current_target(
     p2.set_component_replicas.assert_not_called()
     assert results[0]["status"] == "rejected"
     assert "not released" in results[0]["message"]
+
+
+@pytest.mark.asyncio
+async def test_deleted_dgd_does_not_block_other_dgds(mock_runtime):
+    """After a DGD is deleted, other DGDs keep scaling, a scale-up waits for
+    the deleted DGD's Pods, and its cached intent is dropped."""
+    handler, deleted, other = _handoff_handler(mock_runtime, donor_prefill=2)
+    handler.orchestrator.capacity_release_timeout_s = 0
+    await _run(handler, _scale_req(dgd="pool-a", caller_ns="default-pool-a", prefill=1))
+    assert "default/pool-a/prefill" in handler.orchestrator._intent_cache
+
+    deleted.kube_api.get_graph_deployment.side_effect = (
+        DynamoGraphDeploymentNotFoundError("pool-a", "default")
+    )
+    deleted.kube_api.list_pods_for_graph.return_value = [
+        _pod("prefill-svc", terminating=True),
+        _pod("prefill-svc", terminating=True),
+        _pod("decode-svc", terminating=True),
+    ]
+    req = _scale_req(dgd="pool-b", caller_ns="default-pool-b", prefill=2)
+    results = await _run(handler, req)
+    assert results[0]["status"] == "rejected"
+    assert "not released" in results[0]["message"]
+    assert "default/pool-a/prefill" not in handler.orchestrator._intent_cache
+
+    deleted.kube_api.list_pods_for_graph.return_value = []
+    results = await _run(handler, req)
+    assert results[0]["status"] == "success"
+    other.set_component_replicas.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_request_for_nonexistent_dgd_does_not_block_other_dgds(mock_runtime):
+    handler, missing, _ = _handoff_handler(mock_runtime, donor_prefill=2)
+    missing.kube_api.get_graph_deployment.side_effect = (
+        DynamoGraphDeploymentNotFoundError("pool-a", "default")
+    )
+    req = _scale_req(dgd="pool-a", caller_ns="default-pool-a", prefill=50)
+    results = await _run(handler, req)
+    assert results[0]["status"] == "error"
+    assert "default/pool-a does not exist" in results[0]["message"]
+    missing.set_component_replicas.assert_not_called()
+
+    req = _scale_req(dgd="pool-b", caller_ns="default-pool-b", prefill=2)
+    results = await _run(handler, req)
+    assert results[0]["status"] == "success"
 
 
 # ---------------------------------------------------------------------------- #

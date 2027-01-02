@@ -20,7 +20,10 @@ from dynamo.global_planner.capacity_manager import PoolSpec
 from dynamo.global_planner.gpu_cost import GpuCostConfig, GpuCostResolver
 from dynamo.global_planner.kubernetes_capacity_manager import KubernetesCapacityManager
 from dynamo.planner import SubComponentType, TargetReplica
-from dynamo.planner.errors import GPUShapeUnavailableError
+from dynamo.planner.errors import (
+    DynamoGraphDeploymentNotFoundError,
+    GPUShapeUnavailableError,
+)
 
 pytestmark = [
     pytest.mark.gpu_0,
@@ -438,6 +441,21 @@ def test_observe_require_complete_raises_on_read_failure():
         cm.observe(require_complete=True)
 
 
+def test_observe_leaves_out_a_deleted_deployment_until_it_is_recreated():
+    cm = KubernetesCapacityManager("default")
+    _install_connector(cm, "default/kept", _dgd_spec(1, 1), "kept")
+    other = _install_connector(cm, "default/other", _dgd_spec(2, 2), "other")
+    assert set(cm.observe(require_complete=True)) == {"default/kept", "default/other"}
+
+    read = other.kube_api.get_graph_deployment
+    read.side_effect = DynamoGraphDeploymentNotFoundError("other", "default")
+    assert set(cm.observe(require_complete=True)) == {"default/kept"}
+
+    read.side_effect = None
+    snapshot = cm.observe(require_complete=True)
+    assert snapshot["default/other"]["prefill"].current_replicas == 2
+
+
 def test_current_replicas():
     cm = KubernetesCapacityManager("default")
     _install_connector(
@@ -520,6 +538,50 @@ async def test_wait_for_capacity_release_counts_live_pods(
     assert (
         await cm.wait_for_capacity_release(pools, target_gpus, timeout_s=0)
     ) is released
+
+
+@pytest.mark.asyncio
+async def test_wait_for_capacity_release_counts_pods_of_a_deleted_deployment():
+    """Pods that outlive their DGD hold GPUs at its last known GPU shape."""
+    cm = KubernetesCapacityManager("default", capacity_release_poll_interval_s=0)
+    gone = _install_connector(
+        cm,
+        "default/gone",
+        _dgd_spec(1, 1, prefill_gpu=4, decode_gpu=2, prefill_node_count=2),
+        "gone",
+    )
+    cm.observe(require_complete=True)
+    gone.kube_api.get_graph_deployment.side_effect = DynamoGraphDeploymentNotFoundError(
+        "gone", "default"
+    )
+    gone.kube_api.list_pods_for_graph.return_value = [
+        _pod(terminating=True),
+        _pod(terminating=True),
+        _pod("decode-svc", terminating=True),
+    ]
+    pools = cm.observe(require_complete=True)
+    # One 2-node prefill replica (2 x 4 GPUs) and one decode replica (2 GPUs).
+    assert not await cm.wait_for_capacity_release(pools, 9, timeout_s=0)
+    assert await cm.wait_for_capacity_release(pools, 10, timeout_s=0)
+
+    gone.kube_api.list_pods_for_graph.return_value = [_pod(phase="Succeeded")]
+    assert await cm.wait_for_capacity_release(pools, 0, timeout_s=0)
+
+
+@pytest.mark.asyncio
+async def test_wait_for_capacity_release_waits_for_pods_of_unknown_gpu_shape():
+    """A DGD deleted before its first read blocks release until its Pods exit."""
+    cm = KubernetesCapacityManager("default", capacity_release_poll_interval_s=0)
+    gone = _install_connector(cm, "default/gone", None, "gone")
+    gone.kube_api.get_graph_deployment.side_effect = DynamoGraphDeploymentNotFoundError(
+        "gone", "default"
+    )
+    gone.kube_api.list_pods_for_graph.return_value = [_pod(terminating=True)]
+    pools = cm.observe(require_complete=True)
+    assert not await cm.wait_for_capacity_release(pools, 100, timeout_s=0)
+
+    gone.kube_api.list_pods_for_graph.return_value = []
+    assert await cm.wait_for_capacity_release(pools, 0, timeout_s=0)
 
 
 def _released_capacity_manager():

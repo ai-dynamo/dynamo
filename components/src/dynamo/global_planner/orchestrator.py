@@ -330,6 +330,13 @@ class Orchestrator:
         all_pools = await asyncio.to_thread(
             self.capacity_manager.observe, self.budget_enforcement_enabled()
         )
+        self._drop_intents_of_missing_participants(all_pools)
+        if participant_id not in all_pools:
+            return ScaleOutcome(
+                status=ScaleStatus.ERROR,
+                message=f"{participant_id} does not exist",
+                current_replicas={},
+            )
 
         result = self.mediate(
             participant_id,
@@ -712,6 +719,13 @@ class Orchestrator:
                 last_desired=target.desired_replicas,
                 last_seen_at=now,
             )
+
+    def _drop_intents_of_missing_participants(self, all_pools: PoolSnapshot) -> None:
+        """Forget intents of participants that no longer exist, so they cannot
+        be applied to a new participant with the same name."""
+        for key in list(self._intent_cache):
+            if key.rsplit("/", 1)[0] not in all_pools:
+                del self._intent_cache[key]
 
     # ------------------------------------------------------------------ #
     # Tolerance                                                          #
