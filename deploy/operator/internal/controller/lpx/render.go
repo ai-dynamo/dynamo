@@ -53,19 +53,12 @@ const (
 	identityMountPath = "/etc/lpx/identity"
 )
 
-// resolveWorkloads resolves and names each workload using the selected checkpoint policy.
-// deployment and dgd must be non-nil; dgd must have passed admission.
-// Inputs are not mutated.
-func (r *graphReconciler) resolveWorkloads(
-	ctx context.Context,
-	deployment *v1alpha1.LPXGraphDeployment,
-	dgd *v1beta1.DynamoGraphDeployment,
-) ([]*lpx.Workload, error) {
+func (r *graphReconciler) workloadRegistry(deployment *v1alpha1.LPXGraphDeployment) lpx.ModelRegistry {
 	registry := r.modelRegistry
 	if !adoptBuildCheckpoints(r.config.Infrastructure.ModelExpressURL, deployment) {
 		registry = lpx.WithoutBuildCheckpoints(registry)
 	}
-	return lpx.ResolveWorkloads(ctx, r.Client, dgd, dynamo.PCSNameForLPX(deployment), registry)
+	return registry
 }
 
 // renderPodCliqueSet composes resolved workloads into one Grove envelope with

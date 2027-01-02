@@ -249,7 +249,7 @@ func TestLPXCyborgPlacementDoesNotWaitForDesiredState(t *testing.T) {
 	require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: pcs.Namespace, Name: workloads[0].ConductorCliqueName(0)}, clique))
 
 	t.Log("Hold publication while the build download waits")
-	r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: lpx.BuildSchemeGCS, Host: "bucket", Path: "/build"}}
+	r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: &snapshotFailureRegistry{ModelRegistry: registry, err: errors.New("manifest offline")}, buildURL: &url.URL{Scheme: lpx.BuildSchemeGCS, Host: "bucket", Path: "/build"}}
 
 	t.Log("Grove replaces a Cyborg Pod of the running workload, and the new Pod has the placement gate of its template")
 	createLPXTestObjects(t, ctx, r.Client, newTestReleasedCyborgPod(clique, 0))

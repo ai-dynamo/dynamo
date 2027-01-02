@@ -52,24 +52,9 @@ func newLPXModelRegistry(config *configv1alpha1.OperatorConfiguration) (lpx.Mode
 type downloadProgress struct {
 	selected          map[string]bool // The value is true while the job can retry.
 	checkpointSources map[string][]string
+	incomplete        bool
 	waiting           bool
 	retry             bool
-}
-
-// A manifest outage leaves the checkpoint set incomplete. Each unchanged
-// immutable build still owns its previously discovered checkpoint.
-func (p downloadProgress) retains(key string, ref downloadOwner) bool {
-	if _, ok := p.selected[key]; ok {
-		return true
-	}
-	if p.checkpointSources == nil {
-		for _, source := range ref.checkpointSources {
-			if _, ok := p.selected[source]; ok {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func checkDownloads[T any](q *downloadQueue, owner *v1beta1.DynamoGraphDeployment, progress *downloadProgress, items []T, key func(T) string, run func(context.Context, T) (bool, error)) (confirmed, pending []string, oldest *metav1.Time) {

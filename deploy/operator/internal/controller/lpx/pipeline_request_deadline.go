@@ -123,7 +123,7 @@ func (r *graphReconciler) reconcileSchedulingFailure(
 	deployment *v1alpha1.LPXGraphDeployment,
 	pcsgs map[string]*grovev1alpha1.PodCliqueScalingGroup,
 	explicitReplicas map[string]*int32,
-	requests, desiredRequests map[string]*lpxv1alpha1.LPUPipelineRequest,
+	intent map[string]workloadRequests,
 	expired []*lpxv1alpha1.LPUPipelineRequest,
 	scalingBlocked bool,
 ) (ctrl.Result, error) {
@@ -134,30 +134,19 @@ func (r *graphReconciler) reconcileSchedulingFailure(
 	}
 	setSchedulingFailedCondition(deployment, false)
 
-	// Partition both collections by their actual target; ordinals belong to one workload.
+	// Ordinals belong to one workload.
 	expiredByGroup := make(map[string][]*lpxv1alpha1.LPUPipelineRequest)
 	for _, request := range expired {
 		name := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name
 		expiredByGroup[name] = append(expiredByGroup[name], request)
 	}
-	requestsByGroup := make(map[string][]*lpxv1alpha1.LPUPipelineRequest)
-	for _, request := range requests {
-		if desiredRequests[request.Name] != request || !request.DeletionTimestamp.IsZero() {
-			continue
-		}
-		name := request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.Name
-		if len(expiredByGroup[name]) > 0 {
-			requestsByGroup[name] = append(requestsByGroup[name], request)
-		}
-	}
-
 	// An interior failure in one workload does not prevent another workload's suffix cleanup.
 	for _, name := range slices.Sorted(maps.Keys(expiredByGroup)) {
 		// Preserve owned suffixes until their capacity can be reduced before deletion.
 		if scalingBlocked && explicitReplicas[name] != nil {
 			continue
 		}
-		if err := r.reconcileExpiredPipelineRequests(ctx, pcsgs[name], requestsByGroup[name], expiredByGroup[name], explicitReplicas[name] != nil); err != nil {
+		if err := r.reconcileExpiredPipelineRequests(ctx, pcsgs[name], slices.Collect(maps.Values(intent[name].retained)), expiredByGroup[name], explicitReplicas[name] != nil); err != nil {
 			return ctrl.Result{}, err
 		}
 	}

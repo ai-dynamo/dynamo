@@ -86,8 +86,8 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 		return pending("Waiting for the exact observed LPX scaling group")
 	}
 	status.ScheduledReplicas = new(pcsg.Status.ScheduledReplicas)
-	replicas := ptr.Deref(component.Replicas, pcsg.Spec.Replicas)
-	if pcsg.Spec.Replicas != replicas || pcsg.Status.CurrentPodCliqueSetGenerationHash == nil || *pcsg.Status.CurrentPodCliqueSetGenerationHash != *hash {
+	replicas := pcsg.Spec.Replicas
+	if pcsg.Status.CurrentPodCliqueSetGenerationHash == nil || *pcsg.Status.CurrentPodCliqueSetGenerationHash != *hash {
 		return pending("LPX scaling group has not applied the desired revision and capacity")
 	}
 	if err := lpx.ValidateReplicas(replicas); err != nil {
@@ -110,8 +110,7 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 			clique := pclqs[name]
 			readiness := lpxCliqueReadiness(ctx, clique, name, *hash, isDraft)
 			if workerCountPending(clique, conductor) {
-				readiness.ready = false
-				readiness.reason = fmt.Sprintf("Waiting for %s to apply the requested worker count", name)
+				unreadyMessage = fmt.Sprintf("Waiting for %s to apply the requested worker count", name)
 			}
 			if template.Annotations[lpxv1alpha1.PodRoleAnnotation] == lpxv1alpha1.PodRoleAgent && !agents[name] {
 				readiness.ready = false
@@ -142,6 +141,9 @@ func EvaluateLPXGroveReadiness(ctx context.Context, source *v1beta1.DynamoGraphD
 	}
 	if unreadyMessage != "" {
 		return pending(unreadyMessage)
+	}
+	if ptr.Deref(component.Replicas, replicas) != replicas {
+		return pending("LPX scaling group has not applied the desired capacity")
 	}
 	return result(pcsgStatusReady(pcsg, replicas))
 }

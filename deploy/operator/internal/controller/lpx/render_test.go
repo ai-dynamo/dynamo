@@ -1416,3 +1416,7 @@ func TestLPXCyborgPlacementRejectsNamespaceRestrictedMode(t *testing.T) {
 	require.NoError(t, r.List(ctx, sets))
 	require.Empty(t, sets.Items)
 }
+
+func (r *graphReconciler) resolveWorkloads(ctx context.Context, deployment *v1alpha1.LPXGraphDeployment, dgd *v1beta1.DynamoGraphDeployment) ([]*lpx.Workload, error) {
+	return lpx.ResolveWorkloads(ctx, r.Client, dgd, dynamo.PCSNameForLPX(deployment), r.workloadRegistry(deployment))
+}

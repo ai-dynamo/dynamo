@@ -197,7 +197,19 @@ func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
 			} else {
 				processDownloads(t, r.downloads)
 			}
+			pin := r.downloads.jobs[checkpointTestKey]
 			dgd.Spec.Components[0].LPX.BuildID = filepath.Join(root, "second")
+			sibling := dgd.Spec.Components[0].DeepCopy()
+			sibling.LPX.BuildID = filepath.Join(root, "unreadable")
+			dgd.Spec.Components = append(dgd.Spec.Components, *sibling)
+			for _, name := range []string{"a", "z"} {
+				dgd.Spec.Components[1].ComponentName = name
+				resolved, _, err := r.prepareWorkloads(t.Context(), child, dgd, true)
+				require.ErrorIs(t, err, lpx.ErrBuildSnapshotAcquisition)
+				require.Len(t, resolved, 1)
+				require.Same(t, pin, r.downloads.jobs[checkpointTestKey])
+			}
+			dgd.Spec.Components = dgd.Spec.Components[:1]
 			_, progress, err := r.prepareWorkloads(t.Context(), child, dgd, true)
 			require.NoError(t, err)
 			require.Equal(t, tc.exhausted, progress.waiting)
@@ -220,7 +232,7 @@ func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
 	}
 }
 
-func TestPendingCheckpointHoldsAnAddedWorkload(t *testing.T) {
+func TestPendingCheckpointHoldsReplacement(t *testing.T) {
 	t.Log("Publish one hybrid workload whose checkpoint is downloaded")
 	ctx := t.Context()
 	root := t.TempDir()
@@ -245,17 +257,15 @@ func TestPendingCheckpointHoldsAnAddedWorkload(t *testing.T) {
 	require.NoError(t, r.Get(ctx, key.NamespacedName, child))
 	require.Equal(t, []string{checkpointTestKey}, child.Status.CheckpointDownload.Checkpoints)
 	before := findLPXTestPodCliqueSet(t, objects)
+	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(before), before))
 
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(dgd), dgd))
-	t.Log("Add a second workload, which renames the scaling groups, while its checkpoint download is pending")
-	second := dgd.Spec.Components[0].DeepCopy()
-	second.ComponentName = "second"
-	second.LPX.BuildID = modelDownloadTestBuildID
-	dgd.Spec.Components = append(dgd.Spec.Components, *second)
+	t.Log("Replace the build under the same component name")
+	dgd.Spec.Components[0].LPX.BuildID = modelDownloadTestBuildID
 	updateTestDGD(t, r, child, dgd)
 	registry.checkpointCalls = nil
 
-	t.Log("Keep the first confirmation while a cold build prevents checkpoint discovery")
+	t.Log("Hold the replacement during a cold manifest read")
 	_, err = r.Reconcile(ctx, key)
 	require.NoError(t, err)
 	processDownloads(t, r.downloads)
@@ -264,10 +274,10 @@ func TestPendingCheckpointHoldsAnAddedWorkload(t *testing.T) {
 	require.Equal(t, child.Generation, child.Status.ObservedGeneration)
 	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
 	require.NotEmpty(t, child.Status.Components[dgd.Spec.Components[0].ComponentName].ComponentNames)
-	dgd.Spec.Components[1].LPX.BuildID = filepath.Join(root, "second")
+	dgd.Spec.Components[0].LPX.BuildID = filepath.Join(root, "second")
 	updateTestDGD(t, r, child, dgd)
 
-	t.Log("Hold the existing PodCliqueSet without deriving capacity for the new layout")
+	t.Log("Hold the existing PodCliqueSet until the replacement checkpoint is confirmed")
 	result, err := r.Reconcile(ctx, key)
 	require.NoError(t, err)
 	require.Equal(t, modelDownloadRequeueAfter, result.RequeueAfter)
@@ -276,7 +286,7 @@ func TestPendingCheckpointHoldsAnAddedWorkload(t *testing.T) {
 	live := &grovev1alpha1.PodCliqueSet{}
 	require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(before), live))
 	require.True(t, live.DeletionTimestamp.IsZero())
-	require.Equal(t, before.Spec.Template.PodCliqueScalingGroupConfigs, live.Spec.Template.PodCliqueScalingGroupConfigs)
+	require.Equal(t, before.Spec.Template, live.Spec.Template)
 }
 
 func TestPendingCheckpointReusesConfirmedCheckpoints(t *testing.T) {

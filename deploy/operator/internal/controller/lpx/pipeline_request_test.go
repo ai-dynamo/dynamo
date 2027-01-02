@@ -374,8 +374,8 @@ func TestResolvePipelineRequestsPreservesImmutableIntent(t *testing.T) {
 				require.Empty(t, missing)
 				require.Equal(t, current, requests[current.Name])
 			} else {
-				require.Equal(t, &desired.requests[0], requests[current.Name])
-				require.Equal(t, []*lpxv1alpha1.LPUPipelineRequest{requests[current.Name]}, missing)
+				require.Empty(t, requests)
+				require.Equal(t, []*lpxv1alpha1.LPUPipelineRequest{&desired.requests[0]}, missing)
 			}
 		})
 	}
@@ -474,11 +474,11 @@ func TestResolvePipelineRequestsCollectsMissingInOrder(t *testing.T) {
 			}
 			desired.replicas = tc.replicas
 			requests, missing := resolvePipelineRequests(deployment, observed, desired.workload, desired.replicas)
-			require.Len(t, requests, int(tc.replicas)*3)
+			require.Len(t, requests, int(tc.replicas)*3-len(tc.wantMissing))
 			require.Len(t, missing, len(tc.wantMissing))
 			for index, renderedIndex := range tc.wantMissing {
 				require.Equal(t, rendered[renderedIndex], missing[index])
-				require.Same(t, requests[missing[index].Name], missing[index])
+				require.NotContains(t, requests, missing[index].Name)
 			}
 			for _, request := range observed {
 				if !tc.intentChanged && request.Spec.MaterializationTarget.PodCliqueScalingGroupRef.ReplicaIndex < int64(tc.replicas) {

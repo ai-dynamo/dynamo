@@ -52,6 +52,16 @@ func (e *BuildSnapshotError) Unwrap() error { return e.Err }
 // reader, dgd and registry must be non-nil, and dgd must have passed admission.
 // Inputs are not mutated.
 func ResolveWorkloads(ctx context.Context, reader client.Reader, dgd *dynamov1beta1.DynamoGraphDeployment, pcsName string, registry ModelRegistry) ([]*Workload, error) {
+	workloads, failures := ResolveWorkloadGroups(ctx, reader, dgd, pcsName, registry)
+	if len(failures) > 0 {
+		return nil, errors.Join(failures...)
+	}
+	return workloads, nil
+}
+
+// ResolveWorkloadGroups returns independent observations even if another group
+// fails. Only a complete result can be used to render the PodCliqueSet.
+func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynamov1beta1.DynamoGraphDeployment, pcsName string, registry ModelRegistry) ([]*Workload, []error) {
 	// A component that serves no endpoint is the draft of the one serving component. With no serving
 	// component, it owns its workload.
 	components := Components(dgd)
@@ -62,30 +72,32 @@ func ResolveWorkloads(ctx context.Context, reader client.Reader, dgd *dynamov1be
 		}
 	}
 	if serving != 0 && serving != len(components) && (len(components) != 2 || serving != 1) {
-		return nil, fmt.Errorf(
+		return nil, []error{fmt.Errorf(
 			"%w: %d of %d LPX components serve an endpoint; a component with no conductor role and no agent %q sidecar requires exactly one serving component as its target, or none",
 			ErrUnsupportedRuntime, serving, len(components), commonconsts.RuntimeContainerName,
-		)
+		)}
 	}
 
 	// Sorted serving-component names fix the workload order for every caller.
+	var failures []error
 	groups := ComponentGroups(dgd)
 	workloads := make([]*Workload, 0, len(groups))
 	for _, name := range slices.Sorted(maps.Keys(groups)) {
 		workload, err := resolveWorkload(ctx, reader, dgd, groups[name], registry, pcsName, len(groups) > 1)
 		if err != nil {
-			return nil, err
+			failures = append(failures, err)
+			continue
 		}
 
 		// Finalized names must be unique among all workloads in the same PCS.
 		for _, previous := range workloads {
 			if previous.ScalingGroup() == workload.ScalingGroup() || previous.ResourcePrefix() == workload.ResourcePrefix() {
-				return nil, fmt.Errorf("LPX components %q and %q resolve to conflicting resource names; rename one component", previous.ServingComponentName(), name)
+				return nil, []error{fmt.Errorf("LPX components %q and %q resolve to conflicting resource names; rename one component", previous.ServingComponentName(), name)}
 			}
 		}
 		workloads = append(workloads, workload)
 	}
-	return workloads, nil
+	return workloads, failures
 }
 
 // resolveWorkload projects one admitted component group against immutable builds

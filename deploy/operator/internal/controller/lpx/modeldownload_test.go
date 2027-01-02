@@ -146,3 +146,42 @@ func newModelDownloadDGD(buildIDs ...string) *v1beta1.DynamoGraphDeployment {
 	}
 	return dgd
 }
+
+func TestManifestFailureFollowsItsOwnDownload(t *testing.T) {
+	for _, state := range []string{"retryable", "confirmed", "exhausted", "local"} {
+		for _, name := range []string{"a", "z"} {
+			t.Run(state+"/"+name, func(t *testing.T) {
+				id := modelDownloadTestSecondBuildID
+				if state == "local" {
+					id = modelDownloadTestLocalBuildID
+				}
+				dgd := loadTestDGD(t, lpx.PipelineSingle, modelDownloadTestBuildID)
+				other := dgd.Spec.Components[0].DeepCopy()
+				other.ComponentName, other.LPX.BuildID = name, id
+				dgd.Spec.Components = append(dgd.Spec.Components, *other)
+				child := newLPXTestDeployment(t, dgd)
+				registry := newModelDownloadRegistry(t)
+				registry.ModelRegistry = &snapshotFailureRegistry{ModelRegistry: registry.ModelRegistry, err: errors.New("offline")}
+				r := newLPXTestReconciler(t, registry, child, dgd)
+				_, _, _ = r.prepareWorkloads(t.Context(), child, dgd, true)
+				switch state {
+				case "confirmed":
+					registry.ready = map[string]bool{id: true}
+					r.downloads.process(t.Context(), id)
+				case "exhausted":
+					registry.err = map[string]error{id: errors.New("offline")}
+					exhaustDownload(t, r.downloads, id)
+				}
+				_, progress, err := r.prepareWorkloads(t.Context(), child, dgd, true)
+				require.True(t, progress.incomplete)
+				require.True(t, progress.retry)
+				if state == "retryable" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, id)
+					require.NotContains(t, err.Error(), modelDownloadTestBuildID)
+				}
+			})
+		}
+	}
+}

@@ -16,8 +16,7 @@ const checkpointDownloadPendingMessage = "Waiting for checkpoint downloads to co
 
 // workloadCheckpoints returns the distinct checkpoints of the resolved
 // workloads' model projections, sorted by key.
-func workloadCheckpoints(byComponent map[string]string, workloads []*lpx.Workload) ([]*lpx.Checkpoint, map[string][]string) {
-	sources := make(map[string][]string)
+func workloadCheckpoints(byComponent map[string]string, workloads []*lpx.Workload, sources map[string][]string) []*lpx.Checkpoint {
 	checkpointsByKey := make(map[string]*lpx.Checkpoint)
 	for _, workload := range workloads {
 		for _, projection := range workload.ModelProjections() {
@@ -25,7 +24,9 @@ func workloadCheckpoints(byComponent map[string]string, workloads []*lpx.Workloa
 				key := checkpoint.Key()
 				checkpointsByKey[key] = checkpoint
 				buildID := byComponent[projection.ComponentName()]
-				sources[key] = append(sources[key], buildID)
+				if !slices.Contains(sources[key], buildID) {
+					sources[key] = append(sources[key], buildID)
+				}
 			}
 		}
 	}
@@ -35,5 +36,5 @@ func workloadCheckpoints(byComponent map[string]string, workloads []*lpx.Workloa
 	for index, key := range keys {
 		checkpoints[index] = checkpointsByKey[key]
 	}
-	return checkpoints, sources
+	return checkpoints
 }
