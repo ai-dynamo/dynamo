@@ -19,6 +19,7 @@ package defaulting
 
 import (
 	"context"
+	"encoding/json"
 	"reflect"
 	"testing"
 
@@ -29,6 +30,7 @@ import (
 	admissionv1 "k8s.io/api/admission/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -242,6 +244,115 @@ func TestDGDDefaulter_DefaultsNilReplicas(t *testing.T) {
 				if *component.Replicas != want {
 					t.Errorf("component %q: replicas = %d, want %d", name, *component.Replicas, want)
 				}
+			}
+		})
+	}
+}
+
+func TestDGDDefaulter_KeepsScalingAdapterReplicasOnUpdate(t *testing.T) {
+	adapter := &nvidiacomv1beta1.ScalingAdapter{}
+	stored := []nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+		{ComponentName: "worker", Replicas: new(int32(9)), ScalingAdapter: adapter},
+		{ComponentName: "plain", Replicas: new(int32(9))},
+	}
+	tests := []struct {
+		name         string
+		op           admissionv1.Operation
+		components   []nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec
+		wantReplicas map[string]int32
+	}{
+		{
+			name: "UPDATE keeps the stored count for an adapter-owned component that omits replicas",
+			op:   admissionv1.Update,
+			components: []nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+				{ComponentName: "worker", ScalingAdapter: adapter},
+			},
+			wantReplicas: map[string]int32{"worker": 9},
+		},
+		{
+			name: "UPDATE keeps an explicit adapter-owned count",
+			op:   admissionv1.Update,
+			components: []nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+				{ComponentName: "worker", Replicas: new(int32(10)), ScalingAdapter: adapter},
+			},
+			wantReplicas: map[string]int32{"worker": 10},
+		},
+		{
+			name: "CREATE defaults an adapter-owned component that omits replicas to 1",
+			op:   admissionv1.Create,
+			components: []nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+				{ComponentName: "worker", ScalingAdapter: adapter},
+			},
+			wantReplicas: map[string]int32{"worker": 1},
+		},
+		{
+			name: "UPDATE defaults a component without a scaling adapter to 1",
+			op:   admissionv1.Update,
+			components: []nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+				{ComponentName: "plain"},
+			},
+			wantReplicas: map[string]int32{"plain": 1},
+		},
+		{
+			name: "UPDATE defaults an adapter-owned component the stored object lacks to 1",
+			op:   admissionv1.Update,
+			components: []nvidiacomv1beta1.DynamoComponentDeploymentSharedSpec{
+				{ComponentName: "added", ScalingAdapter: adapter},
+			},
+			wantReplicas: map[string]int32{"added": 1},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Build the admission request with the stored object")
+			old := &nvidiacomv1beta1.DynamoGraphDeployment{
+				Name: "test", Namespace: "default",
+				Spec: nvidiacomv1beta1.DynamoGraphDeploymentSpec{Components: stored},
+			}
+			oldRaw, err := json.Marshal(old)
+			if err != nil {
+				t.Fatalf("marshal stored object: %v", err)
+			}
+			request := admission.Request{
+				Operation: tt.op,
+				Kind: metav1.GroupVersionKind{
+					Group:   nvidiacomv1beta1.DynamoGraphDeploymentGVK.Group,
+					Version: nvidiacomv1beta1.DynamoGraphDeploymentGVK.Version,
+					Kind:    nvidiacomv1beta1.DynamoGraphDeploymentGVK.Kind,
+				},
+			}
+			if tt.op == admissionv1.Update {
+				request.OldObject = runtime.RawExtension{Raw: oldRaw}
+			}
+			ctx := features.WithGate(admission.NewContextWithRequest(context.Background(), request), features.Defaults())
+			dgd := &nvidiacomv1beta1.DynamoGraphDeployment{
+				Name: "test", Namespace: "default",
+				Spec: nvidiacomv1beta1.DynamoGraphDeploymentSpec{Components: tt.components},
+			}
+
+			t.Log("Default the object and check each component's count")
+			defaulter := NewDGDDefaulter("0.9.0")
+			if err := defaulter.Default(ctx, dgd); err != nil {
+				t.Fatalf("Default() unexpected error: %v", err)
+			}
+			for name, want := range tt.wantReplicas {
+				component := dgd.GetComponentByName(name)
+				if component == nil {
+					t.Fatalf("component %q not found", name)
+				}
+				if !ptr.Equal(component.Replicas, &want) {
+					t.Errorf("component %q: replicas = %d, want %d", name, ptr.Deref(component.Replicas, -1), want)
+				}
+			}
+
+			t.Log("A second pass changes nothing")
+			once := dgd.DeepCopy()
+			if err := defaulter.Default(ctx, dgd); err != nil {
+				t.Fatalf("second Default() unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(once, dgd) {
+				t.Errorf("second pass changed the object: %+v != %+v", once.Spec.Components, dgd.Spec.Components)
 			}
 		})
 	}

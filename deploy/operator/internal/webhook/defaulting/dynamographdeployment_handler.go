@@ -48,6 +48,8 @@ func NewDGDDefaulter(operatorVersion string) *DGDDefaulter {
 // Default implements admission.CustomDefaulter.
 // On every operation: defaults nil non-LPX component Replicas to 1 and persists the
 // replica counts implied by explicit multinode roles.
+// On UPDATE: a nil Replicas on a component with a scaling adapter keeps the stored
+// count instead, because the scaling adapter owns that field.
 // On CREATE: sets the controller-owned workload provider from routing intent before provider-specific defaults.
 // On Grove: new graphs resolve omitted native minAvailable to 1 during rendering; legacy graphs keep the old field.
 // Scaling to zero preserves the configured minimum viable unit.
@@ -68,10 +70,16 @@ func (d *DGDDefaulter) Default(ctx context.Context, obj runtime.Object) error {
 		return fmt.Errorf("get admission request from context: %w", err)
 	}
 
+	storedReplicas, err := storedComponentReplicas(req.Operation, req.OldObject.Raw)
+	if err != nil {
+		return err
+	}
+
 	defaultDynamoGraphDeployment(dgd, dynamoGraphDeploymentDefaultOptions{
 		operation:       req.Operation,
 		operatorVersion: d.OperatorVersion,
 		groveEnabled:    features.MustGateFrom(ctx).Enabled(features.Grove),
+		storedReplicas:  storedReplicas,
 	})
 	return nil
 }

@@ -17,6 +17,9 @@ type dynamoGraphDeploymentDefaultOptions struct {
 	operation       admissionv1.Operation
 	operatorVersion string
 	groveEnabled    bool
+	// storedReplicas holds the stored object's replica counts by component name on
+	// UPDATE; it is nil on CREATE.
+	storedReplicas map[string]int32
 }
 
 func defaultDynamoGraphDeployment(
@@ -44,6 +47,7 @@ func defaultDynamoGraphDeployment(
 		provider:         provider,
 		providerSelected: providerSelected,
 		providerMinimum:  providerMinimum,
+		storedReplicas:   opts.storedReplicas,
 	})
 }
 
@@ -51,6 +55,7 @@ type dynamoGraphDeploymentSpecDefaultOptions struct {
 	provider         string
 	providerSelected bool
 	providerMinimum  bool
+	storedReplicas   map[string]int32
 }
 
 func defaultDynamoGraphDeploymentSpec(
@@ -62,6 +67,12 @@ func defaultDynamoGraphDeploymentSpec(
 	}
 
 	for i := range spec.Components {
+		// A component the stored object does not have gets no stored count.
+		var storedReplicas *int32
+		if count, found := opts.storedReplicas[spec.Components[i].ComponentName]; found {
+			storedReplicas = &count
+		}
+
 		defaultDynamoComponentDeploymentSharedSpec(
 			&spec.Components[i],
 			dynamoComponentDeploymentSharedSpecDefaultOptions{
@@ -70,6 +81,7 @@ func defaultDynamoGraphDeploymentSpec(
 				provider:               opts.provider,
 				providerSelected:       opts.providerSelected,
 				providerMinimum:        opts.providerMinimum,
+				storedReplicas:         storedReplicas,
 			},
 		)
 	}
