@@ -8,13 +8,9 @@ package dra
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
-
-	"github.com/google/cel-go/common"
-	"github.com/google/cel-go/common/ast"
-	"github.com/google/cel-go/common/operators"
-	"github.com/google/cel-go/parser"
 
 	commonconsts "github.com/ai-dynamo/dynamo/deploy/operator/internal/consts"
 	corev1 "k8s.io/api/core/v1"
@@ -22,7 +18,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -37,106 +32,10 @@ const (
 	DefaultDeviceClassName = "gpu.nvidia.com"
 )
 
-// A filter represents either the permitted drivers or their complement.
-// Unknown expressions impose no restriction on the possible drivers.
-type driverFilter struct {
-	names sets.Set[string]
-	only  bool
-}
-
-func (a driverFilter) and(b driverFilter) driverFilter {
-	switch {
-	case a.only && b.only:
-		return driverFilter{a.names.Intersection(b.names), true}
-	case a.only:
-		return driverFilter{a.names.Difference(b.names), true}
-	case b.only:
-		return driverFilter{b.names.Difference(a.names), true}
-	default:
-		return driverFilter{names: a.names.Union(b.names)}
-	}
-}
-
-func (a driverFilter) inverse() driverFilter { a.only = !a.only; return a }
-
-const driverFieldName = "driver"
-
-func deviceField(e ast.Expr, field string) bool {
-	if e.Kind() != ast.SelectKind || e.AsSelect().FieldName() != field {
-		return false
-	}
-	obj := e.AsSelect().Operand()
-	return obj.Kind() == ast.IdentKind && obj.AsIdent() == "device"
-}
-
-func mentionsDriver(e ast.Expr) bool {
-	var obj ast.Expr
-	switch {
-	case e.Kind() == ast.SelectKind && e.AsSelect().FieldName() == driverFieldName:
-		obj = e.AsSelect().Operand()
-	case e.Kind() == ast.CallKind && e.AsCall().FunctionName() == operators.OptSelect:
-		args := e.AsCall().Args()
-		if len(args) != 2 || args[1].Kind() != ast.LiteralKind || args[1].AsLiteral().Value() != driverFieldName {
-			return false
-		}
-		obj = args[0]
-	default:
-		return false
-	}
-	if obj.Kind() == ast.CallKind {
-		switch obj.AsCall().FunctionName() {
-		case operators.Index, operators.OptIndex:
-			return !deviceField(obj.AsCall().Args()[0], "attributes")
-		}
-	}
-	return true
-}
-
-func driverConstraints(expr ast.Expr, negate bool) driverFilter {
-	if expr.Kind() != ast.CallKind {
-		return driverFilter{}
-	}
-	op, args := expr.AsCall().FunctionName(), expr.AsCall().Args()
-	if op == operators.LogicalNot && len(args) == 1 {
-		return driverConstraints(args[0], !negate)
-	}
-	if len(args) != 2 {
-		return driverFilter{}
-	}
-	switch op {
-	case operators.LogicalAnd, operators.LogicalOr:
-		a, b := driverConstraints(args[0], negate), driverConstraints(args[1], negate)
-		if (op == operators.LogicalAnd) != negate {
-			return a.and(b)
-		}
-		return a.inverse().and(b.inverse()).inverse()
-	case operators.In:
-		if deviceField(args[0], driverFieldName) && args[1].Kind() == ast.ListKind {
-			names := sets.New[string]()
-			for _, item := range args[1].AsList().Elements() {
-				if item.Kind() != ast.LiteralKind {
-					return driverFilter{}
-				}
-				name, ok := item.AsLiteral().Value().(string)
-				if !ok {
-					return driverFilter{}
-				}
-				names.Insert(name)
-			}
-			return driverFilter{names, !negate}
-		}
-	case operators.Equals, operators.NotEquals:
-		for i, field := range args {
-			literal := args[1-i]
-			if deviceField(field, driverFieldName) && literal.Kind() == ast.LiteralKind {
-				if name, ok := literal.AsLiteral().Value().(string); ok {
-					return driverFilter{sets.New(name), (op == operators.Equals) != negate}
-				}
-			}
-		}
-	}
-	return driverFilter{}
-}
+// deviceDriverEqualityPattern extracts positive device.driver equality constraints
+// from CEL conjunctions. classifyDeviceClass deliberately ignores disjunctions,
+// where one matching branch does not classify every device selected by the class.
+var deviceDriverEqualityPattern = regexp.MustCompile(`(?:^|&&)\s*\(*\s*device\.driver\s*==\s*["']([^"']+)["']`)
 
 // ApplyClaim replaces the first container's scalar GPU resources with a shared
 // DRA ResourceClaim. Every container that references this claim name will share
@@ -236,6 +135,18 @@ func ResolveGPUCount(
 	podSpec *corev1.PodSpec,
 	resources corev1.ResourceRequirements,
 ) (int, error) {
+	return resolveGPUCount(ctx, cl, namespace, podSpec, resources, classifyDeviceRequest)
+}
+
+// ResolveLPXGPUCount requires positive GPU evidence before the controller may
+// replace an LPX workload or reduce capacity during a download.
+func ResolveLPXGPUCount(ctx context.Context, cl client.Reader, namespace string, podSpec *corev1.PodSpec, resources corev1.ResourceRequirements) (int, error) {
+	return resolveGPUCount(ctx, cl, namespace, podSpec, resources, classifyLPXDeviceRequest)
+}
+
+type classifyRequest func(*resourcev1.DeviceClass, []resourcev1.DeviceSelector) (bool, bool, error)
+
+func resolveGPUCount(ctx context.Context, cl client.Reader, namespace string, podSpec *corev1.PodSpec, resources corev1.ResourceRequirements, classify classifyRequest) (int, error) {
 	scalarCount, err := ExtractGPUCountFromResourceRequirements(resources)
 	if err != nil || scalarCount > 0 || len(resources.Claims) == 0 {
 		return scalarCount, err
@@ -254,7 +165,7 @@ func ResolveGPUCount(
 
 	total := 0
 	seen := make(map[string]struct{}, len(resources.Claims))
-	deviceClasses := newDeviceClassResolver(cl)
+	deviceClasses := &deviceClassResolver{reader: cl, cache: map[string]*resourcev1.DeviceClass{}, classify: classify}
 	for _, containerClaim := range resources.Claims {
 		key := containerClaim.Name + "\x00" + containerClaim.Request
 		if _, ok := seen[key]; ok {
@@ -602,15 +513,9 @@ func looksLikeGPUIdentifier(name string) bool {
 }
 
 type deviceClassResolver struct {
-	reader client.Reader
-	cache  map[string]*resourcev1.DeviceClass
-}
-
-func newDeviceClassResolver(reader client.Reader) *deviceClassResolver {
-	return &deviceClassResolver{
-		reader: reader,
-		cache:  map[string]*resourcev1.DeviceClass{},
-	}
+	classify classifyRequest
+	reader   client.Reader
+	cache    map[string]*resourcev1.DeviceClass
 }
 
 func (r *deviceClassResolver) isGPU(ctx context.Context, name string, requestSelectors []resourcev1.DeviceSelector) (bool, error) {
@@ -623,7 +528,7 @@ func (r *deviceClassResolver) isGPU(ctx context.Context, name string, requestSel
 		r.cache[name] = deviceClass
 	}
 
-	isGPU, known, err := classifyDeviceRequest(deviceClass, requestSelectors)
+	isGPU, known, err := r.classify(deviceClass, requestSelectors)
 	if err != nil {
 		return false, err
 	}
@@ -641,47 +546,23 @@ func classifyDeviceRequest(deviceClass *resourcev1.DeviceClass, requestSelectors
 	selectors := make([]resourcev1.DeviceSelector, 0, len(deviceClass.Spec.Selectors)+len(requestSelectors))
 	selectors = append(selectors, deviceClass.Spec.Selectors...)
 	selectors = append(selectors, requestSelectors...)
-	p, err := parser.NewParser(parser.EnableOptionalSyntax(true))
-	if err != nil {
-		return false, false, err
-	}
-	var filter driverFilter
-	var usesDriver bool
+	var isGPU, hasDriver bool
 	for _, selector := range selectors {
-		if selector.CEL == nil {
+		if selector.CEL == nil || strings.Contains(selector.CEL.Expression, "||") {
 			continue
 		}
-		tree, issues := p.Parse(common.NewTextSource(selector.CEL.Expression))
-		if len(issues.GetErrors()) > 0 {
-			return false, false, nil
-		}
-		ast.PreOrderVisit(tree.Expr(), ast.NewExprVisitor(func(e ast.Expr) {
-			usesDriver = usesDriver || mentionsDriver(e)
-		}))
-		filter = filter.and(driverConstraints(tree.Expr(), false))
-	}
-	if filter.only {
-		names := filter.names
-		if len(names) == 0 {
-			return false, false, fmt.Errorf("DeviceClass %q and its request selectors require different drivers or constrain device.driver to both GPU and non-GPU drivers", deviceClass.Name)
-		}
-		gpu := 0
-		for name := range names {
-			if looksLikeGPUIdentifier(name) {
-				gpu++
+		matches := deviceDriverEqualityPattern.FindAllStringSubmatch(selector.CEL.Expression, -1)
+		for _, match := range matches {
+			candidateIsGPU := looksLikeGPUIdentifier(match[1])
+			if hasDriver && candidateIsGPU != isGPU {
+				return false, false, fmt.Errorf("DeviceClass %q and its request selectors constrain device.driver to both GPU and non-GPU drivers", deviceClass.Name)
 			}
+			isGPU = candidateIsGPU
+			hasDriver = true
 		}
-		return gpu == len(names), gpu == 0 || gpu == len(names), nil
 	}
-	if usesDriver {
-		if len(filter.names) == 0 {
-			return false, false, nil
-		}
-		for driver := range filter.names {
-			if looksLikeGPUIdentifier(driver) {
-				return false, false, nil
-			}
-		}
+	if hasDriver {
+		return isGPU, true, nil
 	}
 	if deviceClass.Spec.ExtendedResourceName != nil {
 		return isGPUResourceName(corev1.ResourceName(*deviceClass.Spec.ExtendedResourceName)), true, nil
@@ -788,13 +669,6 @@ func GenerateResourceClaimTemplate(
 					deviceClassName)
 			}
 			return nil, false, fmt.Errorf("failed to verify DeviceClass %q: %w", deviceClassName, err)
-		}
-		gpu, known, err := classifyDeviceRequest(dc, nil)
-		if err != nil {
-			return nil, false, err
-		}
-		if known && !gpu {
-			return nil, false, fmt.Errorf("DeviceClass %q cannot replace scalar GPUs with a non-GPU claim", deviceClassName)
 		}
 	}
 

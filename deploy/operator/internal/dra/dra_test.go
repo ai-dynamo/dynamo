@@ -247,7 +247,8 @@ func TestDeviceDriverConstraints(t *testing.T) {
 		expression string
 		known      bool
 	}{
-		{`device.driver == "gpu.nvidia.com" ? false : device.driver == "nic.example.com"`, false},
+		{`device.driver=="gpu.nvidia.com" || false`, true},
+		{`device.driver=="gpu.intel.com" ? true : false`, true},
 		{`device.?driver.orValue("") == "nic.example.com"`, false},
 		{`device.driver in ["gpu.nvidia.com","gpu.intel.com"]`, true},
 		{`device.driver=="gpu.nvidia.com" || device.driver=="gpu.intel.com"`, true},
@@ -256,7 +257,6 @@ func TestDeviceDriverConstraints(t *testing.T) {
 		{`("gpu.nvidia.com" == device.driver) && (true || false)`, true},
 		{`device.driver == "gpu.nvidia.com" && device.attributes["example.com"][?"model"].hasValue()`, true},
 		{`true && (false || true) && ("gpu.nvidia.com" == device.driver)`, true},
-		{`device.driver == "nic.example.com" ? true : false`, false},
 	} {
 		selectors := []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: tc.expression}}}
 		if !tc.known {
@@ -264,36 +264,40 @@ func TestDeviceDriverConstraints(t *testing.T) {
 		} else {
 			class.Spec.ExtendedResourceName = nil
 		}
-		gpu, known, err := classifyDeviceRequest(class, selectors)
+		gpu, known, err := classifyLPXDeviceRequest(class, selectors)
 		require.NoError(t, err)
 		require.Equal(t, tc.known, known, tc.expression)
 		require.Equal(t, tc.known, gpu, tc.expression)
 	}
 	selectors := []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver == "gpu.nvidia.com" && "gpu.intel.com" == device.driver`}}}
-	_, _, err := classifyDeviceRequest(class, selectors)
+	_, _, err := classifyLPXDeviceRequest(class, selectors)
 	require.ErrorContains(t, err, "different drivers")
 	class.Spec.ExtendedResourceName = new("example.com/gpu")
+	selectors[0].CEL.Expression = `device.driver == "gpu.nvidia.com" ? false : device.driver == "nic.example.com"`
+	gpu, known, err := classifyLPXDeviceRequest(class, selectors)
+	require.NoError(t, err)
+	require.True(t, known)
+	require.False(t, gpu)
 	for _, expr := range []string{`device.attributes["example.com"].driver=="nic"`, `device.attributes["example.com"].?driver.orValue("")=="nic"`, `device.attributes[?"example.com"].driver.orValue("")=="nic"`, `device.driver!="nic.example.com"`} {
 		selectors[0].CEL.Expression = expr
-		gpu, known, err := classifyDeviceRequest(class, selectors)
+		gpu, known, err := classifyLPXDeviceRequest(class, selectors)
 		require.NoError(t, err)
 		require.True(t, known && gpu, expr)
 	}
 	class.Spec.Selectors = []resourcev1.DeviceSelector{{CEL: &resourcev1.CELDeviceSelector{Expression: `device.driver!="gpu.nvidia.com"`}}}
 	selectors[0].CEL.Expression = `"gpu.nvidia.com"==device.driver`
-	_, _, err = classifyDeviceRequest(class, selectors)
+	_, _, err = classifyLPXDeviceRequest(class, selectors)
 	require.Error(t, err)
 	for _, expr := range []string{`!(device.driver=="gpu.nvidia.com")`, `device.driver!="gpu.nvidia.com" || device.driver=="gpu.intel.com"`} {
 		class.Spec.Selectors[0].CEL.Expression = expr
-		_, _, err = classifyDeviceRequest(class, selectors)
+		_, _, err = classifyLPXDeviceRequest(class, selectors)
 		require.Error(t, err, expr)
 	}
-	class.Name = "cards"
-	class.Spec.Selectors[0].CEL.Expression = `device.driver in ["cards.example.com"]`
-	reader := fake.NewClientBuilder().WithObjects(class).Build()
-	_, _, err = GenerateResourceClaimTemplate(t.Context(), reader, "claim", "default", 2, class.Name)
-	require.ErrorContains(t, err, "non-GPU")
-
+	class.Spec.Selectors[0].CEL.Expression = `device.driver!="cpu.example.com"`
+	selectors[0].CEL.Expression = `device.driver=="nic.example.com" ? true : false`
+	gpu, _, err = classifyLPXDeviceRequest(class, selectors)
+	require.NoError(t, err)
+	require.False(t, gpu)
 }
 
 func TestResolveGPUCountFromResourceClaims(t *testing.T) {

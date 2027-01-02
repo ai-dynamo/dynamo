@@ -319,7 +319,7 @@ func validateWorkloadConductor(
 				ErrUnsupportedRuntime, component.ComponentName, commonconsts.RuntimeContainerName)
 		}
 		container := common.FindContainerByName(template.Spec.Containers, commonconsts.MainContainerName)
-		count, err := dra.ResolveGPUCount(ctx, reader, namespace, &template.Spec, container.Resources)
+		count, err := dra.ResolveLPXGPUCount(ctx, reader, namespace, &template.Spec, container.Resources)
 		if err != nil {
 			return fmt.Errorf("component %q conductor resources: %w", component.ComponentName, err)
 		}
