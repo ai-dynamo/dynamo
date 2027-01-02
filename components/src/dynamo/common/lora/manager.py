@@ -15,6 +15,7 @@ from typing import Any, Protocol
 
 from dynamo.common.lora.once import OnceLock
 from dynamo.common.utils.env import env_bool
+from dynamo.common.utils.env import runtime_lora_enabled as runtime_lora_enabled
 from dynamo.llm import LoRADownloader
 
 from .runtime import (
@@ -224,10 +225,6 @@ _runtime_lora_config_lock = threading.Lock()
 def _lora_enabled() -> bool:
     """Return True when DYN_LORA_ENABLED is set to a truthy value."""
     return env_bool("DYN_LORA_ENABLED")
-
-
-def runtime_lora_enabled() -> bool:
-    return env_bool("DYN_LORA_RUNTIME_LOAD_ENABLED")
 
 
 def _allowed_runtime_lora_schemes() -> set[str]:

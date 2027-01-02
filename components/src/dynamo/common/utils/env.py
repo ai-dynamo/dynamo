@@ -6,6 +6,7 @@
 import os
 
 _TRUTHY = ("true", "1", "yes")
+_RUNTIME_LORA_TRUTHY = (*_TRUTHY, "on")
 
 
 def env_bool(name: str, *, default: bool = False) -> bool:
@@ -18,3 +19,9 @@ def env_bool(name: str, *, default: bool = False) -> bool:
     if not raw:
         return default
     return raw.lower() in _TRUTHY
+
+
+def runtime_lora_enabled() -> bool:
+    """Match Rust's truthy values for the shared runtime LoRA switch."""
+    value = os.environ.get("DYN_LORA_RUNTIME_LOAD_ENABLED", "").strip().lower()
+    return value in _RUNTIME_LORA_TRUTHY
