@@ -235,3 +235,54 @@ def test_final_in_constrain_drops_set_but_final_still_applied():
     ]
     assert len(prefill_targets) == 1
     assert prefill_targets[0].replicas == 3
+
+
+def test_final_skips_unset_replicas_and_passes_baseline_through():
+    # A final target with replicas=None means "no opinion" (same contract as
+    # the bucket path): skip it instead of leaking None into ScalingProposal
+    # and suppressing baseline passthrough for that key.
+    out = type_aware_merge(
+        [
+            _override(
+                "p1",
+                100,
+                [
+                    _ct("prefill", OverrideType.SET, 8),
+                    _ct("decode", OverrideType.SET, None),
+                ],
+                final=True,
+            ),
+        ],
+        {PREFILL: 5, DECODE: 3},
+    )
+    assert out.proposal is not None
+    assert out.used_final_from == "p1"
+    assert out.set_dropped == []
+    assert [
+        (t.sub_component_type, t.type, t.replicas) for t in out.proposal.targets
+    ] == [
+        ("prefill", OverrideType.SET, 8),
+        ("decode", OverrideType.SET, 3),
+    ]
+
+
+def test_final_in_constrain_skips_unset_replicas_before_drop_tracking():
+    # Unset replicas are not a SET opinion, so CONSTRAIN must not record them
+    # in set_dropped (matching the non-final bucket path).
+    out = type_aware_merge(
+        [
+            _override(
+                "p1",
+                100,
+                [_ct("decode", OverrideType.SET, None)],
+                final=True,
+            ),
+        ],
+        {DECODE: 3},
+        set_allowed=False,
+    )
+    assert out.proposal is not None
+    assert out.set_dropped == []
+    assert [(t.sub_component_type, t.replicas) for t in out.proposal.targets] == [
+        ("decode", 3)
+    ]

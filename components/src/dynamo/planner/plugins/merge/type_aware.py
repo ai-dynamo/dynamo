@@ -90,7 +90,10 @@ def type_aware_merge(
     if finals:
         winner = min(finals, key=lambda r: r.priority)
         assert isinstance(winner.result, OverrideResult)
-        targets = list(winner.result.targets)
+        # ``replicas=None`` means "no opinion" (same contract as the bucket
+        # path below): skip before CONSTRAIN SET-drop tracking and before
+        # computing ``mentioned`` so baseline passthrough still fills the key.
+        targets = [t for t in winner.result.targets if t.replicas is not None]
         set_dropped_final: list[ComponentKey] = []
         if not set_allowed:
             kept: list[ComponentTarget] = []
