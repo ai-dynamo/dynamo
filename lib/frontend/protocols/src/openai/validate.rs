@@ -1028,6 +1028,10 @@ pub fn validate_chat_template_args(
 ///
 /// `structural_tag` has no `CommonExtProvider` getter, matching `extract_sampling_options`,
 /// which also passes `None` for it.
+///
+/// `extract_guided_decoding_options` also refuses an empty `guided_choice`. Past this
+/// boundary an empty list means "no choice constraint", so letting it through served free
+/// text to a client that asked for one of its options. vLLM refuses the same request.
 pub fn validate_guided_decoding(request: &impl CommonExtProvider) -> Result<(), anyhow::Error> {
     extract_guided_decoding_options(request)?;
     Ok(())
@@ -1749,5 +1753,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn empty_guided_choice_is_refused() {
+        use crate::openai::chat_completions::NvCreateChatCompletionRequest;
+
+        let rejected = "`guided_choice` must contain at least one choice";
+        for (choice, valid) in [
+            (json!([]), false),
+            (json!(["red", "blue"]), true),
+            (serde_json::Value::Null, true),
+        ] {
+            let mut completion = json!({"model": "test", "prompt": "answer:"});
+            let mut chat =
+                json!({"model": "test", "messages": [{"role": "user", "content": "answer:"}]});
+            if !choice.is_null() {
+                completion["guided_choice"] = choice.clone();
+                chat["guided_choice"] = choice.clone();
+            }
+            let completion: NvCreateCompletionRequest = serde_json::from_value(completion).unwrap();
+            let chat: NvCreateChatCompletionRequest = serde_json::from_value(chat).unwrap();
+            if valid {
+                completion.validate().unwrap();
+                chat.validate().unwrap();
+            } else {
+                assert_plain_error(completion.validate(), rejected);
+                assert_plain_error(chat.validate(), rejected);
+            }
+        }
+
+        let request: NvCreateCompletionRequest = serde_json::from_value(json!({
+            "model": "test",
+            "prompt": "answer:",
+            "guided_regex": "\\d+",
+            "guided_choice": [],
+        }))
+        .unwrap();
+        assert_plain_error(request.validate(), rejected);
     }
 }
