@@ -20,6 +20,11 @@ if [ -z "$MODEL_URL" ]; then
     exit 1
 fi
 
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/../../examples/common/gpu_utils.sh"
+GPU_0=$(assigned_gpu_id 0)
+GPU_1=$(assigned_gpu_id 1)
+
 echo "🚀 Starting dynamo disaggregated serving setup without LMCache:"
 echo "   Model: $MODEL_URL"
 echo "   Port: 8000"
@@ -28,8 +33,8 @@ echo "🔧 Starting dynamo disaggregated serving without LMCache..."
 
 python -m dynamo.frontend &
 
-CUDA_VISIBLE_DEVICES=0 python3 -m dynamo.vllm --model $MODEL_URL --disaggregation-mode decode &
+CUDA_VISIBLE_DEVICES="$GPU_0" python3 -m dynamo.vllm --model $MODEL_URL --disaggregation-mode decode &
 
-CUDA_VISIBLE_DEVICES=1 python3 -m dynamo.vllm \
+CUDA_VISIBLE_DEVICES="$GPU_1" python3 -m dynamo.vllm \
     --model $MODEL_URL \
     --disaggregation-mode prefill

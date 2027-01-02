@@ -37,6 +37,8 @@ PAGE_SIZE=16
 SYSTEM_PORT1="${DYN_SYSTEM_PORT1:-8081}"
 SYSTEM_PORT2="${DYN_SYSTEM_PORT2:-8082}"
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
+GPU_0=$(assigned_gpu_id 0)
+GPU_1=$(assigned_gpu_id 1)
 GPU_MEM_ARGS=$(build_sglang_gpu_mem_args)
 
 print_launch_banner --no-curl "Launching Aggregated + LoRA + KV Routing (2 GPUs)" "$MODEL" "$HTTP_PORT"
@@ -78,7 +80,7 @@ run_worker() {
     $GPU_MEM_ARGS &
 }
 
-run_worker 0 "$SYSTEM_PORT1" "${DYN_SGLANG_KV_EVENT_PORT1:-5557}"
-run_worker 1 "$SYSTEM_PORT2" "${DYN_SGLANG_KV_EVENT_PORT2:-5558}"
+run_worker "$GPU_0" "$SYSTEM_PORT1" "${DYN_SGLANG_KV_EVENT_PORT1:-5557}"
+run_worker "$GPU_1" "$SYSTEM_PORT2" "${DYN_SGLANG_KV_EVENT_PORT2:-5558}"
 
 wait_any_exit

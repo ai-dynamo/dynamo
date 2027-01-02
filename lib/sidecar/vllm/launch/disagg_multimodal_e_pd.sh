@@ -40,8 +40,8 @@ while [[ $# -gt 0 ]]; do
             echo "  VLLM_ENCODER_GRPC_PORT  Encoder vLLM gRPC port (default: 30001)"
             echo "  VLLM_PD_HTTP_PORT       PD vLLM HTTP port (default: 8110)"
             echo "  VLLM_PD_GRPC_PORT       PD vLLM gRPC port (default: 30011)"
-            echo "  VLLM_ENCODER_GPU        Encoder GPU index (default: 0)"
-            echo "  VLLM_PD_GPU             PD GPU index (default: 1)"
+            echo "  VLLM_ENCODER_GPU        Encoder GPU index (default: assigned entry 1; standalone: 0)"
+            echo "  VLLM_PD_GPU             PD GPU index (default: assigned entry 2; standalone: 1)"
             exit 0
             ;;
         *)
@@ -76,8 +76,12 @@ VLLM_ENCODER_HTTP_PORT="${VLLM_ENCODER_HTTP_PORT:-8100}"
 VLLM_ENCODER_GRPC_PORT="${VLLM_ENCODER_GRPC_PORT:-30001}"
 VLLM_PD_HTTP_PORT="${VLLM_PD_HTTP_PORT:-8110}"
 VLLM_PD_GRPC_PORT="${VLLM_PD_GRPC_PORT:-30011}"
-VLLM_ENCODER_GPU="${VLLM_ENCODER_GPU:-0}"
-VLLM_PD_GPU="${VLLM_PD_GPU:-1}"
+if [[ -z "${VLLM_ENCODER_GPU:-}" ]]; then
+    VLLM_ENCODER_GPU=$(assigned_gpu_id 0)
+fi
+if [[ -z "${VLLM_PD_GPU:-}" ]]; then
+    VLLM_PD_GPU=$(assigned_gpu_id 1)
+fi
 ENCODER_GPU_MEMORY_UTILIZATION="${ENCODER_GPU_MEMORY_UTILIZATION:-0.1}"
 
 DEFAULT_KV_CACHE_BYTES="${DEFAULT_KV_CACHE_BYTES:-1119388000}"

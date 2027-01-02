@@ -294,13 +294,18 @@ def allocated_gpus():
     or UUIDs that need not start at zero. ``NoDevFiles``, which some Slurm
     versions write for a job without a GPU request, names none.
     """
-    devices = [
-        name.strip()
-        for name in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
-        if name.strip()
-    ]
-    if not devices or devices == ["NoDevFiles"]:
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if not raw or raw == "NoDevFiles":
         return None
+    devices = []
+    for entry in raw.split(","):
+        name = entry.strip()
+        if not name or not (
+            (name.isascii() and name.isdecimal())
+            or (name.startswith(("GPU-", "MIG-")) and len(name) > 4)
+        ):
+            break
+        devices.append(name)
     return [int(name) if name.isdigit() else name for name in devices]
 
 

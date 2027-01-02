@@ -310,7 +310,7 @@ def _parse_cuda_visible(raw: str | None, available: list[dict]) -> list[int]:
     for part in raw.split(","):
         part = part.strip()
         if not part:
-            continue
+            break
         try:
             idx = int(part)
         except ValueError:

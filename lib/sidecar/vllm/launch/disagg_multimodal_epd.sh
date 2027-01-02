@@ -38,7 +38,7 @@ while [[ $# -gt 0 ]]; do
             echo "  VLLM_ENCODER_HTTP/GRPC_PORT  Encoder ports (defaults: 8100/30001)"
             echo "  VLLM_PREFILL_HTTP/GRPC_PORT  Prefill ports (defaults: 8110/30011)"
             echo "  VLLM_DECODE_HTTP/GRPC_PORT   Decode ports (defaults: 8120/30021)"
-            echo "  VLLM_ENCODER/PREFILL/DECODE_GPU  GPU indices (defaults: 0/1/2)"
+            echo "  VLLM_ENCODER/PREFILL/DECODE_GPU  GPU assignments (defaults: first three assigned entries; standalone: 0/1/2)"
             echo "  VLLM_PREFILL_NIXL_SIDE_CHANNEL_PORT  Prefill NIXL port (default: 5601)"
             echo "  VLLM_DECODE_NIXL_SIDE_CHANNEL_PORT   Decode NIXL port (default: 5602)"
             echo "  VLLM_PREFILL_KV_EVENT_PORT   Prefill KV event port (default: 20081)"
@@ -79,9 +79,15 @@ VLLM_PREFILL_HTTP_PORT="${VLLM_PREFILL_HTTP_PORT:-8110}"
 VLLM_PREFILL_GRPC_PORT="${VLLM_PREFILL_GRPC_PORT:-30011}"
 VLLM_DECODE_HTTP_PORT="${VLLM_DECODE_HTTP_PORT:-8120}"
 VLLM_DECODE_GRPC_PORT="${VLLM_DECODE_GRPC_PORT:-30021}"
-VLLM_ENCODER_GPU="${VLLM_ENCODER_GPU:-0}"
-VLLM_PREFILL_GPU="${VLLM_PREFILL_GPU:-1}"
-VLLM_DECODE_GPU="${VLLM_DECODE_GPU:-2}"
+if [[ -z "${VLLM_ENCODER_GPU:-}" ]]; then
+    VLLM_ENCODER_GPU=$(assigned_gpu_id 0)
+fi
+if [[ -z "${VLLM_PREFILL_GPU:-}" ]]; then
+    VLLM_PREFILL_GPU=$(assigned_gpu_id 1)
+fi
+if [[ -z "${VLLM_DECODE_GPU:-}" ]]; then
+    VLLM_DECODE_GPU=$(assigned_gpu_id 2)
+fi
 VLLM_PREFILL_NIXL_SIDE_CHANNEL_PORT="${VLLM_PREFILL_NIXL_SIDE_CHANNEL_PORT:-5601}"
 VLLM_DECODE_NIXL_SIDE_CHANNEL_PORT="${VLLM_DECODE_NIXL_SIDE_CHANNEL_PORT:-5602}"
 VLLM_PREFILL_KV_EVENT_PORT="${VLLM_PREFILL_KV_EVENT_PORT:-20081}"

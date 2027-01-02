@@ -668,10 +668,22 @@ The profiler automatically detects the engine type and uses the appropriate bina
 **Requirement (all engines):** Do not hardcode `CUDA_VISIBLE_DEVICES` in launch scripts. The profiler and parallel test runner set `CUDA_VISIBLE_DEVICES` to pin each test to a specific GPU. A script that overrides this (e.g. `CUDA_VISIBLE_DEVICES=0`) will ignore the assignment and land on the wrong GPU. Instead, inherit from the environment with a default:
 
 ```bash
-CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0}"
+assigned_gpu_id 0 >/dev/null
 ```
 
-Then pass the variable to each worker: `CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES python3 -m dynamo.vllm ...`. For multi-GPU scripts that assign distinct GPUs per worker, use named env vars with defaults (e.g. `PREFILL_CUDA_VISIBLE_DEVICES="${PREFILL_CUDA_VISIBLE_DEVICES:-0}"`).
+Then pass the variable to each worker: `CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES python3 -m dynamo.vllm ...`. Source `examples/common/gpu_utils.sh` before resolving placement. An explicitly empty assignment fails before startup. For multi-GPU scripts that assign distinct GPUs per worker, resolve each named override's default through the inherited assignment:
+
+```bash
+if [[ -z "${PREFILL_CUDA_VISIBLE_DEVICES:-}" ]]; then
+    PREFILL_CUDA_VISIBLE_DEVICES=$(assigned_gpu_id 0)
+fi
+if [[ -z "${DECODE_CUDA_VISIBLE_DEVICES:-}" ]]; then
+    DECODE_CUDA_VISIBLE_DEVICES=$(assigned_gpu_id 1)
+fi
+```
+
+With `CUDA_VISIBLE_DEVICES=2,3`, these defaults select GPUs 2 and 3. An unset assignment keeps the standalone defaults of 0 and 1. Explicit worker overrides take precedence.
 
 ### Engine-specific mapping
 

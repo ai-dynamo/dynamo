@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Disaggregated serving: prefill on GPU 0, decode on GPU 1.
+# Disaggregated serving: prefill and decode on separate assigned GPUs.
 # GPUs: 2
 
 set -e
@@ -54,6 +54,9 @@ if [ "$ENABLE_OTEL" = true ]; then
     TRACE_ARGS+=(--enable-trace --otlp-traces-endpoint localhost:4317)
 fi
 
+GPU_0=$(assigned_gpu_id 0)
+GPU_1=$(assigned_gpu_id 1)
+
 GPU_MEM_ARGS=$(build_sglang_gpu_mem_args)
 
 DISAGG_BOOTSTRAP_PORT="${DYN_DISAGG_BOOTSTRAP_PORT:-12345}"
@@ -74,7 +77,7 @@ python3 -m dynamo.frontend &
 # harnesses can set one simple pair for disaggregated deployments.
 OTEL_SERVICE_NAME=dynamo-worker-prefill DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT1:-8081} \
 DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT=${DYN_WORKER_GRACEFUL_SHUTDOWN_TIMEOUT:-60} \
-python3 -m "$WORKER_MODULE" \
+CUDA_VISIBLE_DEVICES="${GPU_0}" python3 -m "$WORKER_MODULE" \
   --enable-multimodal \
   --model-path "$MODEL" \
   --served-model-name "$MODEL" \
@@ -93,7 +96,7 @@ python3 -m "$WORKER_MODULE" \
 
 # run decode worker
 OTEL_SERVICE_NAME=dynamo-worker-decode DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT2:-8082} \
-CUDA_VISIBLE_DEVICES=1 python3 -m "$WORKER_MODULE" \
+CUDA_VISIBLE_DEVICES="${GPU_1}" python3 -m "$WORKER_MODULE" \
   --enable-multimodal \
   --model-path "$MODEL" \
   --served-model-name "$MODEL" \

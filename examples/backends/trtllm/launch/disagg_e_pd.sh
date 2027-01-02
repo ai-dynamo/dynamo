@@ -3,8 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # 1 Encode + 1 PD worker for Qwen3-VL-2B-Instruct
-# GPU 0: Encode (vision encoder)
-# GPU 0: PD worker (prefill + decode, TP=1)
+# Encode and PD workers share the first assigned GPU by default.
 
 set -e
 trap 'echo Cleaning up...; kill 0' EXIT
@@ -19,7 +18,13 @@ export MODEL_PATH=${MODEL_PATH:-"Qwen/Qwen3-VL-2B-Instruct"}
 export SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-"Qwen/Qwen3-VL-2B-Instruct"}
 export ENCODE_ENGINE_ARGS=${ENCODE_ENGINE_ARGS:-"$DYNAMO_HOME/examples/backends/trtllm/engine_configs/qwen3-vl-2b-instruct/encode.yaml"}
 export PD_ENGINE_ARGS=${PD_ENGINE_ARGS:-"$DYNAMO_HOME/examples/backends/trtllm/engine_configs/qwen3-vl-2b-instruct/agg.yaml"}
-export ENCODE_CUDA_VISIBLE_DEVICES=${ENCODE_CUDA_VISIBLE_DEVICES:-"0"}
+if [[ -z "${ENCODE_CUDA_VISIBLE_DEVICES:-}" ]]; then
+    ENCODE_CUDA_VISIBLE_DEVICES=$(assigned_gpu_id 0)
+fi
+if [[ -z "${PD_CUDA_VISIBLE_DEVICES:-}" ]]; then
+    PD_CUDA_VISIBLE_DEVICES=$(assigned_gpu_id 0)
+fi
+export ENCODE_CUDA_VISIBLE_DEVICES PD_CUDA_VISIBLE_DEVICES
 export ENCODE_ENDPOINT=${ENCODE_ENDPOINT:-"dyn://dynamo.encode.generate"}
 export ALLOWED_LOCAL_MEDIA_PATH=${ALLOWED_LOCAL_MEDIA_PATH:-"/tmp"}
 export MAX_FILE_SIZE_MB=${MAX_FILE_SIZE_MB:-50}
@@ -45,7 +50,6 @@ print_launch_banner --multimodal "Launching Multimodal E/PD" "$MODEL_PATH" "$HTT
 # dynamo.frontend accepts either --http-port flag or DYN_HTTP_PORT env var (defaults to 8000)
 python3 -m dynamo.frontend &
 
-# run encode worker (vision encoder on GPU 0) with metrics on port 8081
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT1:-8081} \
 CUDA_VISIBLE_DEVICES=$ENCODE_CUDA_VISIBLE_DEVICES python3 -m dynamo.trtllm \
   --model-path "$MODEL_PATH" \
@@ -56,9 +60,8 @@ CUDA_VISIBLE_DEVICES=$ENCODE_CUDA_VISIBLE_DEVICES python3 -m dynamo.trtllm \
   --max-file-size-mb "$MAX_FILE_SIZE_MB" \
   --disaggregation-mode encode &
 
-# run PD worker 1 (GPU 0) with metrics on port 8082
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT2:-8082} \
-CUDA_VISIBLE_DEVICES=0 python3 -m dynamo.trtllm \
+CUDA_VISIBLE_DEVICES=$PD_CUDA_VISIBLE_DEVICES python3 -m dynamo.trtllm \
   --model-path "$MODEL_PATH" \
   --served-model-name "$SERVED_MODEL_NAME" \
   --extra-engine-args "$PD_ENGINE_ARGS" \

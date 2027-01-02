@@ -41,8 +41,8 @@ while [[ $# -gt 0 ]]; do
             echo "  DYNAMO_SIDECAR_BIN      Require this absolute native binary path (no fallback)"
             echo "  MODEL                         Model to serve (default: Qwen/Qwen3-0.6B)"
             echo "  SGLANG_PYTHON                 Python with SGLang installed (default: python3)"
-            echo "  SGLANG_WORKER1_GPU            First GPU assignment (default: 0)"
-            echo "  SGLANG_WORKER2_GPU            Second GPU assignment (default: 1)"
+            echo "  SGLANG_WORKER1_GPU            First GPU assignment (default: assigned entry 1; standalone: 0)"
+            echo "  SGLANG_WORKER2_GPU            Second GPU assignment (default: assigned entry 2; standalone: 1)"
             echo "  DYN_HTTP_PORT                 Dynamo frontend port (default: 8000)"
             echo "  DYN_SYSTEM_PORT               First sidecar system port fallback (default: 8081)"
             echo "  DYN_SYSTEM_PORT1              First sidecar system port override (default: DYN_SYSTEM_PORT)"
@@ -71,8 +71,12 @@ trap dynamo_exit_trap EXIT
 
 SGLANG_PYTHON="${SGLANG_PYTHON:-python3}"
 SGLANG_HOST="127.0.0.1"
-SGLANG_WORKER1_GPU="${SGLANG_WORKER1_GPU:-0}"
-SGLANG_WORKER2_GPU="${SGLANG_WORKER2_GPU:-1}"
+if [[ -z "${SGLANG_WORKER1_GPU:-}" ]]; then
+    SGLANG_WORKER1_GPU=$(assigned_gpu_id 0)
+fi
+if [[ -z "${SGLANG_WORKER2_GPU:-}" ]]; then
+    SGLANG_WORKER2_GPU=$(assigned_gpu_id 1)
+fi
 SGLANG_WORKER1_HTTP_PORT=$(dyn_port DYN_ENGINE_HTTP_PORT 1 "${SGLANG_WORKER1_HTTP_PORT:-30000}")
 SGLANG_WORKER1_GRPC_PORT=$(dyn_port DYN_ENGINE_GRPC_PORT 1 "${SGLANG_WORKER1_GRPC_PORT:-30010}")
 SGLANG_WORKER1_KV_EVENT_PORT=$(dyn_port DYN_VLLM_KV_EVENT_PORT 1 "${SGLANG_WORKER1_KV_EVENT_PORT:-5557}")

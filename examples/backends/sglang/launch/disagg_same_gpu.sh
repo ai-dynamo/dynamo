@@ -45,7 +45,7 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             echo "Usage: $0 [--model <name>] [--single-gpu] [EXTRA_SGLANG_ARGS...]"
             echo "  --model <name>  Model to serve (default: $MODEL)"
-            echo "  --single-gpu    Accepted no-op; both workers already share GPU 0"
+            echo "  --single-gpu    Accepted no-op; both workers share the first assigned GPU"
             exit 0
             ;;
         *)
@@ -59,7 +59,8 @@ done
 CONTEXT_LENGTH="${CONTEXT_LENGTH:-4096}"
 MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-2}"
 MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-25000}"
-CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
+CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0}"
+assigned_gpu_id 0 >/dev/null
 
 GPU_MEM_ARGS=$(build_sglang_gpu_mem_args)
 if [[ -z "$GPU_MEM_ARGS" ]]; then

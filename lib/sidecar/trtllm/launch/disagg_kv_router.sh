@@ -54,15 +54,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-IFS=, read -r -a visible_gpus <<< "${CUDA_VISIBLE_DEVICES-0,1,2,3}"
 for worker in 1 2 3 4; do
     gpu_var="TRTLLM_WORKER${worker}_GPU"
     if [[ -z "${!gpu_var:-}" ]]; then
-        gpu="${visible_gpus[worker - 1]:-}"
-        if [[ -z "$gpu" ]]; then
-            echo "Missing GPU for worker ${worker}: extend CUDA_VISIBLE_DEVICES or set ${gpu_var}." >&2
-            exit 1
-        fi
+        gpu=$(assigned_gpu_id "$((worker - 1))")
         printf -v "$gpu_var" '%s' "$gpu"
     fi
 done

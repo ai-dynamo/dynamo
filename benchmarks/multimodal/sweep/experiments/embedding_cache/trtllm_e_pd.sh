@@ -3,8 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # 1 Encode + 1 PD worker (disaggregated E + PD)
-# GPU 0: Encode (vision encoder)
-# GPU 0: PD worker (prefill + decode, TP=1)
+# Encode and PD use the first and second assigned GPUs by default.
 #
 # Usage:
 #   bash trtllm_e_pd.sh
@@ -12,6 +11,13 @@
 
 # Environment variables with defaults
 export DYNAMO_HOME=${DYNAMO_HOME:-"/workspace"}
+source "$DYNAMO_HOME/examples/common/gpu_utils.sh" || exit 1
+if [[ -z "${ENCODE_CUDA_VISIBLE_DEVICES:-}" ]]; then
+    ENCODE_CUDA_VISIBLE_DEVICES=$(assigned_gpu_id 0) || exit 1
+fi
+if [[ -z "${PD_CUDA_VISIBLE_DEVICES:-}" ]]; then
+    PD_CUDA_VISIBLE_DEVICES=$(assigned_gpu_id 1) || exit 1
+fi
 export MODEL_PATH="/huggingface/local/llava-v1.6-mistral-7b-hf-pinned"
 export SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-"llava-v1.6-mistral-7b-hf"}
 export PREFILL_ENGINE_ARGS=${PREFILL_ENGINE_ARGS:-"$DYNAMO_HOME/examples/backends/trtllm/engine_configs/llava-v1.6-mistral-7b-hf/prefill.yaml"}
@@ -40,8 +46,7 @@ trap cleanup EXIT INT TERM
 python3 -m dynamo.frontend &
 DYNAMO_PID=$!
 
-# run encode worker (vision encoder on GPU 0)
-CUDA_VISIBLE_DEVICES=0 python3 -m dynamo.trtllm \
+CUDA_VISIBLE_DEVICES="$ENCODE_CUDA_VISIBLE_DEVICES" python3 -m dynamo.trtllm \
   --model-path "$MODEL_PATH" \
   --extra-engine-args "$ENCODE_ENGINE_ARGS" \
   --modality "$MODALITY" \
@@ -51,8 +56,7 @@ CUDA_VISIBLE_DEVICES=0 python3 -m dynamo.trtllm \
   --disaggregation-mode encode &
 ENCODE_PID=$!
 
-# run PD worker 1 (GPU 1)
-CUDA_VISIBLE_DEVICES=1 python3 -m dynamo.trtllm \
+CUDA_VISIBLE_DEVICES="$PD_CUDA_VISIBLE_DEVICES" python3 -m dynamo.trtllm \
   --model-path "$MODEL_PATH" \
   --extra-engine-args "$PD_ENGINE_ARGS" \
   --modality "$MODALITY" \

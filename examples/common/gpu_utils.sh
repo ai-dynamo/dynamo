@@ -9,7 +9,7 @@
 #   # or with SCRIPT_DIR already set:
 #   source "$SCRIPT_DIR/../common/gpu_utils.sh"
 #
-# Functions (all return via stdout):
+# Functions:
 #
 #   build_vllm_gpu_mem_args
 #       vLLM:   _PROFILE_OVERRIDE_VLLM_KV_CACHE_BYTES → --kv-cache-memory-bytes N --gpu-memory-utilization 0.01
@@ -20,6 +20,8 @@
 #       Note: TensorRT-LLM uses build_trtllm_override_args_with_mem() instead (requires JSON merging)
 #
 #   inherited_gpu_id  → first inherited CUDA_VISIBLE_DEVICES entry; fails if missing
+#   assigned_gpu_id INDEX → inherited entry at INDEX, or INDEX for standalone runs
+#   set_disagg_gpu_masks TP_SIZE → export prefill/decode masks, preserving overrides
 #
 # Usage:
 #   GPU_MEM_ARGS=$(build_sglang_gpu_mem_args)
@@ -61,6 +63,55 @@ inherited_gpu_id() {
         return 1
     fi
     printf '%s\n' "$device"
+}
+
+
+# Map a logical GPU index through the assignment without selecting an unassigned card.
+assigned_gpu_id() {
+    local index="$1"
+    if [[ ! "$index" =~ ^[0-9]+$ ]]; then
+        echo "GPU index must be non-negative: $index" >&2
+        return 1
+    fi
+    if [[ ! -v CUDA_VISIBLE_DEVICES ]]; then
+        printf '%s\n' "$index"
+        return 0
+    fi
+    local -a devices
+    IFS=',' read -r -a devices <<< "$CUDA_VISIBLE_DEVICES"
+    local device position
+    for ((position = 0; position <= index; position++)); do
+        device="${devices[position]:-}"
+        device="${device#"${device%%[![:space:]]*}"}"
+        device="${device%"${device##*[![:space:]]}"}"
+        if [[ ! "$device" =~ ^[0-9]+$ && ! "$device" == GPU-?* && ! "$device" == MIG-?* ]]; then
+            echo "CUDA_VISIBLE_DEVICES must name a visible GPU at index $index" >&2
+            return 1
+        fi
+    done
+    printf '%s\n' "$device"
+}
+
+
+set_disagg_gpu_masks() {
+    local tp_size="$1"
+    local role gpu_var gpu_offset gpu_mask slot gpu
+    for role in PREFILL DECODE; do
+        gpu_var="${role}_CUDA_VISIBLE_DEVICES"
+        if [[ -z "${!gpu_var:-}" ]]; then
+            gpu_offset=0
+            if [[ "$role" == DECODE ]]; then
+                gpu_offset="$tp_size"
+            fi
+            gpu_mask=""
+            for ((slot = 0; slot < tp_size; slot++)); do
+                gpu=$(assigned_gpu_id "$((gpu_offset + slot))") || return
+                gpu_mask="${gpu_mask:+$gpu_mask,}$gpu"
+            done
+            printf -v "$gpu_var" '%s' "$gpu_mask"
+        fi
+        export "$gpu_var"
+    done
 }
 
 

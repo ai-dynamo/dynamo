@@ -131,20 +131,20 @@ DECODE_GPU_MEM_ARGS=""
 # GPU assignments (override via environment variables).
 # Modes:
 #   --single-gpu : all 3 workers on the inherited GPU (see inherited_gpu_id)
-#   --two-gpu    : encode + prefill on GPU 0, decode on GPU 1
-#   default      : encode 0, prefill 1, decode 2 (3 GPUs)
+#   --two-gpu    : encode + prefill share the first assigned GPU; decode uses the second
+#   default      : encode, prefill, and decode use successive assigned GPUs
 if [[ "$SINGLE_GPU" == "true" ]]; then
     DYN_ENCODE_WORKER_GPU=${DYN_ENCODE_WORKER_GPU:-$(inherited_gpu_id)}
     DYN_PREFILL_WORKER_GPU=${DYN_PREFILL_WORKER_GPU:-$(inherited_gpu_id)}
     DYN_DECODE_WORKER_GPU=${DYN_DECODE_WORKER_GPU:-$(inherited_gpu_id)}
 elif [[ "$TWO_GPU" == "true" ]]; then
-    DYN_ENCODE_WORKER_GPU=${DYN_ENCODE_WORKER_GPU:-0}
-    DYN_PREFILL_WORKER_GPU=${DYN_PREFILL_WORKER_GPU:-0}
-    DYN_DECODE_WORKER_GPU=${DYN_DECODE_WORKER_GPU:-1}
+    DYN_ENCODE_WORKER_GPU=${DYN_ENCODE_WORKER_GPU:-$(assigned_gpu_id 0)}
+    DYN_PREFILL_WORKER_GPU=${DYN_PREFILL_WORKER_GPU:-$(assigned_gpu_id 0)}
+    DYN_DECODE_WORKER_GPU=${DYN_DECODE_WORKER_GPU:-$(assigned_gpu_id 1)}
 else
-    DYN_ENCODE_WORKER_GPU=${DYN_ENCODE_WORKER_GPU:-0}
-    DYN_PREFILL_WORKER_GPU=${DYN_PREFILL_WORKER_GPU:-1}
-    DYN_DECODE_WORKER_GPU=${DYN_DECODE_WORKER_GPU:-2}
+    DYN_ENCODE_WORKER_GPU=${DYN_ENCODE_WORKER_GPU:-$(assigned_gpu_id 0)}
+    DYN_PREFILL_WORKER_GPU=${DYN_PREFILL_WORKER_GPU:-$(assigned_gpu_id 1)}
+    DYN_DECODE_WORKER_GPU=${DYN_DECODE_WORKER_GPU:-$(assigned_gpu_id 2)}
 fi
 
 # GPU memory utilization for workers.

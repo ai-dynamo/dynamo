@@ -17,6 +17,36 @@ Review the selected script and confirm its model, accelerator, and environment r
 running the command. Pass supported flags after the script name or set its documented environment
 variables to override defaults.
 
+## GPU Assignment
+
+The following scripts use entries from an inherited `CUDA_VISIBLE_DEVICES` assignment:
+
+| Script | Default worker order |
+| --- | --- |
+| `launch/agg_embed_multiworker.sh`, `launch/agg_router.sh`, `launch/agg_router_approx.sh`, `launch/agg_router_replicas.sh`, `launch/agg_flexkv_router.sh`, `launch/lora/agg_lora_router.sh` | First and second entries. |
+| `launch/disagg.sh` | Decode uses the first entry; prefill uses the second. |
+| `launch/disagg_flexkv.sh`, `launch/disagg_tracing.sh` | Decode uses the first entry; prefill uses the second. |
+| `launch/disagg_router.sh` | Decode uses the first two entries; prefill uses the next two. |
+| `launch/disagg_multimodal_e_pd.sh` | Encode uses the first entry; PD uses the second. |
+| `launch/disagg_multimodal_p_d.sh` | Prefill uses the first entry; decode uses the second. |
+| `launch/disagg_multimodal_epd.sh` | Encode, prefill, and decode use successive entries. With `--two-gpu`, encode and prefill share the first entry and decode uses the second. |
+| `launch/agg_multimodal_router.sh`, `launch/agg_multimodal_router_chat_processor.sh` | Workers use successive entries; single-GPU mode uses the first entry for every worker. |
+
+When `CUDA_VISIBLE_DEVICES` is unset, these scripts use the same order with GPU IDs starting at 0.
+Single-GPU mode requires an inherited assignment, as described in the multimodal examples below.
+Set enough nonempty entries for the selected topology. An empty or incomplete assignment fails
+before any worker starts. Set the script's `DYN_*_WORKER_GPU` variables to override individual
+multimodal workers.
+
+The native sidecar launchers under
+[`lib/sidecar/vllm/launch`](https://github.com/ai-dynamo/dynamo/tree/main/lib/sidecar/vllm/launch)
+also select from the inherited assignment. `agg_kv_router.sh` uses the first two entries for its
+workers. `disagg.sh` and `disagg_lora.sh` use them for decode and prefill; `disagg_kv_router.sh` uses
+the first two for decode and the next two for prefill. `disagg_multimodal_e_pd.sh` uses the first
+two for encode and PD; `disagg_multimodal_epd.sh` uses the first three for encode, prefill, and
+decode. The scripts use the same order with GPU IDs starting at 0 when the assignment is unset.
+Set their `VLLM_*_GPU` variables to override individual workers.
+
 ## Aggregated
 
 <AccordionGroup>
@@ -211,6 +241,10 @@ The default model is `Qwen/Qwen3-VL-2B-Instruct`.
 
 In single-GPU mode (`--single-gpu` or `SINGLE_GPU=true`), set `CUDA_VISIBLE_DEVICES` to the assigned GPU, for example `CUDA_VISIBLE_DEVICES=1`. All workers use its first entry. An unset or empty first entry is an error; there is no GPU 0 fallback.
 
+In multi-GPU mode, workers use successive entries of `CUDA_VISIBLE_DEVICES`. When it is unset,
+they use GPU IDs 0 through `NUM_WORKERS - 1`. An empty or incomplete assignment fails before any
+worker starts.
+
 **Configuration**
 
 | Variable | Default | Description |
@@ -218,7 +252,7 @@ In single-GPU mode (`--single-gpu` or `SINGLE_GPU=true`), set `CUDA_VISIBLE_DEVI
 | `MODEL` | `Qwen/Qwen3-VL-2B-Instruct` | Model identifier or local model path loaded by the worker. |
 | `NAMESPACE` | `mm-router` | Dynamo discovery namespace used by the frontend and workers. |
 | `HTTP_PORT` | `${DYN_HTTP_PORT:-8000}` | Port used by the corresponding service or worker. |
-| `CUDA_VISIBLE_DEVICES` | `Unset` | First entry selects the inherited GPU in single-GPU mode. |
+| `CUDA_VISIBLE_DEVICES` | `Unset` | Workers use successive entries in multi-GPU mode and share the first entry in single-GPU mode. |
 | `DYN_HTTP_PORT` | `8000` | HTTP port exposed by the Dynamo frontend. |
 | `BLOCK_SIZE` | `16` | KV-cache block size; it must match the backend block size for KV routing. |
 | `GPU_MEMORY_UTILIZATION` | `0.20` | Fraction of GPU memory available to each backend worker. |
@@ -253,6 +287,10 @@ The default model is `Qwen/Qwen3-VL-2B-Instruct`.
 
 In single-GPU mode (`--single-gpu` or `SINGLE_GPU=true`), set `CUDA_VISIBLE_DEVICES` to the assigned GPU, for example `CUDA_VISIBLE_DEVICES=1`. All workers use its first entry. An unset or empty first entry is an error; there is no GPU 0 fallback.
 
+In multi-GPU mode, workers use successive entries of `CUDA_VISIBLE_DEVICES`. When it is unset,
+they use GPU IDs 0 through `NUM_WORKERS - 1`. An empty or incomplete assignment fails before any
+worker starts.
+
 **Configuration**
 
 | Variable | Default | Description |
@@ -260,7 +298,7 @@ In single-GPU mode (`--single-gpu` or `SINGLE_GPU=true`), set `CUDA_VISIBLE_DEVI
 | `MODEL` | `Qwen/Qwen3-VL-2B-Instruct` | Model identifier or local model path loaded by the worker. |
 | `NAMESPACE` | `dynamo` | Dynamo discovery namespace used by the frontend and workers. |
 | `HTTP_PORT` | `${DYN_HTTP_PORT:-8000}` | Port used by the corresponding service or worker. |
-| `CUDA_VISIBLE_DEVICES` | `Unset` | First entry selects the inherited GPU in single-GPU mode. |
+| `CUDA_VISIBLE_DEVICES` | `Unset` | Workers use successive entries in multi-GPU mode and share the first entry in single-GPU mode. |
 | `DYN_HTTP_PORT` | `8000` | HTTP port exposed by the Dynamo frontend. |
 | `BLOCK_SIZE` | `16` | KV-cache block size; it must match the backend block size for KV routing. |
 | `GPU_MEMORY_UTILIZATION` | `0.40` | Fraction of GPU memory available to each backend worker. |

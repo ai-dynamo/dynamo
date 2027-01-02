@@ -48,8 +48,8 @@ while [[ $# -gt 0 ]]; do
             echo "  DYNAMO_SIDECAR_BIN      Require this absolute native binary path (no fallback)"
             echo "  MODEL                     Model to serve (default: Qwen/Qwen3-0.6B)"
             echo "  TRTLLM_PYTHON             Python with TensorRT-LLM installed (default: python3)"
-            echo "  TRTLLM_PREFILL_GPU        Prefill GPU assignment (default: 0)"
-            echo "  TRTLLM_DECODE_GPU         Decode GPU assignment (default: 1)"
+            echo "  TRTLLM_PREFILL_GPU        Prefill GPU assignment (default: assigned entry 1; standalone: 0)"
+            echo "  TRTLLM_DECODE_GPU         Decode GPU assignment (default: assigned entry 2; standalone: 1)"
             echo "  DYN_HTTP_PORT             Dynamo frontend port (default: 8000)"
             echo "  DYN_SYSTEM_PORT1          Prefill sidecar system port (default: 8081)"
             echo "  DYN_SYSTEM_PORT2          Decode sidecar system port (default: 8082)"
@@ -85,8 +85,12 @@ TRTLLM_HOST="127.0.0.1"
 # Managed ports are indexed like DYN_SYSTEM_PORT{N}: worker 1 is prefill, 2 is decode.
 TRTLLM_PREFILL_GRPC_PORT=$(dyn_port DYN_ENGINE_GRPC_PORT 1 "${TRTLLM_PREFILL_GRPC_PORT:-30001}")
 TRTLLM_DECODE_GRPC_PORT=$(dyn_port DYN_ENGINE_GRPC_PORT 2 "${TRTLLM_DECODE_GRPC_PORT:-30011}")
-TRTLLM_PREFILL_GPU="${TRTLLM_PREFILL_GPU:-0}"
-TRTLLM_DECODE_GPU="${TRTLLM_DECODE_GPU:-1}"
+if [[ -z "${TRTLLM_PREFILL_GPU:-}" ]]; then
+    TRTLLM_PREFILL_GPU=$(assigned_gpu_id 0)
+fi
+if [[ -z "${TRTLLM_DECODE_GPU:-}" ]]; then
+    TRTLLM_DECODE_GPU=$(assigned_gpu_id 1)
+fi
 TRTLLM_CACHE_TRANSCEIVER_BACKEND="${TRTLLM_CACHE_TRANSCEIVER_BACKEND:-NIXL}"
 
 # `--extra_llm_api_options` (alias `--config`) is last-wins, not additive, so a

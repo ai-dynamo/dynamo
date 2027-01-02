@@ -22,14 +22,21 @@ SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 export DYNAMO_HOME=${DYNAMO_HOME:-"/workspace"}
-source "${DYNAMO_HOME}/examples/common/launch_utils.sh"
+source "$SCRIPT_DIR/../../../examples/common/gpu_utils.sh"
+source "$SCRIPT_DIR/../../../examples/common/launch_utils.sh"
 export MODEL_PATH=${MODEL_PATH:-"llava-hf/llava-v1.6-mistral-7b-hf"}
 export SERVED_MODEL_NAME=${SERVED_MODEL_NAME:-"llava-hf/llava-v1.6-mistral-7b-hf"}
 export MODEL_REVISION=${MODEL_REVISION:-"52320fb52229"}
 export ENCODE_ENGINE_ARGS=${ENCODE_ENGINE_ARGS:-"$DYNAMO_HOME/examples/backends/trtllm/engine_configs/llava-v1.6-mistral-7b-hf/encode.yaml"}
 export PD_ENGINE_ARGS=${PD_ENGINE_ARGS:-"$DYNAMO_HOME/examples/backends/trtllm/engine_configs/llava-v1.6-mistral-7b-hf/agg.yaml"}
-export ENCODE_CUDA_VISIBLE_DEVICES=${ENCODE_CUDA_VISIBLE_DEVICES:-"0"}
-export PD_CUDA_VISIBLE_DEVICES=${PD_CUDA_VISIBLE_DEVICES:-"1"}
+if [[ -z "${ENCODE_CUDA_VISIBLE_DEVICES:-}" ]]; then
+    ENCODE_CUDA_VISIBLE_DEVICES=$(assigned_gpu_id 0)
+fi
+export ENCODE_CUDA_VISIBLE_DEVICES
+if [[ -z "${PD_CUDA_VISIBLE_DEVICES:-}" ]]; then
+    PD_CUDA_VISIBLE_DEVICES=$(assigned_gpu_id 1)
+fi
+export PD_CUDA_VISIBLE_DEVICES
 export ENCODE_ENDPOINT=${ENCODE_ENDPOINT:-"dyn://dynamo.encode.generate"}
 export MODALITY=${MODALITY:-"multimodal"}
 export ALLOWED_LOCAL_MEDIA_PATH=${ALLOWED_LOCAL_MEDIA_PATH:-"/tmp"}
@@ -58,7 +65,7 @@ echo ""
 echo "Phase 1: Generating vision embeddings from test image …"
 echo "         Image : ${TEST_IMAGE_URL}"
 echo "         Output: ${EMBEDDINGS_FILE}"
-echo "         Phase 1 GPU: CUDA_VISIBLE_DEVICES=0"
+echo "         Phase 1 GPU: CUDA_VISIBLE_DEVICES=${ENCODE_CUDA_VISIBLE_DEVICES}"
 
 # The test framework sets HF_HUB_OFFLINE=1 after predownloading models at the
 # default (main) revision.  Phase 1 needs a *specific* pinned revision, so we
@@ -67,7 +74,7 @@ echo "         Phase 1 GPU: CUDA_VISIBLE_DEVICES=0"
 _SAVED_HF_OFFLINE="${HF_HUB_OFFLINE:-}"
 unset HF_HUB_OFFLINE
 
-CUDA_VISIBLE_DEVICES=0 python3 - <<'PYEOF'
+CUDA_VISIBLE_DEVICES="$ENCODE_CUDA_VISIBLE_DEVICES" python3 - <<'PYEOF'
 import torch, io, os, urllib.request
 from PIL import Image
 from huggingface_hub import snapshot_download
@@ -188,7 +195,6 @@ echo "  PD worker     → CUDA_VISIBLE_DEVICES=${PD_CUDA_VISIBLE_DEVICES}"
 # Frontend
 python3 -m dynamo.frontend &
 
-# Encode worker (vision encoder on GPU 0)
 echo "[Phase 2] Starting Encode worker on GPU ${ENCODE_CUDA_VISIBLE_DEVICES} ..."
 DYN_SYSTEM_PORT=${DYN_SYSTEM_PORT1:-8081} \
 CUDA_VISIBLE_DEVICES=$ENCODE_CUDA_VISIBLE_DEVICES python3 -m dynamo.trtllm \

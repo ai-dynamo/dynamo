@@ -26,6 +26,7 @@ from tests.fault_tolerance.cancellation.utils import (
     verify_runtime_cancellation_metrics,
 )
 from tests.utils.constants import FAULT_TOLERANCE_MODEL_NAME, DynamoPortRange
+from tests.utils.gpu_args import map_cuda_visible_devices
 from tests.utils.managed_process import ManagedProcess, check_health_ready
 from tests.utils.payloads import check_health_generate, check_models_api
 from tests.utils.port_utils import allocate_port, deallocate_port
@@ -150,9 +151,13 @@ class DynamoWorkerProcess(ManagedProcess):
 
         # Set GPU assignment for disaggregated mode (like disagg.sh)
         if mode == "decode":
-            env["CUDA_VISIBLE_DEVICES"] = "1"  # Use GPU 1 for decode worker
+            env["CUDA_VISIBLE_DEVICES"] = map_cuda_visible_devices(
+                [1], env.get("CUDA_VISIBLE_DEVICES")
+            )
         elif mode == "prefill":
-            env["CUDA_VISIBLE_DEVICES"] = "0"  # Use GPU 0 for prefill worker
+            env["CUDA_VISIBLE_DEVICES"] = map_cuda_visible_devices(
+                [0], env.get("CUDA_VISIBLE_DEVICES")
+            )
         # For agg (aggregated) mode, use default GPU assignment
 
         # Set log directory based on worker type

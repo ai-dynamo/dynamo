@@ -46,7 +46,15 @@ def map_cuda_visible_devices(
     if inherited is None:
         return ",".join(str(index) for index in requested)
 
-    visible = [token.strip() for token in inherited.split(",") if token.strip()]
+    visible = []
+    for entry in inherited.split(","):
+        token = entry.strip()
+        if not token or not (
+            (token.isascii() and token.isdecimal())
+            or token.startswith(("GPU-", "MIG-"))
+        ):
+            break
+        visible.append(token)
     if not visible:
         raise ValueError("CUDA_VISIBLE_DEVICES does not expose any devices")
 

@@ -53,8 +53,8 @@ while [[ $# -gt 0 ]]; do
             echo "  VLLM_PREFILL_NIXL_SIDE_CHANNEL_PORT Prefill NIXL port (default: 20097)"
             echo "  VLLM_PREFILL_KV_EVENT_ENDPOINT  KV event endpoint (default: private local IPC socket)"
             echo "  VLLM_PREFILL_KV_REPLAY_ENDPOINT KV event replay endpoint (default: private local IPC socket)"
-            echo "  VLLM_DECODE_GPU                 Decode GPU index (default: 0)"
-            echo "  VLLM_PREFILL_GPU                Prefill GPU index (default: 1)"
+            echo "  VLLM_DECODE_GPU                 Decode GPU index (default: assigned entry 1; standalone: 0)"
+            echo "  VLLM_PREFILL_GPU                Prefill GPU index (default: assigned entry 2; standalone: 1)"
             echo "  MAX_MODEL_LEN                   Maximum model length (default: 4096)"
             echo "  MAX_CONCURRENT_SEQS             Maximum concurrent sequences (default: 2)"
             echo "  DEFAULT_KV_CACHE_BYTES          KV cache cap when not profiling (default: 1119388000)"
@@ -97,8 +97,12 @@ VLLM_DECODE_HTTP_PORT="${VLLM_DECODE_HTTP_PORT:-8100}"
 VLLM_DECODE_GRPC_PORT="${VLLM_DECODE_GRPC_PORT:-30001}"
 VLLM_PREFILL_HTTP_PORT="${VLLM_PREFILL_HTTP_PORT:-8110}"
 VLLM_PREFILL_GRPC_PORT="${VLLM_PREFILL_GRPC_PORT:-30011}"
-VLLM_DECODE_GPU="${VLLM_DECODE_GPU:-0}"
-VLLM_PREFILL_GPU="${VLLM_PREFILL_GPU:-1}"
+if [[ -z "${VLLM_DECODE_GPU:-}" ]]; then
+    VLLM_DECODE_GPU=$(assigned_gpu_id 0)
+fi
+if [[ -z "${VLLM_PREFILL_GPU:-}" ]]; then
+    VLLM_PREFILL_GPU=$(assigned_gpu_id 1)
+fi
 VLLM_DECODE_NIXL_SIDE_CHANNEL_PORT="${VLLM_DECODE_NIXL_SIDE_CHANNEL_PORT:-5600}"
 VLLM_PREFILL_NIXL_SIDE_CHANNEL_PORT="${VLLM_PREFILL_NIXL_SIDE_CHANNEL_PORT:-20097}"
 

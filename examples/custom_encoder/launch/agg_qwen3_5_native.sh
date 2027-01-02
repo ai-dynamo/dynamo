@@ -13,7 +13,7 @@ source "$SCRIPT_DIR/../../common/launch_utils.sh"
 
 MODEL="${DYN_MODEL:-Qwen/Qwen3.5-0.8B}"
 ENCODER_CLASS="${DYN_ENCODER_CLASS:-examples.custom_encoder.qwen3_5_vision_encoder.Qwen35VisionEncoder}"
-WORKER_GPU="${DYN_WORKER_GPU:-${CUDA_VISIBLE_DEVICES:-0}}"
+WORKER_GPU="${DYN_WORKER_GPU:-${CUDA_VISIBLE_DEVICES-0}}"
 HTTP_PORT="${DYN_HTTP_PORT:-8000}"
 MAX_MODEL_LEN="${DYN_MAX_MODEL_LEN:-4096}"
 MAX_NUM_SEQS="${DYN_MAX_NUM_SEQS:-2}"
@@ -44,6 +44,8 @@ EOF
             EXTRA_ARGS+=("$1"); shift ;;
     esac
 done
+
+CUDA_VISIBLE_DEVICES="$WORKER_GPU" assigned_gpu_id 0 >/dev/null
 
 # Match the bounded Qwen3.5-0.8B aggregate profile by default. The profiler and
 # test harness can replace this per run through the same override.

@@ -60,7 +60,7 @@ SGLANG_TOPOLOGY_SCRIPTS: dict[str, str] = {
 }
 
 # VLM coverage mirrors the vLLM profile registry. SINGLE_GPU=true packs both
-# workers on GPU 0 for the gpu_1 CI box. requested_sglang_kv_tokens caps
+# workers on the first assigned GPU for the gpu_1 CI box. requested_sglang_kv_tokens caps
 # `--max-total-tokens`.
 SGLANG_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
     MultimodalModelProfile(
@@ -128,7 +128,7 @@ SGLANG_MULTIMODAL_PROFILES: list[MultimodalModelProfile] = [
             "agg_router": TopologyConfig(
                 marks=[pytest.mark.post_merge],
                 timeout_s=500,
-                profiled_vram_gib=19.0,
+                profiled_vram_gib=20.5,
                 requested_sglang_kv_tokens=8192,
                 env={"SINGLE_GPU": "true"},
                 tests=[

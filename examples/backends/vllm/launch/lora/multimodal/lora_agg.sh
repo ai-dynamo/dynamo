@@ -15,6 +15,7 @@
 
 set -euo pipefail
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/../../../../../common/gpu_utils.sh"
 source "$SCRIPT_DIR/../../../../../common/launch_utils.sh"
 trap dynamo_exit_trap EXIT
 
@@ -25,7 +26,7 @@ HTTP_PORT="${DYN_HTTP_PORT:-8000}"
 SYSTEM_PORT="${DYN_SYSTEM_PORT:-8081}"
 LORA_PATH="${DYN_LORA_PATH:-/tmp/dynamo_loras_multimodal}"
 MAX_LORA_RANK="${DYN_MAX_LORA_RANK:-64}"
-GPU_DEVICE="${CUDA_VISIBLE_DEVICES:-0}"
+GPU_DEVICE="${CUDA_VISIBLE_DEVICES-0}"
 
 # ── Parse command-line arguments ─────────────────────────────────────────
 
@@ -74,6 +75,8 @@ USAGE
             ;;
     esac
 done
+
+CUDA_VISIBLE_DEVICES="$GPU_DEVICE" assigned_gpu_id 0 >/dev/null
 
 # ── Banner ───────────────────────────────────────────────────────────────
 

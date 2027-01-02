@@ -16,6 +16,27 @@ cd dynamo/examples/backends/trtllm
 Review the selected script and confirm its model, GPU, and environment requirements before running
 the command. Set the environment variables defined at the top of a script to override its defaults.
 
+## GPU Assignment
+
+`launch/disagg.sh`, `launch/disagg_router.sh`, and `launch/disagg_multimodal.sh` default to the
+first `CUDA_VISIBLE_DEVICES` entry for prefill and the second for decode. When
+`CUDA_VISIBLE_DEVICES` is unset, these defaults are GPU IDs 0 and 1.
+Set at least two nonempty entries when both workers need defaults. An empty or incomplete
+assignment fails before any worker starts.
+
+Set `PREFILL_CUDA_VISIBLE_DEVICES` or `DECODE_CUDA_VISIBLE_DEVICES` to override an individual
+worker. Each explicit value takes precedence over the inherited default. The configuration table
+shows the standalone defaults.
+
+`launch/disagg_e_pd.sh` defaults both encode and PD workers to the first assigned entry, or GPU 0
+when `CUDA_VISIBLE_DEVICES` is unset. Set `ENCODE_CUDA_VISIBLE_DEVICES` or
+`PD_CUDA_VISIBLE_DEVICES` to override either worker.
+
+The native sidecar launcher
+[`lib/sidecar/trtllm/launch/disagg.sh`](https://github.com/ai-dynamo/dynamo/blob/main/lib/sidecar/trtllm/launch/disagg.sh)
+uses the first and second assigned entries for prefill and decode. Set `TRTLLM_PREFILL_GPU` or
+`TRTLLM_DECODE_GPU` to override either worker. It uses GPUs 0 and 1 when the assignment is unset.
+
 ## Aggregated
 
 <AccordionGroup>

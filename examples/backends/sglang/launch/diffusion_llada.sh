@@ -9,6 +9,7 @@ set -e
 trap 'echo Cleaning up...; kill 0' EXIT
 
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/../../../common/gpu_utils.sh"
 source "$SCRIPT_DIR/../../../common/launch_utils.sh"
 
 # Model configuration
@@ -25,6 +26,8 @@ ENDPOINT="${ENDPOINT:-generate}"
 # Manual HTTP_PORT override, else the harness-assigned DYN_HTTP_PORT, else the default.
 HTTP_PORT="${HTTP_PORT:-${DYN_HTTP_PORT:-8001}}"
 TP_SIZE="${TP_SIZE:-1}"
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0}"
+assigned_gpu_id 0 >/dev/null
 
 print_launch_banner --no-curl "Launching Diffusion LM Worker (LLaDA2.0)" "$MODEL_PATH" "$HTTP_PORT" \
     "Namespace:   $NAMESPACE" \
@@ -56,7 +59,6 @@ sleep 2
 echo "Starting Diffusion LM Worker..."
 
 # Build the command with required arguments
-export CUDA_VISIBLE_DEVICES=0
 export DYN_SYSTEM_PORT="${DYN_SYSTEM_PORT:-8081}"
 CMD="python -m dynamo.sglang \
     --model-path $MODEL_PATH \

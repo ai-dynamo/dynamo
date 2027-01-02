@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # GPU Memory Control
 
 How vLLM, SGLang, and TensorRT-LLM allocate GPU memory, and how we override
@@ -88,6 +93,18 @@ launch script already passes `--override-engine-args`, the function merges
 the GPU config into the existing JSON via `--merge-with-json`.
 
 ---
+
+## GPU Assignment Helpers
+
+Multi-worker launch scripts can call `assigned_gpu_id INDEX` before starting workers. The index is
+zero-based: `CUDA_VISIBLE_DEVICES=4,7` maps index 0 to GPU 4 and index 1 to GPU 7. GPU UUID and
+MIG UUID entries are preserved. When `CUDA_VISIBLE_DEVICES` is unset, the helper returns `INDEX`
+for standalone runs. A set assignment must contain the requested entry; an empty or incomplete
+assignment fails instead of selecting another GPU.
+
+`inherited_gpu_id` returns the first assigned entry for single-GPU mode. This mode requires
+`CUDA_VISIBLE_DEVICES`; it has no standalone GPU 0 fallback. Launch scripts that support an
+explicit worker GPU override use that value before consulting either helper.
 
 ## Engine-Specific GPU Memory Functions
 

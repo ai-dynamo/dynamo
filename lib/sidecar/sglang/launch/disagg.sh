@@ -41,8 +41,8 @@ while [[ $# -gt 0 ]]; do
             echo "  DYNAMO_SIDECAR_BIN      Require this absolute native binary path (no fallback)"
             echo "  MODEL                                   Model to serve (default: Qwen/Qwen3-0.6B)"
             echo "  SGLANG_PYTHON                           Python with SGLang installed (default: python3)"
-            echo "  SGLANG_PREFILL_GPU                      Prefill GPU assignment (default: 0)"
-            echo "  SGLANG_DECODE_GPU                       Decode GPU assignment (default: 1)"
+            echo "  SGLANG_PREFILL_GPU                      Prefill GPU assignment (default: assigned entry 1; standalone: 0)"
+            echo "  SGLANG_DECODE_GPU                       Decode GPU assignment (default: assigned entry 2; standalone: 1)"
             echo "  DYN_HTTP_PORT                           Dynamo frontend port (default: 8000)"
             echo "  DYN_SYSTEM_PORT1                        Prefill sidecar system port (default: 8081)"
             echo "  DYN_SYSTEM_PORT2                        Decode sidecar system port (default: 8082)"
@@ -77,8 +77,12 @@ SGLANG_DECODE_GRPC_PORT=$(dyn_port DYN_ENGINE_GRPC_PORT 2 "${SGLANG_DECODE_GRPC_
 SGLANG_LISTENERS=$(sglang_listener_count "${EXTRA_ARGS[@]}")
 sglang_check_listener_ports "$SGLANG_PREFILL_HTTP_PORT" "$SGLANG_PREFILL_GRPC_PORT" "$SGLANG_LISTENERS"
 sglang_check_listener_ports "$SGLANG_DECODE_HTTP_PORT" "$SGLANG_DECODE_GRPC_PORT" "$SGLANG_LISTENERS"
-SGLANG_PREFILL_GPU="${SGLANG_PREFILL_GPU:-0}"
-SGLANG_DECODE_GPU="${SGLANG_DECODE_GPU:-1}"
+if [[ -z "${SGLANG_PREFILL_GPU:-}" ]]; then
+    SGLANG_PREFILL_GPU=$(assigned_gpu_id 0)
+fi
+if [[ -z "${SGLANG_DECODE_GPU:-}" ]]; then
+    SGLANG_DECODE_GPU=$(assigned_gpu_id 1)
+fi
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-4096}"
 MAX_CONCURRENT_SEQS="${MAX_CONCURRENT_SEQS:-2}"
 
