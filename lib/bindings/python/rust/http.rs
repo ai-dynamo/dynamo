@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use anyhow::{Error, Result, anyhow as error};
 use pyo3::prelude::*;
 
-use crate::{CancellationToken, DistributedRuntime, engine::*, to_pyerr};
+use crate::{DistributedRuntime, engine::*, service_lifecycle::ServiceLifecycle, to_pyerr};
 
 pub use dynamo_llm::http::service::service_v2;
 pub use dynamo_model_card::endpoint_type::EndpointType;
@@ -18,8 +18,7 @@ pub use dynamo_runtime::{
 #[pyclass]
 pub struct HttpService {
     inner: service_v2::HttpService,
-    // CancellationToken is already Send + Sync + Clone, no Mutex needed
-    cancel_token: Arc<OnceLock<CancellationToken>>,
+    lifecycle: ServiceLifecycle,
 }
 
 #[pymethods]
@@ -48,7 +47,7 @@ impl HttpService {
         let inner = builder.build().map_err(to_pyerr)?;
         Ok(Self {
             inner,
-            cancel_token: Arc::new(OnceLock::new()),
+            lifecycle: ServiceLifecycle::new("HttpService"),
         })
     }
 
@@ -101,45 +100,15 @@ impl HttpService {
     }
 
     fn run<'p>(&self, py: Python<'p>, runtime: &DistributedRuntime) -> PyResult<Bound<'p, PyAny>> {
-        // Check if run() was already called to avoid creating unnecessary token
-        if self.cancel_token.get().is_some() {
-            return Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
-                "HttpService.run() has already been called on this instance",
-            ));
-        }
-
         let service = self.inner.clone();
-        // Only create token if we passed the check above
-        let token = runtime.inner().child_token();
-
-        // Store the token for shutdown - should always succeed after the check above
-        self.cancel_token
-            .set(CancellationToken {
-                inner: token.clone(),
+        self.lifecycle
+            .run(py, runtime.inner(), move |token| async move {
+                service.run(token).await
             })
-            .map_err(|_| {
-                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
-                    "Race condition detected in HttpService.run()",
-                )
-            })?;
-
-        // Hold Phase 2 of Runtime::shutdown until axum finishes draining
-        // in-flight requests, so discovery watches are not torn down while
-        // multi-minute streams are still draining.
-        let guard = runtime.inner().register_graceful_task();
-
-        crate::future_into_py(py, async move {
-            let _guard = guard;
-            service.run(token).await.map_err(to_pyerr)?;
-            Ok(())
-        })
     }
 
     fn shutdown(&self) {
-        // CancellationToken.cancel() is thread-safe, no lock needed
-        if let Some(token) = self.cancel_token.get() {
-            token.inner.cancel();
-        }
+        self.lifecycle.shutdown();
     }
 
     fn enable_endpoint(&self, endpoint_type: String, enabled: bool) -> PyResult<()> {
