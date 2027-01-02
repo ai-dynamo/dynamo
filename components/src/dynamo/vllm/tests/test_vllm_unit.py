@@ -3553,6 +3553,7 @@ def _stub_register_vllm_model_deps(monkeypatch, vllm_main, dp_size=1):
         "publish_json_multimodal_capability",
         "publish_vllm_structural_tag_reasoning_policy",
         "publish_vllm_structural_tag_backend",
+        "publish_vllm_supported_input_modalities",
         "publish_vllm_llguidance_lark_grammar",
         "publish_vllm_qwen_video_processor_contract",
         "publish_vllm_nemotron_video_processor_contract",
@@ -3582,6 +3583,7 @@ def _register_vllm_model_config(enable_lora=False):
     return Mock(
         freeze_gc_after_init=True,
         dyn_default_thinking_mode=None,
+        custom_encoder_class=None,
         dyn_tool_call_parser=None,
         dyn_reasoning_parser=None,
         enable_local_indexer=False,
@@ -3599,6 +3601,7 @@ def _register_vllm_model_config(enable_lora=False):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("custom_encoder_class", [None, "pkg.Encoder"])
 @pytest.mark.parametrize("enable_lora", [True, False])
 @pytest.mark.parametrize(
     "model_type,worker_type,lora_capable",
@@ -3615,7 +3618,12 @@ def _register_vllm_model_config(enable_lora=False):
     ],
 )
 async def test_register_vllm_model_publishes_lora_registration_contract(
-    monkeypatch, enable_lora, model_type, worker_type, lora_capable
+    monkeypatch,
+    enable_lora,
+    model_type,
+    worker_type,
+    lora_capable,
+    custom_encoder_class,
 ):
     vllm_main = _load_vllm_main()
     order: list[str] = []
@@ -3650,6 +3658,7 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
     )
 
     config = _register_vllm_model_config(enable_lora)
+    config.custom_encoder_class = custom_encoder_class
     vllm_config = Mock(lora_config=None, model_config=Mock(max_model_len=2048))
     vllm_config.num_hash_lookahead_tokens = 0
 
@@ -3664,6 +3673,10 @@ async def test_register_vllm_model_publishes_lora_registration_contract(
     )
 
     assert order == ["freeze_gc_heap", "register_model"]
+    # A custom encoder takes images for a text-only decoder; keep the list absent.
+    assert vllm_main.publish_vllm_supported_input_modalities.call_count == (
+        0 if custom_encoder_class else 1
+    )
 
 
 async def _register_with_num_gpu_blocks(monkeypatch, num_gpu_blocks, dp_size=1):
@@ -3741,6 +3754,31 @@ def test_publish_structural_tag_backend(backend, expected):
         (("vllm_structured_output_backend", json.dumps(backend)),),
         (("vllm_structural_tag_format_supported", json.dumps(expected)),),
     ]
+
+
+@pytest.mark.parametrize(
+    "modalities,expected",
+    [
+        (frozenset(), ["text"]),
+        (frozenset({"video", "image"}), ["text", "image", "video"]),
+        (frozenset({"vision_chunk"}), ["text", "image"]),
+        (frozenset({"image", "mystery"}), None),
+        (None, None),
+    ],
+)
+def test_publish_supported_input_modalities(monkeypatch, modalities, expected):
+    main = _load_vllm_main()
+    monkeypatch.setattr(main, "supported_modalities", lambda _: modalities)
+    runtime = SimpleNamespace(set_engine_specific=Mock())
+    main.publish_vllm_supported_input_modalities(
+        runtime, SimpleNamespace(model_config=object())
+    )
+    if expected is None:
+        runtime.set_engine_specific.assert_not_called()
+    else:
+        runtime.set_engine_specific.assert_called_once_with(
+            "supported_input_modalities", json.dumps(expected)
+        )
 
 
 @pytest.mark.parametrize(
