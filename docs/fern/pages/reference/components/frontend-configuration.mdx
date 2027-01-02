@@ -628,7 +628,7 @@ The roles are `aggregated`, `prefill`, `decode` and `encode`. A role's value is 
 - The policies come from the catalog linked into the Python bindings by default. A build without default features, and the standalone EPP, link no catalog and reject a configured policy at startup.
 - A configured policy that is not linked into the build fails startup with a list of the policies that are. The router never falls back silently.
 - A policy validates its own `parameters` at startup. An unknown key or an out-of-range value stops the process and names the key.
-- The older `worker_selection.instances` form, named instances that roles reference, still loads with a deprecation warning and is scheduled for removal in v1.8. Move each instance's `type` and `parameters` under its role.
+- v1.9 removed the `worker_selection.instances` list and role references to its entries, deprecated since v1.8.0. A file that still has `instances` fails at startup with an unknown-field error. Move each entry's `type` and `parameters` under its role. Overrides accept `default` or a registered policy type; unset an override that named a tuned instance and write its parameters inline for that role.
 - Role selections are startup settings. They can also be set with the flags below or the Python `KvRouterConfig` constructor, but they are not part of serialized `KvRouterConfig` JSON, and `KvRouterConfig.from_json` rejects those keys.
 
 For each role, the first match wins:

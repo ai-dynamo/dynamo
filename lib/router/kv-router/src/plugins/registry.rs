@@ -17,7 +17,7 @@ use super::request_classifier::{
     RequestClassifierFactory, RequestClassifierProvider, RequestClassifierRegistryError,
 };
 use super::worker_selection::WorkerSelectionPolicyFactory;
-use super::worker_selection::config::{WorkerSelectionConfig, WorkerSelectionPolicySelection};
+use super::worker_selection::config::WorkerSelectionPolicySelection;
 use crate::config::KvRouterConfig;
 pub use crate::scheduling::config::DYN_ROUTER_DECODE_POLICY;
 pub use crate::scheduling::config::DYN_ROUTER_PREFILL_POLICY;
@@ -217,21 +217,14 @@ impl RouterPluginRegistry {
 
     fn resolve_selections(
         &self,
-        policy_config: Option<&WorkerSelectionConfig>,
         selected: WorkerSelectionPolicySelections,
     ) -> Result<Option<WorkerSelectionPolicyFactory>, WorkerSelectionPolicyRegistryError> {
         let mut resolved = Vec::with_capacity(4);
-        let aggregated = self.resolve_selected_cached(
-            policy_config,
-            selected.aggregated.as_ref(),
-            &mut resolved,
-        )?;
-        let prefill =
-            self.resolve_selected_cached(policy_config, selected.prefill.as_ref(), &mut resolved)?;
-        let decode =
-            self.resolve_selected_cached(policy_config, selected.decode.as_ref(), &mut resolved)?;
-        let encode =
-            self.resolve_selected_cached(policy_config, selected.encode.as_ref(), &mut resolved)?;
+        let aggregated =
+            self.resolve_selected_cached(selected.aggregated.as_ref(), &mut resolved)?;
+        let prefill = self.resolve_selected_cached(selected.prefill.as_ref(), &mut resolved)?;
+        let decode = self.resolve_selected_cached(selected.decode.as_ref(), &mut resolved)?;
+        let encode = self.resolve_selected_cached(selected.encode.as_ref(), &mut resolved)?;
 
         if aggregated.is_none() && prefill.is_none() && decode.is_none() && encode.is_none() {
             return Ok(self.default_factory.clone());
@@ -261,7 +254,6 @@ impl RouterPluginRegistry {
 
     fn resolve_selected_cached(
         &self,
-        config: Option<&WorkerSelectionConfig>,
         selected: Option<&WorkerSelectionPolicySelection>,
         resolved: &mut Vec<(WorkerSelectionPolicySelection, WorkerSelectionPolicyFactory)>,
     ) -> Result<Option<WorkerSelectionPolicyFactory>, WorkerSelectionPolicyRegistryError> {
@@ -271,7 +263,7 @@ impl RouterPluginRegistry {
         if let Some((_, factory)) = resolved.iter().find(|(known, _)| known == selected) {
             return Ok(Some(factory.clone()));
         }
-        let factory = self.resolve_selected(config, Some(selected))?;
+        let factory = self.resolve_selected(Some(selected))?;
         if let Some(factory) = factory {
             resolved.push((selected.clone(), factory.clone()));
             Ok(Some(factory))
@@ -282,12 +274,11 @@ impl RouterPluginRegistry {
 
     /// Resolve one role's selection to a factory.
     ///
-    /// A bare name is the reserved `default`, a registered policy type with default parameters,
-    /// or (deprecated) an entry in `worker_selection.instances`. An inline spec names its type
-    /// and parameters directly. Roles selecting the same policy share one factory.
+    /// A bare name is the reserved `default` or a registered policy type with default parameters.
+    /// An inline spec names its type and parameters directly. Roles selecting the same policy
+    /// share one factory.
     fn resolve_selected(
         &self,
-        config: Option<&WorkerSelectionConfig>,
         selected: Option<&WorkerSelectionPolicySelection>,
     ) -> Result<Option<WorkerSelectionPolicyFactory>, WorkerSelectionPolicyRegistryError> {
         let Some(selected) = selected else {
@@ -297,21 +288,10 @@ impl RouterPluginRegistry {
             WorkerSelectionPolicySelection::Named(name) if name == "default" => {
                 return Ok(self.default_factory.clone());
             }
-            WorkerSelectionPolicySelection::Named(name) => {
-                match config.and_then(|config| config.instance(name)) {
-                    Some(instance) => (instance.policy_type(), instance.parameters().clone()),
-                    None if self.providers.contains_key(name.as_str()) => (
-                        name.as_str(),
-                        serde_yaml::Value::Mapping(Default::default()),
-                    ),
-                    None => {
-                        return Err(WorkerSelectionPolicyRegistryError::UnknownType {
-                            name: name.clone(),
-                            available: self.available_selections(config),
-                        });
-                    }
-                }
-            }
+            WorkerSelectionPolicySelection::Named(name) => (
+                name.as_str(),
+                serde_yaml::Value::Mapping(Default::default()),
+            ),
             WorkerSelectionPolicySelection::Inline(instance) => {
                 (instance.policy_type(), instance.parameters().clone())
             }
@@ -328,22 +308,6 @@ impl RouterPluginRegistry {
                 policy_type: policy_type.to_owned(),
                 source,
             })
-    }
-
-    /// Everything a bare selection string may name: registered types, then deprecated instances.
-    fn available_selections(&self, config: Option<&WorkerSelectionConfig>) -> String {
-        let mut available = self.providers.keys().cloned().collect::<Vec<_>>();
-        available.sort_unstable();
-        available.extend(
-            config
-                .map(WorkerSelectionConfig::instance_names)
-                .unwrap_or_default(),
-        );
-        if available.is_empty() {
-            "<none>".to_owned()
-        } else {
-            available.join(", ")
-        }
     }
 
     /// Build the factory for one registered policy type from `parameters`, the mapping a policy
@@ -442,10 +406,7 @@ impl crate::plugins::host::RouterPluginRegistryHostExt for RouterPluginRegistry 
         let selected = config
             .selected_worker_selection_policy_instances()
             .map_err(selection_error)?;
-        let policy_config = config.worker_selection_config().map_err(|source| {
-            selection_error(WorkerSelectionPolicyConfigError::Config { source })
-        })?;
-        self.resolve_selections(policy_config, selected)
+        self.resolve_selections(selected)
     }
 
     fn resolve_for_worker_type(
@@ -462,10 +423,7 @@ impl crate::plugins::host::RouterPluginRegistryHostExt for RouterPluginRegistry 
             WorkerType::Decode => selected.decode,
             WorkerType::Encode => selected.encode,
         };
-        let policy_config = config.worker_selection_config().map_err(|source| {
-            selection_error(WorkerSelectionPolicyConfigError::Config { source })
-        })?;
-        self.resolve_selected(policy_config, selected.as_ref())
+        self.resolve_selected(selected.as_ref())
     }
 
     fn resolve_type(
@@ -481,6 +439,7 @@ mod tests {
     use super::*;
     use crate::plugins::host::RouterPluginRegistryHostExt;
     use crate::plugins::worker_selection::SelectionConfig;
+    use crate::plugins::worker_selection::config::WorkerSelectionConfig;
     use dynamo_router_protocol::identity::RoutingPartitionRef;
     use dynamo_worker_selection::WorkerSelectionPolicyError;
     use dynamo_worker_selection::{
@@ -558,24 +517,23 @@ mod tests {
             .clone()
     }
 
-    /// The deprecated `instances:` form: roles reference a named `{type, parameters}` pair.
-    fn config() -> WorkerSelectionConfig {
-        selection(
+    /// Inline `alpha` for aggregated and prefill, inline `beta` for decode and encode.
+    fn role_selections() -> WorkerSelectionPolicySelections {
+        let config = selection(
             r#"
 worker_selection:
-  aggregated: first
-  encode: second
-  instances:
-    - name: first
-      type: alpha
-      parameters:
-        threshold: 1
-    - name: second
-      type: beta
-      parameters:
-        threshold: 2
+  aggregated: {type: alpha, parameters: {threshold: 1}}
+  prefill: {type: alpha, parameters: {threshold: 1}}
+  decode: {type: beta, parameters: {threshold: 2}}
+  encode: {type: beta, parameters: {threshold: 2}}
 "#,
-        )
+        );
+        WorkerSelectionPolicySelections {
+            aggregated: config.aggregated().cloned(),
+            prefill: config.prefill().cloned(),
+            decode: config.decode().cloned(),
+            encode: config.encode().cloned(),
+        }
     }
 
     #[test]
@@ -654,28 +612,10 @@ worker_selection:
             registry
         };
         assert!(matches!(
-            registry.resolve_selected(None, Some(&named("alpha"))),
+            registry.resolve_selected(Some(&named("alpha"))),
             Err(WorkerSelectionPolicyRegistryError::Provider { policy_type, .. })
                 if policy_type == "alpha"
         ));
-        // Deprecated instance names still win over a type of the same spelling.
-        let shadowing = selection(
-            r#"
-worker_selection:
-  aggregated: alpha
-  instances:
-    - name: alpha
-      type: alpha
-      parameters:
-        threshold: 3
-"#,
-        );
-        assert!(
-            registry
-                .resolve_selected(Some(&shadowing), Some(&named("alpha")))
-                .unwrap()
-                .is_some()
-        );
     }
 
     #[test]
@@ -746,17 +686,8 @@ worker_selection:
                 recording_provider(provider_calls.clone(), factory_calls.clone()),
             )
             .unwrap();
-        let config = config();
         let factory = registry
-            .resolve_selections(
-                Some(&config),
-                WorkerSelectionPolicySelections {
-                    aggregated: Some(named("first")),
-                    prefill: Some(named("first")),
-                    decode: Some(named("second")),
-                    encode: Some(named("second")),
-                },
-            )
+            .resolve_selections(role_selections())
             .unwrap()
             .unwrap();
         let router_config = KvRouterConfig::default();
@@ -801,15 +732,14 @@ worker_selection:
         registry
             .register_worker_selection("alpha", Arc::new(provider))
             .unwrap();
-        let config = config();
         let selections = WorkerSelectionPolicySelections {
-            aggregated: Some(named("first")),
+            aggregated: role_selections().aggregated,
             prefill: None,
             decode: None,
             encode: None,
         };
         assert!(matches!(
-            registry.resolve_selections(Some(&config), selections),
+            registry.resolve_selections(selections),
             Err(WorkerSelectionPolicyRegistryError::MissingDefault)
         ));
     }
@@ -882,7 +812,7 @@ worker_selection:
         let provider: WorkerSelectionPolicyProvider = Arc::new(provider);
 
         assert!(matches!(
-            registry.resolve_selected(None, Some(&named("missing"))),
+            registry.resolve_selected(Some(&named("missing"))),
             Err(WorkerSelectionPolicyRegistryError::UnknownType { available, .. }) if available == "<none>"
         ));
         assert!(matches!(
@@ -910,24 +840,21 @@ worker_selection:
 "#,
         );
         assert!(matches!(
-            registry.resolve_selected(Some(&missing_type), missing_type.aggregated()),
+            registry.resolve_selected(missing_type.aggregated()),
             Err(WorkerSelectionPolicyRegistryError::UnknownType { name, available })
                 if name == "missing" && available == "alpha"
         ));
-        // A bare name that is neither a type nor a deprecated instance lists both.
-        let shadow = selection(
+        // A bare name that is not a registered type lists the registered types.
+        let unknown = selection(
             r#"
 worker_selection:
   aggregated: nope
-  instances:
-    - name: legacy
-      type: alpha
 "#,
         );
         assert!(matches!(
-            registry.resolve_selected(Some(&shadow), shadow.aggregated()),
+            registry.resolve_selected(unknown.aggregated()),
             Err(WorkerSelectionPolicyRegistryError::UnknownType { name, available })
-                if name == "nope" && available == "alpha, legacy"
+                if name == "nope" && available == "alpha"
         ));
 
         let config = selection(
@@ -940,7 +867,7 @@ worker_selection:
 "#,
         );
         assert!(matches!(
-            registry.resolve_selected(Some(&config), config.aggregated()),
+            registry.resolve_selected(config.aggregated()),
             Err(WorkerSelectionPolicyRegistryError::Provider { policy_type, .. })
                 if policy_type == "alpha"
         ));

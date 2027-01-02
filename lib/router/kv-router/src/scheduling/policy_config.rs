@@ -514,39 +514,21 @@ worker_selection:
         ));
     }
 
-    /// The deprecated `instances:` list still resolves: roles reference entries by name.
+    /// v1.9 removed the `instances:` list; a file that still has it fails to load.
     #[test]
-    fn worker_selection_accepts_deprecated_named_instances() {
-        let config = RouterPolicyConfig::from_yaml(
+    fn worker_selection_rejects_removed_instances_list() {
+        let error = RouterPolicyConfig::from_yaml(
             r#"
 worker_selection:
-  prefill: prefill-policy
-  decode: default
-  encode: encode-policy
+  aggregated: tuned
   instances:
-    - name: prefill-policy
-      type: cache-aware
-      parameters: {}
-    - name: encode-policy
-      type: media-aware
-      parameters: {}
+    - name: tuned
+      type: alpha
 "#,
         )
-        .unwrap();
-
-        let selection = config.worker_selection().unwrap();
-        assert_eq!(selection.aggregated(), None);
-        assert_eq!(selection.prefill().unwrap().label(), "prefill-policy");
-        assert!(selection.decode().unwrap().is_default());
-        assert_eq!(selection.encode().unwrap().label(), "encode-policy");
-        assert_eq!(
-            selection.instance("prefill-policy").unwrap().policy_type(),
-            "cache-aware"
-        );
-        assert_eq!(
-            selection.instance_names(),
-            vec!["encode-policy".to_string(), "prefill-policy".to_string()]
-        );
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("unknown field `instances`"), "{error}");
     }
 
     #[test]
@@ -588,19 +570,6 @@ worker_selection:
             r#"
 worker_selection:
   default: alpha
-"#,
-            r#"
-worker_selection:
-  instances:
-    - name: default
-      type: alpha
-"#,
-            r#"
-worker_selection:
-  instances:
-    - name: alpha
-      type: alpha
-      parameters: 1
 "#,
         ] {
             assert!(
