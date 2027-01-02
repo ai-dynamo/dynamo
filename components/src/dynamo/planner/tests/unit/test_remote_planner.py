@@ -565,6 +565,9 @@ def test_connector_get_worker_runtime_namespace_delegates_to_local_k8s(
 
     assert namespace == "ns-hash"
     fake_local.get_worker_runtime_namespace.assert_called_once_with("ns")
+    fake_local.get_worker_runtime_identity.side_effect = [("ns", "old"), ("ns", "new")]
+    assert c.get_worker_runtime_identity("ns") == ("ns", "old")
+    assert c.get_worker_runtime_identity("ns") == ("ns", "new")
 
 
 def test_connector_get_worker_runtime_namespace_out_of_cluster_fallback(
@@ -581,3 +584,4 @@ def test_connector_get_worker_runtime_namespace_out_of_cluster_fallback(
         namespace = c.get_worker_runtime_namespace("ns")
 
     assert namespace == "ns"
+    assert c.get_worker_runtime_identity("ns") == ("ns", None)
