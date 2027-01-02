@@ -17,6 +17,7 @@ import (
 	grovev1alpha1 "github.com/ai-dynamo/grove/operator/api/core/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -147,6 +148,9 @@ func dgdPredicate() predicate.Predicate {
 		// Spec edits advance generation; only the selected restart depends on status.
 		// Avoid conversion and hashing for ordinary status-only events.
 		oldRestart, newRestart := dynamo.LPXRestartToken(oldDGD, ""), dynamo.LPXRestartToken(newDGD, "")
+		if newRestart != "" && !apiequality.Semantic.DeepEqual(meta.FindStatusCondition(oldDGD.Status.Conditions, dynamo.LPXRestartSelected), meta.FindStatusCondition(newDGD.Status.Conditions, dynamo.LPXRestartSelected)) {
+			return true
+		}
 		if oldDGD.Generation == newDGD.Generation && oldRestart == newRestart &&
 			maps.Equal(oldDGD.Labels, newDGD.Labels) && maps.Equal(oldDGD.Annotations, newDGD.Annotations) {
 			return false

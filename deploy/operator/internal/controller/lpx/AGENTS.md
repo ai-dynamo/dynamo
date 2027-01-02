@@ -58,7 +58,10 @@ SPDX-License-Identifier: Apache-2.0
   `CompilerSnapshotDigestAnnotation` records compiler provenance and is part of
   immutable LPR intent. Neither input revision nor generation defines a batch.
 - Accept restart completion only when the child's input revision matches the
-  current DGD. A matching restart token and an old Ready condition are insufficient.
+  current DGD and the selected restart has reached the child. Check the persisted
+  restart generation separately. The marker suffix retains delivery evidence
+  across a legacy spec update. Install the LPX CRD before the operator so the
+  API retains restart generations and scheduling failure evidence.
 
 # Observation and Retries
 

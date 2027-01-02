@@ -116,7 +116,7 @@ func (r *DynamoGraphDeploymentReconciler) newGroveProgram() *groveProgram {
 		scalingAdapters: newDGDScalingAdaptersReconciler(r.Client, r.Recorder),
 		topology:        newDGDGroveTopologyConditionReconciler(r.Client),
 		gate:            r.RuntimeConfig.Gate,
-		lpx:             &dgdLPXHandoff{client: r.Client},
+		lpx:             &dgdLPXHandoff{client: r.Client, reader: r.APIReader},
 	}
 }
 
@@ -226,7 +226,13 @@ func (p *groveProgram) Reconcile(
 		result.Reason = "scaling_deferred"
 		result.Message = Message(condition.Message)
 	}
+	defer func() {
+		if condition.Status == metav1.ConditionTrue || meta.FindStatusCondition(programResult.Status.Conditions, "ScalingDeferred") != nil {
+			meta.SetStatusCondition(&programResult.Status.Conditions, condition)
+		}
+	}()
 	if req.DGD.HasLPXComponent() && restartChanged {
+		programResult.Status.Components = maps.Clone(req.DGD.Status.Components)
 		// Persist the selected restart before delivering its token to the child.
 		programResult.RequeueAfter = time.Nanosecond
 		return programResult, nil
@@ -247,10 +253,6 @@ func (p *groveProgram) Reconcile(
 				condition.Message = deferred.Message
 			}
 		}
-	}
-
-	if condition.Status == metav1.ConditionTrue || meta.FindStatusCondition(programResult.Status.Conditions, "ScalingDeferred") != nil {
-		meta.SetStatusCondition(&programResult.Status.Conditions, condition)
 	}
 
 	// Grove readiness reports a crash-looping component only as not ready.

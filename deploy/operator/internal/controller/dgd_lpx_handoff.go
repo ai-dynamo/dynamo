@@ -20,6 +20,7 @@ import (
 // Build, Grove and scheduler lifecycles are exclusively the LPX controller's concern.
 type dgdLPXHandoff struct {
 	client client.Client
+	reader client.Reader
 }
 
 // Reconcile requires a source that selects LPX.
@@ -46,6 +47,15 @@ func (r *dgdLPXHandoff) Reconcile(ctx context.Context, source *v1beta1.DynamoGra
 	if exists && selection == 0 && child.Spec.InputRevision == revision &&
 		child.Annotations[dynamo.LPXRestartAnnotation] == restart {
 		return child, nil
+	}
+	if r.reader != nil {
+		latest := &v1beta1.DynamoGraphDeployment{}
+		if err := r.reader.Get(ctx, client.ObjectKeyFromObject(source), latest); err != nil {
+			return nil, err
+		}
+		if latest.ResourceVersion != source.ResourceVersion || latest.UID != source.UID || !latest.DeletionTimestamp.IsZero() {
+			return nil, fmt.Errorf("DynamoGraphDeployment %q changed before LPX handoff", source.Name)
+		}
 	}
 	if !exists {
 		child = &v1alpha1.LPXGraphDeployment{
