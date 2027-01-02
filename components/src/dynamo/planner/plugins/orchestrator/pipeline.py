@@ -58,6 +58,7 @@ from dynamo.planner.plugins.merge.types import PredictPluginCallable
 from dynamo.planner.plugins.registry.circuit_breaker import CircuitBreaker, CircuitState
 from dynamo.planner.plugins.registry.types import RegisteredPlugin
 from dynamo.planner.plugins.scheduler import PluginScheduler
+from dynamo.planner.plugins.transport.errors import PluginClientError
 from dynamo.planner.plugins.types import (
     AcceptResult,
     ComponentTarget,
@@ -77,6 +78,17 @@ from dynamo.planner.plugins.types import (
 )
 
 log = logging.getLogger(__name__)
+
+
+def is_circuit_breaker_fault(exc: BaseException) -> bool:
+    """Return True if ``exc`` should count toward opening the circuit breaker.
+
+    Client-side rejections (``PluginClientError``, covering 4xx-equivalent gRPC
+    status codes, client cancellation, and caller-side request serialization
+    failures) do not indicate an unhealthy plugin backend and must not trip the
+    circuit breaker or evict ``HOLD_LAST`` cache entries.
+    """
+    return not isinstance(exc, PluginClientError)
 
 
 ExecuteAction = Literal[
@@ -191,7 +203,7 @@ class _PredictAdapter:
                 self._plugin.plugin_id,
                 exc,
             )
-            if self._circuit_breaker is not None:
+            if self._circuit_breaker is not None and is_circuit_breaker_fault(exc):
                 self._circuit_breaker.record_failure(self._plugin.plugin_id)
             if self._metrics is not None:
                 self._metrics.plugin_evaluations_total.labels(
@@ -480,7 +492,8 @@ async def _run_fanout_stage(
                 plugin.plugin_id,
                 raw,
             )
-            circuit_breaker.record_failure(plugin.plugin_id)
+            if is_circuit_breaker_fault(raw):
+                circuit_breaker.record_failure(plugin.plugin_id)
             if metrics is not None:
                 _record_eval(metrics, plugin.plugin_id, stage, "error")
             continue
@@ -998,5 +1011,6 @@ _ = (AcceptResult, RejectResult, ScalingProposal, PipelineContext, ComponentTarg
 
 __all__ = [
     "PipelineOutcome",
+    "is_circuit_breaker_fault",
     "run_pipeline",
 ]
