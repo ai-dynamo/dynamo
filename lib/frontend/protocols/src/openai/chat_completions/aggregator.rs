@@ -862,8 +862,9 @@ impl DeltaAggregator {
                             family,
                             &parsing_options.guided_tool_constraint,
                         );
+                        super::unified_parser::record_unified_parser_failure(family);
                         tracing::warn!(
-                            error = %error,
+                            error = format!("{error:#}"),
                             family,
                             "failed to parse aggregated unified output; serving it unparsed"
                         );
@@ -908,7 +909,7 @@ impl DeltaAggregator {
                             &parsing_options.guided_tool_constraint,
                         );
                         tracing::debug!(
-                            error = %error,
+                            error = format!("{error:#}"),
                             parser,
                             "failed to parse aggregated chat tool calls"
                         );
@@ -4722,5 +4723,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn failing_batch_factory(
+        _: &[dynamo_parsers_v2::Tool],
+    ) -> anyhow::Result<Box<dyn dynamo_parsers_v2::UnifiedParser>> {
+        Ok(Box::new(
+            crate::openai::chat_completions::unified_parser::tests::FailingVendorParser {
+                fail_init: true,
+                fail_push: false,
+            },
+        ))
+    }
+
+    #[test]
+    fn aggregated_unified_parser_failure_logs_full_cause_and_records_metric() {
+        if crate::test_utils::run_isolated(
+            concat!(
+                module_path!(),
+                "::aggregated_unified_parser_failure_logs_full_cause_and_records_metric"
+            ),
+            &[],
+        ) {
+            return;
+        }
+        let _ = dynamo_parsers_v2::register_unified_parser("gpt_oss", failing_batch_factory);
+
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _interest_guard = crate::test_utils::tracing_interest_guard();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(
+                crate::openai::chat_completions::unified_parser::tests::SharedLogWriter(
+                    logs.clone(),
+                ),
+            )
+            .finish();
+
+        let response = tracing::subscriber::with_default(subscriber, || {
+            let input = create_test_delta(
+                0,
+                "<|channel|>final<|message|>hello",
+                None,
+                Some(dynamo_protocols::types::FinishReason::Stop),
+                None,
+                None,
+            );
+            let options =
+                ParsingOptions::new(Some("harmony".to_string()), Some("gpt_oss".to_string()));
+            futures::executor::block_on(DeltaAggregator::apply(stream::iter([input]), options))
+                .unwrap()
+        });
+
+        assert_eq!(
+            response.inner.choices[0].message.content,
+            Some(dynamo_protocols::types::ChatCompletionMessageContent::Text(
+                "<|channel|>final<|message|>hello".to_string()
+            ))
+        );
+        let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("failed to parse aggregated unified output; serving it unparsed"),
+            "{logged}"
+        );
+        assert!(
+            logged.contains("loading GPT-OSS Harmony encoding"),
+            "{logged}"
+        );
+        assert!(logged.contains("DNS lookup timed out"), "{logged}");
+        assert_eq!(
+            dynamo_metrics::request::DYNAM_PARSER_FAILURES_TOTAL
+                .with_label_values(&["gpt_oss"])
+                .get(),
+            1
+        );
+        assert!(dynamo_parsers_v2::unregister_unified_parser("gpt_oss").is_some());
     }
 }

@@ -38,6 +38,19 @@ fn new_failure_counter(metrics_prefix: Option<&str>) -> IntCounterVec {
     .expect("the fixed failure metric name and labels are valid")
 }
 
+fn new_parser_failure_counter(metrics_prefix: Option<&str>) -> IntCounterVec {
+    let prefix =
+        sanitize_frontend_prometheus_prefix(metrics_prefix.unwrap_or(name_prefix::FRONTEND));
+    IntCounterVec::new(
+        Opts::new(
+            format!("{}_{}", prefix, frontend_service::PARSER_FAILURES_TOTAL),
+            "Total number of frontend parser failures that fell back to unparsed output",
+        ),
+        &["family"],
+    )
+    .expect("the fixed parser failure metric name and labels are valid")
+}
+
 /// Process-wide because protocol error renderers can run without a request-scoped `Metrics`.
 static FAILURE_METRICS_PREFIX: OnceLock<String> = OnceLock::new();
 pub static DYNAM_FAILURES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
@@ -49,6 +62,16 @@ pub static DYNAM_FAILURES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
     new_failure_counter(Some(prefix.as_str()))
 });
 
+/// Process-wide because stream and batch protocol parsers run without a request-scoped `Metrics`.
+pub static DYNAM_PARSER_FAILURES_TOTAL: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let prefix = FAILURE_METRICS_PREFIX.get_or_init(|| {
+        let raw = std::env::var(env_metrics::DYN_METRICS_PREFIX)
+            .unwrap_or_else(|_| name_prefix::FRONTEND.to_string());
+        sanitize_frontend_prometheus_prefix(&raw)
+    });
+    new_parser_failure_counter(Some(prefix.as_str()))
+});
+
 fn record_failure_into(counter: &IntCounterVec, error: &DynamoError) {
     counter
         .with_label_values(&[error.class().as_str(), error.reason().as_str()])
@@ -57,6 +80,22 @@ fn record_failure_into(counter: &IntCounterVec, error: &DynamoError) {
 
 pub fn record_failure(error: &DynamoError) {
     record_failure_into(&DYNAM_FAILURES_TOTAL, error);
+}
+
+fn record_parser_failure_into(counter: &IntCounterVec, family: &str) {
+    counter.with_label_values(&[family]).inc();
+}
+
+/// Seed bounded parser-family series so `rate()` and `absent()` alerts work from first scrape.
+pub fn seed_parser_failure_families<'a>(families: impl IntoIterator<Item = &'a str>) {
+    for family in families {
+        let _ = DYNAM_PARSER_FAILURES_TOTAL.with_label_values(&[family]);
+    }
+    let _ = DYNAM_PARSER_FAILURES_TOTAL.with_label_values(&["unknown"]);
+}
+
+pub fn record_parser_failure(family: &str) {
+    record_parser_failure_into(&DYNAM_PARSER_FAILURES_TOTAL, family);
 }
 
 pub use prometheus::Registry;
@@ -1676,6 +1715,8 @@ impl Metrics {
         registry.register(Box::new(self.images_per_request.clone()))?;
         registry.register(Box::new(self.videos_per_request.clone()))?;
         registry.register(Box::new(DYNAM_FAILURES_TOTAL.clone()))?;
+        seed_parser_failure_families([]);
+        registry.register(Box::new(DYNAM_PARSER_FAILURES_TOTAL.clone()))?;
         registry.register(Box::new(self.audio_per_request.clone()))?;
         registry.register(Box::new(self.image_tokens_per_request.clone()))?;
 
@@ -4163,6 +4204,29 @@ mod tests {
             labels,
             vec![("class", "InvalidRequest"), ("reason", "request.invalid")]
         );
+        assert_eq!(metric.get_counter().value(), 1.0);
+    }
+
+    #[test]
+    fn parser_failure_metric_has_only_family_label_and_honors_prefix() {
+        let registry = prometheus::Registry::new();
+        let counter = new_parser_failure_counter(Some("custom_frontend"));
+        record_parser_failure_into(&counter, "gpt_oss");
+        registry.register(Box::new(counter)).unwrap();
+
+        let family = registry
+            .gather()
+            .into_iter()
+            .find(|family| family.name() == "custom_frontend_parser_failures_total")
+            .expect("custom_frontend_parser_failures_total metric");
+        assert_eq!(family.get_metric().len(), 1);
+        let metric = &family.get_metric()[0];
+        let labels: Vec<_> = metric
+            .get_label()
+            .iter()
+            .map(|label| (label.name(), label.value()))
+            .collect();
+        assert_eq!(labels, vec![("family", "gpt_oss")]);
         assert_eq!(metric.get_counter().value(), 1.0);
     }
 
