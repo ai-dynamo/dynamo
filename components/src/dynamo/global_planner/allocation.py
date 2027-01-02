@@ -340,6 +340,43 @@ def _cheapest_reclaim(
     ``[required, reclaim_ceiling]``; raises :class:`AllocationSearchLimit` if
     the search budget is exhausted first.
     """
+    # For uniform donors, the ceiling is less than one replica above
+    # required. There is at most one feasible total, and no need to search
+    # its partitions when each donor belongs to a single release class.
+    cost = donors[0].gpu_per_replica
+    capacity = available_releases[donors[0].pool_id]
+    # Reserve a scan, a priority key and a release per donor, plus rounding.
+    # Keep the existing bounded search available for smaller budgets.
+    work = 3 * len(donors) + 1
+    if work <= budget.limit - budget.steps and all(
+        pool.gpu_per_replica == cost
+        and available_releases[pool.pool_id] == capacity
+        and voluntary_releases.get(pool.pool_id, 0) in (0, capacity)
+        for pool in donors
+    ):
+        budget.consume(work)
+        remaining = (required + cost - 1) // cost * cost
+        if remaining > reclaim_ceiling:
+            return None
+
+        # Voluntary releases are one class regardless of priority. Then use
+        # the lowest forced priorities first. Within a class, filling equal
+        # capacities in stable pool-ID order minimizes affected pools and
+        # resolves the final tie. Total availability was checked by the caller.
+        def release_class(pool: PoolAllocationPolicy) -> tuple[int, int]:
+            return (
+                (0, 0) if voluntary_releases.get(pool.pool_id) else (1, pool.priority)
+            )
+
+        releases = {}
+        for pool in sorted(donors, key=release_class):
+            amount = min(remaining, capacity)
+            releases[pool.pool_id] = amount
+            remaining -= amount
+            if remaining == 0:
+                break
+        return releases
+
     # A score contains forced priority-class totals, affected pools, and negated
     # reductions in pool-ID order. Negative values implement the stable tie.
     priorities = sorted(

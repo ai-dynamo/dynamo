@@ -434,6 +434,45 @@ def test_search_exhaustion_never_returns_an_unproven_incumbent():
         assert limited.search_steps <= limit
 
 
+def test_uniform_donors_admit_large_growth_within_default_budget():
+    donors = [
+        _pool(f"batch-{i:02d}", cost=8, minimum=8, maximum=24, priority=i % 3)
+        for i in reversed(range(64))
+    ]
+    policy = _policy(
+        _pool("interactive", cost=8, minimum=8, maximum=1032, priority=100),
+        *donors,
+        floor=520,
+        ceiling=1544,
+    )
+    current = {pool.pool_id: 24 for pool in donors} | {"interactive": 8}
+    decision = plan_allocation(policy, current, "interactive", 65)
+
+    # All 22 priority-zero donors and the earliest ten priority-one donors.
+    assert decision.admitted
+    assert decision.plan.reclaimed_gpus == {
+        f"batch-{i:02d}": 16 for i in [*range(0, 64, 3), *range(1, 31, 3)]
+    }
+
+
+def test_partly_voluntary_donor_can_split_a_release_between_classes():
+    policy = _policy(
+        _pool("interactive", priority=100),
+        _pool("a", priority=20),
+        _pool("b", priority=10),
+        ceiling=28,
+    )
+    decision = plan_allocation(
+        policy,
+        {"interactive": 4, "a": 12, "b": 12},
+        "interactive",
+        3,
+        desired_replicas_by_pool={"a": 2},
+    )
+    # Avoid a forced release from a, even though either pool could cover both replicas.
+    assert decision.plan.reclaimed_gpus == {"a": 4, "b": 4}
+
+
 def test_many_donors_with_small_growth_fit_the_default_search_budget():
     donors = [
         _pool(f"donor-{index:02d}", cost=4, minimum=0, maximum=32)
