@@ -132,7 +132,15 @@ selected by `DYN_EVENT_PLANE`:
   not by Dynamo, so harden the server config as well.
 - **ZMQ** is the default event transport in configurations without NATS, and some
   backends (for example, vLLM) publish KV-cache events over ZMQ natively. Dynamo's
-  ZMQ transports do not add authentication or encryption. Treat all KV-cache events
+  own ZMQ event transport encrypts and authenticates events when every component
+  sets `DYN_EVENT_PLANE_KEY_PATH` (see
+  [ZMQ event plane encryption](../../reference/components/tls-configuration.mdx#zmq-event-plane-encryption));
+  ZMQ sockets outside that transport are not covered, including engine KV event
+  sockets and Dynamo's listeners for them, KV event replay, the frontend's
+  Mooncake (SGLang HiCache) KV event subscriber, the ingress sockets of the
+  forward-pass metrics and request-trace relays, the sockets workers bind for
+  `WorkerSequenceEventPublisher`, and the `--replica-sync-port` mesh of the
+  standalone selector and slot tracker. Treat all KV-cache events
   as sensitive request-derived data. Raw engine-side stored-block events can contain
   token IDs and cache/LoRA context; the token IDs can expose block-aligned request
   text when decoded with the corresponding tokenizer. Dynamo's normalized

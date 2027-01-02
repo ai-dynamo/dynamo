@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: TLS
-subtitle: Configure HTTPS, HTTP mutual TLS, and internal TCP/NATS encryption
+subtitle: Configure HTTPS, HTTP mutual TLS, and internal TCP/NATS/ZMQ encryption
 ---
 
 NVIDIA Dynamo supports opt-in TLS encryption for the frontend HTTP API, the TCP
@@ -17,8 +17,9 @@ plaintext exactly as before.
 The `DYN_TCP_TLS_*` environment variables encrypt the frontend↔worker TCP
 request and response streams; NATS traffic is encrypted separately via NATS TLS
 (see the NATS TLS section below). The KV event plane is a separate transport:
-when it runs over ZMQ it is **not** encrypted, and when it runs over NATS it is
-encrypted only if NATS TLS is configured.
+when it runs over ZMQ it is encrypted only if `DYN_EVENT_PLANE_KEY_PATH` is set
+(see [ZMQ event plane encryption](#zmq-event-plane-encryption)), and when it runs
+over NATS it is encrypted only if NATS TLS is configured.
 
 ## HTTP TLS and mTLS
 
@@ -334,10 +335,71 @@ The same options are available as CLI flags on all backends (via
 --nats-tls-client-key-path PATH      Client private key for NATS mTLS (PEM)
 ```
 
+## ZMQ event plane encryption
+
+The ZMQ event plane does not use TLS. When `DYN_EVENT_PLANE_KEY_PATH` is set,
+Dynamo encrypts and authenticates every event frame with a key that all
+components on the event plane share. Subscribers drop frames that are
+unencrypted, encrypted with another key, or modified in transit, so a peer
+without the key can neither read nor forge events. A ZMQ broker forwards the
+encrypted frames unchanged and needs no key.
+
+| Variable | Description |
+| --- | --- |
+| `DYN_EVENT_PLANE_KEY_PATH` | Path to a file holding the key: exactly 32 raw bytes. Set it on every frontend, router, planner, and worker that uses the event plane. |
+
+Generate a key and point Dynamo at it:
+
+```bash
+(umask 077; openssl rand -out event-plane.key 32)
+export DYN_EVENT_PLANE_KEY_PATH=$PWD/event-plane.key
+```
+
+On Kubernetes, create the Secret from the key file; the mounted file then holds
+the same 32 bytes:
+
+```bash
+kubectl create secret generic dynamo-event-plane-key --from-file=event-plane.key
+```
+
+Mount the Secret into every component pod and set `DYN_EVENT_PLANE_KEY_PATH` to
+the mounted file.
+
+- Each publishing socket derives its own ChaCha20-Poly1305 key from the shared
+  key, a random salt, and its topic, and numbers its frames, so no key and nonce
+  pair is used twice. The topic, publisher ID, sequence number, and size of each
+  event are not encrypted, but a change to any of them is detected.
+- Each component reads the key once, at startup, and fails to start if the file
+  is missing or does not hold exactly 32 bytes. To rotate the key, restart every
+  component with the new key; until all of them have restarted, components with
+  different keys drop each other's events, and each subscriber socket (in direct
+  mode, by default one per publisher it reads from) logs a warning at most once
+  every 10 seconds with the number of frames it dropped since its previous
+  warning.
+- Upgrade every component before you set the key: a component from an earlier
+  release drops encrypted frames and logs a warning for each one.
+- Encryption does not detect replayed, reordered, or dropped frames: anyone who
+  can capture a frame and deliver it to a subscriber, on the network path or
+  through the broker, can resend it. In direct mode the key binds only the topic
+  name, not the namespace, component, or endpoint, so a frame can also be resent
+  to a subscriber of the same topic name in any other scope. Any component that
+  holds the key can publish under any publisher ID. Keep the event plane on a
+  trusted network.
+- Only Dynamo's event-plane transport is covered. ZMQ sockets opened elsewhere
+  are not, for example: the KV event sockets that engines (vLLM, SGLang,
+  TensorRT-LLM) publish on and Dynamo's listeners for them, KV event replay, the
+  sockets the forward-pass metrics relay reads, the request-trace tool relay's
+  PULL socket, the frontend's subscriber to the Mooncake master's KV event stream
+  (SGLang HiCache), the sockets workers bind for `WorkerSequenceEventPublisher`,
+  and the replica-sync mesh of the standalone selector and slot tracker
+  (`--replica-sync-port`). Router replica sync (`--router-replica-sync`)
+  uses the event plane and is covered. Keep the uncovered sockets on loopback or
+  the trusted network.
+
 ## Encrypted paths
 
-When TLS is configured, the following transports are encrypted (the ZMQ event
-plane is not covered):
+When TLS is configured, the following transports are encrypted. The ZMQ event
+plane is encrypted only when `DYN_EVENT_PLANE_KEY_PATH` is set:
 
 | Path | Direction | Data | Transport |
 | --- | --- | --- | --- |
@@ -346,6 +408,7 @@ plane is not covered):
 | Response stream | Worker → Frontend | Inference output tokens | `tcp/client` → `tcp/server` |
 | Request stream | Frontend → Worker | Streaming input (bidirectional) | `tcp/client` → `tcp/server` |
 | NATS | Frontend/Worker ↔ NATS | Inference requests (when `--request-plane nats`), JetStream recovery, audit logs | `transports/nats` |
+| Event plane (ZMQ) | Event publishers → subscribers, directly or through the broker | KV-cache events and other component events | `transports/event_plane`, when `DYN_EVENT_PLANE_KEY_PATH` is set |
 
 ## Design notes
 
