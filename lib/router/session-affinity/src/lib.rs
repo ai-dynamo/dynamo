@@ -1082,8 +1082,24 @@ impl AffinityLease {
     }
 
     fn publish(&self, target: AffinityTarget) {
-        if let Some(inner) = self.coordinator.upgrade() {
-            inner.publish_replica_update(&self.session_id, target, self.version);
+        let Some(inner) = self.coordinator.upgrade() else {
+            return;
+        };
+        let Some((_, replica)) = inner.replica.get() else {
+            return;
+        };
+        // A concurrent request may have rebound or invalidated this hold. A peer
+        // that expired its entry can no longer reject the old version on its own.
+        let current = inner.entries.get(&self.key).is_some_and(|entry| {
+            matches!(
+                entry.value(),
+                AffinityEntry::Bound { revision, version, target: bound, .. }
+                    if *revision == self.revision && *version == self.version && *bound == target
+            )
+        });
+        // Release the shard guard before calling the sink.
+        if current {
+            replica.publish(&self.session_id, target, self.version);
         }
     }
 
@@ -1352,6 +1368,93 @@ mod tests {
         assert_eq!(local.entry_count(), 1);
         assert_eq!(replica.entry_count(), 1);
         drop(lease);
+    }
+
+    struct ForwardTo(SessionAffinity);
+
+    impl AffinityReplicaSink for ForwardTo {
+        fn publish(&self, session_id: &str, target: AffinityTarget, version: AffinityVersion) {
+            self.0
+                .apply_replica_update(session_id.into(), target, version);
+        }
+    }
+
+    fn soft_table_with_peer() -> (SessionAffinity, SessionAffinity) {
+        let local = SessionAffinity::with_config(
+            SessionAffinityConfig::new(TTL).with_mode(SessionAffinityMode::Soft),
+        )
+        .unwrap();
+        let peer = table();
+        assert!(local.enable_replication(1, Arc::new(ForwardTo(peer.clone()))));
+        (local, peer)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_commit_cannot_restore_a_previous_worker_on_an_expired_replica() {
+        let (local, peer) = soft_table_with_peer();
+        let original = AffinityTarget::new(7, Some(0));
+        let replacement = AffinityTarget::new(8, Some(1));
+        drop(initialize(&local).commit(original).unwrap());
+
+        let slow = local.acquire("s", None).await.unwrap();
+        let fast = local.acquire("s", None).await.unwrap();
+        let current = local.commit(fast, replacement).unwrap();
+        assert_eq!(peer.query_target("s", None).unwrap(), Some(replacement));
+
+        // Only the local table has active leases. The peer forgets the winning version.
+        tokio::time::advance(TTL).await;
+        assert_eq!(peer.query_target("s", None).unwrap(), None);
+        drop(local.commit(slow, original).unwrap());
+        assert_eq!(local.query_target("s", None).unwrap(), Some(replacement));
+        assert_eq!(peer.query_target("s", None).unwrap(), None);
+
+        drop(current);
+        assert_eq!(peer.query_target("s", None).unwrap(), Some(replacement));
+
+        // A matching hold still refreshes the peer at commit, before release.
+        let fresh = local.acquire("s", None).await.unwrap();
+        tokio::time::advance(TTL).await;
+        assert_eq!(peer.query_target("s", None).unwrap(), None);
+        let _lease = local.commit(fresh, replacement).unwrap();
+        assert_eq!(peer.query_target("s", None).unwrap(), Some(replacement));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_commit_cannot_refresh_a_binding_that_returned_to_the_same_target() {
+        let (local, peer) = soft_table_with_peer();
+        let original = AffinityTarget::new(7, Some(0));
+        let other = AffinityTarget::new(8, Some(1));
+        drop(initialize(&local).commit(original).unwrap());
+        let stale = local.acquire("s", None).await.unwrap();
+
+        let away = local.acquire("s", None).await.unwrap();
+        drop(local.commit(away, other).unwrap());
+        assert_eq!(peer.query_target("s", None).unwrap(), Some(other));
+        let back = local.acquire("s", None).await.unwrap();
+        let current = local.commit(back, original).unwrap();
+        assert_eq!(peer.query_target("s", None).unwrap(), Some(original));
+
+        // Both leases now match the worker and rank, but only one has the current version.
+        tokio::time::advance(TTL).await;
+        assert_eq!(peer.query_target("s", None).unwrap(), None);
+        drop(local.commit(stale, original).unwrap());
+        assert_eq!(peer.query_target("s", None).unwrap(), None);
+        drop(current);
+        assert_eq!(peer.query_target("s", None).unwrap(), Some(original));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn late_commit_after_invalidation_does_not_seed_a_new_replica() {
+        let local = table();
+        let target = AffinityTarget::new(7, None);
+        let mut invalidated = initialize(&local).commit(target).unwrap();
+        let slow = local.acquire("s", None).await.unwrap();
+        invalidated.invalidate();
+        let peer = table();
+        assert!(local.enable_replication(1, Arc::new(ForwardTo(peer.clone()))));
+        drop(local.commit(slow, target).unwrap());
+        assert_eq!(local.query_target("s", None).unwrap(), None);
+        assert_eq!(peer.query_target("s", None).unwrap(), None);
     }
 
     #[tokio::test(start_paused = true)]
