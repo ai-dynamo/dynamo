@@ -59,7 +59,7 @@ helm upgrade dynamo-platform nvidia-dynamo/dynamo-platform \
   --version "${DYNAMO_VERSION}" \
   --namespace "${DYNAMO_NAMESPACE}" \
   --reuse-values \
-  --set prometheusEndpoint=""
+  --set dynamo-operator.dynamo.metrics.prometheusEndpoint=""
 
 # Step 4: Uninstall kube-prometheus-stack
 echo ""
