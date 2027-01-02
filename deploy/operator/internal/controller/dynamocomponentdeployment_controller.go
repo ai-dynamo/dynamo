@@ -422,7 +422,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileDeploymentResources(ctx c
 		r.Client,
 		dynamoComponentDeployment.Namespace,
 		&dynamoComponentDeployment.Spec.DynamoComponentDeploymentSharedSpec,
-		[]dynamo.PodSpecMultiplicity{{PodSpec: &deployment.Spec.Template.Spec, Count: 1}},
+		[]dynamo.PodSpecMultiplicity{dynamo.RenderedPods(&deployment.Spec.Template, 1)},
 	)
 	if err != nil {
 		return ComponentReconcileResult{}, fmt.Errorf("resolve Deployment GPU shape: %w", err)
@@ -511,8 +511,8 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 		dynamoComponentDeployment.Namespace,
 		&dynamoComponentDeployment.Spec.DynamoComponentDeploymentSharedSpec,
 		[]dynamo.PodSpecMultiplicity{
-			{PodSpec: &lwsObj.Spec.LeaderWorkerTemplate.LeaderTemplate.Spec, Count: 1},
-			{PodSpec: &lwsObj.Spec.LeaderWorkerTemplate.WorkerTemplate.Spec, Count: groupSize - 1},
+			dynamo.RenderedPods(lwsObj.Spec.LeaderWorkerTemplate.LeaderTemplate, 1),
+			dynamo.RenderedPods(&lwsObj.Spec.LeaderWorkerTemplate.WorkerTemplate, groupSize-1),
 		},
 	)
 	if err != nil {

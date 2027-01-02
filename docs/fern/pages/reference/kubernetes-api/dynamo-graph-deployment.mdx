@@ -636,6 +636,8 @@ For Ascend workers, set the device plugin's exact resource name in the container
 
 If a component mixes GPU and NPU allocations, uses different Ascend resource names, or requests an unsupported Ascend partition such as `huawei.com/Ascend910-4c`, the operator continues reconciling the workload and omits both counts. Planner requires a current count to budget that component. Use one exact resource name per Planner budget across all components and graphs. The two numeric fields carry no device identity.
 
+The operator also omits Ascend counts for MindCluster `huawei.com/scheduler.softShareDev.*` labels or annotations, HAMi soft-slice modes and ENPU policies on component or rendered workload templates. For HAMi whole devices, declare only the device count. Pod admission can add the full memory request after the operator renders the workload. The managed Global Planner checks that value on live Pods against its configured `hami_memory_per_device`.
+
 <ParamField path="gpusPerEngine" type="integer">
   GPUs or Ascend NPUs assigned to the main containers of one inference engine across all nodes of a component replica. A reported `0` means the engine itself uses no counted devices. See `gpusPerReplica` for auxiliary allocations. Minimum `0`.
 </ParamField>

@@ -65,8 +65,10 @@ func ResolveGroveGPUShapes(
 				multiplicity = roleCounts[clique.Name]
 			}
 			pods = append(pods, PodSpecMultiplicity{
-				PodSpec: &clique.Spec.PodSpec,
-				Count:   multiplicity,
+				PodSpec:     &clique.Spec.PodSpec,
+				Count:       multiplicity,
+				Labels:      clique.Labels,
+				Annotations: clique.Annotations,
 			})
 		}
 		if len(pods) == 0 {
@@ -89,6 +91,16 @@ func ResolveGroveGPUShapes(
 }
 
 type PodSpecMultiplicity = dra.PodSpecMultiplicity
+
+// RenderedPods preserves sharing metadata from the non-nil workload template.
+func RenderedPods(template *corev1.PodTemplateSpec, count int32) PodSpecMultiplicity {
+	return PodSpecMultiplicity{
+		PodSpec:     &template.Spec,
+		Count:       count,
+		Labels:      template.Labels,
+		Annotations: template.Annotations,
+	}
+}
 
 // ResolveGPUShape computes the engine width from the component's main
 // containers and the replica cost from rendered Pod specs. Mixed or partitioned
@@ -127,13 +139,18 @@ func ResolveGPUShape(
 		return nil, nil
 	}
 
-	// MindCluster can reuse a whole-device name for a software partition.
+	// Sharing can be declared by the component or inherited during rendering.
 	if engine.NPUs > 0 || replica.NPUs > 0 {
-		if engine.GPUs > 0 || replica.GPUs > 0 || hasAscendSharingLabel(component.PodTemplate) {
+		if engine.GPUs > 0 || replica.GPUs > 0 || engine.HasOtherGPU || replica.HasOtherGPU {
 			return nil, nil
 		}
-		for _, role := range component.Roles {
-			if hasAscendSharingLabel(role.PodTemplate) {
+		for _, template := range ComponentPodTemplates(component) {
+			if hasAscendSharing(template.Labels, template.Annotations) {
+				return nil, nil
+			}
+		}
+		for _, pod := range pods {
+			if hasAscendSharing(pod.Labels, pod.Annotations) {
 				return nil, nil
 			}
 		}
@@ -144,17 +161,23 @@ func ResolveGPUShape(
 	}, nil
 }
 
-// hasAscendSharingLabel checks an optional component or role Pod template.
-func hasAscendSharingLabel(template *corev1.PodTemplateSpec) bool {
-	if template == nil {
-		return false
+func hasAscendSharing(labels, annotations map[string]string) bool {
+	// MindCluster's scheduler reads labels and its device plugin reads annotations.
+	if annotations["huawei.com/schedule_policy"] == "chip1-softShareDev" {
+		return true
 	}
-	for key := range template.Labels {
-		if strings.HasPrefix(key, "huawei.com/scheduler.softShareDev.") {
-			return true
+	for _, fields := range []map[string]string{labels, annotations} {
+		for key := range fields {
+			if strings.HasPrefix(key, "huawei.com/scheduler.softShareDev.") {
+				return true
+			}
 		}
 	}
-	return false
+
+	// HAMi template mode still requires a separate resource for partial memory.
+	_, policy := annotations["huawei.com/enpu-policy"]
+	mode := strings.TrimSpace(annotations["huawei.com/vnpu-mode"])
+	return policy || (mode != "" && mode != "template")
 }
 
 // engineMainContainerPods returns only the engine containers and their

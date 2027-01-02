@@ -181,8 +181,10 @@ func ResolveGPUCount(
 // PodSpecMultiplicity describes how many copies of a rendered Pod spec belong
 // to one component replica.
 type PodSpecMultiplicity struct {
-	PodSpec *corev1.PodSpec
-	Count   int32
+	PodSpec     *corev1.PodSpec
+	Count       int32
+	Labels      map[string]string
+	Annotations map[string]string
 }
 
 // AllContainers returns regular and init containers in one Pod spec.
@@ -289,6 +291,7 @@ type AcceleratorCounts struct {
 	NPUs           int
 	AscendResource corev1.ResourceName
 	Unsupported    bool
+	HasOtherGPU    bool
 }
 
 // ResolvePodSetAcceleratorCounts keeps GPU and Ascend allocations separate
@@ -317,6 +320,9 @@ func ResolvePodSetAcceleratorCounts(
 	return counts, nil
 }
 
+// AMD's mixed naming strategy identifies GPUs by compute and memory partition.
+var amdPartitionResource = regexp.MustCompile(`^amd\.com/[a-z]+px_nps[0-9]+$`)
+
 func (c *AcceleratorCounts) ascendCount(resources corev1.ResourceRequirements) (int, error) {
 	// Prefer limits and fall back to requests without counting a key twice.
 	count := 0
@@ -326,8 +332,15 @@ func (c *AcceleratorCounts) ascendCount(resources corev1.ResourceRequirements) (
 				continue
 			}
 
-			// Omit the shape for virtual or unknown Ascend devices, even in sidecars.
+			// Detect NVIDIA sharing and AMD product or partition keys without
+			// changing GPU-only accounting or DRA conversion.
 			key := strings.ToLower(string(name))
+			if key == "nvidia.com/gpu.shared" || strings.HasPrefix(key, "amd.com/gpu-") || amdPartitionResource.MatchString(key) {
+				c.HasOtherGPU = true
+				continue
+			}
+
+			// Omit the shape for virtual or unknown Ascend devices, even in sidecars.
 			if !strings.HasPrefix(key, "huawei.com/ascend") && key != "huawei.com/npu" && key != "huawei.com/npu-core" {
 				continue
 			}

@@ -454,6 +454,18 @@ func TestResolveGPUShapeAscend(t *testing.T) {
 		{name: "mixed GPU sidecar", main: corev1.ResourceRequirements{
 			Limits: corev1.ResourceList{npu: resource.MustParse("1")},
 		}, sidecar: commonconsts.KubeResourceGPUNvidia, init: "0", want: nil},
+		{name: "shared GPU sidecar", main: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{npu: resource.MustParse("1")},
+		}, sidecar: "nvidia.com/gpu.shared", init: "0", want: nil},
+		{name: "AMD partition sidecar", main: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{npu: resource.MustParse("1")},
+		}, sidecar: "amd.com/cpx_nps4", init: "0", want: nil},
+		{name: "AMD product sidecar", main: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{npu: resource.MustParse("1")},
+		}, sidecar: "amd.com/gpu-mi210", init: "0", want: nil},
+		{name: "shared GPU without Ascend keeps existing GPU counts", main: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{commonconsts.KubeResourceGPUNvidia: resource.MustParse("1")},
+		}, sidecar: "nvidia.com/gpu.shared", init: "0", want: &GPUShape{GPUsPerEngine: 2, GPUsPerReplica: 2}},
 		{name: "mixed devices with invalid init quantity", main: corev1.ResourceRequirements{
 			Limits: corev1.ResourceList{npu: resource.MustParse("1")},
 		}, sidecar: commonconsts.KubeResourceGPUNvidia, init: "500m", wantErr: "non-negative integer"},
@@ -576,6 +588,60 @@ func TestResolveGPUShapeRejectsAscendResourceDrift(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, shape)
 	}
+}
+
+func TestResolveGPUShapeAscendSharingMetadata(t *testing.T) {
+	t.Log("Keep the scalar request identical across whole and shared Ascend Pods")
+	main := corev1.Container{Name: commonconsts.MainContainerName, Resources: corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{"huawei.com/Ascend910": resource.MustParse("1")},
+	}}
+	spec := corev1.PodSpec{Containers: []corev1.Container{main}}
+	for _, tc := range []struct {
+		key, value string
+		shared     bool
+	}{
+		{"huawei.com/scheduler.softShareDev.aicoreQuota", "50", true},
+		{"huawei.com/scheduler.softShareDev.hbmQuota", "16384", true},
+		{"huawei.com/schedule_policy", "chip1-softShareDev", true},
+		{"huawei.com/schedule_policy", "chip8-node8-sp", false},
+		{"huawei.com/vnpu-mode", "hami-core", true},
+		{"huawei.com/vnpu-mode", "enpu", true},
+		{"huawei.com/vnpu-mode", "vcann-rt", true},
+		{"huawei.com/enpu-policy", "elastic", true},
+		{"huawei.com/vnpu-mode", "template", false},
+	} {
+		t.Run(tc.key+"="+tc.value, func(t *testing.T) {
+			t.Log("Check annotations on a component template")
+			template := &corev1.PodTemplateSpec{Spec: spec}
+			template.Annotations = map[string]string{tc.key: tc.value}
+			component := &v1beta1.DynamoComponentDeploymentSharedSpec{PodTemplate: template}
+			pods := []PodSpecMultiplicity{{PodSpec: &spec, Count: 1}}
+			shape, err := ResolveGPUShape(t.Context(), nil, "default", component, pods)
+			require.NoError(t, err)
+			if tc.shared {
+				assert.Nil(t, shape)
+			} else {
+				assert.Equal(t, &GPUShape{GPUsPerEngine: 1, GPUsPerReplica: 1}, shape)
+			}
+		})
+	}
+}
+
+func TestResolveGPUShapeAscendRenderedSharing(t *testing.T) {
+	t.Log("Render a graph-level annotation onto an otherwise exclusive worker")
+	main := corev1.Container{Name: commonconsts.MainContainerName, Resources: corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{"huawei.com/Ascend910": resource.MustParse("1")},
+	}}
+	template := &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{main}}}
+	component := &v1beta1.DynamoComponentDeploymentSharedSpec{PodTemplate: template}
+	rendered := template.DeepCopy()
+	rendered.Annotations = map[string]string{"huawei.com/scheduler.softShareDev.policy": "fixed-share"}
+
+	t.Log("Omit both counts when only the rendered workload declares sharing")
+	pods := []PodSpecMultiplicity{RenderedPods(rendered, 1)}
+	shape, err := ResolveGPUShape(t.Context(), nil, "default", component, pods)
+	require.NoError(t, err)
+	assert.Nil(t, shape)
 }
 
 func TestResolveGroveGPUShapesOmitsOnlyMixedComponents(t *testing.T) {
