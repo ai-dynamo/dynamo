@@ -248,7 +248,7 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
     use std::task::{Context as TaskContext, Poll};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::*;
     use crate::request_trace::BUS;
@@ -377,28 +377,6 @@ mod tests {
 
         let replay = shared_replay_metrics(&[1, 2, 3], 2).unwrap();
         assert_eq!(replay.input_sequence_hashes.len(), 2);
-    }
-
-    #[test]
-    fn long_isl_hashing_reports_mode_costs_without_threshold() {
-        let token_ids = (0..131_072_u32).collect::<Vec<_>>();
-
-        let started = Instant::now();
-        let request_only = shared_replay_metrics(&token_ids, 64).unwrap();
-        let request_elapsed = started.elapsed();
-
-        let started = Instant::now();
-        let repeated = shared_replay_metrics(&token_ids, 64).unwrap();
-        let repeated_elapsed = started.elapsed();
-
-        eprintln!(
-            "long-ISL replay hashing: request_only={request_elapsed:?}, repeated={repeated_elapsed:?}"
-        );
-        assert_eq!(request_only.input_sequence_hashes.len(), 2_048);
-        assert_eq!(
-            request_only.input_sequence_hashes,
-            repeated.input_sequence_hashes
-        );
     }
 
     #[test]

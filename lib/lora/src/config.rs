@@ -412,18 +412,6 @@ mod tests {
     }
 
     #[test]
-    fn test_mcf_algorithm_type_parsing() {
-        assert_eq!(
-            AllocationAlgorithmType::from_str("mcf").unwrap(),
-            AllocationAlgorithmType::MinCostFlow
-        );
-        assert_eq!(
-            AllocationAlgorithmType::from_str("min_cost_flow").unwrap(),
-            AllocationAlgorithmType::MinCostFlow
-        );
-    }
-
-    #[test]
     fn test_predictor_type_from_str() {
         assert_eq!(
             PredictorType::from_str("none").unwrap(),

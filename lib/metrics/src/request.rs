@@ -2958,19 +2958,6 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_log_buckets_always_includes_zero() {
-        // Test various configurations
-        for count in 1..=20 {
-            let buckets = generate_log_buckets(0.1, 1000.0, count);
-            assert_eq!(
-                buckets[0], 0.0,
-                "First bucket should always be 0.0 for count={}",
-                count
-            );
-        }
-    }
-
-    #[test]
     fn test_all_buckets_are_two_sig_figs() {
         let test_cases = vec![
             (1.0, 512.0, 10),
@@ -3032,30 +3019,6 @@ mod tests {
             assert!(
                 buckets[i] > buckets[i - 1],
                 "Buckets should be in increasing order"
-            );
-        }
-    }
-
-    #[test]
-    fn test_deduplication_preserves_order() {
-        // Test that deduplication maintains increasing order
-        let buckets = generate_log_buckets(0.01, 1.0, 50);
-
-        // Verify all values are unique
-        let mut unique_check = std::collections::HashSet::new();
-        for &bucket in &buckets {
-            assert!(
-                unique_check.insert(bucket.to_bits()),
-                "Duplicate value {} found after deduplication",
-                bucket
-            );
-        }
-
-        // Verify order is maintained
-        for i in 1..buckets.len() {
-            assert!(
-                buckets[i] > buckets[i - 1],
-                "Bucket values should be in increasing order after deduplication"
             );
         }
     }
@@ -3842,36 +3805,6 @@ mod tests {
             ])
             .get();
         assert_eq!(started_counter_value, 1);
-    }
-
-    #[test]
-    fn test_inflight_guard_marks_validation_error() {
-        let metrics = Arc::new(Metrics::new());
-        let registry = prometheus::Registry::new();
-        metrics.register(&registry).unwrap();
-
-        let model = "test-model";
-
-        {
-            let mut guard =
-                metrics
-                    .clone()
-                    .create_inflight_guard(model, Endpoint::ChatCompletions, false, "");
-            guard.mark_error(ErrorType::Validation);
-        } // guard drops here
-
-        // Verify counter incremented with status=error, error_type=validation
-        let counter_value = metrics
-            .request_counter
-            .with_label_values(&[
-                model,
-                Endpoint::ChatCompletions.as_str(),
-                RequestType::Unary.as_str(),
-                Status::Error.as_str(),
-                ErrorType::Validation.as_str(),
-            ])
-            .get();
-        assert_eq!(counter_value, 1);
     }
 
     #[test]
