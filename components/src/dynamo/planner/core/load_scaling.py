@@ -11,6 +11,7 @@ Mixin consumed by ``PlannerScalingState``.  All methods access state via
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Optional
 
@@ -39,8 +40,10 @@ _DECODE_LATENCY_SCALE_DOWN = 0.1  # util < 10%
 _GATE_HOLD_REASONS = frozenset(
     {
         "scale_cooldown",
+        "scale_reversal_cooldown",
         "scale_down_pending_consecutive",
         "scale_down_refused_inflight_growing",
+        "scale_down_refused_low_kv_hit_rate",
         "scale_down_spacing",
     }
 )
@@ -92,11 +95,17 @@ class EmittedLoadChange:
 
     ready_prefill: int
     ready_decode: int
-    cooldown_until_s: dict[str, float]
+    cooldown_until_s: Optional[dict[str, float]] = None
+    last_direction: Optional[dict[str, int]] = None
+    last_direction_s: Optional[dict[str, float]] = None
     # Gate state, kept for a reduction under Global Planner managed
     # allocation only.
     down_streak: Optional[dict[str, int]] = None
     last_scale_down_s: Optional[dict[str, float]] = None
+    # For reductions emitted while replicas are still starting, records each
+    # reduced pool's pre-decision allocation (ready + pending) so a deferred
+    # or dropped startup reduction restores reversal direction state.
+    startup_reduction_totals: Optional[dict[str, int]] = None
 
 
 class LoadScalingMixin:
@@ -115,10 +124,14 @@ class LoadScalingMixin:
     _request_flow: RequestFlowTracker
     _request_flow_warned: bool
     _load_cooldown_until_s: dict[str, float]
+    _load_last_direction: dict[str, int]
+    _load_last_direction_s: dict[str, float]
     _load_down_streak: dict[str, int]
     _load_gate_pools: set[str]
     _load_emitted_from: Optional[EmittedLoadChange]
     _last_scale_down_s: dict[str, float]
+    _last_kv_hit_rate: Optional[float]
+    _current_load_kv_hit_rate: Optional[float]
     # Feedforward state owned by PlannerScalingState
     _throughput_down_pools: set[str]
     _load_fpm_observations: FpmObservations
@@ -1531,9 +1544,11 @@ class LoadScalingMixin:
         cfg = self._config
         return (
             cfg.load_scale_cooldown_seconds > 0
+            or cfg.load_scale_reversal_cooldown_seconds > 0
             or cfg.load_scale_down_min_completion_ratio is not None
             or cfg.load_scale_down_spacing_request_factor > 0
             or cfg.load_scale_down_hold_share_ticks > 0
+            or cfg.prefill_scale_down_min_kv_hit_rate is not None
         )
 
     def _pool_gpu_cost(self, component: str) -> int:
@@ -1561,6 +1576,20 @@ class LoadScalingMixin:
             gpus += self._num_d_workers * self._pool_gpu_cost("decode")
         return gpus
 
+    def _prefill_cold_wave_vetoed(self) -> bool:
+        """True when the current load tick observed a finite KV hit rate
+        strictly below ``prefill_scale_down_min_kv_hit_rate``. Missing or
+        non-finite readings fail open without falling back to the retained
+        ``_last_kv_hit_rate`` used by SLA prediction."""
+        min_kv_hit = self._config.prefill_scale_down_min_kv_hit_rate
+        kv_hit = self._current_load_kv_hit_rate
+        return (
+            min_kv_hit is not None
+            and kv_hit is not None
+            and math.isfinite(kv_hit)
+            and kv_hit < min_kv_hit
+        )
+
     def _gate_pool_wishes(
         self, wishes: dict[str, _PoolWish]
     ) -> dict[str, tuple[Optional[int], Optional[str]]]:
@@ -1568,8 +1597,10 @@ class LoadScalingMixin:
 
         Returns ``(desired, reason)`` per pool: ``desired`` is None when the
         pool holds, ``reason`` names the gate that held it. Order on a
-        reduction: in-flight veto, spacing, fleet-share hold (an idle pool
-        skips all three); then the pool's cooldown on any change that is left.
+        reduction: in-flight veto, prefill cold-wave KV hit-rate veto, spacing,
+        fleet-share hold (an idle pool skips all four); then the pool's
+        cooldown and opposite-direction reversal hysteresis cooldown on any
+        change that is left.
         """
         cfg = self._config
         self._load_gate_pools.update(wishes)
@@ -1590,6 +1621,9 @@ class LoadScalingMixin:
                     arrivals >= _INFLIGHT_VETO_MIN_ARRIVALS
                     and completions < min_ratio * arrivals
                 )
+        # Cold-prompt wave (current tick's observed KV hit rate below threshold):
+        # protect prefill capacity from premature scale-down before/during a miss burst.
+        prefill_cold_wave = self._prefill_cold_wave_vetoed()
         now_s = self._clock_now_s
         # A removed replica drains for about one request lifetime while it is
         # still charged: space scale-downs of a pool accordingly.
@@ -1610,6 +1644,10 @@ class LoadScalingMixin:
             if inflight_growing and not wish.idle:
                 self._load_down_streak[pool] = 0
                 out[pool] = (None, "scale_down_refused_inflight_growing")
+                continue
+            if pool == "prefill" and prefill_cold_wave and not wish.idle:
+                self._load_down_streak[pool] = 0
+                out[pool] = (None, "scale_down_refused_low_kv_hit_rate")
                 continue
             if (
                 down_spacing_s > 0
@@ -1639,13 +1677,26 @@ class LoadScalingMixin:
 
         for pool, wish in wishes.items():
             desired = out[pool][0]
-            if (
-                now_s is not None
-                and now_s < self._load_cooldown_until_s[pool] - 1e-9
-                and desired is not None
-                and (desired > wish.num_workers or wish.reduces)
-            ):
+            if desired is None or now_s is None:
+                continue
+            if desired > wish.num_workers:
+                wish_dir = 1
+            elif wish.reduces:
+                wish_dir = -1
+            else:
+                continue
+            if now_s < self._load_cooldown_until_s[pool] - 1e-9:
                 out[pool] = (None, "scale_cooldown")
+                continue
+            if (
+                cfg.load_scale_reversal_cooldown_seconds > 0
+                and self._load_last_direction[pool] == -wish_dir
+                and now_s
+                < self._load_last_direction_s[pool]
+                + cfg.load_scale_reversal_cooldown_seconds
+                - 1e-9
+            ):
+                out[pool] = (None, "scale_reversal_cooldown")
 
         for pool, (_, reason) in out.items():
             if reason is not None:
@@ -1750,21 +1801,52 @@ class LoadScalingMixin:
         starts_cooldown = bool(by_load) and (
             self._config.load_scale_cooldown_seconds > 0
         )
-        # A change emitted while replicas are starting gives nothing back:
-        # once they are given up the fleet looks as if nothing was applied.
-        if not starting and (starts_cooldown or keeps_gates):
+        starts_reversal = bool(by_load) and (
+            self._config.load_scale_reversal_cooldown_seconds > 0
+        )
+        # A change emitted while replicas are starting does not roll back
+        # cooldown/spacing/hold because a cancelled startup leaves ready counts
+        # unchanged, but reversal direction tracks total allocation so a
+        # deferred or dropped startup reduction cannot leave a false -1
+        # direction that delays a later scale-up.
+        if not starting and (starts_cooldown or starts_reversal or keeps_gates):
             self._load_emitted_from = EmittedLoadChange(
                 ready_prefill=self._num_p_workers,
                 ready_decode=self._num_d_workers,
                 cooldown_until_s=dict(self._load_cooldown_until_s),
+                last_direction=(
+                    dict(self._load_last_direction) if starts_reversal else None
+                ),
+                last_direction_s=(
+                    dict(self._load_last_direction_s) if starts_reversal else None
+                ),
                 down_streak=streak_before,
                 last_scale_down_s=spacing_before,
+            )
+        elif starting and starts_reversal:
+            totals_before = {
+                "prefill": self._num_p_workers + self._pending_num_p,
+                "decode": self._num_d_workers + self._pending_num_d,
+            }
+            self._load_emitted_from = EmittedLoadChange(
+                ready_prefill=self._num_p_workers,
+                ready_decode=self._num_d_workers,
+                cooldown_until_s=None,
+                last_direction=dict(self._load_last_direction),
+                last_direction_s=dict(self._load_last_direction_s),
+                startup_reduction_totals={
+                    pool: totals_before[pool] for pool in by_load
+                },
             )
         if starts_cooldown:
             # Per pool: a change of one pool does not hold the other.
             until_s = self._clock_now_s + self._config.load_scale_cooldown_seconds
             for pool in by_load:
                 self._load_cooldown_until_s[pool] = until_s
+        if starts_reversal:
+            for pool in by_load:
+                self._load_last_direction[pool] = 1 if moved[pool] > 0 else -1
+                self._load_last_direction_s[pool] = self._clock_now_s
 
     # ------------------------------------------------------------------
     # Throughput next to the load loop: lower bound and feedforward

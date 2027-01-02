@@ -389,9 +389,11 @@ PLANNER_RETUNE_SWEEP_OPTIONAL_FIELDS = frozenset(
     {
         "load_agg_itl_estimate",
         "load_scale_cooldown_seconds",
+        "load_scale_reversal_cooldown_seconds",
         "load_scale_down_min_completion_ratio",
         "load_scale_down_spacing_request_factor",
         "load_scale_down_hold_share_ticks",
+        "prefill_scale_down_min_kv_hit_rate",
         "throughput_require_eligible_capacity",
         "throughput_target_utilization",
         "throughput_mode",

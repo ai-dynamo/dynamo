@@ -177,6 +177,7 @@ class StubFleet:
         expected: Optional[tuple[int, int]] = None,
         pending: tuple[int, int] = (0, 0),
         flow: Optional[tuple[float, float]] = None,
+        kv_hit_rate: Optional[float] = None,
     ) -> Tick:
         """One load tick: report the request flow of its interval (when
         given), then run the load decision with the raw wishes ``p`` and
@@ -214,7 +215,10 @@ class StubFleet:
             else None
             for pool, count in ready.items()
         }
-        decision = st.advance_load(FpmObservations(**fpms))
+        advance_kwargs: dict[str, Any] = {}
+        if kv_hit_rate is not None:
+            advance_kwargs["predicted_kv_hit_rate"] = kv_hit_rate
+        decision = st.advance_load(FpmObservations(**fpms), **advance_kwargs)
         diagnostics = st.diagnostics()
         tick = Tick(
             t=self.now,
@@ -297,7 +301,7 @@ class ThroughputFleet(StubFleet):
         self._traffic: Optional[tuple[float, float]] = None
         advance_load = st.advance_load
 
-        def advance(obs: FpmObservations) -> Optional[ScalingDecision]:
+        def advance(obs: FpmObservations, **kwargs: Any) -> Optional[ScalingDecision]:
             # The FPMs are fed before the decisions, and the throughput
             # decision runs first, once per builtin consumer.
             st.observe_fpm(obs)
@@ -305,7 +309,7 @@ class ThroughputFleet(StubFleet):
                 for _ in range(2):
                     self.throughput_decision(*self._traffic)
                 self.throughput_reason = st.diagnostics().throughput_decision_reason
-            return advance_load(obs)
+            return advance_load(obs, **kwargs)
 
         st.advance_load = advance  # type: ignore[method-assign]
 

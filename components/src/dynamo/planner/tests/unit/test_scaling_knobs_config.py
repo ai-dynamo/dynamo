@@ -30,9 +30,11 @@ pytestmark = [
 DEFAULTS: dict[str, Any] = {
     "load_agg_itl_estimate": "worst_case",
     "load_scale_cooldown_seconds": 0.0,
+    "load_scale_reversal_cooldown_seconds": 0.0,
     "load_scale_down_min_completion_ratio": None,
     "load_scale_down_spacing_request_factor": 0.0,
     "load_scale_down_hold_share_ticks": 0.0,
+    "prefill_scale_down_min_kv_hit_rate": None,
     "throughput_require_eligible_capacity": False,
     "throughput_target_utilization": 1.0,
     "throughput_mode": "floor",
@@ -41,9 +43,11 @@ DEFAULTS: dict[str, Any] = {
 NON_DEFAULTS: dict[str, Any] = {
     "load_agg_itl_estimate": "expected",
     "load_scale_cooldown_seconds": 120.0,
+    "load_scale_reversal_cooldown_seconds": 90.0,
     "load_scale_down_min_completion_ratio": 0.7,
     "load_scale_down_spacing_request_factor": 1.0,
     "load_scale_down_hold_share_ticks": 0.5,
+    "prefill_scale_down_min_kv_hit_rate": 0.35,
     "throughput_require_eligible_capacity": True,
     "throughput_target_utilization": 0.7,
     "throughput_mode": "feedforward",
@@ -60,9 +64,17 @@ FEEDFORWARD: dict[str, Any] = {
 RANGES: dict[str, tuple[list[Any], list[Any]]] = {
     "load_agg_itl_estimate": (["expected"], ["average"]),
     "load_scale_cooldown_seconds": ([0.0, 120.0], [-1, math.inf]),
+    "load_scale_reversal_cooldown_seconds": (
+        [0.0, 90.0],
+        [-0.01, -1, math.inf, -math.inf, math.nan],
+    ),
     "load_scale_down_min_completion_ratio": ([0.01, 1.0, None], [0, 1.01, math.nan]),
     "load_scale_down_spacing_request_factor": ([0.0, 10.0], [-0.5, math.inf]),
     "load_scale_down_hold_share_ticks": ([0.0, 100.0], [-0.01, 100.01, math.nan]),
+    "prefill_scale_down_min_kv_hit_rate": (
+        [0.01, 0.35, 1.0, None],
+        [0.0, -0.1, 1.01, math.nan, math.inf, -math.inf],
+    ),
     "throughput_require_eligible_capacity": ([True], ["sometimes"]),
     "throughput_target_utilization": ([0.01, 2.0], [0.0, 2.01, math.inf]),
     "throughput_mode": (["floor"], ["off"]),

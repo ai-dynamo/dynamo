@@ -2535,6 +2535,20 @@ class PlannerConfig(BaseModel):
             "by the cooldown and restarts it. 0 disables."
         ),
     )
+    load_scale_reversal_cooldown_seconds: float = Field(
+        default=SLAPlannerDefaults.load_scale_reversal_cooldown_seconds,
+        ge=0,
+        allow_inf_nan=False,
+        description=(
+            "After a load-scaling change of a pool in one direction (scale-up "
+            "or scale-down), hold an opposite-direction load-scaling change of "
+            "that pool for this many seconds while allowing same-direction "
+            "changes immediately. Dampens ping-pong oscillation without "
+            "slowing same-direction ramp-ups. Each pool of a disaggregated "
+            "deployment tracks its own direction and timestamp. A raise to the "
+            "throughput lower bound or endpoint floor is not held. 0 disables."
+        ),
+    )
     load_scale_down_min_completion_ratio: Optional[float] = Field(
         default=SLAPlannerDefaults.load_scale_down_min_completion_ratio,
         gt=0,
@@ -2569,6 +2583,19 @@ class PlannerConfig(BaseModel):
             "the GPUs of the ready fleet and g the GPUs of one replica of the "
             "pool: the smaller a replica's share of the fleet, the longer "
             "the hold. Idle pools are exempt. 0 disables."
+        ),
+    )
+    prefill_scale_down_min_kv_hit_rate: Optional[float] = Field(
+        default=SLAPlannerDefaults.prefill_scale_down_min_kv_hit_rate,
+        gt=0,
+        le=1,
+        allow_inf_nan=False,
+        description=(
+            "Veto load-driven scale-downs of the prefill pool while the latest "
+            "observed KV cache hit rate is strictly below this threshold "
+            "(cold-prompt wave), resetting the prefill scale-down streak. "
+            "Idle pools are exempt, and unknown KV hit rates fail open. Never "
+            "blocks prefill scale-ups or decode scaling. None disables."
         ),
     )
 
@@ -3149,6 +3176,10 @@ class PlannerConfig(BaseModel):
         # flags the planner runs with (the easy-mode rewrite has run).
         for name, value in (
             ("load_scale_cooldown_seconds", self.load_scale_cooldown_seconds),
+            (
+                "load_scale_reversal_cooldown_seconds",
+                self.load_scale_reversal_cooldown_seconds,
+            ),
             (
                 "load_scale_down_spacing_request_factor",
                 self.load_scale_down_spacing_request_factor,

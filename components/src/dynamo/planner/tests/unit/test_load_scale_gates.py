@@ -3,9 +3,10 @@
 
 """Unit tests for the load gates of load scaling.
 
-The gates are the cooldown, the fleet-share hold, the scale-down spacing and
-the in-flight veto. The tests cover their order and the reasons they
-publish, with and without Global Planner managed allocation.
+The gates are the cooldown, the reversal hysteresis cooldown, the fleet-share
+hold, the scale-down spacing, the in-flight veto, and the prefill cold-wave
+KV hit-rate veto. The tests cover their order and the reasons they publish,
+with and without Global Planner managed allocation.
 
 Only the per-pool latency sub-decisions are stubbed (``scaling_stubs``). The
 request-flow tracker and its feed: ``test_request_flow.py``.
@@ -18,6 +19,23 @@ from typing import Any, Optional
 
 import pytest
 
+from dynamo.common.forward_pass_metrics import (
+    ForwardPassMetrics,
+    ScheduledRequestMetrics,
+)
+from dynamo.common.forward_pass_metrics import encode as encode_fpm
+from dynamo.planner.config.planner_config import PlannerConfig
+from dynamo.planner.core.types import WorkerCapabilities, WorkerCounts
+from dynamo.planner.plugins.builtins.local_planner import BuiltinLoadPropose
+from dynamo.planner.plugins.orchestrator.engine_adapter import OrchestratorEngineAdapter
+from dynamo.planner.plugins.types import (
+    FpmData,
+    ObservationData,
+    PipelineContext,
+    PredictionData,
+    ProposeStageRequest,
+    TrafficMetrics,
+)
 from dynamo.planner.tests.scaling_stubs import ALL, DOWN, MANAGED, UP, StubFleet, Tick
 
 pytestmark = [
@@ -28,16 +46,20 @@ pytestmark = [
 ]
 
 COOLDOWN = "scale_cooldown"
+REVERSAL = "scale_reversal_cooldown"
 PENDING = "scale_down_pending_consecutive"
 INFLIGHT = "scale_down_refused_inflight_growing"
+LOW_KV_HIT = "scale_down_refused_low_kv_hit_rate"
 SPACING = "scale_down_spacing"
 
 # The field that switches each gate on, by the reason the gate publishes.
 GATES: dict[str, dict[str, Any]] = {
     COOLDOWN: dict(load_scale_cooldown_seconds=30.0),
+    REVERSAL: dict(load_scale_reversal_cooldown_seconds=30.0),
     PENDING: dict(load_scale_down_hold_share_ticks=0.5),
     SPACING: dict(load_scale_down_spacing_request_factor=1.0),
     INFLIGHT: dict(load_scale_down_min_completion_ratio=0.7),
+    LOW_KV_HIT: dict(prefill_scale_down_min_kv_hit_rate=0.4),
 }
 WISH = {"prefill": "p", "decode": "d"}
 RAMP = (100, 30)  # arrivals, completions per tick: in-flight work grows
@@ -68,7 +90,7 @@ def _armed(
     The in-flight veto: while completions are 30% of arrivals.
     """
     fleet = _fleet(gate, mode, size, **(MANAGED if managed else {}))
-    if gate == COOLDOWN:
+    if gate in (COOLDOWN, REVERSAL):
         assert fleet.tick(**{WISH[pool]: UP}).changed
     elif gate == SPACING:
         assert fleet.tick(**{WISH[pool]: DOWN}).changed
@@ -97,9 +119,12 @@ def test_default_config_emits_the_raw_wish_on_every_tick(mode, prefill, decode):
 
     count = 3
     for wish in (UP, UP, DOWN, None, DOWN, UP, DOWN, DOWN):
-        # A flow and a duration that would trip the veto and the spacing.
+        # A flow, duration, and cold KV hit rate that would trip every gate.
         tick = fleet.tick(
-            p=wish if prefill else None, d=wish if decode else None, flow=RAMP
+            p=wish if prefill else None,
+            d=wish if decode else None,
+            flow=RAMP,
+            kv_hit_rate=0.05,
         )
         count += {UP: 1, DOWN: -1, None: 0}[wish]
         target = (count if prefill else None, count if decode else None)
@@ -107,6 +132,8 @@ def test_default_config_emits_the_raw_wish_on_every_tick(mode, prefill, decode):
         assert tick.gate == {}
 
     assert set(fleet.st._load_cooldown_until_s.values()) == {-math.inf}
+    assert fleet.st._load_last_direction == {"prefill": 0, "decode": 0}
+    assert set(fleet.st._load_last_direction_s.values()) == {-math.inf}
     assert fleet.st._load_emitted_from is None
     assert fleet.st._load_down_streak == {"prefill": 0, "decode": 0}
 
@@ -496,3 +523,676 @@ def test_gates_apply_in_order_and_the_first_names_the_reason():
     assert [tick.reason for tick in ticks] == _reasons(ticks)[:-1] + ["scale_down"]
     emitted = [(tick.t, tick.decision) for tick in first + ticks if tick.changed]
     assert emitted == [(10.0, (None, 7)), (50.0, (None, 6))]
+
+
+# ---------------------------------------------------------------------------
+# Prefill cold-wave KV hit-rate scale-down veto
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kv_hit_rate", "vetoed"),
+    [
+        (None, False),  # Unknown KV hit rate fails open.
+        (0.0, True),
+        (0.399, True),
+        (0.4, False),  # Strict `<`: equal to threshold is allowed.
+        (0.75, False),
+    ],
+)
+@pytest.mark.parametrize("path", [DISAGG_PREFILL, ONLY_PREFILL])
+def test_prefill_cold_wave_veto_thresholds(path, kv_hit_rate, vetoed):
+    mode, size, _pool = path
+    fleet = StubFleet(mode, *size, prefill_scale_down_min_kv_hit_rate=0.4)
+
+    tick = fleet.tick(p=DOWN, kv_hit_rate=kv_hit_rate)
+
+    if vetoed:
+        assert tick.decision is None
+        assert tick.gate["prefill"] == (None, LOW_KV_HIT)
+        assert tick.reason == LOW_KV_HIT
+        if mode == "disagg":
+            assert tick.reason_prefill == LOW_KV_HIT
+            assert tick.reason_decode == "no_change"
+    else:
+        assert tick.changed
+        assert tick.gate["prefill"] == (size[0] - 1, None)
+        assert tick.reason == "scale_down"
+
+
+def test_prefill_cold_wave_veto_never_blocks_prefill_scale_up_or_decode_scaling():
+    fleet = StubFleet("disagg", 4, 4, prefill_scale_down_min_kv_hit_rate=0.5)
+
+    # Low KV hit rate allows prefill scale-up and decode scale-down/scale-up.
+    p_up = fleet.tick(p=UP, kv_hit_rate=0.05)
+    d_down = fleet.tick(d=DOWN, kv_hit_rate=0.05)
+    d_up = fleet.tick(d=UP, kv_hit_rate=0.05)
+
+    assert p_up.decision == (5, 4) and p_up.reason_prefill == "scale_up"
+    assert d_down.decision == (5, 3) and d_down.reason_decode == "scale_down"
+    assert d_up.decision == (5, 4) and d_up.reason_decode == "scale_up"
+
+    # Decode-only and aggregated pools are never blocked by prefill cold-wave veto.
+    for mode in ("decode", "agg"):
+        other = StubFleet(mode, 0, 4, prefill_scale_down_min_kv_hit_rate=0.5)
+        tick = other.tick(d=DOWN, kv_hit_rate=0.05)
+        assert tick.decision == (None, 3)
+        assert tick.gate["decode"] == (3, None)
+
+
+def test_prefill_cold_wave_veto_resets_down_streak_and_exempts_idle_pool():
+    # 4 + 4 replicas of 8 GPUs with k = 0.5 -> 4 consecutive ticks required.
+    fleet = StubFleet(
+        "disagg",
+        4,
+        4,
+        prefill_scale_down_min_kv_hit_rate=0.4,
+        load_scale_down_hold_share_ticks=0.5,
+    )
+
+    warm = fleet.run(10, p=DOWN, kv_hit_rate=0.8)  # streak = 1, 2
+    assert _reasons(warm, "prefill") == [PENDING, PENDING]
+    assert fleet.st._load_down_streak["prefill"] == 2
+
+    cold = fleet.tick(p=DOWN, kv_hit_rate=0.15)  # cold wave vetoes & resets streak
+    assert cold.decision is None
+    assert cold.gate["prefill"] == (None, LOW_KV_HIT)
+    assert fleet.st._load_down_streak["prefill"] == 0
+
+    # After KV hit rate recovers, the full 4-tick streak must be rebuilt.
+    recovered = fleet.run(20, p=DOWN, kv_hit_rate=0.8)
+    assert _reasons(recovered, "prefill") == [PENDING, PENDING, PENDING, None]
+    assert recovered[-1].decision == (3, 4)
+
+    # An idle prefill pool is exempt so a stale low KV hit rate cannot wedge scale-down.
+    idle_down = fleet.tick(p=DOWN, idle=["prefill"], kv_hit_rate=0.05)
+    assert idle_down.decision == (2, 4)
+    assert idle_down.gate["prefill"] == (2, None)
+
+
+def test_prefill_cold_wave_veto_respects_gpu_budget_and_decode_pairing():
+    # Fixed GPU budget (8 GPUs = 4P + 4D, 1 GPU/replica): cold-wave veto blocks
+    # prefill donation, so decode scale-up must hold rather than stealing a prefill GPU.
+    fixed = StubFleet(
+        "disagg",
+        4,
+        4,
+        gpu=(1, 1),
+        min_gpu_budget=8,
+        max_gpu_budget=8,
+        prefill_scale_down_min_kv_hit_rate=0.4,
+    )
+    held = fixed.tick(p=DOWN, d=UP, kv_hit_rate=0.1)
+    assert held.decision is None
+    assert held.reason == "gpu_budget_guard_hold"
+    assert held.reason_prefill == LOW_KV_HIT
+    assert (fixed.prefill, fixed.decode) == (4, 4)
+
+    # Once KV hit rate recovers, the opposing rebalance (3P, 5D) commits cleanly.
+    rebalanced = fixed.tick(p=DOWN, d=UP, kv_hit_rate=0.6)
+    assert rebalanced.decision == (3, 5)
+    assert (fixed.prefill, fixed.decode) == (3, 5)
+
+    # With budget headroom, decode scales up while prefill stays protected.
+    elastic = StubFleet(
+        "disagg",
+        4,
+        4,
+        gpu=(1, 1),
+        max_gpu_budget=10,
+        prefill_scale_down_min_kv_hit_rate=0.4,
+    )
+    paired = elastic.tick(p=DOWN, d=UP, kv_hit_rate=0.1)
+    assert paired.decision == (4, 5)
+    assert paired.reason_prefill == LOW_KV_HIT
+    assert paired.reason_decode == "scale_up"
+
+
+def test_prefill_cold_wave_veto_holds_managed_allocation_and_pending_startup():
+    fleet = _fleet(LOW_KV_HIT, "disagg", (4, 4), **MANAGED)
+
+    held = fleet.tick(p=DOWN, kv_hit_rate=0.1)
+    assert held.decision == (4, None)
+    assert held.reason == LOW_KV_HIT
+    assert held.reason_prefill == LOW_KV_HIT
+
+    # Pending prefill startup is also protected from cancellation during a cold wave.
+    startup = fleet.tick(p=4, expected=(5, 4), pending=(1, 0), kv_hit_rate=0.1)
+    assert startup.decision is None
+    assert startup.reason == LOW_KV_HIT
+
+
+def test_prefill_cold_wave_veto_fails_open_after_scrape_gap_without_clearing_sla_state():
+    fleet = StubFleet("disagg", 6, 4, prefill_scale_down_min_kv_hit_rate=0.4)
+
+    # Tick 1 observes a cold wave and vetoes prefill scale-down.
+    cold = fleet.tick(p=DOWN, kv_hit_rate=0.1)
+    assert cold.decision is None
+    assert cold.gate["prefill"] == (None, LOW_KV_HIT)
+    assert fleet.st._last_kv_hit_rate == 0.1
+
+    # Tick 2 has a scrape gap (kv_hit_rate=None): veto must fail open instead
+    # of reusing the stale 0.1, while _last_kv_hit_rate stays 0.1 for SLA prediction.
+    gap = fleet.tick(p=DOWN, kv_hit_rate=None)
+    assert gap.decision == (5, 4)
+    assert gap.gate["prefill"] == (5, None)
+    assert fleet.st._last_kv_hit_rate == 0.1
+
+    # Non-finite readings must also fail open.
+    for bad in (float("nan"), float("inf")):
+        assert fleet.tick(p=DOWN, kv_hit_rate=0.1).gate["prefill"] == (None, LOW_KV_HIT)
+        released = fleet.tick(p=DOWN, kv_hit_rate=bad)
+        assert released.changed
+        assert released.gate["prefill"][1] is None
+        if math.isnan(bad):
+            assert fleet.st._last_kv_hit_rate == 0.1
+
+
+@pytest.mark.asyncio
+async def test_builtin_load_propose_cold_wave_veto_fails_open_on_traffic_scrape_gap():
+    def _encoded_fpm(pool: str, count: int) -> dict[str, bytes]:
+        return {
+            f"{pool}-{idx}/0": encode_fpm(
+                ForwardPassMetrics(
+                    worker_id=f"{pool}-{idx}",
+                    wall_time=0.02,
+                    scheduled_requests=ScheduledRequestMetrics(
+                        num_decode_requests=4, sum_decode_kv_tokens=4096
+                    ),
+                )
+            )
+            for idx in range(count)
+        }
+
+    # Load-only mode: each load tick scrapes fresh traffic metadata.
+    load_only = StubFleet(
+        "disagg",
+        4,
+        4,
+        enable_throughput_scaling=False,
+        prefill_scale_down_min_kv_hit_rate=0.4,
+    )
+    load_only._wish = {"prefill": 3, "decode": None}
+    plugin = BuiltinLoadPropose(load_only.st._config, load_only.st)
+
+    async def _step(
+        fleet: StubFleet,
+        propose: BuiltinLoadPropose,
+        t: float,
+        traffic: Optional[TrafficMetrics],
+        predictions: Optional[PredictionData] = None,
+    ):
+        fleet.st.begin_tick()
+        fleet.st.observe_clock(t)
+        fleet.st.observe_worker_counts(
+            WorkerCounts(
+                ready_num_prefill=fleet.prefill,
+                ready_num_decode=fleet.decode,
+                expected_num_prefill=fleet.prefill,
+                expected_num_decode=fleet.decode,
+            )
+        )
+        req = ProposeStageRequest(
+            context=PipelineContext(
+                observations=ObservationData(
+                    traffic=traffic,
+                    fpm=FpmData(
+                        prefill_engines=_encoded_fpm("prefill", fleet.prefill),
+                        decode_engines=_encoded_fpm("decode", fleet.decode),
+                    ),
+                ),
+                predictions=predictions,
+            )
+        )
+        return await propose.Propose(req)
+
+    # Tick 1: low KV hit rate vetoes prefill scale-down.
+    resp1 = await _step(
+        load_only,
+        plugin,
+        5.0,
+        TrafficMetrics(duration_s=5.0, num_req=0.0, isl=0.0, osl=0.0, kv_hit_rate=0.1),
+    )
+    assert resp1.accept is not None
+    assert load_only.st.diagnostics().load_decision_reason_prefill == LOW_KV_HIT
+    assert load_only.st._last_kv_hit_rate == 0.1
+
+    # Tick 2: scrape gap returns kv_hit_rate=None -> veto fails open while
+    # _last_kv_hit_rate stays 0.1 for SLA prediction.
+    resp2 = await _step(
+        load_only,
+        plugin,
+        10.0,
+        TrafficMetrics(duration_s=5.0, num_req=0.0, isl=0.0, osl=0.0, kv_hit_rate=None),
+    )
+    assert resp2.override is not None
+    assert {t.sub_component_type: t.replicas for t in resp2.override.targets} == {
+        "prefill": 3,
+        "decode": 4,
+    }
+    assert load_only.st._last_kv_hit_rate == 0.1
+
+    # Mixed mode: traffic arrives on throughput ticks; stale predictions must
+    # not keep the veto active when the next throughput scrape returns None.
+    mixed = StubFleet(
+        "disagg",
+        4,
+        4,
+        enable_throughput_scaling=True,
+        throughput_adjustment_interval_seconds=60.0,
+        prefill_scale_down_min_kv_hit_rate=0.4,
+    )
+    mixed._wish = {"prefill": 3, "decode": None}
+    mixed.st._compute_prefill_replicas = lambda *args, **kwargs: 1
+    mixed.st._compute_decode_replicas = lambda *args, **kwargs: 1
+    mixed_plugin = BuiltinLoadPropose(mixed.st._config, mixed.st)
+
+    # t=60: throughput tick sees kv_hit_rate=0.1 -> vetoes.
+    m1 = await _step(
+        mixed,
+        mixed_plugin,
+        60.0,
+        TrafficMetrics(
+            duration_s=60.0, num_req=10.0, isl=512.0, osl=128.0, kv_hit_rate=0.1
+        ),
+        PredictionData(
+            predicted_num_req=10.0,
+            predicted_isl=512.0,
+            predicted_osl=128.0,
+            predicted_kv_hit_rate=0.1,
+            source="builtin_load_predict",
+        ),
+    )
+    assert m1.accept is not None
+    assert mixed.st.diagnostics().load_decision_reason_prefill == LOW_KV_HIT
+
+    # t=65: intermediate load tick (no traffic pull) retains the 60s window reading.
+    m2 = await _step(mixed, mixed_plugin, 65.0, traffic=None)
+    assert m2.accept is not None
+    assert mixed.st.diagnostics().load_decision_reason_prefill == LOW_KV_HIT
+
+    # t=120: next throughput tick hits a scrape gap (traffic.kv_hit_rate=None)
+    # while BuiltinLoadPredict still forwards stale predicted_kv_hit_rate=0.1 ->
+    # veto fails open and scale-down proceeds while _last_kv_hit_rate stays 0.1.
+    m3 = await _step(
+        mixed,
+        mixed_plugin,
+        120.0,
+        TrafficMetrics(
+            duration_s=60.0, num_req=10.0, isl=512.0, osl=128.0, kv_hit_rate=None
+        ),
+        PredictionData(
+            predicted_num_req=10.0,
+            predicted_isl=512.0,
+            predicted_osl=128.0,
+            predicted_kv_hit_rate=0.1,
+            source="builtin_load_predict",
+        ),
+    )
+    assert m3.override is not None
+    assert {t.sub_component_type: t.replicas for t in m3.override.targets} == {
+        "prefill": 3,
+        "decode": 4,
+    }
+    assert mixed.st._last_kv_hit_rate == 0.1
+
+
+# ---------------------------------------------------------------------------
+# Bidirectional reversal hysteresis cooldown
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("first_wish", "second_wish", "mode", "size", "pool"),
+    [
+        pytest.param(UP, DOWN, "disagg", (4, 4), "prefill", id="disagg-p-up-then-down"),
+        pytest.param(DOWN, UP, "disagg", (4, 4), "prefill", id="disagg-p-down-then-up"),
+        pytest.param(UP, DOWN, "disagg", (4, 4), "decode", id="disagg-d-up-then-down"),
+        pytest.param(DOWN, UP, "disagg", (4, 4), "decode", id="disagg-d-down-then-up"),
+        pytest.param(UP, DOWN, "agg", (0, 4), "decode", id="agg-up-then-down"),
+    ],
+)
+def test_reversal_cooldown_holds_opposite_direction_until_window_expires(
+    first_wish, second_wish, mode, size, pool
+):
+    fleet = StubFleet(mode, *size, load_scale_reversal_cooldown_seconds=30.0)
+    key = WISH[pool]
+
+    first = fleet.tick(**{key: first_wish})  # t = 5: reversal held until 35
+    assert first.changed
+
+    held = fleet.run(25, **{key: second_wish})  # t = 10 .. 30
+    released = fleet.tick(**{key: second_wish})  # t = 35
+
+    assert [t.decision for t in held] == [None] * 5
+    assert _reasons(held, pool) == [REVERSAL] * 5
+    assert released.t == 35.0 and released.changed
+    assert released.gate_reason(pool) is None
+
+
+def test_reversal_cooldown_allows_same_direction_ramp_immediately():
+    fleet = StubFleet("disagg", 4, 4, load_scale_reversal_cooldown_seconds=60.0)
+
+    # Emergency same-direction ramp-up proceeds every tick without delay.
+    ups = [fleet.tick(p=UP) for _ in range(3)]  # t = 5, 10, 15 -> 5, 6, 7
+    assert [t.decision for t in ups] == [(5, 4), (6, 4), (7, 4)]
+    assert fleet.st._load_last_direction["prefill"] == 1
+    assert fleet.st._load_last_direction_s["prefill"] == 15.0
+
+    # Immediate reversal to scale-down is held until t = 15 + 60 = 75.
+    held = fleet.run(55, p=DOWN)  # t = 20 .. 70
+    assert all(
+        t.decision is None and t.gate_reason("prefill") == REVERSAL for t in held
+    )
+
+    # Once released at t = 75, consecutive same-direction scale-downs run immediately.
+    downs = [fleet.tick(p=DOWN) for _ in range(2)]  # t = 75, 80 -> 6, 5
+    assert [t.t for t in downs] == [75.0, 80.0]
+    assert [t.decision for t in downs] == [(6, 4), (5, 4)]
+    assert fleet.st._load_last_direction["prefill"] == -1
+    assert fleet.st._load_last_direction_s["prefill"] == 80.0
+
+
+def test_reversal_cooldown_prevents_fixed_budget_pd_ping_pong():
+    fleet = StubFleet(
+        "disagg",
+        4,
+        4,
+        gpu=(1, 1),
+        min_gpu_budget=8,
+        max_gpu_budget=8,
+        load_scale_reversal_cooldown_seconds=30.0,
+    )
+
+    # First rebalance: (4P, 4D) -> (5P, 3D) at t = 5.
+    shift = fleet.tick(p=UP, d=DOWN)
+    assert shift.decision == (5, 3)
+
+    # Alternating opposite-direction noise at t = 10..20 is held on both pools.
+    ping_pong = fleet.run(15, p=DOWN, d=UP)
+    assert [t.decision for t in ping_pong] == [None] * 3
+    assert all(
+        t.gate == {"prefill": (None, REVERSAL), "decode": (None, REVERSAL)}
+        for t in ping_pong
+    )
+
+    # Sustained same-direction shift (5P, 3D) -> (6P, 2D) at t = 25 proceeds immediately.
+    continue_shift = fleet.tick(p=UP, d=DOWN)
+    assert continue_shift.decision == (6, 2)
+
+
+def test_reversal_cooldown_is_independent_per_pool_and_resets_cleanly():
+    fleet = StubFleet("disagg", 4, 4, load_scale_reversal_cooldown_seconds=30.0)
+
+    assert fleet.tick(p=UP).decision == (5, 4)  # t = 5: prefill = +1
+    # Decode has no committed direction yet; it can move either way immediately.
+    d_down = fleet.tick(p=DOWN, d=DOWN)  # t = 10: prefill held, decode -> 3
+    assert d_down.decision == (5, 3)
+    assert d_down.gate == {"prefill": (None, REVERSAL), "decode": (3, None)}
+    assert (d_down.reason_prefill, d_down.reason_decode) == (REVERSAL, "scale_down")
+
+    fleet.st.reset_load_gates()
+    assert fleet.st._load_last_direction == {"prefill": 0, "decode": 0}
+    assert set(fleet.st._load_last_direction_s.values()) == {-math.inf}
+    assert fleet.tick(p=DOWN, d=UP).decision == (4, 4)
+
+
+@pytest.mark.parametrize("managed", [False, True])
+def test_reversal_cooldown_restores_state_on_dropped_load_change(managed):
+    fleet = StubFleet(
+        "disagg",
+        4,
+        4,
+        load_scale_reversal_cooldown_seconds=30.0,
+        **(MANAGED if managed else {}),
+    )
+    # Decode commits UP at t = 5.
+    assert fleet.tick(d=UP).decision == (4, 5)
+    # Prefill emits UP at t = 10, but the host drops it (apply=False).
+    dropped = fleet.tick(p=UP, apply=False)
+    assert dropped.decision == (5, 5)
+    assert fleet.st._load_last_direction == {"prefill": 1, "decode": 1}
+
+    # On the next tick (t = 15), prefill's dropped change rolls back so prefill
+    # can scale DOWN immediately while decode still holds its t = 5 UP direction.
+    next_tick = fleet.tick(p=DOWN, d=DOWN)
+    assert next_tick.gate == {"prefill": (3, None), "decode": (None, REVERSAL)}
+    assert next_tick.decision == (3, 5)
+    assert fleet.st._load_last_direction == {"prefill": -1, "decode": 1}
+    assert fleet.st._load_last_direction_s == {"prefill": 15.0, "decode": 5.0}
+
+
+def test_reversal_cooldown_exempts_throughput_floor_and_composes_with_cooldown():
+    # Throughput floor raise is never blocked by reversal cooldown.
+    fleet = StubFleet(
+        "disagg",
+        4,
+        4,
+        enable_throughput_scaling=True,
+        load_scale_reversal_cooldown_seconds=60.0,
+    )
+    assert fleet.tick(p=DOWN).decision == (3, 4)  # t = 5: prefill = -1
+
+    # Ordinary load scale-up is held by reversal cooldown.
+    held = fleet.tick(p=UP)
+    assert held.decision is None and held.gate_reason("prefill") == REVERSAL
+
+    # Raising the throughput lower bound lifts prefill immediately despite reversal window.
+    fleet.st._throughput_lower_bound_p = 5
+    lifted = fleet.tick(p=UP)
+    assert lifted.decision == (5, 4)
+    assert lifted.reason_prefill == "scale_up"
+
+    # Composition: shorter general cooldown (15s) holds all directions first;
+    # longer reversal cooldown (40s) holds only opposite direction afterwards.
+    combo = StubFleet(
+        "disagg",
+        4,
+        4,
+        load_scale_cooldown_seconds=15.0,
+        load_scale_reversal_cooldown_seconds=40.0,
+    )
+    assert combo.tick(p=UP).decision == (5, 4)  # t = 5
+    t10 = combo.tick(p=DOWN)  # t = 10: inside both -> general cooldown wins
+    assert t10.decision is None and t10.gate_reason("prefill") == COOLDOWN
+    t15 = combo.tick(p=UP)  # t = 15: inside general cooldown -> held
+    assert t15.decision is None and t15.gate_reason("prefill") == COOLDOWN
+    t20 = combo.tick(p=DOWN)  # t = 20: past general cooldown, inside reversal -> held
+    assert t20.decision is None and t20.gate_reason("prefill") == REVERSAL
+    t25 = combo.tick(p=UP)  # t = 25: same direction past general cooldown -> allowed
+    assert t25.decision == (6, 4)
+
+
+def test_reversal_cooldown_holds_pending_startup_cancellation():
+    fleet = _armed(REVERSAL, "disagg", (4, 4), "prefill", managed=True)
+    # Pool just scaled up to 5 at t = 5; cancelling a 6th pending startup at
+    # t = 10 is an opposite-direction reversal and must be held.
+    held = fleet.tick(p=5, expected=(6, 4), pending=(1, 0))
+    assert held.decision is None
+    assert held.gate["prefill"] == (None, REVERSAL)
+    assert held.reason == REVERSAL
+
+
+def test_dropped_startup_reduction_restores_reversal_direction_and_allows_scale_up():
+    # Scenario 1: startup reduction is deferred by the adapter and dropped when
+    # the pending replica becomes ready first; a subsequent scale-up must not
+    # be held by a false -1 reversal direction.
+    fleet = StubFleet("disagg", 4, 4, load_scale_reversal_cooldown_seconds=30.0)
+    assert fleet.tick(p=UP).decision == (5, 4)  # t = 5: prefill = +1
+    fleet.run(35)  # t = 10..40: reversal window expires cleanly
+
+    # At t = 45, 6th prefill replica is starting and load recommends 5 (cancel
+    # startup), but the host defers/drops it (apply=False).
+    dropped = fleet.tick(p=5, expected=(6, 4), pending=(1, 0), apply=False)
+    assert dropped.decision == (5, None)
+    assert fleet.st._load_last_direction["prefill"] == -1
+
+    # Before the next tick (t = 50), the 6th replica becomes ready so total
+    # allocation stays 6 (reduction was never applied). Scale-up must proceed.
+    fleet.prefill = 6
+    scale_up = fleet.tick(p=UP)
+    assert scale_up.decision == (7, 4)
+    assert scale_up.gate["prefill"] == (7, None)
+    assert fleet.st._load_last_direction["prefill"] == 1
+    assert fleet.st._load_last_direction_s["prefill"] == 50.0
+
+    # Scenario 2: adapter defers a startup reduction for one tick, then
+    # confirms and applies it on the second tick; afterwards, reversal holds.
+    confirmed = StubFleet("disagg", 5, 4, load_scale_reversal_cooldown_seconds=30.0)
+    deferred = confirmed.tick(p=5, expected=(6, 4), pending=(1, 0), apply=False)  # t=5
+    assert deferred.decision == (5, None)
+    applied = confirmed.tick(p=5, expected=(6, 4), pending=(1, 0), apply=True)  # t=10
+    assert applied.decision == (5, None)
+    # Next tick (t=15): pending startup is gone (5 ready, 0 pending < 6 before),
+    # so direction -1 from t=10 is kept and an immediate scale-up is held.
+    held = confirmed.tick(p=UP)
+    assert held.decision is None
+    assert held.gate["prefill"] == (None, REVERSAL)
+    assert confirmed.st._load_last_direction["prefill"] == -1
+    assert confirmed.st._load_last_direction_s["prefill"] == 10.0
+
+    # Scenario 3: adapter defers a startup reduction on tick 1, load stops
+    # asking for a reduction on tick 2, and the pending replica becomes ready
+    # on tick 3 -> no false reversal cooldown delays a later scale-up.
+    aborted = StubFleet("disagg", 5, 4, load_scale_reversal_cooldown_seconds=30.0)
+    assert aborted.tick(p=5, expected=(6, 4), pending=(1, 0), apply=False).decision == (
+        5,
+        None,
+    )
+    assert aborted.tick(p=None, expected=(6, 4), pending=(1, 0)).decision is None
+    aborted.prefill = 6
+    assert aborted.tick(p=UP).decision == (7, 4)
+
+
+def test_non_sla_load_only_registers_kv_hit_rate_traffic_when_cold_wave_veto_enabled():
+    base_cfg = PlannerConfig(
+        mode="disagg",
+        optimization_target="throughput",
+        enable_load_scaling=True,
+        enable_throughput_scaling=False,
+    )
+    veto_cfg = PlannerConfig(
+        mode="disagg",
+        optimization_target="throughput",
+        enable_load_scaling=True,
+        enable_throughput_scaling=False,
+        prefill_scale_down_min_kv_hit_rate=0.4,
+    )
+    base_regs = OrchestratorEngineAdapter(
+        base_cfg, WorkerCapabilities()
+    )._builtin_registrations()
+    veto_regs = OrchestratorEngineAdapter(
+        veto_cfg, WorkerCapabilities()
+    )._builtin_registrations()
+
+    assert "observations.traffic" not in base_regs["load_propose"]["needs"]
+    assert "observations.traffic" in veto_regs["load_propose"]["needs"]
+    assert veto_regs["load_propose"]["observation_window_seconds"] == float(
+        veto_cfg.load_adjustment_interval_seconds
+    )
+
+
+def test_disagg_pd_simulation_eliminates_ping_pong_and_cold_wave_prefill_drops():
+    """End-to-end multi-tick simulation comparing baseline, symmetric cooldown,
+    and bidirectional reversal hysteresis + cold-wave prefill veto."""
+
+    def run_scenario(**config: Any) -> dict[str, int]:
+        fleet = StubFleet(
+            "disagg",
+            8,
+            8,
+            gpu=(1, 1),
+            min_gpu_budget=16,
+            max_gpu_budget=16,
+            **config,
+        )
+        prev_p = fleet.prefill
+        last_dir = 0
+        noise_oscillations = 0
+        surge_steps = 0
+        cold_wave_prefill_drops = 0
+        recovery_steps = 0
+
+        # Phase 1 (10 ticks, t=5..50s): closed-loop alternating P<->D noise
+        # around equilibrium (8P <-> 9P) under warm cache (kv_hit_rate=0.75).
+        # Phase 2 (2 ticks, t=55..60s): genuine sustained prefill demand surge
+        # (same direction as the initial +1P shift) while the 60s window from
+        # t=5 is still active.
+        # Phase 3 (12 ticks, t=65..120s): quiet hold until the 60s window from
+        # t=60 expires cleanly at t=120s.
+        # Phase 4 (6 ticks, t=125..150s): cold-prompt wave (kv_hit_rate=0.15)
+        # where prefill intermittently looks lightly queued while decode asks
+        # for GPUs.
+        # Phase 5 (2 ticks, t=155..160s): cache warms back to 0.75 and normal
+        # P->D rebalancing resumes.
+        for idx in range(10):
+            if idx % 2 == 0:
+                p_wish, d_wish = (UP, DOWN) if fleet.prefill <= 8 else (None, None)
+            else:
+                p_wish, d_wish = (DOWN, UP) if fleet.prefill >= 9 else (None, None)
+            fleet.tick(p=p_wish, d=d_wish, kv_hit_rate=0.75)
+            delta_p = fleet.prefill - prev_p
+            if delta_p != 0:
+                direction = 1 if delta_p > 0 else -1
+                if last_dir != 0 and direction == -last_dir:
+                    noise_oscillations += 1
+                last_dir = direction
+            prev_p = fleet.prefill
+
+        for _ in range(2):
+            fleet.tick(p=UP, d=DOWN, kv_hit_rate=0.75)
+            delta_p = fleet.prefill - prev_p
+            if delta_p > 0:
+                surge_steps += 1
+                last_dir = 1
+            prev_p = fleet.prefill
+
+        for _ in range(12):
+            fleet.tick(kv_hit_rate=0.75)
+            prev_p = fleet.prefill
+
+        for _ in range(6):
+            fleet.tick(p=DOWN, d=UP, kv_hit_rate=0.15)
+            delta_p = fleet.prefill - prev_p
+            if delta_p < 0:
+                cold_wave_prefill_drops += 1
+            prev_p = fleet.prefill
+
+        for _ in range(2):
+            fleet.tick(p=DOWN, d=UP, kv_hit_rate=0.75)
+            delta_p = fleet.prefill - prev_p
+            if delta_p < 0:
+                recovery_steps += 1
+            prev_p = fleet.prefill
+
+        return {
+            "noise_oscillations": noise_oscillations,
+            "surge_steps": surge_steps,
+            "cold_wave_prefill_drops": cold_wave_prefill_drops,
+            "recovery_steps": recovery_steps,
+        }
+
+    baseline = run_scenario()
+    symmetric = run_scenario(load_scale_cooldown_seconds=60.0)
+    guarded = run_scenario(
+        load_scale_reversal_cooldown_seconds=60.0,
+        prefill_scale_down_min_kv_hit_rate=0.4,
+    )
+
+    # Baseline suffers ping-pong oscillation and strips prefill during cold wave.
+    assert baseline["noise_oscillations"] == 9
+    assert baseline["surge_steps"] == 2
+    assert baseline["cold_wave_prefill_drops"] == 6
+
+    # Symmetric cooldown stops noise but stalls the same-direction surge and
+    # still permits cold-wave prefill scale-downs once cooldown expires.
+    assert symmetric["noise_oscillations"] == 0
+    assert symmetric["surge_steps"] == 0
+    assert symmetric["cold_wave_prefill_drops"] >= 1
+
+    # Reversal hysteresis + cold-wave veto eliminates both failure modes while
+    # preserving immediate same-direction ramp-ups and post-wave recovery.
+    assert guarded["noise_oscillations"] == 0
+    assert guarded["surge_steps"] == 2
+    assert guarded["cold_wave_prefill_drops"] == 0
+    assert guarded["recovery_steps"] == 2

@@ -150,16 +150,16 @@ To replay a recorded trace through the same configuration offline, see [Simulate
 
 ## When to tune the scaling knobs
 
-Eight optional fields adjust load-based scaling and throughput-based scaling once the setup above is running. Every default is the off setting: a configuration that sets none of them scales exactly as a Planner without these fields. The defaults are conservative on purpose, so leave a field alone until you see its symptom.
+Ten optional fields adjust load-based scaling and throughput-based scaling once the setup above is running. Every default is the off setting: a configuration that sets none of them scales exactly as a Planner without these fields. The defaults are conservative on purpose, so leave a field alone until you see its symptom.
 
 To tune one:
 
 1. Find the symptom in the table below and confirm it with the signal under the field's **How to see it**.
 2. Set that one field to its starting value. The starting values are mild; move further only when the symptom remains.
-3. Check the change in advisory mode or replay, as in [Validate before you scale for real](#validate-before-you-scale-for-real). To replay these fields, pass them in the `PlannerConfig` of the `dynamo.replay` Python API ([Run from Python](../../developer-guide/knowledge-base/modular-components/planner/aisimulate-planner-replay.mdx#run-from-python)); the `planner` section of an AISimulate config does not accept them. Advisory mode, live or in a replay with `advisory: true`, never shows the cooldown, because a change that is not executed gives its cooldown back; the hold and the spacing start over after each recommended scale-down, so the recommendation repeats once per hold or spacing period. Check these three fields in a replay that applies its decisions.
+3. Check the change in advisory mode or replay, as in [Validate before you scale for real](#validate-before-you-scale-for-real). To replay these fields, pass them in the `PlannerConfig` of the `dynamo.replay` Python API ([Run from Python](../../developer-guide/knowledge-base/modular-components/planner/aisimulate-planner-replay.mdx#run-from-python)); the `planner` section of an AISimulate config does not accept them. Advisory mode, live or in a replay with `advisory: true`, never shows the cooldown or reversal cooldown, because a change that is not executed gives its cooldown and direction state back; the hold and the spacing start over after each recommended scale-down, so the recommendation repeats once per hold or spacing period. Check these four fields in a replay that applies its decisions.
 4. Change one field at a time.
 
-The Planner reads all eight fields at startup. The runtime configuration API rejects them and retune does not search them, so a new value takes effect when the Planner restarts with the new config.
+The Planner reads all ten fields at startup. The runtime configuration API rejects them and retune does not search them, so a new value takes effect when the Planner restarts with the new config.
 
 ### Where to look
 
@@ -169,28 +169,30 @@ To find a symptom, watch three sources:
 - **Replica counts.** `dynamo_planner_num_prefill_replicas` and `dynamo_planner_num_decode_replicas`. Aggregated workers are counted as decode replicas.
 - **Latency against target.** `dynamo_planner_estimated_ttft_ms` and `dynamo_planner_estimated_itl_ms` (what load-based scaling decides on), `dynamo_planner_observed_ttft_ms` and `dynamo_planner_observed_itl_ms` (measured, refreshed on throughput ticks), and `dynamo_planner_sla_target_ttft_ms` and `dynamo_planner_sla_target_itl_ms`.
 
-The fields add five reasons to `dynamo_planner_load_scaling_decision` (`scale_cooldown`, `scale_down_pending_consecutive`, `scale_down_refused_inflight_growing`, `scale_down_spacing`, and `throughput_scale_down`) and one to `dynamo_planner_throughput_scaling_decision` (`capacity_misses_sla`). A Planner that sets none of the fields never reports them. Use the other reasons (`scale_up`, `scale_down`, `scale_down_capped_by_throughput`, `gpu_budget_guard_hold`, `set_lower_bound`) to find the symptom, and these six to confirm that a field is acting.
+The fields add seven reasons to `dynamo_planner_load_scaling_decision` (`scale_cooldown`, `scale_reversal_cooldown`, `scale_down_pending_consecutive`, `scale_down_refused_inflight_growing`, `scale_down_refused_low_kv_hit_rate`, `scale_down_spacing`, and `throughput_scale_down`) and one to `dynamo_planner_throughput_scaling_decision` (`capacity_misses_sla`). A Planner that sets none of the fields never reports them. Use the other reasons (`scale_up`, `scale_down`, `scale_down_capped_by_throughput`, `gpu_budget_guard_hold`, `set_lower_bound`) to find the symptom, and these eight to confirm that a field is acting.
 
 | Symptom | Field | Start with | Needs in a live deployment |
 |---|---|---|---|
 | Replica count moves up and down every minute or two | `load_scale_cooldown_seconds` | `60` | Load-based scaling |
+| Replica count oscillates back and forth, but sustained bursts still need immediate scale-ups | `load_scale_reversal_cooldown_seconds` | `60` | Load-based scaling |
 | A large fleet drops a replica on one low latency estimate | `load_scale_down_hold_share_ticks` | `0.25` | Load-based scaling |
 | A pool loses several replicas faster than requests finish | `load_scale_down_spacing_request_factor` | `0.5` | Throughput scaling on, a request duration from the metrics source |
 | Replicas are removed while traffic ramps up | `load_scale_down_min_completion_ratio` | `0.5` | Throughput scaling on |
+| Prefill scales down during a cold-prompt cache-miss wave and TTFT spikes | `prefill_scale_down_min_kv_hit_rate` | `0.3` | Load-based scaling, `mode: disagg` or `prefill`, router KV hit-rate metric |
 | An aggregated fleet sits at the GPU ceiling with measured ITL well under target | `load_agg_itl_estimate` | `expected` | Load-based scaling, `mode: agg` |
 | Latency is over target at the replica count that throughput scaling sizes | `throughput_target_utilization` | `0.85` | Throughput scaling |
 | Throughput scaling sizes from a capacity that misses the SLA | `throughput_require_eligible_capacity` | `true` | Throughput scaling |
 | The throughput floor holds replicas that load-based scaling would release | `throughput_mode` | `feedforward` | Both loops, a reliable idle signal from the engines |
 
-The cooldown and the hold act under every `optimization_target`. In a live Planner the other fields take effect only under `optimization_target: sla`: the veto and the spacing need throughput ticks, `load_agg_itl_estimate` changes the SLA-mode latency check, and the `throughput_*` fields need throughput-based scaling.
+The cooldown, the reversal cooldown, the prefill KV hit-rate veto, and the hold act under every `optimization_target`. In a live Planner the other fields take effect only under `optimization_target: sla`: the in-flight veto and the spacing need throughput ticks, `load_agg_itl_estimate` changes the SLA-mode latency check, and the `throughput_*` fields need throughput-based scaling.
 
 ### Load-based scaling changes direction too often
 
-Three fields slow load-based scaling down. The cooldown acts on every change; the hold and the spacing act on scale-downs only. Each pool has its own cooldown: in a disaggregated deployment a change of the prefill pool does not hold the decode pool. Giving up a replica that is still starting counts as a scale-down for all three. Under `optimization_target: sla`, the hold and the spacing exempt a pool whose engines are all idle; the cooldown does not.
+Four fields slow load-based scaling down. The cooldown acts on every change and the reversal cooldown acts on opposite-direction changes; the hold and the spacing act on scale-downs only. Each pool has its own cooldown and direction state: in a disaggregated deployment a change of the prefill pool does not hold the decode pool. Giving up a replica that is still starting counts as a scale-down for all four. Under `optimization_target: sla`, the hold and the spacing exempt a pool whose engines are all idle; the cooldown and the reversal cooldown do not.
 
 A tick that one of these fields holds reports that field's reason and changes nothing. When the Global Planner runs managed allocation, the Planner publishes such a tick as a hold at the current replica count, the same as `no_change`, unless a replica of the deployment is still starting.
 
-Under managed allocation a scale-down that the Global Planner has not granted yet stays published. When none of it is granted by the next load tick, the hold, the spacing and the cooldown go back to where they were before it, and the Planner publishes the scale-down again on every tick that still asks for it. The three fields start over once the Global Planner grants the scale-down, in full or for one pool.
+Under managed allocation a scale-down that the Global Planner has not granted yet stays published. When none of it is granted by the next load tick, the hold, the spacing, the cooldown, and the reversal direction state go back to where they were before it, and the Planner publishes the scale-down again on every tick that still asks for it. The four fields start over once the Global Planner grants the scale-down, in full or for one pool.
 
 **`load_scale_cooldown_seconds`**
 
@@ -199,6 +201,15 @@ Under managed allocation a scale-down that the Global Planner has not granted ye
 - **Start with:** `60`.
 - **Cost:** the cooldown also delays scale-ups. A burst that arrives inside it waits until it ends, so latency can stay over target for up to that long. A raise to an endpoint floor or to the throughput floor is not held. One case differs: an aggregated deployment under an `optimization_target` other than `sla` applies its endpoint floor and GPU budget only together with a load decision, so a held tick delays them as well, unless the Global Planner runs managed allocation.
 - **Do not use it when:** traffic steps up faster than the cooldown and no spare capacity (an endpoint floor or a throughput floor) absorbs the step. If only the scale-downs come too early, use the hold or the spacing instead.
+- **Needs:** load-based scaling only. Works in a Planner without throughput scaling.
+
+**`load_scale_reversal_cooldown_seconds`**
+
+- **Symptom:** load-based scaling alternates between `scale_up` and `scale_down` (for example, prefill and decode trading GPUs back and forth in a disaggregated deployment), while genuine bursts still need consecutive scale-ups without delay.
+- **How to see it:** `dynamo_planner_load_scaling_decision` flips between `scale_up` and `scale_down` on the same pool within a minute or two. Once the field is set, held opposite-direction ticks report `scale_reversal_cooldown` while same-direction changes proceed immediately.
+- **Start with:** `60`.
+- **Cost:** after a scale-down, a genuine traffic reversal that arrives inside the window waits until the window expires before scaling back up (raises to an endpoint floor or throughput lower bound are not held, and count as a scale-up that starts the window for a following scale-down).
+- **Do not use it when:** traffic routinely drops to idle and immediately spikes again faster than the reversal window and you have no spare capacity floor to absorb the first burst.
 - **Needs:** load-based scaling only. Works in a Planner without throughput scaling.
 
 **`load_scale_down_hold_share_ticks`**
@@ -249,6 +260,17 @@ That has these consequences:
 - **The veto needs the started-requests counter.** When the started-requests series of the selected source has no data (`dynamo_frontend_requests_started_total` for the model, or `dynamo_component_router_requests_started_total`), the Planner counts completions as arrivals, and the veto never applies.
 
 Offline replay supplies the flow on every tick, so a replay shows the gates acting at the load cadence. A live Planner with a long throughput interval reacts more coarsely than the replay of the same configuration. Replay also supplies the flow under an `optimization_target` other than `sla`, where a live Planner has none: the veto and the spacing act in such a replay and not in the deployment.
+
+### Prefill scales down during a cold-prompt wave
+
+**`prefill_scale_down_min_kv_hit_rate`**
+
+- **Symptom:** in a disaggregated or prefill-only deployment, load-based scaling removes a prefill replica during a cold-prompt wave (cache-miss burst) and TTFT spikes shortly afterward.
+- **How to see it:** prefill `scale_down` decisions coincide with a low observed router KV cache hit rate, followed by rising `dynamo_planner_estimated_ttft_ms` and a prefill `scale_up`. Once the field is set, blocked ticks report `scale_down_refused_low_kv_hit_rate`.
+- **Start with:** `0.3`, which vetoes prefill scale-downs while the current observation's KV cache hit rate is strictly below 30%.
+- **Cost:** prefill capacity stays provisioned until the KV cache hit rate recovers (or, under `optimization_target: sla`, until every prefill engine is idle). In a disaggregated deployment at its GPU budget ceiling, holding prefill also delays decode from taking a prefill GPU.
+- **Do not use it when:** your workload has naturally near-zero prefix sharing at all times, because the veto would then block non-idle prefill scale-downs continuously. The gate has no effect outside `mode: disagg` or `mode: prefill`, and an unknown KV hit rate fails open under every `optimization_target`.
+- **Needs:** load-based scaling, `mode: disagg` or `prefill`, and the router KV cache hit-rate metric (in load-only mode the Planner queries KV hit rate on each load tick; in mixed mode it reads it from the throughput traffic pull).
 
 ### An aggregated fleet sits at the GPU ceiling
 
