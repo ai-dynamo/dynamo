@@ -272,7 +272,7 @@ func (r *graphReconciler) reconcileDeployment(ctx context.Context, deployment *v
 	intent := requestsByGroup(deployment, dgd, pcsgs, requests, workloads)
 	if pcs != nil {
 		appliedRequests := appliedPipelineRequests(pcs, pcsgs, requests)
-		byComponent, external = r.reconcileReadiness(ctx, deployment, dgd, pcs, pcsgs, pclqs, appliedRequests, intent, pendingPlacement, applied)
+		byComponent, external = r.reconcileReadiness(ctx, deployment, dgd, pcs, pcsgs, pclqs, appliedRequests, intent, pendingPlacement, progress.invalidGroups, applied)
 	}
 	if capacityErr != nil {
 		return ctrl.Result{}, errors.Join(capacityErr, err)
@@ -338,14 +338,14 @@ func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1al
 
 	owner := client.ObjectKeyFromObject(dgd)
 	// A manifest read can block. Stop obsolete builds now, but keep pins until discovery ends.
-	hadPins := false
+	oldPins := make(map[string]bool)
 	progress.checkpointSources = make(map[string][]string)
 	r.downloads.releaseExcept(owner, func(key string, ref downloadOwner) bool {
 		if ref.dgd.UID != dgd.UID {
 			return false
 		}
 		if len(ref.checkpointSources) > 0 {
-			hadPins = true
+			oldPins[key] = true
 			for _, source := range ref.checkpointSources {
 				if _, selected := progress.selected[source]; selected {
 					progress.checkpointSources[key] = append(progress.checkpointSources[key], source)
@@ -374,22 +374,27 @@ func (r *graphReconciler) prepareWorkloads(ctx context.Context, deployment *v1al
 		if err == nil {
 			setReadyCondition(deployment, v1beta1.DGDStatePending, modelDownloadPendingMessage)
 		}
-		if !hadPins {
+		if len(oldPins) == 0 {
 			return nil, progress, err
 		}
 		// A ready successor can share an old checkpoint while another build is cold.
+		groups := lpx.ComponentGroups(dgd)
 		dgd = dgd.DeepCopy()
 		dgd.Spec.Components = slices.DeleteFunc(dgd.Spec.Components, func(c v1beta1.DynamoComponentDeploymentSharedSpec) bool {
 			key := byComponent[c.ComponentName]
-			return key == "" || slices.Contains(pendingBuilds, key)
+			return len(groups[c.ComponentName]) != 1 || key == "" || slices.Contains(pendingBuilds, key)
 		})
 	}
-	workloads, pins, failures := lpx.ResolveWorkloadGroups(ctx, r.Client, dgd, dynamo.PCSNameForLPX(deployment), r.workloadRegistry(deployment))
+	workloads, evidence, failures := lpx.ResolveWorkloadGroups(ctx, r.Client, dgd, dynamo.PCSNameForLPX(deployment), r.workloadRegistry(deployment))
+	progress.invalidGroups = evidence.InvalidGroups
+	if initialWait {
+		maps.DeleteFunc(evidence.Checkpoints, func(_ string, pin *lpx.Checkpoint) bool { return !oldPins[pin.Key()] })
+	}
 	progress.incomplete = initialWait || err != nil || len(failures) > 0
 	if !progress.incomplete {
 		clear(progress.checkpointSources)
 	}
-	checkpoints := workloadCheckpoints(byComponent, pins, progress.checkpointSources)
+	checkpoints := workloadCheckpoints(byComponent, evidence.Checkpoints, progress.checkpointSources)
 	confirmed, pending, oldest := checkDownloads(r.downloads, dgd, &progress, checkpoints, (*lpx.Checkpoint).Key, r.modelRegistry.EnsureCheckpointDownloaded)
 	if initialWait {
 		return nil, progress, err
@@ -878,7 +883,7 @@ func (r *graphReconciler) reconcileReadiness(
 	pclqs map[string]*grovev1alpha1.PodClique,
 	appliedRequests map[string]*lpxv1alpha1.LPUPipelineRequest,
 	intent map[string]workloadRequests,
-	pendingPlacement map[string]bool,
+	pendingPlacement, invalidGroups map[string]bool,
 	applied bool,
 ) (map[string]*grovev1alpha1.PodCliqueScalingGroup, map[string]bool) {
 	external := make(map[string]bool)
@@ -915,9 +920,9 @@ func (r *graphReconciler) reconcileReadiness(
 		if selected.workload != nil && selected.workload.ServingComponentName() != name {
 			selected = workloadRequests{}
 		}
-		groupRequests, matching, verified := selected.forStatus(appliedRequests, pcsg, pcs, dgd, name, len(groups[name]), applied)
+		groupRequests, matching, verified := selected.forStatus(appliedRequests, pcsg, pcs, dgd, name, len(groups[name]), applied && !invalidGroups[name])
 		maps.Copy(applicable, groupRequests)
-		current = current && matching && slices.Equal(members, groups[name])
+		current = current && !invalidGroups[name] && matching && slices.Equal(members, groups[name])
 		checkConvergence(&observed, name, pendingPlacement[pcsg.Name] || placementWidthPending(pcs, selected.workload), current && verified && len(selected.missing) == 0)
 		state := v1beta1.DGDStatePending
 		if observed.Ready {

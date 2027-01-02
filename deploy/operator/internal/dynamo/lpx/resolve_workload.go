@@ -48,9 +48,15 @@ type BuildSnapshotError struct {
 func (e *BuildSnapshotError) Error() string { return e.Err.Error() }
 func (e *BuildSnapshotError) Unwrap() error { return e.Err }
 
+// WorkloadEvidence survives validation errors that prevent rendering a group.
+type WorkloadEvidence struct {
+	Checkpoints   map[string]*Checkpoint
+	InvalidGroups map[string]bool
+}
+
 // ResolveWorkloadGroups returns independent observations even if another group
 // fails. Checkpoint pins survive later configuration errors. Only a complete result can be used to render the PodCliqueSet.
-func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynamov1beta1.DynamoGraphDeployment, pcsName string, registry ModelRegistry) ([]*Workload, map[string]*Checkpoint, []error) {
+func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynamov1beta1.DynamoGraphDeployment, pcsName string, registry ModelRegistry) ([]*Workload, WorkloadEvidence, []error) {
 	// A component that serves no endpoint is the draft of the one serving component. With no serving
 	// component, it owns its workload.
 	components := Components(dgd)
@@ -61,7 +67,7 @@ func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynam
 		}
 	}
 	if serving != 0 && serving != len(components) && (len(components) != 2 || serving != 1) {
-		return nil, nil, []error{fmt.Errorf(
+		return nil, WorkloadEvidence{}, []error{fmt.Errorf(
 			"%w: %d of %d LPX components serve an endpoint; a component with no conductor role and no agent %q sidecar requires exactly one serving component as its target, or none",
 			ErrUnsupportedRuntime, serving, len(components), commonconsts.RuntimeContainerName,
 		)}
@@ -73,10 +79,11 @@ func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynam
 	}
 	snapshots := make(map[string]snapshotResult)
 	acquire := func(id string) (*Build, error) {
-		key := id
-		if u, err := registry.BuildURL(id); err == nil {
-			key = u.String()
+		u, err := registry.BuildURL(id)
+		if err != nil {
+			return nil, err
 		}
+		key := u.String()
 		result, ok := snapshots[key]
 		if !ok {
 			result.build, result.err = registry.AcquireBuild(ctx, id)
@@ -85,12 +92,18 @@ func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynam
 		return result.build, result.err
 	}
 	var failures []error
-	checkpoints := make(map[string]*Checkpoint)
+	evidence := WorkloadEvidence{Checkpoints: make(map[string]*Checkpoint), InvalidGroups: make(map[string]bool)}
+	conflict := false
 	groups := ComponentGroups(dgd)
 	workloads := make([]*Workload, 0, len(groups))
 	for _, name := range slices.Sorted(maps.Keys(groups)) {
-		workload, errs := resolveWorkload(ctx, reader, dgd, groups[name], acquire, checkpoints, pcsName, len(groups) > 1)
+		workload, errs := resolveWorkload(ctx, reader, dgd, groups[name], acquire, evidence.Checkpoints, pcsName, len(groups) > 1)
 		failures = append(failures, errs...)
+		for _, err := range errs {
+			if !errors.Is(err, ErrBuildSnapshotAcquisition) {
+				evidence.InvalidGroups[name] = true
+			}
+		}
 		if workload == nil {
 			continue
 		}
@@ -98,12 +111,18 @@ func ResolveWorkloadGroups(ctx context.Context, reader client.Reader, dgd *dynam
 		// Finalized names must be unique among all workloads in the same PCS.
 		for _, previous := range workloads {
 			if previous.ScalingGroup() == workload.ScalingGroup() || previous.ResourcePrefix() == workload.ResourcePrefix() {
-				return nil, nil, []error{fmt.Errorf("LPX components %q and %q resolve to conflicting resource names; rename one component", previous.ServingComponentName(), name)}
+				failures = append(failures, fmt.Errorf("LPX components %q and %q resolve to conflicting resource names; rename one component", previous.ServingComponentName(), name))
+				conflict = true
+				evidence.InvalidGroups[name] = true
+				evidence.InvalidGroups[previous.ServingComponentName()] = true
 			}
 		}
 		workloads = append(workloads, workload)
 	}
-	return workloads, checkpoints, failures
+	if conflict {
+		workloads = nil
+	}
+	return workloads, evidence, failures
 }
 
 // resolveWorkload projects one admitted component group against immutable builds

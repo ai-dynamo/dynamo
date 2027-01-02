@@ -198,7 +198,9 @@ func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
 			sibling.ComponentName = "a"
 			sibling.LPX.BuildID = modelDownloadTestBuildID
 			dgd.Spec.Components = append(dgd.Spec.Components, *sibling)
+			registry.acquired = nil
 			resolved, waiting, err := r.prepareWorkloads(t.Context(), child, dgd, false)
+			require.Equal(t, []string{filepath.Join(root, "second")}, registry.acquired)
 			require.NoError(t, err)
 			require.Nil(t, resolved)
 			require.True(t, waiting.waiting)
@@ -238,6 +240,45 @@ func TestCheckpointOwnershipAcrossBuildChanges(t *testing.T) {
 			require.ErrorContains(t, err, "manifest offline")
 			require.NotContains(t, r.downloads.jobs, checkpointTestKey)
 		})
+	}
+}
+
+func TestCheckpointBuildURLAliases(t *testing.T) {
+	root := t.TempDir()
+	writeLPXCheckpointTestBuild(t, root, "model", lpx.PipelineHybrid, checkpointTestModel, checkpointTestRevision)
+	source, err := lpx.NewModelRegistry(root, nil)
+	require.NoError(t, err)
+	absolute, err := source.BuildURL("model")
+	require.NoError(t, err)
+	dgd := loadTestDGD(t, lpx.PipelineHybrid, "model")
+	other := dgd.Spec.Components[0].DeepCopy()
+	other.ComponentName = "a"
+	dgd.Spec.Components = append(dgd.Spec.Components, *other)
+	child := newLPXTestDeployment(t, dgd)
+	registry := &fakeModelDownloadRegistry{ModelRegistry: source}
+	r := newLPXCheckpointTestReconciler(t, registry, child, dgd)
+	r.beginObservation(child)
+	var pin *download
+	for _, id := range []string{"./model", absolute.String(), absolute.String(), "./model"} {
+		dgd.Spec.Components[1].LPX.BuildID = id
+		registry.acquired = nil
+		_, _, err := r.prepareWorkloads(t.Context(), child, dgd, true)
+		if id == absolute.String() {
+			require.ErrorContains(t, err, "must be relative")
+		} else {
+			require.NoError(t, err)
+		}
+		require.Len(t, registry.acquired, 1)
+		require.NotEqual(t, absolute.String(), registry.acquired[0])
+		if pin == nil {
+			pin = r.downloads.jobs[checkpointTestKey]
+			require.NotNil(t, pin)
+		}
+		require.Same(t, pin, r.downloads.jobs[checkpointTestKey])
+		dgd.Spec.Components[1].ComponentName = "z"
+		if id == "./model" {
+			dgd.Spec.Components[1].ComponentName = "a"
+		}
 	}
 }
 

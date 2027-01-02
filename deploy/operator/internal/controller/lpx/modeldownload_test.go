@@ -61,6 +61,7 @@ func TestRemovedBuildDuringManifestFailure(t *testing.T) {
 		slices.Reverse(dgd.Spec.Components)
 		_, progress, err := r.prepareWorkloads(t.Context(), child, dgd, false)
 		require.ErrorContains(t, err, "relative-build-id")
+		require.Empty(t, registry.acquired)
 		require.True(t, progress.waiting)
 		require.False(t, progress.retry)
 		require.Equal(t, maxDownloadAttempts, r.downloads.jobs[modelDownloadTestBuildID].failures)
@@ -125,6 +126,7 @@ type fakeModelDownloadRegistry struct {
 	calls           []string
 	checkpointCalls []string
 
+	acquired      []string
 	beforeAcquire func()
 	buildURL      *url.URL
 	distinct      bool
@@ -135,6 +137,7 @@ func (r *fakeModelDownloadRegistry) AcquireBuild(ctx context.Context, id string)
 	if r.beforeAcquire != nil {
 		r.beforeAcquire()
 	}
+	r.acquired = append(r.acquired, id)
 	r.order = append(r.order, "snapshot")
 	return r.ModelRegistry.AcquireBuild(ctx, id)
 }

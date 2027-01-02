@@ -50,6 +50,7 @@ func newLPXModelRegistry(config *configv1alpha1.OperatorConfiguration) (lpx.Mode
 }
 
 type downloadProgress struct {
+	invalidGroups     map[string]bool
 	selected          map[string]bool // The value is true while the job can retry.
 	checkpointSources map[string][]string
 	incomplete        bool

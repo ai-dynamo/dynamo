@@ -613,7 +613,8 @@ func TestLPXPartialManifestWorkerValidation(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
 	fixture := testXTGraphManifestFixture{partitionCount: 1, devicesPerNode: 8, units: connectedXTUnits(1, 0), nonLPUDeviceTypes: []commoncapnpv1.DeviceType{commoncapnpv1.DeviceType_cuda}, ioFPGACount: 2, ioFanoutFactor: 2}
-	for _, id := range []string{"first", "second"} {
+	for i, id := range []string{"first", "second"} {
+		fixture.ioFanoutFactor = uint32(i + 2)
 		writeTestGraphBuild(t, root, id, testXTGraphManifestCapnp(t, fixture))
 	}
 	dgd := loadTestDGD(t, lpx.PipelineHybrid, filepath.Join(root, "first"))
@@ -650,14 +651,18 @@ func TestLPXPartialManifestWorkerValidation(t *testing.T) {
 				r.modelRegistry = &snapshotFailureRegistry{ModelRegistry: registry, err: errors.New("manifest offline"), id: dgd.Spec.Components[missing].LPX.BuildID}
 			} else {
 				r.config.Orchestrators.Grove.TerminationDelay.Duration = time.Minute
-				r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/refresh"}}
+				r.modelRegistry = &fakeModelDownloadRegistry{ModelRegistry: registry, distinct: true, buildURL: &url.URL{Scheme: "gs", Host: "bucket", Path: "/refresh"}}
 			}
 			worker := &grovev1alpha1.PodClique{}
 			require.NoError(t, r.Get(ctx, client.ObjectKey{Namespace: child.Namespace, Name: w.ConductorCliqueName(0)}, worker))
-			for _, width := range []int32{6, 8} {
+			invalid, valid := int32(6), int32(8)
+			if i == 1 {
+				invalid, valid = 8, 6
+			}
+			for _, width := range []int32{invalid, valid} {
 				worker.Spec.Replicas = width
 				markLPXTestObjectsReady([]client.Object{worker})
-				if missing == i && width == 6 {
+				if missing == i && width == invalid {
 					hash := worker.Status.CurrentPodCliqueSetGenerationHash
 					worker.Status.CurrentPodCliqueSetGenerationHash = new("old")
 					require.NoError(t, r.Update(ctx, worker))
@@ -671,17 +676,17 @@ func TestLPXPartialManifestWorkerValidation(t *testing.T) {
 				_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(child)})
 				if missing >= 0 {
 					require.ErrorContains(t, err, "manifest offline")
-				} else if width == 8 {
+				} else if width == valid {
 					require.NoError(t, err)
 				}
 				require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(child), child))
 				ready := meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition)
 				require.True(t, meta.IsStatusConditionTrue(child.Status.Components[workloads[1-i].ServingComponentName()].Conditions, v1alpha1.LPXReadyCondition))
 				require.Equal(t, ready.Reason, meta.FindStatusCondition(child.Status.Components[w.ServingComponentName()].Conditions, v1alpha1.LPXReadyCondition).Reason)
-				if width == 6 {
+				if width == invalid {
 					require.Equal(t, v1alpha1.LPXReadyReasonFailed, ready.Reason)
 					if missing == i {
-						require.Contains(t, ready.Message, "multiple of 4")
+						require.Contains(t, ready.Message, fmt.Sprintf("multiple of %d", 4+i*2))
 					} else {
 						require.Contains(t, ready.Message, "fanoutFactor")
 					}
@@ -4197,7 +4202,7 @@ func TestSpecDecodeStatusCountsCompleteDraftInstances(t *testing.T) {
 				request.Generation = *request.Status.ObservedGeneration
 			}
 			observed := deployment.DeepCopy()
-			prepare.reconcileReadiness(t.Context(), observed, dgd, pcs, pcsgs, pclqs, appliedPipelineRequests(pcs, pcsgs, requests), nil, nil, true)
+			prepare.reconcileReadiness(t.Context(), observed, dgd, pcs, pcsgs, pclqs, appliedPipelineRequests(pcs, pcsgs, requests), nil, nil, nil, true)
 			require.Len(t, observed.Status.Components, 2)
 			draft, target := observed.Status.Components["draft"], observed.Status.Components["lpx"]
 			wantNamespace := "previous"
@@ -4225,7 +4230,7 @@ func TestSpecDecodeStatusCountsCompleteDraftInstances(t *testing.T) {
 				scaling := dgd.DeepCopy()
 				scaling.Status.Components = nil
 				pending := observed.DeepCopy()
-				prepare.reconcileReadiness(t.Context(), pending, scaling, unaccepted, pcsgs, pclqs, appliedPipelineRequests(unaccepted, pcsgs, requests), nil, nil, true)
+				prepare.reconcileReadiness(t.Context(), pending, scaling, unaccepted, pcsgs, pclqs, appliedPipelineRequests(unaccepted, pcsgs, requests), nil, nil, nil, true)
 				require.Equal(t, wantNamespace, pending.Status.Components["draft"].RuntimeNamespace)
 				require.Equal(t, wantNamespace, pending.Status.Components["lpx"].RuntimeNamespace)
 				scaling.GetComponentByName("lpx").Replicas = new(int32(1))
@@ -4236,7 +4241,7 @@ func TestSpecDecodeStatusCountsCompleteDraftInstances(t *testing.T) {
 				zero := pcsg.DeepCopy()
 				zero.Spec.Replicas, zero.Status.Replicas, zero.Status.UpdatedReplicas = 0, 0, 0
 				pcsgs[zero.Name] = zero
-				prepare.reconcileReadiness(t.Context(), pending, scaling, zeroPCS, pcsgs, nil, nil, nil, nil, true)
+				prepare.reconcileReadiness(t.Context(), pending, scaling, zeroPCS, pcsgs, nil, nil, nil, nil, nil, true)
 				require.Equal(t, wantNamespace, pending.Status.Components["lpx"].RuntimeNamespace)
 			} else {
 				require.True(t, meta.IsStatusConditionFalse(draft.Conditions, v1alpha1.LPXReadyCondition))
