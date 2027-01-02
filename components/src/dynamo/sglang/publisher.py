@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 from time import monotonic
@@ -186,15 +187,30 @@ def format_zmq_endpoint(endpoint_template: str, ip_address: str) -> str:
 _WILDCARD_HOSTS = {"*", "0.0.0.0", "::"}
 
 
+def _is_loopback_host(host: str | None) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host or "").is_loopback
+    except ValueError:
+        return False
+
+
 def kv_event_connect_ip(endpoint: str) -> str:
     """Return the address the local subscriber uses to reach SGLang's KV event publisher.
 
     SGLang binds a wildcard endpoint without ZMQ_IPV6, so it listens on IPv4 only.
     Loopback reaches that listener on every host, including IPv6-only hosts where the
     host's own address is IPv6.
+
+    A loopback endpoint (localhost, 127.0.0.0/8 or ::1) listens only on loopback, so
+    the subscriber uses the same host.
     """
-    if urlparse(endpoint).hostname in _WILDCARD_HOSTS:
+    host = urlparse(endpoint).hostname
+    if host in _WILDCARD_HOSTS:
         return "127.0.0.1"
+    if _is_loopback_host(host):
+        return host
     return get_local_ip_auto()
 
 

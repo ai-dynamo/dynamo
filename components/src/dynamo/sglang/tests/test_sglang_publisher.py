@@ -530,11 +530,28 @@ async def test_handle_non_leader_node_cleans_up_when_resolution_fails(monkeypatc
         ("tcp://0.0.0.0:5557", "127.0.0.1"),
         ("tcp://[::]:5557", "127.0.0.1"),
         ("tcp://192.0.2.10:5557", "2001:db8::7"),
+        ("tcp://kv-host:5557", "2001:db8::7"),
     ],
 )
 def test_kv_event_connect_ip_uses_loopback_for_wildcard_binds(
     monkeypatch, endpoint, expected
 ):
+    monkeypatch.setattr(publisher_mod, "get_local_ip_auto", lambda: "2001:db8::7")
+
+    assert publisher_mod.kv_event_connect_ip(endpoint) == expected
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "expected"),
+    [
+        ("tcp://127.0.0.1:5557", "127.0.0.1"),
+        ("tcp://127.0.0.2:5557", "127.0.0.2"),
+        ("tcp://[::1]:5557", "::1"),
+        ("tcp://localhost:5557", "localhost"),
+    ],
+)
+def test_kv_event_connect_ip_keeps_loopback_binds(monkeypatch, endpoint, expected):
+    # A loopback listener is reachable only on loopback, not on the pod address.
     monkeypatch.setattr(publisher_mod, "get_local_ip_auto", lambda: "2001:db8::7")
 
     assert publisher_mod.kv_event_connect_ip(endpoint) == expected
