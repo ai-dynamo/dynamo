@@ -12,7 +12,10 @@ import (
 	"net/url"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/ai-dynamo/dynamo/deploy/operator/api/v1beta1"
 	"github.com/ai-dynamo/dynamo/deploy/operator/internal/dynamo/lpx"
@@ -99,7 +102,7 @@ func TestRemovedBuildDuringManifestFailure(t *testing.T) {
 			q.ensure(dgd, modelDownloadTestBuildID, nil)
 			q.releaseExcept(client.ObjectKeyFromObject(other), nil)
 		}
-		registry.beforeAcquire = func() {
+		registry.beforeAcquire = func(context.Context) {
 			require.Equal(t, shared, active.Err() == nil)
 			require.Same(t, pin, q.jobs[checkpointTestKey])
 			if shared {
@@ -129,7 +132,7 @@ type fakeModelDownloadRegistry struct {
 
 	mu            sync.Mutex
 	acquired      []string
-	beforeAcquire func()
+	beforeAcquire func(context.Context)
 	buildURL      *url.URL
 	distinct      bool
 	order         []string
@@ -137,7 +140,7 @@ type fakeModelDownloadRegistry struct {
 
 func (r *fakeModelDownloadRegistry) AcquireBuild(ctx context.Context, id string) (*lpx.Build, error) {
 	if r.beforeAcquire != nil {
-		r.beforeAcquire()
+		r.beforeAcquire(ctx)
 	}
 	r.mu.Lock()
 	r.acquired = append(r.acquired, id)
@@ -221,4 +224,33 @@ func TestManifestFailureFollowsItsOwnDownload(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestLPXRemoteManifestBatches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		registry := newModelDownloadRegistry(t)
+		registry.ModelRegistry = &snapshotFailureRegistry{ModelRegistry: registry.ModelRegistry, err: errors.New("offline")}
+		var first atomic.Int32
+		start := time.Now()
+		registry.beforeAcquire = func(ctx context.Context) {
+			if time.Since(start) == 0 {
+				first.Add(1)
+			}
+			time.Sleep(17 * time.Second)
+			if ctx.Err() != nil {
+				t.Error(ctx.Err())
+			}
+		}
+		dgd := newModelDownloadDGD()
+		for _, id := range []string{"a", "b", "c", "d", "e", "a"} {
+			stage := loadTestDGD(t, lpx.PipelineSingle, "gs://bucket/"+id).Spec.Components[0]
+			stage.ComponentName = fmt.Sprintf("model-%d", len(dgd.Spec.Components))
+			dgd.Spec.Components = append(dgd.Spec.Components, stage)
+		}
+		_, _, failures := lpx.ResolveWorkloadGroups(t.Context(), nil, dgd, "pcs", registry)
+		require.EqualValues(t, 4, first.Load())
+		require.Len(t, failures, 6)
+		require.Len(t, registry.acquired, 5)
+		require.Equal(t, 34*time.Second, time.Since(start))
+	})
 }

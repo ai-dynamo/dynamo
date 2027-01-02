@@ -219,6 +219,14 @@ func TestEndpointChangeRequiresConfirmation(t *testing.T) {
 			require.True(t, strings.HasSuffix(note, "..."))
 		}
 	}
+	var previous string
+	for _, suffix := range []string{"1", "2"} {
+		r.downloads.warn(dgd, buildID[:519]+suffix, &download{failures: 1, err: errors.New("unavailable")})
+		warning := <-recorder.Events
+		require.Contains(t, warning, "unavailable")
+		require.NotEqual(t, previous, warning)
+		previous = warning
+	}
 	require.NoError(t, r.Get(ctx, key, child))
 	require.Equal(t, v1alpha1.LPXReadyReasonPending, meta.FindStatusCondition(child.Status.Conditions, v1alpha1.LPXReadyCondition).Reason)
 	require.Empty(t, child.Status.ModelDownload.Builds)

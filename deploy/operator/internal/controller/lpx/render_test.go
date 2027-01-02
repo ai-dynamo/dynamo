@@ -545,17 +545,19 @@ func TestLPXRenderingChecksFinalPodCliqueSetSize(t *testing.T) {
 	require.Empty(t, failures)
 	config := &configv1alpha1.OperatorConfiguration{}
 	runtimeConfig := &commoncontroller.RuntimeConfig{}
-	r := &graphReconciler{Client: newLPXGPUClient(t), config: config, runtimeConfig: runtimeConfig}
+	cl := newLPXGPUClient(t)
+	require.NoError(t, v1beta1.AddToScheme(cl.Scheme()))
+	r := &graphReconciler{Client: cl, apiReader: cl, config: config, runtimeConfig: runtimeConfig}
 	require.Len(t, workloads, 1)
 	selected := workloads[0]
-	pcs, _, err := r.renderPodCliqueSet(t.Context(), newLPXRenderDeployment(t, dgd), dgd, []*lpx.Workload{selected}, nil)
+	pcs, _, err := r.renderDesiredPodCliqueSet(t.Context(), newLPXRenderDeployment(t, dgd), dgd, []*lpx.Workload{selected}, nil, true)
 	require.NoError(t, err)
 	serialized, err := json.Marshal(pcs)
 	require.NoError(t, err)
 
 	t.Log("Accept exactly one MiB including final identity, discovery and scheduler metadata")
 	dgd.Annotations["kai.scheduler/padding"] = strings.Repeat("x", lpx.MaxRenderedPodCliqueSetBytes-len(serialized))
-	pcs, _, err = r.renderPodCliqueSet(t.Context(), newLPXRenderDeployment(t, dgd), dgd, []*lpx.Workload{selected}, nil)
+	pcs, _, err = r.renderDesiredPodCliqueSet(t.Context(), newLPXRenderDeployment(t, dgd), dgd, []*lpx.Workload{selected}, nil, true)
 	require.NoError(t, err)
 	serialized, err = json.Marshal(pcs)
 	require.NoError(t, err)
@@ -566,10 +568,10 @@ func TestLPXRenderingChecksFinalPodCliqueSetSize(t *testing.T) {
 
 	t.Log("Reject one additional final-metadata byte as a selected-render failure before publication")
 	dgd.Annotations["kai.scheduler/padding"] += "x"
-	pcs, resources, err := r.renderPodCliqueSet(t.Context(), newLPXRenderDeployment(t, dgd), dgd, []*lpx.Workload{selected}, nil)
-	require.ErrorContains(t, err, "rendered LPX PodCliqueSet is 1048577 bytes; maximum is 1048576")
-	require.Nil(t, pcs)
-	require.Nil(t, resources)
+	for _, create := range []bool{false, true} {
+		_, _, err := r.renderDesiredPodCliqueSet(t.Context(), newLPXRenderDeployment(t, dgd), dgd, []*lpx.Workload{selected}, nil, create)
+		require.ErrorContains(t, err, "rendered LPX PodCliqueSet is 1048577 bytes; maximum is 1048576")
+	}
 }
 
 func TestLPXRenderingPreservesCyborgOverrides(t *testing.T) {

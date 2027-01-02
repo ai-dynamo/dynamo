@@ -396,20 +396,21 @@ func TestRegistryEnsureDownloadedWaitsForTerminalStatus(t *testing.T) {
 
 func TestRegistryEnsureDownloadedPropagatesTransportFailures(t *testing.T) {
 	for _, scenario := range []struct {
-		name  string
-		empty bool
-		rpc   bool
-		err   error
+		name      string
+		immediate bool
+		rpc       bool
+		err       error
 	}{
 		{name: "RPC failure", rpc: true, err: errors.New("rpc unavailable")},
+		{name: "immediate receive failure", immediate: true, err: errors.New("stream interrupted")},
 		{name: "receive failure", err: errors.New("stream interrupted")},
-		{name: "empty stream", empty: true, err: io.EOF},
+		{name: "empty stream", immediate: true, err: io.EOF},
 		{name: "deadline after progress", err: context.DeadlineExceeded},
 		{name: "EOF after progress", err: io.EOF},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			t.Log("Construct the selected transport failure")
-			client := &fakeModelServiceClient{stream: &fakeModelDownloadStream{progress: scenario.empty, err: scenario.err}}
+			client := &fakeModelServiceClient{stream: &fakeModelDownloadStream{progress: scenario.immediate, err: scenario.err}}
 			if scenario.rpc {
 				client.err = scenario.err
 			}
