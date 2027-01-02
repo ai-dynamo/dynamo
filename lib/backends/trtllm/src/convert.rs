@@ -108,7 +108,8 @@ pub(crate) fn build_generate_request_with_routing(
             (allow_dp_rank && rank.is_some()).then_some(request_id)
         })
         .map(str::to_string);
-    let include_stop_in_output = has_visible_stop_tokens(&request).then_some(true);
+    let include_stop_in_output =
+        (needs_stop_text(&request) || has_visible_stop_tokens(&request)).then_some(true);
     let input = request_input(&mut request, limits)?;
     let sampling = &request.sampling_options;
     let top_k = normalize_top_k(sampling.top_k)?;
@@ -145,8 +146,8 @@ pub(crate) fn build_generate_request_with_routing(
             conditions: stop_conditions(&request),
             ignore_eos: stop.ignore_eos,
             // Keeps a matched visible stop token (e.g. Harmony's `<|call|>`) in
-            // the output. A visible token equal to `end_id` finishes as END_ID
-            // and may still be dropped.
+            // the output, or any matched stop when the request keeps stop text. A
+            // stop equal to `end_id` finishes as END_ID and may still be dropped.
             include_stop_in_output,
         }),
         response: Some(pb::ResponseOptions {
@@ -714,8 +715,20 @@ fn has_visible_stop_tokens(request: &PreprocessedRequest) -> bool {
         .is_some_and(|ids| !ids.is_empty())
 }
 
+/// The frontend needs token IDs through the matched stop when it keeps stop
+/// text (`no_stop_trim` or `retain_model_stop_token_text`); without them it
+/// fails the request or loses the stop text.
+fn needs_stop_text(request: &PreprocessedRequest) -> bool {
+    let output = &request.output_options;
+    output.no_stop_trim == Some(true) || output.retain_model_stop_token_text == Some(true)
+}
+
 /// Hidden stop IDs to remove when the engine confirms they ended generation.
+/// Requests retaining stop text leave trimming to the frontend tokenizer.
 fn retained_hidden_stop_ids(request: &PreprocessedRequest) -> BTreeSet<u32> {
+    if needs_stop_text(request) {
+        return BTreeSet::new();
+    }
     let visible = request
         .stop_conditions
         .stop_token_ids_visible
@@ -908,6 +921,10 @@ pub(crate) struct ResponseState {
     /// See [`retained_hidden_stop_ids`]. Dropped when the terminal matched it.
     hidden_stop_ids: BTreeSet<u32>,
     pending_stop: Option<pb::TokenInfo>,
+    /// Without a tokenizer, delay one event so a returned stop string reaches
+    /// the frontend with terminal usage rather than ending its stream early.
+    needs_stop_text_holdback: bool,
+    pending_stop_text: Vec<pb::TokenInfo>,
     phase: Phase,
 }
 
@@ -947,6 +964,14 @@ impl ResponseState {
             held_stop_ids: stop_token_ids(request).into_iter().collect(),
             hidden_stop_ids: retained_hidden_stop_ids(request),
             pending_stop: None,
+            needs_stop_text_holdback: (needs_stop_text(request)
+                || has_visible_stop_tokens(request))
+                && request
+                    .stop_conditions
+                    .stop
+                    .as_ref()
+                    .is_some_and(|stops| !stops.is_empty()),
+            pending_stop_text: Vec::new(),
             phase: if mode.is_prefill() {
                 Phase::Prefill { held: Vec::new() }
             } else {
@@ -962,12 +987,19 @@ impl ResponseState {
         }
     }
 
-    pub(crate) fn prompt_tokens(&self) -> u32 {
-        self.prompt_tokens
-    }
-
     pub(crate) fn completion_tokens(&self) -> u32 {
         self.completion_tokens
+    }
+
+    pub(crate) fn cancelled(&mut self) -> Result<LLMEngineOutput, DynamoError> {
+        self.convert_finished(
+            pb::GenerationFinished {
+                output_index: Some(0),
+                reason: pb::FinishReason::Cancelled as i32,
+                ..Default::default()
+            },
+            None,
+        )
     }
 
     pub(crate) fn convert(
@@ -1052,12 +1084,19 @@ impl ResponseState {
             .completion_tokens
             .saturating_add(token.tokens.len() as u32);
         let mut tokens = token.tokens;
+        if self.needs_stop_text_holdback {
+            if tokens.is_empty() {
+                return Ok(None);
+            }
+            tokens = std::mem::replace(&mut self.pending_stop_text, tokens);
+        }
         if let Some(pending) = self.pending_stop.take() {
             tokens.insert(0, pending);
         }
-        if tokens
-            .last()
-            .is_some_and(|info| self.held_stop_ids.contains(&info.token_id))
+        if !self.needs_stop_text_holdback
+            && tokens
+                .last()
+                .is_some_and(|info| self.held_stop_ids.contains(&info.token_id))
         {
             self.pending_stop = tokens.pop();
         }
@@ -1143,7 +1182,11 @@ impl ResponseState {
                 )));
             }
             Phase::Prefill { held } => std::mem::take(held),
-            Phase::Stream { .. } => self.pending_stop.take().into_iter().collect(),
+            Phase::Stream { .. } => {
+                let mut held = std::mem::take(&mut self.pending_stop_text);
+                held.extend(self.pending_stop.take());
+                held
+            }
         };
         let stop_match = finished
             .stop_match

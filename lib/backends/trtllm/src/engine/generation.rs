@@ -6,8 +6,7 @@
 use std::sync::Arc;
 
 use dynamo_backend_common::{
-    AsyncEngineContext, DynamoError, GenerateContext, LLMEngineOutput, LLMEngineOutputExt,
-    PreprocessedRequest, usage,
+    AsyncEngineContext, DynamoError, GenerateContext, LLMEngineOutput, PreprocessedRequest,
 };
 use futures::stream::BoxStream;
 use tracing::Instrument;
@@ -58,12 +57,6 @@ impl Drop for EncoderHandoffCleanup {
             tracing::warn!("Runtime stopped before encoder handoff release");
         }
     }
-}
-
-/// Terminal output emitted when a request is cancelled, carrying the usage
-/// accumulated so far.
-fn cancelled(state: &ResponseState) -> LLMEngineOutput {
-    LLMEngineOutput::cancelled().with_usage(usage(state.prompt_tokens(), state.completion_tokens()))
 }
 
 impl TrtllmEngine {
@@ -217,6 +210,7 @@ impl TrtllmEngine {
         }
         let mut state = ResponseState::new(&request, self.mode);
         let needs_cancellation_deferral = self.mode.is_decode() && request.prefill_result.is_some();
+        let needs_first_token_notification = self.mode.is_decode();
         let stopped_ctx = ctx.inner_arc();
         // Hoisted: `stopped()` is an async-trait method, so re-creating it per
         // streamed chunk costs a boxed future and a waker registration on every
@@ -248,7 +242,7 @@ impl TrtllmEngine {
             } => Some(result?),
         };
         let Some(mut stream) = stream else {
-            let output = cancelled(&state);
+            let output = state.cancelled()?;
             return Ok(Box::pin(futures::stream::once(async move { Ok(output) })));
         };
 
@@ -259,17 +253,26 @@ impl TrtllmEngine {
                 tokio::select! {
                     biased;
                     _ = &mut request_cancellation, if !needs_cancellation_deferral || is_transfer_settled => {
-                        yield Ok(cancelled(&state));
+                        yield state.cancelled();
                         break;
                     }
                     _ = &mut shutdown_cancellation => {
-                        yield Ok(cancelled(&state));
+                        yield state.cancelled();
                         break;
                     }
                     message = stream.message() => {
                         match message {
                             Ok(Some(response)) => {
-                                let output = match state.convert(response) {
+                                let converted = state.convert(response);
+                                if converted.is_ok() && !is_transfer_settled && state.completion_tokens() != 0 {
+                                    // A received token proves the transfer landed, even
+                                    // when the reducer holds it for terminal usage.
+                                    is_transfer_settled = true;
+                                    if needs_first_token_notification {
+                                        ctx.notify_first_token();
+                                    }
+                                }
+                                let output = match converted {
                                     Ok(Some(output)) => output,
                                     Ok(None) => continue,
                                     Err(error) => {
@@ -277,7 +280,6 @@ impl TrtllmEngine {
                                         break;
                                     }
                                 };
-                                is_transfer_settled |= !output.token_ids.is_empty();
                                 let terminal = output.finish_reason.is_some();
                                 yield Ok(output);
                                 if terminal {
