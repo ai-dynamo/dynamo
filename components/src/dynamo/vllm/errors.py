@@ -13,6 +13,7 @@ from vllm.exceptions import (
     EngineFaultedError,
     MaxQueuedTokensError,
     QueueOverflowError,
+    RetryableRequestError,
     VLLMClientError,
     VLLMNotFoundError,
     VLLMUnprocessableEntityError,
@@ -88,14 +89,25 @@ def _structured_output_message(exc: VLLMValidationError) -> str | None:
     return None
 
 
-# vLLM gives these 503, which Dynamo reads as the whole pool being down.
-# Only this worker is busy or faulted, so the router can retry elsewhere.
-WORKER_SCOPED_ERRORS = (QueueOverflowError, MaxQueuedTokensError, EngineFaultedError)
+# Only this worker is busy, faulted or paused, so the router can retry elsewhere.
+# Paused is WorkerOverloaded: WorkerUnavailable would quarantine a healthy worker.
+WORKER_SCOPED_ERRORS = (
+    QueueOverflowError,
+    MaxQueuedTokensError,
+    EngineFaultedError,
+    RetryableRequestError,
+)
 
 
 def worker_scoped_error(
-    exc: QueueOverflowError | MaxQueuedTokensError | EngineFaultedError,
+    exc: QueueOverflowError
+    | MaxQueuedTokensError
+    | EngineFaultedError
+    | RetryableRequestError,
 ) -> WorkerOverloaded | WorkerUnavailable:
+    if isinstance(exc, RetryableRequestError):
+        # Unlike the GracefulHTTPError classes, it has no `message` attribute.
+        return WorkerOverloaded(str(exc))
     if isinstance(exc, EngineFaultedError):
         return WorkerUnavailable(exc.message)
     return WorkerOverloaded(exc.message)

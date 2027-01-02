@@ -116,7 +116,7 @@ Added by an individual metric family. Each label appears only on the metrics not
 </ParamField>
 
 <ParamField path="migration_type" type="string">
-  `[Shared]` On request migration counters and the duration histogram — the category of request migration triggered by worker unavailability.
+  `[Shared]` On request migration counters and the duration histogram — the category of request migration. `new_request` covers a failed connection or a worker overload before the first output token; `ongoing_request` covers a mid-stream failure.
 
   <span className="enum-values"><span className="enum-label">Allowed values:</span> <Badge intent="note" minimal>new_request</Badge> <Badge intent="note" minimal>ongoing_request</Badge></span>
 </ParamField>

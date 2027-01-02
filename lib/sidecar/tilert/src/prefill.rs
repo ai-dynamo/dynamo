@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use dynamo_backend_common::error::{cannot_connect, connection_timeout, stream_incomplete};
 use dynamo_backend_common::transport::v14::{
-    GrpcChannelPool, response_status, status_to_dynamo, stream_status_to_dynamo,
+    GrpcChannelPool, response_status, status_to_dynamo,
+    vllm_stream_status_to_dynamo as stream_status_to_dynamo,
 };
 use dynamo_backend_common::transport::{GrpcEndpoint, GrpcTransportConfig, json_to_struct_v14};
 use dynamo_backend_common::{BackendError, DynamoError};

@@ -2681,7 +2681,7 @@ class BaseWorkerHandler(ABC, Generic[RequestT, ResponseT]):
         lock = self._get_lora_lock(lora_request.lora_name)
         async with lock, self._pause_lock:
             if self._paused:
-                raise RuntimeError(
+                raise WorkerOverloaded(
                     f"Cannot admit LoRA request '{lora_request.lora_name}' while "
                     "generation is paused"
                 )

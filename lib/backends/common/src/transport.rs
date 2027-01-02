@@ -26,6 +26,7 @@ pub mod v14 {
     pub use super::status::{
         is_broken_stream_v14 as is_broken_stream,
         stream_status_to_dynamo_v14 as stream_status_to_dynamo,
+        vllm_stream_status_to_dynamo_v14 as vllm_stream_status_to_dynamo,
     };
 
     // Keep connection policy identical across Tonic versions.

@@ -77,6 +77,20 @@ pub fn stream_status_to_dynamo_v14(rpc: &str, status: tonic_v14::Status) -> Dyna
     status_to_dynamo_v14(rpc, status)
 }
 
+/// Maps vLLM's paused-generation refusal without treating the worker as disconnected.
+#[cfg(feature = "tonic-v14")]
+pub fn vllm_stream_status_to_dynamo_v14(rpc: &str, status: tonic_v14::Status) -> DynamoError {
+    if status.code() == tonic_v14::Code::Unavailable
+        && status.message() == "Generation is paused. Please retry after it resumes."
+    {
+        return typed(
+            ErrorType::Backend(BackendError::WorkerOverloaded),
+            format!("{rpc}: {} (Unavailable)", status.message()),
+        );
+    }
+    stream_status_to_dynamo_v14(rpc, status)
+}
+
 fn disconnected(rpc: &str, message: &str, code: tonic::Code) -> DynamoError {
     backend_error(
         BackendError::Disconnected,

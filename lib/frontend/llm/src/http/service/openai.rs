@@ -547,6 +547,17 @@ pub(super) fn extract_error_type_from_response(response: &ErrorResponse) -> Erro
         .unwrap_or_else(|| classify_error_for_metrics(response.0))
 }
 
+pub(super) fn record_stream_rejection(
+    metrics: &dynamo_metrics::request::Metrics,
+    model: &str,
+    endpoint: Endpoint,
+    response: &ErrorResponse,
+) {
+    if response.1.is_overload() {
+        metrics.inc_rejection(model, endpoint);
+    }
+}
+
 fn responses_conversion_error_response(error: anyhow::Error) -> ErrorResponse {
     const CONTEXT: &str = "Failed to convert responses request";
 
@@ -1825,6 +1836,12 @@ async fn completions_single(
                 .await
                 .inspect_err(|error_response| {
                     log_pre_commit_error(&request_id, error_response);
+                    record_stream_rejection(
+                        &state.metrics_clone(),
+                        &model,
+                        Endpoint::Completions,
+                        error_response,
+                    );
                     inflight_guard.mark_error(extract_error_type_from_response(error_response));
                 })?;
 
@@ -1913,6 +1930,12 @@ async fn completions_single(
             .await
             .map_err(|error_response| {
                 tracing::error!(request_id, "Backend error detected: {:?}", error_response);
+                record_stream_rejection(
+                    &state.metrics_clone(),
+                    &model,
+                    Endpoint::Completions,
+                    &error_response,
+                );
                 inflight_guard.mark_error(extract_error_type_from_response(&error_response));
                 error_response
             })?;
@@ -2198,6 +2221,12 @@ async fn completions_batch(
     .await
     .inspect_err(|error_response| {
         log_pre_commit_error(&request_id, error_response);
+        record_stream_rejection(
+            &state.metrics_clone(),
+            &model,
+            Endpoint::Completions,
+            error_response,
+        );
         inflight_guard.mark_error(extract_error_type_from_response(error_response));
         // One prompt's error abandons the whole batch, so stop the siblings
         // still running behind it instead of leaving them to generate for a
@@ -2436,6 +2465,12 @@ async fn embeddings(
         .map_err(|e| {
             let err_response =
                 non_streaming_aggregation_error_response(e, "Failed to fold embeddings stream");
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &metric_model,
+                Endpoint::Embeddings,
+                &err_response,
+            );
             inflight.mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;
@@ -2580,6 +2615,12 @@ async fn classify(
                 anyhow::Error::new(e),
                 "Failed to fold classification stream",
             );
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &metric_model,
+                Endpoint::Classify,
+                &err_response,
+            );
             inflight.mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;
@@ -2662,6 +2703,12 @@ async fn rerank(
             let response = ErrorMessage::from_anyhow(
                 anyhow::Error::new(error),
                 "Failed to fold rerank stream",
+            );
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &metric_model,
+                Endpoint::Rerank,
+                &response,
             );
             inflight.mark_error(extract_error_type_from_response(&response));
             response
@@ -2946,6 +2993,12 @@ async fn pooling(
         .map_err(|e| {
             let err_response =
                 ErrorMessage::from_anyhow(anyhow::Error::new(e), "Failed to fold pooling stream");
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &metric_model,
+                Endpoint::Pooling,
+                &err_response,
+            );
             inflight.mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;
@@ -4981,6 +5034,12 @@ async fn chat_completions(
         .await
         .inspect_err(|err_response| {
             log_pre_commit_error(&request_id, err_response);
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &model,
+                Endpoint::ChatCompletions,
+                err_response,
+            );
             inflight_guard.mark_error(extract_error_type_from_response(err_response));
         })?;
 
@@ -5186,6 +5245,12 @@ async fn chat_completions(
             .await
             .map_err(|error_response| {
                 tracing::error!(request_id, "Backend error detected: {:?}", error_response);
+                record_stream_rejection(
+                    &state.metrics_clone(),
+                    &model,
+                    Endpoint::ChatCompletions,
+                    &error_response,
+                );
                 inflight_guard.mark_error(extract_error_type_from_response(&error_response));
                 error_response
             })?;
@@ -5902,6 +5967,12 @@ async fn responses(
         .await
         .inspect_err(|err_response| {
             log_pre_commit_error(&request_id, err_response);
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &model,
+                Endpoint::Responses,
+                err_response,
+            );
             inflight_guard.mark_error(extract_error_type_from_response(err_response));
         })?;
 
@@ -6047,6 +6118,12 @@ async fn responses(
             .await
             .map_err(|error_response| {
                 tracing::error!(request_id, "Backend error detected: {:?}", error_response);
+                record_stream_rejection(
+                    &state.metrics_clone(),
+                    &model,
+                    Endpoint::Responses,
+                    &error_response,
+                );
                 inflight_guard.mark_error(extract_error_type_from_response(&error_response));
                 error_response
             })?;
@@ -6809,6 +6886,12 @@ async fn images_with_request(
             // expected 400s would show up at error level.
             let err_response =
                 ErrorMessage::from_anyhow(anyhow::Error::new(e), "Failed to generate images");
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &metric_model,
+                Endpoint::Images,
+                &err_response,
+            );
             inflight.mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;
@@ -6996,6 +7079,12 @@ async fn videos(
             .map_err(|e| {
                 let err_response =
                     non_streaming_aggregation_error_response(e, "Failed to fold videos stream");
+                record_stream_rejection(
+                    &state.metrics_clone(),
+                    &metric_model,
+                    Endpoint::Videos,
+                    &err_response,
+                );
                 inflight.mark_error(extract_error_type_from_response(&err_response));
                 err_response
             })?;
@@ -7354,6 +7443,12 @@ async fn audio_speech(
     let stream = check_for_backend_error(stream, BackendErrorCheck::UntilFirstEvent)
         .await
         .inspect_err(|error_response| {
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &metric_model,
+                Endpoint::Audios,
+                error_response,
+            );
             inflight.mark_error(extract_error_type_from_response(error_response));
         })?;
 
@@ -7493,6 +7588,12 @@ async fn audio_speech(
         .map_err(|e| {
             let err_response =
                 ErrorMessage::from_anyhow(anyhow::Error::new(e), "Failed to fold audio stream");
+            record_stream_rejection(
+                &state.metrics_clone(),
+                &metric_model,
+                Endpoint::Audios,
+                &err_response,
+            );
             inflight.mark_error(extract_error_type_from_response(&err_response));
             err_response
         })?;

@@ -21,7 +21,7 @@ pub(crate) use dynamo_backend_common::error::{
     engine_shutdown, invalid_argument, stream_incomplete,
 };
 pub(crate) use dynamo_backend_common::transport::startup_deadline;
-pub(crate) use dynamo_backend_common::transport::v14::{status_to_dynamo, stream_status_to_dynamo};
+pub(crate) use dynamo_backend_common::transport::v14::status_to_dynamo;
 
 use crate::convert::TokenIdsPrompt;
 use crate::proto as pb;
@@ -33,6 +33,8 @@ pub(crate) const INFERENCE_SERVICE: &str = "vllm.Inference";
 /// for a checkpoint, and until a weight update finishes successfully.
 const READINESS_SERVICE: &str = "readiness";
 const DATA_PARALLEL_RANK_METADATA_KEY: &str = "x-data-parallel-rank";
+
+pub(crate) use dynamo_backend_common::transport::v14::vllm_stream_status_to_dynamo as stream_status_to_dynamo;
 
 pub(crate) struct VllmClient {
     pool: GrpcChannelPool,

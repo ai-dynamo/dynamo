@@ -1069,10 +1069,19 @@ async fn test_http_service() {
 
 /// Wait for the HTTP service to be ready by checking its health endpoint
 async fn wait_for_service_ready(port: u16) {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
     let start = tokio::time::Instant::now();
     let timeout = tokio::time::Duration::from_secs(5);
     loop {
-        match reqwest::get(&format!("http://localhost:{}/health", port)).await {
+        match client
+            .get(format!("http://localhost:{}/health", port))
+            .send()
+            .await
+        {
             Ok(_) => break,
             Err(_) if start.elapsed() < timeout => {
                 tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
@@ -2484,25 +2493,20 @@ fn anthropic_stream_body() -> serde_json::Value {
 /// an unclassified guard already reports.
 struct OverloadedEngine {
     delay: std::time::Duration,
+    error_type: DynamoErrorType,
 }
 
 const OVERLOADED_MESSAGE: &str = "every eligible worker is at capacity";
 
 #[async_trait]
-impl
-    AsyncEngine<
-        SingleIn<NvCreateChatCompletionRequest>,
-        ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>,
-        Error,
-    > for OverloadedEngine
+impl<R: Send + Sync + 'static, T: Send + Sync + 'static>
+    AsyncEngine<SingleIn<R>, ManyOut<Annotated<T>>, Error> for OverloadedEngine
 {
-    async fn generate(
-        &self,
-        request: SingleIn<NvCreateChatCompletionRequest>,
-    ) -> Result<ManyOut<Annotated<NvCreateChatCompletionStreamResponse>>, Error> {
+    async fn generate(&self, request: SingleIn<R>) -> Result<ManyOut<Annotated<T>>, Error> {
         let (_request, context) = request.transfer(());
         let ctx = context.context();
         let delay = self.delay;
+        let error_type = self.error_type;
         let stream = stream! {
             tokio::time::sleep(delay).await;
             yield Annotated {
@@ -2512,7 +2516,7 @@ impl
                 comment: None,
                 error: Some(
                     DynamoError::builder()
-                        .error_type(DynamoErrorType::ResourceExhausted)
+                        .error_type(error_type)
                         .message(OVERLOADED_MESSAGE)
                         .build(),
                 ),
@@ -2630,6 +2634,7 @@ async fn test_anthropic_pre_commit_backend_error_keeps_its_classification() {
     let (port, metrics, cancel_token, task) =
         start_anthropic_first_event_service(Arc::new(OverloadedEngine {
             delay: BACKEND_ERROR_DELAY,
+            error_type: DynamoErrorType::ResourceExhausted,
         }))
         .await;
 
@@ -2643,7 +2648,10 @@ async fn test_anthropic_pre_commit_backend_error_keeps_its_classification() {
     .await
     .expect("response headers did not arrive")
     .unwrap();
-    assert_eq!(response.status().as_u16(), 529);
+    assert_eq!(
+        response.status().as_u16(),
+        dynamo_error::http::overload_status_code().as_u16()
+    );
 
     wait_for_counter(
         &metrics,
@@ -2658,6 +2666,214 @@ async fn test_anthropic_pre_commit_backend_error_keeps_its_classification() {
 
     cancel_token.cancel();
     task.await.unwrap();
+}
+
+#[tokio::test]
+async fn first_output_rejections_count_capacity_but_not_rate_limits() {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for error_type in [
+        DynamoErrorType::WorkerOverloaded,
+        DynamoErrorType::RateLimited,
+    ] {
+        let (port, metrics, cancel_token, task) =
+            start_anthropic_first_event_service(Arc::new(OverloadedEngine {
+                delay: std::time::Duration::ZERO,
+                error_type,
+            }))
+            .await;
+        for (path, endpoint) in [
+            ("chat/completions", Endpoint::ChatCompletions),
+            ("responses", Endpoint::Responses),
+            ("messages", Endpoint::AnthropicMessages),
+        ] {
+            for (index, streaming) in [false, true].into_iter().enumerate() {
+                let body = match path {
+                    "responses" => {
+                        serde_json::json!({"model": DELAYED_ERROR_MODEL, "input": "hi", "stream": streaming})
+                    }
+                    "messages" => {
+                        let mut body = anthropic_stream_body();
+                        body["stream"] = serde_json::json!(streaming);
+                        body
+                    }
+                    _ => {
+                        serde_json::json!({"model": DELAYED_ERROR_MODEL, "messages": [{"role": "user", "content": "hi"}], "stream": streaming})
+                    }
+                };
+                let response = timeout(
+                    std::time::Duration::from_secs(5),
+                    client
+                        .post(format!("http://localhost:{port}/v1/{path}"))
+                        .json(&body)
+                        .send(),
+                )
+                .await
+                .expect("response headers did not arrive")
+                .unwrap();
+                let capacity = error_type == DynamoErrorType::WorkerOverloaded;
+                assert_eq!(
+                    response.status().as_u16(),
+                    if capacity {
+                        dynamo_error::http::overload_status_code().as_u16()
+                    } else {
+                        429
+                    }
+                );
+                assert_eq!(
+                    metrics.get_rejection_count(DELAYED_ERROR_MODEL, endpoint),
+                    if capacity { index as u64 + 1 } else { 0 },
+                );
+            }
+        }
+        cancel_token.cancel();
+        task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unary_first_output_rejections_count_capacity_but_not_rate_limits() {
+    for error_type in [
+        DynamoErrorType::WorkerOverloaded,
+        DynamoErrorType::RateLimited,
+    ] {
+        let (listener, port) = bind_random_port().await;
+        let service = HttpService::builder().port(port).build().unwrap();
+        for endpoint in [
+            EndpointType::Embedding,
+            EndpointType::Classify,
+            EndpointType::Rerank,
+            EndpointType::Pooling,
+            EndpointType::Audios,
+            EndpointType::Transcriptions,
+            EndpointType::Images,
+            EndpointType::Videos,
+        ] {
+            service.enable_model_endpoint(endpoint, true).unwrap();
+        }
+        let state = service.state_clone();
+        let engine = Arc::new(OverloadedEngine {
+            delay: std::time::Duration::ZERO,
+            error_type,
+        });
+        let card = ModelDeploymentCard::with_name_only(DELAYED_ERROR_MODEL);
+        let manager = state.manager();
+        manager
+            .add_embeddings_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine.clone())
+            .unwrap();
+        manager
+            .add_classify_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine.clone())
+            .unwrap();
+        manager
+            .add_rerank_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine.clone())
+            .unwrap();
+        manager
+            .add_pooling_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine.clone())
+            .unwrap();
+        manager
+            .add_audios_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine.clone())
+            .unwrap();
+        manager
+            .add_images_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine.clone())
+            .unwrap();
+        manager
+            .add_videos_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine.clone())
+            .unwrap();
+        manager
+            .add_transcriptions_model(DELAYED_ERROR_MODEL, card.mdcsum(), engine)
+            .unwrap();
+        let metrics = state.metrics_clone();
+        let cancel = CancellationToken::new();
+        let task = service.spawn_with_listener(cancel.clone(), listener).await;
+        wait_for_service_ready(port).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        for (path, endpoint, fields) in [
+            (
+                "embeddings",
+                Endpoint::Embeddings,
+                serde_json::json!({"input": "hi"}),
+            ),
+            (
+                "classify",
+                Endpoint::Classify,
+                serde_json::json!({"input": "hi"}),
+            ),
+            (
+                "rerank",
+                Endpoint::Rerank,
+                serde_json::json!({"query": "hi", "documents": ["hello"]}),
+            ),
+            (
+                "pooling",
+                Endpoint::Pooling,
+                serde_json::json!({"input": "hi"}),
+            ),
+            (
+                "audio/speech",
+                Endpoint::Audios,
+                serde_json::json!({"input": "hi", "voice": "alloy"}),
+            ),
+            (
+                "images/generations",
+                Endpoint::Images,
+                serde_json::json!({"prompt": "hi"}),
+            ),
+            (
+                "videos",
+                Endpoint::Videos,
+                serde_json::json!({"prompt": "hi", "stream": false}),
+            ),
+            (
+                "audio/transcriptions",
+                Endpoint::Transcriptions,
+                serde_json::json!({}),
+            ),
+        ] {
+            let request = client.post(format!("http://localhost:{port}/v1/{path}"));
+            let request = if matches!(endpoint, Endpoint::Transcriptions) {
+                request.multipart(
+                    reqwest::multipart::Form::new()
+                        .text("model", DELAYED_ERROR_MODEL)
+                        .part(
+                            "file",
+                            reqwest::multipart::Part::bytes(b"audio".to_vec())
+                                .file_name("sample.wav")
+                                .mime_str("audio/wav")
+                                .unwrap(),
+                        ),
+                )
+            } else {
+                let mut body = fields;
+                body["model"] = serde_json::json!(DELAYED_ERROR_MODEL);
+                request.json(&body)
+            };
+            let response = request.send().await.unwrap();
+            let capacity = error_type == DynamoErrorType::WorkerOverloaded;
+            assert_eq!(
+                response.status().as_u16(),
+                if capacity {
+                    dynamo_error::http::overload_status_code().as_u16()
+                } else {
+                    429
+                },
+                "{path}"
+            );
+            assert_eq!(
+                metrics.get_rejection_count(DELAYED_ERROR_MODEL, endpoint),
+                if capacity { 1 } else { 0 },
+                "{path}"
+            );
+        }
+        cancel.cancel();
+        timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
 }
 
 /// A client that hangs up during the pre-commit wait is a cancellation, not an

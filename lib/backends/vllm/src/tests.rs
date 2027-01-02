@@ -39,6 +39,28 @@ use dynamo_backend_common::transport::{json_to_struct_v14, struct_to_json_v14};
 use pb::kv_cache_parameters::EcTransferParamsEncoding::EcTransferParams;
 use pb::kv_cache_parameters::KvTransferParamsEncoding::KvTransferParams;
 
+#[test]
+fn paused_generation_is_overloaded_but_connection_failure_is_not() {
+    let paused = "Generation is paused. Please retry after it resumes.";
+    for (status, expected) in [
+        (
+            Status::unavailable(paused),
+            ErrorType::Backend(BackendError::WorkerOverloaded),
+        ),
+        (
+            Status::unavailable("connection refused"),
+            ErrorType::Backend(BackendError::CannotConnect),
+        ),
+        (
+            Status::internal(paused),
+            ErrorType::Backend(BackendError::Unknown),
+        ),
+    ] {
+        let error = crate::client::stream_status_to_dynamo("GenerateStream", status);
+        assert_eq!(error.error_type(), expected);
+    }
+}
+
 #[derive(Clone, Default)]
 struct FakeVllm {
     sequence_outputs: Option<Vec<pb::SequenceOutput>>,

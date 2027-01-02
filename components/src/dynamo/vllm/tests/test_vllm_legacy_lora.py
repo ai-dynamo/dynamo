@@ -22,6 +22,7 @@ from dynamo.common.constants import (  # noqa: E402
 )
 from dynamo.common.lora.manager import LoRAInfo  # noqa: E402
 from dynamo.llm import ModelType, WorkerType  # noqa: E402
+from dynamo.llm.exceptions import WorkerOverloaded  # noqa: E402
 from dynamo.vllm import handlers as handlers_mod  # noqa: E402
 from dynamo.vllm.cache_info import DYNAMO_KV_EVENT_BLOCK_SIZE_KEY  # noqa: E402
 
@@ -816,7 +817,7 @@ async def test_lora_admission_waits_for_pause_and_rejects_when_paused():
     allow_pause.set()
     pause_result = await pause_task
     assert pause_result["status"] == "ok"
-    with pytest.raises(RuntimeError, match="generation is paused"):
+    with pytest.raises(WorkerOverloaded, match="generation is paused"):
         await admission_task
 
     assert handler._lora_state.active_requests == {}
