@@ -439,6 +439,7 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 	for i := range spec.Components {
 		component := &spec.Components[i]
 		componentPath := componentsPath.Index(i)
+		componentFramework := opts.componentFrameworks[component.ComponentName]
 
 		// Ordinary Planners also attempt cleanup against the graph's Retune Leases.
 		if component.Retune != nil && component.Retune.Enabled {
@@ -504,15 +505,16 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 			if !opts.grovePathway {
 				allErrs = append(allErrs, field.Forbidden(modePath, opts.grovePathwayRequirement))
 			}
-			if spec.BackendFramework != string(dynamo.BackendFrameworkVLLM) {
-				detected := spec.BackendFramework
-				if detected == "" {
-					detected = unsetValue
-				}
+
+			// Resolve the backend as rendering does, so an unset component framework falls back to the command.
+			backendFramework, err := dynamo.DetermineBackendFrameworkForComponent(component, componentFramework)
+			if err != nil {
+				allErrs = append(allErrs, field.Invalid(modePath, gms.Mode, "the inter-pod GMS layout requires a consistent vLLM backend"))
+			} else if backendFramework != dynamo.BackendFrameworkVLLM {
 				allErrs = append(allErrs, field.Invalid(
 					modePath,
 					gms.Mode,
-					fmt.Sprintf("the inter-pod GMS layout is currently supported only for vLLM (detected backend: %s)", detected),
+					fmt.Sprintf("the inter-pod GMS layout is currently supported only for vLLM (detected backend: %s)", detectedBackendFramework(backendFramework)),
 				))
 			}
 		}
@@ -549,7 +551,6 @@ func (v *dynamoGraphDeploymentValidation) validateDynamoGraphDeploymentSpec(
 			}
 		}
 
-		componentFramework := opts.componentFrameworks[component.ComponentName]
 		allErrs = append(allErrs, validateElasticEPRequiresCommand(componentFramework, component, componentPath)...)
 		allErrs = append(allErrs, dynamo.ValidateSnapshotFailover(component, componentPath, componentFramework)...)
 
