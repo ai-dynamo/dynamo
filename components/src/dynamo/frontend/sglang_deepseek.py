@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .sglang_prompt_types import RenderedPrompt
+from .thinking import join_reasoning_segments
 
 try:
     import sglang.srt.parser.deepseek_recipe_renderer as recipe_renderer
@@ -151,17 +152,7 @@ def render_recipe_prompt(
             "continue_final_message with thinking is not supported "
             "with DeepSeek recipe encoding"
         )
-    messages = [
-        (
-            {
-                **m,
-                "reasoning_content": "\n".join(s for s in m["reasoning_content"] if s),
-            }
-            if isinstance(m.get("reasoning_content"), list)
-            else m
-        )
-        for m in messages
-    ]
+    messages = join_reasoning_segments(messages)
     # The caller already filters template tools; the host enforces tool choice.
     body = {
         "messages": messages,
