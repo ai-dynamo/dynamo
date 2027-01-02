@@ -4,6 +4,7 @@
 use dashmap::{DashMap, mapref::entry::Entry};
 
 use super::single::RequestId;
+use crate::wire::DispatchAttempt;
 use dynamo_router_protocol::attempt::{AttemptId, AttemptIdMinter};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 
@@ -18,6 +19,9 @@ struct BookingEntry {
     booking: RequestBooking,
     /// The peer router this booking mirrors; `None` for a local booking.
     replica_router_id: Option<u64>,
+    /// The owner's attempt id for a mirror, from its Add; `None` for a local booking or
+    /// an Add from an older router.
+    owner_attempt_id: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -32,6 +36,7 @@ impl RequestIndex {
         request_id: RequestId,
         worker: WorkerWithDpRank,
         replica_router_id: Option<u64>,
+        owner_attempt_id: Option<u64>,
     ) -> Result<AttemptId, WorkerWithDpRank> {
         match self.request_to_booking.entry(request_id) {
             Entry::Occupied(entry) => Err(entry.get().booking.worker),
@@ -40,6 +45,7 @@ impl RequestIndex {
                 entry.insert(BookingEntry {
                     booking: RequestBooking { worker, attempt_id },
                     replica_router_id,
+                    owner_attempt_id,
                 });
                 Ok(attempt_id)
             }
@@ -54,6 +60,7 @@ impl RequestIndex {
             BookingEntry {
                 booking: RequestBooking { worker, attempt_id },
                 replica_router_id: None,
+                owner_attempt_id: None,
             },
         );
     }
@@ -77,6 +84,28 @@ impl RequestIndex {
         self.request_to_booking
             .get(request_id)
             .map(|entry| (entry.booking, entry.replica_router_id))
+    }
+
+    /// [`Self::booking_and_replica_router`] plus the booking's dispatch attempt: this
+    /// router's own for a local booking, the owner's for a mirror whose Add carried one.
+    pub(super) fn booking_with_dispatch_attempt(
+        &self,
+        request_id: &str,
+        local_router_id: u64,
+    ) -> Option<(RequestBooking, Option<u64>, Option<DispatchAttempt>)> {
+        self.request_to_booking.get(request_id).map(|entry| {
+            let dispatch_attempt = match entry.replica_router_id {
+                None => Some(DispatchAttempt {
+                    router_id: local_router_id,
+                    attempt_id: entry.booking.attempt_id.get(),
+                }),
+                Some(router_id) => entry.owner_attempt_id.map(|attempt_id| DispatchAttempt {
+                    router_id,
+                    attempt_id,
+                }),
+            };
+            (entry.booking, entry.replica_router_id, dispatch_attempt)
+        })
     }
 
     pub(super) fn remove_request(&self, request_id: &RequestId) -> Option<WorkerWithDpRank> {
@@ -146,10 +175,10 @@ mod tests {
         let worker = WorkerWithDpRank::new(1, 0);
 
         index
-            .try_insert_request("req-1".to_string(), worker, None)
+            .try_insert_request("req-1".to_string(), worker, None, None)
             .unwrap();
         assert_eq!(
-            index.try_insert_request("req-1".to_string(), WorkerWithDpRank::new(2, 0), None),
+            index.try_insert_request("req-1".to_string(), WorkerWithDpRank::new(2, 0), None, None),
             Err(worker)
         );
         assert_eq!(index.worker_for("req-1"), Some(worker));

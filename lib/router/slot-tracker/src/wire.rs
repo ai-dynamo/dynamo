@@ -23,6 +23,14 @@ pub enum ActiveSequenceEventOrigin {
     Worker,
 }
 
+/// One dispatch attempt as its owner minted it: the owner router's replica id and the
+/// attempt id it booked. Attempt ids are per router, so only the pair is unique.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchAttempt {
+    pub router_id: u64,
+    pub attempt_id: u64,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ActiveSequenceEvent {
     pub request_id: String,
@@ -32,6 +40,10 @@ pub struct ActiveSequenceEvent {
     pub router_id: u64,
     #[serde(default)]
     pub origin: ActiveSequenceEventOrigin,
+    /// The owner's dispatch attempt: set on the owner's Add and on worker events that know
+    /// it; `None` from older senders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<DispatchAttempt>,
 }
 
 /// Active-sequence lifecycle events carried in publisher-queue arrival order.
@@ -127,7 +139,13 @@ mod tests {
         assert_eq!(unlabeled.router_id, legacy.router_id);
         assert_eq!(unlabeled.origin, legacy.origin);
         assert!(matches!(unlabeled.data, ActiveSequenceEventData::Free));
+        assert_eq!(unlabeled.attempt, None);
 
+        let mut unlabeled = unlabeled;
+        unlabeled.attempt = Some(DispatchAttempt {
+            router_id: 42,
+            attempt_id: 3,
+        });
         let bytes = rmp_serde::to_vec_named(&unlabeled).unwrap();
         let decoded: LegacyEventWithDemandLabel = rmp_serde::from_slice(&bytes).unwrap();
         assert_eq!(decoded.request_id, legacy.request_id);

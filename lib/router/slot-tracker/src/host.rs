@@ -18,8 +18,8 @@ pub use crate::multi_worker::{
 pub use crate::prompt_registry::WorkerLoadProjection;
 pub use crate::topology::WorkerDpRange;
 pub use crate::wire::{
-    ActiveSequenceEvent, ActiveSequenceEventData, ActiveSequenceEventOrigin, PrefillLoadHint,
-    SchedulerGroup, SchedulerLoad,
+    ActiveSequenceEvent, ActiveSequenceEventData, ActiveSequenceEventOrigin, DispatchAttempt,
+    PrefillLoadHint, SchedulerGroup, SchedulerLoad,
 };
 
 // What the frontend host (lib/frontend/llm) names beyond the lists above.

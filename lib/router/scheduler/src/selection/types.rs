@@ -22,6 +22,7 @@ use dynamo_kv_hashing::multimodal::BlockExtraInfo;
 use dynamo_kv_hints::{KvHintTransferWorkerMetadata, KvTransferEnforcement};
 use dynamo_router_protocol::worker::{DpRank, WorkerId, WorkerWithDpRank};
 use dynamo_session_affinity::WorkerAffinityTarget;
+use dynamo_slot_tracker::host::DispatchAttempt;
 
 use super::input::{MmRoutingInfoRequest, PromptRequest};
 
@@ -875,6 +876,10 @@ pub struct SelectResponse {
     /// advertises `router_hint`, when some policy returned an action.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kv_hint: Option<KvHint>,
+    /// The booked attempt, for the host to pass to its worker's event publisher.
+    /// Present only for bookings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<DispatchAttempt>,
 }
 
 /// Load snapshot of the chosen worker, as the scheduler projected it for this
@@ -904,6 +909,9 @@ pub struct ReservationResponse {
     /// policies added no action.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kv_hint: Option<KvHint>,
+    /// The booked attempt, for the host to pass to its worker's event publisher.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<DispatchAttempt>,
 }
 
 #[derive(Debug, Serialize)]

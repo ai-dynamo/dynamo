@@ -348,16 +348,24 @@ async def test_worker_publisher_updates_reservation_load(monkeypatch, unused_tcp
                 publisher.free("warmup")
                 await asyncio.sleep(0.01)
 
-        await service.select_and_reserve(
+        reservation = await service.select_and_reserve(
             {"model_name": "model", "token_ids": [5, 6, 7, 8], "selection_id": "target"}
         )
+        attempt = {
+            "attempt_router_id": reservation["attempt"]["router_id"],
+            "attempt_id": reservation["attempt"]["attempt_id"],
+        }
+        with pytest.raises(ValueError):
+            publisher.free("target", attempt_id=attempt["attempt_id"])
         assert load() == (1, 1, 4)
         active = service.loads(model_name="model")[0]
         assert active["expired_requests"] == 0
         assert isinstance(active["loads"][0]["oldest_request_age_secs"], int)
-        await asyncio.to_thread(publisher.mark_prefill_completed, "target")
+        await asyncio.to_thread(
+            lambda: publisher.mark_prefill_completed("target", **attempt)
+        )
         await wait_load((1, 1, 0))
-        await asyncio.to_thread(publisher.free, "target")
+        await asyncio.to_thread(lambda: publisher.free("target", **attempt))
         await wait_load((0, 0, 0))
         idle = service.loads(model_name="model")[0]
         assert "oldest_request_age_secs" not in idle["loads"][0]

@@ -2937,6 +2937,7 @@ async fn early_peer_accounting_follows_host_policy_without_granting_eligibility(
                     },
                     router_id: 99,
                     origin: Default::default(),
+                    attempt: None,
                 })
                 .await
                 .unwrap();
@@ -3003,6 +3004,7 @@ async fn mirrored_replica_bookings_are_indexed_until_freed() {
         data,
         router_id: 99,
         origin: Default::default(),
+        attempt: None,
     };
     let add = |request_id: &str| {
         peer_event(
@@ -3888,6 +3890,7 @@ async fn worker_free_releases_the_local_booking_without_republishing() {
             data: ActiveSequenceEventData::Free,
             router_id: 1,
             origin: dynamo_slot_tracker::host::ActiveSequenceEventOrigin::Worker,
+            attempt: None,
         })
         .await
         .unwrap();

@@ -1053,10 +1053,35 @@ class WorkerSequenceEventPublisher:
         """Bound endpoint, including the port selected by ZMQ."""
         ...
 
-    def mark_prefill_completed(self, request_id: str) -> None:
+    def mark_prefill_completed(
+        self,
+        request_id: str,
+        *,
+        attempt_router_id: Optional[int] = None,
+        attempt_id: Optional[int] = None,
+    ) -> None:
+        """Publish that ``request_id`` finished prefill on this worker.
+
+        Pass ``attempt_router_id`` and ``attempt_id`` together, from the
+        ``attempt`` of the booking's selection or reservation response, so a
+        router does not apply the event to a later attempt of the same request.
+        Only a booking that also carries an attempt is fenced: a router applies a
+        tagged event to a booking made without one. Raises ``ValueError`` when
+        only one of them is given.
+        """
         ...
 
-    def free(self, request_id: str) -> None:
+    def free(
+        self,
+        request_id: str,
+        *,
+        attempt_router_id: Optional[int] = None,
+        attempt_id: Optional[int] = None,
+    ) -> None:
+        """Publish that ``request_id`` finished on this worker.
+
+        The attempt arguments are as for ``mark_prefill_completed``.
+        """
         ...
 
     def close(self) -> None:

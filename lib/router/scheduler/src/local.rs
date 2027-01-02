@@ -37,8 +37,8 @@ use dynamo_kv_indexer::ResidentBlockCountsHandle;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_slot_tracker::WorkerDpRange;
 use dynamo_slot_tracker::{
-    ActiveSequencesMultiWorker, LifecycleMutationOutcome, PrefillCompletion, PrefillTokenDeltas,
-    SequenceError, SequencePublisher, SequenceRequest,
+    ActiveSequencesMultiWorker, DispatchAttempt, LifecycleMutationOutcome, PrefillCompletion,
+    PrefillTokenDeltas, SequenceError, SequencePublisher, SequenceRequest,
 };
 use dynamo_tokens::SequenceHash;
 use dynamo_worker_selection::SelectionTraceSpec;
@@ -679,6 +679,11 @@ where
     /// Whether `request_id` currently holds a booking on any worker.
     pub fn has_request(&self, request_id: &str) -> bool {
         self.slots.request_worker(request_id).is_some()
+    }
+
+    /// The dispatch attempt that peers and workers name for a booking made here.
+    pub fn dispatch_attempt(&self, attempt_id: AttemptId) -> DispatchAttempt {
+        self.slots.dispatch_attempt(attempt_id)
     }
 
     /// Whether `booking` still describes a live booking in the slot tracker.
@@ -2139,6 +2144,7 @@ mod tests {
                 data: ActiveSequenceEventData::MarkPrefillCompleted,
                 router_id: 1,
                 origin: ActiveSequenceEventOrigin::Worker,
+                attempt: None,
             })
             .unwrap();
 
@@ -2190,6 +2196,7 @@ mod tests {
                 data: ActiveSequenceEventData::Free,
                 router_id: 1,
                 origin: Default::default(),
+                attempt: None,
             })
             .unwrap();
 
@@ -2240,6 +2247,7 @@ mod tests {
                 data: ActiveSequenceEventData::Free,
                 router_id: 1,
                 origin: Default::default(),
+                attempt: None,
             })
             .unwrap();
 

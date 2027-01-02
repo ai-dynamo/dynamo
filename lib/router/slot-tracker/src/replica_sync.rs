@@ -18,7 +18,7 @@ use super::request_maps::RequestBooking;
 use super::single::{PrefillCompletion, RequestId};
 use crate::booking::SchedulerBookingDescriptor;
 use crate::wire::{
-    ActiveSequenceEvent, ActiveSequenceEventData, ActiveSequenceEventOrigin,
+    ActiveSequenceEvent, ActiveSequenceEventData, ActiveSequenceEventOrigin, DispatchAttempt,
     MAX_REPLICA_BATCH_DURATION, MAX_REPLICA_BATCH_EVENTS,
 };
 use dynamo_router_protocol::{attempt::AttemptId, worker::WorkerWithDpRank};
@@ -27,6 +27,14 @@ use dynamo_router_protocol::{attempt::AttemptId, worker::WorkerWithDpRank};
 const PENDING_WORKER_EVENT_TTL: Duration = Duration::from_secs(30);
 /// Most pending worker events kept; the oldest are dropped first.
 const PENDING_WORKER_EVENT_CAPACITY: usize = 65_536;
+
+/// Whether an event's dispatch attempt can belong to a booking's. Older senders carry
+/// none, so only two known, different attempts disagree.
+fn attempts_agree(booked: Option<DispatchAttempt>, event: Option<DispatchAttempt>) -> bool {
+    booked
+        .zip(event)
+        .is_none_or(|(booked, event)| booked == event)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingWorkerEvent {
@@ -40,20 +48,22 @@ enum PendingWorkerEvent {
 /// replicated `AddRequest`. The booking takes the event when it arrives: a freed
 /// request is not booked, and a prefill-completed one is booked as decoding.
 /// Each event records the booking it found here (`None` for none), so only the
-/// Add that replaces that booking takes it.
+/// Add that replaces that booking takes it, and its dispatch attempt, so an Add for
+/// another attempt does not. A request keeps one event per worker and attempt, so a
+/// late event of one attempt never displaces another attempt's.
 #[derive(Default)]
 pub(super) struct PendingWorkerEvents {
-    events: FxHashMap<
-        String,
-        (
-            WorkerWithDpRank,
-            PendingWorkerEvent,
-            Option<AttemptId>,
-            Instant,
-        ),
-    >,
-    /// Recording order, for expiry. May hold ids already taken.
+    events: FxHashMap<String, Vec<HeldWorkerEvent>>,
+    /// Recording order, for expiry. May hold events already taken.
     order: VecDeque<(Instant, String)>,
+}
+
+struct HeldWorkerEvent {
+    worker: WorkerWithDpRank,
+    event: PendingWorkerEvent,
+    held_against: Option<AttemptId>,
+    attempt: Option<DispatchAttempt>,
+    recorded_at: Instant,
 }
 
 impl PendingWorkerEvents {
@@ -63,6 +73,7 @@ impl PendingWorkerEvents {
         worker: WorkerWithDpRank,
         event: PendingWorkerEvent,
         held_against: Option<AttemptId>,
+        attempt: Option<DispatchAttempt>,
         now: Instant,
     ) {
         while let Some((recorded_at, _)) = self.order.front()
@@ -72,47 +83,68 @@ impl PendingWorkerEvents {
             let Some((recorded_at, request_id)) = self.order.pop_front() else {
                 break;
             };
-            if self
-                .events
-                .get(&request_id)
-                .is_some_and(|(_, _, _, at)| *at == recorded_at)
-            {
-                self.events.remove(&request_id);
-            }
-        }
-        match self.events.get_mut(&request_id) {
-            // A free supersedes an earlier prefill mark for the same booking.
-            Some(existing) if existing.0 == worker => {
-                if event == PendingWorkerEvent::Free {
-                    existing.1 = event;
-                    existing.2 = held_against;
+            if let Some(held) = self.events.get_mut(&request_id) {
+                held.retain(|held| held.recorded_at != recorded_at);
+                if held.is_empty() {
+                    self.events.remove(&request_id);
                 }
             }
-            _ => {
-                self.order.push_back((now, request_id.clone()));
-                self.events
-                    .insert(request_id, (worker, event, held_against, now));
-            }
         }
+        let held = self.events.entry(request_id.clone()).or_default();
+        if let Some(existing) = held
+            .iter_mut()
+            .find(|held| held.worker == worker && held.attempt == attempt)
+        {
+            // A free replaces a held prefill mark of its attempt.
+            if event == PendingWorkerEvent::Free {
+                existing.event = event;
+                existing.held_against = held_against;
+            }
+            return;
+        }
+        held.push(HeldWorkerEvent {
+            worker,
+            event,
+            held_against,
+            attempt,
+            recorded_at: now,
+        });
+        self.order.push_back((now, request_id));
     }
 
-    /// Take the event a booking of `request_id` on `worker` must honor, given the
-    /// booking its Add replaces (`None` for none).
+    /// Take the event a booking of `request_id` on `worker` for `attempt` must honor.
+    /// When both the Add and a held event carry an attempt, they must name the same
+    /// one, whatever booking the event was held against: an older attempt's late `Free`
+    /// may have freed that booking since. Otherwise the event must have been held against
+    /// the booking the Add replaces (`replaced`, `None` for none). A `Free` wins over a
+    /// mark. Every held event of the request is dropped here, so none touches a later
+    /// booking.
     fn take(
         &mut self,
         request_id: &str,
         worker: WorkerWithDpRank,
         replaced: Option<AttemptId>,
+        attempt: Option<DispatchAttempt>,
         now: Instant,
     ) -> Option<PendingWorkerEvent> {
         if self.events.is_empty() {
             return None;
         }
-        let (event_worker, event, held_against, recorded_at) = self.events.remove(request_id)?;
-        (event_worker == worker
-            && held_against == replaced
-            && now.duration_since(recorded_at) < PENDING_WORKER_EVENT_TTL)
-            .then_some(event)
+        let mut taken = None;
+        for held in self.events.remove(request_id)? {
+            let same_attempt = match (attempt, held.attempt) {
+                (Some(add), Some(event)) => add == event,
+                _ => held.held_against == replaced,
+            };
+            if held.worker == worker
+                && same_attempt
+                && now.duration_since(held.recorded_at) < PENDING_WORKER_EVENT_TTL
+                && taken != Some(PendingWorkerEvent::Free)
+            {
+                taken = Some(held.event);
+            }
+        }
+        taken
     }
 }
 
@@ -257,6 +289,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
             data,
             router_id,
             origin,
+            attempt,
         } = event;
 
         if origin == ActiveSequenceEventOrigin::Router && router_id == self.router_id {
@@ -293,6 +326,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                     &request_id,
                     event_worker,
                     stale.map(|stale| stale.attempt_id),
+                    attempt,
                     decay_now,
                 );
                 if let Some(stale) = stale {
@@ -305,6 +339,7 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                     request_id.clone(),
                     event_worker,
                     Some(router_id),
+                    attempt.map(|attempt| attempt.attempt_id),
                 ) else {
                     return;
                 };
@@ -363,18 +398,22 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                     self.apply_prefill_completed(&booking, decay_now, false, effects);
                 }
             }
-            // In both arms below, a worker's event for a worker other than the one booked
-            // waits like one with no booking: it may belong to a retry whose Add has yet
-            // to replace the stale mirror here.
+            // Both arms hold an event for another worker or attempt than the booked one: a
+            // retry's Add may follow; `take` gives it only to an Add of its own attempt.
             ActiveSequenceEventData::Free => {
-                let found = self.request_index.booking_for(&request_id);
-                let Some(current) = found.filter(|current| current.worker == event_worker) else {
+                let found = self
+                    .request_index
+                    .booking_with_dispatch_attempt(&request_id, self.router_id);
+                let Some((current, _, _)) = found.filter(|(current, _, booked_attempt)| {
+                    current.worker == event_worker && attempts_agree(*booked_attempt, attempt)
+                }) else {
                     if can_defer_worker_event {
                         self.pending_worker_events.lock().record(
                             request_id,
                             event_worker,
                             PendingWorkerEvent::Free,
-                            found.map(|found| found.attempt_id),
+                            found.map(|(found, _, _)| found.attempt_id),
+                            attempt,
                             decay_now,
                         );
                     }
@@ -383,16 +422,21 @@ impl<P: SequencePublisher + 'static> ActiveSequencesMultiWorker<P> {
                 self.free_replica_booking(&request_id, current, decay_now, effects);
             }
             ActiveSequenceEventData::MarkPrefillCompleted => {
-                let found = self.request_index.booking_and_replica_router(&request_id);
-                let Some((current, replica_router)) =
-                    found.filter(|(current, _)| current.worker == event_worker)
+                let found = self
+                    .request_index
+                    .booking_with_dispatch_attempt(&request_id, self.router_id);
+                let Some((current, replica_router, _)) =
+                    found.filter(|(current, _, booked_attempt)| {
+                        current.worker == event_worker && attempts_agree(*booked_attempt, attempt)
+                    })
                 else {
                     if can_defer_worker_event {
                         self.pending_worker_events.lock().record(
                             request_id,
                             event_worker,
                             PendingWorkerEvent::MarkPrefillCompleted,
-                            found.map(|(found, _)| found.attempt_id),
+                            found.map(|(found, _, _)| found.attempt_id),
+                            attempt,
                             decay_now,
                         );
                     }

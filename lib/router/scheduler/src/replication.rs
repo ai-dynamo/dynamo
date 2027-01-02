@@ -518,6 +518,7 @@ mod tests {
                 data: ActiveSequenceEventData::Free,
                 router_id: 42,
                 origin: Default::default(),
+                attempt: None,
             },
         }
     }
@@ -757,6 +758,7 @@ mod tests {
                     },
                     router_id: 99,
                     origin: Default::default(),
+                    attempt: None,
                 })
                 .expect("inbound channel has capacity");
         }

@@ -276,7 +276,8 @@ globally unique `selection_id`, or allow the service to generate one:
   },
   "effective_prefill_tokens": 384,
   "potential_decode_blocks": 212,
-  "decode_busy": false
+  "decode_busy": false,
+  "attempt": {"router_id": 8417203913, "attempt_id": 42}
 }
 ```
 
@@ -288,6 +289,16 @@ chosen worker once this request is decoding, including the request's own
 blocks. `decode_busy` compares it against the worker's `total_kv_blocks` at
 `conditional_disagg_decode_busy_threshold` and is omitted when either the
 threshold or the capacity is unknown.
+
+`attempt` names this booking: the `router_id` of the selector that booked it and
+the `attempt_id` that selector assigned. `select_and_reserve` and `POST /reservations`
+return it; `select` omits it. If your workers publish their own prefill-complete
+and free events with `WorkerSequenceEventPublisher`, pass the two values as
+`attempt_router_id` and `attempt_id`. Selectors then hold a late event from an
+earlier attempt of the same `selection_id`, so it cannot change the load of a
+retry booked on the same worker. This needs an attempt on both sides: a selector
+applies an event to a booking it holds without an attempt, such as one replicated
+from an older selector, whether or not the event names an attempt.
 
 A booking response may also carry a `kv_hint` when another worker of the same
 backend role holds a

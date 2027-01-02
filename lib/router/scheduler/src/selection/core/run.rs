@@ -198,6 +198,7 @@ impl SelectionCore {
             routing_hashes: _,
             shared_cache_hits: _,
             booking: _,
+            attempt,
             backend_priority: _,
             policy_class: _,
         } = selected;
@@ -242,6 +243,7 @@ impl SelectionCore {
             decode_busy,
             worker_load,
             kv_hint,
+            attempt,
         }
     }
 
@@ -555,6 +557,9 @@ impl SelectionCore {
         // The routing hashes go to exactly one of: the reservation recorded
         // now, or the replay cache a later reservation records from.
         let mut routing_hashes = routing_hashes;
+        let attempt = booking
+            .as_ref()
+            .map(|booking| entry.scheduler.dispatch_attempt(booking.attempt_id()));
         let booking = if let Some(claim) = claim {
             let Some(booking) = booking else {
                 return Err(SelectionError::Internal(
@@ -630,6 +635,7 @@ impl SelectionCore {
             routing_hashes: returned_routing_hashes,
             shared_cache_hits: host_shared_cache_hits,
             booking,
+            attempt,
             backend_priority,
             policy_class,
         }))

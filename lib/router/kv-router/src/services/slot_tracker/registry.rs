@@ -545,6 +545,7 @@ mod tests {
                 },
                 router_id,
                 origin: Default::default(),
+                attempt: None,
             },
         }
     }

@@ -2003,24 +2003,31 @@ async fn worker_events_release_peer_load_after_router_shutdown() {
     wait_for_service_load(&service_b, 1, 1, 4).await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while service_load(&service_a) != (0, 0, 0) || service_load(&service_b) != (0, 0, 0) {
-            worker.free("warmup").unwrap();
+            worker.free("warmup", None).unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .expect("worker free never reached both selectors");
 
-    service_a
+    let attempt = service_a
         .select_and_reserve(reserve("target", [5, 6, 7, 8]))
         .await
-        .unwrap();
+        .unwrap()
+        .attempt;
+    assert!(attempt.is_some());
     wait_for_service_load(&service_b, 1, 1, 4).await;
     service_a.shutdown().await;
     drop(service_a);
 
-    worker.mark_prefill_completed("target").unwrap();
+    // A superseded attempt's `Free` leaves the mirror only if the replicated Add carried
+    // the attempt.
+    let mut superseded = attempt.unwrap();
+    superseded.attempt_id += 1;
+    worker.free("target", Some(superseded)).unwrap();
+    worker.mark_prefill_completed("target", attempt).unwrap();
     wait_for_service_load(&service_b, 1, 1, 0).await;
-    worker.free("target").unwrap();
+    worker.free("target", attempt).unwrap();
     wait_for_service_load(&service_b, 0, 0, 0).await;
     service_b.shutdown().await;
 }

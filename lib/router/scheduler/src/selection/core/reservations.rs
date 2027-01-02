@@ -436,6 +436,7 @@ impl SelectionCore {
         if let Some(hashes) = routing_hashes {
             self.record_routing_decision(&entry, worker, hashes).await;
         }
+        let attempt = entry.scheduler.dispatch_attempt(booking.attempt_id());
         claim.install(booking, affinity_lease)?;
 
         Ok(ReservationResponse {
@@ -446,6 +447,7 @@ impl SelectionCore {
             dp_rank: worker.dp_rank,
             endpoint,
             kv_hint,
+            attempt: Some(attempt),
         })
     }
 

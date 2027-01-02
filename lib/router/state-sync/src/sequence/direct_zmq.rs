@@ -224,6 +224,7 @@ mod tests {
             },
             router_id: 99,
             origin: Default::default(),
+            attempt: None,
         }
     }
 

@@ -1252,6 +1252,7 @@ async fn mark_prefill_complete(shared: &Shared, index: usize) {
         data: ActiveSequenceEventData::MarkPrefillCompleted,
         router_id: booking.worker.worker_id,
         origin: ActiveSequenceEventOrigin::Worker,
+        attempt: None,
     };
     // A full channel drops the mark, as the frontend's ingress does; it counts them too.
     if shared.host.inbound.try_send(mark).is_err() {

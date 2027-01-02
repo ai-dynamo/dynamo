@@ -35,6 +35,8 @@ mod tests;
 
 #[cfg(feature = "replica-sync-zmq")]
 pub use crate::services::common::replica_sync::ReplicaPeerError;
+#[cfg(feature = "replica-sync-zmq")]
+pub use dynamo_slot_tracker::host::DispatchAttempt;
 #[cfg(all(
     feature = "http",
     feature = "ingest-zmq",

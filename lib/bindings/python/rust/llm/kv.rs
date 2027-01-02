@@ -83,6 +83,24 @@ pub(crate) struct WorkerSequenceEventPublisher {
     endpoint: String,
 }
 
+/// The attempt a worker event names, from the booking response's `attempt` fields.
+#[cfg(feature = "select-service")]
+fn dispatch_attempt(
+    router_id: Option<u64>,
+    attempt_id: Option<u64>,
+) -> PyResult<Option<selection::DispatchAttempt>> {
+    match (router_id, attempt_id) {
+        (Some(router_id), Some(attempt_id)) => Ok(Some(selection::DispatchAttempt {
+            router_id,
+            attempt_id,
+        })),
+        (None, None) => Ok(None),
+        _ => Err(PyValueError::new_err(
+            "attempt_router_id and attempt_id must be given together",
+        )),
+    }
+}
+
 #[cfg(feature = "select-service")]
 impl WorkerSequenceEventPublisher {
     fn publisher(
@@ -125,18 +143,32 @@ impl WorkerSequenceEventPublisher {
         &self.endpoint
     }
 
-    fn mark_prefill_completed(&self, request_id: &str) -> PyResult<()> {
+    #[pyo3(signature = (request_id, *, attempt_router_id=None, attempt_id=None))]
+    fn mark_prefill_completed(
+        &self,
+        request_id: &str,
+        attempt_router_id: Option<u64>,
+        attempt_id: Option<u64>,
+    ) -> PyResult<()> {
+        let attempt = dispatch_attempt(attempt_router_id, attempt_id)?;
         if let Some(publisher) = self.publisher().as_mut() {
             publisher
-                .mark_prefill_completed(request_id)
+                .mark_prefill_completed(request_id, attempt)
                 .map_err(to_pyerr)?;
         }
         Ok(())
     }
 
-    fn free(&self, request_id: &str) -> PyResult<()> {
+    #[pyo3(signature = (request_id, *, attempt_router_id=None, attempt_id=None))]
+    fn free(
+        &self,
+        request_id: &str,
+        attempt_router_id: Option<u64>,
+        attempt_id: Option<u64>,
+    ) -> PyResult<()> {
+        let attempt = dispatch_attempt(attempt_router_id, attempt_id)?;
         if let Some(publisher) = self.publisher().as_mut() {
-            publisher.free(request_id).map_err(to_pyerr)?;
+            publisher.free(request_id, attempt).map_err(to_pyerr)?;
         }
         Ok(())
     }

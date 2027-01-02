@@ -5,7 +5,7 @@ use anyhow::{Result, anyhow};
 use dynamo_router_protocol::worker::WorkerWithDpRank;
 use dynamo_scheduler::ScopedReplicaEvent;
 use dynamo_slot_tracker::host::{
-    ActiveSequenceEvent, ActiveSequenceEventData, ActiveSequenceEventOrigin,
+    ActiveSequenceEvent, ActiveSequenceEventData, ActiveSequenceEventOrigin, DispatchAttempt,
 };
 
 use crate::services::common::replica_sync::REPLICA_TOPIC;
@@ -42,6 +42,7 @@ impl WorkerSequenceEventPublisher {
                     data: ActiveSequenceEventData::Free,
                     router_id: 0,
                     origin: ActiveSequenceEventOrigin::Worker,
+                    attempt: None,
                 },
             },
         })
@@ -51,18 +52,35 @@ impl WorkerSequenceEventPublisher {
         &self.endpoint
     }
 
-    pub fn mark_prefill_completed(&mut self, request_id: &str) -> Result<()> {
-        self.publish(request_id, ActiveSequenceEventData::MarkPrefillCompleted)
+    /// `attempt` is the booking's from its selection response; `None` when the host does not
+    /// know it, and then a retry booked on this worker can take the completion.
+    pub fn mark_prefill_completed(
+        &mut self,
+        request_id: &str,
+        attempt: Option<DispatchAttempt>,
+    ) -> Result<()> {
+        self.publish(
+            request_id,
+            ActiveSequenceEventData::MarkPrefillCompleted,
+            attempt,
+        )
     }
 
-    pub fn free(&mut self, request_id: &str) -> Result<()> {
-        self.publish(request_id, ActiveSequenceEventData::Free)
+    /// `attempt` as for [`Self::mark_prefill_completed`].
+    pub fn free(&mut self, request_id: &str, attempt: Option<DispatchAttempt>) -> Result<()> {
+        self.publish(request_id, ActiveSequenceEventData::Free, attempt)
     }
 
-    fn publish(&mut self, request_id: &str, data: ActiveSequenceEventData) -> Result<()> {
+    fn publish(
+        &mut self,
+        request_id: &str,
+        data: ActiveSequenceEventData,
+        attempt: Option<DispatchAttempt>,
+    ) -> Result<()> {
         self.event.event.request_id.clear();
         self.event.event.request_id.push_str(request_id);
         self.event.event.data = data;
+        self.event.event.attempt = attempt;
         let payload = rmp_serde::to_vec_named(&self.event)?;
         self.socket
             .send_multipart([REPLICA_TOPIC, payload.as_slice()], zmq::DONTWAIT)?;

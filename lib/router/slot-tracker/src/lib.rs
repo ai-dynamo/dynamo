@@ -44,7 +44,7 @@ pub use prompt_registry::{PotentialLoadMaps, WorkerLoadProjection};
 pub use single::{PrefillCompletion, RequestId};
 pub use topology::{MAX_DATA_PARALLEL_RANKS_PER_WORKER, WorkerDpRange, WorkerTopologyError};
 pub use wire::{
-    ActiveSequenceEvent, ActiveSequenceEventBatch, ActiveSequenceEventData,
+    ActiveSequenceEvent, ActiveSequenceEventBatch, ActiveSequenceEventData, DispatchAttempt,
     MAX_REPLICA_BATCH_DURATION, MAX_REPLICA_BATCH_EVENTS, PrefillLoadHint, SchedulerGroup,
     SchedulerLoad,
 };

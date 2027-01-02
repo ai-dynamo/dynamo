@@ -20,6 +20,7 @@ use dynamo_admission::QueueRejection;
 use dynamo_kv_hashing::LocalBlockHash;
 use dynamo_router_protocol::worker::{WorkerId, WorkerWithDpRank};
 use dynamo_session_affinity::WorkerAffinityTarget;
+use dynamo_slot_tracker::host::DispatchAttempt;
 use dynamo_worker_selection::SharedCacheHits;
 
 use super::super::error::SelectionError;
@@ -152,6 +153,8 @@ pub struct Selected {
     /// The booking's handle; `Lease` admission only. Dropping it frees the
     /// booking, `commit` hands it to the caller's own cleanup.
     pub booking: Option<BookingHandle>,
+    /// The booked attempt as peers and workers name it; absent when nothing was booked.
+    pub attempt: Option<DispatchAttempt>,
     /// Set by the request classifier for the engine's own admission order.
     pub backend_priority: Option<i32>,
     /// The policy class the request classifier set, when it overrode the request's.

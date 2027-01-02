@@ -38,6 +38,10 @@ and active-sequence accounting. Keep these implementation invariants explicit:
   briefly, so the late booking cannot restore finished load.
 - External hosts use `WorkerSequenceEventPublisher` to encode and publish these
   events without depending on the replica wire format. Delivery is best effort.
+  A host passes the `attempt` from the booking response with each event; a
+  selector holds an event for a different attempt of the same request, so it
+  never frees or marks the current booking. Only bookings and events that both
+  carry an attempt are fenced; an untagged booking takes any event for its worker.
 - **NOTE:** Output-block updates remain local. They are deliberately excluded
   from replica sync because their frequency would consume disproportionate
   network bandwidth.

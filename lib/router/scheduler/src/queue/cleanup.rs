@@ -204,6 +204,11 @@ impl std::fmt::Debug for BookingHandle {
 }
 
 impl BookingHandle {
+    /// The attempt this handle guards.
+    pub fn attempt_id(&self) -> AttemptId {
+        self.booking.attempt_id
+    }
+
     /// Hand the booking to a longer-lived owner; the handle stops guarding it.
     #[must_use]
     pub fn commit(mut self) -> SchedulerBookingDescriptor {
