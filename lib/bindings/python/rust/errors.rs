@@ -52,7 +52,8 @@ pyo3::create_exception!(dynamo._core, WorkerDraining, WorkerUnavailable);
 // lets it escape answers with the backend's status, because
 // `map_python_exception` restores the original error.
 //
-// `Client` and `KvRouter` streams also preserve classified client errors.
+// `Client` and `KvRouter` streams also preserve classified client errors and
+// request deadlines.
 // They leave transport and server errors unclassified: forwarding another
 // worker's `Disconnected` could stop routing to the relay itself.
 pyo3::create_exception!(
@@ -313,9 +314,9 @@ fn invalid_request_client_message(error: &DynamoError) -> Option<String> {
 /// InvalidRequest raises a typed `InvalidArgument`, carrying the producer's
 /// public message or the generic label when there is none; diagnostic text must
 /// never be promoted into a public `InvalidArgument` message. Other client
-/// errors and all `RoutedEngine` errors raise a [`RoutedEngineError`] that keeps
-/// the backend's `DynamoError`. Relayed transport and server errors remain plain
-/// `ValueError`s.
+/// errors, request deadlines and all `RoutedEngine` errors raise a
+/// [`RoutedEngineError`] that keeps the backend's `DynamoError`. Relayed
+/// transport and server errors remain plain `ValueError`s.
 pub(crate) fn check_response_error<R>(
     response: Annotated<R>,
     routed_engine: bool,
@@ -345,7 +346,8 @@ pub(crate) fn check_response_error<R>(
             | ErrorClass::UnsupportedMedia
             | ErrorClass::RateLimited
     );
-    Err(if routed_engine || is_client_error {
+    let is_request_deadline = error.reason().as_str() == "request.deadline_exceeded";
+    Err(if routed_engine || is_client_error || is_request_deadline {
         routed_engine_error(&error, message)
     } else {
         pyo3::exceptions::PyValueError::new_err(message)

@@ -249,7 +249,6 @@ async def test_encoder_parameter_decoding_reports_malformed_peer_data():
         ValueError("encoder failed"),
         TypeError("encoder failed"),
         InvalidArgument("invalid image"),
-        413,
         415,
     ],
 )

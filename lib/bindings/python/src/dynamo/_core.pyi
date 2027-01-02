@@ -3569,8 +3569,8 @@ class RoutedEngineError(ValueError):
     Raised for every classified error except a validation error, which raises
     `InvalidArgument`. A chat engine that lets it escape answers with the
     backend's status, because the original error is restored. `Client` and
-    `KvRouter` streams also preserve classified client errors this way, while
-    transport and server errors remain plain `ValueError`s.
+    `KvRouter` streams also preserve classified client errors and request
+    deadlines this way. Transport and server errors remain plain `ValueError`s.
     """
 
     ...

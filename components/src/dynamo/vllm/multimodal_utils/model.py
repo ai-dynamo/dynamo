@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -349,15 +349,19 @@ def construct_qwen_decode_mm_data(
     )
     if construct_qwen_decode_mm_data._counter > max_val:  # type: ignore[attr-defined]
         construct_qwen_decode_mm_data._counter = 0  # type: ignore[attr-defined]
-    image_embeds = torch.full(
-        embeddings_shape, fill_value=fill_value, dtype=dtype, device="cpu"
-    )
+    try:
+        image_embeds = torch.full(
+            embeddings_shape, fill_value=fill_value, dtype=dtype, device="cpu"
+        )
+        image_grid = torch.tensor(image_grid_thw)
+    except (ValueError, TypeError) as error:
+        raise RuntimeError("Invalid Qwen decode embedding metadata") from error
     if image_embeds.ndim == 3:
         image_embeds = image_embeds.squeeze(0)
 
     return {
         "image": {
             "image_embeds": image_embeds,
-            "image_grid_thw": torch.tensor(image_grid_thw),
+            "image_grid_thw": image_grid,
         }
     }

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
@@ -347,6 +347,32 @@ async def test_load_audio_batch_reads_decoded_variant(monkeypatch):
         decoded_item,
         return_metadata=True,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sample_rate", ["bad", None])
+async def test_decoded_audio_rejects_invalid_sample_rate(monkeypatch, sample_rate):
+    loader = AudioLoader(enable_frontend_decoding=False)
+    loader._enable_frontend_decoding = True
+    loader._nixl_connector = object()
+    read_decoded = AsyncMock(
+        return_value=(np.zeros(4, dtype=np.float32), {"sample_rate": sample_rate})
+    )
+    monkeypatch.setattr(
+        audio_loader_module, "read_decoded_media_via_nixl", read_decoded
+    )
+
+    with pytest.raises(
+        RuntimeError, match="Invalid decoded audio sample rate"
+    ) as error:
+        await loader._load_decoded_audio({"shape": [4]})
+    assert isinstance(error.value.__cause__, (ValueError, TypeError))
+
+    with pytest.raises(
+        Exception, match="Invalid decoded audio sample rate"
+    ) as batch_error:
+        await loader.load_audio_batch([{"Decoded": {"shape": [4]}}])
+    assert type(batch_error.value) is Exception
 
 
 @pytest.mark.asyncio

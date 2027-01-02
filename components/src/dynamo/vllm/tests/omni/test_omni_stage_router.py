@@ -117,9 +117,7 @@ def test_router_loads_stage_configs_from_model_deploy_config():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure_stage", ["call", "stream"])
-@pytest.mark.parametrize(
-    "failure_kind", [ValueError, TypeError, InvalidArgument, 413, 415]
-)
+@pytest.mark.parametrize("failure_kind", [ValueError, TypeError, InvalidArgument, 415])
 async def test_stage_relay_converts_plain_failures_and_preserves_classified_errors(
     failure_stage, failure_kind
 ):

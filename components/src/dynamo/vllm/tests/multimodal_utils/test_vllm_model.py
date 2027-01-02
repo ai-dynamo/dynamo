@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Unit tests for dynamo.vllm.multimodal_utils.model."""
@@ -56,6 +56,19 @@ class TestMultiModalUtils:
 
         with pytest.raises(RuntimeError, match="embeddings_shape is required"):
             construct_qwen_decode_mm_data([(1, 3, 1024)], None, "req-1")
+
+    @pytest.mark.parametrize(
+        "image_grid, embedding_shape",
+        [([(1, 2, 2)], ["bad"]), ([["bad"]], [1, 2])],
+    )
+    def test_decode_rejects_malformed_tensor_metadata(
+        self, image_grid, embedding_shape
+    ):
+        with pytest.raises(
+            RuntimeError, match="Invalid Qwen decode embedding metadata"
+        ) as error:
+            construct_qwen_decode_mm_data(image_grid, embedding_shape, "req-1")
+        assert isinstance(error.value.__cause__, (ValueError, TypeError))
 
 
 class TestLoadVisionModel:

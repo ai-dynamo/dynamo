@@ -25,7 +25,11 @@ from transformers import AutoTokenizer
 from dynamo._core import Client, Context
 from dynamo.common.http import fetch_bytes
 from dynamo.common.http.media_reference import max_media_bytes
-from dynamo.common.http.url_validator import UrlValidationPolicy, validate_media_url
+from dynamo.common.http.url_validator import (
+    UrlValidationError,
+    UrlValidationPolicy,
+    validate_media_url,
+)
 from dynamo.common.memory.multimodal_embedding_cache_manager import (
     CachedEmbedding,
     MultimodalEmbeddingCacheManager,
@@ -914,17 +918,22 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         reject_unsupported_multimodal_uuids(request.get("multi_modal_uuids"))
         mm_data = request.get("multi_modal_data")
         if not mm_data:
-            raise ValueError("multi_modal_data is required for the encode worker.")
+            raise RuntimeError("multi_modal_data is required for the encode worker.")
         if not isinstance(mm_data, dict):
-            raise ValueError("multi_modal_data must be an object.")
+            raise RuntimeError("multi_modal_data must be an object.")
 
         image_items = mm_data.get(IMAGE_URL_KEY, [])
         if not isinstance(image_items, list):
-            raise ValueError("multi_modal_data.image_url must be a list.")
-        video_urls = extract_media_urls(mm_data, VIDEO_URL_KEY) or []
+            raise RuntimeError("multi_modal_data.image_url must be a list.")
+        try:
+            video_urls = extract_media_urls(mm_data, VIDEO_URL_KEY) or []
+        except UrlValidationError:
+            raise
+        except (ValueError, TypeError) as error:
+            raise RuntimeError("Invalid encode worker video handoff") from error
 
         if not image_items and not video_urls:
-            raise ValueError(
+            raise RuntimeError(
                 "multi_modal_data must contain image_url or video_url entries."
             )
 
@@ -936,13 +945,13 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
         if isinstance(item, str):
             return URL_VARIANT_KEY, item
         if not isinstance(item, dict):
-            raise ValueError(f"Unsupported {media_name} data variant: {item}")
+            raise RuntimeError(f"Unsupported {media_name} data variant: {item}")
 
         variants = [
             key for key in (URL_VARIANT_KEY, DECODED_VARIANT_KEY) if key in item
         ]
         if len(variants) != 1:
-            raise ValueError(f"Unsupported {media_name} data variant: {item}")
+            raise RuntimeError(f"Unsupported {media_name} data variant: {item}")
         variant = variants[0]
         return variant, item[variant]
 
@@ -972,7 +981,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
             if variant == URL_VARIANT_KEY:
                 url = value
                 if not isinstance(url, str):
-                    raise ValueError(f"Unsupported image data variant: {item}")
+                    raise RuntimeError(f"Unsupported image data variant: {item}")
                 encoder_inputs[index] = url
                 if cache is not None:
                     cache_keys[index] = scope_image_cache_key(
@@ -983,7 +992,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 continue
 
             if not isinstance(value, dict):
-                raise ValueError(f"Unsupported image data variant: {item}")
+                raise RuntimeError(f"Unsupported image data variant: {item}")
             if image_loader is None:
                 raise RuntimeError(
                     "Received frontend-decoded images but --frontend-decoding "
@@ -1022,7 +1031,7 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
                 raise RuntimeError("Frontend image loader is not initialized")
             decoded_images = await image_loader.load_image_batch(decoded_items)
             if len(decoded_images) != len(decoded_indices):
-                raise ValueError(
+                raise RuntimeError(
                     "Decoded image count mismatch: "
                     f"expected {len(decoded_indices)}, got {len(decoded_images)}"
                 )
@@ -1051,13 +1060,18 @@ class MultimodalEncodeWorkerHandler(BaseWorkerHandler[SglangMultimodalRequest, s
             raw_request: PreprocessedRequest dict from the Rust frontend.
             context: Context object for cancellation handling.
         """
-        if isinstance(raw_request, str):
-            raw_request = json.loads(raw_request)
+        try:
+            if isinstance(raw_request, str):
+                raw_request = json.loads(raw_request)
+            preprocessed_request = PreprocessedRequest.model_validate(raw_request)
+        except (DynamoException, RoutedEngineError):
+            raise
+        except (ValueError, TypeError) as error:
+            raise RuntimeError("Invalid SGLang encode worker handoff") from error
 
         # Keep URL inputs on SGLang's existing loading path and materialize only
         # frontend-decoded images received through NIXL.
         image_items, video_urls = self._extract_media_inputs(raw_request)
-        preprocessed_request = PreprocessedRequest.model_validate(raw_request)
         allowed_oov_ids = frozenset(
             token_id
             for media_inputs, token_id in (

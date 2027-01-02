@@ -61,7 +61,8 @@ def test_relayed_server_error_remains_unclassified():
 
 
 @pytest.mark.parametrize(
-    "status, expected_class", [(413, "PayloadTooLarge"), (415, "UnsupportedMedia")]
+    "status, expected_class",
+    [(408, "DeadlineExceeded"), (413, "PayloadTooLarge"), (415, "UnsupportedMedia")],
 )
 def test_relayed_client_media_error_keeps_its_class(status, expected_class):
     with pytest.raises(RoutedEngineError) as raised:

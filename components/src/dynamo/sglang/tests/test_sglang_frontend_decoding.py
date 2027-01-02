@@ -18,6 +18,7 @@ from PIL import Image
 
 from dynamo._core import _raise_routed_http_error
 from dynamo.common.constants import DisaggregationMode, EmbeddingTransferMode
+from dynamo.common.http.url_validator import UrlValidationError
 from dynamo.common.memory.multimodal_embedding_cache_manager import (
     MultimodalEmbeddingCacheManager,
 )
@@ -32,6 +33,9 @@ from dynamo.sglang.request_handlers.llm.decode_handler import (
     FrontendDecodedVideo,
 )
 from dynamo.sglang.request_handlers.llm.prefill_handler import PrefillWorkerHandler
+from dynamo.sglang.request_handlers.multimodal import (
+    encode_worker_handler as encode_module,
+)
 from dynamo.sglang.request_handlers.multimodal.encode_worker_handler import (
     Modality,
     MultimodalEncodeWorkerHandler,
@@ -254,7 +258,6 @@ async def test_encode_worker_caches_frontend_decoded_image(caplog):
         ValueError("worker failed"),
         TypeError("worker failed"),
         InvalidArgument("invalid media"),
-        413,
         415,
     ],
 )
@@ -379,6 +382,75 @@ async def test_encode_worker_skips_image_cache_keys_when_cache_is_disabled():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("payload", ["not-json", {"token_ids": "bad"}, []])
+async def test_encode_worker_rejects_malformed_handoff_before_loading(payload):
+    handler = MultimodalEncodeWorkerHandler.__new__(MultimodalEncodeWorkerHandler)
+    handler._prepare_image_inputs = AsyncMock()
+
+    with pytest.raises(
+        RuntimeError, match="Invalid SGLang encode worker handoff"
+    ) as error:
+        async for _ in handler.generate(payload, context=None):
+            pass
+
+    assert isinstance(error.value.__cause__, (ValueError, TypeError))
+    handler._prepare_image_inputs.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mm_data",
+    [None, 1, {"image_url": 1}, {"video_url": 1}, {"image_url": []}],
+)
+async def test_encode_worker_rejects_malformed_media_groups(mm_data):
+    handler = MultimodalEncodeWorkerHandler.__new__(MultimodalEncodeWorkerHandler)
+    handler._prepare_image_inputs = AsyncMock()
+    request = {
+        "token_ids": [1],
+        "stop_conditions": {"max_tokens": 8},
+        "sampling_options": {"temperature": 0.0},
+        "multi_modal_data": mm_data,
+    }
+
+    with pytest.raises(RuntimeError):
+        async for _ in handler.generate(request, context=None):
+            pass
+    handler._prepare_image_inputs.assert_not_called()
+
+
+def test_encode_worker_keeps_cache_uuid_client_error():
+    handler = MultimodalEncodeWorkerHandler.__new__(MultimodalEncodeWorkerHandler)
+    with pytest.raises(ValueError, match="Cache UUIDs are supported only"):
+        handler._extract_media_inputs({"multi_modal_uuids": {"image": ["cached"]}})
+
+
+def test_encode_worker_keeps_video_url_policy_error(monkeypatch):
+    handler = MultimodalEncodeWorkerHandler.__new__(MultimodalEncodeWorkerHandler)
+    error = UrlValidationError("video URL is blocked")
+    monkeypatch.setattr(encode_module, "extract_media_urls", Mock(side_effect=error))
+
+    with pytest.raises(UrlValidationError) as raised:
+        handler._extract_media_inputs({"multi_modal_data": {"video_url": ["blocked"]}})
+    assert raised.value is error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", [ValueError("invalid image"), InvalidArgument("invalid image")]
+)
+async def test_encode_worker_keeps_image_loading_client_error(error):
+    handler = MultimodalEncodeWorkerHandler.__new__(MultimodalEncodeWorkerHandler)
+    handler._embedding_cache = None
+    handler._image_loader = SimpleNamespace(
+        load_image_batch=AsyncMock(side_effect=error)
+    )
+
+    with pytest.raises(type(error)) as raised:
+        await handler._prepare_image_inputs([{"Decoded": {"shape": [4, 4, 3]}}])
+    assert raised.value is error
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("media_key", ["image_url", "video_url"])
 async def test_encode_worker_rejects_ambiguous_media_variant(media_key):
     handler = MultimodalEncodeWorkerHandler.__new__(MultimodalEncodeWorkerHandler)
@@ -399,11 +471,14 @@ async def test_encode_worker_rejects_ambiguous_media_variant(media_key):
     message = f"Unsupported {media_key[:-4]} data variant"
     if media_key == "image_url":
         image_items, _ = handler._extract_media_inputs(request)
-        with pytest.raises(ValueError, match=message):
+        with pytest.raises(RuntimeError, match=message):
             await handler._prepare_image_inputs(image_items)
     else:
-        with pytest.raises(ValueError, match="Unsupported video_url item"):
+        with pytest.raises(
+            RuntimeError, match="Invalid encode worker video handoff"
+        ) as error:
             handler._extract_media_inputs(request)
+        assert isinstance(error.value.__cause__, ValueError)
 
 
 @pytest.mark.asyncio

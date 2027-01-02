@@ -236,10 +236,13 @@ fn validate_request(request: &PreprocessedRequest) -> Result<(), DynamoError> {
             "prompt embeddings are not supported by the LPX sidecar",
         ));
     }
-    if request.multi_modal_data.is_some()
-        || request.mm_routing_info.is_some()
-        || request.encoder_result.is_some()
-    {
+    if request.encoder_result.is_some() {
+        return Err(backend_error(
+            BackendError::Unknown,
+            "an encoder handoff is not supported by the LPX sidecar",
+        ));
+    }
+    if request.multi_modal_data.is_some() || request.mm_routing_info.is_some() {
         return Err(invalid_argument(
             "multimodal requests are not supported by the LPX sidecar",
         ));

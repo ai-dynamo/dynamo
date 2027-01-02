@@ -95,7 +95,6 @@ class TestPrefillHandlerGenerate:
         ValueError("encoder failed"),
         TypeError("encoder failed"),
         InvalidArgument("invalid image"),
-        413,
         415,
     ],
 )

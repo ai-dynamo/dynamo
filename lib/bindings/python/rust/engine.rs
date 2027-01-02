@@ -658,8 +658,8 @@ pub(crate) fn python_exception_to_dynamo(py: Python<'_>, error: &PyErr) -> Dynam
     if let Some(error) = worker_unavailable_to_dynamo(py, error) {
         return error;
     }
-    // A `RoutedEngineError` keeps the original class and status, including
-    // classified client errors relayed by another worker.
+    // `RoutedEngineError` subclasses `ValueError`, so check it before the
+    // generic mapping would classify it as `InvalidArgument`.
     if let Some(error) = routed_engine_error_to_dynamo(py, error) {
         return error;
     }

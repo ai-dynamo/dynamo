@@ -168,7 +168,6 @@ fn unsupported_requests_are_rejected_before_dispatch() {
             |r| r.mm_routing_info = Some(Default::default()),
             "multimodal",
         ),
-        (|r| r.encoder_result = Some(json!({})), "multimodal"),
         (
             |r| r.sampling_options.best_of = Some(2),
             "best_of must be 1",
@@ -741,10 +740,25 @@ fn in_band_errors_map_by_code_and_retryability() {
 }
 
 #[test]
-fn bootstrap_handoff_is_a_server_error() {
-    let mut request = request();
-    request.bootstrap_info = Some(bootstrap());
-    let error = build(&request).expect_err("LPX requires a vLLM NIXL handoff");
-    assert_backend(&error, BackendError::Unknown);
-    assert!(error.to_string().contains("bootstrap handoff"));
+fn incompatible_handoffs_are_server_errors() {
+    let rows: &[(Mutation, &str)] = &[
+        (
+            |r| r.bootstrap_info = Some(bootstrap()),
+            "bootstrap handoff",
+        ),
+        (
+            |r| {
+                r.encoder_result = Some(json!({}));
+                r.mm_routing_info = Some(Default::default());
+            },
+            "encoder handoff",
+        ),
+    ];
+    for &(mutate, message) in rows {
+        let mut request = request();
+        mutate(&mut request);
+        let error = build(&request).expect_err("LPX requires a vLLM NIXL handoff");
+        assert_backend(&error, BackendError::Unknown);
+        assert!(error.to_string().contains(message));
+    }
 }

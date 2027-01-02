@@ -671,7 +671,8 @@ async def test_prefill_preserves_typed_errors_and_converts_plain_stream_failures
 
 
 @pytest.mark.parametrize(
-    "status, expected_class", [(413, "PayloadTooLarge"), (415, "UnsupportedMedia")]
+    "status, expected_class",
+    [(408, "DeadlineExceeded"), (415, "UnsupportedMedia")],
 )
 async def test_prefill_preserves_remote_client_media_errors(status, expected_class):
     failures = []

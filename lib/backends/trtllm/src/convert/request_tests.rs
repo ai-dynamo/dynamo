@@ -1232,7 +1232,8 @@ fn encode_and_consume_preserve_context_media_identity_and_opaque_bytes() {
         assert_eq!(consumed.encoded_media.unwrap().opaque_state, [0, 255, 0]);
     }
     assert!(build_encode_request(request(), "encode", "model", image_limits(4096)).is_err());
-    assert!(build_encode_request(source, "encode", "model", image_limits(4096)).is_err());
+    let error = build_encode_request(source, "encode", "model", image_limits(4096)).unwrap_err();
+    assert_eq!(error.class(), ErrorType::Internal);
 }
 
 #[test]
@@ -1254,8 +1255,6 @@ fn encoder_handoffs_on_incompatible_roles_are_server_errors() {
     .unwrap_err();
     assert_eq!(error.class(), ErrorType::Internal);
     assert!(error.to_string().contains("encoder_result"));
-    let error = build_encode_request(source, "req", "model", image_limits(4096)).unwrap_err();
-    assert_eq!(error.class(), ErrorType::Internal);
 }
 
 #[test]
