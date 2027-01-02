@@ -59,12 +59,14 @@ function PublisherMark({ partner }: { partner: string }) {
 
 function PublicationCard({ publication }: { publication: Publication }) {
   const { title, url, partner, date } = publication;
-  // The arrow is tied to the closing word so the two wrap together and it never
-  // ends up alone on a line. Split here rather than in a helper component: a
-  // helper returning a fragment does not survive Fern's component transform.
-  const words = title.trim().split(/\s+/);
-  const lastWord = words.pop() ?? "";
-  const leadingWords = words.join(" ");
+  // The arrow is tied to the last two characters so it never ends up alone on a
+  // line. Not the last word: Japanese and Chinese titles have no spaces, so the
+  // "word" can be the whole title and would overflow the card. Split here rather
+  // than in a helper component: a helper returning a fragment does not survive
+  // Fern's component transform.
+  const text = title.trim();
+  const titleStart = text.slice(0, -2);
+  const titleEnd = text.slice(-2);
   return (
     <a
       className="dynamo-pubs__card"
@@ -81,9 +83,9 @@ function PublicationCard({ publication }: { publication: Publication }) {
         </span>
       </span>
       <span className="dynamo-pubs__title">
-        {leadingWords ? `${leadingWords} ` : ""}
+        {titleStart}
         <span className="dynamo-pubs__title-end">
-          {lastWord}
+          {titleEnd}
           <ExternalMark />
         </span>
       </span>
@@ -104,9 +106,9 @@ function siteOf(url: string) {
 // PublicationCard.
 function FeaturedCard({ publication }: { publication: Publication }) {
   const { title, url, partner, date, summary } = publication;
-  const words = title.trim().split(/\s+/);
-  const lastWord = words.pop() ?? "";
-  const leadingWords = words.join(" ");
+  const text = title.trim();
+  const titleStart = text.slice(0, -2);
+  const titleEnd = text.slice(-2);
   return (
     <a
       className="dynamo-pubs-featured__card"
@@ -122,8 +124,8 @@ function FeaturedCard({ publication }: { publication: Publication }) {
         </span>
       </span>
       <span className="dynamo-pubs-featured__title">
-        {leadingWords ? `${leadingWords} ` : ""}
-        <span className="dynamo-pubs__title-end">{lastWord}</span>
+        {titleStart}
+        <span className="dynamo-pubs__title-end">{titleEnd}</span>
       </span>
       {summary ? (
         <span className="dynamo-pubs-featured__summary">{summary}</span>
