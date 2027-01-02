@@ -195,6 +195,12 @@ class PlannerPrometheusMetrics:
             "Inflight (scheduled) decode KV tokens per engine (from FPM)",
             labelnames=_engine_labels,
         )
+        # -- Diagnostics: DP-rank imbalance per pool ----------------------
+        self.engine_rank_imbalance = Gauge(
+            f"{PREFIX}_engine_rank_imbalance",
+            "Worst per-worker DP-rank imbalance, (busiest rank - mean) / mean",
+            labelnames=["pool"],
+        )
 
         # -- Power-aware budget (DGD-owned caps; read-only) ---------------
         self.power_budget_total_watts = Gauge(
