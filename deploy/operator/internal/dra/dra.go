@@ -200,12 +200,12 @@ func AllContainers(podSpec *corev1.PodSpec) []*corev1.Container {
 	return containers
 }
 
-// effectivePodScalarGPUCount mirrors Kubernetes Pod scheduling semantics for
-// scalar GPUs. Regular containers run concurrently. Restartable init
+// effectivePodScalarCount mirrors Kubernetes Pod scheduling semantics for
+// a single scalar device type. Regular containers run concurrently. Restartable init
 // containers accumulate as native sidecars, while each one-shot init runs
 // alongside the native sidecars that precede it. The Pod footprint is the
 // maximum of every init phase and the steady-state application phase.
-func effectivePodScalarGPUCount(
+func effectivePodScalarCount(
 	podSpec *corev1.PodSpec,
 	extract func(corev1.ResourceRequirements) (int, error),
 ) (int, error) {
@@ -278,31 +278,29 @@ func ResolvePodGPUCount(
 	}})
 }
 
-// ResolvePodSetAcceleratorCount reports a homogeneous component's scheduling
-// footprint to the Planner. Keep Ascend scalar resources out of GPU-specific
-// DRA rewriting and power admission.
-func ResolvePodSetAcceleratorCount(
+// ResolvePodSetAcceleratorCounts keeps GPU and Ascend allocations separate
+// so the Planner never receives a sum of different device types.
+func ResolvePodSetAcceleratorCounts(
 	ctx context.Context,
 	cl client.Reader,
 	namespace string,
 	pods []PodSpecMultiplicity,
-) (int, error) {
-	gpus, err := ResolvePodSetGPUCount(ctx, cl, namespace, pods)
+) (gpus, npus int, err error) {
+	// Reuse GPU claim deduplication and Pod multiplicity validation.
+	gpus, err = ResolvePodSetGPUCount(ctx, cl, namespace, pods)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	npus := 0
+
+	// Ascend uses scalar resources only, independent of GPU claim rewriting.
 	for _, pod := range pods {
-		count, err := effectivePodScalarGPUCount(pod.PodSpec, ascend910Count)
+		count, err := effectivePodScalarCount(pod.PodSpec, ascend910Count)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		npus += count * int(pod.Count)
 	}
-	if npus > 0 && gpus > 0 {
-		return 0, fmt.Errorf("cannot report a single accelerator count for a component with both GPUs and Ascend NPUs")
-	}
-	return gpus + npus, nil
+	return gpus, npus, nil
 }
 
 func ascend910Count(resources corev1.ResourceRequirements) (int, error) {
@@ -311,8 +309,10 @@ func ascend910Count(resources corev1.ResourceRequirements) (int, error) {
 	if !ok {
 		quantity = resources.Requests[name]
 	}
-	value, exact := quantity.AsInt64()
-	if !exact || value < 0 {
+
+	// Equivalent whole quantities such as 4000m can miss the AsInt64 fast path.
+	value := quantity.Value()
+	if value < 0 || quantity.CmpInt64(value) != 0 {
 		return 0, fmt.Errorf("resource %q quantity %q must be a non-negative integer", name, quantity.String())
 	}
 	return int(value), nil
@@ -343,7 +343,7 @@ func ResolvePodSetGPUCount(
 		for _, podClaim := range pod.PodSpec.ResourceClaims {
 			podClaims[podClaim.Name] = podClaim
 		}
-		scalarCount, err := effectivePodScalarGPUCount(pod.PodSpec, ExtractGPUCountFromResourceRequirements)
+		scalarCount, err := effectivePodScalarCount(pod.PodSpec, ExtractGPUCountFromResourceRequirements)
 		if err != nil {
 			return 0, err
 		}

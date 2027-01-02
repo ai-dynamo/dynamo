@@ -632,14 +632,16 @@ Replica information for a single component, keyed by component name in `status.c
   Per-GPU power limit from workload template annotations, when present. Minimum `1`. Runtime limits are available in the component spec and their delivery is reported by `PowerCapPropagationReady`.
 </ParamField>
 
-For Ascend workers, the operator counts scalar `huawei.com/Ascend910` resources in the two fields below. Specify the resource in the main container's limits or requests. Limits take precedence. Use separate components for GPUs and Ascend NPUs because each field reports a single device count. Ascend counting does not enable NVIDIA power management or DRA conversion.
+For Ascend 910 workers, set `huawei.com/Ascend910` in the container's `resources.limits` to a whole number of devices. If you also specify `resources.requests`, use the same value. Ascend counting does not enable NVIDIA power management or DRA conversion.
+
+If a component uses both GPUs and Ascend NPUs, the operator continues reconciling the workload and omits both counts. Planner requires a current count to budget that component. Use one device type per Planner budget, even across separate components or graphs. Global Planner adds the counts without distinguishing device types.
 
 <ParamField path="gpusPerEngine" type="integer">
-  GPUs assigned to one inference engine across all nodes of a component replica, excluding independent auxiliary GPU allocations. A reported `0` means the engine has no GPUs; consult `gpusPerReplica` for auxiliary allocations. Minimum `0`.
+  GPUs or Ascend 910 NPUs assigned to the main containers of one inference engine across all nodes of a component replica. A reported `0` means the engine itself uses no counted devices. See `gpusPerReplica` for auxiliary allocations. Minimum `0`.
 </ParamField>
 
 <ParamField path="gpusPerReplica" type="integer">
-  Unique GPU allocation added by scaling the component up by one replica, across all nodes, application and initialization phases, and provider-owned pods. Scalar GPUs use the effective Kubernetes pod scheduling footprint; shared DRA claims count once. A reported `0` means a resolved non-GPU allocation; omission means no current shape is available. Minimum `0`.
+  Unique device allocation added by scaling the component up by one replica, across all nodes and provider-owned Pods. Scalar GPUs and Ascend 910 NPUs use the effective Kubernetes Pod scheduling footprint, including sidecars and initialization peaks. Shared GPU DRA claims count once. A reported `0` means the replica uses no counted devices. Omission means no current count is available. Minimum `0`.
 </ParamField>
 
 <ParamField path="replicas" type="integer">

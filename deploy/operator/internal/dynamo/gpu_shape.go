@@ -77,10 +77,13 @@ func ResolveGroveGPUShapes(
 		if err != nil {
 			return nil, fmt.Errorf("resolve Grove GPU shape for component %q: %w", component.ComponentName, err)
 		}
+		if shape == nil {
+			continue
+		}
 		if component.IsInterPodGMSEnabled() {
 			shape.GPUsPerReplica += shape.GPUsPerEngine
 		}
-		shapes[component.ComponentName] = shape
+		shapes[component.ComponentName] = *shape
 	}
 	return shapes, nil
 }
@@ -88,32 +91,42 @@ func ResolveGroveGPUShapes(
 type PodSpecMultiplicity = dra.PodSpecMultiplicity
 
 // ResolveGPUShape computes the engine width from the component's main
-// containers and the replica cost from rendered Pod specs.
+// containers and the replica cost from rendered Pod specs. A mixed GPU and
+// Ascend component has no single device budget and returns a nil shape.
 func ResolveGPUShape(
 	ctx context.Context,
 	reader client.Reader,
 	namespace string,
 	component *v1beta1.DynamoComponentDeploymentSharedSpec,
 	pods []PodSpecMultiplicity,
-) (GPUShape, error) {
+) (*GPUShape, error) {
 	if component == nil {
-		return GPUShape{}, fmt.Errorf("component is nil")
+		return nil, fmt.Errorf("component is nil")
 	}
+
+	// Resolve both views before deciding whether the component is homogeneous.
 	enginePods, err := engineMainContainerPods(component)
 	if err != nil {
-		return GPUShape{}, err
+		return nil, err
 	}
-	engineGPUs, err := dra.ResolvePodSetAcceleratorCount(ctx, reader, namespace, enginePods)
+	engineGPUs, engineNPUs, err := dra.ResolvePodSetAcceleratorCounts(ctx, reader, namespace, enginePods)
 	if err != nil {
-		return GPUShape{}, err
+		return nil, err
 	}
-	shape := GPUShape{GPUsPerEngine: int64(engineGPUs)}
-	replicaGPUs, err := dra.ResolvePodSetAcceleratorCount(ctx, reader, namespace, pods)
+	replicaGPUs, replicaNPUs, err := dra.ResolvePodSetAcceleratorCounts(ctx, reader, namespace, pods)
 	if err != nil {
-		return GPUShape{}, err
+		return nil, err
 	}
-	shape.GPUsPerReplica = int64(replicaGPUs)
-	return shape, nil
+
+	// Omit both fields for mixed devices without blocking workload reconciliation.
+	// A device-free component still publishes explicit zeros.
+	if (engineNPUs > 0 || replicaNPUs > 0) && (engineGPUs > 0 || replicaGPUs > 0) {
+		return nil, nil
+	}
+	return &GPUShape{
+		GPUsPerEngine:  int64(engineGPUs + engineNPUs),
+		GPUsPerReplica: int64(replicaGPUs + replicaNPUs),
+	}, nil
 }
 
 // engineMainContainerPods returns only the engine containers and their

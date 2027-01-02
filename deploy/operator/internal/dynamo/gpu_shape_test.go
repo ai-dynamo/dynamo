@@ -82,6 +82,7 @@ func TestResolveGPUShapeSeparatesEngineWidthFromReplicaCost(t *testing.T) {
 				},
 			)
 			require.NoError(t, err)
+			require.NotNil(t, shape)
 			assert.Equal(t, tt.wantGPUsPerEngine, shape.GPUsPerEngine)
 			assert.Equal(t, tt.wantGPUsPerReplica, shape.GPUsPerReplica)
 		})
@@ -143,7 +144,7 @@ func TestResolveGPUShapeUsesRoleTemplatesForEngineWidth(t *testing.T) {
 		{PodSpec: component.Roles[1].PodTemplate.Spec.DeepCopy(), Count: 2},
 	})
 	require.NoError(t, err)
-	assert.Equal(t, GPUShape{GPUsPerEngine: 9, GPUsPerReplica: 9}, shape)
+	assert.Equal(t, &GPUShape{GPUsPerEngine: 9, GPUsPerReplica: 9}, shape)
 }
 
 func TestResolveGPUShapeUsesEffectiveInitPeakForReplicaCost(t *testing.T) {
@@ -174,7 +175,7 @@ func TestResolveGPUShapeUsesEffectiveInitPeakForReplicaCost(t *testing.T) {
 		},
 	)
 	require.NoError(t, err)
-	assert.Equal(t, GPUShape{GPUsPerEngine: 8, GPUsPerReplica: 18}, shape)
+	assert.Equal(t, &GPUShape{GPUsPerEngine: 8, GPUsPerReplica: 18}, shape)
 }
 
 func TestResolveGroveGPUShapesIncludesUntypedAndMultinodeComponents(t *testing.T) {
@@ -324,7 +325,14 @@ func TestResolveGPUShapeDeduplicatesConcreteClaimAcrossNodes(t *testing.T) {
 		{PodSpec: podSpec.DeepCopy(), Count: 1},
 	})
 	require.NoError(t, err)
-	assert.Equal(t, GPUShape{GPUsPerEngine: 2, GPUsPerReplica: 2}, shape)
+	assert.Equal(t, &GPUShape{GPUsPerEngine: 2, GPUsPerReplica: 2}, shape)
+
+	t.Log("Omit the shape when a rendered Pod combines the shared GPU claim with Ascend")
+	mixed := podSpec.DeepCopy()
+	mixed.Containers[0].Resources.Limits = corev1.ResourceList{"huawei.com/Ascend910": resource.MustParse("1")}
+	shape, err = ResolveGPUShape(t.Context(), reader, "default", component, []PodSpecMultiplicity{{PodSpec: mixed, Count: 2}})
+	require.NoError(t, err)
+	assert.Nil(t, shape)
 }
 
 func TestResolveGroveGPUShapesCountsInterPodSharedGPUsOnce(t *testing.T) {
@@ -411,27 +419,37 @@ func TestResolveGPUShapeAscend910(t *testing.T) {
 		main    corev1.ResourceRequirements
 		sidecar corev1.ResourceName
 		init    string
-		want    GPUShape
+		want    *GPUShape
 		wantErr string
 	}{
 		{name: "two nodes with a sidecar", main: corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{npu: resource.MustParse("4")},
 			Limits:   corev1.ResourceList{npu: resource.MustParse("4")},
-		}, sidecar: npu, init: "2", want: GPUShape{GPUsPerEngine: 8, GPUsPerReplica: 10}},
+		}, sidecar: npu, init: "2", want: &GPUShape{GPUsPerEngine: 8, GPUsPerReplica: 10}},
 		{name: "request only with a larger init peak", main: corev1.ResourceRequirements{
 			Requests: corev1.ResourceList{npu: resource.MustParse("2")},
-		}, sidecar: npu, init: "6", want: GPUShape{GPUsPerEngine: 4, GPUsPerReplica: 12}},
+		}, sidecar: npu, init: "6", want: &GPUShape{GPUsPerEngine: 4, GPUsPerReplica: 12}},
 		{name: "limit only", main: corev1.ResourceRequirements{
 			Limits: corev1.ResourceList{npu: resource.MustParse("4")},
-		}, sidecar: npu, init: "0", want: GPUShape{GPUsPerEngine: 8, GPUsPerReplica: 10}},
+		}, sidecar: npu, init: "0", want: &GPUShape{GPUsPerEngine: 8, GPUsPerReplica: 10}},
+		{name: "equivalent integer quantities", main: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{npu: resource.MustParse("4000m")},
+		}, sidecar: npu, init: "6.0", want: &GPUShape{GPUsPerEngine: 8, GPUsPerReplica: 12}},
+		{name: "negative Ascend resource", main: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{npu: resource.MustParse("-1")},
+		}, sidecar: npu, init: "0", wantErr: "non-negative integer"},
 		{name: "mixed GPU sidecar", main: corev1.ResourceRequirements{
 			Limits: corev1.ResourceList{npu: resource.MustParse("1")},
-		}, sidecar: commonconsts.KubeResourceGPUNvidia, init: "0", wantErr: "both GPUs and Ascend NPUs"},
+		}, sidecar: commonconsts.KubeResourceGPUNvidia, init: "0", want: nil},
+		{name: "mixed devices with invalid init quantity", main: corev1.ResourceRequirements{
+			Limits: corev1.ResourceList{npu: resource.MustParse("1")},
+		}, sidecar: commonconsts.KubeResourceGPUNvidia, init: "500m", wantErr: "non-negative integer"},
 		{name: "fractional Ascend resource", main: corev1.ResourceRequirements{
 			Limits: corev1.ResourceList{npu: resource.MustParse("500m")},
 		}, sidecar: npu, init: "0", wantErr: "non-negative integer"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Log("Build a two-node worker with an independent sidecar and an init phase")
 			spec := corev1.PodSpec{
 				Containers: []corev1.Container{
 					{Name: commonconsts.MainContainerName, Resources: tt.main},
@@ -447,6 +465,8 @@ func TestResolveGPUShapeAscend910(t *testing.T) {
 				PodTemplate: &corev1.PodTemplateSpec{Spec: spec},
 			}
 			original := spec.DeepCopy()
+
+			t.Log("Resolve the optional shape without changing the Pod template")
 			shape, err := ResolveGPUShape(t.Context(), nil, "default", component, []PodSpecMultiplicity{{PodSpec: &spec, Count: 2}})
 			assert.Equal(t, *original, spec)
 			if tt.wantErr != "" {
@@ -457,4 +477,34 @@ func TestResolveGPUShapeAscend910(t *testing.T) {
 			assert.Equal(t, tt.want, shape)
 		})
 	}
+}
+
+func TestResolveGroveGPUShapesOmitsOnlyMixedComponents(t *testing.T) {
+	t.Log("Render an Ascend sidecar alongside a GPU worker and a separate GPU-only worker")
+	main := gpuContainer(commonconsts.MainContainerName, "2")
+	sidecar := corev1.Container{
+		Name: "sidecar",
+		Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{
+			"huawei.com/Ascend910": resource.MustParse("1"),
+		}},
+	}
+	template := &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{main}}}
+	dgd := &v1beta1.DynamoGraphDeployment{
+		Spec: v1beta1.DynamoGraphDeploymentSpec{Components: []v1beta1.DynamoComponentDeploymentSharedSpec{
+			{ComponentName: "mixed", PodTemplate: template},
+			{ComponentName: "gpu", PodTemplate: template},
+		}},
+	}
+	pcs := &grovev1alpha1.PodCliqueSet{Spec: grovev1alpha1.PodCliqueSetSpec{
+		Template: grovev1alpha1.PodCliqueSetTemplateSpec{Cliques: []*grovev1alpha1.PodCliqueTemplateSpec{
+			groveClique("mixed", "mixed", []corev1.Container{main, sidecar}),
+			groveClique("gpu", "gpu", []corev1.Container{main}),
+		}},
+	}}
+
+	t.Log("Keep the other worker's counts available without publishing zero for the mixed worker")
+	shapes, err := ResolveGroveGPUShapes(t.Context(), nil, dgd, nil, pcs)
+	require.NoError(t, err)
+	assert.NotContains(t, shapes, "mixed")
+	assert.Equal(t, GPUShape{GPUsPerEngine: 2, GPUsPerReplica: 2}, shapes["gpu"])
 }

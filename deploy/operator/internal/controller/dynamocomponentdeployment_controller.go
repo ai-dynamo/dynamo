@@ -417,7 +417,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileDeploymentResources(ctx c
 		&deployment.Spec.Template.Spec,
 		deployment.Spec.Template.Annotations,
 	))
-	gpuShape, err := dynamo.ResolveGPUShape(
+	gpuShapeStatus, err := dynamo.ResolveGPUShape(
 		ctx,
 		r.Client,
 		dynamoComponentDeployment.Namespace,
@@ -427,7 +427,6 @@ func (r *DynamoComponentDeploymentReconciler) reconcileDeploymentResources(ctx c
 	if err != nil {
 		return ComponentReconcileResult{}, fmt.Errorf("resolve Deployment GPU shape: %w", err)
 	}
-	gpuShapeStatus := &gpuShape
 
 	if ready {
 		return ComponentReconcileResult{
@@ -506,7 +505,7 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 		lwsObj.Spec.LeaderWorkerTemplate.LeaderTemplate.Annotations,
 	))
 	groupSize := dynamoComponentDeployment.GetNumberOfNodes()
-	gpuShape, err := dynamo.ResolveGPUShape(
+	gpuShapeStatus, err := dynamo.ResolveGPUShape(
 		ctx,
 		r.Client,
 		dynamoComponentDeployment.Namespace,
@@ -519,7 +518,6 @@ func (r *DynamoComponentDeploymentReconciler) reconcileLeaderWorkerSetResources(
 	if err != nil {
 		return ComponentReconcileResult{}, fmt.Errorf("resolve LeaderWorkerSet GPU shape: %w", err)
 	}
-	gpuShapeStatus := &gpuShape
 	if IsLeaderWorkerSetReady(lwsObj) {
 		return ComponentReconcileResult{
 			modified:             leaderWorkerSetModified,
