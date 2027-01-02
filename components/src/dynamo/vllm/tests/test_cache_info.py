@@ -24,6 +24,7 @@ def _config(unit=576):
             prefix_match_unit=None,
             enable_prefix_caching=True,
             mamba_cache_mode="align",
+            prefix_cache_retention_interval=None,
         ),
         parallel_config=SimpleNamespace(
             decode_context_parallel_size=1,
@@ -142,15 +143,17 @@ def test_speculative_checkpoint_rules_require_separate_support():
 
 
 @pytest.mark.parametrize(
-    "kind", ["sliding_window", "chunked_local_attention", "future_kind", None]
+    "kind", ["chunked_local_attention", "sliding_window_mla", "future_kind", None]
 )
 def test_unsupported_group_kinds_fail_closed(kind):
     config = _config()
     config.additional_config[DYNAMO_KV_CACHE_GROUPS_KEY].append(
         {"group_idx": 3, "kind": kind, "block_size": 576}
     )
-    with pytest.raises(ValueError, match="sliding-window, chunked-local, and unknown"):
-        recurrent_kv_layout(config, enabled=True)
+    with pytest.raises(
+        ValueError, match="chunked-local, sliding-window MLA, and unknown"
+    ):
+        recurrent_kv_layout(config, enabled=True, window_enabled=True)
 
 
 def test_more_recurrent_groups_than_the_publisher_can_join_are_rejected():
@@ -162,7 +165,9 @@ def test_more_recurrent_groups_than_the_publisher_can_join_are_rejected():
     )
     assert len(recurrent_kv_layout(config, enabled=True).recurrent_groups) == 32
     groups.append({"group_idx": 33, "kind": "mamba", "block_size": 576})
-    with pytest.raises(ValueError, match="at most 32 recurrent cache groups"):
+    with pytest.raises(
+        ValueError, match="at most 32 recurrent and sliding-window cache groups"
+    ):
         recurrent_kv_layout(config, enabled=True)
 
 
@@ -251,3 +256,113 @@ def test_dense_worker_does_not_need_a_recurrent_capability_contract(other_kind):
         groups.append({"group_idx": 1, "kind": other_kind, "block_size": 16})
     config = SimpleNamespace(additional_config={DYNAMO_KV_CACHE_GROUPS_KEY: groups})
     assert recurrent_kv_layout(config, enabled=True) is None
+
+
+def _window_config(unit=16, window=128):
+    """A gpt-oss-like worker: alternating sliding-window and full attention."""
+    config = _config(unit)
+    config.cache_config.mamba_cache_mode = "none"
+    config.additional_config[DYNAMO_KV_CACHE_GROUPS_KEY] = [
+        {
+            "group_idx": 0,
+            "kind": "sliding_window",
+            "block_size": unit,
+            "sliding_window": window,
+        },
+        {
+            "group_idx": 1,
+            "kind": "full_attention",
+            "block_size": unit,
+            "sliding_window": None,
+        },
+    ]
+    return config
+
+
+def test_window_groups_are_published_only_with_their_option():
+    config = _window_config()
+    assert recurrent_kv_layout(config) is None
+    # The recurrent option alone leaves a model without recurrent state alone.
+    assert recurrent_kv_layout(config, enabled=True) is None
+    layout = recurrent_kv_layout(config, window_enabled=True)
+    assert layout is not None
+    # The router and the publisher read the window group as a checkpoint group.
+    assert layout.runtime_metadata() == {"recurrent_groups": [0]}
+    # Recurrent groups' cache mode is no concern of a window-only worker.
+    assert recurrent_kv_layout(config, enabled=True, window_enabled=True) == layout
+
+
+def test_window_option_leaves_a_dense_worker_alone():
+    groups = [{"group_idx": 0, "kind": "full_attention", "block_size": 16}]
+    config = SimpleNamespace(additional_config={DYNAMO_KV_CACHE_GROUPS_KEY: groups})
+    assert recurrent_kv_layout(config, window_enabled=True) is None
+
+
+@pytest.mark.parametrize("window", [None, 0, -1, True, "128"])
+def test_window_group_without_a_window_size_is_rejected(window):
+    config = _window_config()
+    config.additional_config[DYNAMO_KV_CACHE_GROUPS_KEY][0]["sliding_window"] = window
+    with pytest.raises(ValueError, match="positive window size"):
+        recurrent_kv_layout(config, window_enabled=True)
+
+
+def _hybrid_window_config():
+    """Recurrent state and windowed attention in one model."""
+    config = _config()
+    config.additional_config[DYNAMO_KV_CACHE_GROUPS_KEY].append(
+        {
+            "group_idx": 3,
+            "kind": "sliding_window",
+            "block_size": 576,
+            "sliding_window": 1024,
+        }
+    )
+    return config
+
+
+def test_recurrent_and_window_groups_are_published_together():
+    config = _hybrid_window_config()
+    layout = recurrent_kv_layout(config, enabled=True, window_enabled=True)
+    assert layout.recurrent_groups == [0, 1, 3]
+    # Both kinds gate a checkpoint, so each option needs the other.
+    with pytest.raises(ValueError, match="also require DYN_VLLM_SWA_KV_EVENTS"):
+        recurrent_kv_layout(config, enabled=True)
+    with pytest.raises(ValueError, match="also require DYN_VLLM_RECURRENT_KV_EVENTS"):
+        recurrent_kv_layout(config, window_enabled=True)
+
+
+def test_window_worker_requires_prefix_caching():
+    config = _window_config()
+    config.cache_config.enable_prefix_caching = False
+    with pytest.raises(ValueError, match="prefix caching"):
+        recurrent_kv_layout(config, window_enabled=True)
+
+
+def test_window_worker_rejects_speculative_decoding():
+    # vLLM's sliding-window hit needs one more block with EAGLE, and the
+    # events do not say so.
+    config = _window_config()
+    config.speculative_config = SimpleNamespace(method="eagle")
+    with pytest.raises(ValueError, match="EAGLE or speculative"):
+        recurrent_kv_layout(config, window_enabled=True)
+
+
+@pytest.mark.parametrize("retention", [0, 1152])
+def test_window_worker_requires_dense_retention(retention):
+    # Sparse retention can leave blocks out of the middle of a window group's
+    # store, and the event does not say which.
+    config = _window_config()
+    config.cache_config.prefix_cache_retention_interval = retention
+    with pytest.raises(ValueError, match="dense prefix-cache retention"):
+        recurrent_kv_layout(config, window_enabled=True)
+    # A recurrent-only worker's checkpoints are single blocks.
+    config = _config()
+    config.cache_config.prefix_cache_retention_interval = retention
+    assert recurrent_kv_layout(config, enabled=True) is not None
+
+
+def test_window_worker_uses_the_common_block_size():
+    config = _window_config(16)
+    config.additional_config[DYNAMO_KV_CACHE_GROUPS_KEY][0]["block_size"] = 32
+    with pytest.raises(ValueError, match="one common block size"):
+        recurrent_kv_layout(config, window_enabled=True)

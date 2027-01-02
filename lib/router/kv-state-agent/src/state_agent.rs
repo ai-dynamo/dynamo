@@ -1840,7 +1840,9 @@ fn normalize_raw_batch(
                 | ZmqEventFilterReason::CheckpointUnchanged
                 | ZmqEventFilterReason::RecurrentPlaceholder
                 | ZmqEventFilterReason::RecurrentBlockSize
-                | ZmqEventFilterReason::RecurrentDuplicateHash,
+                | ZmqEventFilterReason::RecurrentDuplicateHash
+                | ZmqEventFilterReason::SlidingWindowUnknown
+                | ZmqEventFilterReason::SlidingWindowLowerTier,
             ) => continue,
             Err(reason) if ownership == KvEventOwnership::Kvcr => {
                 tracing::warn!(?reason, "KVCR event enrichment failed");
