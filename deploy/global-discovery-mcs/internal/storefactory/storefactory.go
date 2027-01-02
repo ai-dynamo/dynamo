@@ -25,7 +25,9 @@ type Opener func(ctx context.Context, cfg *config.Config) (store.Store, error)
 var (
 	mu      sync.RWMutex
 	openers = map[string]Opener{
-		config.StoreMemory: func(context.Context, *config.Config) (store.Store, error) { return memory.New(), nil },
+		config.StoreMemory: func(_ context.Context, cfg *config.Config) (store.Store, error) {
+			return memory.New(memory.WithLeaseSkew(cfg.LeaseSkew)), nil
+		},
 	}
 )
 

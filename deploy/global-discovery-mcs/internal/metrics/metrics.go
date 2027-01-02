@@ -72,6 +72,8 @@ var StoreResults = []string{"ok", "conditional", "error"}
 // Conditional failure reasons of store_conditional_failures_total, keyed by
 // the operations that can produce them.
 var ConditionalFailures = map[string][]string{
+	"put_cluster":         {"cluster_id_in_use"},
+	"delete_cluster":      {"cluster_id_in_use"},
 	"renew_cluster_lease": {"lease_epoch_mismatch", "not_found"},
 	"put_export":          {"stale_generation"},
 	"put_endpoint_set":    {"stale_generation", "too_large"},

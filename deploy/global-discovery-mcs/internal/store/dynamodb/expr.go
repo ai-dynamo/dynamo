@@ -94,6 +94,16 @@ func genIs(e *expr, gen uint64) string {
 	return e.name(attrGen) + " = " + e.value("seen_gen", numU(gen))
 }
 
+// renewedAtIs requires the stored lease renewal time the caller read; a
+// zero time is stored as absent.
+func renewedAtIs(e *expr, t time.Time) string {
+	n := unixNanos(t)
+	if n == nil {
+		return notExists(e, attrLeaseRenewedAt)
+	}
+	return e.name(attrLeaseRenewedAt) + " = " + e.value("seen_renewed_at", numI(*n))
+}
+
 // Attribute values.
 
 func str(s string) ddbtypes.AttributeValue {

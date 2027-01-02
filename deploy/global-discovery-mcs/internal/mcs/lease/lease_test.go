@@ -403,3 +403,47 @@ func TestRefusedControllerDoesNotDeregisterTheHolder(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, exports.GetExports(), 1, "and keeps its exports")
 }
+
+// The registry expires a lease by its own clock, which can run ahead of the
+// controller's. A controller that still counts its lease as live then
+// deregisters at shutdown, and the registry refuses it for the instance that
+// took the cluster id.
+func TestRegistryRefusesTheDeregisterOfAnotherInstance(t *testing.T) {
+	var clock atomic.Int64
+	clock.Store(time.Now().UnixNano())
+	srv := fakeregistry.New(fakeregistry.WithClock(func() time.Time { return time.Unix(0, clock.Load()) }))
+	var partitioned atomic.Bool
+	a := serve(t, srv, func(method string) error {
+		if partitioned.Load() && strings.HasSuffix(method, "/HeartbeatCluster") {
+			return status.Error(codes.Unavailable, "partitioned")
+		}
+		return nil
+	})
+	b := serve(t, srv, func(string) error { return nil })
+
+	la := lease.New(lease.Options{
+		Registry: a, Identity: mcstest.Identity(), TTL: time.Minute, DeregisterOnShutdown: true, Logger: testr.New(t),
+	})
+	stopA := run(t, la)
+	require.NoError(t, la.WaitRegistered(mcstest.Ctx(t)))
+	partitioned.Store(true)
+	clock.Add(int64(time.Hour))
+	srv.Refresh()
+
+	id := mcstest.Identity()
+	id.InstanceID = "another-cluster"
+	_, err := b.Clusters().Register(mcstest.Ctx(t), &mcsv1.RegisterClusterRequest{
+		Clusterset: id.ClusterSet, Cluster: id.Cluster, Region: id.Region, InstanceId: id.InstanceID,
+	})
+	require.NoError(t, err)
+	srv.PutExport(mcstest.ClusterSet, mcstest.Cluster, "default", "web", fakeregistry.ServiceSpec(), nil)
+	require.True(t, la.Registered(), "the controller still counts its lease as live")
+	stopA()
+
+	got, err := b.Clusters().Get(mcstest.Ctx(t), &mcsv1.GetClusterRequest{Clusterset: mcstest.ClusterSet, Cluster: mcstest.Cluster})
+	require.NoError(t, err, "the holder stays registered")
+	assert.Equal(t, "another-cluster", got.GetCluster().GetInstanceId())
+	exports, err := b.ServiceExports().List(mcstest.Ctx(t), &mcsv1.ListServiceExportsRequest{Clusterset: mcstest.ClusterSet, Cluster: mcstest.Cluster})
+	require.NoError(t, err)
+	assert.Len(t, exports.GetExports(), 1, "and keeps its exports")
+}

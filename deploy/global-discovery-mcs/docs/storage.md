@@ -77,16 +77,18 @@ write and a lost race never overwrites newer data.
 
 | Operation | Requests | Condition | On a failed condition |
 | :---- | :---- | :---- | :---- |
-| `PutCluster` (register) | `GetItem` (consistent), `PutItem` | `attribute_not_exists(pk) OR (lease_epoch < :new AND gen = :seen)` | Retry from the returned item (`ALL_OLD`); epochs stay unique |
+| `PutCluster` (register) | `GetItem` (consistent), `PutItem` | `attribute_not_exists(pk) OR (lease_epoch < :new AND gen = :seen AND lease_renewed_at = :seen_renewed_at)` | Retry from the returned item (`ALL_OLD`); epochs stay unique |
 | `RenewClusterLease` | `UpdateItem SET lease_renewed_at, expires_at` | `lease_epoch = :epoch` | No item: `ErrNotFound`; else `ErrLeaseEpochMismatch` |
 | `PutExport`, `PutEndpointSet` | `PutItem` | `attribute_not_exists(pk) OR gen < :gen` | `ErrStaleGeneration{Current}` from the returned item |
 | `DeleteExport` | `BatchWriteItem` (export and endpoint set) | none | |
 | `DeleteEndpointSet` | `DeleteItem` | none | |
-| `DeleteCluster` | `Query` (consistent, keys only) of `CL#`, `EX#<cluster>#` and `EP#<clusterset>#<cluster>`, then `BatchWriteItem` | none | Chunks of 25; unprocessed items are retried with backoff |
+| `DeleteCluster` | With an instance id: `GetItem` (consistent), `DeleteItem` of `CL#`. Then `Query` (consistent, keys only) of `EX#<cluster>#` and `EP#<clusterset>#<cluster>`, and `BatchWriteItem`, which includes `CL#` without an instance id | `gen = :seen` on the `DeleteItem` | Another instance's registration: `ErrClusterIDInUse`. A failed condition re-reads and checks again. Chunks of 25; unprocessed items are retried with backoff |
 
 `PutCluster` derives fields from the stored item (the next epoch,
 `RegisteredAt`), so its condition also pins the generation it read. That is
-stricter than `lease_epoch < :new` alone and implies it.
+stricter than `lease_epoch < :new` alone and implies it. It pins the renewal
+time it read as well: the instance check (`CLUSTER_ID_IN_USE`) depends on it,
+and a heartbeat changes nothing else.
 
 ## Reads
 

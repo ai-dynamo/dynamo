@@ -397,7 +397,7 @@ func deleteCluster(ctx context.Context, e *cmdEnv, args []string) error {
 	if !*yes {
 		return usageError{fmt.Errorf("would delete %s; pass --yes to delete", summary)}
 	}
-	if err := st.DeleteCluster(ctx, store.ClusterKey{ClusterSet: *clusterSet, Cluster: *cluster}); err != nil {
+	if err := st.DeleteCluster(ctx, store.ClusterKey{ClusterSet: *clusterSet, Cluster: *cluster}, ""); err != nil {
 		return fmt.Errorf("delete cluster: %w", err)
 	}
 	fmt.Fprintf(w, "Deleted %s.\n", summary)

@@ -20,6 +20,16 @@ type Store struct {
 	mu          sync.RWMutex
 	closed      bool
 	clusterSets map[string]*clusterSet
+	leaseSkew   time.Duration
+}
+
+// Option configures a Store.
+type Option func(*Store)
+
+// WithLeaseSkew sets the clock skew allowance of the registration takeover
+// check (store.ClusterIDInUse). The default is zero.
+func WithLeaseSkew(skew time.Duration) Option {
+	return func(s *Store) { s.leaseSkew = skew }
 }
 
 // clusterSet holds the records of one clusterset.
@@ -32,8 +42,12 @@ type clusterSet struct {
 var _ store.Store = (*Store)(nil)
 
 // New returns an empty store.
-func New() *Store {
-	return &Store{clusterSets: map[string]*clusterSet{}}
+func New(opts ...Option) *Store {
+	s := &Store{clusterSets: map[string]*clusterSet{}}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
 }
 
 // read runs fn under the read lock after the context and closed checks.
@@ -83,7 +97,7 @@ func (s *Store) PutCluster(ctx context.Context, rec store.ClusterRecord, now tim
 	err := s.write(ctx, func() error {
 		cs := s.set(rec.Key.ClusterSet, true)
 		stored, exists := cs.clusters[rec.Key.Cluster]
-		if store.ClusterIDInUse(stored, exists, rec, now) {
+		if store.ClusterIDInUse(stored, exists, rec, now, s.leaseSkew) {
 			return store.ErrClusterIDInUse
 		}
 		out = rec.Clone()
@@ -147,11 +161,14 @@ func (s *Store) GetCluster(ctx context.Context, key store.ClusterKey) (store.Clu
 }
 
 // DeleteCluster implements store.ClusterStore.
-func (s *Store) DeleteCluster(ctx context.Context, key store.ClusterKey) error {
+func (s *Store) DeleteCluster(ctx context.Context, key store.ClusterKey, instanceID string) error {
 	return s.write(ctx, func() error {
 		cs := s.set(key.ClusterSet, false)
 		if cs == nil {
 			return nil
+		}
+		if stored, ok := cs.clusters[key.Cluster]; ok && store.OtherInstance(stored, instanceID) {
+			return store.ErrClusterIDInUse
 		}
 		delete(cs.clusters, key.Cluster)
 		for k := range cs.exports {

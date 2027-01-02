@@ -49,6 +49,8 @@ func conditionalReason(err error) (string, bool) {
 		return "too_large", true
 	case errors.Is(err, store.ErrNotFound):
 		return "not_found", true
+	case errors.Is(err, store.ErrClusterIDInUse):
+		return "cluster_id_in_use", true
 	}
 	return "", false
 }
@@ -113,10 +115,10 @@ func (s *Store) GetCluster(ctx context.Context, key store.ClusterKey) (out store
 }
 
 // DeleteCluster implements store.Store.
-func (s *Store) DeleteCluster(ctx context.Context, key store.ClusterKey) (err error) {
+func (s *Store) DeleteCluster(ctx context.Context, key store.ClusterKey, instanceID string) (err error) {
 	ctx, done := s.start(ctx, "delete_cluster", clusterAttrs(key)...)
 	defer func() { done(err) }()
-	return s.next.DeleteCluster(ctx, key)
+	return s.next.DeleteCluster(ctx, key, instanceID)
 }
 
 // PutExport implements store.Store.

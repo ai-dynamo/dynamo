@@ -59,7 +59,7 @@ func TestMetricsAndSpans(t *testing.T) {
 	_, err = st.LoadClusterSet(ctx, "cs")
 	require.NoError(t, err)
 	require.NoError(t, st.Ping(ctx))
-	require.NoError(t, st.DeleteCluster(ctx, key))
+	require.NoError(t, st.DeleteCluster(ctx, key, ""))
 	require.NoError(t, st.Close())
 	require.ErrorIs(t, st.Ping(ctx), store.ErrUnavailable)
 
@@ -82,4 +82,25 @@ func TestConditionalReason(t *testing.T) {
 	r, ok := conditionalReason(store.ErrNotFound)
 	assert.True(t, ok)
 	assert.Equal(t, "not_found", r)
+}
+
+func TestClusterIDInUseIsConditional(t *testing.T) {
+	m := metrics.New(prometheus.NewRegistry())
+	st := New(memory.New(), m)
+	ctx := context.Background()
+	now := time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
+	rec := store.ClusterRecord{Key: store.ClusterKey{ClusterSet: "cs", Cluster: "a"}, InstanceID: "a", Lease: store.Lease{TTL: time.Minute}}
+	_, err := st.PutCluster(ctx, rec, now)
+	require.NoError(t, err)
+
+	other := rec.Clone()
+	other.InstanceID = "b"
+	_, err = st.PutCluster(ctx, other, now)
+	require.ErrorIs(t, err, store.ErrClusterIDInUse)
+	require.ErrorIs(t, st.DeleteCluster(ctx, rec.Key, "b"), store.ErrClusterIDInUse)
+
+	for _, op := range []string{"put_cluster", "delete_cluster"} {
+		assert.Equal(t, 1.0, testutil.ToFloat64(m.StoreConditionalFailures.WithLabelValues(op, "cluster_id_in_use")), op)
+		assert.Equal(t, 1, testutil.CollectAndCount(m.StoreRequestDuration.WithLabelValues(op, "conditional").(prometheus.Histogram)), op)
+	}
 }

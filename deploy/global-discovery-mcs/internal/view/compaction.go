@@ -144,7 +144,7 @@ func (c *Compactor) compactClusterSet(ctx context.Context, cs string) error {
 			c.view.ApplyCluster(current)
 			continue
 		}
-		if err := c.store.DeleteCluster(ctx, r.Key); err != nil {
+		if err := c.store.DeleteCluster(ctx, r.Key, ""); err != nil {
 			errs = append(errs, fmt.Errorf("delete cluster %s: %w", r.Key.Cluster, err))
 			continue
 		}

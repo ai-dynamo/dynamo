@@ -149,6 +149,9 @@ func (f *fakeDB) DeleteItem(_ context.Context, in *ddb.DeleteItemInput, _ ...fun
 	if err := f.start("DeleteItem"); err != nil {
 		return nil, err
 	}
+	if err := f.check(f.get(in.Key), in.ConditionExpression, in.ExpressionAttributeNames, in.ExpressionAttributeValues, in.ReturnValuesOnConditionCheckFailure); err != nil {
+		return nil, err
+	}
 	delete(f.items, itemID(in.Key))
 	return &ddb.DeleteItemOutput{}, nil
 }

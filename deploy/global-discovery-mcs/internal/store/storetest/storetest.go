@@ -60,6 +60,7 @@ func Run(t *testing.T, newStore Factory) {
 		{"ClusterDeleteCascades", clusterDeleteCascades},
 		{"ClusterDeleteIdempotent", clusterDeleteIdempotent},
 		{"ClusterDeleteUnregisteredRemovesRecords", clusterDeleteUnregistered},
+		{"ClusterDeleteOfAnotherInstance", clusterDeleteOfAnotherInstance},
 		{"ExportPutAndLoad", exportPutAndLoad},
 		{"ExportStaleGeneration", exportStaleGeneration},
 		{"ExportNewerGenerationReplaces", exportNewerGenerationReplaces},
@@ -428,7 +429,7 @@ func clusterDeleteCascades(t *testing.T, st store.Store, cs string) {
 	before := load(t, st, cs)
 	otherBefore := load(t, st, other)
 
-	require.NoError(t, st.DeleteCluster(ctx(t), store.ClusterKey{ClusterSet: cs, Cluster: "c1"}))
+	require.NoError(t, st.DeleteCluster(ctx(t), store.ClusterKey{ClusterSet: cs, Cluster: "c1"}, ""))
 
 	_, err := st.GetCluster(ctx(t), store.ClusterKey{ClusterSet: cs, Cluster: "c1"})
 	assert.ErrorIs(t, err, store.ErrNotFound)
@@ -459,11 +460,11 @@ func clusterDeleteCascades(t *testing.T, st store.Store, cs string) {
 
 func clusterDeleteIdempotent(t *testing.T, st store.Store, cs string) {
 	key := store.ClusterKey{ClusterSet: cs, Cluster: "c1"}
-	require.NoError(t, st.DeleteCluster(ctx(t), key), "unknown clusterset")
+	require.NoError(t, st.DeleteCluster(ctx(t), key, ""), "unknown clusterset")
 	populateCluster(t, st, cs, "c1")
-	require.NoError(t, st.DeleteCluster(ctx(t), key))
-	require.NoError(t, st.DeleteCluster(ctx(t), key))
-	require.NoError(t, st.DeleteCluster(ctx(t), store.ClusterKey{ClusterSet: cs, Cluster: "never"}))
+	require.NoError(t, st.DeleteCluster(ctx(t), key, ""))
+	require.NoError(t, st.DeleteCluster(ctx(t), key, ""))
+	require.NoError(t, st.DeleteCluster(ctx(t), store.ClusterKey{ClusterSet: cs, Cluster: "never"}, ""))
 
 	snap := load(t, st, cs)
 	assert.Empty(t, snap.Clusters)
@@ -478,7 +479,7 @@ func clusterDeleteUnregistered(t *testing.T, st store.Store, cs string) {
 	orphan := exportKey(cs, "c1", "llm", "orphan")
 	require.NoError(t, st.PutEndpointSet(ctx(t), endpointSetRecord(orphan, 1, 1)))
 
-	require.NoError(t, st.DeleteCluster(ctx(t), store.ClusterKey{ClusterSet: cs, Cluster: "c1"}))
+	require.NoError(t, st.DeleteCluster(ctx(t), store.ClusterKey{ClusterSet: cs, Cluster: "c1"}, ""))
 	snap := load(t, st, cs)
 	assert.Empty(t, snap.Exports)
 	assert.Empty(t, snap.EndpointSets)
@@ -734,7 +735,7 @@ func canceledContext(t *testing.T, st store.Store, cs string) {
 			return err
 		},
 		"GetCluster":        func() error { _, err := st.GetCluster(c, ck); return err },
-		"DeleteCluster":     func() error { return st.DeleteCluster(c, ck) },
+		"DeleteCluster":     func() error { return st.DeleteCluster(c, ck, "") },
 		"PutExport":         func() error { return st.PutExport(c, exportRecord(ek, 1)) },
 		"DeleteExport":      func() error { return st.DeleteExport(c, ek) },
 		"PutEndpointSet":    func() error { return st.PutEndpointSet(c, endpointSetRecord(ek, 1, 1)) },
@@ -805,4 +806,24 @@ func concurrentGenerations(t *testing.T, st store.Store, cs string) {
 	assert.Equal(t, uint64(n), snap.Exports[0].Generation)
 	require.Len(t, snap.EndpointSets, 1)
 	assert.Equal(t, uint64(n), snap.EndpointSets[0].Generation)
+}
+
+func clusterDeleteOfAnotherInstance(t *testing.T, st store.Store, cs string) {
+	key := store.ClusterKey{ClusterSet: cs, Cluster: "c1"}
+	rec := clusterRecord(cs, "c1")
+	rec.InstanceID = "instance-a"
+	_, err := st.PutCluster(ctx(t), rec, t0)
+	require.NoError(t, err)
+	ek := exportKey(cs, "c1", "llm", "router")
+	require.NoError(t, st.PutExport(ctx(t), exportRecord(ek, 1)))
+	before := load(t, st, cs)
+
+	require.ErrorIs(t, st.DeleteCluster(ctx(t), key, "instance-b"), store.ErrClusterIDInUse)
+	assertRecord(t, before, load(t, st, cs), "a refused delete removes nothing")
+
+	require.NoError(t, st.DeleteCluster(ctx(t), key, "instance-a"))
+	snap := load(t, st, cs)
+	assert.Empty(t, snap.Clusters)
+	assert.Empty(t, snap.Exports)
+	require.NoError(t, st.DeleteCluster(ctx(t), key, "instance-b"), "an unknown cluster is deleted")
 }

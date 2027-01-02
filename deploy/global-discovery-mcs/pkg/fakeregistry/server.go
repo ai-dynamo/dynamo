@@ -196,7 +196,7 @@ func New(opts ...Option) *Server {
 		Metrics:          m,
 	})
 	s.api = mcsapi.New(mcsapi.Options{
-		Store:   memory.New(),
+		Store:   memory.New(memory.WithLeaseSkew(DefaultLeaseSkew)),
 		View:    s.view,
 		Hub:     hub,
 		Clock:   clk,

@@ -89,7 +89,7 @@ func allCalls(t *testing.T, st *Store) map[string]error {
 	_, errs["PutCluster"] = st.PutCluster(ctx, store.ClusterRecord{Key: ck("c1")}, t0)
 	_, errs["RenewClusterLease"] = st.RenewClusterLease(ctx, ck("c1"), 1, t0)
 	_, errs["GetCluster"] = st.GetCluster(ctx, ck("c1"))
-	errs["DeleteCluster"] = st.DeleteCluster(ctx, ck("c1"))
+	errs["DeleteCluster"] = st.DeleteCluster(ctx, ck("c1"), "")
 	errs["PutExport"] = st.PutExport(ctx, store.ExportRecord{Key: ek("c1", "s"), Generation: 1})
 	errs["DeleteExport"] = st.DeleteExport(ctx, ek("c1", "s"))
 	errs["PutEndpointSet"] = st.PutEndpointSet(ctx, store.EndpointSetRecord{Key: ek("c1", "s"), Generation: 1})
@@ -183,7 +183,7 @@ func TestDeleteClusterRetriesUnprocessed(t *testing.T) {
 		require.NoError(t, st.PutEndpointSet(ctx, store.EndpointSetRecord{Key: ek("c1", fmt.Sprintf("svc-%02d", i)), Generation: 1}))
 	}
 	db.unprocessed = 3
-	require.NoError(t, st.DeleteCluster(ctx, ck("c1")))
+	require.NoError(t, st.DeleteCluster(ctx, ck("c1"), ""))
 	assert.GreaterOrEqual(t, db.calls["BatchWriteItem"], 4, "62 deletes in 3 chunks plus retries")
 	snap, err := st.LoadClusterSet(ctx, "cs")
 	require.NoError(t, err)
@@ -192,7 +192,7 @@ func TestDeleteClusterRetriesUnprocessed(t *testing.T) {
 
 	require.NoError(t, st.PutExport(ctx, store.ExportRecord{Key: ek("c1", "svc"), Generation: 1}))
 	db.unprocessed = 1000
-	err = st.DeleteCluster(ctx, ck("c1"))
+	err = st.DeleteCluster(ctx, ck("c1"), "")
 	assert.ErrorIs(t, err, store.ErrUnavailable)
 	assert.ErrorContains(t, err, "still unprocessed")
 
@@ -203,7 +203,7 @@ func TestDeleteClusterRetriesUnprocessed(t *testing.T) {
 		}
 		return nil
 	}
-	assert.ErrorIs(t, st.DeleteCluster(ctx2, ck("c1")), context.Canceled)
+	assert.ErrorIs(t, st.DeleteCluster(ctx2, ck("c1"), ""), context.Canceled)
 }
 
 func TestContention(t *testing.T) {
@@ -255,7 +255,7 @@ func TestEndpointMarkCache(t *testing.T) {
 	now = now.Add(markCacheTTL + time.Second)
 	put(3) // marker, set
 	assert.Equal(t, 6, markWrites)
-	require.NoError(t, st.DeleteCluster(ctx, ck("c1")))
+	require.NoError(t, st.DeleteCluster(ctx, ck("c1"), ""))
 	put(4) // marker, set
 	assert.Equal(t, 8, markWrites)
 	snap, err := st.LoadClusterSet(ctx, "cs")
@@ -413,4 +413,91 @@ func TestConcurrentStoresOnOneTable(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, uint64(20), got.Generation)
 	assert.Equal(t, uint64(t0.UnixMilli())+19, got.Lease.Epoch)
+}
+
+func TestLeaseSkewProtectsTheHolder(t *testing.T) {
+	st := newTestStore(t, newFakeDB(), func(o *Options) { o.LeaseSkew = 2 * time.Second })
+	t0 := time.Unix(1_700_000_000, 0)
+	rec := store.ClusterRecord{Key: ck("c1"), InstanceID: "a", Lease: store.Lease{TTL: 30 * time.Second}}
+	_, err := st.PutCluster(t.Context(), rec, t0)
+	require.NoError(t, err)
+
+	other := rec.Clone()
+	other.InstanceID = "b"
+	_, err = st.PutCluster(t.Context(), other, t0.Add(31*time.Second))
+	require.ErrorIs(t, err, store.ErrClusterIDInUse, "the lease is still active within the skew")
+	_, err = st.PutCluster(t.Context(), other, t0.Add(33*time.Second))
+	require.NoError(t, err)
+}
+
+// TestRenewalDuringTakeover renews the lease between the takeover's read
+// and its write: the write must fail its condition and the check, run
+// again, must refuse the takeover.
+func TestRenewalDuringTakeover(t *testing.T) {
+	db := newFakeDB()
+	st := newTestStore(t, db)
+	t0 := time.Unix(1_700_000_000, 0)
+	rec := store.ClusterRecord{Key: ck("c1"), InstanceID: "a", Lease: store.Lease{TTL: 30 * time.Second}}
+	_, err := st.PutCluster(t.Context(), rec, t0)
+	require.NoError(t, err)
+
+	expired := t0.Add(31 * time.Second)
+	renewed := false
+	db.before = func(op string) error {
+		if op == "PutItem" && !renewed {
+			renewed = true
+			k := clusterKey(rec.Key)
+			db.items[k.pk+"\x00"+k.sk][attrLeaseRenewedAt] = numI(*unixNanos(expired))
+		}
+		return nil
+	}
+	other := rec.Clone()
+	other.InstanceID = "b"
+	_, err = st.PutCluster(t.Context(), other, expired)
+	require.ErrorIs(t, err, store.ErrClusterIDInUse)
+	require.True(t, renewed)
+
+	got, err := st.GetCluster(t.Context(), rec.Key)
+	require.NoError(t, err)
+	assert.Equal(t, "a", got.InstanceID)
+	assert.True(t, got.Lease.RenewedAt.Equal(expired))
+}
+
+// takeoverDB registers another instance just before the first DeleteItem,
+// between the deregistration's read and its delete.
+type takeoverDB struct {
+	*fakeDB
+	takeover func()
+}
+
+func (d *takeoverDB) DeleteItem(ctx context.Context, in *ddb.DeleteItemInput, opts ...func(*ddb.Options)) (*ddb.DeleteItemOutput, error) {
+	if f := d.takeover; f != nil {
+		d.takeover = nil
+		f()
+	}
+	return d.fakeDB.DeleteItem(ctx, in, opts...)
+}
+
+func TestTakeoverDuringDeregistration(t *testing.T) {
+	db := newFakeDB()
+	other := newTestStore(t, db)
+	t0 := time.Unix(1_700_000_000, 0)
+	rec := store.ClusterRecord{Key: ck("c1"), InstanceID: "a", Lease: store.Lease{TTL: 30 * time.Second}}
+	_, err := other.PutCluster(t.Context(), rec, t0)
+	require.NoError(t, err)
+
+	tdb := &takeoverDB{fakeDB: db}
+	st, err := New(Options{Client: tdb, TableName: "global-discovery-mcs"})
+	require.NoError(t, err)
+	b := rec.Clone()
+	b.InstanceID = "b"
+	tdb.takeover = func() {
+		_, err := other.PutCluster(t.Context(), b, t0.Add(time.Minute))
+		require.NoError(t, err)
+	}
+	require.ErrorIs(t, st.DeleteCluster(t.Context(), rec.Key, "a"), store.ErrClusterIDInUse)
+
+	got, err := st.GetCluster(t.Context(), rec.Key)
+	require.NoError(t, err)
+	assert.Equal(t, "b", got.InstanceID, "the registration of the new holder is kept")
 }

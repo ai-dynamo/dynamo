@@ -22,10 +22,18 @@ func NextEpoch(stored uint64, now time.Time) uint64 {
 
 // ClusterIDInUse reports whether a registration of rec must be refused:
 // both it and the stored registration name a cluster instance, they differ,
-// and the stored lease has not expired at now.
-func ClusterIDInUse(stored ClusterRecord, exists bool, rec ClusterRecord, now time.Time) bool {
-	return exists && stored.InstanceID != "" && rec.InstanceID != "" && stored.InstanceID != rec.InstanceID &&
-		!now.After(stored.Lease.RenewedAt.Add(stored.Lease.TTL))
+// and the stored lease has not expired at now. skew is the registry's clock
+// skew allowance, so the lease stays protected for as long as the registry
+// reports it active.
+func ClusterIDInUse(stored ClusterRecord, exists bool, rec ClusterRecord, now time.Time, skew time.Duration) bool {
+	return exists && OtherInstance(stored, rec.InstanceID) &&
+		!now.After(stored.Lease.RenewedAt.Add(stored.Lease.TTL).Add(skew))
+}
+
+// OtherInstance reports whether instanceID and the registration stored both
+// name a cluster instance and differ.
+func OtherInstance(stored ClusterRecord, instanceID string) bool {
+	return stored.InstanceID != "" && instanceID != "" && stored.InstanceID != instanceID
 }
 
 // Sort orders every slice of the snapshot by key.
