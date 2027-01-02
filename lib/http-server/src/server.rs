@@ -208,7 +208,10 @@ impl HttpServer {
         tls: Option<TlsAcceptor>,
         listener: Option<TcpListener>,
     ) -> Result<Self> {
-        let address = format!("{host}:{port}");
+        let address = match &listener {
+            Some(listener) => listener.local_addr()?.to_string(),
+            None => format!("{host}:{port}"),
+        };
         let protocol = if tls.is_some() { "HTTPS" } else { "HTTP" };
         tracing::info!(protocol, address, "Starting HTTP(S) service");
 

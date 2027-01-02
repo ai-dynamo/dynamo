@@ -1,10 +1,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    net::Ipv4Addr,
+    sync::{Arc, OnceLock},
+};
 
 use anyhow::{Error, Result, anyhow as error};
+use dynamo_http_server::server::bind_listener;
 use pyo3::prelude::*;
+use tokio::net::TcpListener;
 
 use crate::{CancellationToken, DistributedRuntime, engine::*, to_pyerr};
 
@@ -101,38 +106,21 @@ impl HttpService {
     }
 
     fn run<'p>(&self, py: Python<'p>, runtime: &DistributedRuntime) -> PyResult<Bound<'p, PyAny>> {
-        // Check if run() was already called to avoid creating unnecessary token
-        if self.cancel_token.get().is_some() {
-            return Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
-                "HttpService.run() has already been called on this instance",
-            ));
-        }
+        self.run_inner(py, runtime, None)
+    }
 
-        let service = self.inner.clone();
-        // Only create token if we passed the check above
-        let token = runtime.inner().child_token();
-
-        // Store the token for shutdown - should always succeed after the check above
-        self.cancel_token
-            .set(CancellationToken {
-                inner: token.clone(),
-            })
-            .map_err(|_| {
-                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
-                    "Race condition detected in HttpService.run()",
-                )
-            })?;
-
-        // Hold Phase 2 of Runtime::shutdown until axum finishes draining
-        // in-flight requests, so discovery watches are not torn down while
-        // multi-minute streams are still draining.
-        let guard = runtime.inner().register_graceful_task();
-
-        crate::future_into_py(py, async move {
-            let _guard = guard;
-            service.run(token).await.map_err(to_pyerr)?;
-            Ok(())
-        })
+    /// Bind a loopback listener and return its assigned port and the serving awaitable.
+    fn run_on_ephemeral_port<'p>(
+        &self,
+        py: Python<'p>,
+        runtime: &DistributedRuntime,
+    ) -> PyResult<(u16, Bound<'p, PyAny>)> {
+        let listener = {
+            let _guard = crate::bridge_runtime().enter();
+            bind_listener((Ipv4Addr::LOCALHOST, 0).into())?
+        };
+        let port = listener.local_addr()?.port();
+        Ok((port, self.run_inner(py, runtime, Some(listener))?))
     }
 
     fn shutdown(&self) {
@@ -162,6 +150,52 @@ impl HttpService {
         self.inner
             .enable_model_endpoint(endpoint_type, enabled)
             .map_err(to_pyerr)
+    }
+}
+
+impl HttpService {
+    fn run_inner<'p>(
+        &self,
+        py: Python<'p>,
+        runtime: &DistributedRuntime,
+        listener: Option<TcpListener>,
+    ) -> PyResult<Bound<'p, PyAny>> {
+        // Check if run() was already called to avoid creating unnecessary token
+        if self.cancel_token.get().is_some() {
+            return Err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
+                "HttpService.run() has already been called on this instance",
+            ));
+        }
+
+        let service = self.inner.clone();
+        // Only create token if we passed the check above
+        let token = runtime.inner().child_token();
+
+        // Store the token for shutdown - should always succeed after the check above
+        self.cancel_token
+            .set(CancellationToken {
+                inner: token.clone(),
+            })
+            .map_err(|_| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(
+                    "Race condition detected in HttpService.run()",
+                )
+            })?;
+
+        // Hold Phase 2 of Runtime::shutdown until axum finishes draining
+        // in-flight requests, so discovery watches are not torn down while
+        // multi-minute streams are still draining.
+        let guard = runtime.inner().register_graceful_task();
+
+        crate::future_into_py(py, async move {
+            let _guard = guard;
+            match listener {
+                Some(listener) => service.run_with_listener(token, listener).await,
+                None => service.run(token).await,
+            }
+            .map_err(to_pyerr)?;
+            Ok(())
+        })
     }
 }
 

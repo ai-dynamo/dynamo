@@ -179,9 +179,7 @@ async def _kill(child: asyncio.subprocess.Process) -> None:
 @pytest.mark.asyncio
 @pytest.mark.forked
 @pytest.mark.timeout(90)
-async def test_gil_hold_does_not_stall_http_routes(
-    unused_tcp_port, tmp_path, monkeypatch
-):
+async def test_gil_hold_does_not_stall_http_routes(tmp_path, monkeypatch):
     monkeypatch.setenv("DYN_FILE_KV", str(tmp_path))
     monkeypatch.setenv("DYN_RUNTIME_NUM_WORKER_THREADS", str(WORKER_THREADS))
     loop = asyncio.get_running_loop()
@@ -200,25 +198,17 @@ async def test_gil_hold_does_not_stall_http_routes(
             asyncio.gather(*(event.wait() for event in reading)), timeout=30
         )
 
-        service = HttpService(port=unused_tcp_port)
+        service = HttpService()
         engine = HttpAsyncEngine(Engine().generate, loop)
         service.add_chat_completions_model(MODEL, "abc123", engine)
         service.enable_endpoint("chat", True)
-        server = asyncio.ensure_future(service.run(runtime))
-        for _ in range(100):
-            with contextlib.suppress(OSError):
-                _, writer = await asyncio.open_connection("127.0.0.1", unused_tcp_port)
-                writer.close()
-                break
-            await asyncio.sleep(0.1)
-        else:
-            pytest.fail("the HTTP server did not start accepting connections")
+        port, server = service.run_on_ephemeral_port(runtime)
 
         probe = await asyncio.create_subprocess_exec(
             sys.executable,
             "-c",
             PROBE_SCRIPT,
-            str(unused_tcp_port),
+            str(port),
             MODEL,
             str(STREAMS),
             str(PROBE_TIMEOUT_S),
