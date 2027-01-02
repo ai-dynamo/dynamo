@@ -2342,6 +2342,68 @@ async fn lpx_native_errors_reach_http_and_recover() {
 }
 
 #[tokio::test]
+async fn lpx_structural_tag_scope_reaches_the_frontend_through_registration() {
+    use dynamo_discovery::WorkerSet;
+    use dynamo_frontend_protocols::openai::GuidedToolConstraint;
+    use dynamo_model_card::local_model::runtime_config::StructuralTagScope;
+    use dynamo_preprocessor::parsing_options::apply_request_tool_call_parsing_options;
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let env = Environment::new().await;
+        let mut peer = lpx::Fixture::start(
+            Controller::default(),
+            FixtureConfig {
+                model: env.model.clone(),
+                ..Default::default()
+            },
+        )
+        .await;
+        peer.advertise_structural_tags();
+        let mut child = env.spawn_with_args::<lpx::Fixture>(
+            &peer.endpoint(),
+            DisaggregationMode::Aggregated,
+            5,
+            &[
+                "--dyn-tool-call-parser",
+                "hermes",
+                "--dyn-structural-tag",
+                r#"{"scope":"always"}"#,
+            ],
+        );
+        let router = env.ready("backend").await;
+        let mut cards = env.cards().await;
+        assert_eq!(cards.len(), 1);
+        let card = cards.pop().unwrap();
+        let worker = WorkerSet::new(env.namespace.clone(), card.mdcsum().to_owned(), card);
+        let options = worker.parsing_options();
+        assert_eq!(options.tool_call_parser.as_deref(), Some("hermes"));
+        assert_eq!(
+            options.structural_tag.as_ref().map(|config| config.scope),
+            Some(StructuralTagScope::Always)
+        );
+        // Only "always" selects a tag for one non-strict, automatic tool
+        // without a parallel-call limit or a response schema.
+        let request = serde_json::from_value(json!({
+            "model": env.model,
+            "messages": [{"role": "user", "content": "What time is it?"}],
+            "tool_choice": "auto",
+            "tools": [{"type": "function", "function": {"name": "clock", "strict": false}}]
+        }))
+        .unwrap();
+        let parsed = apply_request_tool_call_parsing_options(options, &request).unwrap();
+        assert_eq!(
+            parsed.guided_tool_constraint,
+            GuidedToolConstraint::StructuralTag
+        );
+        child.shutdown().await;
+        env.withdrawn("backend", &router).await;
+        peer.shutdown().await;
+    })
+    .await
+    .expect("LPX registration exceeded its deadline");
+}
+
+#[tokio::test]
 async fn lpx_registration_and_errors_recover_through_worker_ingress() {
     tokio::time::timeout(
         Duration::from_secs(60),

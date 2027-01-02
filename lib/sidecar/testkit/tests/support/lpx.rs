@@ -45,23 +45,29 @@ pub struct Fixture {
     config: FixtureConfig,
     service: TrtllmMockerService,
     server: TestServer,
-    load: Arc<Mutex<Load>>,
+    state: Arc<Mutex<State>>,
 }
 
 #[derive(Default)]
-struct Load {
-    lost: bool,
-    served_at: Option<Instant>,
+struct State {
+    load_lost: bool,
+    load_served_at: Option<Instant>,
+    structural_tags: bool,
 }
 
 impl Fixture {
+    /// Advertise support during discovery only. The Mocker does not apply guides.
+    pub fn advertise_structural_tags(&self) {
+        self.state.lock().unwrap().structural_tags = true;
+    }
+
     /// Every later `GetLoad` fails with UNAVAILABLE; generation still serves.
     pub fn lose_load(&self) {
-        self.load.lock().unwrap().lost = true;
+        self.state.lock().unwrap().load_lost = true;
     }
 
     pub fn load_served_at(&self) -> Option<Instant> {
-        self.load.lock().unwrap().served_at
+        self.state.lock().unwrap().load_served_at
     }
 }
 
@@ -94,12 +100,12 @@ impl SidecarFixture for Fixture {
             args,
         )
         .unwrap();
-        let load = Arc::default();
+        let state = Arc::default();
         let controlled = ControlledService {
             inner: service.clone(),
             control,
             role,
-            load: Arc::clone(&load),
+            state: Arc::clone(&state),
         };
         let control_service = controlled.clone();
         let server = TestServer::start(move |listener, shutdown| async move {
@@ -122,7 +128,7 @@ impl SidecarFixture for Fixture {
             config,
             service,
             server,
-            load,
+            state,
         }
     }
 
@@ -209,7 +215,7 @@ struct ControlledService {
     inner: TrtllmMockerService,
     control: Controller<Adapter>,
     role: pb::EngineRole,
-    load: Arc<Mutex<Load>>,
+    state: Arc<Mutex<State>>,
 }
 
 #[tonic::async_trait]
@@ -256,18 +262,26 @@ impl Control for ControlledService {
         &self,
         request: Request<pb::GetModelInfoRequest>,
     ) -> Result<Response<pb::ModelInfo>, Status> {
-        self.inner.get_model_info(request).await
+        let mut response = self.inner.get_model_info(request).await?;
+        if self.state.lock().unwrap().structural_tags {
+            let generation = response.get_mut().generation.as_mut().unwrap();
+            generation.guided_decoding = Some(pb::GuidedDecodingCapabilities {
+                supported: Some(true),
+                modes: vec![pb::GuidedDecodingMode::StructuralTag as i32],
+            });
+        }
+        Ok(response)
     }
 
     async fn get_load(
         &self,
         request: Request<pb::GetLoadRequest>,
     ) -> Result<Response<pb::LoadInfo>, Status> {
-        if self.load.lock().unwrap().lost {
+        if self.state.lock().unwrap().load_lost {
             return Err(Status::unavailable("load is unavailable"));
         }
         let response = self.inner.get_load(request).await?;
-        self.load.lock().unwrap().served_at = Some(Instant::now());
+        self.state.lock().unwrap().load_served_at = Some(Instant::now());
         Ok(response)
     }
 
