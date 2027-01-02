@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+ai-dynamo @ https://files.pythonhosted.org/packages/ef/4a/8d9e5df5e04476000a08afff6f86558fac7c375ea350991b81064cbaeda7/ai_dynamo-1.9.0.dev20261223-py3-none-any.whl \
+    --hash=sha256:1f90379b5bb0883d6e1529d6e26f0e70abdde8955ab5e7d549d35dde774cdbe1
+ai-dynamo-runtime @ https://files.pythonhosted.org/packages/da/44/668a1995eb394c001a73aea8a53303113c4e4c6b7bd22503dab35f6b24a8/ai_dynamo_runtime-1.9.0.dev20261223-cp311-abi3-manylinux_2_28_aarch64.whl \
+    --hash=sha256:c737bae229cdb74cbd69a9bf7a4fb310b9e060701dd33b23d6a37e5391127784
