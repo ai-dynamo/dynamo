@@ -533,18 +533,20 @@ impl TokenizeError {
                 match &e {
                     RenderError::Unavailable { .. } => PickError::TokenizerUnavailable,
                     RenderError::Timeout { .. } => PickError::TokenizerTimeout,
-                    RenderError::InvalidResponse { .. } | RenderError::ResponseTooLarge { .. } => {
-                        PickError::TokenizerUpstreamError
-                    }
+                    RenderError::InvalidResponse { .. } => PickError::TokenizerUpstreamError,
+                    RenderError::ResponseTooLarge { .. } => PickError::PayloadTooLarge,
                     RenderError::UpstreamStatus { status, .. } => {
                         match status.as_u16() {
                             // Only payload-validation statuses (400/422) mean the
                             // client's request was bad → surface as a client 400.
-                            // Auth/misconfig (401/403/404), overload (429/503), any
-                            // other 4xx, and 5xx are the renderer's or our own fault.
+                            // Payload-size rejection (413) surfaces as 413 rather
+                            // than a retryable 502. Auth/misconfig (401/403/404),
+                            // overload (429/503), any other 4xx, and 5xx are the
+                            // renderer's or our own fault.
                             400 | 422 => PickError::InvalidRequest(
                                 "request rejected by tokenization service".to_string(),
                             ),
+                            413 => PickError::PayloadTooLarge,
                             // Renderer overloaded / temporarily unavailable → retryable.
                             429 | 503 => PickError::TokenizerUnavailable,
                             _ => PickError::TokenizerUpstreamError,
@@ -634,6 +636,12 @@ mod tests {
             PickError::InvalidRequest(_)
         ));
 
+        // Renderer rejected an oversized payload → client 413, not a retryable 502.
+        assert!(matches!(
+            map(StatusCode::PAYLOAD_TOO_LARGE),
+            PickError::PayloadTooLarge
+        ));
+
         // Auth / misconfiguration is NOT an invalid client payload → upstream 502,
         // not a misleading 400.
         for status in [
@@ -658,6 +666,21 @@ mod tests {
             map(StatusCode::SERVICE_UNAVAILABLE),
             PickError::TokenizerUnavailable
         ));
+    }
+
+    #[test]
+    fn render_response_too_large_maps_to_payload_too_large_and_invalid_stays_502() {
+        let too_large = TokenizeError::Render(RenderError::ResponseTooLarge {
+            limit: 16 * 1024 * 1024,
+            received: 32 * 1024 * 1024,
+        })
+        .into_pick_error("req-1");
+        assert!(matches!(too_large, PickError::PayloadTooLarge));
+
+        let parse_err = serde_json::from_slice::<serde_json::Value>(b"not json").unwrap_err();
+        let invalid = TokenizeError::Render(RenderError::InvalidResponse { source: parse_err })
+            .into_pick_error("req-1");
+        assert!(matches!(invalid, PickError::TokenizerUpstreamError));
     }
 
     #[test]
