@@ -29,9 +29,6 @@ if not HAS_GMS:
         allow_module_level=True,
     )
 
-if HAS_PYNVML:
-    import pynvml
-
 import gpu_memory_service.common.vmm as _vmm_module
 from _fake_vmm import FakeVMM
 from gpu_memory_service.client.memory_manager import (
@@ -48,6 +45,7 @@ from gpu_memory_service.common.protocol.messages import (
     GetRuntimeStateResponse,
 )
 from gpu_memory_service.common.vmm import VMMDeviceType
+from gpu_memory_service.common.vmm.cuda_utils import cuda_device_memory_info
 from gpu_memory_service.server.allocations import GMSAllocationManager
 from gpu_memory_service.server.fsm import ServerState
 from gpu_memory_service.server.rpc import GMSRPCServer
@@ -90,12 +88,8 @@ def _gpu_memory_free_bytes(device: int = 0) -> int:
             pass
         return int(free_bytes)
     else:
-        pynvml.nvmlInit()
-        try:
-            handle = pynvml.nvmlDeviceGetHandleByIndex(device)
-            return int(pynvml.nvmlDeviceGetMemoryInfo(handle).free)
-        finally:
-            pynvml.nvmlShutdown()
+        free_bytes, _total = cuda_device_memory_info(device)
+        return free_bytes
 
 
 def _drop_connection(session: _GMSClientSession) -> None:
