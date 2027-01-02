@@ -762,6 +762,39 @@ fn symlink_force(target: &Path, link: &Path) -> anyhow::Result<()> {
     })
 }
 
+// Transformers resolves Python module paths before locating relative imports.
+// Copy `.py` files into the per-model directory instead of symlinking to the
+// shared blob directory, where sibling module basenames do not exist.
+fn materialize_metadata_file(source: &Path, dest: &Path) -> anyhow::Result<()> {
+    if !dest
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("py"))
+    {
+        return symlink_force(source, dest);
+    }
+    stage_and_rename_sync(dest, |tmp| {
+        use std::io::Read as _;
+        let src_file = std::fs::File::open(source)
+            .with_context(|| format!("opening {} for copy", source.display()))?;
+        let mut dst_file = std::fs::File::create(tmp)
+            .with_context(|| format!("creating staged file {}", tmp.display()))?;
+        let copied = std::io::copy(
+            &mut src_file.take(ABSOLUTE_MAX_METADATA_BYTES + 1),
+            &mut dst_file,
+        )
+        .with_context(|| format!("copying {} -> {}", source.display(), tmp.display()))?;
+        if copied > ABSOLUTE_MAX_METADATA_BYTES {
+            anyhow::bail!(
+                "Python metadata file {} exceeds {} byte cap",
+                source.display(),
+                ABSOLUTE_MAX_METADATA_BYTES
+            );
+        }
+        Ok(())
+    })
+}
+
 /// 1 GiB cap on metadata fetch — realistic files are <20 MiB. Bounds
 /// disk usage if a worker advertises a bogus `CheckedFile.size`, and is
 /// the fallback when `size` is absent on a `CheckedFile`.
@@ -788,12 +821,12 @@ fn file_uri_parent(uri: &str) -> Option<PathBuf> {
     parent.is_dir().then(|| parent.to_path_buf())
 }
 
-/// Symlink non-weight files from `snapshot_dir` into `local_dir`. Picks up
+/// Materialize non-weight files from `snapshot_dir` into `local_dir`. Picks up
 /// `preprocessor_config.json` and other sibling files that
 /// `from_pretrained(local_dir)` consumers need.
 ///
 /// Names in `typed_filenames` are owned by the resolve loop's typed-slot
-/// pass — never overwritten. Every other harvested sibling is re-linked
+/// pass — never overwritten. Every other harvested sibling is replaced
 /// unconditionally so a re-registration with the same `mdcsum` but a
 /// different upstream snapshot picks up fresh contents (mdcsum doesn't
 /// cover harvested files).
@@ -827,12 +860,8 @@ fn harvest_siblings(
             continue;
         }
         let dst = local_dir.join(&name);
-        // Resolve through the canonical target so a downstream
-        // `canonicalize` lands on a stable blob path rather than
-        // chasing snapshot-dir symlinks. `symlink_force` is idempotent
-        // and atomic via `stage_and_rename_sync`.
         let target = std::fs::canonicalize(&path).unwrap_or(path);
-        symlink_force(&target, &dst)
+        materialize_metadata_file(&target, &dst)
             .with_context(|| format!("harvesting {} -> {}", target.display(), dst.display()))?;
         tracing::debug!(
             file = %name,
@@ -1348,9 +1377,11 @@ impl ModelDeploymentCard {
     }
 
     /// Per-MDC resolve directory. After `download_config` runs, every
-    /// typed slot + harvested sibling is symlinked here for
-    /// `from_pretrained(local_dir)` consumers. Pure path — does not
-    /// create the directory; the resolve pipeline owns that.
+    /// typed slot + harvested sibling is materialized here for
+    /// `from_pretrained(local_dir)` consumers. Python files are copied as
+    /// regular files so canonicalizing a module preserves relative imports;
+    /// other files use `symlink_force`. Pure path — does not create the
+    /// directory; the resolve pipeline owns that.
     pub fn local_dir(&self) -> PathBuf {
         mdc_local_path(&self.slug, self.mdcsum())
     }
@@ -2183,7 +2214,7 @@ impl ModelDeploymentCard {
             let blob = blobs.join(blake3_hex);
             tracing::debug!(filename = %filename, uri = %uri, blake3 = %blake3_hex, "resolving");
             resolve_uri(&client, uri, expected, &blob, &hf_snapshots).await?;
-            symlink_force(&blob, &local_dir.join(&filename))?;
+            materialize_metadata_file(&blob, &local_dir.join(&filename))?;
         }
         tracing::debug!(
             display_name = %self.display_name,
@@ -2210,7 +2241,7 @@ impl ModelDeploymentCard {
             harvest_siblings(snap, &local_dir, &typed_filenames)?;
         }
 
-        // Pass 3: rewrite cf.path to the cache symlink so downstream
+        // Pass 3: rewrite cf.path to the local cache entry so downstream
         // tokenizer/config loaders read from a verified location.
         for (cf, _) in self.iter_metadata_files_mut() {
             cf.update_dir(&local_dir);
@@ -3860,6 +3891,187 @@ mod tests {
             b"typed-slot-content"
         );
         assert!(slug.path().join("special_tokens_map.json").exists());
+        Ok(())
+    }
+
+    fn python_metadata_fixture(workspace: &Path, offset: u32) -> anyhow::Result<PathBuf> {
+        let snapshot = hf_cache_fixture(workspace)?;
+        let blobs = workspace.join("blobs");
+        let encoding = format!("def encode(text):\n    return [ord(c) + {offset} for c in text]\n");
+        for (name, body) in [
+            (
+                "tokenization_test.py",
+                "from .encoding import encode\nclass TestTokenizer:\n    def encode(self, text):\n        return encode(text)\n",
+            ),
+            ("encoding.py", encoding.as_str()),
+        ] {
+            let blob = blobs.join(format!("blob-{name}-{offset}"));
+            std::fs::write(&blob, body)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                // Read-only blob exercises permission-safe copy and subsequent replacement.
+                std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o444))?;
+                std::os::unix::fs::symlink(
+                    Path::new("../..")
+                        .join("blobs")
+                        .join(format!("blob-{name}-{offset}")),
+                    snapshot.join(name),
+                )?;
+            }
+            #[cfg(not(unix))]
+            std::fs::copy(&blob, snapshot.join(name))?;
+        }
+        Ok(snapshot)
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn download_config_copies_python_metadata_and_keeps_models_isolated() -> anyhow::Result<()>
+    {
+        let home = tempfile::tempdir()?;
+        let home_path = home.path().to_path_buf();
+        temp_env::async_with_vars([("HOME", Some(home_path.as_os_str()))], async {
+            let blobs = super::mdc_blobs_dir()?;
+            let ws_a = tempfile::tempdir()?;
+            let ws_b = tempfile::tempdir()?;
+            let snap_a = python_metadata_fixture(ws_a.path(), 1)?;
+            let snap_b = python_metadata_fixture(ws_b.path(), 2)?;
+
+            let mut card_a = ModelDeploymentCard::load_from_disk(&snap_a, None)?;
+            card_a.set_name("model-a");
+            // Advertise tokenization_test.py while leaving encoding.py to sibling harvest.
+            card_a.extra_files.push(super::CheckedFile::from_disk(
+                snap_a.join("tokenization_test.py"),
+            )?);
+
+            let mut card_b = ModelDeploymentCard::load_from_disk(&snap_b, None)?;
+            card_b.set_name("model-b");
+            // Advertise both .py files on model-b so both typed-slot and harvest paths are covered.
+            card_b.extra_files.push(super::CheckedFile::from_disk(
+                snap_b.join("tokenization_test.py"),
+            )?);
+            card_b
+                .extra_files
+                .push(super::CheckedFile::from_disk(snap_b.join("encoding.py"))?);
+
+            let mut retry_a = card_a.clone();
+            #[cfg(unix)]
+            let mut retry_symlink_a = card_a.clone();
+            let checksum_a = card_a.mdcsum().to_owned();
+            card_a.download_config(None).await?;
+            card_b.download_config(None).await?;
+
+            let local_a = card_a.local_dir();
+            let local_b = card_b.local_dir();
+            assert_ne!(
+                local_a, local_b,
+                "distinct models must have isolated local_dir paths"
+            );
+
+            // Re-read both models after both materialized to prove neither clobbered the other.
+            for (local, snap) in [(&local_a, &snap_a), (&local_b, &snap_b)] {
+                for name in ["tokenization_test.py", "encoding.py"] {
+                    let path = local.join(name);
+                    let meta = std::fs::symlink_metadata(&path)?;
+                    assert!(meta.file_type().is_file(), "{name} must be a regular file");
+                    assert!(
+                        !meta.file_type().is_symlink(),
+                        "{name} must not be a symlink"
+                    );
+                    assert_eq!(
+                        std::fs::canonicalize(&path)?.parent(),
+                        Some(std::fs::canonicalize(local)?.as_path())
+                    );
+                    assert_eq!(std::fs::read(&path)?, std::fs::read(snap.join(name))?);
+                    assert!(!blobs.join(name).exists());
+                }
+            }
+            for (cf, _) in card_a.iter_metadata_files() {
+                assert!(cf.checksum_matches(cf.path().unwrap()));
+            }
+            let resolved: ModelDeploymentCard = serde_json::from_str(&card_a.to_json()?)?;
+            assert_eq!(resolved.mdcsum(), checksum_a);
+
+            std::fs::write(local_a.join("encoding.py"), "stale")?;
+            retry_a.download_config(None).await?;
+            assert_eq!(
+                std::fs::read(local_a.join("encoding.py"))?,
+                std::fs::read(snap_a.join("encoding.py"))?
+            );
+
+            #[cfg(unix)]
+            {
+                assert!(local_a.join("config.json").is_symlink());
+                // Upgrading a stale symlink in local_dir replaces it atomically without
+                // writing through to the symlink target in blobs/.
+                let stale_target = ws_a.path().join("stale_blob");
+                std::fs::write(&stale_target, "stale-blob-content")?;
+                std::fs::remove_file(local_a.join("encoding.py"))?;
+                std::os::unix::fs::symlink(&stale_target, local_a.join("encoding.py"))?;
+                retry_symlink_a.download_config(None).await?;
+                assert!(!local_a.join("encoding.py").is_symlink());
+                assert_eq!(
+                    std::fs::read(local_a.join("encoding.py"))?,
+                    std::fs::read(snap_a.join("encoding.py"))?
+                );
+                assert_eq!(std::fs::read(&stale_target)?, b"stale-blob-content");
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn download_config_rejects_modified_python_metadata() -> anyhow::Result<()> {
+        let workspace = tempfile::tempdir()?;
+        let snapshot = python_metadata_fixture(workspace.path(), 0)?;
+        let mut card = ModelDeploymentCard::load_from_disk(&snapshot, None)?;
+        let path = snapshot.join("encoding.py");
+        let expected = super::CheckedFile::from_disk(&path)?;
+        card.extra_files.push(expected.clone());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let target = std::fs::canonicalize(&path)?;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644))?;
+        }
+        std::fs::write(&path, "modified after advertisement")?;
+        let home = tempfile::tempdir()?;
+        let home_path = home.path().to_path_buf();
+        temp_env::async_with_vars([("HOME", Some(home_path.as_os_str()))], async {
+            let err = card.download_config(None).await.unwrap_err();
+            assert!(format!("{err:#}").contains("checksum mismatch"), "{err:#}");
+            assert!(!card.local_dir().join("encoding.py").exists());
+            assert!(
+                !super::mdc_blobs_dir()?
+                    .join(expected.checksum().hash())
+                    .exists()
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+    }
+
+    #[test]
+    fn python_metadata_publish_failure_preserves_existing_file() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("encoding.py");
+        std::fs::write(&dest, "complete")?;
+        assert!(super::materialize_metadata_file(&dir.path().join("missing"), &dest).is_err());
+        let result = super::stage_and_rename_sync(&dest, |tmp| {
+            std::fs::write(tmp, "partial")?;
+            anyhow::bail!("simulated copy failure");
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&dest)?, "complete");
+        let entries: Vec<_> = std::fs::read_dir(dir.path())?.collect::<Result<_, _>>()?;
+        assert_eq!(
+            entries.len(),
+            1,
+            "failed publish must not leave staged temp files behind"
+        );
         Ok(())
     }
 }
