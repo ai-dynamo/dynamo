@@ -2318,3 +2318,81 @@ async fn responses_rejects_custom_kind_mismatch_before_dispatch() {
         svc.shutdown().await;
     }).await;
 }
+
+#[tokio::test]
+#[serial]
+async fn compatibility_streaming_tool_argument_admission_matches_selected_parser() {
+    const TEST_NAME: &str =
+        "compatibility_streaming_tool_argument_admission_matches_selected_parser";
+    if run_compatibility_subprocess(TEST_NAME).await {
+        return;
+    }
+
+    let env = [
+        (DYN_HTTP_GRACEFUL_SHUTDOWN_TIMEOUT_SECS, Some("0")),
+        (DYN_HTTP_PRE_COMMIT_ERROR_PEEK_MS, None),
+        (DYN_DISABLE_OPENAI_STRICT_SCHEMA_VALIDATION, Some("1")),
+    ];
+    temp_env::async_with_vars(env, async {
+        let depth = dynamo_frontend_protocols::openai::validate::JSON_NESTING_ADMISSION_LIMIT;
+        let overdeep = "[".repeat(depth + 1) + "1" + &"]".repeat(depth + 1);
+        for (parser, arguments, expect_ok) in [
+            ("glm47", overdeep.clone(), false),
+            ("hermes", overdeep.clone(), false),
+            ("kimi_k3", overdeep.clone(), true),
+            ("glm47", "[1, 2, 3]".to_string(), false),
+            ("hermes", "[1, 2, 3]".to_string(), true),
+            ("hermes", "not-json".to_string(), true),
+        ] {
+            let script = load_agent_fixture("text.sse").await.unwrap();
+            let mut card =
+                dynamo_model_card::model_card::ModelDeploymentCard::with_name_only(MODEL);
+            card.runtime_config.tool_call_parser = Some(parser.to_string());
+            let engine = Arc::new(ScriptedChatEngine::new(
+                std::iter::repeat_n(script, 1).map(Ok),
+            ));
+            let svc = HarnessService::start_with_engine_and_card(engine, card).await;
+            let response = post_json(
+                &svc,
+                "/v1/chat/completions",
+                json!({
+                    "model": MODEL,
+                    "stream": true,
+                    "messages": [
+                        {"role": "user", "content": "hi"},
+                        {"role": "assistant", "tool_calls": [{
+                            "id": "c1", "type": "function",
+                            "function": {"name": "f", "arguments": arguments}
+                        }]}
+                    ],
+                }),
+            )
+            .await;
+            let status = response.status();
+            if expect_ok {
+                assert_eq!(
+                    status,
+                    reqwest::StatusCode::OK,
+                    "parser={parser} args={arguments:?}"
+                );
+                assert_eq!(
+                    svc.engine.take_requests().await.len(),
+                    1,
+                    "parser={parser} args={arguments:?}"
+                );
+            } else {
+                assert_eq!(
+                    status,
+                    reqwest::StatusCode::BAD_REQUEST,
+                    "parser={parser} args={arguments:?}"
+                );
+                assert!(
+                    svc.engine.take_requests().await.is_empty(),
+                    "parser={parser} args={arguments:?}"
+                );
+            }
+            svc.shutdown().await;
+        }
+    })
+    .await;
+}
