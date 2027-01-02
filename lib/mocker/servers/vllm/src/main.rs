@@ -14,6 +14,9 @@ use dynamo_vllm::proto::control_server::ControlServer;
 use dynamo_vllm::proto::inference_server::InferenceServer;
 use dynamo_vllm_mocker::{MockerServerConfig, ServerMode, VllmMockerService};
 
+/// vLLM's health service for whether it takes new requests (vLLM 0.34.0+).
+const READINESS_SERVICE: &str = "readiness";
+
 #[derive(Parser, Debug)]
 #[command(
     name = "dynamo-vllm-mocker-server",
@@ -96,6 +99,10 @@ async fn main() -> anyhow::Result<()> {
         .await;
     health
         .set_serving::<InferenceServer<VllmMockerService>>()
+        .await;
+    // The mocker has no pause or sleep, so it always takes new requests.
+    health
+        .set_service_status(READINESS_SERVICE, tonic_health::ServingStatus::Serving)
         .await;
     tonic::transport::Server::builder()
         .add_service(
