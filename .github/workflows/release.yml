@@ -35,7 +35,7 @@ on:
         type: string
         default: ''
       containers:
-        description: 'Container subset to publish (all|none|csv of vllm-runtime,vllm-efa,vllm-enterprise,sglang-runtime,sglang-efa,sglang-enterprise,trtllm-runtime,trtllm-efa,frontend,operator,planner,sidecar). Partial rc re-publishes supported.'
+        description: 'Container subset to publish (all|none|csv of vllm-runtime,vllm-efa,vllm-enterprise,sglang-runtime,sglang-efa,sglang-enterprise,trtllm-runtime,trtllm-efa,frontend,operator,planner,sidecar,global-discovery-mcs). Partial rc re-publishes supported.'
         required: false
         type: string
         default: all
@@ -126,6 +126,10 @@ on:
         type: string
         default: ''
       sidecar_build_result:
+        required: false
+        type: string
+        default: ''
+      global_discovery_mcs_build_result:
         required: false
         type: string
         default: ''
@@ -278,7 +282,7 @@ jobs:
               esac
             done
           }
-          validate_subset containers "${CONTAINER_SUBSET:-all}" "vllm-runtime,vllm-efa,vllm-enterprise,sglang-runtime,sglang-efa,sglang-enterprise,trtllm-runtime,trtllm-efa,frontend,operator,planner,sidecar"
+          validate_subset containers "${CONTAINER_SUBSET:-all}" "vllm-runtime,vllm-efa,vllm-enterprise,sglang-runtime,sglang-efa,sglang-enterprise,trtllm-runtime,trtllm-efa,frontend,operator,planner,sidecar,global-discovery-mcs"
           validate_subset wheels "${WHEEL_SUBSET:-all}" "ai-dynamo,ai-dynamo-runtime"
           validate_subset helm "${HELM_SUBSET:-all}" "platform"
           if [[ ! "${CRATE_SUBSET:-all}" =~ ^[A-Za-z0-9_,-]*$ ]]; then
@@ -525,6 +529,7 @@ jobs:
       PLANNER_BUILD_RESULT: ${{ inputs.planner_build_result }}
       FRONTEND_BUILD_RESULT: ${{ inputs.frontend_build_result }}
       SIDECAR_BUILD_RESULT: ${{ inputs.sidecar_build_result }}
+      GLOBAL_DISCOVERY_MCS_BUILD_RESULT: ${{ inputs.global_discovery_mcs_build_result }}
       VLLM_EFA_BUILD_RESULT: ${{ inputs.vllm_efa_build_result }}
       SGLANG_EFA_BUILD_RESULT: ${{ inputs.sglang_efa_build_result }}
       TRTLLM_EFA_BUILD_RESULT: ${{ inputs.trtllm_efa_build_result }}
@@ -594,6 +599,7 @@ jobs:
               "operator|${COMMIT_SHA}-operator"
               "planner|${COMMIT_SHA}-dynamo-planner"
               "sidecar|${COMMIT_SHA}-dynamo-sidecar"
+              "global-discovery-mcs|${COMMIT_SHA}-global-discovery-mcs"
               "vllm-enterprise|${COMMIT_SHA}-vllm-runtime-enterprise"
               "sglang-enterprise|${COMMIT_SHA}-sglang-runtime-enterprise"
             )
@@ -695,7 +701,7 @@ jobs:
 
           # Copy only the selected container subset; nightly/rc default to the full
           # set (SUBSET=all). Tokens: <fw>-runtime (bare + -cuda13 alias),
-          # <fw>-efa, frontend, operator, planner, sidecar.
+          # <fw>-efa, frontend, operator, planner, sidecar, global-discovery-mcs.
           SUBSET="${CONTAINER_SUBSET:-all}"
           want() {
             [ "${SUBSET}" = "all" ] && return 0
@@ -813,6 +819,22 @@ jobs:
               copy_image "${SOURCE}" "${TARGET}" "dynamo-sidecar:${NGC_VERSION_TAG}" || true
             fi
 
+            # ---- Global discovery MCS image. Under "all", skip it only when the
+            # checked-out post-merge-ci.yml has no global-discovery-mcs job (older
+            # release branches); otherwise a missing image is a failed copy. An
+            # explicit selection always requires it. ----
+            if want global-discovery-mcs; then
+              echo ""
+              echo "=== Global Discovery MCS Image ==="
+              SOURCE="${ECR_REGISTRY}/${ECR_REPOSITORY}:${COMMIT_SHA}-global-discovery-mcs"
+              if [ "${SUBSET}" = "all" ] && ! grep -q "^  global-discovery-mcs:" "${GITHUB_WORKSPACE}/.github/workflows/post-merge-ci.yml"; then
+                echo "skip global-discovery-mcs: post-merge-ci.yml at ${COMMIT_SHA} does not build it"
+              else
+                TARGET="${NGC_REGISTRY}/${NGC_ORG}/ai-dynamo/global-discovery-mcs:${NGC_VERSION_TAG}"
+                copy_image "${SOURCE}" "${TARGET}" "global-discovery-mcs:${NGC_VERSION_TAG}" || true
+              fi
+            fi
+
             # ---- vLLM enterprise runtime (NIM base; enterprise-ci.yml builds it on
             # release-branch pushes as <sha>-vllm-runtime-enterprise). Under "all" it
             # is skipped when absent, because release branches cut before that build
@@ -861,8 +883,8 @@ jobs:
               fi
             fi
           else
-            # Optional nightly images — operator, planner, frontend, sidecar and the
-            # three runtime EFA variants — are built by THIS
+            # Optional nightly images — operator, planner, frontend, sidecar,
+            # global-discovery-mcs and the three runtime EFA variants — are built by THIS
             # nightly run (ordering-only needs of the release, deliberately
             # outside its success gate) and staged fail-soft: a build flake
             # must warn-skip here, not fail (a bare copy_image failure under
@@ -935,6 +957,20 @@ jobs:
                 "${NGC_BASE}/dynamo-sidecar-nightly:${NGC_VERSION_TAG}" \
                 "${NGC_BASE}/dynamo-sidecar:nightly" "dynamo-sidecar:nightly"; then SIDECAR_STAGED=true; fi
 
+            GLOBAL_DISCOVERY_MCS_STAGED=false
+            GLOBAL_DISCOVERY_MCS_FLOAT_STAGED=false
+            if want global-discovery-mcs && stage_optional "global-discovery-mcs-nightly:${NGC_VERSION_TAG}" "${GLOBAL_DISCOVERY_MCS_BUILD_RESULT}" \
+                "${ECR_BASE}:${COMMIT_SHA}-global-discovery-mcs${NIGHTLY_TAG_SUFFIX}" \
+                "${NGC_BASE}/global-discovery-mcs-nightly:${NGC_VERSION_TAG}" "" ""; then
+              GLOBAL_DISCOVERY_MCS_STAGED=true
+              if copy_image "${ECR_BASE}:${COMMIT_SHA}-global-discovery-mcs${NIGHTLY_TAG_SUFFIX}" \
+                  "${NGC_BASE}/global-discovery-mcs:nightly" "global-discovery-mcs:nightly"; then
+                GLOBAL_DISCOVERY_MCS_FLOAT_STAGED=true
+              else
+                echo "::warning::Floating tag push failed for global-discovery-mcs:nightly (dated tag staged fine)"
+              fi
+            fi
+
             # EFA variants live in the runtime -nightly repos under a -efa tag
             # suffix, mirroring the RC convention (vllm-runtime:<ver>-efa).
             VLLM_EFA_STAGED=false
@@ -963,6 +999,8 @@ jobs:
           echo "planner_staged=${PLANNER_STAGED:-}" >> $GITHUB_OUTPUT
           echo "frontend_staged=${FRONTEND_STAGED:-}" >> $GITHUB_OUTPUT
           echo "sidecar_staged=${SIDECAR_STAGED:-}" >> $GITHUB_OUTPUT
+          echo "global_discovery_mcs_staged=${GLOBAL_DISCOVERY_MCS_STAGED:-}" >> $GITHUB_OUTPUT
+          echo "global_discovery_mcs_float_staged=${GLOBAL_DISCOVERY_MCS_FLOAT_STAGED:-}" >> $GITHUB_OUTPUT
           echo "vllm_efa_staged=${VLLM_EFA_STAGED:-}" >> $GITHUB_OUTPUT
           echo "sglang_efa_staged=${SGLANG_EFA_STAGED:-}" >> $GITHUB_OUTPUT
           echo "trtllm_efa_staged=${TRTLLM_EFA_STAGED:-}" >> $GITHUB_OUTPUT
@@ -1258,6 +1296,8 @@ jobs:
           PLANNER_STAGED: ${{ steps.copy_images.outputs.planner_staged }}
           FRONTEND_STAGED: ${{ steps.copy_images.outputs.frontend_staged }}
           SIDECAR_STAGED: ${{ steps.copy_images.outputs.sidecar_staged }}
+          GLOBAL_DISCOVERY_MCS_STAGED: ${{ steps.copy_images.outputs.global_discovery_mcs_staged }}
+          GLOBAL_DISCOVERY_MCS_FLOAT_STAGED: ${{ steps.copy_images.outputs.global_discovery_mcs_float_staged }}
           VLLM_EFA_STAGED: ${{ steps.copy_images.outputs.vllm_efa_staged }}
           SGLANG_EFA_STAGED: ${{ steps.copy_images.outputs.sglang_efa_staged }}
           TRTLLM_EFA_STAGED: ${{ steps.copy_images.outputs.trtllm_efa_staged }}
@@ -1303,13 +1343,15 @@ jobs:
             OP_NOTE=$(_note "${OPERATOR_STAGED}");   PL_NOTE=$(_note "${PLANNER_STAGED}")
             FE_NOTE=$(_note "${FRONTEND_STAGED}");   SC_NOTE=$(_note "${SIDECAR_STAGED}")
             VE_NOTE=$(_note "${VLLM_EFA_STAGED}");   SE_NOTE=$(_note "${SGLANG_EFA_STAGED}")
-            TE_NOTE=$(_note "${TRTLLM_EFA_STAGED}")
+            TE_NOTE=$(_note "${TRTLLM_EFA_STAGED}");  MCS_NOTE=$(_note "${GLOBAL_DISCOVERY_MCS_STAGED}")
+            MCS_FLOAT_NOTE=$(_note "${GLOBAL_DISCOVERY_MCS_FLOAT_STAGED}")
             echo "" >> $GITHUB_STEP_SUMMARY
             echo "Optional images (built by this nightly run, staged fail-soft):" >> $GITHUB_STEP_SUMMARY
             echo "- \`kubernetes-operator-nightly:${NGC_VERSION_TAG}\`${OP_NOTE}" >> $GITHUB_STEP_SUMMARY
             echo "- \`dynamo-planner-nightly:${NGC_VERSION_TAG}\`${PL_NOTE}" >> $GITHUB_STEP_SUMMARY
             echo "- \`dynamo-frontend-nightly:${NGC_VERSION_TAG}\`${FE_NOTE}" >> $GITHUB_STEP_SUMMARY
             echo "- \`dynamo-sidecar-nightly:${NGC_VERSION_TAG}\`${SC_NOTE}" >> $GITHUB_STEP_SUMMARY
+            echo "- \`global-discovery-mcs-nightly:${NGC_VERSION_TAG}\`${MCS_NOTE}" >> $GITHUB_STEP_SUMMARY
             echo "- \`vllm-runtime-nightly:${NGC_VERSION_TAG}-efa\`${VE_NOTE}" >> $GITHUB_STEP_SUMMARY
             echo "- \`sglang-runtime-nightly:${NGC_VERSION_TAG}-efa\`${SE_NOTE}" >> $GITHUB_STEP_SUMMARY
             echo "- \`tensorrtllm-runtime-nightly:${NGC_VERSION_TAG}-efa\`${TE_NOTE}" >> $GITHUB_STEP_SUMMARY
@@ -1328,6 +1370,7 @@ jobs:
             echo "- \`dynamo-planner:nightly\`${PL_NOTE}" >> $GITHUB_STEP_SUMMARY
             echo "- \`dynamo-frontend:nightly\`${FE_NOTE}" >> $GITHUB_STEP_SUMMARY
             echo "- \`dynamo-sidecar:nightly\`${SC_NOTE}" >> $GITHUB_STEP_SUMMARY
+            echo "- \`global-discovery-mcs:nightly\`${MCS_FLOAT_NOTE}" >> $GITHUB_STEP_SUMMARY
             echo "" >> $GITHUB_STEP_SUMMARY
             echo "Helm charts (staged fail-soft, dual-pushed to NGC ChartMuseum + OCI):" >> $GITHUB_STEP_SUMMARY
             if [[ -n "${NIGHTLY_STAGED_HELM}" ]]; then
