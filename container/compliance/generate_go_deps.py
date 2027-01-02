@@ -26,12 +26,24 @@ import subprocess
 import sys
 from pathlib import Path
 
+if __package__:
+    from .policy.validate import choose_license
+else:
+    from policy.validate import choose_license
+
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _SCRIPT_DIR.parent.parent
 
 log = logging.getLogger(__name__)
 
-FIELDNAMES = ["dependency_type", "package_name", "version", "spdx_license", "repo_url"]
+FIELDNAMES = [
+    "dependency_type",
+    "package_name",
+    "version",
+    "spdx_license",
+    "repo_url",
+    "chosen_license",
+]
 
 DEFAULT_MODULE_DIRS = [
     "deploy/operator",
@@ -417,7 +429,10 @@ def write_attributions_md(
 
 def write_csv(packages: list[dict[str, str]], output_path: str | None) -> None:
     """Write packages to CSV, sorted by package_name."""
-    sorted_packages = sorted(packages, key=lambda p: p["package_name"])
+    sorted_packages = [
+        {**package, "chosen_license": choose_license(package["spdx_license"])}
+        for package in sorted(packages, key=lambda p: p["package_name"])
+    ]
 
     if output_path:
         with open(output_path, "w", newline="") as f:

@@ -129,6 +129,27 @@ linux_<arch>/
     osrb-<container>-<arch>-<baseSHA8>.csv   # a copy of the baseline CSV (absent when the baseline was unavailable)
 ```
 
+## Preferred license choices and additions
+
+Generated dependency and diff CSVs append a `chosen_license` column while preserving the original SPDX fields. The preference order is `Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, then `Zlib`. Selection chooses a complete eligible `OR` alternative, deduplicates identical terms, and retains every distinct required `AND` term. Among eligible conjunctions, sorted license preferences are compared lexicographically; for example, `(Apache-2.0 AND BSD-3-Clause) OR MIT` selects the complete conjunction. `WITH` modifiers remain attached and require explicit review outside the exact six-license set.
+
+| Declared expression | `chosen_license` | Six-license addition gate |
+|---|---|---|
+| `MIT OR Apache-2.0` | `Apache-2.0` | Pass |
+| `MIT AND BSD-3-Clause AND MIT` | `MIT AND BSD-3-Clause` | Pass |
+| `(Apache-2.0 AND GPL-3.0-only) OR MIT` | `MIT` | Pass |
+| `(MIT OR Apache-2.0) AND MPL-2.0` | `Apache-2.0 AND MPL-2.0` | Fail |
+| `LGPL-3.0-or-later OR MPL-2.0` | `LGPL-3.0-or-later OR MPL-2.0` | Fail |
+| `Apache-2.0 WITH LLVM-exception` | `Apache-2.0 WITH LLVM-exception` | Fail |
+
+Both runtime and component-image extraction invoke `diff_osrb_csv.py --check-additions`. New package names and newly observed chosen license terms must fit the six-license set. Version-only changes with the same chosen terms remain subject to the existing image license policy; the addition gate does not depend on whether the diff represents a version change as one row or multiple add/remove rows. Without a comparable baseline, the gate checks every current dependency. A broader allowlist entry does not waive this addition review.
+
+The legacy planner attribution scan also emits `chosen_license` and invokes the same new-license check through `process_results.py --check-additions`. Its baseline is the resolved parent image, so the check applies to packages and chosen terms introduced above that parent, rather than changes since a preceding Dynamo build. Its diff includes license-only changes, even when a package's version stays the same. Release manifests and the standalone Go/Rust dependency CSV exporters also recompute choices from their declared SPDX fields.
+
+The diff and baseline evidence are written before reporting a gate failure. Both architecture reports are retained even if one fails. Unknown or malformed license text remains visible in `chosen_license` and cannot pass the strict addition gate. NOTICES and CycloneDX keep the declared license expressions; selecting an allowed alternative does not remove required terms or invent a license grant.
+
+The focused CPU-only tests run in the existing pre-commit job and can be run locally with `python3 -m pytest -c container/compliance/pytest.ini container/compliance/tests/test_license_selection.py container/compliance/tests/test_diff_osrb_csv.py container/compliance/tests/test_license_text.py`.
+
 ## License detection
 
 Detection is conservative: only unambiguous matches get an SPDX identifier. `UNKNOWN`
