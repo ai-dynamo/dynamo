@@ -280,12 +280,14 @@ async def test_stream_close_reaches_engine_generator(endpoint, ready):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "payload", [{HEALTH_CHECK_KEY: True}, {"request": {HEALTH_CHECK_KEY: True}}]
-)
+@pytest.mark.parametrize("marker", [True, 1, "true", False])
+@pytest.mark.parametrize("wrapped", [False, True])
 async def test_startup_controls_are_fenced_but_health_remains_callable(
-    endpoint, payload
+    endpoint, marker, wrapped
 ):
+    payload = {HEALTH_CHECK_KEY: marker}
+    if wrapped:
+        payload = {"request": payload}
     ready = asyncio.Event()
     drain = WorkerDrain(
         endpoint,
@@ -306,10 +308,18 @@ async def test_startup_controls_are_fenced_but_health_remains_callable(
         await drain.drain({})
     with pytest.raises(WorkerDraining):
         await anext(tracked({}))
-    assert [item async for item in tracked(payload)] == ["healthy"]
+    if marker is True:
+        assert [item async for item in tracked(payload)] == ["healthy"]
+    else:
+        with pytest.raises(WorkerDraining):
+            await anext(tracked(payload))
     ready.set()
     await drain.drain({})
-    assert [item async for item in tracked(payload)] == ["healthy"]
+    if marker is True:
+        assert [item async for item in tracked(payload)] == ["healthy"]
+    else:
+        with pytest.raises(WorkerDraining):
+            await anext(tracked(payload))
     endpoint.register_endpoint_instance.assert_not_awaited()
 
 

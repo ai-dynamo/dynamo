@@ -11,7 +11,7 @@ from functools import wraps
 from time import monotonic
 
 from dynamo._core import WorkerDraining
-from dynamo.health_check import HEALTH_CHECK_KEY
+from dynamo.common.backend.health_check import is_probe
 
 
 class DrainConflict(RuntimeError):
@@ -226,8 +226,8 @@ class WorkerDrain:
             health_check = False
             if isinstance(request, Mapping):
                 inner = request.get("request", request)
-                health_check = bool(request.get(HEALTH_CHECK_KEY)) or (
-                    isinstance(inner, Mapping) and bool(inner.get(HEALTH_CHECK_KEY))
+                health_check = is_probe(request) or (
+                    isinstance(inner, Mapping) and is_probe(inner)
                 )
             if self._shutdown_event.is_set() or (
                 not health_check
