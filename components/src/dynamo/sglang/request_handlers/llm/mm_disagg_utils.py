@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2027 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Multimodal media extraction shared by the disaggregated prefill and decode
@@ -40,7 +40,7 @@ def _multi_modal_data(request: Dict[str, Any]) -> Dict[str, Any]:
 
     mm_data = request["multi_modal_data"]
     if not isinstance(mm_data, dict):
-        raise ValueError(
+        raise RuntimeError(
             "multi_modal_data must be an object, " f"got {type(mm_data).__name__}"
         )
     return mm_data
@@ -139,7 +139,7 @@ def extract_media_urls(
     if items is None:
         return None
     if not isinstance(items, list):
-        raise ValueError(
+        raise RuntimeError(
             f"{media_key} must be a list of URL items, got {type(items).__name__}"
         )
     if not items:
@@ -153,7 +153,7 @@ def extract_media_urls(
         if isinstance(item, dict):
             variants = [key for key in ("Url", "Decoded") if key in item]
             if len(variants) != 1:
-                raise ValueError(f"Unsupported {media_key} item: {item!r}")
+                raise RuntimeError(f"Unsupported {media_key} item: {item!r}")
             if variants[0] == "Url" and isinstance(item["Url"], str):
                 urls.append(item["Url"])
                 continue
@@ -162,7 +162,7 @@ def extract_media_urls(
                     f"Frontend-decoded media is not supported for disaggregated "
                     f"{media_key}; use URL-based inputs."
                 )
-        raise ValueError(f"Unsupported {media_key} item: {item!r}")
+        raise RuntimeError(f"Unsupported {media_key} item: {item!r}")
 
     # These URLs go to SGLang's own downloader, so enforce
     # DYN_MM_ALLOW_REMOTE_URLS before handing them over.
